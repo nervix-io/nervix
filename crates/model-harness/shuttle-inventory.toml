@@ -123,6 +123,7 @@ checks = [
   "topic::delivery::shuttle_tests::shuttle_a_finish_waits_for_the_last_report_and_no_longer",
   "topic::delivery::shuttle_tests::shuttle_a_publish_that_reads_a_report_finds_its_record_no_longer_retained",
   "topic::delivery::shuttle_tests::shuttle_the_count_holds_every_record_until_its_report_is_served",
+  "topic::ingestor::control::shuttle_tests::shuttle_a_cancelled_read_leaves_its_rebalance_ordered_before_the_next_read",
   "topic::ingestor::rejection::shuttle_tests::shuttle_a_commit_past_the_rejected_record_lets_the_group_resume_from_the_committed_offset",
   "topic::ingestor::rejection::shuttle_tests::shuttle_a_rejected_record_is_read_again_whenever_its_group_takes_the_partition_away",
 ]
@@ -202,6 +203,7 @@ checks = [
   "runtime::backup_state::branch_state_shuttle_tests::shuttle_a_forced_window_publication_holds_every_step_acknowledged_before_the_cut",
   "runtime::inferencer::stateful::tests::shuttle_a_forced_inferencer_publication_holds_every_row_acknowledged_before_the_cut",
   "runtime::inferencer::stateful::tests::shuttle_inferencer_publication_keeps_captured_tensors_stable_through_handoff_freeze",
+  "runtime::inferencer::stateful::tests::shuttle_initial_tensor_bytes_follow_competing_branches",
   "runtime::branch_lifecycle_state::shuttle_tests::shuttle_an_announced_branch_racing_the_replica_round_is_never_missed",
   "runtime::branch_lifecycle_state::shuttle_tests::shuttle_announcements_of_one_branch_keep_the_newest_pending",
   "runtime::client_emitter::shuttle_tests::shuttle_a_reservation_waiting_for_a_full_budget_takes_the_bytes_a_release_returns",

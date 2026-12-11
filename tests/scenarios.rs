@@ -17396,6 +17396,15 @@ async fn given_remote_relay_admission_pause(world: &mut ScenarioWorld, domain: S
     world.fault_injection.pause_remote_relay_admission(domain);
 }
 
+#[given(expr = "the next relay body sent by node {string} for domain {string} is interrupted")]
+async fn given_relay_body_interruption(world: &mut ScenarioWorld, sender: String, domain: String) {
+    let sender = expand_placeholders(world, &sender);
+    let domain = expand_placeholders(world, &domain);
+    world
+        .fault_injection
+        .interrupt_next_relay_body(crate::common::cluster::node_name(&sender), domain);
+}
+
 #[given(expr = "remote relay admission for branch {string} in domain {string} is paused")]
 async fn given_remote_relay_branch_admission_pause(
     world: &mut ScenarioWorld,

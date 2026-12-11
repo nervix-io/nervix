@@ -454,7 +454,7 @@ impl Rejection {
             position,
             class: RejectedErrorClass::Refused,
             operation: MessageErrorOperation::Publish,
-            message: format!("ClickHouse rejected record with {exception}"),
+            message: format!("CLICKHOUSE rejected record with {exception}"),
             external_code: ExternalErrorCode::new(exception),
             occurred_at: mapped_at(position.batch_index),
         }
@@ -472,7 +472,7 @@ fn write_failure(
     assert_eq!(
         *failure.current_context(),
         EmitterWriteError::Publish {
-            connector: CLICKHOUSE
+            connector: ConnectorKind::ClickHouse.keyword(),
         }
     );
     failure
@@ -613,8 +613,8 @@ async fn a_row_over_max_size_alone_is_refused_and_the_rows_around_it_are_inserte
             position: at(0, 1),
             class: RejectedErrorClass::Limit,
             operation: MessageErrorOperation::Encode,
-            message: "ClickHouse RowBinaryWithNamesAndTypes body of one row measures 74 bytes, \
-                      above MAX SIZE 45B"
+            message: "CLICKHOUSE TABLE RowBinaryWithNamesAndTypes body of one row measures 74 \
+                      bytes, above MAX SIZE 45B"
                 .to_string(),
             external_code: None,
             occurred_at: mapped_at(0),
@@ -803,7 +803,7 @@ async fn a_row_refused_as_too_large_is_over_the_destination_limit_with_no_code()
             position: at(0, 1),
             class: RejectedErrorClass::DestinationLimit,
             operation: MessageErrorOperation::Publish,
-            message: "ClickHouse rejected record with PAYLOAD_TOO_LARGE".to_string(),
+            message: "CLICKHOUSE rejected record with PAYLOAD_TOO_LARGE".to_string(),
             external_code: None,
             occurred_at: mapped_at(0),
         }]
@@ -878,7 +878,7 @@ async fn an_insert_answered_with_a_missing_table_fails_as_a_misconfiguration_and
     assert_eq!(
         failure.current_context(),
         &EmitterWriteError::Misconfigured {
-            connector: CLICKHOUSE
+            connector: ConnectorKind::ClickHouse.keyword(),
         }
     );
     assert_eq!(

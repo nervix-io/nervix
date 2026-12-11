@@ -11,6 +11,7 @@ Plexus declares the schemas, connections, runtime nodes, and external integratio
 - schemas
 - wire schemas
 - codecs
+- parametrizers
 - relays
 - clients
 - ingestors
@@ -36,19 +37,15 @@ HTTP.
 
 The connections between nodes are expressed through `RELAY`s.
 
-Input data often mixes tenants, users, devices, accounts, or other business groups in the same
-external feed. Nervix uses explicit `CREATE PARAMETRIZER` declarations to process those groups
-independently. A parametrizer names the key schema, idle lifetime and maximum live branches per
-partition. For example, `CREATE PARAMETRIZER by_tenant_user SCHEMA tenant_user_branch TTL 5m MAX
-BRANCHES 100 EVICT LRU` permits 100 tenant and user pairs per partition. Ingestor and reingestor
-routes construct concrete keys with `PARAMETRIZED BY by_tenant_user SET ...`.
+A single feed can mix orders for many customers. With
+[parametrization](./parametrization.md), a route assigns each order a customer key and Nervix
+processes it in that customer's branch of the graph. For example, a deduplicator in one branch
+keeps its own order history. A customer's order cannot hide another customer's order with the
+same number. [Parametrized Processing](./quickstart-parametrized-processing.md) builds this graph.
 
-`RELAY`s are scheduled runtime nodes between producers and consumers. Each has one owner that holds
-its buffer, branch presence, fan-out, and metrics. Relays are declared as `PARAMETRIZED BY
-<parametrizer>` or `UNPARAMETRIZED`; only ingestors and reingestors carry the key mapping that constructs
-branch identities. Processing state remains isolated by that identity, while one relay
-owner coordinates its cluster-wide buffering and delivery. An emitter drains records out of the
-graph. A reingestor can compute a new group and start downstream branches under that grouping.
+A [relay](./relay.md) moves records from producers to consumers. A parametrized relay has one
+owner per partition. The owner holds the buffer and delivers batches for the keys in that
+partition. An unparametrized relay has one owner and carries records without branch keys.
 
 Nervix already runs clustered deployments, schedules graph nodes across multiple servers, executes codecs in the runtime, replicates selected runtime state, and supports multi-node failover scenarios. It is still evolving, but it is beyond a parser-only prototype.
 

@@ -826,10 +826,52 @@ pub(super) struct ReordererRowOrder {
     pub(super) arrival_sequence: u64,
 }
 
+/// One set of ordering keys, shared by every output route for the incoming batch and by
+/// immutable pending-row views. The allocation is charged once until its last reader drops it.
+#[derive(Debug)]
+pub(super) struct ReordererOrdering {
+    rows: Vec<ReordererRowOrder>,
+    private_bytes: u64,
+    _held: Option<nervix_execution::HeldBytes>,
+}
+
+impl ReordererOrdering {
+    pub(super) fn new(
+        rows: Vec<ReordererRowOrder>,
+        line: Option<&nervix_execution::HeldLine>,
+    ) -> Self {
+        use super::state_memory::slots;
+        let mut bytes = slots::<ReordererRowOrder>(rows.capacity());
+        for row in &rows {
+            bytes += slots::<ReorderKeyPart>(row.key.capacity());
+            for part in &row.key {
+                bytes += part.private_heap_bytes();
+            }
+        }
+        Self {
+            rows,
+            private_bytes: bytes,
+            _held: line.map(|line| line.hold(bytes)),
+        }
+    }
+
+    pub(super) fn private_bytes(&self) -> u64 {
+        self.private_bytes
+    }
+}
+
+impl std::ops::Deref for ReordererOrdering {
+    type Target = [ReordererRowOrder];
+
+    fn deref(&self) -> &Self::Target {
+        &self.rows
+    }
+}
+
 #[derive(Debug)]
 struct ReordererPendingBatch {
     pub(super) received_at: Timestamp,
-    pub(super) row_order: Arc<Vec<ReordererRowOrder>>,
+    pub(super) row_order: Arc<ReordererOrdering>,
     pub(super) batch: RelayRecordBatch,
 }
 
@@ -884,10 +926,21 @@ pub(super) struct ReordererOutputBuffer {
 }
 
 impl ReordererOutputBuffer {
+    pub(super) fn counted(line: &nervix_execution::HeldLine) -> Self {
+        Self {
+            held: HeldRowsJournal::counted(line),
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn private_state_bytes(&self) -> u64 {
+        super::state_memory::slots::<ReordererPendingBatch>(self.pending.capacity())
+    }
+
     pub(super) fn push(
         &mut self,
         batch: RelayRecordBatch,
-        row_order: Arc<Vec<ReordererRowOrder>>,
+        row_order: Arc<ReordererOrdering>,
         received_at: Timestamp,
     ) {
         self.estimated_bytes = self
@@ -1092,6 +1145,15 @@ pub(super) enum ReorderKeyPart {
 impl ReorderKeyPart {
     /// The bytes of the text or byte value this part owns on the heap, and nothing for a part held
     /// inline.
+    pub(super) fn private_heap_bytes(&self) -> u64 {
+        let capacity = match self {
+            Self::Utf8(value) => value.capacity(),
+            Self::Bytes(value) => value.capacity(),
+            _ => 0,
+        };
+        super::state_memory::slots::<u8>(capacity)
+    }
+
     pub(super) fn value_bytes(&self) -> u64 {
         match self {
             Self::Utf8(value) => {

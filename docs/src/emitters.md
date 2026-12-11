@@ -128,7 +128,8 @@ That means:
 - the emitter consumes from all branches of every source relay
 - each optional source `WHERE` is evaluated only for that relay
 - the current branch remains available internally for compatible materialized-state lookup
-- `branch.field` is unavailable to successful emitter expressions
+- connector envelope and ordering expressions can read `branch.<field>` where the connector
+  declares that scope, such as [Kafka keys](#kafka) and [SQS FIFO groups](#sqs)
 - branch identity collapses only after successful external publication
 
 A node-wide materialized-state dependency and a relay the error arms send to must be
@@ -1846,7 +1847,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | ON LOST IN FLIGHT | Not taken: its statements write no `ON LOST IN FLIGHT`. |
 | External outcomes | `INVALID_MSG`: record rejection<br>`INVALID_MSG_SIZE`: record rejection<br>`MSG_SIZE_TOO_LARGE`: record rejection<br>`INVALID_TIMESTAMP`: record rejection<br>`INVALID_RECORD`: record rejection<br>`SASL_AUTHENTICATION_FAILED`: misconfigured<br>`_AUTHENTICATION`: misconfigured<br>`UNSUPPORTED_SASL_MECHANISM`: misconfigured<br>`ILLEGAL_SASL_STATE`: misconfigured<br>`TOPIC_AUTHORIZATION_FAILED`: misconfigured<br>`GROUP_AUTHORIZATION_FAILED`: misconfigured<br>`CLUSTER_AUTHORIZATION_FAILED`: misconfigured<br>`TRANSACTIONAL_ID_AUTHORIZATION_FAILED`: misconfigured<br>`DELEGATION_TOKEN_AUTHORIZATION_FAILED`: misconfigured<br>`UNKNOWN_TOPIC_OR_PART`: misconfigured<br>`UNKNOWN_TOPIC_ID`: misconfigured<br>`_UNKNOWN_TOPIC`: misconfigured<br>`_UNKNOWN_PARTITION`: misconfigured |
 | Buffers | native topic metadata response for verification or PARTITION FROM BRANCH, at most receive.message.max.bytes (default 100000000): set by receive.message.max.bytes; when full, fails the publish for the host to retry<br>records the producer queues under ACK: queue.buffering.max.kbytes (default 1048576 KiB) and queue.buffering.max.messages (default 100000): set by queue.buffering.max.kbytes; when full, holds back what fills it<br>records the producer queues under NO ACK: queue.buffering.max.kbytes (default 1048576 KiB) and queue.buffering.max.messages (default 100000): set by queue.buffering.max.kbytes; when full, fails the publish for the host to retry<br>records awaiting confirmation under ACK: set by ACK PARALLEL MAX; when full, holds back what fills it |
-| Network waits | commands memory and a connector worker before topic verification or PARTITION FROM BRANCH metadata (node backpressure): unbounded<br>the Kafka metadata call for topic verification or PARTITION FROM BRANCH: driver default, socket.timeout.ms (60 s by default, maximum 300 s)<br>a produce request: driver default, request.timeout.ms, 30 s<br>delivery under NO ACK: driver default, delivery.timeout.ms, 300 s<br>delivery under ACK: `ACK TIMEOUT`<br>a failed publish under ACK, for the reports of the records its purge gave up: `ACK TIMEOUT`<br>destroying a producer, for its polling thread and the reports of the records its purge failed: driver default, 100 ms poll, then a 500 ms flush |
+| Network waits | connector admission and local TLS file reads during client creation: unbounded<br>librdkafka threads initializing during client creation: driver default, 60 s for the driver's threads to start<br>commands memory and a connector worker before topic verification or PARTITION FROM BRANCH metadata (node backpressure): unbounded<br>the Kafka metadata call for topic verification or PARTITION FROM BRANCH: driver default, socket.timeout.ms (60 s by default, maximum 300 s)<br>a produce request: driver default, request.timeout.ms, 30 s<br>delivery under NO ACK: driver default, delivery.timeout.ms, 300 s<br>delivery under ACK: `ACK TIMEOUT`<br>a failed publish under ACK, for the reports of the records its purge gave up: `ACK TIMEOUT`<br>destroying a producer, for its polling thread and the reports of the records its purge failed: driver default, 100 ms poll, then a 500 ms flush |
 | Driver limits | Kafka clients accept one name per property and refuse Nervix-owned keys. The emitter checks the topic with the producer's allow.auto.create.topics setting before publishing; librdkafka defaults it to true. MODE ACK sets delivery.timeout.ms from ACK TIMEOUT.<br>librdkafka uses reconnect.backoff.ms (100 ms) and reconnect.backoff.max.ms (10 s) to schedule its own broker reconnects. The host's retry policy paces its next call.<br>librdkafka can resend a failed produce request up to retries times, until the record's delivery.timeout.ms passes. Under ACK the emitter's RETRY POLICY can then retry unresolved records. Under NO ACK a record librdkafka gives up is lost. With idempotence off, a resend after a lost answer can store the same record twice. With more than one request in flight, a resend can also put one key's records out of order under NO ACK and ACK PARALLEL. enable.idempotence=true lets the broker discard resent copies from the same producer and preserves their order. max.in.flight.requests.per.connection=1 preserves order alone.<br>librdkafka ends an idempotent producer for good once it can no longer keep its promise, such as when the broker lost records it had confirmed or does not let the client write idempotently. The emitter opens another producer at its next attempt. Idempotence holds within one producer: under ACK a record the ended one sent without an answer can be stored twice; under NO ACK the records it queued are lost, and the first record through the next one waits for the broker's answer.<br>message.max.bytes 1000000<br>A record whose payload exceeds the whole queue.buffering.max.kbytes is rejected through the emitter's error arms.<br>A producer whose last handle is gone is destroyed by one connector control job, which waits for a place rather than being refused; no Nervix key changes rust-rdkafka's 100 ms poll or 500 ms flush, and librdkafka then joins its threads, a broker thread still resolving a name included. |
 | Stalled-peer checks | None: no client deadline key bounds a wait. |
 
@@ -2003,7 +2004,7 @@ lists the exact driver codes for each declared outcome.
 | What happened | What Nervix does |
 | --- | --- |
 | Kafka rejected one record, for example with `MSG_SIZE_TOO_LARGE` or `INVALID_TIMESTAMP` | When the emitter receives that rejection, only that record follows its error arms. The broker's code name appears in `error.external_code`. Other records keep their own delivery outcomes. |
-| The topic or partition is missing, the login is refused, or Kafka denies access | `DESCRIBE EMITTER` reports `misconfigured` and names a confirmed missing topic. The emitter can send its waiting records after the operator provisions the topic or corrects the client or its permissions. Use [`ALTER CLIENT`](plexus-overview.md#altering-client-settings) to change individual client settings. |
+| The topic or partition is missing, the login is refused, or Kafka denies access | `DESCRIBE EMITTER` reports `misconfigured` and names a confirmed missing topic, also one deleted while the emitter writes to it. The emitter can send its waiting records after the operator provisions the topic or corrects the client or its permissions. Use [`ALTER CLIENT`](plexus-overview.md#altering-client-settings) to change individual client settings. |
 | Another driver failure occurred, for example the broker disconnected | The failure is transient. The host uses the emitter's `RETRY POLICY` for its next attempt at unresolved work. |
 
 In `MODE ACK`, the emitter waits for Kafka's delivery report and can act on a broker rejection of
@@ -3165,6 +3166,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | PROPERTIES keys and exact types | Not offered: This entity declares no typed PROPERTIES block; any encoded record fields belong to its payload or VALUES mapping. |
 | External code (`error.external_code`) | Not offered: A syslog collector answers no record, so nothing refuses one with a code. |
 | ON LOST IN FLIGHT | Required in `MODE NO ACK` over a client whose `protocol` is `tcp` or `tls`, refused elsewhere; the transfer unit is the frames of the current batch written on the broken connection, a partly written frame included; actions `RESEND`, `ASSUME DELIVERED`, `FAIL`. |
+| External outcomes | none: the peer answers nothing; every failed send or receive is transient, no answer rejects a record or reports a misconfiguration, and no external entity is verified |
 | Buffers | The connector holds no buffer between its transport and the host. |
 | Network waits | connection: name resolution, address attempts and TLS: `connect_timeout_ms`; 30s when omitted<br>writing and flushing a frame: `timeout_ms`; unbounded when omitted |
 | Driver limits | None declared. |
@@ -4007,7 +4009,10 @@ the next connection resolves again.
 ClickHouse requires the [batching clause](#batching). A flush is written as inserts of at most
 `MAX MESSAGES` rows. The binary body, including the column names and types on each insert, fits
 within `MAX SIZE` bytes. Each successful insert is an acknowledgment.
-[Database writes](#database-writes) describes how the emitter divides a flush.
+[Database writes](#database-writes) describes how the emitter divides a flush. A row whose own
+insert still measures more than `MAX SIZE` is rejected naming the body it measured, such as
+`CLICKHOUSE TABLE RowBinaryWithNamesAndTypes body of one row measures 1219 bytes, above MAX SIZE
+600B`.
 The ClickHouse driver compresses each insert body with LZ4, in ClickHouse's compressed-block format,
 and `decompress=1` tells the server to decompress it. Compression is the driver's default: Nervix
 neither configures it nor offers a key to change it, and `MAX SIZE` measures the body before it is
@@ -4049,7 +4054,9 @@ column, and a timestamp with nanosecond digits must fit the destination's declar
 The row follows the emitter's validation error arms, with the affected field identified.
 
 To write text such as `"41"` into a `UInt32` column, convert the value in the Plexus mapping with
-an expression such as `input.code AS U32`. Sending the text directly raises a validation error.
+an expression such as `input.code AS U32`. Sending the text directly raises a validation error
+such as `CLICKHOUSE TABLE VALUES column 'code': requires an explicit conversion from Utf8 to
+UInt32`, whose affected field is `clickhouse.code`; the message never quotes the value.
 The emitter refuses inferred Arrow types outside the supported domain before it starts. Those
 include null-only, decimal, structured and dictionary values, large strings and binaries,
 timestamps of other units, and lists of refused element types. Each `VALUES` target column name
@@ -4066,16 +4073,18 @@ its column's type (`CANNOT_PARSE_TEXT`, `CANNOT_PARSE_NUMBER`, `CANNOT_PARSE_DAT
 `CANNOT_INSERT_NULL_IN_ORDINARY_COLUMN`, `TOO_LARGE_STRING_SIZE` and `VIOLATED_CONSTRAINT` refuse
 the row, and so does an answer containing `413 Payload Too Large` or `413 Request Entity Too Large`,
 as a proxy in front of ClickHouse answers an oversized body; the emitter names that refusal
-`PAYLOAD_TOO_LARGE`. A refused row is `refused` with the exception's name as `error.external_code`,
-and a row of a request refused as too large is `destination_limit` with no code, since that answer
-names no ClickHouse exception. A setup only the operator can repair is a misconfiguration:
+`PAYLOAD_TOO_LARGE`. A refused row is `refused` with the exception's name as `error.external_code`
+and a message such as `CLICKHOUSE rejected record with VIOLATED_CONSTRAINT`, and a row of a request
+refused as too large is `destination_limit` with no code, since that answer names no ClickHouse
+exception. A setup only the operator can repair is a misconfiguration:
 `AUTHENTICATION_FAILED`, `REQUIRED_PASSWORD` (which ClickHouse answers a wrong password of its
 `default` user with), `ACCESS_DENIED`, `READONLY`, `UNKNOWN_DATABASE`, `UNKNOWN_TABLE` and
 `NO_SUCH_COLUMN_IN_TABLE`. The emitter keeps the insert's rows, shows `misconfigured:` with the
-exception in `DESCRIBE` and retries from `BACKOFF`, increasing to its retry policy's `MAX`. Other ClickHouse answers
-are transient. The insert's rows stay unresolved and the emitter retries them on its
-`RETRY POLICY`. The lost-in-flight action applies when the upload started and the connection
-broke or timed out without an answer.
+exception in `DESCRIBE`, such as `misconfigured: CLICKHOUSE insert request failed with
+ACCESS_DENIED`, and retries from `BACKOFF`, increasing to its retry policy's `MAX`. Other
+ClickHouse answers are transient. The insert's rows stay unresolved and the emitter retries them
+on its `RETRY POLICY`. The lost-in-flight action applies when the upload started and the
+connection broke or timed out without an answer.
 
 The insert names every mapped column, so ClickHouse refuses a missing `VALUES` column with
 `NO_SUCH_COLUMN_IN_TABLE`. Before its first insert, the emitter reads the table's column types with
@@ -4449,7 +4458,7 @@ a duplicate key or a `NULL` in a `NOT NULL` column, a packet above `max_allowed_
 `ENUM` or `SET` value the column does not allow (1265), a value its column cannot hold (1366) and a
 violated `CHECK` constraint (3819). The emitter writes the rows of such an insert again one at a
 time, and a row MySQL still refuses on its own follows the error arms, named by its error number
-and SQLSTATE only, such as `MySQL rejected record with SQLSTATE 23000 and code 1062`, because the
+and SQLSTATE only, such as `MYSQL rejected record with SQLSTATE 23000 and code 1062`, because the
 server's message can quote a value.
 A setup MySQL refuses is a misconfiguration: a refused login (1045), a locked account (3118), an
 expired password (1862), a database the user may not use (1044) or that does not exist (1049), a
@@ -4463,8 +4472,8 @@ through `enable_cleartext_plugin` or `secure_auth`. MySQL also asks for such a m
 refusing an account that does not exist: it picks one of its own methods for each account name, so
 that a login does not reveal which accounts exist. The emitter keeps the rows, `DESCRIBE EMITTER`
 shows it as misconfigured, such as
-`misconfigured: MySQL refused the connection with error 1045 (28000)`,
-`misconfigured: MySQL asked the client to log in with 'sha256_password', which it cannot use` or
+`misconfigured: MYSQL refused the connection with error 1045 (28000)`,
+`misconfigured: MYSQL asked the client to log in with 'sha256_password', which it cannot use` or
 `misconfigured: table 'orders' does not exist`, and it retries from `BACKOFF` up to its `RETRY POLICY` `MAX`
 until the operator repairs the setup; its `GIVE UP AFTER` still applies. A login the client could
 not complete carries no `error.external_code`. A lost or refused

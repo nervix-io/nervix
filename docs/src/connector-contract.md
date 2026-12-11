@@ -2574,6 +2574,23 @@ topology's partition pauses in force. Settlement and teardown also wait for an i
 control poll. Domain-offset ingestors use explicit assignments and have no consumer-group
 membership to maintain.
 
+Kafka reads also service group changes while they are free to take records. When the group gives
+the consumer a set of partitions or takes them back, the driver yields the poll and the consumer
+keeps that one notice. A connector worker applies it before the ingestor polls for another record.
+The same worker applies a notice delivered during a held poll before the hold pauses its new
+assignment. The driver waits for its group thread to finish each assignment or revocation, with no
+timer of its own. If a read stops waiting, the notice stays with the consumer until a worker starts
+it. Once started, the worker keeps the consumer's control turn through the native reply. The next
+read, settlement or lifecycle operation waits for that turn. Retirement answers any notice the
+read already took before the native destructor handles the group's final revocation.
+
+Kafka opens consumers, partition inspectors and both initial and replacement producers on
+connector workers. The client waits for a connector permit before it can read its local TLS files
+and start its native threads. librdkafka gives its threads 60 seconds to initialize. Permit admission
+and local file reads have no timer. Creation takes the retirement charge before the client exists.
+If its caller stops waiting after creation started, a resulting client still retires on a connector
+worker. An emitter waits for that retirement before opening another producer.
+
 A clause with `OF` is paid once the read returned: the host measures every payload of the read
 once, before decoding, and admits each in order, dispatching what it admitted before it holds a
 payload that does not fit yet. Admission happens inside `intake_unacknowledged` and
@@ -3195,9 +3212,17 @@ unavailable partition does not hold the others back.
 The Kafka emitter keeps the producer its first resume created for as long as it takes records.
 librdkafka reconnects to its brokers on its own. After a broker restart, a lost connection or a
 failed publish, the emitter reuses the producer and its identity, such as its idempotent producer
-ID. Before publishing starts or resumes, verification asks for the topic's metadata with
-automatic creation disabled. A missing topic or a refused login becomes a configuration
-diagnostic. The host's retry policy paces the next attempt.
+ID. Before publishing starts or resumes, verification asks for the topic's metadata under the
+producer's `allow.auto.create.topics` setting. A missing topic or a refused login becomes a
+configuration diagnostic. A refused login reaches the emitter on the producer's event queue, not
+as the answer to the lookup it interrupts: a refusal whose code the authentication section of the
+Kafka outcome table declares explains that lookup, and no list beside the table picks those codes.
+A write whose delivery report or refused record says the topic does not exist keeps the topic as
+`MissingExternalEntity` beneath its misconfigured failure, as
+[Verification of provisioned entities](#verification-of-provisioned-entities) requires. Any other
+answer stays as librdkafka gave it, even for a topic deleted under the write, which librdkafka can
+report as an unknown partition (`_UNKNOWN_PARTITION`); the verification before the next attempt
+then names the missing topic. The host's retry policy paces the next attempt.
 
 librdkafka can end an idempotent producer for good, with a fatal error it keeps for that producer.
 Every place it ends a producer in belongs to idempotence or to a transaction, which Nervix never
@@ -5076,7 +5101,12 @@ scheduled, so a capped hint reads shorter there.
   resolver with `tcp_keepalive_ms`, and the Hyper pool with `pool_idle_timeout_ms`, as
   [DNS for ClickHouse and SQS](#dns-for-clickhouse-and-sqs) describes. Where the client names TLS
   files, the shared `RustlsClientConfigProvider` builds its TLS from them and from the host's trust
-  store. An entry it cannot use fails the start as `EmitterOpenError::InvalidConfiguration`. It
+  store. An entry it cannot use fails the start as `EmitterOpenError::InvalidConfiguration`, with
+  the entry's typed refusal beneath it: `ClientConfigError` for a required key it leaves out,
+  `ClientConfigSchemaError` for a value its declaration refuses, and `TlsClientConfigError` for a
+  TLS file it cannot read or parse, with the file's own `ClientConfigError` beneath where reading
+  it failed. That refusal's description, which names the key or the file and never what a file
+  holds, is how the start describes its failure to the host. It
   makes no lookup and no connection. The emitter keeps that client, whose Hyper pool holds the
   connections, for as long as it lives. It therefore has no transport to acquire, end or repair,
   and keeps the contract's defaults for `resume`, `suspend` and `close`. It verifies its table
@@ -5111,6 +5141,12 @@ scheduled, so a capped hint reads shorter there.
   which is transient. Either leaves that insert's rows and every later one unanswered for the host's
   retry policy, with a declared exception attached as the external code, and a failed lookup as the
   typed `DnsLookupError` beneath it. No report keeps ClickHouse's text, which can quote a row.
+  Every diagnostic, failure and rejection names the connector `CLICKHOUSE` and the emitter
+  `CLICKHOUSE TABLE` as their declarations display them, such as `CLICKHOUSE rejected record with
+  VIOLATED_CONSTRAINT`. A row over `MAX SIZE` is rejected naming the body it measured by the entity
+  and the format the body is written in, `CLICKHOUSE TABLE RowBinaryWithNamesAndTypes body`, and a
+  value its column cannot hold exactly is rejected naming its column beneath the lowercase
+  `clickhouse` namespace of the host's mapped-value diagnostics, such as `clickhouse.sample`.
 
   Reading the TLS files and the trust store still runs on the host's asynchronous task rather than
   on the [node's bounded executor](#blocking-work-and-the-nodes-executor).
@@ -5395,9 +5431,10 @@ An entity whose transport carries no answer at all declares `ExternalAnswers::No
 `EXTERNAL_ANSWERS`, and the capability matrix states that in the same `External outcomes` row.
 Such an entity has nothing to classify, so it declares no outcome and no external code, which its
 declaration checks when it compiles. Every failed send or receive is transient, no record is
-rejected by its peer, and its connector verifies no entity. `ZEROMQ PULL` and `ZEROMQ PUSH` declare
-it: a ZeroMQ peer never answers a frame, and a socket address locates a peer, not a queue, topic or
-table that a lookup could confirm.
+rejected by its peer, and its connector verifies no entity. `ZEROMQ PULL`, `ZEROMQ PUSH`,
+`SYSLOG LISTENER` and `SYSLOG COLLECTOR` declare it. A ZeroMQ peer never answers a frame.
+A Syslog peer never answers a record over UDP, TCP or TLS. The socket address identifies a
+transport endpoint.
 
 An entity whose outside system answers, but whose every answer judges a whole operation, never a
 single record, declares `ExternalAnswers::WholeOperation`. Its declared outcomes classify the answers
@@ -5669,7 +5706,10 @@ it does not classify network or server failures as validation outcomes. HTTP res
 retains its UTF-8 and numeric parsing causes beneath the response-head failure.
 
 A MySQL mapped column that the emitter cannot bind fails the whole publish with its exact column
-and Arrow type retained beneath the publish context. It is not a per-record rejection. The task
+and Arrow type retained beneath the publish context. It is not a per-record rejection. A mapping
+one row of which needs more placeholders than one statement binds fails the write as
+`Misconfigured`, with the mapped column count as a typed cause beneath it, since no insert can
+carry the row. The task
 that keeps a MySQL pool at `POOL SIZE MIN` reports a pass that ends below it as
 `PoolMinimumError::NotRestored`, naming the minimum, above the failed checkout's `CheckOut` and the
 driver's error, before its next pass retries; a later writer's failure remains a separate

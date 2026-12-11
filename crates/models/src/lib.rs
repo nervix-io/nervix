@@ -197,11 +197,11 @@ pub use connector::{
     IngestorExecution, IngestorExternalPartitions, IngestorHostPolicy, IngestorInstances,
     IngestorInstancingCapability, IngestorMetadataDeclaration, IngestorMetadataField,
     IngestorMetadataType, IngestorPayloadDeclaration, IngestorPayloadField, IngestorReference,
-    IngestorReferenceKind, IntakeFlush, JSON_TEXT_ELEMENTS, KAFKA_COMMIT_ANSWER_DEADLINE,
-    KafkaConfigEntry, KafkaConsumerGroupName, KafkaEmitter, KafkaEmitterChange, KafkaEmitterEntity,
-    KafkaIngestMode, KafkaIngestor, KafkaIngestorEntity, KafkaOffsetMode, KafkaTopicEmitter,
-    KafkaTopicEmitterChange, KafkaTopicEmitterMode, KafkaTopicIngestor,
-    KafkaTopicIngestorAlteration, KafkaTopicIngestorChange, KafkaTopicName,
+    IngestorReferenceKind, IntakeFlush, JSON_TEXT_ELEMENTS, KAFKA_AUTHENTICATION_REFUSALS,
+    KAFKA_COMMIT_ANSWER_DEADLINE, KafkaConfigEntry, KafkaConsumerGroupName, KafkaEmitter,
+    KafkaEmitterChange, KafkaEmitterEntity, KafkaIngestMode, KafkaIngestor, KafkaIngestorEntity,
+    KafkaOffsetMode, KafkaTopicEmitter, KafkaTopicEmitterChange, KafkaTopicEmitterMode,
+    KafkaTopicIngestor, KafkaTopicIngestorAlteration, KafkaTopicIngestorChange, KafkaTopicName,
     KafkaTopicPublishingMode, LiteralHeaderWrite, LocatorDeclaration, LocatorName,
     LostInFlightAction, LostInFlightDeclaration, LostInFlightRefusal, LostInFlightTransports,
     MONGODB_BSON_OBJECT_TOO_LARGE_CODE, MONGODB_ERROR_CODES, MONGODB_MAX_DOCUMENT_BYTES,
@@ -494,9 +494,10 @@ pub use state_branch_selection::{
     ResolvedStateBranchSelection, StateBranchField, StateBranchSelection, StateBranchSelectionError,
 };
 pub use state_inspection::{
-    PartitionTransitionTotals, ProcessorStateSection, StateInspectionBranchSelection,
-    StateInspectionCounts, StateInspectionEntity, StateInspectionOrigin, StateInspectionPosition,
-    StateInspectionRejection, StateInspectionStage, UnitPartitionCounts,
+    PartitionTransitionTotals, ProcessorStateSection, ResidentStateMemory,
+    StateInspectionBranchSelection, StateInspectionCounts, StateInspectionEntity,
+    StateInspectionOrigin, StateInspectionPosition, StateInspectionRejection, StateInspectionStage,
+    UnitPartitionCounts,
 };
 pub use state_inspection_catalog::{StateInspectionFingerprints, StateInspectionKeyCatalog};
 pub use state_inspection_settings::{

@@ -220,7 +220,7 @@ Feature: ClickHouse name resolution
       """
     Then within "30s" DESCRIBE EMITTER "to_clickhouse" on the leader node contains
       """
-      ClickHouse insert request failed: resolving 'clickhouse.nervix.test' failed
+      CLICKHOUSE insert request failed: resolving 'clickhouse.nervix.test' failed
       """
     And within "2s" Kafka consumer group "clickhouse_dns_group_{{test_id}}" next offset for topic "clickhouse_dns_in_{{test_id}}" partition 0 is "below 2"
     When the cluster is restarted

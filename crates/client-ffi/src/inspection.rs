@@ -73,6 +73,29 @@ pub unsafe extern "C" fn nx_inspection_counts(
 }
 
 /// # Safety
+/// `inspection` is live; non-null outputs are writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nx_inspection_state_memory(
+    inspection: *const Inspection,
+    private_bytes: *mut u64,
+    shared_input_bytes: *mut u64,
+) -> bool {
+    // SAFETY: the caller guarantees a live handle.
+    let Some(memory) = (unsafe { abi::accessor(inspection) })
+        .counts()
+        .and_then(|counts| counts.resident_memory)
+    else {
+        return false;
+    };
+    // SAFETY: the caller guarantees writable non-null out-parameters.
+    unsafe {
+        abi::write(private_bytes, memory.private_bytes);
+        abi::write(shared_input_bytes, memory.shared_input_bytes);
+    }
+    true
+}
+
+/// # Safety
 /// `inspection` is live; `out` is writable. The returned schema is independently owned.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nx_inspection_schema(
