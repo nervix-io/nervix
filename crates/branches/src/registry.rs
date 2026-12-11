@@ -364,31 +364,33 @@ where
 
     /// Removes the `count` least recently active branches that `selects` names, least recently
     /// active first, or every branch it names when it names fewer. Branches it does not name keep
-    /// their place and their order.
+    /// their place and their order. The scan walks from the least recently active branch and stops
+    /// at the `count`-th branch `selects` names, so it visits each branch at most once and only
+    /// those older than the last one it removes.
     pub fn evict_lru_matching(
         &mut self,
         count: usize,
         mut selects: impl FnMut(&K) -> bool,
     ) -> Vec<(K, Arc<V>)> {
-        let mut positions = Vec::with_capacity(count);
-        for (position, key) in self.entries.keys().enumerate() {
-            if positions.len() == count {
+        let mut evicted = Vec::with_capacity(count);
+        let mut position = 0usize;
+        while evicted.len() < count {
+            let Some((key, _)) = self.entries.get_index(position) else {
                 break;
+            };
+            if !selects(key) {
+                position = position.checked_add(1).verified(
+                    "the scan stops at the last entry, whose position is below usize::MAX",
+                );
+                continue;
             }
-            if selects(key) {
-                positions.push(position);
-            }
-        }
-        let mut evicted = Vec::with_capacity(positions.len());
-        // Removing the later positions first keeps the earlier ones where the scan found them.
-        for position in positions.into_iter().rev() {
+            // The next entry moves into this position, so the scan stays where it is.
             let (key, entry) = self
                 .entries
                 .shift_remove_index(position)
-                .verified("the scan above found this position in this same map");
+                .verified("the entry at this position was read just above");
             evicted.push((key, entry.state));
         }
-        evicted.reverse();
         if !evicted.is_empty() {
             self.bump_version();
         }

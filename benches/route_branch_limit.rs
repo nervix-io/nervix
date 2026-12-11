@@ -26,11 +26,13 @@ fn route_branch_limit_benches(criterion: &mut Criterion) {
         let mut group = criterion.benchmark_group(format!("route_branch_limit/{load_name}"));
         for partitions in PARTITIONS {
             for live in LIVE_KEYS {
-                // Only several partitions, each holding a share of at least one branch, put other
-                // partitions' branches ahead of the new key's partition.
-                if load == RouteLimitLoad::BehindOtherPartitions
-                    && (partitions == 1 || live < usize::from(partitions))
-                {
+                // A maximum below the partition count is refused for a declared count, so every
+                // measured route holds at least one branch per partition.
+                if live < usize::from(partitions) {
+                    continue;
+                }
+                // Only several partitions put other partitions' branches ahead of the new key's.
+                if load == RouteLimitLoad::BehindOtherPartitions && partitions == 1 {
                     continue;
                 }
                 for (path, path_name) in [

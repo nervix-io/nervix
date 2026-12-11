@@ -161,4 +161,37 @@ fn a_route_without_a_limit_and_a_key_without_a_partition_count_nothing() {
     shares.release(&None);
     assert!(shares.excesses().is_empty());
     assert_eq!(shares.excess_of(&None), None);
+
+    // A key the route never counted leaves no count behind and takes none from another key.
+    shares.hold(&tenant("acme"));
+    shares.release(&tenant("eta"));
+    assert_eq!(shares.held_in(Unit::partition(0)), 0);
+    assert_eq!(shares.held_in(Unit::partition(1)), 1);
+}
+
+#[test]
+fn a_layout_awaiting_its_topology_or_a_unit_no_count_schedules_holds_no_share() {
+    let maximum = NonZeroU64::new(4).assured("a positive test maximum");
+    // While an inherited topology is awaited no key has a partition, so the route counts nothing.
+    let awaiting = RelayPartitioning::of_layout(None);
+    assert_eq!(awaiting, RelayPartitioning::AwaitingTopology);
+    assert_eq!(awaiting.branch_share(maximum, Unit::SINGLE), None);
+    let mut shares = RouteBranchShares::new(Some(RouteBranchLimit::new(maximum, awaiting)));
+    shares.hold(&tenant("eta"));
+    assert_eq!(shares.excess_of(&tenant("eta")), None);
+    assert!(shares.excesses().is_empty());
+
+    // A unit neither the current nor a previous count schedules holds no share.
+    assert_eq!(
+        direct(2).unit_branch_share(None, maximum, Unit::partition(3)),
+        None
+    );
+    assert_eq!(
+        direct(4).unit_branch_share(Some(direct(2)), maximum, Unit::partition(3)),
+        NonZeroUsize::new(1)
+    );
+    assert_eq!(
+        direct(2).unit_branch_share(Some(direct(4)), maximum, Unit::partition(3)),
+        NonZeroUsize::new(1)
+    );
 }

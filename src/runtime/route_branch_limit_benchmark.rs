@@ -200,7 +200,9 @@ impl RouteBranchCreationBenchmark {
             RouteLimitLoad::BelowTheLimit => {
                 // The new branch leaves again, so every run meets the same population.
                 self.registry.remove(&key);
-                self.shares.release(&key);
+                if self.path == RouteLimitPath::PartitionLocal {
+                    self.shares.release(&key);
+                }
                 self.absent.push_back(key);
             }
         }
@@ -213,7 +215,11 @@ impl RouteBranchCreationBenchmark {
             .assured("a benchmark creates fewer branches than an i64 counts");
         self.registry
             .insert_changed(key.clone(), Timestamp::from_unix_nanos(self.now), ());
-        self.shares.hold(&key);
+        // Only the partition-local path counts branches by partition; the registry-wide path does
+        // exactly what routes did before partitions shared the maximum.
+        if self.path == RouteLimitPath::PartitionLocal {
+            self.shares.hold(&key);
+        }
     }
 
     fn evict_partition_local(&mut self, key: &Option<BranchKey>) -> Vec<Option<BranchKey>> {
