@@ -12,8 +12,8 @@
 
 use error_stack::Report;
 use nervix_models::{
-    AttributedGateBoundary, AttributedImpactNode, CanonicalImpactSet, CommandExecutionReference,
-    ConcreteBranchCoverage, DomainName, DomainStatus, ImpactAttribution, ImpactEffects,
+    AttributedGateBoundary, AttributedImpactNode, BranchCoverage, CanonicalImpactSet,
+    CommandExecutionReference, DomainName, DomainStatus, ImpactAttribution, ImpactEffects,
     ImpactGateBoundary, ImpactNodeCoverage, ModelIndex, ModelKind, NodeRef, NodeUnitRef,
     OperationImpactReason, PauseRequirement, QuiesceSubgraph, ResetWasmState,
     ResolvedParametrization, ScheduledDomain, StatePurge, StateResetImpact, TransactionOperation,
@@ -129,29 +129,30 @@ impl Registry {
                 processor: reset.processor.clone(),
             }));
         }
-        let coverage = match (parametrization, scope) {
-            (ResolvedParametrization::Unparametrized, WasmStateResetScope::Unparametrized) => {
-                ConcreteBranchCoverage::Unparametrized
-            }
-            (
-                ResolvedParametrization::Parametrized { parametrizer, .. },
-                WasmStateResetScope::AllBranches,
-            ) => ConcreteBranchCoverage::AllOfParametrizer {
-                parametrizer: parametrizer.clone(),
-            },
-            (
-                ResolvedParametrization::Parametrized { parametrizer, .. },
-                WasmStateResetScope::Branch(fingerprint),
-            ) => ConcreteBranchCoverage::selected(parametrizer.clone(), [fingerprint]).map_err(
-                |error| Report::new(TransactionPlanningError::InvalidImpactReport { error }),
-            )?,
-            _ => {
-                return Err(Report::new(TransactionPlanningError::ResetInvalidScope {
-                    processor: reset.processor.clone(),
-                    error: Report::new(nervix_models::StateBranchSelectionError::InvalidScope),
-                }));
-            }
-        };
+        let coverage =
+            match (parametrization, scope) {
+                (ResolvedParametrization::Unparametrized, WasmStateResetScope::Unparametrized) => {
+                    BranchCoverage::Unparametrized
+                }
+                (
+                    ResolvedParametrization::Parametrized { parametrizer, .. },
+                    WasmStateResetScope::AllBranches,
+                ) => BranchCoverage::AllOfParametrizer {
+                    parametrizer: parametrizer.clone(),
+                },
+                (
+                    ResolvedParametrization::Parametrized { parametrizer, .. },
+                    WasmStateResetScope::Branch(fingerprint),
+                ) => BranchCoverage::selected(parametrizer.clone(), [fingerprint]).map_err(
+                    |error| Report::new(TransactionPlanningError::InvalidImpactReport { error }),
+                )?,
+                _ => {
+                    return Err(Report::new(TransactionPlanningError::ResetInvalidScope {
+                        processor: reset.processor.clone(),
+                        error: Report::new(nervix_models::StateBranchSelectionError::InvalidScope),
+                    }));
+                }
+            };
         let covered = ImpactNodeCoverage::execution(entity.clone(), coverage.clone());
         let gate_boundaries = relays.into_iter().map(|relay| AttributedGateBoundary {
             boundary: ImpactGateBoundary {

@@ -93,7 +93,7 @@ that fills one cannot take what another class needs.
 | `management` | `--execution-management-memory-bytes` | 1/128 | 272 KiB | 8 MiB | Management messages, licensing exchanges and small storage jobs |
 | `commands` | `--execution-commands-memory-bytes` | 1/32 | 24 MiB | 24 MiB | Consensus commands and replication batches |
 | `relay` | `--execution-relay-memory-bytes` | 1/16 | | 192 MiB | Relay batches being encoded, decoded and delivered |
-| `state_read` | `--execution-state-read-memory-bytes` | The relay pool | | The relay pool | Decoded materialized snapshots, windows that reopen, and what a state read keeps between pages |
+| `state_read` | `--execution-state-read-memory-bytes` | The relay pool | | The relay pool | Decoded materialized snapshots, windows that reopen, what a state read keeps between pages, and the linear memory and table of every live WASM guest |
 | `state_read_cache` | `--execution-state-read-cache-memory-bytes` | The relay pool | | The relay pool | Retained materialized source views |
 | `bulk` | `--execution-bulk-memory-bytes` | 1/32 | 32 MiB | 32 MiB | Whole transfers and large reads, such as resource archives and snapshots |
 | `bulk_window` | `--execution-bulk-window-memory-bytes` | 1/64 | 16 MiB | 16 MiB | The receive window of every open bulk stream |
@@ -110,6 +110,11 @@ its aggregates read. Windows and partitions that reopen together take turns, so 
 more than one of them at a time.
 [Bounded Execution And Transient Memory](capacity-planning.md#bounded-execution-and-transient-memory)
 explains what each class admits.
+
+On a node that runs WASM processors, the `state_read` pool also holds the linear memory and table of
+every guest the node's branches keep live at once, for as long as each lives. Size it for them beside
+the reads: a guest that finds no room waits and holds its branch's input back, and a guest larger
+than the whole pool fails. See [Guest Memory On A Node](wasm-processor-guests.md#guest-memory-on-a-node).
 
 The limits of single operations, the bounds a node accepts from its peers, the client credit and
 the memory-pressure watermarks follow from the same memory:

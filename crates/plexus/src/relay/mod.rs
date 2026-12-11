@@ -228,7 +228,8 @@ mod tests {
         assert_eq!(
             parsed.parametrization,
             RelayParametrization::parametrized_by(
-                nervix_models::ParametrizerName::parse("by_tenant").expect("valid branch name"),
+                nervix_models::ParametrizerName::parse("by_tenant")
+                    .expect("valid parametrizer name"),
             )
         );
     }
@@ -237,7 +238,7 @@ mod tests {
     fn rejects_bare_by_stream() {
         let error =
             parse_create_stream("CREATE RELAY notifications SCHEMA event_schema BY tenant_branch;")
-                .expect_err("bare BY is not a relay branch mode");
+                .expect_err("bare BY is not a relay parametrization clause");
 
         let ParseFromSourceError::Parse { diagnostics, .. } = error.current_context() else {
             panic!("expected parse error");
@@ -301,7 +302,7 @@ mod tests {
                 AlterRelayOperation::SetParametrization {
                     parametrization: RelayParametrization::parametrized_by(
                         nervix_models::ParametrizerName::try_from("by_tenant")
-                            .expect("valid branch name"),
+                            .expect("valid parametrizer name"),
                     ),
                 },
                 AlterRelayOperation::SetParametrization {

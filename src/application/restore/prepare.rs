@@ -703,8 +703,8 @@ impl SessionServiceImpl {
                     let Some(PlacedNode { node, placement }) = scheduled.node(&reference) else {
                         continue;
                     };
-                    // A relay a branch's partitions divide restores its rows regrouped by unit,
-                    // which validation of the regrouped conversion covers.
+                    // A relay a parametrizer's partitions divide restores its rows regrouped by
+                    // unit, which validation of the regrouped conversion covers.
                     if node.schema_fingerprint != descriptor.schema
                         || placement.unit(descriptor.unit).is_none()
                         || node.partition_parametrizer().is_some()
@@ -743,8 +743,8 @@ impl SessionServiceImpl {
 
 impl SessionServiceImpl {
     /// Validates the same bounded conversion installation runs for every unit of each materialized
-    /// relay a branch's partitions divide: the rows of every archived unit regrouped by the unit
-    /// the restored count places each key in. Their temporary files drop here; no checkpoint
+    /// relay a parametrizer's partitions divide: the rows of every archived unit regrouped by the
+    /// unit the restored count places each key in. Their temporary files drop here; no checkpoint
     /// namespace is published.
     async fn validate_regrouped_materialized(
         &self,
@@ -840,8 +840,8 @@ impl SessionServiceImpl {
                     let Some(PlacedNode { node, placement }) = placed else {
                         continue;
                     };
-                    // A branch's partitions place an archived key in the unit the restored count
-                    // gives it, whichever unit archived it.
+                    // A parametrizer's partitions place an archived key in the unit the restored
+                    // count gives it, whichever unit archived it.
                     if node.schema_fingerprint != descriptor.schema
                         || (placement.unit(descriptor.unit).is_none()
                             && node.partition_parametrizer().is_none())

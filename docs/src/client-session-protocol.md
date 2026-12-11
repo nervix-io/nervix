@@ -608,25 +608,24 @@ target needs a domain; a parametrized-relay target also needs the selected param
 relays with exactly that parametrizer. Ingestor error relays use the unparametrized target. A
 branch-field target takes a domain and parametrizer reference. Ingestor decoded and output fields use the existing
 codec-field and relay-field targets. A junction, deduplicator, reorderer, or reingestor asks for
-another input relay with a domain and the first relay reference; candidates have that relay's exact named schema and branch.
-The same dependencies with the output-relay target select the input branch, and with the
-materialized-relay target select only relays with materialized state in that branch. A generator
+another input relay with a domain and the first relay reference; candidates have that relay's exact named schema and parametrization.
+The same dependencies with the output-relay target select the input parametrization, and with the
+materialized-relay target select only relays with materialized state under that parametrization. A generator
 reads no input, so its materialized relay uses the generator-materialized-relay target: with a
-domain alone it offers unparametrized relays with materialized state, and with a domain and a branch
-reference the relays with materialized state parametrized by exactly that branch. A placement form
-asks the placement-member target with a domain for each `FROM` and `TO` member; it offers the
-placement-eligible runtime nodes, with the attached transaction prefix applied, and its page digest
-includes each candidate's definition. Route
-construction of an unparametrized or named branch uses the ingestor relay targets, while branch keys
-and record fields use the branch-field and relay-field targets. These processor targets resolve
-against the attached transaction prefix, and their page digests include the selected input
-definition. The typed target and dependencies remain part of the cursor identity. A
-completed-version value
-is either an explicit number or `LATEST`, not a label to parse. Resource catalogs include resources
-staged earlier in the attached transaction, while version choices include completed uploads only.
-The cursor binds the selected candidate set and its definitions; a changed context returns
-`StaleContext` instead of continuing an earlier page. [Sessions](./sessions.md#structured-choices)
-owns the complete lookup contract and the server's transaction-aware resolution.
+domain alone it offers unparametrized relays with materialized state, and with a domain and a
+parametrizer reference the relays with materialized state parametrized by exactly that parametrizer.
+A placement form asks the placement-member target with a domain for each `FROM` and `TO` member; it
+offers the placement-eligible runtime nodes, with the attached transaction prefix applied, and its
+page digest includes each candidate's definition. Route construction of an unparametrized or named
+branch uses the ingestor relay targets, while branch keys and record fields use the branch-field and
+relay-field targets. These processor targets resolve against the attached transaction prefix, and
+their page digests include the selected input definition. The typed target and dependencies remain
+part of the cursor identity. A completed-version value is either an explicit number or `LATEST`, not
+a label to parse. Resource catalogs include resources staged earlier in the attached transaction,
+while version choices include completed uploads only. The cursor binds the selected candidate set
+and its definitions; a changed context returns `StaleContext` instead of continuing an earlier page.
+[Sessions](./sessions.md#structured-choices) owns the complete lookup contract and the server's
+transaction-aware resolution.
 
 Emitter controls ask entity-specific reference questions using the clients their vocabulary
 declarations admit; a client consumer selects its schema, and the Iceberg catalog question reads
@@ -634,10 +633,11 @@ the declared catalog-client option. Encoding-codec questions require a domain an
 that encode; their schema may differ from the input schema because construction builds the
 output. Additional-input questions carry the first input relay and require its exact payload
 schema. Unlike ordinary processor inputs, emitter
-inputs may have different branches. Materialized-state and error-relay questions therefore carry
-every selected input and require a candidate's branch to match all of them. Output schema fields
-are selected with a domain and schema reference. These lookups retain the same transaction-prefix,
-paging, definition-digest and stale-context guarantees as the existing structured controls.
+inputs may have different parametrizations. Materialized-state and error-relay questions therefore
+carry every selected input and require a candidate's branch to match all of them. Output schema
+fields are selected with a domain and schema reference. These lookups retain the same
+transaction-prefix, paging, definition-digest and stale-context guarantees as the existing
+structured controls.
 
 ```mermaid
 flowchart LR
@@ -1622,7 +1622,7 @@ of queued subscription frames, it can reach the client after the new generation'
 The server ends a generation with `SubscriptionEnded`, its last frame, in two cases. `RelayChanged`
 means the relay was redefined, so the schema the subscription announced no longer describes its
 rows: a payload field's name, position, type, nullability, or sensitivity changed, the relay became
-parametrized or unparametrized, or its branch or branch key schema changed. `RelayRemoved` means the relay,
+parametrized or unparametrized, or its parametrizer or branch key schema changed. `RelayRemoved` means the relay,
 or its domain, no longer exists. The relay fan-out ends every subscriber before a batch of another
 definition can reach it, so no row of a redefined relay is ever read against the earlier schema.
 Stopping and starting the domain, a rebuild that keeps the definition, a capacity or

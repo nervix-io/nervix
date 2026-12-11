@@ -191,6 +191,15 @@ binaries and Sonic bundle from the shared `builder` stage using `COPY --link`, s
 layers are shared across the images. Each target has its own runtime base and ONNX Runtime
 installation stage. The CPU stage reads the vendored archive for its target architecture.
 
+Every image-building run of CI's Docker Build workflow builds the CPU image for amd64 and arm64.
+The amd64 job then builds the CUDA image and the chaos client image from the same `builder` stage,
+so they add only their own layers. A run from this repository pushes all four to
+`ghcr.io/nervix-io/nervix`, tagged with the run's build ID: `<build>-al2023-amd64`,
+`<build>-al2023-arm64`, `<build>-cuda` and `<build>-chaos-client-amd64`. The CUDA image is amd64
+only, so its tag names no architecture. A pull request from a fork builds the images without
+pushing them and skips the chaos client image. Only the CPU images enter the multi-architecture
+`al2023-latest` manifest.
+
 The local chaos recipes compile in the same `builder` stage, never on the host, whose C library an
 Amazon Linux 2023 image does not have: Ubuntu 24.04 and Debian 13 hosts produce binaries that need
 glibc 2.39, and Amazon Linux 2023 has 2.34. Its `NERVIX_LOCAL_BUILD` argument selects what they

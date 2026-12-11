@@ -607,7 +607,7 @@ Feature: Work no caller waits on waits for the capacity it needs
       | 1            |
       | 3            |
 
-  # Growing the branch moves beta from partition 1 to partition 5. The first record that reaches
+  # Growing the parametrizer moves beta from partition 1 to partition 5. The first record that reaches
   # partition 5 claims beta, and once beta's holder has released its window, the claiming unit
   # reopens that window in its node's Bulk memory. With no room left there, the reopen waits
   # for room instead of being refused and the claim tried again, while the unit keeps beta's

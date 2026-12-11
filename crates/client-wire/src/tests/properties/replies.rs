@@ -217,10 +217,10 @@ impl WireValues<'_> {
         )));
         for parametrized in [false, true] {
             let fields = self.arbitrary.schema_fields(0);
-            let branch = if parametrized {
+            let parametrization = if parametrized {
                 Some(
                     RowParametrization::new(self.arbitrary.name(), self.arbitrary.schema_fields(1))
-                        .assured("a nonempty branch"),
+                        .assured("a nonempty parametrization"),
                 )
             } else {
                 None
@@ -231,7 +231,10 @@ impl WireValues<'_> {
                     domain: self.arbitrary.name(),
                     relay: self.arbitrary.name(),
                     subscription_type: SubscriptionType::Row,
-                    schema: RowSchema { fields, branch },
+                    schema: RowSchema {
+                        fields,
+                        parametrization,
+                    },
                 })),
                 message: self.arbitrary.string(),
                 diagnostics: self.diagnostics(),

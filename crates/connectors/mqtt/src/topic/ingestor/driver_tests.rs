@@ -467,6 +467,10 @@ impl ConnectionEvents for OverflowEventLoop {
 #[nervix_primitives::test(start_paused = true)]
 async fn qos_zero_overflow_keeps_polling_and_preserves_acknowledged_publishes() {
     let overflow = ReadAheadOverflowFixture::new();
+    let host = nervix_connector_fake::FakeIngestorHost::on(Default::default()).host();
+    let executor = host.executor();
+    let mut reports = overflow.report();
+    reports.memory = host.held_buffer_line();
     let (packets, incoming) = mpsc::unbounded_channel();
     let (requests, queued) = mpsc::channel(65);
     let (pinged, mut pings) = mpsc::channel(1);
@@ -484,7 +488,7 @@ async fn qos_zero_overflow_keeps_polling_and_preserves_acknowledged_publishes() 
         },
         Some(Duration::from_secs(10)),
         default_admission(),
-        overflow.report(),
+        reports,
         super::SubscriptionGrant::Held,
     );
     let mut first = Publish::new("events", QoS::AtLeastOnce, vec![1], None);
@@ -525,6 +529,7 @@ async fn qos_zero_overflow_keeps_polling_and_preserves_acknowledged_publishes() 
         64,
         "every overflow is counted while the host still waits"
     );
+    assert_eq!(executor.held_memory().report().total_bytes, 65 * 7);
     connection
         .acknowledge(&[MqttTopicIngestorPosition { publish: first }])
         .await
@@ -559,6 +564,7 @@ async fn qos_zero_overflow_keeps_polling_and_preserves_acknowledged_publishes() 
         .assured("QoS 0 admission resumes after draining");
     assert!(matches!(next, super::PublishReadOutcome::Message(publish) if *publish == resumed));
     assert_eq!(overflow.dropped(), 64);
+    assert_eq!(executor.held_memory().report().total_bytes, 0);
 }
 
 #[nervix_primitives::test(start_paused = true)]

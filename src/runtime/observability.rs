@@ -189,7 +189,7 @@ impl Runtime {
     ) {
         if let Some(parametrizer) = parametrizer {
             let dispatcher = self.inner.remote_dispatcher.load();
-            self.inner.metrics.register_branch(
+            self.inner.metrics.register_parametrizer(
                 domain,
                 parametrizer,
                 dispatcher.as_deref().map(RemoteDispatcher::local_node_id),

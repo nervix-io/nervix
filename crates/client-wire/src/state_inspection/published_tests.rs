@@ -77,7 +77,7 @@ fn published_section(
         name: kind.as_ref().to_string(),
         schema: RowSchema {
             fields,
-            branch: None,
+            parametrization: None,
         },
         frames: vec![encoder.finish(&limits).assured("accepted rows finish")],
         omitted_rows: 0,
@@ -204,7 +204,7 @@ pub(crate) fn inference_sections(value: u64, bits: [u32; 2], sensitive: bool) ->
     ] {
         let schema = RowSchema {
             fields: section.inferencer_fields(sensitive),
-            branch: None,
+            parametrization: None,
         };
         let frame = encoder.finish(&limits).assured("accepted section finishes");
         frame

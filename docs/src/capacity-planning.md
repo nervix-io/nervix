@@ -26,8 +26,10 @@ One live branch can hold the following at each graph node that belongs to the br
 - deduplication entries retained within `MAX TIME`;
 - open window state retained by `WIDTH` and advanced by `STEP`;
 - reorderer and correlator buffers retained within `MAX TIME`;
-- for WASM processors, an isolated store, the guest linear-memory pages dirtied by that branch and
-  one pointer per slot of its table, bounded by `MAX MEMORY` and `MAX TABLE ELEMENTS`;
+- for WASM processors, an isolated store, the guest's linear memory and one pointer per slot of its
+  table, bounded by `MAX MEMORY` and `MAX TABLE ELEMENTS` and charged to the node's `state_read`
+  pool for as long as the branch's guest lives
+  ([Guest Memory On A Node](wasm-processor-guests.md#guest-memory-on-a-node));
 - for inferencers, the branch's own ONNX session: the model's weights and the graph ONNX Runtime
   optimized from them, loaded on the branch's first admitted batch and held until the branch ends.
   An inferencer declared `WORKING MEMORY RETAINED` also keeps, per branch, up to the largest
@@ -156,8 +158,8 @@ sender so refused, and a sender whose own budget has no room to store the acknow
 rows it sends, hold their delivery back and wait as well; see
 [Held Deliveries](./interconnect.md#held-deliveries). The derived ceilings follow node memory; explicit settings retain the operator's exact bounds.
 Decoded materialized snapshots and the windows a node reopens use the independent `state_read` pool,
-which [holds at least the largest of them](sizing.md#what-memory-sizes); optional source retention
-uses `state_read_cache`. Each defaults to the relay pool's capacity and has its own override. Retaining a complete generation
+which [holds at least the largest of them](sizing.md#what-memory-sizes), and so does the memory of
+every live WASM guest; optional source retention uses `state_read_cache`. Each defaults to the relay pool's capacity and has its own override. Retaining a complete generation
 transfers its admission to the cache before returning its active-read charges. A full cache
 leaves the current read uncached, without waiting for retention space. Both active and retained
 views leave live relay capacity available for evaluation, encoding and dispatch, and both pools
@@ -262,7 +264,7 @@ The claim does not itself resize executor pools or memory budgets.
   branches per partition. Four partitions at 500 branches each can hold 2000 live branches;
   they start empty. Use the declared maximum to plan placement and the live branch metric to see
   how much of that population is present.
-- Branch `PARTITIONS <n>` trades relay-owner throughput against per-partition overhead. Each
+- Parametrizer `PARTITIONS <n>` trades relay-owner throughput against per-partition overhead. Each
   partition of a relay has its own owner, buffer, dispatch slots and metric series, and the
   scheduler spreads the partitions over the cluster, so a relay's records stop funnelling through
   one node. Every node keeps routing state for each partition of a relay it produces into or
@@ -320,11 +322,14 @@ The claim does not itself resize executor pools or memory budgets.
   apply per consumer, producer, connection or stream, so a node's worst case multiplies the bound by
   how many of them it runs. For example, each Kafka consumer reads ahead up to its client's
   `queued.max.messages.kbytes` (65,536 units of 1,000 bytes by default, about 62.5 MiB) and each
-  producer queues up to `queue.buffering.max.kbytes` (1,048,576 KiB by default, 1 GiB). Each HTTP/2 connection admits up to
-  `http2_connection_window_bytes` of response data (5 MiB by default), and each of its streams up to
-  `http2_stream_window_bytes` (2 MiB). A TCP or TLS Syslog listener holds at most
-  `max_connections` connections of two `max_message_size` frames each. Lower these keys on a node
-  that runs many such entities.
+  producer queues up to `queue.buffering.max.kbytes` (1,048,576 KiB by default, 1 GiB). Each HTTP/2
+  connection admits up to `http2_connection_window_bytes` of response data (5 MiB by default), and
+  each of its streams up to `http2_stream_window_bytes` (2 MiB). Lower these keys on a node that
+  runs many such entities.
+- Size a TCP or TLS Syslog listener's contribution to `ingest` using `max_connections` and
+  `max_message_size` in the client's `INGESTOR` block. Each held connection can have an assembly
+  buffer and a completed frame, and the listener can hold more completed frames in its shared
+  intake queue.
 
 See the existing [FLUSH tuning guidance](plexus-overview.md) instead of treating example values as
 defaults.
@@ -335,8 +340,11 @@ defaults.
   number the node's memory limit will apply to. `nervix_held_memory_by_holder_bytes` breaks it down
   by kind of holder, so a sustained `relays` or `waiting_for_room` line shows where data piles up.
   The lines overlap where holders share a batch and need not add up to the total.
+  The `ingest` figure includes owned Syslog frame storage, whole HTTP and Prometheus response
+  bodies and Redis and MQTT read-ahead. The `emitters` figure includes OTLP export request
+  storage.
   `DESCRIBE CLUSTER` and `SHOW NODES` show the same figures for every live node, each read when the
-  command asks that node.
+  command asks that node. See [Bounds and deadlines](connector-contract.md#bounds-and-deadlines).
 - `nervix_jemalloc_allocated_bytes`, `nervix_jemalloc_active_bytes`, and
   `nervix_jemalloc_resident_bytes` show process-memory pressure from every workload on the node
   except ONNX Runtime, which allocates its sessions' models and working memory through the C

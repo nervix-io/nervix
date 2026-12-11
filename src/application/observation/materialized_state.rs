@@ -466,7 +466,7 @@ impl SessionServiceImpl {
                 }
             },
         };
-        let branch = match parametrization {
+        let row_parametrization = match parametrization {
             ResolvedParametrization::Unparametrized => None,
             ResolvedParametrization::Parametrized {
                 parametrizer,
@@ -522,8 +522,9 @@ impl SessionServiceImpl {
         }) {
             return Err(StateInspectionRejection::StaleContinuation);
         }
-        let moving_partitions = if let Some(branch) = relay.placed.node.partition_parametrizer()
-            && let Some(epoch) = domain_schedule.schedule.partition_epochs.get(branch)
+        let moving_partitions = if let Some(parametrizer) =
+            relay.placed.node.partition_parametrizer()
+            && let Some(epoch) = domain_schedule.schedule.partition_epochs.get(parametrizer)
             && epoch.transition.is_some()
         {
             Some(epoch.partitions)
@@ -537,7 +538,7 @@ impl SessionServiceImpl {
             control_revision: state.revision,
             schema: RowSchema {
                 fields: schema.fields.clone(),
-                branch,
+                parametrization: row_parametrization,
             },
             selection,
             rows,
@@ -1247,20 +1248,20 @@ fn encode_records(
             .map_err(|error| inspection_refusal(error, StateInspectionRejection::Deadline))?;
         let columns = ArrowRowBatch::new(payload_schema, record.row.batch().batch())
             .map_err(|error| inspection_refusal(error, StateInspectionRejection::NotReady))?;
-        let mut encoder = match (&payload_schema.branch, &record.branch) {
+        let mut encoder = match (&payload_schema.parametrization, &record.branch) {
             (None, None) => StateRowsEncoder::unparametrized(limits),
-            (Some(branch), Some(key)) => {
-                key.conform_to(branch.fields()).map_err(|error| {
+            (Some(parametrization), Some(key)) => {
+                key.conform_to(parametrization.fields()).map_err(|error| {
                     inspection_refusal(error, StateInspectionRejection::NotReady)
                 })?;
                 StateRowsEncoder::parametrized(limits, |writer| {
-                    for field in branch.fields() {
+                    for field in parametrization.fields() {
                         if field.sensitive {
                             writer.push_redacted()?;
                         } else {
                             let value = key
                                 .field_value(field.name.as_str())
-                                .verified("the branch conforms to its declared fields");
+                                .verified("the branch key conforms to its declared fields");
                             write_runtime_value(value, writer)?;
                         }
                     }

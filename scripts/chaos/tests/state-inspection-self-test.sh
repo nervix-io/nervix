@@ -5,7 +5,9 @@ set -euo pipefail
 # observation normalizer on a page, a typed refusal and a transcript without an answer, and every
 # verdict of verify-inspection-evidence.sh on passing evidence and on each way a report can name
 # the wrong owner, the wrong process or the killed node, describe running state as stored, lose
-# durable state, hold rows its input never carried, or accept a stale continuation.
+# durable state, hold rows its input never carried, or accept a stale continuation. Last, the reads
+# themselves through the production CLI requests, which must take each answer from the CLI's stdout
+# however its stderr interleaves with it.
 
 chaos_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 verifier="${chaos_dir}/verify-inspection-evidence.sh"
@@ -284,5 +286,143 @@ mv "${tmp_dir}/wasm-outage.json" "${evidence}/outage/reads/wasm.json"
 grep -Fq '0 outage reads of wasm' "${tmp_dir}/unusable.out" \
     || fail "the unusable verdict did not name the missing read: $(cat "${tmp_dir}/unusable.out")"
 expect_pass 'the restored passing inspection evidence'
+
+# The reads themselves, through the production CLI requests of run-baseline.sh. Docker carries the
+# CLI's stdout and stderr as two streams and keeps no order between them, so the stand-in for the
+# administration helper writes each answer in pieces, in an order a transcript merging both streams
+# cannot read. The typed answer must come from stdout alone, with stderr kept beside it.
+production_functions() {
+    local name
+    for name in "$@"; do
+        awk -v head="${name}() {" 'index($0, head) == 1 {copy = 1} copy {print} copy && /^}$/ {exit}' \
+            "${chaos_dir}/run-baseline.sh"
+    done
+}
+production_functions helper_request run_cli cli_command domain_cli_command >"${tmp_dir}/requests.sh"
+# shellcheck source=/dev/null
+source "${tmp_dir}/requests.sh"
+for helper in helper_request run_cli cli_command domain_cli_command; do
+    declare -F "${helper}" >/dev/null || fail "run-baseline.sh no longer defines ${helper}"
+done
+script_dir="${chaos_dir}"
+# shellcheck source=../state-inspection.sh
+source "${chaos_dir}/state-inspection.sh"
+artifact_dir="${tmp_dir}/run"
+mkdir -p "${artifact_dir}"
+cli_host=nervix-2
+CHAOS_PASSWORD=fixture-password
+remaining_seconds() { printf '90\n'; }
+epoch_ms() { printf '1000\n'; }
+# The administration helper records the node and the statement of each request and plays the
+# CLI's output with the function cli_reply names.
+compose() {
+    [[ "$1" == exec && "$4" == admin && "$9" == nervix-cli ]] || return 65
+    printf '%s %s\n' "${11}" "${*: -1}" >>"${tmp_dir}/cli-requests.txt"
+    "${cli_reply}"
+}
+# The typed refusal of FAMILY with REJECTION, as the CLI prints it with FORMAT JSON.
+refusal_document() {
+    jq -n --argjson spec "$(jq -nc --arg family "$1" --arg rejection "$2" '{family: $family, rejection: $rejection}')" \
+        -f "${fixture}"
+}
+# The report the CLI prints on stderr when a command fails, which repeats the answer.
+failure_report() {
+    printf 'Error: transaction inspection failed: %s\n╰╴at crates/nervix-cli/src/main.rs:904:17\n' "$1"
+}
+# A refused read whose report lands inside its document, before the closing brace, as in the run
+# that judged a deadline refusal unreadable.
+reply_report_inside() {
+    local document
+    document="$(refusal_document relay deadline)"
+    printf '%s\n' "${document%$'\n'\}}"
+    failure_report "${document}" >&2
+    printf '}\n'
+    return 1
+}
+# A refused read whose report comes before its document.
+reply_report_first() {
+    local document
+    document="$(refusal_document window owner_unavailable)"
+    failure_report "${document}" >&2
+    printf '%s\n' "${document}"
+    return 1
+}
+capture_dir="${tmp_dir}/capture"
+mkdir -p "${capture_dir}"
+compose_warning='time="2026-12-10T18:00:00Z" level=warning msg="Found orphan containers"'
+# The guest's page with both checkpoints, as JSON Lines records.
+jq -n --argjson spec "$(spec_for wasm milestone node-3 13 '["node-2"]')" -f "${fixture}" \
+    | jq -c -f "${chaos_dir}/tests/wasm-state-record-fixture.jq" >"${capture_dir}/wasm-records.jsonl"
+# A JSON Lines read refused after it wrote its first records. The CLI reports the typed refusal on
+# stderr after them, then the report, and both land inside the unit record.
+reply_wasm_refused_after_records() {
+    local refusal unit
+    refusal="$(jq -nc --argjson spec '{"family":"wasm","rejection":"deadline"}' -f "${fixture}")"
+    unit="$(sed -n 2p "${capture_dir}/wasm-records.jsonl")"
+    sed -n 1p "${capture_dir}/wasm-records.jsonl"
+    printf '%s' "${unit:0:40}"
+    printf '%s\n' "${refusal}" >&2
+    failure_report "${refusal}" >&2
+    printf '%s\n' "${unit:40}"
+    return 1
+}
+# A completed JSON Lines read with a line of Compose's own on stderr inside each branch record.
+reply_wasm_page() {
+    local record
+    while IFS= read -r record; do
+        if [[ "${record}" == '{"type":"branch"'* ]]; then
+            printf '%s' "${record:0:40}"
+            printf '%s\n' "${compose_warning}" >&2
+            printf '%s\n' "${record:40}"
+        else
+            printf '%s\n' "${record}"
+        fi
+    done <"${capture_dir}/wasm-records.jsonl"
+}
+# DESCRIBE CLUSTER with a line of Compose's own on stderr between a node and its incarnation.
+reply_cluster() {
+    printf 'node: node-1 (leader)\n'
+    printf '%s\n' "${compose_warning}" >&2
+    printf '  incarnation: 11\nnode: node-2\n  incarnation: 12\nnode: node-3\n  incarnation: 13\n'
+}
+# Reads FAMILY with cli_reply set to REPLY into the capture directory and requires its observation
+# to match FILTER and its stderr to hold EXPECTED_STDERR.
+expect_read() {
+    local case_name="$1"
+    local family="$2"
+    local reply="$3"
+    local filter="$4"
+    local expected_stderr="$5"
+    local output="${capture_dir}/${reply}"
+    cli_reply="${reply}"
+    (inspection_read "${family}" nervix-1 "${output}" outage) >"${capture_dir}/${reply}.controller.txt" 2>&1 \
+        || fail "${case_name} ended the controller: $(cat "${capture_dir}/${reply}.controller.txt")"
+    jq -e "${filter}" "${output}.json" >/dev/null || fail "${case_name} was misread: $(cat "${output}.json")"
+    grep -Fq -- "${expected_stderr}" "${output}.stderr" \
+        || fail "${case_name} did not keep the CLI's stderr apart: $(cat "${output}.stderr" 2>&1)"
+    if grep -Fq -- "${expected_stderr}" "${output}.txt"; then
+        fail "${case_name} kept the CLI's stderr in its stdout transcript"
+    fi
+}
+expect_read 'a refusal whose report lands inside its document' relay reply_report_inside \
+    '.status == "rejected" and .rejection == "deadline" and .cli_status == 1' 'Error: transaction inspection failed'
+expect_read 'a refusal whose report comes first' window reply_report_first \
+    '.status == "rejected" and .rejection == "owner_unavailable" and .cli_status == 1' 'Error: transaction inspection failed'
+expect_read 'a JSON Lines refusal reported on stderr after its records' wasm reply_wasm_refused_after_records \
+    '.status == "rejected" and .rejection == "deadline" and .cli_status == 1' 'Error: transaction inspection failed'
+expect_read 'a JSON Lines page with Compose output inside its records' wasm reply_wasm_page \
+    '.status == "page" and ([.units[].wasm.checkpoints[].committed_revision] == [5, 6])' 'level=warning'
+grep -Fxq 'http://nervix-1:47391 SHOW RELAY chaos_profiles MATERIALIZED STATE FORMAT JSON;' "${tmp_dir}/cli-requests.txt" \
+    || fail "a read did not reach the selected node with its statement: $(cat "${tmp_dir}/cli-requests.txt")"
+grep -Fxq 'http://nervix-1:47391 SHOW WASM PROCESSOR chaos_counter STATE FORMAT JSONL;' "${tmp_dir}/cli-requests.txt" \
+    || fail "the guest read did not ask for JSON Lines: $(cat "${tmp_dir}/cli-requests.txt")"
+[[ "${cli_host}" == nervix-2 ]] || fail 'a read did not restore the selected CLI host'
+cli_reply=reply_cluster
+inspection_cluster_incarnations nervix-1 "${capture_dir}/cluster" node-1 node-2 node-3 \
+    || fail "DESCRIBE CLUSTER was misread: $(cat "${capture_dir}/cluster.json" 2>&1)"
+jq -e '. == {"node-1": 11, "node-2": 12, "node-3": 13}' "${capture_dir}/cluster.json" >/dev/null \
+    || fail "DESCRIBE CLUSTER did not give every incarnation: $(cat "${capture_dir}/cluster.json")"
+grep -Fq 'level=warning' "${capture_dir}/cluster.stderr" || fail 'DESCRIBE CLUSTER did not keep the CLI stderr apart'
+[[ "${cli_host}" == nervix-2 ]] || fail 'DESCRIBE CLUSTER did not restore the selected CLI host'
 
 printf 'state inspection self-test passed\n'

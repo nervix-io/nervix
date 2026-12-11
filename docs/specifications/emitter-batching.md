@@ -166,10 +166,10 @@ batch: none
 A payload may select rows from successive buffered Arrow carriers released by one emitter flush.
 Each carrier retains its source relay, branch or typed absence, execution time and row
 membership. A relay has one fixed named parametrization, so the source relay and its concrete
-key identify the exact branch, including when another named branch has an equal key. One payload
-never mixes relays or branches. Each carrier's materialized dependencies and construction run in
-its own execution context before packing; packing does not rerun those expressions or substitute
-another carrier's execution time for their error attribution.
+key identify the exact branch, including when a branch of another parametrization has an equal key.
+One payload never mixes relays or branches. Each carrier's materialized dependencies and
+construction run in its own execution context before packing; packing does not rerun those
+expressions or substitute another carrier's execution time for their error attribution.
 
 Within a flush, two records are batch-compatible when every attribute the container
 carries once is equal for both:
@@ -432,7 +432,7 @@ record rather than assumed.
 | Sentry | `ACK` | One envelope with one `event` item, whose event is the single value the codec's batch transformation produced | One Sentry event carrying the members in the field the transformation placed them in, typically `extra` |
 | Syslog | `udp`, `tcp` octet-counting, `tcp` non-transparent, `tls` | One transport frame whose content is the batch payload | One syslog message; with a `SYSLOG` codec its `MSG` is the array of the members' own RFC 5424 messages |
 | OTEL | `LOGS`, `TRACES`, `METRIC`; `grpc` and `http/protobuf` | One OTLP export request with one resource, one scope and the members as log records, spans or data points | One export of the members |
-| ClickHouse | `ACK` | One `INSERT INTO <table> FORMAT JSONEachRow` request whose body holds one JSON object per member | One insert of the members as rows |
+| ClickHouse | `ACK` | One `INSERT INTO <table> (<columns>) FORMAT RowBinaryWithNamesAndTypes` request whose body holds a column header and one binary row per member | One insert of the members as rows |
 | Postgres | `ACK`; `DO UPDATE`, `DO NOTHING`, no conflict policy | One `INSERT ... SELECT ... FROM unnest(...)` statement with one array element per member per mapped column | One insert of the members as rows |
 | MySQL | `ACK`; `DO UPDATE`, `DO NOTHING`, no conflict policy | One multi-row `INSERT ... VALUES (...), (...)` statement | One insert of the members as rows |
 | MongoDB | `ACK`; insert, `DO UPDATE`, `DO NOTHING` | One insert or bulk write carrying one document per member | One write of the members as documents |
@@ -458,7 +458,7 @@ not an array — and Nervix never changes a destination schema to make an array 
 | Sentry | The event JSON the batch transformation produced | The envelope header, the item header and the newline framing Nervix adds | Sentry rejects events above 200 KB compressed or 1 MB decompressed; a Relay deployment may lower it |
 | Syslog | The encoded batch payload written as the frame content | The octet-count prefix or the trailing LF | 65,507 bytes per UDP datagram; an octet count of at most ten digits; non-transparent TCP framing rejects a payload containing LF |
 | OTEL | The encoded protobuf export request, before optional gzip | The gRPC or HTTP request framing and headers | The receiver's request-size limit; the OpenTelemetry Collector's gRPC default is 4 MiB |
-| ClickHouse | The `JSONEachRow` request body, one line and newline per member, before the driver compresses it with LZ4 | The HTTP request line, headers and the statement | No fixed body limit; `max_query_size` bounds the statement, not the streamed data |
+| ClickHouse | The binary body, including the column names and types on each insert and every member's row, before LZ4 compression | The HTTP request line, headers and the statement | No fixed body limit. `max_query_size` bounds the statement. |
 | Postgres | The statement text and every bound array as the extended-query protocol encodes it: a 20-byte array header, then a four-byte length and the value's text for each member | Each parameter's own length word and the protocol messages around them | 1 GB per value, and at most 1,073,741,822 bytes in one protocol message, which no measured write is smaller than |
 | MySQL | The statement text and every bound value as the binary protocol encodes it | The packet headers, and the parameter types and null bitmap of the execute packet | 65,535 placeholders in one prepared statement; the server's configured `max_allowed_packet` limits each packet, but Nervix does not learn it to narrow inserts |
 | MongoDB | The BSON document of every member: an inserted document with the `_id` the driver adds to a document that has none, or an upsert's filter and update documents | The command and operation fields around the documents, the fields the driver adds to every command, and the wire-protocol message header | 16 MiB per document, and the `maxWriteBatchSize` and `maxMessageSizeBytes` the server reports — 100,000 operations and 48 MB today |
@@ -881,7 +881,7 @@ The fixed external contracts in this document were read from their primary sourc
   RabbitMQ [`max_message_size`](https://www.rabbitmq.com/docs/configure), NATS `max_payload`, Redis
   `proto-max-bulk-len`, and the MQTT 5 `Maximum Packet Size` property.
 - Database limits: PostgreSQL's 1 GB per-value limit and 32-bit protocol message length, MySQL's
-  `max_allowed_packet`, ClickHouse's `JSONEachRow` input format and `max_query_size`, and
+  `max_allowed_packet`, ClickHouse's `RowBinaryWithNamesAndTypes` input format and `max_query_size`, and
   MongoDB's 16 MiB document limit with the server-reported `maxWriteBatchSize` and
   `maxMessageSizeBytes`.
 - Format containers: [RFC 8949](https://www.rfc-editor.org/rfc/rfc8949) for definite-length CBOR

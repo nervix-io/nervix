@@ -1,7 +1,7 @@
 //! Resolved parametrization operations.
 //!
 //! Layer: vocabulary.
-//! - **Owns.** Branch identity, key-schema comparison and declared unit accessors.
+//! - **Owns.** Parametrization identity, key-schema comparison and declared unit accessors.
 //! - **Depends on.** Typed parametrizations, schema definitions and vocabulary names.
 //! - **Must not know.** Registry validation, scheduling decisions or runtime tasks.
 
@@ -67,13 +67,13 @@ impl ResolvedParametrization {
         }
     }
 
-    /// Whether `other` names the same branch with the same key schema, whatever partition count
-    /// each places keys by: the keys and their values are the same under either count.
+    /// Whether `other` names the same parametrizer with the same key schema, whatever partition
+    /// count each places keys by: the keys and their values are the same under either count.
     pub fn same_key_as(&self, other: &Self) -> bool {
         self.parametrizer() == other.parametrizer() && self.schema() == other.schema()
     }
 
-    /// The partitions of the branch, when the declaration is parametrized.
+    /// The partitions of the parametrizer, when the declaration is parametrized.
     pub fn partitions(&self) -> Option<ResolvedParametrizerPartitions> {
         match self {
             Self::Unparametrized | Self::AwaitingTopology { .. } => None,
@@ -82,7 +82,7 @@ impl ResolvedParametrization {
     }
 
     /// The units a relay of this declaration is scheduled as: one `Single` unit when it is
-    /// unparametrized or its branch has one partition, and one `Partition` unit per partition
+    /// unparametrized or its parametrizer has one partition, and one `Partition` unit per partition
     /// otherwise.
     pub fn units(&self) -> Vec<Unit> {
         match self {

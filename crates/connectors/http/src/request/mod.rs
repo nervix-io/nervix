@@ -27,9 +27,10 @@
     nervix_lint,
     nervix::host_services(
         dns,
+        executor,
         tls_policy,
         reason = "the HTTP request ingestor dials through its node's resolver under the node's \
-                  outward TLS policy"
+                  outward TLS policy and reports the response allocations it owns"
     )
 )]
 
@@ -46,10 +47,11 @@ use error_stack::{Report, ResultExt as _};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_connector::{
     ArrivingIngestMetadata, ArrivingPollMessage, BackoffHint, ClientConfigError,
-    ClientConfigResult, ConfiguredDeadline, HttpClientConfig, IngestorConnector, IngestorError,
-    IngestorHost, IngestorPoll, IngestorPollAnswer, IngestorPollBody, IngestorPollMessage,
-    IngestorResult, PacedIngestorConnector, RetainedIngestHeaders, RetainedIngestMetadata,
-    RetainedIngestMetadataValue, client_config_value, physical_time::actual_utc_now,
+    ClientConfigResult, ConfiguredDeadline, HeldBytes, HeldLine, HttpClientConfig,
+    IngestorConnector, IngestorError, IngestorHost, IngestorPoll, IngestorPollAnswer,
+    IngestorPollBody, IngestorPollMessage, IngestorResult, PacedIngestorConnector,
+    RetainedIngestHeaders, RetainedIngestMetadata, RetainedIngestMetadataValue,
+    client_config_value, physical_time::actual_utc_now,
 };
 use nervix_dns::{LookupShare, OperationBudget};
 use nervix_models::{
@@ -109,6 +111,7 @@ enum ResponseReading {
 
 pub struct HttpRequestIngestor {
     client: HttpClient,
+    buffer_memory: Option<HeldLine>,
     endpoint: Url,
     method: Method,
     headers: HeaderMap,
@@ -186,6 +189,7 @@ impl IngestorConnector for HttpRequestIngestor {
         .change_context(IngestorError::Open { connector: HTTP })?;
         Ok(Self {
             client,
+            buffer_memory: host.held_buffer_line(),
             endpoint,
             method,
             headers,
@@ -232,9 +236,13 @@ impl PacedIngestorConnector for HttpRequestIngestor {
         let (headers, dropped_header_values) = Self::retained_response_headers(response.headers());
         let status = response.status().as_u16();
         let values = Self::poll_metadata_values(status, scheduled_at);
+        let mut held_body = match self.reading {
+            ResponseReading::Whole { .. } => self.buffer_memory.as_ref().map(|line| line.hold(0)),
+            ResponseReading::Arriving { .. } => None,
+        };
         let answer = match self.reading {
             ResponseReading::Whole { max_body_size } => {
-                let payload = Self::bounded_body(response, max_body_size)
+                let payload = Self::bounded_body(response, max_body_size, held_body.as_mut())
                     .await
                     .change_context(IngestorError::Read { connector: HTTP })?;
                 let metadata = RetainedIngestMetadata::from_values(payload.len(), values);
@@ -395,6 +403,7 @@ impl HttpRequestIngestor {
     async fn bounded_body(
         mut response: reqwest::Response,
         limit: PayloadSizeLimit,
+        mut held_body: Option<&mut HeldBytes>,
     ) -> Result<Vec<u8>, Report<HttpRequestIngestorError>> {
         let limit_bytes = limit.bytes().get();
         if response
@@ -423,6 +432,9 @@ impl HttpRequestIngestor {
                 }));
             }
             body.extend_from_slice(&chunk);
+            if let Some(held) = held_body.as_deref_mut() {
+                held.resize(u64::try_from(body.capacity()).assured("a body allocation fits u64"));
+            }
         }
         Ok(body)
     }
@@ -1117,7 +1129,7 @@ mod tests {
             &b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n"[..],
         ] {
             let response = response_from_wire(wire).await;
-            let error = HttpRequestIngestor::bounded_body(response, limit)
+            let error = HttpRequestIngestor::bounded_body(response, limit, None)
                 .await
                 .expect_err("five bytes exceed the four-byte limit");
             assert!(matches!(
@@ -1127,11 +1139,19 @@ mod tests {
         }
         let response =
             response_from_wire(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nbody").await;
-        assert_eq!(
-            HttpRequestIngestor::bounded_body(response, limit)
-                .await
-                .expect("body at the bound"),
-            b"body"
-        );
+        let host = nervix_connector_fake::FakeIngestorHost::on(Default::default()).host();
+        let executor = host.executor();
+        let line = host
+            .held_buffer_line()
+            .assured("the fixture provides the ingest line");
+        let mut held_body = line.hold(0);
+        let body = HttpRequestIngestor::bounded_body(response, limit, Some(&mut held_body))
+            .await
+            .assured("the body fits the four-byte limit");
+        assert_eq!(body, b"body");
+        let capacity = u64::try_from(body.capacity()).assured("the test body fits u64");
+        assert_eq!(executor.held_memory().report().total_bytes, capacity);
+        drop((body, held_body));
+        assert_eq!(executor.held_memory().report().total_bytes, 0);
     }
 }

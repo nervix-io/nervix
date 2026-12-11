@@ -2,9 +2,9 @@ Feature: Pulsar outcomes
   A Pulsar broker's answer decides what a Pulsar emitter or ingestor does next. Nervix creates no
   topic and no subscription itself: a broker whose namespace creates topics and subscriptions
   creates them when a producer or a consumer first uses them, and one whose namespace creates none
-  answers that they do not exist. The entity then names what is missing as its setup, retries at
-  its RETRY POLICY's maximum, and goes on once an operator creates it. A message the broker
-  refuses for a reason the emitter's outcomes do not name is retried.
+  answers that they do not exist. The entity reports what is missing as misconfigured. It retries
+  from BACKOFF, grows the delay up to MAX, and goes on once an operator creates it. A message the
+  broker refuses for a reason the emitter's outcomes do not name is retried.
 
   # The namespace's policy lets its broker create no topic, so the emitter's producer finds none to
   # register on. The emitter reports the topic it writes to as missing, as its setup, and writes

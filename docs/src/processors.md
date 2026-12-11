@@ -5,7 +5,7 @@
 Processors consume relay records and create one or more route-local outputs. Relay names identify
 graph edges; expressions use language-defined scopes instead of relay-qualified fields.
 
-## Shared input and branch contracts
+## Shared input and parametrization contracts
 
 A CPU semaphore whose permits are all held, or a full memory class, backpressures accepted input.
 The branch keeps its records, acknowledgements and processor state while waiting for a permit or for
@@ -54,6 +54,13 @@ processors, correlators, inferencers and WASM processors have no `ALTER` stateme
 still select the node kind, and acknowledgement remains a body property; see the
 [statement-head contract](architecture.md#statement-heads-and-body-properties).
 
+An `ATTACHED` processor takes part in its source's acknowledgement. A pass-through processor hands
+each input row's share on with the output rows that come from it, so the source hears the outcome
+once they finish downstream. A terminal processor, such as a window, answers each input row itself
+and starts a new acknowledgement for each result. A `DETACHED` processor receives its input after
+relay fan-out has acknowledged it upstream. [Pass-through and terminal
+nodes](data-plane-concurrency.md#pass-through-and-terminal-nodes) lists which each kind is.
+
 Without `COLLECT FOR`, each relay batch is executed immediately and Nervix creates no additional
 input buffer. With it, the duration starts when data enters an empty input collector. The node
 executes the accumulated batch when that timer expires or the optional maximum size is reached.
@@ -72,7 +79,7 @@ and any Roto or WASM call made for that execution all see that same instant. A b
 `COLLECT FOR` starts a new execution with a fresh snapshot; the collection deadline itself remains
 bound to the source relay, branch, domain, and `START` generation.
 
-Branch-preserving processors declare one node-wide contract:
+Parametrization-preserving processors declare one node-wide contract:
 
 ```plexus,ignore
 PARAMETRIZED BY <parametrizer>
@@ -100,10 +107,10 @@ confirmed its rows as it admitted them, so a dropped window reports nothing it d
 ### Partitioned processing
 
 A processor or generator whose parametrizer declares `PARTITIONS n` runs as one independently
-owned unit per partition. A concrete key selects the same partition index throughout the branch.
-Each unit has its own supervisor, branch registry, collection and output buffers, retained state,
-and state replicas. Branch TTL and `MAX BRANCHES` apply inside each unit's registry; account for
-all partitions when sizing a parametrized graph.
+owned unit per partition. A concrete key selects the same partition index throughout the
+parametrizer. Each unit has its own supervisor, branch registry, collection and output buffers,
+retained state, and state replicas. Branch TTL and `MAX BRANCHES` apply inside each unit's registry;
+account for all partitions when sizing a parametrized graph.
 
 The scheduler prefers the corresponding upstream partition's owner. A materialized dependency
 reads the branch from that relay partition's owner, locally when colocated and remotely
@@ -177,7 +184,7 @@ USING MATERIALIZED STATE preferences DEFAULT {
 ```
 
 State is read as `relay_state.<relay>.<field>`. Each relay must be materialized, in the same domain,
-and exactly branch-compatible. Duplicate dependencies are invalid.
+and share the processor's exact parametrization. Duplicate dependencies are invalid.
 
 Dependencies execute in written order. Real state binds immediately; `DEFAULT` binds a typed
 constant record; `REQUIRED SKIP` suppresses the input successfully; and `REQUIRED WAIT` retains the
@@ -253,7 +260,7 @@ Filter, per-input `WHERE`, construction, flush, collect, and error arm changes t
 error relays are classified dynamic and hot-applied from the published schedule. Existing input
 collectors, buffered route output, pending materialized-state work, subscriptions, and branch-local
 processor state remain in place. Before publication, the runtime binds a complete typed plan for
-each changed processor against its installed schemas, branch contract, lookups and UDFs. Existing
+each changed processor against its installed schemas, parametrization, lookups and UDFs. Existing
 branches adopt that plan by typed revision identity, and branches that appear later start from the
 same plan. Unchanged processors retain the exact prepared programs they already hold. A flush-policy
 update also forces an immediate convergence pass so buffered output is evaluated against the new
@@ -812,9 +819,10 @@ Each admitted batch that advances the state publishes an immutable tensor genera
 persists the newest generation on the runtime state snapshot interval and once more during a
 graceful stop; replicas receive the same generation. A restart continues from the newest surviving snapshot for that
 model binding and branch incarnation. Recovery can skip updates made after that snapshot.
-Inference releases its input acknowledgement shares after dispatch, but another attached consumer
-can still hold the ingestor's position. A redelivered input invokes the model again, including when
-the restored state already reflects it. A graceful stop
+Inference hands each input's acknowledgement share on with the output row it dispatches for it, so
+an input stays unacknowledged, and holds the ingestor's position, until that row and every other
+attached consumer of the input have finished. A redelivered input invokes the model again,
+including when the restored state already reflects it. A graceful stop
 persists the final generation before the branch ends. `STOP` followed by `START` retains it.
 A planned ownership handoff, by `RELOCATE`, a node drain or a placement change, carries the
 generation each branch published at the handoff's freeze, so the new owner continues every branch

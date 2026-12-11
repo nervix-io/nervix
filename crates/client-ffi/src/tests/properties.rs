@@ -137,9 +137,9 @@ fn check(bytes: &[u8]) {
             .assured("rows have a schema")
             .fields(Part::BranchKey),
         row_schema
-            .branch
+            .parametrization
             .as_ref()
-            .assured("the generated schema has a branch")
+            .assured("the generated schema is parametrized")
             .fields()
     );
     for part in [Part::Rows, Part::BranchKey] {
