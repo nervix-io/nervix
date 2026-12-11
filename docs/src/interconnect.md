@@ -1830,8 +1830,12 @@ Each scheduled parametrizer partition has one owner. A route that computes a new
 one typed place request to that owner while retaining its one source record and acknowledgement.
 The owner serializes these requests, chooses any capacity removal, persists its registry revision,
 and publishes the removal and creation in one immutable branch-table revision. Nodes running
-entry points, processor units or generator units keep one view of that partition's table. A node
-that missed a publication receives a complete table from the owner before the request is answered.
+entry points, processor units or generator units keep one view of that partition's table. When a
+node misses a publication, the owner asks it to resynchronize. The node reads bounded pages from
+the owner's immutable published view and installs a complete replacement only after every page
+names the same revision and total. Each page uses at most half of the configured command payload
+limit; the other half covers the enclosing reply and its accounting. The owner serves these pages
+without taking its placement lock, so it can answer while waiting for the node to finish.
 
 Activity reports distinguish entry-point input, processor input, generator input and a
 generator's own output; the last does not refresh TTL. The protocol also carries drain decisions,
