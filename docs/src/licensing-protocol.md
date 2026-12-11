@@ -70,11 +70,11 @@ equality. A root threshold counts only distinct verified keys in that epoch, nev
 members supplied. Invalid or unknown signatures cannot contribute to it.
 
 The offline ceremony can prepare the exact JWS signing input for a root kept in an external
-custodian account. `external_signing_input` serializes the typed document and its ML-DSA-65
-protected header under the same size bound as an ordinary signature. The custodian signs those
-bytes with pure ML-DSA-65 and an empty context. `complete_external_signature` accepts the raw
-3,309-byte signature, rebuilds the input from the agreed typed document and public root, and
-verifies the resulting compact JWS before it can join a signature set. The private root does not
+custodian account. `ExternalSigningInput::prepare` serializes the typed document and its
+ML-DSA-65 protected header under the same size bound as an ordinary signature. The custodian signs
+those bytes with pure ML-DSA-65 and an empty context. `complete` accepts the raw 3,309-byte
+signature and verifies the resulting compact JWS against the prepared document and public root
+before it can join a signature set. The private root does not
 enter the licensing service or the ceremony operator's workspace. A changed payload, another
 root or a malformed signature fails verification.
 
