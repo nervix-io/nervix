@@ -12,8 +12,6 @@
     nervix::layer(data_plane, reason = "owns the data plane boundary declared above")
 )]
 
-use error_stack::ResultExt as _;
-
 use super::*;
 
 /// Leave every later row in the route's existing input while only the current record and its

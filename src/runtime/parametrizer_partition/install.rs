@@ -14,7 +14,6 @@
 use std::time::Duration;
 
 use error_stack::ResultExt as _;
-use meticulous::OptionExt as _;
 
 use super::*;
 use crate::registry::ExecutionNode;
@@ -46,7 +45,7 @@ impl Runtime {
         limit: NonZeroUsize,
         ttl: Duration,
         peers: &[ClusterNodeName],
-        retained: Option<(Vec<BranchSnapshotEntry<Option<BranchKey>>>, u64)>,
+        retained: Option<(Vec<BranchSnapshotEntry<BranchKey>>, u64)>,
     ) -> error_stack::Result<ParametrizerPartition, BranchOwnershipError> {
         let placement = self
             .state_placement_for_unit(

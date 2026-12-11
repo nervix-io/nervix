@@ -12,8 +12,6 @@
     nervix::layer(data_plane, reason = "owns the data plane boundary declared above")
 )]
 
-use error_stack::ResultExt as _;
-
 use super::*;
 
 #[cfg_attr(
