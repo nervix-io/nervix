@@ -67,9 +67,9 @@ admitted job behind the node's data-path semaphore, and the job hands it back wi
 outcome, so no lock guards it; a job withdrawn while it waits for a permit hands it back too. See [Execution](./processors.md#execution) and [Executor Admission And
 Draining](./execution-primitives.md#executor-admission-and-draining).
 
-An unparametrized inferencer carries one state sequence, the explicit unparametrized instance. A parametrized
-inferencer carries one per concrete key and has no unparametrized instance. The branch belongs to one
-partition of its parametrization, and the inferencer's unit for that partition owns its tensors.
+An unparametrized inferencer carries one state sequence. A parametrized inferencer carries one
+sequence for each branch key. The branch belongs to one partition of its
+[parametrizer](./parametrization.md), and the inferencer's unit for that partition owns its tensors.
 When the partition count changes, the partition the new count places a key in claims the key with
 its tensors, as it claims the key's other state, before the key's next record runs; see [Changing
 the partition count](./relay.md#changing-the-partition-count) and [Branch-Owned
@@ -105,6 +105,7 @@ Preparing the inferencer for a processor revision materializes the initial gener
 the plan is published: zeros, or each entry's constant `INITIAL` value, evaluated by the VM as a
 configuration constant and checked against the declared shape. The bound is checked before any
 tensor is allocated. Every new branch starts from that shared generation.
+The node counts this backing once while a branch or snapshot holds it as carried state.
 
 ### Execution
 
@@ -357,7 +358,7 @@ effects need an emitter whose writes are idempotent.
 
 | Signal | What it shows |
 | --- | --- |
-| `DESCRIBE INFERENCER <name>` | The pinned resource version and file, the working memory, the execution mode, the `INPUTS`, `STATE` and `OUTPUT SCHEMA` declarations, the static state bytes per branch, the parametrization and routes, and per unit its owner and replicas, the branches in its published state and their bytes, and publication, persistence and replica progress, rendered as text; any node serves it by asking the unit owners for their typed facts |
+| `DESCRIBE INFERENCER <name>` | The pinned resource version and file, the working memory, the execution mode, the `INPUTS`, `STATE` and `OUTPUT SCHEMA` declarations, the static state bytes per branch, the parametrization and routes, and per unit its owner and replicas, the branches in its published state and their native tensor bytes (also shown as `private state bytes`), and publication, persistence and replica progress, rendered as text; any node serves it by asking the unit owners for their typed facts |
 | `SHOW INFERENCER <name> STATE` | Through the shared state inspection envelope: one `header` row per selected branch with its fingerprint, incarnation, publication and persisted revisions, tensor bytes, replica counts and persistence stage, then one section per `STATE` entry with its ports, shape and values |
 | Metrics | `nervix_inferencer_state_bytes`, `nervix_inferencer_snapshot_failures_total`, `nervix_inferencer_restored_branches_total` and `nervix_inferencer_reset_branches_total` per unit |
 | `SHOW CLUSTER STATUS` | A forced recovery's `state_recovery` outcome and the `inferencer` component it reset, with the cause |

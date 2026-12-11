@@ -51,7 +51,7 @@ use super::{
     InferencerError, OnnxSessionOptions, RuntimeTensorSchema,
     columns::{MessageTensor, TensorColumn},
     onnx_environment,
-    stateful::{CarriedState, NativeGeneration},
+    stateful::{CarriedState, NativeGeneration, PreparedInitial},
 };
 use crate::{registry::InferencerStatePlan, runtime_schema::RuntimeRecordBatch};
 
@@ -72,7 +72,7 @@ pub(in crate::runtime) struct PreparedInference {
 #[derive(Clone)]
 pub(in crate::runtime) struct PreparedState {
     pub(in crate::runtime) plan: InferencerStatePlan,
-    pub(in crate::runtime) initial: Arc<NativeGeneration>,
+    pub(super) initial: Arc<PreparedInitial>,
 }
 
 impl std::fmt::Debug for PreparedInference {
@@ -128,7 +128,7 @@ impl PreparedInference {
             Some(plan) => Some(PreparedState {
                 plan: plan.clone(),
                 initial: Arc::new(
-                    NativeGeneration::initial(executor, plan, udfs, vm_settings).await?,
+                    PreparedInitial::prepare(executor, plan, udfs, vm_settings).await?,
                 ),
             }),
             None => None,
@@ -392,7 +392,15 @@ impl InferenceSession {
             {
                 Ok(outcome) => {
                     if let Some(next) = outcome.successor {
-                        successor = Some(Arc::new(next));
+                        let state = prepared
+                            .state
+                            .as_ref()
+                            .verified("only a run that carries state returns a successor");
+                        let held = executor
+                            .held_memory()
+                            .line(nervix_models::HeldMemoryHolder::State);
+                        successor =
+                            Some(Arc::new(next.account(&held, state.plan.bytes_per_branch)));
                     }
                     if let Some(batch) = outcome.outputs {
                         outputs.push(batch);

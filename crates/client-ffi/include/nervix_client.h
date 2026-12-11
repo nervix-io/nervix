@@ -732,6 +732,8 @@ nx_error *nx_outcome_inspection(const nx_outcome *outcome, nx_inspection **out);
 void nx_inspection_json(const nx_inspection *inspection, const uint8_t **data, size_t *len);
 /* False for a typed refusal. Counts include rows omitted from this page. */
 bool nx_inspection_counts(const nx_inspection *inspection, uint64_t *branches, uint64_t *rows, uint64_t *bytes);
+/* False when this inspection has no resident-state measurement. */
+bool nx_inspection_state_memory(const nx_inspection *inspection, uint64_t *private_bytes, uint64_t *shared_input_bytes);
 nx_error *nx_inspection_schema(const nx_inspection *inspection, size_t unit, size_t section, nx_schema **out);
 /* A verified NXRB RowBatch frame; borrowed until the inspection handle is freed. */
 nx_error *nx_inspection_row_frame(const nx_inspection *inspection, size_t unit, size_t section, size_t frame, const uint8_t **data, size_t *len);

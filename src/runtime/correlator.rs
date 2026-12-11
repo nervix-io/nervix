@@ -148,7 +148,7 @@ impl CorrelatorComparisonFailure {
         let Self { incoming, cause } = self;
         match cause {
             CorrelatorComparisonCause::Evaluation(error) => {
-                let materialized_state = incoming.materialized_state.as_ref().clone();
+                let materialized_state = incoming.materialized_state.values.clone();
                 let planned = planned_message_error(
                     incoming.message,
                     error,
@@ -385,22 +385,26 @@ nervix_primitives::thread_local! {
 
 #[derive(Debug, Clone)]
 pub(super) struct CorrelatorMaterializedState {
-    pub(super) left: Arc<HashMap<String, RuntimeValue>>,
-    pub(super) right: Arc<HashMap<String, RuntimeValue>>,
+    pub(super) left: Arc<CorrelatorSideInputs>,
+    pub(super) right: Arc<CorrelatorSideInputs>,
 }
 
 impl CorrelatorMaterializedState {
     pub(super) fn value(&self, name: &str) -> Option<&RuntimeValue> {
-        self.right.get(name).or_else(|| self.left.get(name))
+        self.right
+            .values
+            .get(name)
+            .or_else(|| self.left.values.get(name))
     }
 
     pub(super) fn snapshot(&self) -> HashMap<String, RuntimeValue> {
         if Arc::ptr_eq(&self.left, &self.right) {
-            return self.right.as_ref().clone();
+            return self.right.values.clone();
         }
-        let mut snapshot = self.left.as_ref().clone();
+        let mut snapshot = self.left.values.clone();
         snapshot.extend(
             self.right
+                .values
                 .iter()
                 .map(|(name, value)| (name.clone(), value.clone())),
         );
@@ -558,6 +562,16 @@ pub(super) struct CorrelatorBranchState {
     pending_right: Vec<CorrelatorPendingMessage>,
     held_left: HeldRowsJournal<HeldCorrelatorRecord>,
     held_right: HeldRowsJournal<HeldCorrelatorRecord>,
+    line: Option<nervix_execution::HeldLine>,
+    waiting_inputs: HashMap<usize, usize>,
+    waiting_input_bytes: u64,
+}
+
+/// The materialized values a batch of records observed together at arrival.
+#[derive(Debug, Default)]
+pub(super) struct CorrelatorSideInputs {
+    values: HashMap<String, RuntimeValue>,
+    memory: Option<nervix_execution::HeldBytes>,
 }
 
 /// One record of a correlator branch, from its arrival until it pairs, times out or is released.
@@ -565,7 +579,7 @@ pub(super) struct CorrelatorBranchState {
 pub(super) struct CorrelatorPendingMessage {
     pub(super) received_at: Timestamp,
     pub(super) message: RelayMessage,
-    pub(super) materialized_state: Arc<HashMap<String, RuntimeValue>>,
+    pub(super) materialized_state: Arc<CorrelatorSideInputs>,
     /// Where its side's journal lists the record while it waits, and `None` before it waits.
     held: Option<HeldEntry>,
 }
@@ -1586,8 +1600,8 @@ mod tests {
         let right = RuntimeRecordBatch::from_rows(right.batch().schema(), std::iter::once(&right))
             .expect("right batch should build");
         let materialized_state = [CorrelatorMaterializedState {
-            left: Arc::new(HashMap::default()),
-            right: Arc::new(HashMap::default()),
+            left: Arc::new(CorrelatorSideInputs::default()),
+            right: Arc::new(CorrelatorSideInputs::default()),
         }];
         let combined = correlator_input_batch(&left, &right, &[], &materialized_state)
             .expect("correlator inputs should form one Arrow batch")
@@ -1636,7 +1650,7 @@ mod tests {
                 ]),
                 acks: AckSet::empty(),
             },
-            materialized_state: Arc::new(HashMap::default()),
+            materialized_state: Arc::new(CorrelatorSideInputs::default()),
             held: None,
         };
         let mut waiting = vec![pending(7, 1), pending(8, 2), pending(7, 3)];
@@ -1649,7 +1663,7 @@ mod tests {
                 record: test_runtime_row([("id".to_string(), RuntimeValue::U32(7))]),
                 acks: AckSet::empty(),
             },
-            materialized_state: Arc::new(HashMap::default()),
+            materialized_state: Arc::new(CorrelatorSideInputs::default()),
             held: None,
         };
         CORRELATOR_WHERE_VM_EXECUTIONS.with(|executions| executions.set(0));
@@ -1706,7 +1720,7 @@ mod tests {
                 record: test_runtime_row([("id".to_string(), RuntimeValue::U32(id))]),
                 acks: AckSet::empty(),
             },
-            materialized_state: Arc::new(HashMap::default()),
+            materialized_state: Arc::new(CorrelatorSideInputs::default()),
             held: None,
         };
         let mut right_candidates = vec![right_candidate(7), right_candidate(8), right_candidate(7)];
@@ -1786,7 +1800,7 @@ mod tests {
                 ),
                 acks,
             },
-            materialized_state: Arc::new(HashMap::default()),
+            materialized_state: Arc::new(CorrelatorSideInputs::default()),
             held: None,
         };
         (pending, completion)
@@ -2663,10 +2677,13 @@ mod tests {
         let now = Timestamp::now();
         let key = string_branch_key("tenant", "acme");
         let correlation = |row, status: &str| {
-            let state = Arc::new(HashMap::from_iter([(
-                "relay_state.profiles.status".to_string(),
-                RuntimeValue::String(status.to_string()),
-            )]));
+            let state = Arc::new(CorrelatorSideInputs {
+                values: HashMap::from_iter([(
+                    "relay_state.profiles.status".to_string(),
+                    RuntimeValue::String(status.to_string()),
+                )]),
+                memory: None,
+            });
             (
                 CorrelatorPendingMessage {
                     received_at: now,
@@ -2680,7 +2697,7 @@ mod tests {
                         .expect("left row should exist"),
                         acks: AckSet::empty(),
                     },
-                    materialized_state: Arc::new(HashMap::default()),
+                    materialized_state: Arc::new(CorrelatorSideInputs::default()),
                     held: None,
                 },
                 CorrelatorPendingMessage {
@@ -2873,7 +2890,7 @@ mod tests {
                 record: test_runtime_row([("id".to_string(), RuntimeValue::U32(7))]),
                 acks: AckSet::empty(),
             },
-            materialized_state: Arc::new(HashMap::default()),
+            materialized_state: Arc::new(CorrelatorSideInputs::default()),
             held: None,
         };
         let fingerprint = |tenant: &str| {

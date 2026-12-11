@@ -61,6 +61,7 @@ fn indexed_records(
     let mut records = Vec::with_capacity(count);
     for index in 0..count {
         records.push(MaterializedGenerationRecord {
+            _identity: None,
             branch: Some(tenant_branch(&tenant(index))),
             row: test_runtime_row([("index".to_string(), RuntimeValue::I64(test_index(index)))]),
         });
@@ -262,6 +263,7 @@ async fn a_container_in_memory_declares_the_opening_its_layout_names() {
     let mut records = Vec::new();
     for index in 0..12 {
         records.push(MaterializedGenerationRecord {
+            _identity: None,
             branch: Some(tenant_branch(&format!("tenant-{index}"))),
             row: test_runtime_row([(
                 "payload".to_string(),
@@ -595,6 +597,7 @@ fn bolero_materialized_archive_columns_preserve_the_exact_schema_and_rows() {
             });
             let records = (0..2)
                 .map(|index| MaterializedGenerationRecord {
+                    _identity: None,
                     branch: Some(tenant_branch(if index == 0 { "alpha" } else { "beta" })),
                     row: RuntimeRow::new(batch.clone(), index, metadata.clone())
                         .assured("row exists"),
@@ -789,6 +792,7 @@ async fn a_relay_container_opens_within_the_need_its_layout_names() {
     let executor = narrow_executor();
     let records = (0..3)
         .map(|index| MaterializedGenerationRecord {
+            _identity: None,
             branch: Some(tenant_branch(&format!("tenant-{index}"))),
             row: test_runtime_row([
                 ("index".to_string(), RuntimeValue::I64(test_index(index))),
@@ -911,6 +915,7 @@ fn wide_generation() -> MaterializedGeneration {
                 ),
             ]);
             MaterializedGenerationRecord {
+                _identity: None,
                 branch: Some(tenant_branch(&format!("tenant-{index:02}"))),
                 row,
             }
@@ -939,6 +944,7 @@ async fn admitted_handoff_preserves_the_generation_and_validates_its_frames() {
         5,
         schema.clone(),
         vec![MaterializedGenerationRecord {
+            _identity: None,
             branch: branch.clone(),
             row,
         }],
@@ -1312,6 +1318,7 @@ fn a_one_record_container_sets_aside_less_than_one_identity_record_bound() {
 fn a_column_seal_charges_at_least_what_gathering_rows_from_their_own_batches_holds() {
     let records = (0..1000)
         .map(|index| MaterializedGenerationRecord {
+            _identity: None,
             branch: Some(tenant_branch(&format!("tenant-{index}"))),
             row: test_runtime_row([
                 (
@@ -1362,6 +1369,7 @@ fn a_column_seal_charges_at_least_what_gathering_rows_from_their_own_batches_hol
 async fn opening_a_container_sets_aside_less_than_three_times_its_bytes() {
     let executor = Executor::new(ExecutionConfig::default()).assured("default bounds are valid");
     let records = vec![MaterializedGenerationRecord {
+        _identity: None,
         branch: Some(tenant_branch("north")),
         row: test_runtime_row([(
             "payload".to_string(),

@@ -271,6 +271,7 @@ impl StoredWindowState {
                 .checked_add(offset)
                 .verified("an indexed group stays within its native rows");
             records.push(MaterializedGenerationRecord {
+                _identity: None,
                 branch: index.identities[position].branch.clone(),
                 row: row.clone(),
             });

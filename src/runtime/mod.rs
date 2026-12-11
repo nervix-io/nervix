@@ -403,6 +403,7 @@ mod shared_clients;
 mod signaling_protocols;
 mod state_assignment;
 mod state_checkpoint_transfer;
+pub(crate) mod state_memory;
 mod state_replication;
 mod state_snapshot_exchange;
 mod state_snapshot_transfer;
@@ -671,8 +672,8 @@ use processors::{
     RelayProcessorNode, RelayProcessorOperationNode, RelayProcessorOperationTemplate,
     RelayProcessorOutputNode, RelayProcessorOutputTemplate, RelayProcessorOutputsNode,
     RelayProcessorOutputsTemplate, RelayProcessorRelayTemplate, RelayProcessorTemplate,
-    ReorderKeyPart, ReordererOutputBuffer, ReordererRowOrder, WasmAckContext, WasmAckMap,
-    WasmCompiledBranchProcessor, WasmFlushContext, WasmHeldInputs, WindowBounds,
+    ReorderKeyPart, ReordererOrdering, ReordererOutputBuffer, ReordererRowOrder, WasmAckContext,
+    WasmAckMap, WasmCompiledBranchProcessor, WasmFlushContext, WasmHeldInputs, WindowBounds,
     WindowFlushContext,
 };
 pub(in crate::runtime) use reconnect_backoff::{AcknowledgementKeepalive, RuntimeReconnectBackoff};

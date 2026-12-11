@@ -866,10 +866,16 @@ fn stream_ingestion_declares_the_pull_window_and_release_waits() {
                 overflow: BufferOverflow::Backpressure,
             },
             BufferBound::Bounded {
-                capacity: BufferCapacity::Driver("65,536 messages"),
-                overflow: BufferOverflow::DropUncounted,
+                capacity: BufferCapacity::Setting("ACK PARALLEL MAX, 1 under ACK SEQUENTIAL"),
+                overflow: BufferOverflow::Backpressure,
             },
         ]
+    );
+    assert!(
+        ingest.bounds.buffers[2]
+            .holds
+            .contains("every delivery one pull request may bring"),
+        "the inbox holds a whole pull"
     );
     let waits: Vec<WaitBound> = ingest.bounds.waits.iter().map(|wait| wait.bound).collect();
     let release_bound = WaitBound::Key {
@@ -891,7 +897,11 @@ fn stream_ingestion_declares_the_pull_window_and_release_waits() {
         ]
     );
     assert_eq!(ingest.bounds.deadline_keys(), vec![DeadlineKey::Timeout]);
-    assert_eq!(ingest.bounds.driver_limits.len(), 2);
+    assert_eq!(ingest.bounds.driver_limits.len(), 3);
+    assert!(
+        ingest.bounds.driver_limits[1].contains("A driver subscription holds at most"),
+        "the declaration states the most one pull request asks for"
+    );
 }
 
 #[test]

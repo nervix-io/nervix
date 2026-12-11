@@ -128,7 +128,8 @@ That means:
 - the emitter consumes from all branches of every source relay
 - each optional source `WHERE` is evaluated only for that relay
 - the current branch remains available internally for compatible materialized-state lookup
-- `branch.field` is unavailable to successful emitter expressions
+- connector envelope and ordering expressions can read `branch.<field>` where the connector
+  declares that scope, such as [Kafka keys](#kafka) and [SQS FIFO groups](#sqs)
 - branch identity collapses only after successful external publication
 
 A node-wide materialized-state dependency and a relay the error arms send to must be
@@ -4005,14 +4006,19 @@ an unreachable answer fails before any rows can be sent. The emitter keeps them 
 retries on its `RETRY POLICY`. A pooled connection stays in use when its host's answer changes, and
 the next connection resolves again.
 
-ClickHouse requires the [batching clause](#batching). A flush is written as inserts of at most
-`MAX MESSAGES` rows. The binary body, including the column names and types on each insert, fits
-within `MAX SIZE` bytes. Each successful insert is an acknowledgment.
-[Database writes](#database-writes) describes how the emitter divides a flush.
-The ClickHouse driver compresses each insert body with LZ4, in ClickHouse's compressed-block format,
-and `decompress=1` tells the server to decompress it. Compression is the driver's default: Nervix
-neither configures it nor offers a key to change it, and `MAX SIZE` measures the body before it is
-compressed.
+ClickHouse requires the [batching clause](#batching). Nervix writes each insert as
+`INSERT INTO <table> (<columns>) FORMAT RowBinaryWithNamesAndTypes`. The body starts with the names
+and ClickHouse types of the mapped columns in `VALUES` order, followed by one binary row per record.
+ClickHouse checks the header against the table. Each insert carries at most `MAX MESSAGES` rows,
+and `MAX SIZE` counts the complete body, including the header. Each successful insert acknowledges
+its rows.
+[Database writes](#database-writes) describes how the emitter divides a flush. If an insert with
+just one row still exceeds `MAX SIZE`, Nervix rejects that row before sending it. The diagnostic
+names the measured size, for example `CLICKHOUSE TABLE RowBinaryWithNamesAndTypes body of one row
+measures 1219 bytes, above MAX SIZE 600B`.
+The ClickHouse driver compresses each insert body with its fixed LZ4 default, in ClickHouse's
+compressed-block format. `decompress=1` tells the server to decompress it. `MAX SIZE` measures the
+body before compression.
 
 Every ClickHouse table emitter must write [`ON LOST IN FLIGHT`](#lost-in-flight) after its retry
 policy. If the HTTP client starts uploading an insert and then the connection breaks or
@@ -4027,21 +4033,15 @@ action applies to every row in that insert, because Nervix cannot tell which one
 The action leaves earlier answered inserts and later unsent rows alone. Change it with
 `ALTER CLICKHOUSE TABLE EMITTER <name> SET ON LOST IN FLIGHT <action>`.
 
-Nervix writes the mapped columns in the order they appear in `VALUES`. Each insert starts with
-the column names and their ClickHouse types, which the server checks against the table.
 `TABLE` names preserve their case and contain one part (`'Orders'`) or two nonempty dot-separated
 parts (`'sales.Orders'`). Nervix quotes each part separately when sending the insert. The emitter
 refuses a third part or an empty part when it validates the statement.
 
-| Plexus mapped type | ClickHouse representation |
-| --- | --- |
-| `BOOL` | `Bool` |
-| `U8`, `I8`, `U16`, `I16`, `U32`, `I32`, `U64`, `I64` | Native signed and unsigned integers, including the full range of `UInt64` |
-| `F32`, `F64` | `Float32` and `Float64`, including NaN and both infinities |
-| `STRING`, `BYTES` | `String`, with the original UTF-8 or raw bytes, respectively |
-| `DATETIME` | `DateTime64` at the column's declared precision |
-| `DURATION`, alone or as a list element | Refused when the emitter is created or altered |
-| `ARRAY<T>` and `VEC<T>` | Native arrays that use the same rules for each element, at every depth |
+The [ClickHouse capability reference](connector-capabilities.md#clickhouse-table-emit) lists the
+native encodings under **VALUES held at the top level** and **VALUES held in a list**. For example,
+`U64` can use the full `UInt64` range, and `BYTES` can store a zero byte in a ClickHouse `String`
+column. `ARRAY<T>` and `VEC<T>` use native ClickHouse arrays and apply the element rules at every
+depth. The emitter refuses `DURATION`, including as a list element, when it is created or altered.
 
 Use a ClickHouse `Nullable` type where the destination should store nulls, including
 `Array(Nullable(String))` for an array with optional strings. The emitter checks that each value
@@ -4050,33 +4050,30 @@ column, and a timestamp with nanosecond digits must fit the destination's declar
 The row follows the emitter's validation error arms, with the affected field identified.
 
 To write text such as `"41"` into a `UInt32` column, convert the value in the Plexus mapping with
-an expression such as `input.code AS U32`. Sending the text directly raises a validation error.
+an expression such as `input.code AS U32`. Sending the text directly raises a validation error
+such as `CLICKHOUSE TABLE VALUES column 'code': requires an explicit conversion from Utf8 to
+UInt32`, whose affected field is `clickhouse.code`; the message never quotes the value.
 The emitter refuses inferred Arrow types outside the supported domain before it starts. Those
 include null-only, decimal, structured and dictionary values, large strings and binaries,
 timestamps of other units, and lists of refused element types. Each `VALUES` target column name
 appears once. ClickHouse declares only `MODE ACK`; `ON CONFLICT`, per-record header writes, and an
 envelope are unavailable.
 
-ClickHouse answers a failed insert with an exception whose name its response text carries in
-parentheses, such as `(CANNOT_PARSE_NUMBER)`, and the emitter reads what the answer means from the
-exception table its entity declares, which the [capability
-reference](./connector-capabilities.md) lists as its external outcomes. Where the message quotes
-the refused row, the exception ClickHouse names last decides. A value ClickHouse cannot parse as
-its column's type (`CANNOT_PARSE_TEXT`, `CANNOT_PARSE_NUMBER`, `CANNOT_PARSE_DATETIME`,
-`CANNOT_PARSE_INPUT_ASSERTION_FAILED` and the other `CANNOT_PARSE_*` exceptions of a row's value),
-`CANNOT_INSERT_NULL_IN_ORDINARY_COLUMN`, `TOO_LARGE_STRING_SIZE` and `VIOLATED_CONSTRAINT` refuse
-the row, and so does an answer containing `413 Payload Too Large` or `413 Request Entity Too Large`,
-as a proxy in front of ClickHouse answers an oversized body; the emitter names that refusal
-`PAYLOAD_TOO_LARGE`. A refused row is `refused` with the exception's name as `error.external_code`,
-and a row of a request refused as too large is `destination_limit` with no code, since that answer
-names no ClickHouse exception. A setup only the operator can repair is a misconfiguration:
-`AUTHENTICATION_FAILED`, `REQUIRED_PASSWORD` (which ClickHouse answers a wrong password of its
-`default` user with), `ACCESS_DENIED`, `READONLY`, `UNKNOWN_DATABASE`, `UNKNOWN_TABLE` and
-`NO_SUCH_COLUMN_IN_TABLE`. The emitter keeps the insert's rows, shows `misconfigured:` with the
-exception in `DESCRIBE` and retries from `BACKOFF`, increasing to its retry policy's `MAX`. Other ClickHouse answers
-are transient. The insert's rows stay unresolved and the emitter retries them on its
-`RETRY POLICY`. The lost-in-flight action applies when the upload started and the connection
-broke or timed out without an answer.
+For a failed insert, the emitter searches the response for entries in the **External outcomes** row
+of the [ClickHouse capability reference](connector-capabilities.md#clickhouse-table-emit). The
+match that appears last in the response decides the outcome. ClickHouse puts its exception name
+in parentheses after the message, which can quote a row containing text that matches another entry.
+
+| Response | What the emitter does |
+| --- | --- |
+| A declared record refusal such as `(VIOLATED_CONSTRAINT)` | Retries a multi-row insert one row at a time. A row refused with an exception on its own follows the error arms as `refused`, with the exception name in `error.external_code` and a message such as `CLICKHOUSE rejected record with VIOLATED_CONSTRAINT`. |
+| `413 Payload Too Large` or `413 Request Entity Too Large` | Uses the same one-row isolation. A row whose separate insert is still too large follows the error arms as `destination_limit`. Its message is `CLICKHOUSE rejected record with PAYLOAD_TOO_LARGE` and `error.external_code` is null. |
+| A declared misconfiguration such as `(ACCESS_DENIED)` | Keeps the rows pending and shows the exception in `DESCRIBE EMITTER`, for example `misconfigured: CLICKHOUSE insert request failed with ACCESS_DENIED`. Retries start at `BACKOFF` and grow to the retry policy's `MAX`. |
+| A declared transient exception such as `(TYPE_MISMATCH)`, or a response that matches no entry | Keeps the rows pending and retries them according to `RETRY POLICY`. |
+
+ClickHouse can answer `REQUIRED_PASSWORD` for a wrong password on its `default` user. If the
+connection breaks or times out after upload begins and before an answer arrives, the emitter
+applies [`ON LOST IN FLIGHT`](#lost-in-flight).
 
 The insert names every mapped column, so ClickHouse refuses a missing `VALUES` column with
 `NO_SUCH_COLUMN_IN_TABLE`. Before its first insert, the emitter reads the table's column types with

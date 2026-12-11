@@ -455,11 +455,11 @@ const NATS_STREAM_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
             },
         },
         DeclaredBuffer {
-            holds: "the pull's inbox subscription, which holds the requested deliveries; a \
-                    request above its capacity would overflow it",
+            holds: "the pull's inbox subscription, which holds every delivery one pull request \
+                    may bring; a pull request asks for no more",
             bound: BufferBound::Bounded {
-                capacity: BufferCapacity::Driver("65,536 messages"),
-                overflow: BufferOverflow::DropUncounted,
+                capacity: BufferCapacity::Setting("ACK PARALLEL MAX, 1 under ACK SEQUENTIAL"),
+                overflow: BufferOverflow::Backpressure,
             },
         },
     ],
@@ -506,6 +506,8 @@ const NATS_STREAM_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
     driver_limits: &[
         "A pull request asks for at most the consumer's MaxRequestBatch and waits at most its \
          MaxRequestExpires, where its operator set them.",
+        "A driver subscription holds at most 2^61 - 1 messages on a 64-bit node, so a pull \
+         request asks for no more than that.",
         "The release waits share one timeout_ms if set. Loss of the original connection also ends \
          the release.",
     ],

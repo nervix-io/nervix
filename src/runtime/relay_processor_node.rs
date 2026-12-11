@@ -1294,7 +1294,11 @@ impl RelayProcessorNode {
                             }
                         };
                     }
-                    let row_ordering = Arc::new(row_ordering);
+                    batch.claim_once(&crate::runtime_schema::HeldArrowPool::of(
+                        branch.runtime.executor(),
+                    ));
+                    let held = super::state_memory::line(branch.runtime.executor());
+                    let row_ordering = Arc::new(ReordererOrdering::new(row_ordering, Some(&held)));
                     let domain_clock = branch.domain_clock.clone();
                     let flush_snapshot = match domain_clock.snapshot() {
                         Ok(snapshot) => snapshot,
@@ -1430,7 +1434,7 @@ impl RelayProcessorNode {
 
                     let mut correlations =
                         Vec::<(CorrelatorPendingMessage, CorrelatorPendingMessage)>::new();
-                    let materialized_state = Arc::new(materialized_values);
+                    let materialized_state = state.side_inputs(materialized_values);
                     for message in messages {
                         nervix_primitives::task::consume_budget().await;
                         let incoming = CorrelatorPendingMessage::arriving(
