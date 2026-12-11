@@ -24,7 +24,7 @@ Feature: A parametrizer partition keeps its branches when a cluster node is lost
       CREATE HTTP ENDPOINT INGESTOR event_ingestor FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO events INHERIT ALL PARAMETRIZED BY tenants SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON ANY ERROR LOG;
       START;
       """
     When these Plexus commands are executed on node "<survivor>"

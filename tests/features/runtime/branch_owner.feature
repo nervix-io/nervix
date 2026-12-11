@@ -26,7 +26,7 @@ Feature: One decision for the branches of a parametrizer partition
       CREATE HTTP ENDPOINT INGESTOR event_ingestor FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO events INHERIT ALL PARAMETRIZED BY tenants SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON ANY ERROR LOG;
       CREATE SUBSCRIPTION observed TO events;
       START;
       """
@@ -74,7 +74,7 @@ Feature: One decision for the branches of a parametrizer partition
       CREATE HTTP ENDPOINT INGESTOR event_ingestor FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO events INHERIT ALL PARAMETRIZED BY tenants SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON ANY ERROR LOG;
       CREATE DEDUPLICATOR first_filter FROM events
         DEDUPLICATE ON input.seq MAX TIME 10m PARAMETRIZED BY tenants
         TO first_events INHERIT ALL FLUSH IMMEDIATE;
@@ -157,7 +157,7 @@ Feature: One decision for the branches of a parametrizer partition
       CREATE HTTP ENDPOINT INGESTOR event_ingestor FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO events INHERIT ALL PARAMETRIZED BY tenants SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON ANY ERROR LOG;
       CREATE DEDUPLICATOR first_seen FROM events
         DEDUPLICATE ON input.seq MAX TIME 10m PARAMETRIZED BY tenants
         TO unique_events INHERIT ALL FLUSH IMMEDIATE;
@@ -249,7 +249,7 @@ Feature: One decision for the branches of a parametrizer partition
       CREATE HTTP ENDPOINT INGESTOR event_ingestor FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO events INHERIT ALL PARAMETRIZED BY tenants SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE ON ANY ERROR LOG;
       CREATE DEDUPLICATOR first_filter FROM events
         DEDUPLICATE ON input.seq MAX TIME 10m PARAMETRIZED BY tenants
         TO first_events INHERIT ALL FLUSH IMMEDIATE;
