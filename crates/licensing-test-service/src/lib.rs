@@ -40,6 +40,7 @@ pub use model::{
     Fault, FaultObservation, Model, Tamper,
     notifications::{StreamMode, StreamObservation, SyncObservation},
 };
+pub use nervix_licensing_protocol::document::LICENSING_ENVELOPE_BYTES as MAX_BODY_BYTES;
 use nervix_licensing_protocol::{document::DocumentLimits, documents::EmbeddedTrustBundle};
 use nervix_primitives::{
     net::TcpListener,
@@ -51,18 +52,6 @@ use nervix_recovery::Discarded as _;
 pub use response_gate::ResponseGate;
 use thiserror::Error;
 use url::Url;
-
-/// These fixture bounds admit the specification's largest current documents while keeping a
-/// stalled scenario finite. They are harness policy, never product or commercial defaults.
-#[cfg_attr(
-    nervix_lint,
-    nervix::constant(
-        fixed,
-        reason = "the scenario peer and its malformed-response fixtures share a 64-KiB admission \
-                  envelope; this peer is absent from product graphs"
-    )
-)]
-pub const MAX_BODY_BYTES: usize = 65_536;
 #[cfg_attr(
     nervix_lint,
     nervix::constant(

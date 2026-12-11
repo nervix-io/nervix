@@ -39,7 +39,7 @@ owns:
 - key wrapping, AES-256 KW of NIST SP 800-38F (RFC 3394), for 256-bit data keys;
 - keyed lookup tags, full-width HMAC-SHA-256;
 - fixed-width secrets, held in one heap cell, compared in constant time and cleared when dropped;
-- signing: ECDSA P-256/SHA-256 with its key ownership, ES256 JWS, and the Ed25519 signature NATS
+- signing: ECDSA P-256/SHA-256 with its key ownership, ML-DSA-65 JWS, and the Ed25519 signature NATS
   authentication needs;
 - the linked module's runtime status.
 
@@ -74,8 +74,8 @@ does.
 | TLS provider | `nervix-crypto` installs the outward provider through rustls's process-default installation and supplies an independent checked interconnect provider. Shared connector TLS, native sessions, the web console's HTTPS listener and TLS VHOSTs use the committed outward policy; SQS projects the boundary's typed outward choice into Smithy's mode, preserving the SDK's cipher filtering. |
 | Security digests | `nervix_crypto::digest` obtains SHA-256 and SHA-512 from AWS-LC. The interconnect trust-root fingerprint, the expression function `sha256()` and the licensing protocol's canonical request, condition and impact digests use this boundary, as do the non-security identities that chose SHA-256: the inferencer model identity, state inspection's page fingerprints and exchanged body digests, and the cluster licensing inspection's fingerprint. |
 | Digest comparison | `nervix_crypto::digest::equal` compares equal-width digest arrays through AWS-LC's constant-time comparison. |
-| ECDSA signatures and keys | `nervix_crypto::ecdsa` owns P-256/SHA-256 fixed `r‖s` signing and verification, PKCS#8 v1 key generation/import/export, and uncompressed public-point coordinates. The consensus cluster identity generates its key through it. |
-| JWS documents | `nervix_crypto::jws` owns the maintained JWS library's AWS-LC provider, ES256 signing and verification, and RFC 7638 SHA-256 thumbprints. The [licensing protocol](./licensing-protocol.md) owns the documents it signs. |
+| ECDSA signatures and keys | `nervix_crypto::ecdsa` owns P-256/SHA-256 fixed `r‖s` signing and verification, PKCS#8 v1 key generation/import/export, and uncompressed public-point coordinates. |
+| ML-DSA-65 keys and JWS documents | `nervix_crypto::ml_dsa` owns AWS-LC key generation and import for cluster identity. `nervix_crypto::jws` owns the maintained JWS library's AWS-LC provider, RFC 9964 signatures and SHA-256 public-key thumbprints. The [licensing protocol](./licensing-protocol.md) owns the documents it signs. |
 | Backend status | `nervix_crypto::provider::module_mode` reports the linked AWS-LC module's runtime FIPS status as `ModuleMode`, independently of TLS algorithm selection. |
 | Secure randomness | `nervix_crypto::random` obtains bytes and unsigned 64-bit values from AWS-LC's operating-system-seeded generator, for interconnect entropy, password salts and the cluster identity's UID. |
 | Password derivation | `nervix_crypto::password` uses AWS-LC PBKDF2-HMAC-SHA-512 and its constant-time verifier. |
@@ -287,9 +287,7 @@ Nervix-owned nonce-signing operation.
 `r` followed by the 32-byte `s`. AWS-LC hashes the complete message with SHA-256 and obtains
 its signing nonce from its system-seeded generator; the caller supplies neither a digest nor a
 nonce. Verification retains the typed backend refusal for malformed keys/signatures and altered
-messages. `nervix_crypto::jws` owns the maintained JWS library's AWS-LC provider, ES256 signing and
-verification, and RFC 7638 SHA-256 thumbprints. The [shared licensing protocol](./licensing-protocol.md)
-owns its exact header/public-JWK profile, document shapes and trust policy.
+messages.
 
 Key generation and export return an unencrypted PKCS#8 v1 DER `Pkcs8PrivateKey`, whose maintained
 AWS-LC document zeroizes its byte allocation on drop. `EcdsaP256KeyPair` owns the native key;
@@ -298,13 +296,6 @@ reference ends. Neither owner is cloneable or prints any key bytes in `Debug`. C
 or copying private DER must protect and clear their own storage. Public extraction borrows the
 backend's SEC 1 uncompressed point or returns its fixed-width `x` and `y` coordinates without
 implementing another point encoder.
-
-Cluster rotation keeps the current and pending signing capabilities separate: the current key
-signs the outer request and the pending key signs its challenge-bound possession proof. Exact
-signed request bytes are retained before transmission because reconstructing a randomized proof
-would change its idempotency digest. A release awaiting service confirmation retains its original
-key until confirmation, independently of later local cluster rotations. These bounded private
-owners use the same zeroization and redacted diagnostic contract.
 
 The boundary tests retain the complete P-256/SHA-256 section of the
 [NIST CAVP FIPS 186-4 verification vectors](https://csrc.nist.gov/projects/cryptographic-algorithm-validation-program/digital-signatures),
@@ -324,15 +315,27 @@ vectors, the FIPS build needing Go and CMake, and `just test-signature-vectors [
 verifies both builds' vectors on one build. A change to a signed document's shape rewrites and
 commits both builds' vectors together.
 
-The JWS adapter uses `jsonwebtoken` 11 with default features disabled and only `aws_lc_rs` enabled.
-It installs that library's native AWS-LC provider once. A provider installed beforehand by an
-external caller causes a typed refusal, rather than silently choosing the external default.
+## ML-DSA-65 Signing And Licensing Keys
+
+`nervix_crypto::ml_dsa` uses the AWS-LC ML-DSA-65 signing and verification algorithms. It
+generates and imports PKCS#8 private keys and borrows each public key in its 1,952-byte raw form.
+The backend uses pure ML-DSA with an empty context and produces 3,309-byte signatures.
+`nervix_crypto::jws` uses the [Nervix jsonwebtoken fork](https://github.com/nervix-io/jsonwebtoken)
+with default features disabled and only `aws_lc_rs` enabled. The [licensing protocol](./licensing-protocol.md)
+owns the RFC 9964 public JWK and protected-header profile, document shapes and trust policy.
+The adapter installs the library's native AWS-LC provider once. If another caller installed the
+process default before the boundary ran, initialization returns a typed refusal.
 An exact permitted `unmodeled::sync::OnceLock` keeps only this process-initialization result;
 it carries no licensing state or modeled protocol. Signing-key DER is owned by the maintained
 library's zeroizing allocation and its `Debug` is redacted. Verification preserves the native typed
 error beneath its context and disables generic JWT time/audience policy; callers supply their
-own document validation. The protocol's `jose-jws`/`jose-b64` edges are format-only and enable no
-cryptographic backend.
+own document validation.
+
+The current cluster key signs the outer rotation request and the pending key signs its
+challenge-bound possession proof. Exact signed request bytes are retained before transmission
+because reconstructing a randomized proof would change its idempotency digest. A release awaiting
+service confirmation retains its original key until confirmation, independently of later local
+cluster rotations. These owners clear their private bytes on drop and redact them in diagnostics.
 
 The consensus cluster identity stores its private DER in an owner that zeroizes on drop, alongside
 the shared protocol's `PublicKey` and `KeyId`. Recovery re-derives both public values from each
