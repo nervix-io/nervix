@@ -801,7 +801,7 @@ Feature: Bounded typed reorderer and correlator state inspection
       CREATE HTTP ENDPOINT INGESTOR incoming_orders FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO orders INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE CORRELATOR pairing LEFT FROM orders RIGHT FROM payments
         CORRELATE WHERE left.id = right.id MATCH EARLIEST MAX TIME 10m
         ON CORRELATION TIMEOUT DROP, DROP

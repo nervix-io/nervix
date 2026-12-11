@@ -3277,8 +3277,9 @@ When JetStream says the next message would exceed the bytes remaining in a pull,
 for one message by itself. A message that fits the configured limit follows its normal route.
 For a message that exceeds the limit, the driver reads and discards the body in pieces. Nervix
 asks JetStream to stop delivering that message and counts it in
-`nervix_ingestor_oversized_payloads_total`. The ingestor's `ON GENERAL ERROR` policy handles
-the permanent error with the stream sequence, size and limit. The next message can then arrive.
+`nervix_ingestor_oversized_payloads_total`. The permanent error, with the stream sequence, size
+and limit, never became a row, so no error arm handles it: Nervix always reports it as a `LIMIT`
+failure. The next message can then arrive.
 
 `SUSPEND` lets the instance's pull go: the instance unsubscribes the inbox its pull requests
 deliver to, so the consumer delivers nothing to it while it is suspended. What is published

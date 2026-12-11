@@ -307,7 +307,7 @@ Feature: NATS ingestion
         FROM nats_main STREAM 'sized_{{test_id}}' CONSUMER 'nervix_{{test_id}}' MODE <mode>
           RETRY POLICY BACKOFF 100ms MAX 1s
         ON QUIESCE SUSPEND DECODE USING event_codec
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION events_subscription TO events;
       START;
       """
@@ -365,7 +365,7 @@ Feature: NATS ingestion
         FROM nats_main STREAM 'limited_{{test_id}}' CONSUMER 'nervix_{{test_id}}'
           MODE ACK SEQUENTIAL ACK TIMEOUT 10s RETRY POLICY BACKOFF 100ms MAX 1s
         ON QUIESCE SUSPEND DECODE USING event_codec
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       START;
       """
     Then within "30s" DESCRIBE INGESTOR "intake" on the leader node contains
@@ -413,8 +413,7 @@ Feature: NATS ingestion
         TO notifications
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       START;
       """
     Then within "900s" NATS JetStream consumer "nervix_{{test_id}}" of stream "bulk_{{test_id}}" delivers each of its 100000 messages once and acknowledges them all

@@ -1842,10 +1842,10 @@ impl IngestorLoopServices for RuntimeIngestorHost {
     }
 
     fn report_oversized_rejection(&self, error: &Report<IngestorError>) {
-        self.runtime.handle_general_error_for_acks(
+        // The skipped delivery never became a row, so no arm handles it and it is always reported.
+        self.runtime.handle_batch_failure_for_acks(
             &self.domain,
             &NodeRef::new(ModelKind::Ingestor, &self.ingestor),
-            self.decode_rejections.policy(),
             std::iter::empty(),
             MessageErrorClass::LIMIT,
             error,

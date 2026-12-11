@@ -1750,7 +1750,7 @@ An exact fit ends the request at once. When the next delivery exceeds the remain
 the connector requests one delivery alone. The driver applies the same subscription size limit
 and discards an oversized delivery incrementally. The connector sends `+TERM` for it and hands
 the host its permanent error after JetStream confirms the settlement. The host counts the
-oversized delivery and applies the ingestor's error policy. A delivery that fits the limit
+oversized delivery and reports it as a failure that names no row. A delivery that fits the limit
 follows the ordinary intake path.
 
 Each ordinary delivery is settled individually: acknowledging sends `+ACK`

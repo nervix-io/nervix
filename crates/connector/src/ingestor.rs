@@ -193,8 +193,8 @@ pub enum IngestorBatch<M> {
     Oversized {
         payloads: NonZeroUsize,
     },
-    /// The connector permanently settled one oversized delivery. The host counts it and applies
-    /// the ingestor's error policy to the report before reading again.
+    /// The connector permanently settled one oversized delivery. The host counts it and reports it,
+    /// as a failure that names no row, before reading again.
     OversizedRejection(Report<IngestorError>),
     ResumeRequired,
     Closed,

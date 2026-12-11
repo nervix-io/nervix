@@ -185,7 +185,7 @@ Feature: Bounded execution and transient memory
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING job_codec
         TO jobs INHERIT ALL PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE JUNCTION spin_jobs FROM jobs PARAMETRIZED BY by_tenant
         TO done SET tenant = input.tenant, seq = udf::spin(input.seq)
         FLUSH IMMEDIATE;
