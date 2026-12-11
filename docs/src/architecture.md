@@ -15,7 +15,7 @@ The graph itself is built out of persisted Plexus models:
 - `WIRE AVRO SCHEMA`
 - `CODEC`
 - `RELAY`
-- `BRANCH`
+- `PARAMETRIZER`
 - `CLIENT`
 - `VHOST`
 - `ENDPOINT`
@@ -46,12 +46,14 @@ parts apart. Its `DomainSchedule` holds the Models: which nodes exist in a domai
 contracts. Its `DomainPlacement` says, for each unit of those nodes, which server is primary and
 which servers hold replicas. Consensus commits the Models and [each unit's placement as records of
 their own](./consensus-storage-and-replication.md#domain-schedule-records). A relay is one of those
-runtime nodes: it has one owner, and only materialized relay state has scheduler-selected replicas.
+runtime nodes. Each relay unit has one owner, and scheduler-selected relay replicas carry
+materialized state. [Parametrization](./parametrization.md) explains how keys and their branches
+span these units.
 
 The decision layer converts each committed domain schedule into one in-memory typed execution
-revision, including node identity, placement, branch and schema contracts, resources, ingestor and
-emitter plans, processor programs, and message-error routes. The runtime binds local resources and
-executes that revision without reading a Model. [Execution Plans](./execution-plans.md) follows
+revision, including node identity, placement, parametrization and schema contracts, resources,
+ingestor and emitter plans, processor programs, and message-error routes. The runtime binds local
+resources and executes that revision without reading a Model. [Execution Plans](./execution-plans.md) follows
 construction, publication, incremental application, rebuilds, and recovery end to end.
 
 Each declared layer module carries a gated `nervix::layer` source contract alongside its ownership

@@ -125,7 +125,8 @@ That means:
 - the emitter consumes from all branches of every source relay
 - each optional source `WHERE` is evaluated only for that relay
 - the current branch remains available internally for compatible materialized-state lookup
-- `branch.field` is unavailable to successful emitter expressions
+- connector envelope and ordering expressions can read `branch.<field>` where the connector
+  declares that scope, such as [Kafka keys](#kafka) and [SQS FIFO groups](#sqs)
 - branch identity collapses only after successful external publication
 
 A node-wide materialized-state dependency and a relay the error arms send to must be
@@ -3141,6 +3142,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | PROPERTIES keys and exact types | Not offered: This entity declares no typed PROPERTIES block; any encoded record fields belong to its payload or VALUES mapping. |
 | External code (`error.external_code`) | Not offered: A syslog collector answers no record, so nothing refuses one with a code. |
 | ON LOST IN FLIGHT | Required in `MODE NO ACK` over a client whose `protocol` is `tcp` or `tls`, refused elsewhere; the transfer unit is the frames of the current batch written on the broken connection, a partly written frame included; actions `RESEND`, `ASSUME DELIVERED`, `FAIL`. |
+| External outcomes | none: the peer answers nothing; every failed send or receive is transient, no answer rejects a record or reports a misconfiguration, and no external entity is verified |
 | Buffers | The connector holds no buffer between its transport and the host. |
 | Network waits | connection: name resolution, address attempts and TLS: `connect_timeout_ms`; 30s when omitted<br>writing and flushing a frame: `timeout_ms`; unbounded when omitted |
 | Driver limits | None declared. |
