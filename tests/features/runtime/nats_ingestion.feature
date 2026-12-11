@@ -286,6 +286,52 @@ Feature: NATS ingestion
       | 3            | 1             | ACK SEQUENTIAL | ACK SEQUENTIAL ACK TIMEOUT 10s RETRY POLICY BACKOFF 100ms MAX 1s                        |
       | 3            | 1             | ACK PARALLEL   | ACK PARALLEL MAX 4 BATCH TIMEOUT 50ms ACK TIMEOUT 10s RETRY POLICY BACKOFF 100ms MAX 1s |
 
+  # One pull of a NATS STREAM ingestor asks for its whole ACK PARALLEL window, and the inbox the pull
+  # delivers to holds every delivery that pull may bring. A window above the 65,536 messages the
+  # NATS driver's subscriptions hold by default loses no delivery, so the consumer delivers each
+  # stored message once and the ingestor acknowledges them all.
+  @nats_stream_ingestion @slots_4
+  Scenario Outline: A NATS STREAM pull for more deliveries than the driver's default subscription holds delivers each message once
+    Given NATS is running
+    Given runtime replication is configured with replica count <replica_count> and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    And NATS JetStream stream "bulk_{{test_id}}" exists for subject "bulk_{{test_id}}"
+    And NATS JetStream durable pull consumer "nervix_{{test_id}}" exists on stream "bulk_{{test_id}}" and lets 100000 deliveries await acknowledgement for "10m" each
+    And 100000 NATS JetStream messages are published to subject "bulk_{{test_id}}"
+      """
+      {"user_id":41}
+      """
+    When these Plexus commands are executed
+      """
+      CREATE SCHEMA notification (user_id I64);
+      CREATE WIRE JSON SCHEMA notification_wire MODE STRICT (user_id integer);
+      CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
+      CREATE NATS CLIENT nats_main CONFIG {
+        'addr' = '{{nats_addr}}'
+      };
+      CREATE NATS STREAM INGESTOR nats_bulk
+        FROM nats_main STREAM 'bulk_{{test_id}}' CONSUMER 'nervix_{{test_id}}'
+          MODE ACK PARALLEL MAX 100000 BATCH TIMEOUT 50ms ACK TIMEOUT 10m RETRY POLICY BACKOFF 100ms MAX 1s
+        ON QUIESCE SUSPEND DECODE USING notification_codec
+        TO notifications
+          INHERIT ALL
+          UNPARAMETRIZED
+          FLUSH IMMEDIATE
+        ON GENERAL ERROR LOG;
+      START;
+      """
+    Then within "900s" NATS JetStream consumer "nervix_{{test_id}}" of stream "bulk_{{test_id}}" delivers each of its 100000 messages once and acknowledges them all
+
+    Examples:
+      | cluster_size | replica_count |
+      | 1            | 0             |
+      | 3            | 1             |
+
   # A delivery whose record cannot be emitted is rejected once its ACK TIMEOUT passes. The ingestor
   # negatively acknowledges it on the stream, so the consumer delivers it again when the ingestor
   # reads on its RETRY POLICY, and the consumer acknowledges it once the emitter recovers.
