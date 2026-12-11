@@ -383,7 +383,7 @@ inspection where a verdict depends on them:
 | Setting | Default deployment | Changed for |
 | --- | --- | --- |
 | Raft heartbeat, and the election window derived from it | 250 ms, so 1.5 to 3 seconds | 1.5 seconds, so 9 to 18 seconds, for `pause-resume`, `--fault owner-pause` and `--fault voter-pause`; 1 second for the one refused process of `prerequisite-refusal` |
-| Node unavailability timeout | 10 seconds | 15 seconds for the same pause deployments |
+| Node unavailability timeout | 10 seconds | 15 seconds for the same pause deployments; 30 seconds for `relocate-leader-loss`, whose one-second delay of the destination's answers then stays inside the probe timeout, a tenth of it |
 | Raft snapshot entry threshold, covered log entries retained | 10,000; 1,000 | 64; 16 for `stale-follower` |
 | State snapshot interval, replica count | 30 seconds; 0 | 1 second, and on three nodes one replica, for `stateful` and `lifetimes`; one replica for `restore-fault` and `restore-volume` |
 | Command retry validity | 15 minutes | 3 minutes for `restore-fault --fault reclamation-owner-crash` |
@@ -3218,8 +3218,10 @@ nodes.
       answers of the destination: that it applied the switch, that it activated the copy and that it
       released its hold. The switch and the answer therefore lie about three seconds apart, wider
       than the second a kill takes to land. The leader runs no unit, so no record waits on the delay.
-      The delay lasts only until the kill lands: held any longer, the leader's probes would judge the
-      destination lost and fail its units over.
+      The delay lasts only until the kill lands. The run deploys a 30-second unavailability timeout,
+      whose probe timeout, a tenth of it, leaves the delayed answers in time, so the leader's probes
+      never judge the destination lost and fail its units over, which a loaded host can otherwise
+      bring about before the kill lands.
    5. After a Pumba dry run that selects exactly the leader, and a read through the source that it
       still leads, one [burst](#burst-loads) of 1,000 records per source is produced, on two
       alternating branches and with sequences that follow the round before, the source without

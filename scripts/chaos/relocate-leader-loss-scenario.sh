@@ -80,8 +80,9 @@ relocate_leader_loss_ledger_bound=300
 # with the leader and the source, while its answer waits for the destination to apply the switch, to
 # activate the copy and to release its hold: three answers of the destination, so the switch and the
 # answer lie about three seconds apart, wider than a kill's latency. The leader runs no unit, so no
-# record waits on the delay. The delay is lifted as soon as the kill lands: held any longer, the
-# leader's probes would judge the destination lost and fail its units over.
+# record waits on the delay. The delay is lifted as soon as the kill lands, and the run deploys a
+# 30-second unavailability timeout (run-baseline.sh), whose probe timeout of 3 seconds leaves the
+# delayed answers in time, so the leader's probes never judge the destination lost.
 relocate_leader_loss_reply_delay_ms=1000
 relocate_leader_loss_reply_delay_effect='delay 1s'
 relocate_leader_loss_reply_delay_lifetime=600

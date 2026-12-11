@@ -906,6 +906,13 @@ if [[ "${scenario}" == pause-resume || "${fault}" == *-pause ]]; then
     export CHAOS_RAFT_HEARTBEAT_INTERVAL=1500ms
     export CHAOS_NODE_UNAVAILABILITY_TIMEOUT=15s
 fi
+if [[ "${scenario}" == relocate-leader-loss ]]; then
+    # Each round holds back by one second everything the move's destination sends the leader, until
+    # the leader's kill lands. A health probe waits a tenth of this timeout for its answer, so the
+    # delayed answers arrive in time: the destination never looks lost, and no forced recovery of its
+    # units takes the place of the move the round judges.
+    export CHAOS_NODE_UNAVAILABILITY_TIMEOUT=30s
+fi
 # The continuous load produces one fixture record per interval.
 case "${scenario}" in
     baseline)
