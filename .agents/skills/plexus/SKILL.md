@@ -171,8 +171,8 @@ TLS_KEY_EXCHANGE_GROUPS = ('fips');`. Read that chapter before choosing exact na
 changing both lists, or promising which connector handshakes are governed. The interconnect keeps
 its fixed provider; existing connections retain their negotiation and connector trust/identity
 remain with their declared client keys.
-For backend validation claims, follow that chapter's P-256 signing and backend-status guidance;
-selecting an approved algorithm does not establish a validated deployment.
+For backend validation claims, follow the chapter's backend-status guidance. For licensing
+document signatures, read [ML-DSA-65 Signing And Licensing Keys](../../../docs/src/cryptography.md#ml-dsa-65-signing-and-licensing-keys).
 For cluster continuity and public identity inspection, read
 [Node Settings → Permanent Cluster Identity](../../../docs/src/node-settings.md#permanent-cluster-identity).
 For node tags and detected properties, read [Selecting Nodes](../../../docs/src/placement.md#selecting-nodes)
