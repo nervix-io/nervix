@@ -508,7 +508,7 @@ impl EmitterConnectorContext {
         let reason = emitter_error_message(error);
         self.runtime.events().report_error(format!(
             "failed to close {} emitter '{}' in domain '{}': {reason}",
-            kind.connector().to_string().to_ascii_lowercase(),
+            kind.connector(),
             self.emitter.as_str(),
             self.domain.as_str(),
         ));

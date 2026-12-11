@@ -238,10 +238,12 @@ impl LiveWindowState {
         let mut argument_records = Vec::with_capacity(snapshot.entries.len());
         for entry in &snapshot.entries {
             input_records.push(MaterializedGenerationRecord {
+                _identity: None,
                 branch: entry.key.clone(),
                 row: entry.record.clone(),
             });
             argument_records.push(MaterializedGenerationRecord {
+                _identity: None,
                 branch: None,
                 row: entry.arguments.clone(),
             });
@@ -516,6 +518,7 @@ impl WindowCheckpointBuilder {
             let record = RuntimeRow::new(Arc::clone(&batch), row, metadata)
                 .change_context(WindowArchiveError::GroupRows)?;
             records.push(MaterializedGenerationRecord {
+                _identity: None,
                 branch: self.window.branch.clone(),
                 row: record,
             });
@@ -555,6 +558,7 @@ impl WindowCheckpointBuilder {
             let record = RuntimeRow::new(Arc::clone(&batch), row, metadata)
                 .change_context(WindowArchiveError::GroupRows)?;
             records.push(MaterializedGenerationRecord {
+                _identity: None,
                 branch: None,
                 row: record,
             });
@@ -885,6 +889,8 @@ mod tests {
         let input = window.input_schema.arrow_schema();
         let arguments = WindowArgumentColumns::snapshot_schema(&window.plan);
         let generation = Generation {
+            owner_bytes: 0,
+            _private: None,
             revision,
             value: Some(WindowPublishedSnapshot::Live(published.clone())),
         };
@@ -1363,6 +1369,8 @@ mod tests {
             .assured("an empty window publishes");
         never_admitted.incarnation = None;
         let generation = Generation {
+            owner_bytes: 0,
+            _private: None,
             revision: 4,
             value: Some(WindowPublishedSnapshot::Live(never_admitted)),
         };
@@ -1374,6 +1382,8 @@ mod tests {
             "an empty forced-recovery window restores empty"
         );
         let unpublished = Generation {
+            owner_bytes: 0,
+            _private: None,
             revision: 0,
             value: None,
         };
@@ -1418,6 +1428,8 @@ mod tests {
             let input = window.input_schema.arrow_schema();
             let arguments = WindowArgumentColumns::snapshot_schema(&window.plan);
             let generation = Generation {
+                owner_bytes: 0,
+                _private: None,
                 revision: 2,
                 value: Some(WindowPublishedSnapshot::Live(published)),
             };

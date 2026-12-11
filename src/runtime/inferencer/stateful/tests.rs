@@ -64,13 +64,11 @@ fn shuttle_a_forced_inferencer_publication_holds_every_row_acknowledged_before_t
     };
 
     let tensors = [vec![1.0, 10.0], vec![3.0, 30.0]].map(|values| {
-        Arc::new(NativeGeneration {
-            tensors: vec![
-                Tensor::<f32>::from_array(([2], values))
-                    .assured("the fixed F32 fixture builds")
-                    .into_dyn(),
-            ],
-        })
+        Arc::new(NativeGeneration::from_successors(vec![
+            Tensor::<f32>::from_array(([2], values))
+                .assured("the fixed F32 fixture builds")
+                .into_dyn(),
+        ]))
     });
     nervix_model_harness::shuttle::check_interleavings(move || {
         let tensors = tensors.clone();
@@ -157,7 +155,9 @@ fn shuttle_a_forced_inferencer_publication_holds_every_row_acknowledged_before_t
                 .published_generation()
                 .assured("the cut retained a native publication");
             assert_eq!(retained.incarnation, 17);
-            let (_, values) = retained.generation.tensors[0]
+            let (_, values) = retained
+                .generation
+                .input(0)
                 .try_extract_tensor::<f32>()
                 .assured("the captured tensor is F32");
             let expected = if before == 1 {
@@ -187,7 +187,9 @@ fn shuttle_a_forced_inferencer_publication_holds_every_row_acknowledged_before_t
             let retained = captured
                 .published_generation()
                 .assured("the frozen publication remains present");
-            let (_, values) = retained.generation.tensors[0]
+            let (_, values) = retained
+                .generation
+                .input(0)
                 .try_extract_tensor::<f32>()
                 .assured("the retained tensor stays F32");
             assert_eq!(
@@ -281,20 +283,16 @@ fn shuttle_inferencer_publication_keeps_captured_tensors_stable_through_handoff_
         RuntimeState, RuntimeStatePlacement, inferencer_state::ReplicatedInferencerState,
         published_generation::PublishedGenerations,
     };
-    let first = Arc::new(NativeGeneration {
-        tensors: vec![
-            Tensor::<f32>::from_array(([2], vec![1.0, 10.0]))
-                .expect("the bounded native fixture builds")
-                .into_dyn(),
-        ],
-    });
-    let second = Arc::new(NativeGeneration {
-        tensors: vec![
-            Tensor::<f32>::from_array(([2], vec![3.0, 30.0]))
-                .expect("the bounded native fixture builds")
-                .into_dyn(),
-        ],
-    });
+    let first = Arc::new(NativeGeneration::from_successors(vec![
+        Tensor::<f32>::from_array(([2], vec![1.0, 10.0]))
+            .expect("the bounded native fixture builds")
+            .into_dyn(),
+    ]));
+    let second = Arc::new(NativeGeneration::from_successors(vec![
+        Tensor::<f32>::from_array(([2], vec![3.0, 30.0]))
+            .expect("the bounded native fixture builds")
+            .into_dyn(),
+    ]));
     nervix_model_harness::shuttle::check_interleavings(move || {
         let first = first.clone();
         let second = second.clone();
@@ -361,7 +359,8 @@ fn shuttle_inferencer_publication_keeps_captured_tensors_stable_through_handoff_
                 .expect("the first batch published")
                 .generation
                 .clone();
-            let before = writer_value.tensors[0]
+            let before = writer_value
+                .input(0)
                 .try_extract_tensor::<f32>()
                 .expect("F32 fixture")
                 .1
@@ -389,7 +388,8 @@ fn shuttle_inferencer_publication_keeps_captured_tensors_stable_through_handoff_
             );
             assert_eq!(
                 before,
-                writer_value.tensors[0]
+                writer_value
+                    .input(0)
                     .try_extract_tensor::<f32>()
                     .expect("F32 fixture")
                     .1
@@ -399,6 +399,91 @@ fn shuttle_inferencer_publication_keeps_captured_tensors_stable_through_handoff_
             );
             next.await.expect("the modeled submission finishes");
             branch.await.expect("the modeled branch finishes");
+        });
+    });
+}
+
+#[test]
+fn carried_tensor_bytes_follow_distinct_branch_publications_and_their_readers() {
+    let executor = Executor::default();
+    let memory = executor.held_memory();
+    let line = memory.line(nervix_models::HeldMemoryHolder::State);
+    let generation = |value| {
+        let tensor = Tensor::<f32>::from_array(([2], vec![value; 2]))
+            .expect("the bounded native tensor builds")
+            .into_dyn();
+        Arc::new(NativeGeneration::from_successors(vec![tensor]).account(&line, 8))
+    };
+    let first_a = generation(1.0);
+    assert_eq!(memory.report().total_bytes, 8);
+    let branch_b = generation(2.0);
+    assert_eq!(memory.report().total_bytes, 16);
+    let snapshot_a = first_a.clone();
+    let branch_a = generation(3.0);
+    drop(first_a);
+    assert_eq!(memory.report().total_bytes, 24);
+    drop(snapshot_a);
+    assert_eq!(memory.report().total_bytes, 16);
+    drop(branch_b);
+    assert_eq!(memory.report().total_bytes, 8);
+    drop(branch_a);
+    assert_eq!(memory.report().total_bytes, 0);
+}
+
+#[test]
+fn initial_tensor_bytes_follow_branches_and_readers_sharing_the_definition() {
+    let memory = nervix_execution::HeldMemory::new();
+    let line = memory.line(nervix_models::HeldMemoryHolder::State);
+    let tensor = Tensor::<f32>::from_array(([2], vec![1.0, 10.0]))
+        .expect("the bounded native tensor builds")
+        .into_dyn();
+    let definition = Arc::new(PreparedInitial::new(vec![tensor], &line, 8));
+    assert_eq!(memory.report().total_bytes, 0);
+
+    let branch_a = Arc::new(NativeGeneration::carry_initial(&definition));
+    let branch_b = NativeGeneration::carry_initial(&definition);
+    let captured = branch_a.clone();
+    assert_eq!(branch_a.held_bytes(), 8);
+    assert_eq!(branch_b.held_bytes(), 8);
+    assert_eq!(memory.report().total_bytes, 8);
+    drop(branch_a);
+    drop(branch_b);
+    assert_eq!(memory.report().total_bytes, 8);
+    let (_, values) = captured
+        .tensor(0)
+        .expect("the capture still retains its tensor");
+    assert_eq!(values, &[1.0, 10.0]);
+    drop(captured);
+    assert_eq!(memory.report().total_bytes, 0);
+
+    let next = NativeGeneration::carry_initial(&definition);
+    assert_eq!(memory.report().total_bytes, 8);
+    drop(next);
+    assert_eq!(memory.report().total_bytes, 0);
+}
+
+#[cfg(feature = "shuttle")]
+#[test]
+fn shuttle_initial_tensor_bytes_follow_competing_branches() {
+    nervix_model_harness::shuttle::check_interleavings(|| {
+        shuttle::future::block_on(async {
+            let memory = nervix_execution::HeldMemory::new();
+            let line = memory.line(nervix_models::HeldMemoryHolder::State);
+            // Model the two lifetimes without involving their immutable native values.
+            let definition = Arc::new(PreparedInitial::new(Vec::new(), &line, 8));
+            let other_definition = definition.clone();
+            let other_memory = memory.clone();
+            let other = nervix_primitives::task::spawn(async move {
+                let branch = NativeGeneration::carry_initial(&other_definition);
+                assert_eq!(other_memory.report().total_bytes, 8);
+                drop(branch);
+            });
+            let branch = NativeGeneration::carry_initial(&definition);
+            assert_eq!(memory.report().total_bytes, 8);
+            other.await.expect("the other branch finishes");
+            assert_eq!(memory.report().total_bytes, 8);
+            drop(branch);
+            assert_eq!(memory.report().total_bytes, 0);
         });
     });
 }

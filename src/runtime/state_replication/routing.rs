@@ -656,6 +656,71 @@ impl StateReplicationRouting {
         }
     }
 
+    /// Candidates for unloading native state. An active domain can unload a former holder's
+    /// copy once the installed assignment leaves it with neither execution nor replica duties.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(lifecycle, reason = "selects native state after its execution stopped")
+    )]
+    pub(super) fn unused_graph_states(
+        &self,
+        domain: &DomainName,
+        local: Option<&ClusterNodeName>,
+    ) -> Vec<Arc<StateReplicationRoute>> {
+        self.current
+            .load()
+            .routes
+            .values()
+            .filter(|route| {
+                let placement = route.placement();
+                &placement.domain == domain
+                    && matches!(
+                        placement.state,
+                        RuntimeState::Deduplicator { .. }
+                            | RuntimeState::Inferencer { .. }
+                            | RuntimeState::MaterializedRelay { .. }
+                            | RuntimeState::WindowProcessor { .. }
+                    )
+                    && local.is_none_or(|local| {
+                        let assignment = route.assignment.load();
+                        assignment.as_ref().is_some_and(|assignment| {
+                            assignment.checkpoint_owners.is_some() && !assignment.assigned_to(local)
+                        })
+                    })
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// Retire a stopped carrier by identity, so a later installation at the same key survives.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(lifecycle, reason = "unloads one checkpointed native state carrier")
+    )]
+    pub(super) fn retire_unused_graph_state(&self, route: &Arc<StateReplicationRoute>) {
+        let placement = route.placement();
+        let preceding = self.current.rcu(|current| {
+            let mut next = current.as_ref().clone();
+            if next
+                .routes
+                .get(placement)
+                .is_some_and(|current| Arc::ptr_eq(current, route))
+            {
+                route.end();
+                next.routes.remove(placement);
+            }
+            next
+        });
+        if preceding
+            .routes
+            .get(placement)
+            .is_some_and(|previous| Arc::ptr_eq(previous, route))
+            && let Some(published) = self.materialized_unit(&placement.unit_ref())
+        {
+            published.retire(route);
+        }
+    }
+
     /// Retire only the carrier whose final empty checkpoint was just flushed. A replacement
     /// under the same placement is a different lifetime and survives a late eviction cleanup.
     #[cfg_attr(

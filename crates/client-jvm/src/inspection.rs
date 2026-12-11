@@ -84,13 +84,25 @@ pub(super) fn counts<'local>(
     let Some(value) = value else {
         return Ok(JObject::null());
     };
+    let private = optional_unsigned(
+        env,
+        value.resident_memory.map(|memory| memory.private_bytes),
+    )?;
+    let shared = optional_unsigned(
+        env,
+        value
+            .resident_memory
+            .map(|memory| memory.shared_input_bytes),
+    )?;
     Ok(env.new_object(
         jni_str!("io/nervix/client/Nervix$InspectionCounts"),
-        jni_sig!("(JJJ)V"),
+        jni_sig!("(JJJLjava/lang/Long;Ljava/lang/Long;)V"),
         &[
             JValue::Long(value.branches.cast_signed()),
             JValue::Long(value.rows.cast_signed()),
             JValue::Long(value.bytes.cast_signed()),
+            JValue::Object(&private),
+            JValue::Object(&shared),
         ],
     )?)
 }
