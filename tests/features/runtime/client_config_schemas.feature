@@ -371,7 +371,7 @@ Feature: Declared connector client configuration
     When these Plexus commands are executed on the leader node
       """
       CREATE NATS CLIENT checked CONFIG {
-        'addr' = 'nats://127.0.0.1:4222',
+        'addr' = 'nats://127.0.0.1:4222', 'max_message_size' = 1048576,
         'timeout_ms' = '100'
       };
       SHOW CREATE CLIENT checked;

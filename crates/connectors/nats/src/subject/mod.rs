@@ -35,8 +35,9 @@
     nervix_lint,
     nervix::host_services(
         executor,
+        cancellation,
         reason = "the NATS subject emitter runs its client's credential work on its node's \
-                  bounded executor"
+                  bounded executor and stops its instance on a receive-limit failure"
     )
 )]
 
@@ -464,6 +465,7 @@ impl NatsSubjectEmitter {
             &config.config,
             config.retry_policy,
             refusals,
+            host.client_receive_stop(),
         )
         .await?;
         Ok(Self {
@@ -492,6 +494,7 @@ impl NatsSubjectEmitter {
         config: &[ClientConfigEntry],
         retry_policy: ParsedRetryPolicy,
         refusals: NatsRefusals,
+        receive_stop: nervix_connector::ClientReceiveStop,
     ) -> EmitterStartResult<NatsClientOptions> {
         let prepared = match NatsClientOptions::from_config(executor, config).await {
             Ok(prepared) => prepared,
@@ -513,7 +516,8 @@ impl NatsSubjectEmitter {
         let connected_once = StdArc::new(AtomicBool::new(false));
         let event_connected_once = connected_once.clone();
         let delay_connected_once = connected_once;
-        let options = prepared
+        let mut prepared = prepared.stopping_on_receive_limit(receive_stop);
+        prepared.options = prepared
             .options
             .event_callback(move |event| {
                 let connected_once = event_connected_once.clone();
@@ -532,10 +536,7 @@ impl NatsSubjectEmitter {
                     delay_connected_once.load(Ordering::Relaxed),
                 )
             });
-        Ok(NatsClientOptions {
-            address: prepared.address,
-            options,
-        })
+        Ok(prepared)
     }
 
     pub(crate) async fn connect_client(
@@ -741,12 +742,17 @@ mod tests {
                     value: "nats://127.0.0.1:1".into(),
                 },
                 ClientConfigEntry {
+                    key: "max_message_size".into(),
+                    value: "1048576".into(),
+                },
+                ClientConfigEntry {
                     key: "credentials_file".into(),
                     value: path.into(),
                 },
             ],
             policy,
             NatsRefusals::channel(NatsSubjectEmitter::KIND.external_outcomes()).0,
+            nervix_connector::ClientReceiveStop::default(),
         )
         .await;
         let error = match result {
@@ -800,10 +806,16 @@ mod tests {
             backoff: Duration::from_millis(50),
             max_backoff: Duration::from_millis(200),
         };
-        let mut entries = vec![ClientConfigEntry {
-            key: "addr".to_string(),
-            value: addr.to_string(),
-        }];
+        let mut entries = vec![
+            ClientConfigEntry {
+                key: "addr".to_string(),
+                value: addr.to_string(),
+            },
+            ClientConfigEntry {
+                key: "max_message_size".into(),
+                value: "1048576".into(),
+            },
+        ];
         for (key, value) in config {
             entries.push(ClientConfigEntry {
                 key: (*key).to_string(),
@@ -819,6 +831,7 @@ mod tests {
             &entries,
             policy,
             refusals,
+            nervix_connector::ClientReceiveStop::default(),
         )
         .await
         .assured("the emitter configuration prepares");
@@ -837,10 +850,16 @@ mod tests {
     #[nervix_primitives::test]
     async fn a_refused_login_fails_the_resume_as_the_setup_s() {
         let server = ScriptedServer::start().await;
-        let entries = [ClientConfigEntry {
-            key: "addr".to_string(),
-            value: server.addr(),
-        }];
+        let entries = [
+            ClientConfigEntry {
+                key: "addr".to_string(),
+                value: server.addr(),
+            },
+            ClientConfigEntry {
+                key: "max_message_size".into(),
+                value: "1048576".into(),
+            },
+        ];
         let (refusals, refused) =
             NatsRefusals::channel(NatsSubjectEmitter::KIND.external_outcomes());
         let prepared = NatsSubjectEmitter::prepare_client(
@@ -851,6 +870,7 @@ mod tests {
                 max_backoff: Duration::from_millis(200),
             },
             refusals,
+            nervix_connector::ClientReceiveStop::default(),
         )
         .await
         .assured("the emitter configuration prepares");

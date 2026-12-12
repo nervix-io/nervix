@@ -28,13 +28,18 @@ fn an_exclusion_group_accepts_absence_or_one_key_and_refuses_every_pair() {
         .client()
         .assured("NATS declares its client")
         .config;
-    let address = entry("addr", "nats://127.0.0.1:4222");
+    let required = [
+        entry("addr", "nats://127.0.0.1:4222"),
+        entry("max_message_size", "1048576"),
+    ];
     schema
-        .validate(std::slice::from_ref(&address))
+        .validate(&required)
         .assured("authentication may be absent");
     for key in ["credentials_file", "nkey_seed", "token"] {
+        let mut config = required.to_vec();
+        config.push(entry(key, "secret"));
         schema
-            .validate(&[address.clone(), entry(key, "secret")])
+            .validate(&config)
             .assured("one declared authentication method is accepted");
     }
     for (first, second) in [
@@ -46,15 +51,11 @@ fn an_exclusion_group_accepts_absence_or_one_key_and_refuses_every_pair() {
             ClientConfigSchema::validate,
             ClientConfigSchema::validate_rendered,
         ] {
-            let report = validate(
-                schema,
-                &[
-                    address.clone(),
-                    entry(second, "second-secret"),
-                    entry(first, "first-secret"),
-                ],
-            )
-            .expect_err("the exclusion is independent of entry order and rendering stage");
+            let mut config = required.to_vec();
+            config.push(entry(second, "second-secret"));
+            config.push(entry(first, "first-secret"));
+            let report = validate(schema, &config)
+                .expect_err("the exclusion is independent of entry order and rendering stage");
             assert_eq!(
                 report.current_context(),
                 &ClientConfigSchemaError::MutuallyExclusive { first, second }

@@ -1,4 +1,50 @@
 Feature: NATS emission
+  Scenario Outline: The Nervix client receive limit stops a NATS emitter during its handshake
+    Given NATS is running
+    And runtime replication is configured with replica count <replica_count> and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    And client "observer" is connected to the leader node
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE SCHEMA event (seq I64);
+      CREATE WIRE JSON SCHEMA event_wire MODE STRICT (seq integer);
+      CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
+      CREATE NATS CLIENT intake_client
+        CONFIG { 'addr' = '{{nats_addr}}', 'max_message_size' = 1048576 };
+      CREATE NATS CLIENT emitter_client
+        CONFIG { 'addr' = '{{nats_addr}}', 'max_message_size' = 64 };
+      CREATE NATS SUBJECT INGESTOR intake
+        FROM intake_client SUBJECT 'emitter_receive_limit_{{test_id}}'
+        QUEUE GROUP 'reader_{{test_id}}' INSTANCES 1 MODE NO ACK
+        ON QUIESCE DROP DECODE USING event_codec
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
+      CREATE NATS SUBJECT EMITTER output FROM events
+        TO emitter_client SUBJECT 'emitter_limit_out_{{test_id}}'
+        MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 1s ON LOST IN FLIGHT RESEND
+        ENCODE USING event_codec INHERIT ALL FLUSH IMMEDIATE;
+      CREATE SUBSCRIPTION events_subscription TO events;
+      START;
+      """
+    Then within "20s" repeatedly publishing NATS message to subject "emitter_receive_limit_{{test_id}}" yields a relay subscription payload
+      """
+      {"seq":1}
+      """
+    And within "20s" client "observer" receives a runtime error containing "configured maximum is 64 bytes"
+    When these Plexus commands are executed on the leader node
+      """
+      STOP;
+      """
+
+    Examples:
+      | cluster_size | replica_count |
+      | 1            | 0             |
+      | 3            | 1             |
+
   @nats_stream_pub_ack @nats_stream_message_id
   Scenario Outline: A NATS STREAM emitter confirms publication and the stream deduplicates a repeated message ID
     Given Kafka is running
@@ -26,7 +72,7 @@ Feature: NATS emission
           MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
         ON QUIESCE SUSPEND DECODE USING notification_codec
         TO notifications INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
-      CREATE NATS CLIENT nats_main CONFIG { 'addr' = '{{nats_addr}}' };
+      CREATE NATS CLIENT nats_main CONFIG { 'addr' = '{{nats_addr}}', 'max_message_size' = 1048576 };
       CREATE NATS STREAM EMITTER stream_output FROM notifications
         TO nats_main STREAM 'orders_{{test_id}}' SUBJECT 'orders_out_{{test_id}}'
           MODE ACK SEQUENTIAL ACK TIMEOUT 5s RETRY POLICY BACKOFF 100ms MAX 1s
@@ -105,7 +151,7 @@ Feature: NATS emission
           MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
         ON QUIESCE SUSPEND DECODE USING notification_codec
         TO notifications INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
-      CREATE NATS CLIENT nats_main CONFIG { 'addr' = '{{nats_addr}}' };
+      CREATE NATS CLIENT nats_main CONFIG { 'addr' = '{{nats_addr}}', 'max_message_size' = 1048576 };
       CREATE NATS STREAM EMITTER stream_output FROM notifications
         TO nats_main STREAM 'captured_{{test_id}}' SUBJECT 'outside_{{test_id}}'
           MODE ACK SEQUENTIAL ACK TIMEOUT 5s RETRY POLICY BACKOFF 100ms MAX 1s
@@ -177,7 +223,7 @@ Feature: NATS emission
         FROM notifications_endpoint MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING ingest_codec
         TO notifications INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
-      CREATE NATS CLIENT nats_main CONFIG { 'addr' = '{{nats_addr}}' };
+      CREATE NATS CLIENT nats_main CONFIG { 'addr' = '{{nats_addr}}', 'max_message_size' = 1048576 };
       CREATE NATS STREAM EMITTER stream_output FROM notifications
         TO nats_main STREAM 'named_{{test_id}}' SUBJECT 'other_in_{{test_id}}'
           MODE ACK SEQUENTIAL ACK TIMEOUT 5s RETRY POLICY BACKOFF 100ms MAX 1s GIVE UP AFTER 3s
@@ -244,7 +290,7 @@ Feature: NATS emission
         FROM notifications_endpoint MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING ingest_codec
         TO notifications INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
-      CREATE NATS CLIENT nats_main CONFIG { 'addr' = '{{nats_addr}}' };
+      CREATE NATS CLIENT nats_main CONFIG { 'addr' = '{{nats_addr}}', 'max_message_size' = 1048576 };
       CREATE NATS STREAM EMITTER stream_output FROM notifications
         TO nats_main STREAM 'bounded_{{test_id}}' SUBJECT 'bounded_in_{{test_id}}'
           MODE ACK SEQUENTIAL ACK TIMEOUT 5s RETRY POLICY BACKOFF 100ms MAX 1s
@@ -306,7 +352,7 @@ Feature: NATS emission
           MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
         ON QUIESCE SUSPEND DECODE USING notification_codec
         TO notifications INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
-      CREATE NATS CLIENT nats_main CONFIG { 'addr' = '{{nats_controlled_addr}}' };
+      CREATE NATS CLIENT nats_main CONFIG { 'addr' = '{{nats_controlled_addr}}', 'max_message_size' = 1048576 };
       CREATE NATS STREAM EMITTER stream_output FROM notifications
         TO nats_main STREAM 'lost_ack_{{test_id}}' SUBJECT 'lost_ack_out_{{test_id}}'
           MODE ACK SEQUENTIAL ACK TIMEOUT 1s RETRY POLICY BACKOFF 100ms MAX 1s
@@ -357,7 +403,7 @@ Feature: NATS emission
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
       CREATE WIRE JSON CODEC core_loss_codec FROM WIRE SCHEMA core_loss_wire TO SCHEMA core_loss_event;
       CREATE RELAY core_loss_events SCHEMA core_loss_input UNPARAMETRIZED;
-      CREATE NATS CLIENT core_loss_in CONFIG { 'addr' = '{{nats_addr}}' };
+      CREATE NATS CLIENT core_loss_in CONFIG { 'addr' = '{{nats_addr}}', 'max_message_size' = 1048576 };
       CREATE NATS SUBJECT INGESTOR core_loss_ingestor
         FROM core_loss_in SUBJECT 'core_loss_in_{{test_id}}'
         QUEUE GROUP 'core_loss_group_{{test_id}}' INSTANCES 1 MODE NO ACK
@@ -367,7 +413,7 @@ Feature: NATS emission
           UNPARAMETRIZED
           FLUSH IMMEDIATE;
       CREATE NATS CLIENT core_loss_out CONFIG {
-        'addr' = '{{nats_controlled_addr}}',
+        'addr' = '{{nats_controlled_addr}}', 'max_message_size' = 1048576,
         'timeout_ms' = '60000'
       };
       CREATE NATS SUBJECT EMITTER core_loss_output FROM core_loss_events
@@ -414,7 +460,7 @@ Feature: NATS emission
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
       CREATE WIRE JSON CODEC core_loss_codec FROM WIRE SCHEMA core_loss_wire TO SCHEMA core_loss_event;
       CREATE RELAY core_loss_events SCHEMA core_loss_event UNPARAMETRIZED;
-      CREATE NATS CLIENT core_loss_in CONFIG { 'addr' = '{{nats_addr}}' };
+      CREATE NATS CLIENT core_loss_in CONFIG { 'addr' = '{{nats_addr}}', 'max_message_size' = 1048576 };
       CREATE NATS SUBJECT INGESTOR core_loss_ingestor
         FROM core_loss_in SUBJECT 'core_loss_in_{{test_id}}'
         QUEUE GROUP 'core_loss_group_{{test_id}}' INSTANCES 1 MODE NO ACK
@@ -425,7 +471,7 @@ Feature: NATS emission
           UNPARAMETRIZED
           FLUSH IMMEDIATE;
       CREATE NATS CLIENT core_loss_out CONFIG {
-        'addr' = '{{nats_controlled_addr}}',
+        'addr' = '{{nats_controlled_addr}}', 'max_message_size' = 1048576,
         'timeout_ms' = '60000'
       };
       CREATE NATS SUBJECT EMITTER core_loss_output FROM core_loss_events
@@ -511,7 +557,7 @@ Feature: NATS emission
 
       CREATE NATS CLIENT nats_main
         CONFIG {
-          'addr' = '{{nats_addr}}'
+          'addr' = '{{nats_addr}}', 'max_message_size' = 1048576
         };
 
       CREATE NATS SUBJECT INGESTOR columnar_events_in
@@ -623,7 +669,7 @@ Feature: NATS emission
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE NATS CLIENT nats_main
         CONFIG {
-          'addr' = '{{nats_addr}}'
+          'addr' = '{{nats_addr}}', 'max_message_size' = 1048576
         };
         CREATE NATS SUBJECT EMITTER nats_notifications FROM notifications TO nats_main SUBJECT 'notifications_out_{{test_id}}' MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ON LOST IN FLIGHT RESEND ENCODE USING notification_codec
         INHERIT ALL
@@ -689,7 +735,7 @@ Feature: NATS emission
 
       CREATE NATS CLIENT nats_main
         CONFIG {
-          'addr' = '{{nats_addr}}'
+          'addr' = '{{nats_addr}}', 'max_message_size' = 1048576
         };
 
       CREATE NATS SUBJECT INGESTOR narrow_events_in
@@ -779,7 +825,7 @@ Feature: NATS emission
           PARAMETRIZED BY by_kafka_notifications
           SET user_id = message.user_id
           FLUSH IMMEDIATE;
-      CREATE NATS CLIENT nats_main CONFIG { 'addr' = '{{nats_addr}}' };
+      CREATE NATS CLIENT nats_main CONFIG { 'addr' = '{{nats_addr}}', 'max_message_size' = 1048576 };
       CREATE NATS STREAM EMITTER nats_jetstream FROM notifications
         TO nats_main STREAM 'notifications_{{test_id}}' SUBJECT 'jetstream_out_{{test_id}}'
           MODE ACK SEQUENTIAL ACK TIMEOUT 1s
@@ -850,7 +896,7 @@ Feature: NATS emission
         FROM WIRE SCHEMA window_record_wire
         TO SCHEMA window_record;
       CREATE RELAY window_records SCHEMA window_input UNPARAMETRIZED;
-      CREATE NATS CLIENT nats_in CONFIG { 'addr' = '{{nats_addr}}' };
+      CREATE NATS CLIENT nats_in CONFIG { 'addr' = '{{nats_addr}}', 'max_message_size' = 1048576 };
       CREATE NATS SUBJECT INGESTOR window_in
         FROM nats_in SUBJECT 'window_in_{{test_id}}' QUEUE GROUP 'window_in_group_{{test_id}}' INSTANCES 1 MODE NO ACK
         ON QUIESCE DROP DECODE USING window_input_codec
@@ -858,7 +904,7 @@ Feature: NATS emission
           INHERIT ALL
           UNPARAMETRIZED
           FLUSH IMMEDIATE;
-      CREATE NATS CLIENT nats_out CONFIG { 'addr' = '{{nats_controlled_addr}}' };
+      CREATE NATS CLIENT nats_out CONFIG { 'addr' = '{{nats_controlled_addr}}', 'max_message_size' = 1048576 };
       CREATE NATS STREAM EMITTER window_out FROM window_records
         TO nats_out STREAM 'window_{{test_id}}' SUBJECT 'window_out_{{test_id}}'
           MODE ACK PARALLEL MAX 16384 ACK TIMEOUT 3s
@@ -928,7 +974,7 @@ Feature: NATS emission
           UNPARAMETRIZED
           FLUSH IMMEDIATE;
       CREATE NATS CLIENT held_nats CONFIG {
-        'addr' = '{{nats_controlled_addr}}',
+        'addr' = '{{nats_controlled_addr}}', 'max_message_size' = 1048576,
         'timeout_ms' = '1000'
       };
       CREATE NATS SUBJECT EMITTER held_output FROM held_events

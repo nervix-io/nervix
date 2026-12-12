@@ -116,8 +116,6 @@ const INGESTOR_TRANSPORT_REDELIVERIES_TOTAL: &str = "ingestor_transport_redelive
 const INGESTOR_DECODE_REJECTIONS_TOTAL: &str = "ingestor_decode_rejections_total";
 const INGESTOR_OVERSIZED_PAYLOADS_TOTAL: &str = "ingestor_oversized_payloads_total";
 const INGESTOR_HEADER_VALUES_DROPPED_TOTAL: &str = "ingestor_header_values_dropped_total";
-const INGESTOR_READ_AHEAD_DROPPED_PAYLOADS_TOTAL: &str =
-    "ingestor_read_ahead_dropped_payloads_total";
 const INGESTOR_RATE_LIMIT_HELD_TOTAL: &str = "ingestor_rate_limit_held_total";
 const INGESTOR_RATE_LIMIT_HOLD_SECONDS_TOTAL: &str = "ingestor_rate_limit_hold_seconds_total";
 const INGESTOR_RATE_LIMIT_REJECTED_TOTAL: &str = "ingestor_rate_limit_rejected_total";
@@ -1941,7 +1939,6 @@ struct PrometheusMetrics {
     ingestor_decode_rejections_total: IntCounterVec,
     ingestor_oversized_payloads_total: IntCounterVec,
     ingestor_header_values_dropped_total: IntCounterVec,
-    ingestor_read_ahead_dropped_payloads_total: IntCounterVec,
     ingestor_rate_limit_held_total: IntCounterVec,
     ingestor_rate_limit_hold_seconds_total: CounterVec,
     ingestor_rate_limit_rejected_total: IntCounterVec,
@@ -2372,20 +2369,6 @@ impl PrometheusMetrics {
             "the metric name, help text and label names are constants that satisfy Prometheus \
              naming rules",
         );
-        let ingestor_read_ahead_dropped_payloads_total = IntCounterVec::new(
-            Opts::new(
-                INGESTOR_READ_AHEAD_DROPPED_PAYLOADS_TOTAL,
-                "Total payloads a connector dropped because its bounded read-ahead had no \
-                 capacity for traffic without broker flow control.",
-            )
-            .namespace("nervix"),
-            INGESTOR_QUIESCE_PROMETHEUS_LABELS,
-        )
-        .assured(
-            "the metric name, help text and label names are constants that satisfy Prometheus \
-             naming rules",
-        );
-
         registry.register(Box::new(messages_total.clone())).assured(
             "this registry is built here and each metric is registered once under a distinct name",
         );
@@ -2515,12 +2498,6 @@ impl PrometheusMetrics {
             );
         registry
             .register(Box::new(ingestor_header_values_dropped_total.clone()))
-            .assured(
-                "this registry is built here and each metric is registered once under a distinct \
-                 name",
-            );
-        registry
-            .register(Box::new(ingestor_read_ahead_dropped_payloads_total.clone()))
             .assured(
                 "this registry is built here and each metric is registered once under a distinct \
                  name",
@@ -2776,7 +2753,6 @@ impl PrometheusMetrics {
             ingestor_decode_rejections_total,
             ingestor_oversized_payloads_total,
             ingestor_header_values_dropped_total,
-            ingestor_read_ahead_dropped_payloads_total,
             ingestor_rate_limit_held_total,
             ingestor_rate_limit_hold_seconds_total,
             ingestor_rate_limit_rejected_total,
@@ -4358,33 +4334,6 @@ impl RuntimeMetrics {
             ])
     }
 
-    /// The read-ahead overflow report of an ingestor unit on this physical node, which registers
-    /// its count at zero. Resolve once when composing a connector: the connector's driver retains
-    /// the report and records each drop through this child without reaching the registry,
-    /// including while the ingestor host waits on acknowledgement.
-    pub(crate) fn ingestor_read_ahead_dropped_payloads(
-        &self,
-        domain: &DomainName,
-        ingestor: &IngestorName,
-        unit: Unit,
-        physical_node_id: Option<&ClusterNodeName>,
-        kind: nervix_models::IngestorEntityKind,
-    ) -> nervix_connector::IngestorReadAheadOverflow {
-        let dropped = self
-            .series
-            .prometheus
-            .ingestor_read_ahead_dropped_payloads_total
-            .with_label_values(&[
-                domain.as_str(),
-                ingestor.as_str(),
-                physical_node_label(physical_node_id),
-                instance_label(unit).as_ref(),
-                kind.connector().as_ref(),
-                kind.entity_keyword(),
-            ]);
-        nervix_connector::IngestorReadAheadOverflow::new(move || dropped.inc())
-    }
-
     /// Counts one restore of `window` on `physical_node_id` in which branches continued from
     /// running copies.
     pub(crate) fn record_window_state_recovery(
@@ -4804,7 +4753,6 @@ impl RuntimeMetrics {
                 &prometheus.ingestor_decode_rejections_total,
                 &prometheus.ingestor_oversized_payloads_total,
                 &prometheus.ingestor_header_values_dropped_total,
-                &prometheus.ingestor_read_ahead_dropped_payloads_total,
                 &prometheus.ingestor_rate_limit_held_total,
                 &prometheus.ingestor_rate_limit_rejected_total,
                 &prometheus.ingestor_rate_limit_program_rejections_total,

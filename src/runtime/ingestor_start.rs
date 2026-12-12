@@ -32,7 +32,7 @@ pub(super) enum ScheduledIngestorStart {
 
 /// One running ingestor: the tasks its source runs in and the branch runtimes its routes feed.
 pub(super) struct IngestorRuntime {
-    pub(super) shutdown: watch::Sender<bool>,
+    pub(super) shutdown: StdArc<watch::Sender<bool>>,
     pub(super) parametrized: Vec<Arc<IngestorRouteRuntime>>,
     pub(super) tasks: Vec<JoinHandle<()>>,
     /// The originator the unit commits its domain offsets through, which a rebind of the offsets

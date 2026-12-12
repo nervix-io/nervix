@@ -189,56 +189,6 @@ Feature: Connector buffers contribute to the node's held memory
       | 1     |
       | 3     |
 
-  Scenario Outline: <broker> read-ahead is counted while the previous message is held on <nodes> nodes
-    Given <broker> is running
-    And runtime replication is configured with replica count 0 and snapshot interval "100ms"
-    And a <nodes> node nervix cluster is started
-    And the leader node is configured with these Plexus commands
-      """
-      CREATE UNPACED DOMAIN {{domain}};
-      CREATE SCHEMA event (seq I64, body STRING);
-      CREATE WIRE JSON SCHEMA wire_event MODE STRICT (seq integer, body string);
-      CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA wire_event TO SCHEMA event;
-      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
-      <client>
-      CREATE <kind> INGESTOR intake FROM broker <locator> MODE NO ACK
-        ON QUIESCE DROP DECODE USING event_codec
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
-      CREATE SUBSCRIPTION received TO events;
-      START;
-      """
-    Then within "10s" node "node-1" eventually reports describe ingestor "intake" as "status: running"
-    And the last command output owner is saved as placeholder "owner"
-    Given ingestor "intake" pauses inside dispatch
-    When <broker> message is published to <destination> "held_{{test_id}}"
-      """
-      {"seq":1,"body":"first"}
-      """
-    Then ingestor "intake" reaches the dispatch pause
-    And node "{{owner}}" eventually reports held memory "ingest" between 1 and 64 bytes
-    When <broker> message is published to <destination> "held_{{test_id}}"
-      """
-      {"seq":2,"body":"abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz"}
-      """
-    Then node "{{owner}}" eventually reports held memory "ingest" between 300 and 4096 bytes
-    And node "{{owner}}" eventually reports held memory "total" between 300 and 4096 bytes
-    When ingestor "intake" leaves the dispatch pause
-    Then within "10s" the relay subscription receives payloads in order
-      """
-      "seq":1
-      "seq":2
-      """
-    When these Plexus commands are executed on the leader node
-      """
-      STOP;
-      """
-    Then every node eventually reports held memory "total" between 0 and 0 bytes
-
-    Examples:
-      | nodes | broker | client                                                                                               | kind       | locator                                      | destination |
-      | 1     | MQTT   | CREATE MQTT CLIENT broker CONFIG {'addr' = '{{mqtt_addr}}', 'client_id' = 'read-ahead-{{test_id}}'}; | MQTT TOPIC | TOPIC 'held_{{test_id}}' SESSION CLEAN QOS 0 | topic       |
-      | 3     | MQTT   | CREATE MQTT CLIENT broker CONFIG {'addr' = '{{mqtt_addr}}', 'client_id' = 'read-ahead-{{test_id}}'}; | MQTT TOPIC | TOPIC 'held_{{test_id}}' SESSION CLEAN QOS 0 | topic       |
-
   Scenario Outline: Redis reads no message ahead of intake while the previous one is held on <nodes> nodes
     Given Redis is running
     And runtime replication is configured with replica count 0 and snapshot interval "100ms"

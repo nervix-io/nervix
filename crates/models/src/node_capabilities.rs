@@ -66,7 +66,6 @@ pub struct ConnectorHostCapabilities {
     pub partition_topology_poll_interval: std::time::Duration,
     pub syslog_intake_queue_capacity: NonZeroU64,
     pub syslog_read_chunk_bytes: NonZeroU64,
-    pub mqtt_read_ahead_headroom: NonZeroU64,
 }
 
 /// The local gossip bounds of one run: what it queues from its peers and how long it keeps a
