@@ -43,7 +43,8 @@ use arch_into::ArchInto as _;
 use bytes::Bytes;
 use error_stack::Report;
 use futures_util::StreamExt as _;
-use meticulous::ResultExt as _;
+use meticulous::{OptionExt as _, ResultExt as _};
+use nervix_execution::{MemoryClass, Reservation};
 use nervix_interconnect::{
     ChargedItem, DuplexItems, DuplexResponses, DuplexSender, HandlerRegistrationError,
     InterconnectDuplexRequest, PoolClass, RequestSubquota, StreamHandlerError, Transport,
@@ -58,7 +59,7 @@ use nervix_primitives::{
     collections::DashMap,
     stream::wrappers::ReceiverStream,
     sync::{
-        Arc,
+        Arc, CancellationToken,
         atomic::{AtomicU64, Ordering},
         mpsc, oneshot, watch,
     },
@@ -106,9 +107,17 @@ pub(super) enum ClientProducerLinkItem {
         limits: ClientProducerLimits,
         max_batch_bytes: NonZeroU64,
     },
+    /// Asks the owning node to hold `bytes` of its memory for the batch that will use `credit`.
+    Credit {
+        key: u64,
+        credit: NonZeroU64,
+        bytes: NonZeroU64,
+    },
     Submit {
         key: u64,
         submission: NonZeroU64,
+        /// The credit whose memory on the owning node the batch takes.
+        credit: NonZeroU64,
         batch: Vec<u8>,
     },
     /// The serving node counts the batch as possibly admitted from now on, and the owning node may
@@ -164,6 +173,17 @@ pub(super) enum ClientProducerLinkEvent {
     Refused {
         key: u64,
         refusal: ClientProducerRefusal,
+    },
+    /// The owning node holds the credit's bytes for the batch that will use it.
+    CreditGranted {
+        key: u64,
+        credit: NonZeroU64,
+    },
+    /// The owning node holds nothing for the credit: it could not reserve the bytes, because it is
+    /// stopping or the bytes exceed its whole intake pool.
+    CreditNotGranted {
+        key: u64,
+        credit: NonZeroU64,
     },
     /// The batch's turn in the ingestor's window has come, and the owning node admits it once the
     /// serving node cleared it.
@@ -233,9 +253,16 @@ enum LinkCommand {
         open: ProducerOpen,
         reply: oneshot::Sender<Result<OpenedRoute, ClientProducerRefusal>>,
     },
+    Credit {
+        key: u64,
+        credit: NonZeroU64,
+        bytes: NonZeroU64,
+        reply: oneshot::Sender<OwnerShare>,
+    },
     Submit {
         key: u64,
         submission: NonZeroU64,
+        credit: NonZeroU64,
         batch: Bytes,
     },
     Close {
@@ -249,24 +276,37 @@ enum LinkCommand {
 /// A producer attached through a link. Dropping it detaches the producer.
 pub(in crate::application) struct ForwardedProducer {
     key: u64,
+    /// The node that executes the producer's ingestor.
+    owner: ClusterNodeName,
     commands: mpsc::UnboundedSender<LinkCommand>,
     detached: bool,
 }
 
 impl ForwardedProducer {
-    /// Hands one batch to the link. A link that already ended takes nothing: the batch never
-    /// reaches the owning node.
+    /// Hands one batch to the link under the credit the owning node holds its memory for. A link
+    /// that already ended takes nothing: the batch never reaches the owning node.
     pub(super) fn submit(
         &self,
         submission: ClientSubmissionId,
+        credit: NonZeroU64,
         batch: Bytes,
     ) -> Result<(), RouteEnded> {
         let command = LinkCommand::Submit {
             key: self.key,
             submission: submission.get(),
+            credit,
             batch,
         };
         self.commands.send(command).map_err(|_| RouteEnded)
+    }
+
+    /// Asks for the owning node's share of the producer's credits.
+    pub(super) fn shares(&self) -> OwnerShares {
+        OwnerShares {
+            owner: self.owner.clone(),
+            key: self.key,
+            commands: self.commands.clone(),
+        }
     }
 
     pub(super) fn close(mut self) {
@@ -285,6 +325,56 @@ impl Drop for ForwardedProducer {
         self.commands
             .send(LinkCommand::Detach { key: self.key })
             .means_shutdown("client producer link");
+    }
+}
+
+/// What the owning node answered for its share of one credit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::application) enum OwnerShare {
+    /// The owning node holds the credit's bytes until the batch that uses them is answered, or until
+    /// the producer is released.
+    Held,
+    /// The owning node holds nothing for the credit, or the producer or the link ended first.
+    NotHeld,
+}
+
+/// Asks the node that executes a forwarded producer's ingestor to hold its share of the producer's
+/// credits. Cloning it asks over the same link.
+#[derive(Clone)]
+pub(in crate::application) struct OwnerShares {
+    owner: ClusterNodeName,
+    key: u64,
+    commands: mpsc::UnboundedSender<LinkCommand>,
+}
+
+impl OwnerShares {
+    /// The node that holds these shares.
+    pub(in crate::application) fn owner(&self) -> &ClusterNodeName {
+        &self.owner
+    }
+
+    /// Asks the owning node to hold `bytes` for the batch that will use `credit`, and waits for its
+    /// answer, which may wait while that node's memory is short.
+    pub(in crate::application) async fn hold(
+        &self,
+        credit: NonZeroU64,
+        bytes: NonZeroU64,
+    ) -> OwnerShare {
+        let (reply, answer) = oneshot::channel();
+        let command = LinkCommand::Credit {
+            key: self.key,
+            credit,
+            bytes,
+            reply,
+        };
+        if self.commands.send(command).is_err() {
+            return OwnerShare::NotHeld;
+        }
+        match answer.await {
+            Ok(share) => share,
+            // The link dropped the request when the producer or the link ended.
+            Err(_) => OwnerShare::NotHeld,
+        }
     }
 }
 
@@ -409,6 +499,9 @@ struct ForwardedRoute {
     events: mpsc::UnboundedSender<ClientProducerEvent>,
     admission: watch::Sender<ClientProducerAdmission>,
     submissions: ForwardedSubmissions,
+    /// The credits the owning node has not answered for yet. Dropping a reply answers it as not
+    /// held, which is what an ended route gives every credit still waiting.
+    shares: HashMap<NonZeroU64, oneshot::Sender<OwnerShare>>,
     /// The largest batch the owning node granted, which one frame within both nodes' relay bounds
     /// carries.
     largest_batch: NonZeroU64,
@@ -647,6 +740,11 @@ impl ServingLink {
                         route.submissions.track(submission);
                     }
                 }
+                LinkCommand::Credit { reply, .. } => {
+                    reply
+                        .send(OwnerShare::NotHeld)
+                        .means_peer_left("forwarded producer credit");
+                }
                 LinkCommand::Close { .. } | LinkCommand::Detach { .. } => {}
             }
         }
@@ -686,9 +784,29 @@ impl ServingLink {
                     max_batch_bytes,
                 }
             }
+            LinkCommand::Credit {
+                key,
+                credit,
+                bytes,
+                reply,
+            } => {
+                let Some(route) = self.routes.get_mut(&key) else {
+                    // The producer ended, and nothing is held for it.
+                    reply
+                        .send(OwnerShare::NotHeld)
+                        .means_peer_left("forwarded producer credit");
+                    return;
+                };
+                route
+                    .shares
+                    .insert(credit, reply)
+                    .discarded("a credit identity is asked for once");
+                ClientProducerLinkItem::Credit { key, credit, bytes }
+            }
             LinkCommand::Submit {
                 key,
                 submission,
+                credit,
                 batch,
             } => {
                 let Some(route) = self.routes.get_mut(&key) else {
@@ -701,6 +819,7 @@ impl ServingLink {
                 ClientProducerLinkItem::Submit {
                     key,
                     submission,
+                    credit,
                     batch,
                 }
             }
@@ -719,6 +838,20 @@ impl ServingLink {
         items
             .send(item)
             .means_shutdown("client producer link writer");
+    }
+
+    /// Answers the credit the owning node answered for. An answer about a producer this side let go
+    /// of, or a credit nobody waits for any more, is dropped.
+    fn answer_share(&mut self, key: u64, credit: NonZeroU64, share: OwnerShare) {
+        let Some(route) = self.routes.get_mut(&key) else {
+            return;
+        };
+        let Some(reply) = route.shares.remove(&credit) else {
+            return;
+        };
+        reply
+            .send(share)
+            .means_peer_left("forwarded producer credit");
     }
 
     /// Routes one answer of the owning node to the producer it concerns, and clears a batch the
@@ -742,6 +875,7 @@ impl ServingLink {
                 let (admission, admission_receiver) = watch::channel(description.admission);
                 let forwarded = ForwardedProducer {
                     key,
+                    owner: self.owner.clone(),
                     commands: self.own.clone(),
                     detached: false,
                 };
@@ -762,6 +896,7 @@ impl ServingLink {
                     events,
                     admission,
                     submissions: ForwardedSubmissions::default(),
+                    shares: HashMap::default(),
                     largest_batch,
                 };
                 self.routes.insert(key, route);
@@ -773,6 +908,12 @@ impl ServingLink {
                 reply
                     .send(Err(refusal))
                     .means_peer_left("forwarded producer open");
+            }
+            ClientProducerLinkEvent::CreditGranted { key, credit } => {
+                self.answer_share(key, credit, OwnerShare::Held);
+            }
+            ClientProducerLinkEvent::CreditNotGranted { key, credit } => {
+                self.answer_share(key, credit, OwnerShare::NotHeld);
             }
             ClientProducerLinkEvent::Admitting { key, submission } => {
                 let Some(route) = self.routes.get_mut(&key) else {
@@ -885,6 +1026,7 @@ pub(super) fn serve_owner_links(
                     ))));
                 }
                 let (answers, answered) = owner_answer_channel(settings);
+                let (held, held_shares) = mpsc::unbounded_channel();
                 let link = OwnerLink {
                     settings,
                     peer_heartbeat: request.heartbeat,
@@ -892,9 +1034,10 @@ pub(super) fn serve_owner_links(
                     serving_node: request.serving_node,
                     answers,
                     producers: HashMap::default(),
+                    held,
                     largest_batch,
                 };
-                nervix_primitives::task::spawn(link.run(items));
+                nervix_primitives::task::spawn(link.run(items, held_shares));
                 Ok(DuplexResponses::new(ReceiverStream::new(answered).map(Ok)))
             }
         },
@@ -927,14 +1070,50 @@ struct OwnerLink {
     runtime: Runtime,
     serving_node: ClusterNodeName,
     answers: mpsc::Sender<ClientProducerLinkEvent>,
-    producers: HashMap<u64, ClientProducerHandle>,
+    producers: HashMap<u64, OwnerProducer>,
+    /// Where a credit's reservation, which runs on a task of its own so that a wait for memory
+    /// never holds up the link's other frames, returns to the link.
+    held: mpsc::UnboundedSender<HeldShare>,
     /// The largest batch a `Submit` frame within this node's committed relay batch bound carries,
     /// or `None` when that bound cannot carry one beside the frame's envelope.
     largest_batch: Option<NonZeroU64>,
 }
 
+/// One producer the owning side attached for the serving node, with the memory it holds for the
+/// producer's credits until their batches take it.
+struct OwnerProducer {
+    handle: ClientProducerHandle,
+    /// The credits this node holds memory for that no batch has used yet.
+    shares: HashMap<NonZeroU64, Reservation>,
+    /// Hands a forwarded batch's share to the task that answers the batch, which releases the share
+    /// with the batch's outcome.
+    charges: mpsc::UnboundedSender<SubmittedShare>,
+    /// Ends every reservation still waiting for one of the producer's credits once the producer is
+    /// released.
+    released: CancellationToken,
+}
+
+/// What a credit's reservation came to.
+struct HeldShare {
+    key: u64,
+    credit: NonZeroU64,
+    /// `None` when this node could not reserve the bytes: it is stopping, or they exceed its whole
+    /// intake pool.
+    reservation: Option<Reservation>,
+}
+
+/// The share one forwarded batch holds until its outcome.
+struct SubmittedShare {
+    submission: ClientSubmissionId,
+    charge: Reservation,
+}
+
 impl OwnerLink {
-    async fn run(mut self, mut items: DuplexItems<ClientProducerLinkItem>) {
+    async fn run(
+        mut self,
+        mut items: DuplexItems<ClientProducerLinkItem>,
+        mut held_shares: mpsc::UnboundedReceiver<HeldShare>,
+    ) {
         let mut heartbeat = nervix_primitives::declare_timer!(
             silence,
             "Owning node's heartbeat on a producer link",
@@ -949,8 +1128,8 @@ impl OwnerLink {
                 item = items.next() => match item {
                     Ok(Some(ChargedItem { item, charge })) => {
                         last_heard = Instant::now();
-                        // The producer's own grant, reserved from this node's budget when it
-                        // opened, bounds a batch it holds from here on.
+                        // A batch is held from here on under the credit this node reserved for it
+                        // before the serving node granted the client that credit.
                         drop(charge);
                         if !self.item(item).await {
                             break;
@@ -966,6 +1145,12 @@ impl OwnerLink {
                         break;
                     }
                 },
+                share = held_shares.recv() => {
+                    let share = share.assured("the link holds the sender of its own reservations");
+                    if !self.held(share).await {
+                        break;
+                    }
+                }
                 _ = heartbeat.tick() => {
                     // A full queue is traffic the serving node will hear; a heartbeat adds nothing.
                     if let Err(mpsc::error::TrySendError::Closed(_)) =
@@ -983,7 +1168,11 @@ impl OwnerLink {
                 }
             }
         }
-        // Dropping the handles detaches every producer of the link; admitted work continues.
+        // Dropping the handles detaches every producer of the link; admitted work continues, and
+        // every reservation still waiting for one of their credits stops.
+        for producer in self.producers.values() {
+            producer.released.cancel();
+        }
         let detached = self.producers.len();
         if detached > 0 {
             debug!(
@@ -1021,13 +1210,23 @@ impl OwnerLink {
                         .is_ok();
                 };
                 let (clearance_requests, clearances) = mpsc::unbounded_channel();
+                // One credit carries one batch, and a credit larger than this node's whole intake
+                // pool could never be held here.
+                let intake = self
+                    .runtime
+                    .executor()
+                    .memory(MemoryClass::Intake)
+                    .capacity_bytes;
+                let max_batch_bytes = max_batch_bytes.min(largest_batch);
+                let max_batch_bytes = NonZeroU64::new(max_batch_bytes.get().min(intake))
+                    .assured("both bounds are non-zero, and the intake pool is never empty");
                 let request = ClientProducerOpenRequest {
                     user,
                     domain,
                     ingestor,
                     expected_fields,
                     limits,
-                    max_batch_bytes: max_batch_bytes.min(largest_batch),
+                    max_batch_bytes,
                     retention: ClientProducerRetention::Forwarded { clearance_requests },
                 };
                 let opened = self.runtime.open_client_producer(request).await;
@@ -1052,39 +1251,139 @@ impl OwnerLink {
                 if answered.is_err() {
                     return false;
                 }
+                let (charges, submitted) = mpsc::unbounded_channel();
                 nervix_primitives::task::spawn(forward_events(
                     key,
                     events,
                     clearances,
+                    submitted,
                     self.answers.clone(),
                 ));
-                self.producers.insert(key, handle);
+                let producer = OwnerProducer {
+                    handle,
+                    shares: HashMap::default(),
+                    charges,
+                    released: CancellationToken::new(),
+                };
+                self.producers.insert(key, producer);
+            }
+            ClientProducerLinkItem::Credit { key, credit, bytes } => {
+                self.reserve(key, credit, bytes)
             }
             ClientProducerLinkItem::Submit {
                 key,
                 submission,
+                credit,
                 batch,
             } => {
-                if let Some(handle) = self.producers.get(&key) {
-                    handle.submit(ClientSubmissionId::new(submission), Bytes::from(batch));
+                let Some(producer) = self.producers.get_mut(&key) else {
+                    return true;
+                };
+                // The serving node grants a credit only once this node answered that it holds
+                // the bytes, and forwards no batch larger than its credit. Anything else breaks
+                // the link's contract.
+                let Some(charge) = producer.shares.remove(&credit) else {
+                    debug!(
+                        serving_node = %self.serving_node,
+                        "a serving node forwarded a batch under a credit this node holds nothing for"
+                    );
+                    return false;
+                };
+                let size: u64 = batch.len().arch_into();
+                if size > charge.bytes() {
+                    debug!(
+                        serving_node = %self.serving_node,
+                        size,
+                        credit = charge.bytes(),
+                        "a serving node forwarded a batch larger than its credit"
+                    );
+                    return false;
                 }
+                let submission = ClientSubmissionId::new(submission);
+                producer
+                    .charges
+                    .send(SubmittedShare { submission, charge })
+                    .means_peer_left("forwarded producer events");
+                producer.handle.submit(submission, Bytes::from(batch));
             }
             ClientProducerLinkItem::Clear { key, submission } => {
-                if let Some(handle) = self.producers.get(&key) {
-                    handle.clear(ClientSubmissionId::new(submission));
+                if let Some(producer) = self.producers.get(&key) {
+                    producer.handle.clear(ClientSubmissionId::new(submission));
                 }
             }
             ClientProducerLinkItem::Close { key } => {
-                if let Some(handle) = self.producers.remove(&key) {
-                    handle.close();
+                if let Some(producer) = self.producers.remove(&key) {
+                    producer.released.cancel();
+                    producer.handle.close();
                 }
             }
             ClientProducerLinkItem::Detach { key } => {
-                self.producers.remove(&key);
+                if let Some(producer) = self.producers.remove(&key) {
+                    producer.released.cancel();
+                }
             }
             ClientProducerLinkItem::Heartbeat => {}
         }
         true
+    }
+
+    /// Reserves this node's share of one credit on a task of its own, waiting for room in the
+    /// intake pool while holding nothing, and returns it to the link. A producer this node no
+    /// longer holds has nothing to reserve for.
+    fn reserve(&self, key: u64, credit: NonZeroU64, bytes: NonZeroU64) {
+        let Some(producer) = self.producers.get(&key) else {
+            return;
+        };
+        let executor = self.runtime.executor().clone();
+        let released = producer.released.clone();
+        let held = self.held.clone();
+        nervix_primitives::task::spawn(async move {
+            let reserved = nervix_primitives::select! {
+                reserved = executor.reserve(MemoryClass::Intake, bytes.get()) => reserved,
+                () = released.cancelled() => return,
+            };
+            let reservation = match reserved {
+                Ok(reservation) => Some(reservation),
+                Err(error) => {
+                    debug!(
+                        error = %format_args!("{error:#}"),
+                        "a forwarded producer's credit could not be held on this node"
+                    );
+                    None
+                }
+            };
+            held.send(HeldShare {
+                key,
+                credit,
+                reservation,
+            })
+            .means_shutdown("client producer link");
+        });
+    }
+
+    /// Keeps a reserved share and tells the serving node, or tells it that nothing is held. A share
+    /// for a producer released meanwhile is dropped with its reservation. `false` means the link can
+    /// carry no more answers.
+    async fn held(&mut self, share: HeldShare) -> bool {
+        let HeldShare {
+            key,
+            credit,
+            reservation,
+        } = share;
+        let Some(producer) = self.producers.get_mut(&key) else {
+            return true;
+        };
+        let answer = match reservation {
+            Some(reservation) => {
+                producer
+                    .shares
+                    .insert(credit, reservation)
+                    .discarded("the serving node asks for each credit once");
+                ClientProducerLinkEvent::CreditGranted { key, credit }
+            }
+            None => ClientProducerLinkEvent::CreditNotGranted { key, credit },
+        };
+        self.answers.send(answer).await.is_ok()
     }
 }
 
@@ -1095,6 +1394,7 @@ async fn forward_events(
     key: u64,
     events: ClientProducerEvents,
     mut clearances: mpsc::UnboundedReceiver<ClientSubmissionId>,
+    mut submitted: mpsc::UnboundedReceiver<SubmittedShare>,
     answers: mpsc::Sender<ClientProducerLinkEvent>,
 ) {
     let ClientProducerEvents {
@@ -1103,6 +1403,9 @@ async fn forward_events(
     } = events;
     let mut admission_open = true;
     let mut clearances_open = true;
+    // The share each batch still waiting for its outcome holds. The link sends a batch's share
+    // before it hands the batch to the endpoint, so the share is queued before the outcome can be.
+    let mut charges: HashMap<ClientSubmissionId, Reservation> = HashMap::default();
     loop {
         nervix_primitives::task::consume_budget().await;
         let answer = nervix_primitives::select! {
@@ -1112,12 +1415,21 @@ async fn forward_events(
                     submission,
                     outcome,
                     detail,
-                }) => ClientProducerLinkEvent::Outcome {
-                    key,
-                    submission: submission.get(),
-                    outcome,
-                    detail,
-                },
+                }) => {
+                    while let Ok(SubmittedShare { submission, charge }) = submitted.try_recv() {
+                        charges
+                            .insert(submission, charge)
+                            .discarded("a submission identity is forwarded once");
+                    }
+                    // Released with the outcome, as the serving node releases its own share.
+                    charges.remove(&submission);
+                    ClientProducerLinkEvent::Outcome {
+                        key,
+                        submission: submission.get(),
+                        outcome,
+                        detail,
+                    }
+                }
                 Some(ClientProducerEvent::Ended(reason)) => {
                     answers
                         .send(ClientProducerLinkEvent::Ended { key, reason })
