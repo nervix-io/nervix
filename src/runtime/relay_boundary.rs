@@ -44,6 +44,9 @@ pub(super) use routed::{
     RemoteRuntimeConsumer, RoutedDelivery, RuntimeConsumerDispatch, routed_payload,
 };
 
+#[path = "relay_boundary_delivery_channel.rs"]
+mod delivery_channel;
+pub(super) use delivery_channel::RelayDeliveryChannel;
 #[path = "relay_boundary_owner_delivery.rs"]
 mod owner_delivery;
 pub(super) use owner_delivery::{DeliveryProducer, OwnerDelivery};
@@ -2917,72 +2920,6 @@ impl Drop for RelayOwnerRelease {
             .inner
             .metrics
             .remove_relay_unit(&self.domain, &self.relay, self.unit);
-    }
-}
-
-/// The ordered channel shared by senders, the optional lifetime of this particular sender, and the
-/// executor its delivery reserves through: the sending unit's, bound to that unit's quiesce scope.
-#[derive(Clone, Copy)]
-pub(super) struct RelayDeliveryChannel<'a> {
-    pub(super) slot: &'a RelayOutboundSlot,
-    producer_lifetime: Option<&'a CancellationToken>,
-    executor: &'a Executor,
-}
-
-impl<'a> RelayDeliveryChannel<'a> {
-    pub(super) fn new(
-        slot: &'a RelayOutboundSlot,
-        producer_lifetime: Option<&'a CancellationToken>,
-        executor: &'a Executor,
-    ) -> Self {
-        Self {
-            slot,
-            producer_lifetime,
-            executor,
-        }
-    }
-
-    /// The executor the delivery encodes its body and stores its records through.
-    pub(super) fn executor(self) -> &'a Executor {
-        self.executor
-    }
-
-    pub(super) fn producer_ended(self) -> bool {
-        self.producer_lifetime
-            .is_some_and(|token| token.is_cancelled())
-    }
-
-    pub(super) fn has_producer(self) -> bool {
-        self.producer_lifetime.is_some()
-    }
-
-    fn cancellation_reason(self) -> &'static str {
-        if self.producer_ended() {
-            "relay producer lifetime ended"
-        } else {
-            "relay channel was retired"
-        }
-    }
-
-    pub(super) async fn while_producer_lives<T>(
-        self,
-        work: impl std::future::Future<Output = T>,
-    ) -> Option<T> {
-        match self.producer_lifetime {
-            Some(lifetime) => lifetime.run_until_cancelled(work).await,
-            None => Some(work.await),
-        }
-    }
-
-    pub(super) async fn cancelled(self) {
-        if let Some(lifetime) = self.producer_lifetime {
-            nervix_primitives::select! {
-                () = lifetime.cancelled() => {},
-                () = self.slot.cancellation().cancelled() => {},
-            }
-        } else {
-            self.slot.cancellation().cancelled().await;
-        }
     }
 }
 
