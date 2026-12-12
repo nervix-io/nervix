@@ -157,24 +157,34 @@ After the leader installs its own copy, one consensus command publishes the vers
 version's metadata together with the leader's ready replica record. From then on every node knows
 the version and can see which nodes hold it.
 
-Every node reconciles its store with the catalog in repeated passes, starting each pass a second
-after the previous one finished. For each published version its current process incarnation has not
-recorded as ready, it first reads its own store: a local copy whose manifest matches the published
-metadata is recorded as ready without another transfer, which is how a restarted node reclaims what
+Every node checks its store as soon as it starts, and then whenever a resource version or replica
+status commits, node availability changes or leadership changes. Changes arriving during a pass
+start one further pass. When nothing changes, the node does not check again. For each published
+version its current process incarnation has not recorded as ready, it first reads its own store: a
+local copy whose manifest matches the published metadata is recorded as ready without another
+transfer, which is how a restarted node reclaims what
 it installed before. Otherwise the node records a pending replica, fetches the archive from a live
 node whose replica is ready with the same digest, installs it through the steps above, and records a
 ready or failed replica with the reason. A node fetches at most four versions at a time, and when no
 live node holds a ready copy an absent local copy stays pending. Source discovery and catalog
 publication can arrive in different orders, so that observation does not fail the installation.
-The next ordinary reconciliation checks for a source again. An existing manifest that cannot be
+The node checks again when a source appears. An existing manifest that cannot be
 read or decoded, or whose metadata differs from the published version, records a failed replica
 when no source is available to repair it. Its reason retains the complete error chain, including
-the filesystem or decoding cause. The leader accepts a replica record only from the node that
-record describes.
+the filesystem or decoding cause. A failed fetch from a source that remains available, a failed
+local installation, or a failed local manifest read is retried after the node's
+`--control-plane-resource-replication-retry-interval` (one second by default). That timer is armed
+only for failed copies. A source that served an archive with the wrong checksum is not asked again
+for the same version; a different ready source or a new version is needed. A node that has lost its
+source waits for availability or another ready copy. Leadership or node availability changes wake a
+node whose status publication was refused. Retry attempts do not replace a committed failed status
+with pending, and
+an unchanged status is not written again. The leader accepts a replica record only from the node
+that record describes.
 
 Archives travel as streamed bulk transfers with an exact declared length, in bounded chunks under
 HTTP/2 flow control, so neither end holds a whole archive in memory. An interrupted transfer is not
-resumed; the next reconciliation fetches the archive again from the beginning. Cluster Interconnect
+resumed; its retry fetches the archive again from the beginning. Cluster Interconnect
 defines the bulk pool, its reserved resource streams, and the resource transfer quota in
 [Traffic And Resource Isolation](./interconnect.md#traffic-and-resource-isolation), and the
 streamed response and its deadlines in [Exchange Forms](./interconnect.md#exchange-forms).
@@ -204,11 +214,14 @@ If either of those final waits fails, because visibility timed out or a live inc
 failed replica, the command reports that failure although the version stays completed. The recorded
 outcome is terminal: a failed version never becomes completed, and a completed version never fails.
 
-If an applying upload loses the task that was installing it, the leader resumes it at its next
-reconciliation. The task ends without recording an outcome when leadership moves, when a console
-upload's connection is aborted, or when consensus refuses one of the task's writes, as it refuses a
-leader that cannot currently confirm it still leads. A published version keeps waiting for the live
-set as above.
+If an applying upload loses the task that was installing it, the leader resumes it when the upload
+record commits, leadership changes, or an installation that reconciliation found in flight ends.
+The node subscribes to that local completion before reading the upload record, so an installation
+ending between the read and the wait still wakes recovery. The task ends without recording an
+outcome when leadership moves, when a console upload's connection is aborted, or when consensus
+refuses one of the task's writes, as it refuses a leader that cannot currently confirm it still
+leads. A published version
+keeps waiting for the live set as above.
 
 A version that was never published is published from the leader's own installed copy. The node
 that admits an upload installs the first copy before it publishes the version, so a task that ended

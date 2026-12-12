@@ -450,7 +450,7 @@ For detected CPU/memory claims, capability rolls, peer receive bounds and placem
 [Node Settings](../../../docs/src/node-settings.md#committed-node-capabilities) and
 [Placement](../../../docs/src/placement.md#capacity-at-the-load-tier). Verify the committed
 incarnation with `DESCRIBE CLUSTER` before attributing a distribution to an override.
-For control-plane cadence, session-bound or client-link changes, read
+For control-plane cadence, retries of resource copies, session-bound or client-link changes, read
 [Node Settings → Control-Plane And Session Capabilities](../../../docs/src/node-settings.md#control-plane-and-session-capabilities)
 and [Client Session Protocol → Session Limits](../../../docs/src/client-session-protocol.md#session-limits).
 Check each incarnation's committed values and reconnect clients to adopt the contacted node's
@@ -1233,7 +1233,7 @@ For password creation policy, read [Node Settings → Password Creation Policy](
 and [Cryptography → Password Credentials](../../../docs/src/cryptography.md#password-credentials).
 Use the committed cluster setting for creation cost; preserve the documented startup, replay and restore rules.
 
-For node CPU semaphore permits, memory ceilings, native runtime threads, client byte credit and derived
+For node CPU semaphore permits, memory ceilings, native runtime threads and derived
 watermarks, read [Node Settings → Execution Capabilities](../../../docs/src/node-settings.md#execution-capabilities)
 before suggesting local overrides or interpreting DESCRIBE CLUSTER capacity lines.
 

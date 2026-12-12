@@ -2668,7 +2668,8 @@ impl PrometheusMetrics {
         );
         let client_emitter_forwarded_credit_bytes = emitter_gauge(
             CLIENT_EMITTER_FORWARDED_CREDIT_BYTES,
-            "Reserved byte credit of client emitter consumers served on another node.",
+            "Window bytes of client emitter consumers served on another node, each reserved in \
+             its serving node's bulk pool.",
         );
         let client_emitter_forwarded_retained_batches = emitter_gauge(
             CLIENT_EMITTER_FORWARDED_RETAINED_BATCHES,
@@ -6423,8 +6424,8 @@ impl ClientIngestorSeries {
         );
         self.outstanding_bytes
             .set(i64::try_from(gauges.outstanding_bytes).assured(
-                "outstanding bytes are held in memory within the node's producer budget, so they \
-                 fit in i64",
+                "outstanding bytes are held in memory, charged to the intake pool through their \
+                 batches' credit, so they fit in i64",
             ));
         self.admitted_batches
             .set(i64::try_from(gauges.admitted_batches).assured(
@@ -6466,10 +6467,11 @@ impl ClientEmitterSeries {
         self.consumers.inc();
         if forwarded {
             self.forwarded_consumers.inc();
-            self.forwarded_credit_bytes.add(
-                i64::try_from(credit)
-                    .assured("consumer credit is bounded by the 128 MiB node budget"),
-            );
+            self.forwarded_credit_bytes
+                .add(i64::try_from(credit).assured(
+                    "a forwarded consumer's serving node reserved its window in its bulk pool \
+                     before the stream opened, so a node's memory bounds it",
+                ));
         }
     }
 
@@ -6477,24 +6479,27 @@ impl ClientEmitterSeries {
         self.consumers.dec();
         if forwarded {
             self.forwarded_consumers.dec();
-            self.forwarded_credit_bytes.sub(
-                i64::try_from(credit)
-                    .assured("consumer credit is bounded by the 128 MiB node budget"),
-            );
+            self.forwarded_credit_bytes
+                .sub(i64::try_from(credit).assured(
+                    "a forwarded consumer's serving node reserved its window in its bulk pool \
+                     before the stream opened, so a node's memory bounds it",
+                ));
         }
     }
 
     pub(crate) fn retain(&self, bytes: usize) {
         self.retained_batches.inc();
         self.retained_bytes.add(
-            i64::try_from(bytes).assured("a retained IPC payload fits in the 128 MiB node budget"),
+            i64::try_from(bytes)
+                .assured("a retained IPC payload is held in memory, so its length fits in i64"),
         );
     }
 
     pub(crate) fn release(&self, bytes: usize) {
         self.retained_batches.dec();
         self.retained_bytes.sub(
-            i64::try_from(bytes).assured("a retained IPC payload fits in the 128 MiB node budget"),
+            i64::try_from(bytes)
+                .assured("a retained IPC payload is held in memory, so its length fits in i64"),
         );
     }
 
@@ -6503,8 +6508,9 @@ impl ClientEmitterSeries {
         if forwarded {
             self.forwarded_retained_batches.inc();
             self.forwarded_retained_bytes.add(
-                i64::try_from(bytes)
-                    .assured("a forwarded IPC payload fits in the 128 MiB node budget"),
+                i64::try_from(bytes).assured(
+                    "a forwarded IPC payload is held in memory, so its length fits in i64",
+                ),
             );
         }
     }
@@ -6514,8 +6520,9 @@ impl ClientEmitterSeries {
         if forwarded {
             self.forwarded_retained_batches.dec();
             self.forwarded_retained_bytes.sub(
-                i64::try_from(bytes)
-                    .assured("a forwarded IPC payload fits in the 128 MiB node budget"),
+                i64::try_from(bytes).assured(
+                    "a forwarded IPC payload is held in memory, so its length fits in i64",
+                ),
             );
         }
     }
