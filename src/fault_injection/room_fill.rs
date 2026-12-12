@@ -255,10 +255,13 @@ fn take_free_data(executor: &Executor, left: u64) -> Reservation {
     // the fill charges again what is free then.
     loop {
         let memory = executor.data_memory();
-        let room = match memory.limits.data.as_u64().checked_sub(memory.total_bytes) {
-            Some(room) => room,
-            None => 0,
-        };
+        // A total above Data leaves no free room in it.
+        let room = memory
+            .limits
+            .data
+            .as_u64()
+            .checked_sub(memory.total_bytes)
+            .unwrap_or(0);
         // Less free room than the fill leaves is taken as none: leaving that room is the fill's
         // whole meaning.
         let taken = nervix_primitives::expect_lint!(

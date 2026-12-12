@@ -457,17 +457,18 @@ struct ClassCharge {
 
 /// A charge against the node's total. Dropping it gives its bytes back to the total, and the part
 /// above Data it took to the extras it took it from.
+///
+/// It keeps a single handle, the quiesce scope of the executor it was taken through, which leads to
+/// the node's held memory too, and derives the largest charge of its kind from the total's limits,
+/// so it takes no more room than a class charge and a reservation is no larger for it.
 #[derive(Debug)]
 struct DataCharge {
     kind: DataKind,
     bytes: u64,
     above: DataAbove,
-    /// The largest charge of its kind the total can ever grant.
-    ceiling: u64,
-    memory: HeldMemory,
-    /// The quiesce scope of the executor the charge was taken through, which its growth asks
-    /// within.
-    quiesce: Option<QuiesceScope>,
+    /// The quiesce scope the charge was taken within, which its growth asks within: its unit's,
+    /// or the node's own, which no quiesce engages. Either belongs to the node's held memory.
+    scope: QuiesceScope,
 }
 
 /// The most a charge may grow to while the inline attempt it belongs to runs.
@@ -504,21 +505,12 @@ impl GrowthCeiling {
 
 impl Reservation {
     /// A charge against the node's total, which the total granted with `above` past Data.
-    pub(crate) fn data(
-        kind: DataKind,
-        bytes: u64,
-        above: DataAbove,
-        ceiling: u64,
-        memory: HeldMemory,
-        quiesce: Option<QuiesceScope>,
-    ) -> Self {
+    pub(crate) fn data(kind: DataKind, bytes: u64, above: DataAbove, scope: QuiesceScope) -> Self {
         Self::backed_by(Backing::Data(DataCharge {
             kind,
             bytes,
             above,
-            ceiling,
-            memory,
-            quiesce,
+            scope,
         }))
     }
 
@@ -555,7 +547,7 @@ impl Reservation {
     pub(crate) fn ceiling(&self) -> u64 {
         match &self.backing {
             Backing::Class(class) => class.ceiling().into(),
-            Backing::Data(data) => data.ceiling,
+            Backing::Data(data) => data.ceiling(),
         }
     }
 
@@ -915,6 +907,25 @@ impl ClassCharge {
 }
 
 impl DataCharge {
+    /// The node's held memory the charge counts in.
+    fn memory(&self) -> &HeldMemory {
+        self.scope
+            .memory()
+            .assured("a charge keeps a scope of the node whose executor granted it")
+    }
+
+    /// The largest charge of its kind the node's total can ever grant.
+    fn ceiling(&self) -> u64 {
+        let limits = self
+            .memory()
+            .total()
+            .limits()
+            .assured("a charge was granted by an executor, whose total is always limited");
+        limits
+            .ceiling(self.kind)
+            .assured("an executor's limits were validated to add up to a byte count")
+    }
+
     fn split(mut self, first_bytes: u64) -> Result<(Self, Self), Report<AdmissionError>> {
         let Some(second) = self.bytes.checked_sub(first_bytes) else {
             return Err(Report::new(AdmissionError::ExceedsBudget {
@@ -927,9 +938,7 @@ impl DataCharge {
             kind: self.kind,
             bytes: first_bytes,
             above: self.above.split_off(first_bytes),
-            ceiling: self.ceiling,
-            memory: self.memory.clone(),
-            quiesce: self.quiesce.clone(),
+            scope: self.scope.clone(),
         };
         self.bytes = second;
         Ok((first, self))
@@ -938,7 +947,7 @@ impl DataCharge {
     /// Take over `other`'s bytes and part above Data, of the same kind and total, and return the
     /// bytes the two charges hold together.
     fn merge(&mut self, mut other: Self) -> Result<u64, Report<AdmissionError>> {
-        if self.kind != other.kind || !self.memory.is(&other.memory) {
+        if self.kind != other.kind || !self.memory().is(other.memory()) {
             return Err(Report::new(AdmissionError::DifferentBudget {
                 first: self.kind.budget_name(),
                 second: other.kind.budget_name(),
@@ -964,9 +973,9 @@ impl DataCharge {
             .verified("the caller checked the target is above the charge");
         let request = DataRequest {
             kind: self.kind,
-            quiesce: self.quiesce.as_ref(),
+            quiesce: Some(&self.scope),
         };
-        match self.memory.total().try_take(additional, request) {
+        match self.memory().total().try_take(additional, request) {
             Ok(above) => {
                 self.above.absorb(above);
                 self.bytes = bytes;
@@ -996,7 +1005,7 @@ impl DataCharge {
             return false;
         }
         let released = self.above.released_by(excess);
-        self.memory.total().give_back(excess, self.kind, released);
+        self.memory().total().give_back(excess, self.kind, released);
         self.bytes = bytes;
         true
     }
@@ -1004,7 +1013,7 @@ impl DataCharge {
 
 impl Drop for DataCharge {
     fn drop(&mut self) {
-        self.memory
+        self.memory()
             .total()
             .give_back(self.bytes, self.kind, self.above);
     }
@@ -1455,3 +1464,18 @@ impl PartialEq for ChargedBytes {
 }
 
 impl Eq for ChargedBytes {}
+
+#[cfg(test)]
+mod layout_tests {
+    use super::{Backing, ClassCharge};
+
+    /// A charge against the node's total takes no more room than a class charge, so a reservation,
+    /// and everything that keeps one, is no larger for being able to count against the total.
+    #[test]
+    fn a_data_charge_fits_in_the_room_of_a_class_charge() {
+        assert_eq!(
+            std::mem::size_of::<Backing>(),
+            std::mem::size_of::<ClassCharge>()
+        );
+    }
+}

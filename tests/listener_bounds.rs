@@ -28,10 +28,6 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use crate::{ScenarioWorld, common::cluster::NodeListener, expand_placeholders};
 
 const WAIT: Duration = Duration::from_secs(30);
-/// The held-memory line a request's input is reported under: what an endpoint holds of a request
-/// reserves in Data as a source's new work, and an ingestor's payloads before decoding share the
-/// line.
-const INGEST_LINE: &str = "holder=\"ingest\"";
 
 struct ProxyConnector {
     client: Option<tokio::io::DuplexStream>,
@@ -397,17 +393,10 @@ async fn oversize_body(
         .read_observability_metric(&node, "nervix_held_memory_bytes", &[])
         .await
         .assured("the node reports its total after refusal");
-    assert_eq!(before, after, "refused HTTP input retains no body memory");
-    let input = world
-        .cluster()
-        .read_observability_metric(
-            &node,
-            "nervix_held_memory_by_holder_bytes",
-            &[INGEST_LINE.to_string()],
-        )
-        .await
-        .assured("the node reports retained input memory");
-    assert_eq!(input, 0.0, "refused input returns its reservation");
+    assert_eq!(
+        before, after,
+        "refused HTTP input returns everything it reserved and retains no body memory"
+    );
 }
 
 async fn closed_after(mut stream: TcpStream, delay: Duration, start: Instant) {
@@ -652,26 +641,57 @@ async fn grpc_tls_handshake(world: &mut ScenarioWorld, node: String, delay: Stri
     .await;
 }
 
-async fn input_memory_above(world: &ScenarioWorld, node: &str, threshold: f64) {
-    timeout(WAIT, async {
+/// What `node`'s graphs hold now. What an endpoint holds of a request, its read scratch, its head
+/// and the share admitted for its body, reserves in Data as a source's new work and counts in this
+/// total, and in no holder's line until the body is whole.
+async fn total_held(world: &ScenarioWorld, node: &str) -> f64 {
+    world
+        .cluster()
+        .read_observability_metric(node, "nervix_held_memory_bytes", &[])
+        .await
+        .assured("the node reports its total")
+}
+
+/// Waits until `node`'s total holds more than `threshold` bytes beyond `baseline`, what it held
+/// before the open requests began.
+async fn input_memory_above(world: &ScenarioWorld, node: &str, baseline: f64, threshold: f64) {
+    let mut last = f64::NAN;
+    let reached = timeout(WAIT, async {
         loop {
             nervix_primitives::task::consume_budget().await;
-            let retained = world
-                .cluster()
-                .read_observability_metric(
-                    node,
-                    "nervix_held_memory_by_holder_bytes",
-                    &[INGEST_LINE.to_string()],
-                )
-                .await
-                .assured("the input memory gauge is public");
-            if retained > threshold {
+            last = total_held(world, node).await;
+            if last - baseline > threshold {
                 return;
             }
         }
     })
-    .await
-    .assured("the open request retains its declared input charge");
+    .await;
+    assert!(
+        reached.is_ok(),
+        "the open request retains its declared input charge: {node} holds {last} bytes, not more \
+         than {threshold} beyond the {baseline} it held before"
+    );
+}
+
+/// Waits until `node`'s total is back within `baseline`, what it held before `what` began: every
+/// request gave back everything it reserved for its input.
+async fn input_memory_returned(world: &ScenarioWorld, node: &str, baseline: f64, what: &str) {
+    let mut last = f64::NAN;
+    let returned = timeout(WAIT, async {
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            last = total_held(world, node).await;
+            if last <= baseline {
+                return;
+            }
+        }
+    })
+    .await;
+    assert!(
+        returned.is_ok(),
+        "{what} returns its entire reservation: {node} holds {last} bytes, more than the \
+         {baseline} it held before"
+    );
 }
 
 /// A request whose retained input grows past the room another request holds waits for that room
@@ -691,6 +711,8 @@ async fn input_memory_above(world: &ScenarioWorld, node: &str, threshold: f64) {
 async fn held_input_growth(world: &mut ScenarioWorld, node: String, host: String) {
     let host = expand_placeholders(world, &host);
     let address = address(world, &node, "http");
+    // The two requests' input counts in the total beyond what the node held before them.
+    let baseline = total_held(world, &node).await;
     let mut held = TcpStream::connect(address)
         .await
         .assured("the first request connects");
@@ -701,7 +723,7 @@ async fn held_input_growth(world: &mut ScenarioWorld, node: String, host: String
     .await
     .assured("the first body stays incomplete");
     // Its read scratch and the share admitted for its declared 900 KiB body.
-    input_memory_above(world, &node, 2_097_152.0).await;
+    input_memory_above(world, &node, baseline, 2_097_152.0).await;
     let (payloads, body) = mpsc::channel::<Result<Vec<u8>, io::Error>>(1);
     let client = reqwest::Client::new();
     let request = AbortOnDropHandle::new(nervix_primitives::task::spawn(async move {
@@ -716,7 +738,7 @@ async fn held_input_growth(world: &mut ScenarioWorld, node: String, host: String
             .await
     }));
     // Both requests are admitted: more than 4 MiB of the 5 MiB Data is held.
-    input_memory_above(world, &node, 4_194_304.0).await;
+    input_memory_above(world, &node, baseline, 4_194_304.0).await;
     payloads
         .send(Ok(vec![b'x'; 1_048_575]))
         .await
@@ -739,17 +761,7 @@ async fn held_input_growth(world: &mut ScenarioWorld, node: String, host: String
         202,
         "a request held for input memory is admitted once room frees"
     );
-    world
-        .cluster()
-        .wait_for_observability_metric_value(
-            &node,
-            "nervix_held_memory_by_holder_bytes",
-            &[INGEST_LINE.to_string()],
-            0,
-            Some(WAIT),
-        )
-        .await
-        .assured("both inputs return their entire reservation");
+    input_memory_returned(world, &node, baseline, "each of the two requests").await;
 }
 
 #[then(expr = "node {string} admits an ordinary fragmented HTTP body for host {string}")]
@@ -758,6 +770,7 @@ async fn admitted_fragmented_body(world: &mut ScenarioWorld, node: String, host:
 
     let address = address(world, &node, "http");
     let host = expand_placeholders(world, &host);
+    let baseline = total_held(world, &node).await;
     let payload = serde_json::to_vec(&serde_json::json!({"value": "x".repeat(768 * 1024)}))
         .assured("the bounded JSON fixture encodes");
     let chunks: Vec<_> = payload.chunks(4096).map(<[u8]>::to_vec).collect();
@@ -779,17 +792,7 @@ async fn admitted_fragmented_body(world: &mut ScenarioWorld, node: String, host:
         status, 202,
         "a valid body within the declared bounds: {reason}"
     );
-    world
-        .cluster()
-        .wait_for_observability_metric_value(
-            &node,
-            "nervix_held_memory_by_holder_bytes",
-            &[INGEST_LINE.to_string()],
-            0,
-            Some(WAIT),
-        )
-        .await
-        .assured("successful input returns its entire reservation");
+    input_memory_returned(world, &node, baseline, "successful input").await;
 }
 
 /// How the small-pieces fixture declares its body.
@@ -849,6 +852,7 @@ async fn admitted_small_pieces(
     const PACE: Duration = Duration::from_millis(1);
     let framing = PiecedFraming::parse(&framing);
     let host = expand_placeholders(world, &host);
+    let baseline = total_held(world, &node).await;
     let payload = serde_json::to_vec(&serde_json::json!({ "value": "x".repeat(VALUE_BYTES) }))
         .assured("the bounded JSON fixture encodes");
     let mut stream = TcpStream::connect(address(world, &node, "http"))
@@ -905,22 +909,13 @@ async fn admitted_small_pieces(
         response.starts_with("HTTP/1.1 202 "),
         "a body within the declared bounds is admitted however the network splits it: {response}"
     );
-    world
-        .cluster()
-        .wait_for_observability_metric_value(
-            &node,
-            "nervix_held_memory_by_holder_bytes",
-            &[INGEST_LINE.to_string()],
-            0,
-            Some(WAIT),
-        )
-        .await
-        .assured("the admitted body returns its entire reservation");
+    input_memory_returned(world, &node, baseline, "the admitted body").await;
 }
 
 #[then(expr = "node {string} refuses an oversized chunked trailer for host {string}")]
 async fn oversized_trailer(world: &mut ScenarioWorld, node: String, host: String) {
     let host = expand_placeholders(world, &host);
+    let baseline = total_held(world, &node).await;
     let mut stream = TcpStream::connect(address(world, &node, "http"))
         .await
         .assured("the HTTP listener accepts the framing fixture");
@@ -960,15 +955,5 @@ async fn oversized_trailer(world: &mut ScenarioWorld, node: String, host: String
     let response = std::str::from_utf8(&response).assured("the refusal is textual HTTP");
     assert!(response.starts_with("HTTP/1.1 400 "), "{response}");
     assert!(response.ends_with("http_body_invalid"), "{response}");
-    world
-        .cluster()
-        .wait_for_observability_metric_value(
-            &node,
-            "nervix_held_memory_by_holder_bytes",
-            &[INGEST_LINE.to_string()],
-            0,
-            Some(WAIT),
-        )
-        .await
-        .assured("rejected trailers return the body reservation");
+    input_memory_returned(world, &node, baseline, "a rejected trailer").await;
 }

@@ -359,6 +359,19 @@ impl QuiesceScope {
         Arc::ptr_eq(&self.inner, &other.inner)
     }
 
+    /// The node's held memory the scope belongs to, or `None` for a scope of no executor.
+    pub(crate) fn memory(&self) -> Option<&HeldMemory> {
+        self.inner.memory.as_ref()
+    }
+
+    /// Whether the scope belongs to the node whose held memory is `memory`.
+    pub(crate) fn belongs_to(&self, memory: &HeldMemory) -> bool {
+        let Some(own) = self.memory() else {
+            return false;
+        };
+        own.is(memory)
+    }
+
     /// Hold the scope for one quiesce until the returned engagement is dropped. The first
     /// engagement serves the waiting requests the scope now lets through.
     pub fn engage(&self) -> QuiesceEngagement {

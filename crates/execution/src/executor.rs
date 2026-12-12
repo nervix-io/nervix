@@ -95,7 +95,8 @@ impl CpuForm {
 /// allowances it draws from, a handle from [`Self::reporting_waits_to`] holds its owner's
 /// [`CapacityWaits`], a second refcount, because that owner keeps the count to watch it, and a
 /// handle from [`Self::within_quiesce_scope`] holds the quiesce scope of the work it runs, another,
-/// because the scope's owner engages it.
+/// because the scope's owner engages it. A charge against the node's total keeps one refcount, on
+/// the quiesce scope it was taken within, which also leads to the node's held memory.
 #[derive(Clone, Debug)]
 pub struct Executor {
     inner: Arc<ExecutorInner>,
@@ -105,7 +106,8 @@ pub struct Executor {
     waits: Option<CapacityWaits>,
     /// The quiesce scope of the work this handle runs: while a quiesce holds it, that work's
     /// charges against the node's total may go on into the Quiesce Extra. Only a handle from
-    /// [`Self::within_quiesce_scope`], and the handles drawn from it, have one.
+    /// [`Self::within_quiesce_scope`], and the handles drawn from it, have one, and it belongs to
+    /// this node.
     quiesce: Option<QuiesceScope>,
 }
 
@@ -137,6 +139,9 @@ struct ExecutorInner {
     credentials_memory: MemoryBudget,
     /// What the node's graphs hold, and its limit, Data, with the four extras beyond it.
     held: HeldMemory,
+    /// The quiesce scope of work that belongs to no unit's, which no quiesce engages: a charge
+    /// taken through a handle without a scope of its own keeps it, and through it `held`.
+    node_scope: QuiesceScope,
 }
 
 /// A blocking resource registered before it can outlive the task that created it.
@@ -253,13 +258,19 @@ impl Executor {
     /// A handle on the same semaphores, budgets and allowances whose charges against the node's
     /// total belong to the work `scope` stands for: while a quiesce holds the scope, a charge of
     /// accepted work whose own extra is full may go on into the Quiesce Extra. It admits exactly as
-    /// this handle does otherwise.
+    /// this handle does otherwise. A scope of no executor, or of another node, leaves the handle's
+    /// own scope: engaging it lets nothing through here.
     pub fn within_quiesce_scope(&self, scope: &QuiesceScope) -> Self {
+        let quiesce = if scope.belongs_to(&self.inner.held) {
+            Some(scope.clone())
+        } else {
+            self.quiesce.clone()
+        };
         Self {
             inner: Arc::clone(&self.inner),
             scope: self.scope.clone(),
             waits: self.waits.clone(),
-            quiesce: Some(scope.clone()),
+            quiesce,
         }
     }
 
@@ -285,6 +296,8 @@ impl Executor {
     }
 
     fn from_validated(validated: ValidatedConfig, blocking_runtime: BlockingRuntime) -> Self {
+        let held = HeldMemory::limited(validated.data);
+        let node_scope = QuiesceScope::of(held.clone());
         Self {
             scope: None,
             quiesce: None,
@@ -328,7 +341,8 @@ impl Executor {
                     validated.budgets.credentials,
                 ),
                 limits: validated.limits,
-                held: HeldMemory::limited(validated.data),
+                held,
+                node_scope,
             }),
             waits: None,
         }
@@ -454,16 +468,8 @@ impl Executor {
         bytes: u64,
         above: crate::data::DataAbove,
     ) -> Reservation {
-        Reservation::data(
-            kind,
-            bytes,
-            above,
-            self.data_limits()
-                .ceiling(kind)
-                .assured("an executor's limits were validated to add up to a byte count"),
-            self.inner.held.clone(),
-            self.quiesce.clone(),
-        )
+        let scope = self.quiesce.as_ref().unwrap_or(&self.inner.node_scope);
+        Reservation::data(kind, bytes, above, scope.clone())
     }
 
     /// The node's Data and extras.
