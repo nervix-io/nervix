@@ -17,6 +17,57 @@ impl Runtime {
     #[cfg_attr(
         nervix_lint,
         nervix::context(
+            lifecycle,
+            reason = "one partition removal is persisted before its followers see it"
+        )
+    )]
+    async fn publish_partition_removals(
+        &self,
+        service: &Arc<ParametrizerPartitionService>,
+        owner: &mut ParametrizerPartition,
+        publication: BranchTablePublication,
+        reason: BranchEvictionReason,
+    ) -> bool {
+        for change in &publication.changes {
+            if let Some(key) = BranchKey::from_remote_key(change.key.clone())
+                .ok()
+                .flatten()
+            {
+                self.observe_owned_branch_removed(
+                    &owner.subject.domain,
+                    &owner.subject.parametrizer,
+                    &key,
+                    Some(reason),
+                );
+            }
+        }
+        if let Err(error) = self.persist_partition_registry(owner) {
+            owner.needs_resync = true;
+            self.events().report_error(format!(
+                "failed to persist parametrizer partition removal: {error:#}"
+            ));
+            return false;
+        }
+        service.publish(&publication);
+        if let Err(error) = nervix_primitives::expect_lint!(
+            nervix::lifecycle_call,
+            "each persisted partition removal reaches its scheduled followers or triggers a \
+             full-table retry",
+            self.send_partition_publication(owner, publication),
+        )
+        .await
+        {
+            owner.needs_resync = true;
+            self.events().report_error(format!(
+                "failed to publish parametrizer partition removal: {error}"
+            ));
+        }
+        true
+    }
+
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
             recurring,
             reason = "each maintenance tick retries claims from the previous partition"
         )
@@ -169,45 +220,41 @@ impl Runtime {
                 let _backup_publication = runtime.backup_publication(&owner.subject.domain);
                 if let Some(publication) =
                     snapshot.and_then(|snapshot| owner.expire(snapshot.now()))
+                    && !runtime
+                        .publish_partition_removals(
+                            &service,
+                            owner,
+                            publication,
+                            BranchEvictionReason::Ttl,
+                        )
+                        .await
                 {
-                    if let Err(error) = runtime.persist_partition_registry(owner) {
-                        runtime.events().report_error(format!(
-                            "failed to persist parametrizer partition expiry: {error:#}"
-                        ));
-                        continue;
-                    }
-                    for change in &publication.changes {
-                        if let Some(key) = BranchKey::from_remote_key(change.key.clone())
-                            .ok()
-                            .flatten()
-                        {
-                            runtime.observe_owned_branch_removed(
-                                &owner.subject.domain,
-                                &owner.subject.parametrizer,
-                                &key,
-                                Some(BranchEvictionReason::Ttl),
-                            );
-                        }
-                    }
-                    service.publish(&publication);
-                    if let Err(error) = nervix_primitives::expect_lint!(
-                        nervix::lifecycle_call,
-                        "each expiry revision is sent once to this partition's scheduled \
-                         followers after its registry change",
-                        runtime.send_partition_publication(owner, publication),
-                    )
-                    .await
-                    {
-                        owner.needs_resync = true;
-                        runtime.events().report_error(format!(
-                            "failed to publish parametrizer partition expiry: {error}"
-                        ));
-                    }
+                    continue;
+                }
+                if owner.limit_needs_trim
+                    && let Some(publication) = owner.trim_to_limit(None)
+                    && !runtime
+                        .publish_partition_removals(
+                            &service,
+                            owner,
+                            publication,
+                            BranchEvictionReason::Lru,
+                        )
+                        .await
+                {
+                    continue;
                 }
                 if scan_due {
                     next_expiration_scan = Instant::now() + scan_interval;
                 }
+                if let Err(error) = runtime.persist_partition_registry(owner) {
+                    runtime.events().report_error(format!(
+                        "failed to persist parametrizer partition before handoff: {error:#}"
+                    ));
+                    continue;
+                }
                 if owner.needs_resync {
+                    service.replace_from_owner(owner);
                     match nervix_primitives::expect_lint!(
                         nervix::lifecycle_call,
                         "a missed expiry publication makes this owner retry one full follower \
@@ -221,12 +268,6 @@ impl Runtime {
                             "failed to resynchronize parametrizer partition followers: {error}"
                         )),
                     }
-                }
-                if let Err(error) = runtime.persist_partition_registry(owner) {
-                    runtime.events().report_error(format!(
-                        "failed to persist parametrizer partition before handoff: {error:#}"
-                    ));
-                    continue;
                 }
                 if owner.needs_resync {
                     // The old holder keeps a moved key until the new owner's complete

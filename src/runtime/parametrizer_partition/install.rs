@@ -27,6 +27,38 @@ fn retain_scheduled_peers(owner: &mut ParametrizerPartition, peers: &[ClusterNod
 }
 
 impl Runtime {
+    /// Apply a changed share before a scheduled owner resumes. A new owner has no local view yet;
+    /// an existing owner publishes its removals after the registry has been persisted.
+    fn enforce_installed_partition_limit(
+        &self,
+        owner: &mut ParametrizerPartition,
+        service: Option<&Arc<ParametrizerPartitionService>>,
+    ) -> error_stack::Result<(), BranchOwnershipError> {
+        let Some(publication) = owner.trim_to_limit(None) else {
+            return Ok(());
+        };
+        if service.is_some() {
+            for change in &publication.changes {
+                if let Some(key) = BranchKey::from_remote_key(change.key.clone())
+                    .ok()
+                    .flatten()
+                {
+                    self.observe_owned_branch_removed(
+                        &owner.subject.domain,
+                        &owner.subject.parametrizer,
+                        &key,
+                        Some(BranchEvictionReason::Lru),
+                    );
+                }
+            }
+        }
+        self.persist_partition_registry(owner)?;
+        if let Some(service) = service {
+            service.publish(&publication);
+        }
+        Ok(())
+    }
+
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -124,6 +156,7 @@ impl Runtime {
                 owner.registry.branches().map(|(key, _)| Some(key.clone())),
             ));
         }
+        self.enforce_installed_partition_limit(&mut owner, None)?;
         self.register_branch_lifecycle_metrics(&subject.domain, Some(&subject.parametrizer));
         for entry in owner.registry.snapshot_entries() {
             self.observe_owned_branch_created(&subject.domain, &subject.parametrizer, &entry.key);
@@ -167,10 +200,6 @@ impl Runtime {
             };
             let ttl = parse_duration_text(&declaration.ttl)
                 .change_context(BranchOwnershipError::InvalidTtl)?;
-            let count = usize::try_from(declaration.max_branches.get())
-                .map_err(|_| Report::new(BranchOwnershipError::InvalidLimit))?;
-            let limit = NonZeroUsize::new(count)
-                .ok_or_else(|| Report::new(BranchOwnershipError::InvalidLimit))?;
             let epoch = match revision.partition_epochs.get(&declaration.name) {
                 Some(epoch) => epoch.number,
                 None => PartitionEpochNumber::FIRST,
@@ -179,7 +208,16 @@ impl Runtime {
                 Some(epoch) => RelayPartitioning::of_partitions(epoch.partitions),
                 None => RelayPartitioning::of(node.resolved_parametrization.as_ref()),
             };
+            let previous_partitioning = node
+                .partition_transition
+                .as_ref()
+                .map(|transition| RelayPartitioning::of_partitions(transition.previous));
             for unit in node.units.keys().copied() {
+                // The declaration is one total. Each scheduled owner enforces only its share,
+                // including a retiring unit that still holds keys from the previous layout.
+                let limit = partitioning
+                    .unit_branch_share(previous_partitioning, declaration.max_branches, unit)
+                    .ok_or_else(|| Report::new(BranchOwnershipError::InvalidLimit))?;
                 let scheduled_owner = node
                     .unit_execution_node(unit)
                     .cloned()
@@ -207,11 +245,13 @@ impl Runtime {
                     {
                         current.limit = limit;
                         current.ttl = ttl;
+                        current.needs_resync = true;
+                        current.limit_needs_trim = true;
                         // An ingress node can keep using an existing branch without another
                         // place request. Keep its publication subscription across a revision
                         // that leaves this owner in place.
                         retain_scheduled_peers(current, &peers);
-                        current.needs_resync = true;
+                        self.enforce_installed_partition_limit(current, Some(existing))?;
                         continue;
                     }
                     if current.is_none()

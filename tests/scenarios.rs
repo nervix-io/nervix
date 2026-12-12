@@ -5080,6 +5080,34 @@ async fn given_nervix_server_process_is_started_with_these_options(
     start_ready_server_process(world, &options).await;
 }
 
+/// Starts a real server with an environment value, an option, or both. The table order is the
+/// order in which launch inputs are supplied, so precedence remains the command line's decision.
+#[given("a nervix-server process is started with these launch inputs")]
+async fn given_nervix_server_process_is_started_with_these_launch_inputs(
+    world: &mut ScenarioWorld,
+    #[step] step: &Step,
+) {
+    let table = step.table.as_ref().expect("the step lists launch inputs");
+    let mut inputs = Vec::with_capacity(table.rows.len());
+    for row in table.rows.iter().skip(1) {
+        let [source, name, value] = row.as_slice() else {
+            panic!("each row names its source, name and value, got {row:?}");
+        };
+        inputs.push(match source.as_str() {
+            "option" => ServerProcessOption::Written {
+                option: name.clone(),
+                value: value.clone(),
+            },
+            "environment" => ServerProcessOption::Environment {
+                variable: name.clone(),
+                value: value.clone(),
+            },
+            _ => panic!("unknown launch input source {source}"),
+        });
+    }
+    start_ready_server_process(world, &inputs).await;
+}
+
 #[when(
     expr = "a nervix-server process is started with environment variable {string} set to {string}"
 )]

@@ -833,8 +833,9 @@ parametrizes its rows or becomes unparametrized. The parametrizer owns the key s
 maximum branch count.
 
 - `CREATE PARAMETRIZER <parametrizer> SCHEMA <schema> TTL <duration> MAX BRANCHES <n> EVICT LRU`
-  declares the key schema, lifetime and positive limit per partition. A full partition evicts its
-  least recently used branch.
+  declares the key schema, lifetime and positive limit across all partitions. Each partition holds
+  its share of the limit, and a full partition evicts its own least recently used branch, never a
+  branch of another partition; see [The Branch Maximum](relay.md#the-branch-maximum).
 - `PARAMETRIZED BY <parametrizer> SET field = expression, ...` constructs the route's key after output
   finalization and route filtering
 - `UNPARAMETRIZED` produces an absent branch key; it is not encoded as an empty string or synthetic

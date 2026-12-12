@@ -125,6 +125,10 @@ impl Runtime {
             service.publish(publication);
         }
         if owner.needs_resync {
+            self.persist_partition_registry(owner).map_err(|error| {
+                RemoteOperationFailure::failed(subject_failure(&subject), format!("{error:#}"))
+            })?;
+            service.replace_from_owner(owner);
             nervix_primitives::expect_lint!(
                 nervix::lifecycle_call,
                 "one missed publication makes this owner resynchronize its scheduled followers \
@@ -197,6 +201,10 @@ impl Runtime {
                 service.publish(publication);
             }
             if owner.needs_resync {
+                self.persist_partition_registry(owner).map_err(|error| {
+                    RemoteOperationFailure::failed(subject_failure(&subject), format!("{error:#}"))
+                })?;
+                service.replace_from_owner(owner);
                 nervix_primitives::expect_lint!(
                     nervix::lifecycle_call,
                     "a missed branch-table revision makes the owner resynchronize its followers \

@@ -164,6 +164,8 @@ pub(super) struct ParametrizerPartition {
     pub(super) peers: Vec<ClusterNodeName>,
     pub(super) last_persisted_lsm: u64,
     pub(super) needs_resync: bool,
+    /// A changed share or restored registry needs one capacity pass before its next publication.
+    pub(super) limit_needs_trim: bool,
     transition: Option<UnitPartitionTransition>,
     holdings: Option<HoldingsTracker>,
     catalog_done: bool,
@@ -228,6 +230,7 @@ impl ParametrizerPartition {
             peers,
             last_persisted_lsm: 0,
             needs_resync: false,
+            limit_needs_trim: false,
             transition: None,
             holdings: None,
             catalog_done: false,
@@ -237,6 +240,7 @@ impl ParametrizerPartition {
     /// Restore one lifetime directly into the partition owner's registry and published table.
     /// The checkpoint's revision is installed after its final entry.
     fn restore_entry(&mut self, key: BranchKey, last_ingestion: Timestamp, incarnation: u64) {
+        self.limit_needs_trim = true;
         self.registry
             .insert_restored(key.clone(), last_ingestion, incarnation, ());
         self.table.branches.insert(
@@ -249,10 +253,87 @@ impl ParametrizerPartition {
         );
     }
 
+    /// Remove only this owner's least recently active branches when a new schedule lowers its
+    /// share. A newly placed or claimed branch is protected until its answer is published.
+    fn trim_to_limit(&mut self, protected: Option<&BranchKey>) -> Option<BranchTablePublication> {
+        self.limit_needs_trim = false;
+        let table = &self.table;
+        let active = |key: &BranchKey| !table.branches.get(key).is_some_and(|entry| entry.draining);
+        let active_count = self
+            .registry
+            .branches()
+            .filter(|(key, _)| active(key))
+            .count();
+        let excess = active_count.saturating_sub(self.limit.get());
+        if excess == 0 {
+            return None;
+        }
+        let removed = self.registry.evict_lru_matching(excess, |key| {
+            active(key) && protected.is_none_or(|protected| protected != key)
+        });
+        assert_eq!(
+            removed.len(),
+            excess,
+            "a nonzero share leaves enough unprotected active branches to retire"
+        );
+        let changes = removed
+            .into_iter()
+            .map(|(key, _)| {
+                let incarnation = self
+                    .table
+                    .branches
+                    .remove(&key)
+                    .verified("the retired branch has one published table entry")
+                    .incarnation;
+                BranchDecisionChange {
+                    key: BranchKey::to_remote_key(&Some(key)),
+                    incarnation,
+                    kind: BranchDecisionKind::Remove,
+                }
+            })
+            .collect();
+        self.refresh_holdings();
+        self.table.version = self.registry.version();
+        Some(BranchTablePublication {
+            subject: self.subject.clone(),
+            version: self.table.version,
+            changes,
+        })
+    }
+
+    fn append_limit_removals(
+        &mut self,
+        publication: Option<BranchTablePublication>,
+        protected: Option<&BranchKey>,
+    ) -> Option<BranchTablePublication> {
+        let Some(trimmed) = self.trim_to_limit(protected) else {
+            return publication;
+        };
+        match publication {
+            Some(mut publication) => {
+                publication.changes.extend(trimmed.changes);
+                publication.version = trimmed.version;
+                Some(publication)
+            }
+            None => Some(trimmed),
+        }
+    }
+
     /// Decide synchronously from this partition's registry, then publish removal and creation as
     /// one immutable revision. The entry point still holds the source record while the caller
     /// distributes that revision.
     pub(super) fn place(&mut self, key: BranchKey, accepted_at: Timestamp) -> PlacedBranch {
+        if self.limit_needs_trim {
+            let protected = key.clone();
+            let mut placed = self.place_decided(key, accepted_at);
+            placed.publication = self.append_limit_removals(placed.publication, Some(&protected));
+            placed
+        } else {
+            self.place_decided(key, accepted_at)
+        }
+    }
+
+    fn place_decided(&mut self, key: BranchKey, accepted_at: Timestamp) -> PlacedBranch {
         let present = self.registry.contains_key(&key);
         let origin_changed = present
             && self
@@ -285,9 +366,6 @@ impl ParametrizerPartition {
                         .branches
                         .get(candidate)
                         .is_some_and(|entry| entry.draining)
-                        && self.transition.as_ref().is_none_or(|transition| {
-                            !transition.misplaces(&Some(candidate.clone()))
-                        })
                 };
                 decide_branch_placement(
                     present,
@@ -378,8 +456,8 @@ impl ParametrizerPartition {
         }
     }
 
-    /// Install the holder's exact lifetime before acknowledging its forget. The branch limit
-    /// applies to keys this partition owns now, not to old keys it temporarily holds for peers.
+    /// Install the holder's exact lifetime before acknowledging its forget. A key still held
+    /// outside its new place counts toward this holder's share until it moves or leaves.
     fn admit_claimed(
         &mut self,
         key: BranchKey,
@@ -393,10 +471,6 @@ impl ParametrizerPartition {
                 .branches
                 .get(candidate)
                 .is_some_and(|entry| entry.draining)
-                && self
-                    .transition
-                    .as_ref()
-                    .is_none_or(|transition| !transition.misplaces(&Some(candidate.clone())))
         };
         let active_count = self
             .registry
@@ -448,14 +522,20 @@ impl ParametrizerPartition {
             holdings.publish(0, 0);
         }
         changes.push(BranchDecisionChange {
-            key: BranchKey::to_remote_key(&Some(key)),
+            key: BranchKey::to_remote_key(&Some(key.clone())),
             incarnation,
             kind: BranchDecisionKind::Create,
         });
-        BranchTablePublication {
+        let publication = BranchTablePublication {
             subject: self.subject.clone(),
             version: self.table.version,
             changes,
+        };
+        if self.limit_needs_trim {
+            self.append_limit_removals(Some(publication), Some(&key))
+                .verified("the claim always publishes its new branch")
+        } else {
+            publication
         }
     }
 
@@ -741,6 +821,15 @@ impl ParametrizerPartitionService {
             }
         });
         self.changed.send_replace(self.view.load().version);
+    }
+
+    /// Refresh the owner's local followers from its persisted full table after a missed change.
+    fn replace_from_owner(&self, owner: &ParametrizerPartition) {
+        self.replace_view(BranchTableView {
+            branches: owner.table.branches.clone(),
+            version: owner.table.version,
+            owner: Some(self.scheduled_owner.clone()),
+        });
     }
 
     /// A full table from the currently scheduled owner supersedes the old owner's revision.
@@ -1596,6 +1685,7 @@ impl Runtime {
         }
         service.publish(&publication);
         if owner.needs_resync {
+            service.replace_from_owner(owner);
             self.send_partition_table_snapshot(owner).await?;
             owner.needs_resync = false;
         } else if let Err(error) = self.send_partition_publication(owner, publication).await {
@@ -1953,6 +2043,84 @@ mod tests {
                 .version,
             publication.version
         );
+    }
+
+    #[test]
+    fn lowering_a_partition_share_removes_its_oldest_branches_without_another_record() {
+        let mut owner = ParametrizerPartition::new(
+            subject(),
+            NonZeroUsize::new(3).expect("positive limit"),
+            std::time::Duration::from_secs(60),
+            Vec::new(),
+            BranchRegistry::new(),
+        );
+        let a = tenant("A");
+        let b = tenant("B");
+        let c = tenant("C");
+        let created = [
+            owner.place(a.clone(), at(1)).publication.expect("A is new"),
+            owner.place(b.clone(), at(2)).publication.expect("B is new"),
+            owner.place(c.clone(), at(3)).publication.expect("C is new"),
+        ];
+        owner.limit = NonZeroUsize::new(1).expect("positive share");
+        owner.limit_needs_trim = true;
+        let removed = owner
+            .trim_to_limit(None)
+            .expect("the lower share removes two branches");
+        assert_eq!(
+            removed
+                .changes
+                .iter()
+                .map(|change| change.key.clone())
+                .collect::<Vec<_>>(),
+            vec![
+                BranchKey::to_remote_key(&Some(a.clone())),
+                BranchKey::to_remote_key(&Some(b.clone())),
+            ]
+        );
+        assert_eq!(owner.registry.len(), 1);
+        assert!(owner.registry.contains_key(&c));
+        let before = created
+            .iter()
+            .fold(BranchTableView::default(), |view, change| {
+                view.apply(change).expect("each creation applies")
+            });
+        let after = before.apply(&removed).expect("the removal applies");
+        assert!(after.entry(&a).is_none());
+        assert!(after.entry(&b).is_none());
+        assert!(after.entry(&c).is_some());
+    }
+
+    #[test]
+    fn a_record_at_a_lowered_share_keeps_its_branch_and_removes_older_branches() {
+        let mut owner = ParametrizerPartition::new(
+            subject(),
+            NonZeroUsize::new(3).expect("positive limit"),
+            std::time::Duration::from_secs(60),
+            Vec::new(),
+            BranchRegistry::new(),
+        );
+        let a = tenant("A");
+        let b = tenant("B");
+        let c = tenant("C");
+        owner.place(a.clone(), at(1));
+        owner.place(b.clone(), at(2));
+        owner.place(c.clone(), at(3));
+        owner.limit = NonZeroUsize::new(1).expect("positive share");
+        owner.limit_needs_trim = true;
+        let kept = owner.place(a.clone(), at(4));
+        let changes = kept.publication.expect("the older branches are removed");
+        assert_eq!(changes.changes.len(), 2);
+        assert!(
+            changes
+                .changes
+                .iter()
+                .all(|change| change.kind == BranchDecisionKind::Remove)
+        );
+        assert_eq!(owner.registry.len(), 1);
+        assert!(owner.registry.contains_key(&a));
+        assert!(!owner.registry.contains_key(&b));
+        assert!(!owner.registry.contains_key(&c));
     }
 
     #[test]

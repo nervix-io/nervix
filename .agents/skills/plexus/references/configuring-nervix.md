@@ -29,6 +29,7 @@ Keep detailed grammar in those chapters when reviewing a configuration.
 | Detected or overridden node CPU/memory, committed capability rolls, negotiated peer receive bounds and proportional placement | `Node Settings` → `Committed Node Capabilities`, then `Placement` → `Capacity At The Load Tier` |
 | Detected node properties (architecture, CPU model, GPUs, ONNX Runtime and its CUDA provider), the FIPS image's model library policy, operator tags from `--node-tags`, and the node record `DESCRIBE CLUSTER` prints | `Node Settings` → `The Node Record` |
 | Executor CPU semaphore permits, memory ceilings, runtime threads, client node credit and pressure thresholds | `Node Settings` → `Execution Capabilities`, then `Capacity Planning` |
+| Native client-session gRPC server addresses, TLS files and connection limits | `Client Session Protocol` → `Transports, Endpoints, And Authentication`, then `Node Settings` → `Listener Bounds` |
 | Administrative durability, storage errors, and recovery of uncertain commits | `Control Plane` → `Durability and recovery` |
 | Internal/wire schemas, schema evolution, codecs, JAQ, Protobuf, and type mapping | `Schemas And Codecs` and `Control Plane` |
 | Expressions, operators, casts, built-in functions, window aggregates, and approximate sketches | `Expression Functions` |
@@ -315,7 +316,10 @@ current connection, retry and deadline limits.
   additional fixed dispatch slot. `ALTER PARAMETRIZER <parametrizer> SET PARTITIONS <n>` changes the count on a
   running domain and moves each key's state to its new partition; confirm with `DESCRIBE PARAMETRIZER`
   that no previous count is still moving before changing it again; read `Streams And State` →
-  `Changing the partition count`.
+  `Changing the partition count`. `MAX BRANCHES` is the parametrizer's total, which its partitions
+  share, so it must be at least the partition count; `ALTER PARAMETRIZER <parametrizer> SET MAX
+  BRANCHES <n>` changes it, and `DESCRIBE PARAMETRIZER` shows each partition's share; read `Streams
+  And State` → `The Branch Maximum`.
   For automatic or grouped external partition inheritance, source agreement and Kafka/Pulsar
   reader placement, read `Inherited Partitions` before choosing a declaration. Do not invent a
   count while discovery is pending or choose an external partition with a branch key expression.

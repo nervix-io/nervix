@@ -113,9 +113,9 @@ owned unit per partition. A branch key selects the same partition index througho
 Each unit has its own supervisor, branch handles, collection and output buffers, retained state,
 and state replicas. The scheduled parametrizer partition owns the branch registry and makes the
 TTL and `MAX BRANCHES` decisions for its partition. A processor follows its published table and
-removes its local branch part when that owner removes or replaces the branch. At this revision the
-numeric maximum applies independently to each partition. Account for all partitions when sizing
-a parametrized graph.
+removes its local branch part when that owner removes or replaces the branch. Each partition's
+share of `MAX BRANCHES` bounds its live branches, and the shares add up to the parametrizer's total
+(see [The Branch Maximum](relay.md#the-branch-maximum)).
 
 The scheduler prefers the corresponding upstream partition's owner. A materialized dependency
 reads the branch from that relay partition's owner, locally when colocated and remotely
@@ -532,8 +532,9 @@ fail, is refused before it changes the window. The refusal, with operation `wind
 a row over the cap and `EVALUATION` for a failed argument, and goes to the window processor's own
 [error arms](#errors-before-the-routes), which read the refused row as `input`; a refusal they do
 not handle is reported and the row is not acknowledged. Sketches require this clause and duration
-`WIDTH` and `STEP`. The parametrizer's required `MAX BRANCHES` bounds live sketch state in each
-partition to `MAX STATE SIZE * MAX BRANCHES`. An unparametrized window has one state.
+`WIDTH` and `STEP`. The parametrizer's required `MAX BRANCHES` bounds live sketch state across all
+its partitions to `MAX STATE SIZE * MAX BRANCHES`, and each partition to `MAX STATE SIZE` times its
+share. An unparametrized window has one state.
 A sketch's pane size is the greatest common divisor of its width and step, aligned to the Unix
 epoch. Each pane includes its starting timestamp and excludes the next pane's starting timestamp.
 Stepping removes records strictly before the step cutoff; records exactly at that cutoff remain.

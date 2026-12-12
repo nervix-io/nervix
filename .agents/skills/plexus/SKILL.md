@@ -263,7 +263,8 @@ the graph; otherwise use conspicuous placeholders and state the assumptions.
   ordering, and offsets.
 - Isolation: decide which routes are unparametrized and which use a parametrizer. For each
   parametrizer, use the Parametrization chapter to choose the key fields, TTL, branch limit and
-  partition policy. For external partition
+  partition policy. `MAX BRANCHES` is the total its partitions share, at least the partition count,
+  and `ALTER PARAMETRIZER ... SET MAX BRANCHES <n>` changes it. For external partition
   inheritance and producer eligibility, read [Inherited Partitions](../../../docs/src/partitioning.md).
   A scheduled parametrizer partition counts and removes branches once for its entry points,
   processors and generators. Its owner is internal and has no public placement line.

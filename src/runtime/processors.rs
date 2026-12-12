@@ -228,6 +228,8 @@ pub(super) struct BranchTemplate {
     pub(super) root_relay: RelayName,
     pub(super) parametrizer: Option<ParametrizerName>,
     pub(super) branch_ttl: Option<Duration>,
+    /// The resolved branch share carried by a processor plan. The scheduled parametrizer
+    /// partition owns the limit decision; a processor uses this only to refresh its plan.
     pub(super) branch_max_branches: Option<NonZeroUsize>,
     pub(super) relays: HashMap<RelayName, RelayProcessorRelayTemplate>,
     pub(super) processors: HashMap<ModelName, RelayProcessorTemplate>,
