@@ -2671,7 +2671,12 @@ impl FaultInjection {
             .get(&key)
             .map(|delay| *delay.value());
         if let Some(delay) = delay {
-            nervix_primitives::time::sleep(delay).await;
+            nervix_primitives::declare_timer!(
+                pacing,
+                "Makes the injected delay last for the duration supplied by the test",
+                nervix_primitives::time::sleep(delay)
+            )
+            .await;
         }
         let Some(pause) = self
             .inner

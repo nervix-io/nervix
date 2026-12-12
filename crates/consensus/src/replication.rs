@@ -308,7 +308,13 @@ where
         // The append stream's own idle bound, a Raft replication timer, covers prefix
         // verification, local admission and stream headers. Data setup has no dependency on the
         // caller's heartbeat-derived soft TTL.
-        match timeout(*self.operations.append_idle_bound.value(), setup).await {
+        match nervix_primitives::declare_timer!(
+            deadline,
+            "Bounds the wait by the operation's deadline",
+            timeout(*self.operations.append_idle_bound.value(), setup)
+        )
+        .await
+        {
             Ok(result) => result,
             Err(_) => Err(stream_failed(
                 &self.target,
@@ -473,7 +479,11 @@ impl AppendStreamIdleBound {
         sender_accepted_at: impl Fn() -> Instant,
     ) -> Option<F::Output> {
         let mut answer = pin!(answer);
-        let mut stall = pin!(sleep_until(self.stalls_at(sender_accepted_at())));
+        let mut stall = pin!(nervix_primitives::declare_timer!(
+            silence,
+            "An append stream stalls after a whole bound with no answer and no accepted bytes",
+            sleep_until(self.stalls_at(sender_accepted_at()))
+        ));
         loop {
             nervix_primitives::task::consume_budget().await;
             nervix_primitives::select! {

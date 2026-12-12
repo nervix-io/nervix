@@ -319,7 +319,12 @@ impl RedisServer {
             ServerAddress::Secure { endpoint, tls } => {
                 let server_name = endpoint.server_name()?;
                 let addresses = endpoint.resolve(dns, budget).await?;
-                let prepared = timeout(budget.remaining(), tls.connection()).await;
+                let prepared = nervix_primitives::declare_timer!(
+                    deadline,
+                    "Bounds the wait by the operation's deadline",
+                    timeout(budget.remaining(), tls.connection())
+                )
+                .await;
                 let Ok(prepared) = prepared else {
                     return Err(self.not_established("preparing TLS for the Redis server"));
                 };
@@ -358,7 +363,12 @@ impl RedisServer {
         let mut last_failure = None;
         for attempt in budget.attempts(addresses) {
             consume_budget().await;
-            let connected = timeout(attempt.budget, transport.attempt(attempt.address)).await;
+            let connected = nervix_primitives::declare_timer!(
+                deadline,
+                "Bounds the wait by the operation's deadline",
+                timeout(attempt.budget, transport.attempt(attempt.address))
+            )
+            .await;
             match connected {
                 Ok(Ok(stream)) => return Ok(stream),
                 Ok(Err(failure)) => last_failure = Some(failure),
@@ -391,7 +401,12 @@ impl RedisServer {
             attempts.push(Box::pin(transport.attempt(*address)));
         }
         // The attempts left unfinished are dropped with their connections once one completes.
-        let first = timeout(budget.remaining(), select_ok(attempts)).await;
+        let first = nervix_primitives::declare_timer!(
+            deadline,
+            "Bounds the wait by the operation's deadline",
+            timeout(budget.remaining(), select_ok(attempts))
+        )
+        .await;
         match first {
             Ok(Ok((stream, _unfinished))) => Ok(stream),
             Ok(Err(last_failure)) => Err(last_failure.change_context(RedisClientError::Connect)),
@@ -406,7 +421,12 @@ impl RedisServer {
         budget: &OperationBudget,
     ) -> Result<RedisStream, Report<RedisClientError>> {
         let connecting = nervix_primitives::net::UnixStream::connect(path);
-        let connected = timeout(budget.remaining(), connecting).await;
+        let connected = nervix_primitives::declare_timer!(
+            deadline,
+            "Bounds the wait by the operation's deadline",
+            timeout(budget.remaining(), connecting)
+        )
+        .await;
         match connected {
             Ok(Ok(stream)) => Ok(Box::new(stream)),
             Ok(Err(failure)) => {

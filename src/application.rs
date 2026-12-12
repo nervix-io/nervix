@@ -41,7 +41,7 @@ use std::{
 
 use admitted_connection::AdmittingListener;
 use ahash::{HashMap, HashMapExt, HashSet, RandomState};
-use authentication::prepare_user_record;
+use authentication::{AuthenticationSalts, prepare_user_record};
 use automatic_schedule::AutomaticSchedulePublication;
 use background_task::{
     await_background_task_shutdown, join_public_listeners, request_shutdown_on_completion,
@@ -1099,6 +1099,7 @@ impl Application {
                 authentication_pacing: SessionServiceImpl::new_authentication_pacing(
                     &settings.operational.control_plane,
                 ),
+                authentication_salts: AuthenticationSalts::generate(),
                 traffic: client_traffic::ClientTraffic::new(runtime.metrics().client_traffic()),
                 transaction_bindings: DashMap::with_hasher(RandomState::new()),
                 command_executions: Default::default(),
@@ -1284,7 +1285,7 @@ impl Application {
                 .change_context(AppError::Preflight)?;
                 break record;
             }
-            sleep(settings.membership.gossip_interval()).await;
+            nervix_primitives::expect_lint!(nervix::undeclared_timer, "Startup polls gossip (or consensus) for a cluster parameter record. https://app.clickup.com/t/86bd9guqu", sleep(settings.membership.gossip_interval())).await;
         };
         interconnect.install_cluster_parameters(record.values);
         runtime.install_cluster_parameters(record.values);
@@ -1297,7 +1298,7 @@ impl Application {
                 Ok(_) => break,
                 Err(cluster_parameters::ClusterParameterAdmissionError::AwaitingPublication
                     | cluster_parameters::ClusterParameterAdmissionError::AwaitingCatchUp) => {
-                    sleep(settings.membership.gossip_interval()).await;
+                    nervix_primitives::expect_lint!(nervix::undeclared_timer, "Startup polls until applied parameters catch up with the construction record. https://app.clickup.com/t/86bd9guqu", sleep(settings.membership.gossip_interval())).await;
                 }
                 Err(error) => {
                     return Err(Report::new(error).change_context(AppError::InvalidClusterParameters));
@@ -1348,7 +1349,7 @@ impl Application {
         }
         let service_for_reconcile = service.clone();
         background_tasks.push(nervix_primitives::task::spawn(async move {
-            if reconcile_shutdown.run_until_cancelled(sleep(startup_delay)).await.is_none() { return; }
+            if reconcile_shutdown.run_until_cancelled(nervix_primitives::expect_lint!(nervix::undeclared_timer, "The scheduling pass delays its first read by a gossip interval. https://app.clickup.com/t/86bd9guau", sleep(startup_delay))).await.is_none() { return; }
             #[cfg(feature = "testing")]
             {
                 let observation = fault_injection_for_reconcile
@@ -1684,7 +1685,7 @@ impl Application {
                     .finish_relayed_voter_scheduling(consensus_for_reconcile.local_node_id());
                 nervix_primitives::select! {
                     _ = reconcile_shutdown.cancelled() => break,
-                    _ = sleep(scheduling_interval) => {}
+                    _ = nervix_primitives::expect_lint!(nervix::undeclared_timer, "Leader scheduling pass re-reads consensus, run evidence and registry every second. https://app.clickup.com/t/86bd9guau", sleep(scheduling_interval)) => {}
                 }
             }
         }));
@@ -2366,7 +2367,7 @@ impl Application {
                             );
                             nervix_primitives::select! {
                                 _ = transaction_shutdown.cancelled() => break,
-                                _ = sleep(leadership_sync_retry) => {}
+                                _ = nervix_primitives::expect_lint!(nervix::undeclared_timer, "Checks the leadership and registry again after synchronization failed. https://app.clickup.com/t/86bd9gn2u", sleep(leadership_sync_retry)) => {}
                             }
                             continue;
                         }
@@ -2381,7 +2382,7 @@ impl Application {
                 transaction_service.sweep_restore_archives();
                 nervix_primitives::select! {
                     _ = transaction_shutdown.cancelled() => break,
-                    _ = sleep(transaction_sweep_interval) => {}
+                    _ = nervix_primitives::expect_lint!(nervix::undeclared_timer, "250 ms poll for leadership change, command and transaction recovery, and five kinds of expiry. https://app.clickup.com/t/86bd9gn2u", sleep(transaction_sweep_interval)) => {}
                 }
             }
         }));
@@ -2397,7 +2398,7 @@ impl Application {
                 }
                 nervix_primitives::select! {
                     _ = restore_maintenance_shutdown.cancelled() => break,
-                    _ = sleep(restore_staging_interval) => {}
+                    _ = nervix_primitives::expect_lint!(nervix::undeclared_timer, "Restore checkpoint staging reclamation re-reads consensus retention every second. https://app.clickup.com/t/86bd9gn2u", sleep(restore_staging_interval)) => {}
                 }
             }
         }));
@@ -2465,7 +2466,7 @@ impl Application {
         let resource_service = service.clone();
         let resource_shutdown = shutdown.clone();
         background_tasks.push(nervix_primitives::task::spawn(async move {
-            if resource_shutdown.run_until_cancelled(sleep(startup_delay)).await.is_none() { return; }
+            if resource_shutdown.run_until_cancelled(nervix_primitives::expect_lint!(nervix::undeclared_timer, "Resource replication delays its first pass by a gossip interval. https://app.clickup.com/t/86bd9guzd", sleep(startup_delay))).await.is_none() { return; }
             loop {
                 nervix_primitives::task::consume_budget().await;
                 if resource_shutdown.is_cancelled() {
@@ -2474,7 +2475,7 @@ impl Application {
                 resource_service.reconcile_resources_once().await;
                 nervix_primitives::select! {
                     _ = resource_shutdown.cancelled() => break,
-                    _ = sleep(resource_interval) => {}
+                    _ = nervix_primitives::expect_lint!(nervix::undeclared_timer, "Every node re-reads committed resources and availability every second. https://app.clickup.com/t/86bd9guzd", sleep(resource_interval)) => {}
                 }
             }
         }));

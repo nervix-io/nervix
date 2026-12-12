@@ -849,7 +849,7 @@ impl DomainClock {
                 },
             )?;
             nervix_primitives::select! {
-                _ = physical_time.wait_until(physical) => {}
+                _ = nervix_primitives::declare_timer!(deadline, "Wakes when the domain clock reaches the caller's logical deadline", physical_time.wait_until(physical)) => {}
                 changed = changes.changed() => {
                     changed.assured(
                         "the bound clock holds its lifecycle notification sender for every waiter",

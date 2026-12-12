@@ -384,9 +384,13 @@ impl WebsocketsConnectionIngestor {
             .connection
             .as_mut()
             .verified("the installed connection requested its ping above");
-        let write = timeout(
-            WEBSOCKETS_CONTROL_FRAME_BUDGET,
-            connection.relay.send_own(Message::Ping(Vec::new())),
+        let write = nervix_primitives::declare_timer!(
+            deadline,
+            "Bounds the wait by the operation's deadline",
+            timeout(
+                WEBSOCKETS_CONTROL_FRAME_BUDGET,
+                connection.relay.send_own(Message::Ping(Vec::new())),
+            )
         );
         let Some(outcome) = cancellation.unless_cancelled(write).await else {
             return Ok(WebsocketPingOutcome::Interrupted);
@@ -460,14 +464,18 @@ impl WebsocketsConnectionIngestor {
                 }
             }
         };
-        timeout(WEBSOCKETS_CONTROL_FRAME_BUDGET, closing)
-            .await
-            .map_err(|elapsed| {
-                WebsocketsConnectionIngestorFailure::CloseTimeout {
-                    budget: WEBSOCKETS_CONTROL_FRAME_BUDGET,
-                }
-                .expired(elapsed)
-            })?
+        nervix_primitives::declare_timer!(
+            deadline,
+            "Bounds the wait by the operation's deadline",
+            timeout(WEBSOCKETS_CONTROL_FRAME_BUDGET, closing)
+        )
+        .await
+        .map_err(|elapsed| {
+            WebsocketsConnectionIngestorFailure::CloseTimeout {
+                budget: WEBSOCKETS_CONTROL_FRAME_BUDGET,
+            }
+            .expired(elapsed)
+        })?
     }
 
     /// The read failure of a connection whose peer sent Close, after the reply the transport
@@ -485,9 +493,13 @@ impl WebsocketsConnectionIngestor {
             .connection
             .take()
             .verified("the installed transport yielded the Close");
-        let answered = timeout(
-            WEBSOCKETS_CONTROL_FRAME_BUDGET,
-            connection.relay.flush_reply(),
+        let answered = nervix_primitives::declare_timer!(
+            deadline,
+            "Bounds the wait by the operation's deadline",
+            timeout(
+                WEBSOCKETS_CONTROL_FRAME_BUDGET,
+                connection.relay.flush_reply(),
+            )
         )
         .await;
         let report = Report::new(failure);
@@ -673,18 +685,22 @@ impl IngestorConnector for WebsocketsConnectionIngestor {
         let mut connected = None;
         for attempt in budget.attempts(&addresses) {
             nervix_primitives::task::consume_budget().await;
-            let result = timeout(attempt.budget, async {
-                let stream = TcpStream::connect(attempt.address)
+            let result = nervix_primitives::declare_timer!(
+                deadline,
+                "Bounds the wait by the operation's deadline",
+                timeout(attempt.budget, async {
+                    let stream = TcpStream::connect(attempt.address)
+                        .await
+                        .map_err(tokio_tungstenite::tungstenite::Error::Io)?;
+                    client_async_tls_with_config(
+                        request.clone(),
+                        stream,
+                        Some(self.transport_config),
+                        self.tls_connector.clone(),
+                    )
                     .await
-                    .map_err(tokio_tungstenite::tungstenite::Error::Io)?;
-                client_async_tls_with_config(
-                    request.clone(),
-                    stream,
-                    Some(self.transport_config),
-                    self.tls_connector.clone(),
-                )
-                .await
-            })
+                })
+            )
             .await;
             match result {
                 Ok(Ok(connection)) => {
@@ -734,8 +750,12 @@ impl IngestorConnector for WebsocketsConnectionIngestor {
                     | WebsocketSignalingError::PeerClosedWithoutStatus =
                         failure.current_context()
                     {
-                        let answered =
-                            timeout(WEBSOCKETS_CONTROL_FRAME_BUDGET, relay.flush_reply()).await;
+                        let answered = nervix_primitives::declare_timer!(
+                            deadline,
+                            "Bounds the wait by the operation's deadline",
+                            timeout(WEBSOCKETS_CONTROL_FRAME_BUDGET, relay.flush_reply())
+                        )
+                        .await;
                         failure = match answered {
                             Ok(Ok(())) => failure,
                             Ok(Err(error)) => failure.attach_printable(error),

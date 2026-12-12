@@ -124,7 +124,7 @@ pub(in crate::application) async fn reload_interconnect_tls(
     let mut applied_fingerprint = initial_fingerprint;
     let mut pending_fingerprint = None;
     let mut reported_failure = None;
-    let mut ticker = interval(reload_interval);
+    let mut ticker = nervix_primitives::expect_lint!(nervix::undeclared_timer, "Re-reads and hashes the three interconnect TLS files each second to find replacements. https://app.clickup.com/t/86bd9gvm9", interval(reload_interval));
     ticker.set_missed_tick_behavior(nervix_primitives::time::MissedTickBehavior::Skip);
 
     loop {

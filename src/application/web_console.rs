@@ -420,9 +420,13 @@ pub(in crate::application) async fn serve_web_console_https(
         let tls_acceptor = tls_acceptor.clone();
         let service = service.clone();
         connection_tasks.spawn(async move {
-            let stream = match nervix_primitives::time::timeout(
-                settings.tls_timeout(),
-                tls_acceptor.accept(stream),
+            let stream = match nervix_primitives::declare_timer!(
+                deadline,
+                "Bounds the wait by the operation's deadline",
+                nervix_primitives::time::timeout(
+                    settings.tls_timeout(),
+                    tls_acceptor.accept(stream),
+                )
             )
             .await
             {

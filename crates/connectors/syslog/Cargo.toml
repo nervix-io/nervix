@@ -21,6 +21,8 @@ shuttle = [
 ]
 testing = []
 turmoil = [
+  "nervix-connector-fake/turmoil",
+  "nervix-connector/turmoil",
   "nervix-dns/turmoil",
   "nervix-model-harness/turmoil",
   "nervix-primitives/turmoil",

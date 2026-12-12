@@ -138,7 +138,8 @@ Validation keeps the modes apart:
   first, and builds the Plexus formatter, a product binary, with each mode and requires the
   diagnostic that a modeled build is a test artifact.
 - `just lint` checks the transport harness, whole-node harness and server library in their Turmoil
-  configurations beside the production and Shuttle lints.
+  configurations beside the production and Shuttle lints. It also builds MQTT, Redis and Syslog
+  separately in Turmoil so each connector selects the simulated dependencies it needs.
 - `just test` runs the workspace with all features while excluding every package that offers a
   scheduler mode, runs those packages with default features, and then runs `just test-turmoil`.
 

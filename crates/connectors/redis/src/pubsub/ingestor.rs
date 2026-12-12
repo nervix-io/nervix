@@ -218,16 +218,20 @@ impl Subscriber {
             .connect(dns, Dialling::InTurn, &budget)
             .await
             .change_context(RedisPubSubIngestorError::Connect)?;
-        let subscribed = timeout(
-            budget.remaining(),
-            RedisSubscription::open(
-                stream,
-                self.server.settings(),
-                &self.subscription,
-                self.bounds.buffer_messages,
-                self.bounds.idle_timeout,
-                self.buffer_memory.clone(),
-            ),
+        let subscribed = nervix_primitives::declare_timer!(
+            deadline,
+            "Bounds the wait by the operation's deadline",
+            timeout(
+                budget.remaining(),
+                RedisSubscription::open(
+                    stream,
+                    self.server.settings(),
+                    &self.subscription,
+                    self.bounds.buffer_messages,
+                    self.bounds.idle_timeout,
+                    self.buffer_memory.clone(),
+                ),
+            )
         )
         .await;
         match subscribed {

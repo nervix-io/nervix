@@ -349,7 +349,13 @@ impl Service<http::Uri> for NodeTraceConnector {
             connector.enforce_http(false);
             connector.set_nodelay(true);
             connector.set_connect_timeout(Some(connection_timeout));
-            match timeout(connection_timeout, connector.call(uri)).await {
+            match nervix_primitives::declare_timer!(
+                deadline,
+                "Bounds the wait by the operation's deadline",
+                timeout(connection_timeout, connector.call(uri))
+            )
+            .await
+            {
                 Ok(connection) => connection.change_context(TraceConnectError::Connect),
                 Err(_) => Err(Report::new(TraceConnectError::Timeout {
                     timeout: connection_timeout,

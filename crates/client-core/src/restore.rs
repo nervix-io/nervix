@@ -638,7 +638,13 @@ impl RestoreStreamAttempt {
             }
         };
         match feeding {
-            Feeding::Sent => match nervix_primitives::time::timeout(frame_timeout, call).await {
+            Feeding::Sent => match nervix_primitives::declare_timer!(
+                deadline,
+                "Bounds the wait by the operation's deadline",
+                nervix_primitives::time::timeout(frame_timeout, call)
+            )
+            .await
+            {
                 Ok(reply) => reply,
                 Err(_) => Err(AttemptFailure::Transport(Box::new(
                     Status::deadline_exceeded(
@@ -685,7 +691,13 @@ impl RestoreFeed {
             frame: start,
             completion: None,
         };
-        match nervix_primitives::time::timeout(frame_timeout, frames.send(start)).await {
+        match nervix_primitives::declare_timer!(
+            deadline,
+            "Bounds the wait by the operation's deadline",
+            nervix_primitives::time::timeout(frame_timeout, frames.send(start))
+        )
+        .await
+        {
             Ok(Ok(())) => {}
             Ok(Err(_)) => return Feeding::CallEnded,
             Err(_) => return Feeding::Stalled,
@@ -723,7 +735,13 @@ impl RestoreFeed {
                 frame: chunk,
                 completion: final_chunk,
             };
-            match nervix_primitives::time::timeout(frame_timeout, frames.send(chunk)).await {
+            match nervix_primitives::declare_timer!(
+                deadline,
+                "Bounds the wait by the operation's deadline",
+                nervix_primitives::time::timeout(frame_timeout, frames.send(chunk))
+            )
+            .await
+            {
                 Ok(Ok(())) => on_progress(supplied),
                 Ok(Err(_)) => return Feeding::CallEnded,
                 Err(_) => return Feeding::Stalled,

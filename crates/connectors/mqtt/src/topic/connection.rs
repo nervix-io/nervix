@@ -193,7 +193,13 @@ impl MqttDialer {
             let connecting = rumqttc_core::connect_socket_addr(address, network.clone());
             #[cfg(feature = "turmoil")]
             let connecting = TcpStream::connect(address);
-            match timeout(share, connecting).await {
+            match nervix_primitives::declare_timer!(
+                deadline,
+                "Each MQTT dial attempt uses its share of the connection deadline",
+                timeout(share, connecting)
+            )
+            .await
+            {
                 Ok(Ok(stream)) => return Ok(stream),
                 Ok(Err(error)) => {
                     failure = io::Error::new(error.kind(), format!("{address}: {error}"));

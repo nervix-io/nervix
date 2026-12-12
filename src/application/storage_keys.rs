@@ -272,7 +272,11 @@ async fn reload_loop(
     let wake = Arc::new(Notify::new());
     let mut watch = DirectoryWatch::new(Arc::clone(&wake));
     watch.follow(&loader.watched_files());
-    let mut ticker = interval(reload_interval);
+    let mut ticker = nervix_primitives::declare_timer!(
+        outside,
+        "The storage key watcher also reloads files on its approved safety interval",
+        interval(reload_interval)
+    );
     ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
     loop {
         nervix_primitives::task::consume_budget().await;

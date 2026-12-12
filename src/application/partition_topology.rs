@@ -456,7 +456,7 @@ impl WatcherSpec {
                 nervix_primitives::select! {
                     _ = cancel.cancelled() => break,
                     _ = service.inner.drain_support_shutdown.cancelled() => break,
-                    _ = sleep(interval) => {},
+                    _ = nervix_primitives::declare_timer!(outside, "Asks the broker for a topic's partitions", sleep(interval)) => {},
                 }
                 continue;
             }
@@ -508,7 +508,7 @@ impl WatcherSpec {
             nervix_primitives::select! {
                 _ = cancel.cancelled() => break,
                 _ = service.inner.drain_support_shutdown.cancelled() => break,
-                _ = sleep(interval) => {},
+                _ = nervix_primitives::declare_timer!(outside, "Asks the broker for a topic's partitions", sleep(interval)) => {},
             }
         }
     }
@@ -569,7 +569,7 @@ pub(in crate::application) async fn run_partition_topology_watchers(
         nervix_primitives::select! {
             _ = shutdown.cancelled() => break,
             changed = schedule_rx.changed() => if changed.is_err() { break; },
-            _ = sleep(service.inner.runtime.partition_topology_poll_interval()) => {},
+            _ = nervix_primitives::expect_lint!(nervix::undeclared_timer, "Watcher supervisor. notices leadership changes and ended watchers. https://app.clickup.com/t/86bd9gpjy", sleep(service.inner.runtime.partition_topology_poll_interval())) => {},
         }
     }
     for watcher in watchers.into_values() {

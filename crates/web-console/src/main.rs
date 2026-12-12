@@ -1814,9 +1814,13 @@ fn App() -> impl IntoView {
     let clock_display = RwSignal::new(ClockDisplay::NoDomain);
     let clock_selection = RwSignal::new(ClockSelection::default());
     let clock_now = RwSignal::new(clock_display::browser_utc_now());
-    let clock_interval = set_interval_with_handle(
-        move || clock_now.set(clock_display::browser_utc_now()),
-        clock_display::CLOCK_REFRESH,
+    let clock_interval = nervix_primitives::declare_timer!(
+        measurement,
+        "Projects the attached clock's logical now from browser UTC",
+        set_interval_with_handle(
+            move || clock_now.set(clock_display::browser_utc_now()),
+            clock_display::CLOCK_REFRESH,
+        )
     )
     .ok();
     on_cleanup(move || {
@@ -1997,7 +2001,12 @@ fn App() -> impl IntoView {
         }));
         let auth_at_schedule = suggestion_session.auth_token.get_untracked();
         spawn_local(async move {
-            wait_for_browser_delay(SUGGESTION_REQUEST_DEBOUNCE_DELAY).await;
+            nervix_primitives::declare_timer!(
+                pacing,
+                "Waits for typing to pause before asking for suggestions",
+                wait_for_browser_delay(SUGGESTION_REQUEST_DEBOUNCE_DELAY)
+            )
+            .await;
             if suggestion_request_sequence.get_untracked() != request_sequence
                 || suggestion_session.auth_token.get_untracked() != auth_at_schedule
                 || (continuation.is_some()
@@ -2863,7 +2872,12 @@ async fn run_websocket_session(
             domains_loaded.set(false);
             requests.clear_held();
             redirected_url = None;
-            wait_for_browser_delay(signals.pacing.get_untracked().retry().first()).await;
+            nervix_primitives::expect_lint!(
+                nervix::undeclared_timer,
+                "Checks again for the browser sign-in token. https://app.clickup.com/t/86bd9gtxu",
+                wait_for_browser_delay(signals.pacing.get_untracked().retry().first())
+            )
+            .await;
             continue;
         };
         let url = match &redirected_url {
@@ -2872,7 +2886,7 @@ async fn run_websocket_session(
         };
         let Some(url) = url else {
             state.set(ConsoleConnectionState::Waiting);
-            wait_for_browser_delay(reconnect_delay).await;
+            nervix_primitives::declare_timer!(retry, "Retries when the page's location cannot yet supply a connection address", setting = "--web-console-retry-backoff" => wait_for_browser_delay(reconnect_delay)).await;
             reconnect_delay = signals
                 .pacing
                 .get_untracked()
@@ -2980,7 +2994,7 @@ async fn run_websocket_session(
             continue;
         }
         state.set(ConsoleConnectionState::Waiting);
-        wait_for_browser_delay(reconnect_delay).await;
+        nervix_primitives::expect_lint!(nervix::undeclared_timer, "Pauses after the old session disconnects, including a redirect to a new leader. https://app.clickup.com/t/86bd9gtxu", wait_for_browser_delay(reconnect_delay)).await;
         reconnect_delay = signals
             .pacing
             .get_untracked()
@@ -3005,7 +3019,12 @@ async fn credentials_invalid(auth_token: &str, timeout: Duration) -> bool {
     url.set_path("/console/auth");
     url.query_pairs_mut().append_pair("auth", auth_token);
     let response = gloo_net::http::Request::get(url.as_str()).send().fuse();
-    let timeout = wait_for_browser_delay(timeout).fuse();
+    let timeout = nervix_primitives::declare_timer!(
+        deadline,
+        "Bounds the opening response by its session budget",
+        wait_for_browser_delay(timeout)
+    )
+    .fuse();
     futures_util::pin_mut!(response, timeout);
     match nervix_primitives::unmodeled::futures::select! {
         result = response => Some(result),
@@ -3031,7 +3050,7 @@ async fn read_session_opening(
             return None;
         }
         let received = socket.next().fuse();
-        let check_auth = wait_for_browser_delay(session_tick).fuse();
+        let check_auth = nervix_primitives::expect_lint!(nervix::undeclared_timer, "Checks whether the sign-in token changed during session opening. https://app.clickup.com/t/86bd9gtxu", wait_for_browser_delay(session_tick)).fuse();
         futures_util::pin_mut!(received, check_auth);
         nervix_primitives::unmodeled::futures::select! {
             message = received => break message,
@@ -3127,7 +3146,7 @@ async fn serve_connection(
     }
     // The session's retry timer ticks at the restoration backoff this connection's node announced.
     let session_tick = signals.pacing.get_untracked().restoration().first();
-    let mut retry_delay = Box::pin(wait_for_browser_delay(session_tick).fuse());
+    let mut retry_delay = Box::pin(nervix_primitives::expect_lint!(nervix::undeclared_timer, "Starts the timer that checks which tabs can be restored. https://app.clickup.com/t/86bd9gtxu", wait_for_browser_delay(session_tick)).fuse());
     let mut command_waits: FuturesUnordered<LocalBoxFuture<'static, IssueOrder>> =
         FuturesUnordered::new();
     loop {
@@ -3191,7 +3210,7 @@ async fn serve_connection(
                 SessionStep::Continue
             }
             () = retry_delay.as_mut() => {
-                retry_delay = Box::pin(wait_for_browser_delay(session_tick).fuse());
+                retry_delay = Box::pin(nervix_primitives::expect_lint!(nervix::undeclared_timer, "Re-arms the tab restoration check after one pass. https://app.clickup.com/t/86bd9gtxu", wait_for_browser_delay(session_tick)).fuse());
                 signals.subscription_retry_tick.update(RetryTick::advance);
                 // A tab whose restoration was refused is tried again while the session is ready,
                 // has room for it in flight, and holds no transaction, which would refuse it again.
@@ -3215,7 +3234,7 @@ async fn serve_connection(
             SessionStep::RetryCommand(wait) => {
                 command_waits.push(
                     async move {
-                        wait_for_browser_delay(wait.delay).await;
+                        nervix_primitives::expect_lint!(nervix::undeclared_timer, "Retries a command whose outcome is unknown. https://app.clickup.com/t/86bd9gtxu", wait_for_browser_delay(wait.delay)).await;
                         wait.order
                     }
                     .boxed_local(),
@@ -3439,6 +3458,10 @@ async fn wait_for_websocket_open(socket: &mut WebSocket) {
 )]
 const LONGEST_BROWSER_TIMER_MILLIS: i32 = i32::MAX;
 
+#[cfg_attr(
+    nervix_lint,
+    nervix::timer(caller, reason = "Callers decide why a browser delay is needed")
+)]
 async fn wait_for_browser_delay(delay: Duration) {
     let promise = js_sys::Promise::new(&mut |resolve, _reject| {
         if let Some(window) = web_sys::window() {
@@ -6156,7 +6179,7 @@ async fn upload_resource_files(
             UploadAnswer::Installed(text) | UploadAnswer::Failed(text) => return text,
             UploadAnswer::NotDecided(_) => {}
         }
-        wait_for_browser_delay(retry_delay).await;
+        nervix_primitives::expect_lint!(nervix::undeclared_timer, "Tries a resource upload again after the server refused it for lack of a leader. https://app.clickup.com/t/86bd9gtxu", wait_for_browser_delay(retry_delay)).await;
         retry_delay = pacing.get_untracked().retry().after(retry_delay);
     }
 }
@@ -6413,8 +6436,12 @@ fn GraphPanel(
         if let Some(previous) = freshness_interval.get_value() {
             previous.clear();
         }
-        let interval =
-            set_interval_with_handle(move || freshness_now.set(js_sys::Date::now()), tick).ok();
+        let interval = nervix_primitives::declare_timer!(
+            silence,
+            "LIVE/STALE feed detector over pushed snapshots",
+            set_interval_with_handle(move || freshness_now.set(js_sys::Date::now()), tick)
+        )
+        .ok();
         freshness_interval.set_value(interval);
     });
     on_cleanup(move || {
@@ -7241,16 +7268,20 @@ fn ReconnectTimer(wait_millis: Option<u64>) -> impl IntoView {
     let started_at = js_sys::Date::now();
     let deadline = started_at + wait_millis.approx_into::<f64>();
     let remaining = RwSignal::new(wait_millis);
-    let interval = set_interval_with_handle(
-        move || {
-            let millis = (deadline - js_sys::Date::now())
-                .max(0.0)
-                .round()
-                .checked_approx_into()
-                .unwrap_or(u64::MAX);
-            remaining.set(millis);
-        },
-        RECONNECT_COUNTDOWN_REFRESH,
+    let interval = nervix_primitives::declare_timer!(
+        measurement,
+        "Countdown animation of a graph node's reconnect wait",
+        set_interval_with_handle(
+            move || {
+                let millis = (deadline - js_sys::Date::now())
+                    .max(0.0)
+                    .round()
+                    .checked_approx_into()
+                    .unwrap_or(u64::MAX);
+                remaining.set(millis);
+            },
+            RECONNECT_COUNTDOWN_REFRESH,
+        )
     )
     .ok();
     on_cleanup(move || {

@@ -19,6 +19,8 @@ shuttle = [
   "nervix-primitives/shuttle",
 ]
 turmoil = [
+  "nervix-connector-fake/turmoil",
+  "nervix-connector/turmoil",
   "nervix-dns/turmoil",
   "nervix-execution/turmoil",
   "nervix-model-harness/turmoil",

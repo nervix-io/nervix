@@ -221,7 +221,13 @@ impl DnsResolver {
         if let Some(addresses) = self.inner.hosts.addresses(&name) {
             return Ok(addresses);
         }
-        let Ok(queried) = timeout(budget, self.query(name)).await else {
+        let Ok(queried) = nervix_primitives::declare_timer!(
+            deadline,
+            "Bounds the wait by the operation's deadline",
+            timeout(budget, self.query(name))
+        )
+        .await
+        else {
             let failure = DnsLookupError::new(host, DnsLookupFailure::Timeout);
             return Err(Report::new(failure).attach_printable(format!("budget {budget:?}")));
         };

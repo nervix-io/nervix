@@ -712,7 +712,7 @@ impl<R: FnMut() -> Uuid + Send + 'static> Owner<R> {
             let command = match wake {
                 Some(wake) => nervix_primitives::select! {
                     command = self.commands.recv() => command,
-                    _ = sleep_until(wake) => continue,
+                    _ = nervix_primitives::declare_timer!(deadline, "Delivery owner. earliest deadline of its deliveries", sleep_until(wake)) => continue,
                 },
                 None => self.commands.recv().await,
             };

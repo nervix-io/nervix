@@ -86,6 +86,13 @@ impl PhysicalDeadlineCapability {
         Ok(PhysicalDeadline(postponed))
     }
 
+    #[cfg_attr(
+        nervix_lint,
+        nervix::timer(
+            caller,
+            reason = "The host supplies the physical instant and knows what the wait is for"
+        )
+    )]
     pub async fn wait_until(self, deadline: PhysicalDeadline) {
         sleep_until(deadline.0).await;
     }
