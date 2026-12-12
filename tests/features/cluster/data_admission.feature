@@ -80,11 +80,11 @@ Feature: Data limits the work a node holds in motion
       """
 
     Examples:
-      | cluster_size | delivery       | mode                                                                   |
+      | cluster_size | delivery       | mode                                                                 |
       | 1            | acknowledging  | MODE ACK SEQUENTIAL ACK TIMEOUT 5m RETRY POLICY BACKOFF 100ms MAX 1s |
       | 3            | acknowledging  | MODE ACK SEQUENTIAL ACK TIMEOUT 5m RETRY POLICY BACKOFF 100ms MAX 1s |
-      | 1            | unacknowledged | MODE NO ACK                                                            |
-      | 3            | unacknowledged | MODE NO ACK                                                            |
+      | 1            | unacknowledged | MODE NO ACK                                                          |
+      | 3            | unacknowledged | MODE NO ACK                                                          |
 
   Scenario Outline: Work a node accepted before its Data filled finishes within the Completion and <moving_extra> Extras and gives them back on a cluster of <cluster_size>
     Given Kafka is running
