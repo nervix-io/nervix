@@ -451,7 +451,11 @@ impl DeliveredMessage {
     nervix::layer(harness, reason = "ordinary in-memory protocol tests")
 )]
 mod tests {
-    use std::time::Duration;
+    use std::{
+        pin::Pin,
+        task::{Context, Poll},
+        time::Duration,
+    };
 
     use meticulous::{OptionExt as _, ResultExt as _};
     use nervix_connector::DeadlineElapsed;
@@ -461,7 +465,7 @@ mod tests {
         task::{consume_budget, spawn},
         time::{Instant, advance, timeout},
     };
-    use tokio::io::{AsyncReadExt as _, DuplexStream};
+    use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, DuplexStream, ReadBuf};
 
     use super::*;
     use crate::pubsub::session::RedisDecoder;
@@ -926,6 +930,66 @@ mod tests {
             .assured("the expired subscription closes its socket");
     }
 
+    /// A socket that delivers nothing and takes no byte of what is written to it.
+    struct TakesNoBytes;
+
+    impl AsyncRead for TakesNoBytes {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _context: &mut Context<'_>,
+            _buffer: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Poll::Pending
+        }
+    }
+
+    impl AsyncWrite for TakesNoBytes {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _context: &mut Context<'_>,
+            _bytes: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Poll::Ready(Ok(0))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _context: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _context: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[nervix_primitives::test(start_paused = true)]
+    async fn a_probe_the_socket_takes_no_byte_of_fails_the_read_instead_of_retrying_it() {
+        let stream: RedisStream = Box::new(TakesNoBytes);
+        let (input, output) = tokio::io::split(stream);
+        let mut subscription = RedisSubscription {
+            input,
+            output,
+            replies: BoundedReplyReader::new(largest()),
+            idle_timeout: idle(),
+            probe: Probe::default(),
+        };
+        let error = match subscription.next_delivery().await {
+            Ok(_) => panic!("a socket that delivers nothing has no message to read"),
+            Err(error) => error,
+        };
+        assert!(matches!(
+            error.current_context(),
+            RedisPubSubIngestorError::IdleProbe
+        ));
+        let cause = error
+            .downcast_ref::<io::Error>()
+            .assured("the refused probe keeps the socket's I/O cause");
+        assert_eq!(cause.kind(), io::ErrorKind::WriteZero);
+        assert!(
+            subscription.probe.pending(),
+            "no byte of the PING was written"
+        );
+    }
+
     #[nervix_primitives::test]
     async fn both_protocols_authenticate_select_the_database_and_preserve_messages() {
         for protocol in [ProtocolVersion::RESP2, ProtocolVersion::RESP3] {
@@ -998,6 +1062,68 @@ mod tests {
         ));
         peer.await
             .assured("the refused subscription releases its transport");
+    }
+
+    #[nervix_primitives::test]
+    async fn a_setup_answer_other_than_success_is_refused_and_named() {
+        /// A setup step and the operation its refusal names.
+        struct SetupStep {
+            settings: RedisConnectionInfo,
+            command: &'static [&'static str],
+            operation: &'static str,
+        }
+        let steps = [
+            SetupStep {
+                settings: RedisConnectionInfo::default().set_protocol(ProtocolVersion::RESP3),
+                command: &["HELLO", "3"],
+                operation: "HELLO",
+            },
+            SetupStep {
+                settings: RedisConnectionInfo::default()
+                    .set_username("alice")
+                    .set_password("fixture-password"),
+                command: &["AUTH", "alice", "fixture-password"],
+                operation: "AUTH",
+            },
+            SetupStep {
+                settings: RedisConnectionInfo::default().set_db(3),
+                command: &["SELECT", "3"],
+                operation: "SELECT",
+            },
+        ];
+        for step in steps {
+            consume_budget().await;
+            let (client, server) = tokio::io::duplex(128);
+            let protocol = step.settings.protocol();
+            let command = step.command;
+            let peer = spawn(async move {
+                let mut peer = Peer::new(server, protocol);
+                peer.command(command).await;
+                // An integer is neither the success nor an error the step expects.
+                peer.answer(b":1\r\n").await;
+                peer.ended().await;
+            });
+            let error = RedisSubscription::open(
+                Box::new(client),
+                &step.settings,
+                &events(),
+                largest(),
+                idle(),
+            )
+            .await
+            .expect_err("the peer answers setup with neither success nor an error");
+            assert!(
+                matches!(
+                    error.current_context(),
+                    RedisPubSubIngestorError::UnexpectedResponse { operation }
+                        if *operation == step.operation
+                ),
+                "{}: {error:?}",
+                step.operation
+            );
+            peer.await
+                .assured("the refused subscription releases its transport");
+        }
     }
 
     #[nervix_primitives::test]
