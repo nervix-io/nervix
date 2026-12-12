@@ -32,8 +32,9 @@
     nervix_lint,
     nervix::host_services(
         executor,
+        cancellation,
         reason = "the NATS subject ingestor runs its client's credential work on its node's \
-                  bounded executor"
+                  bounded executor and stops its instance on a receive-limit failure"
     )
 )]
 
@@ -182,7 +183,11 @@ impl NatsSubjectIngestorPlan {
     /// The server reads the subscription after the client wrote it, and refuses one the client's
     /// user may not make in a notice of its own: the subscription then ends when that notice
     /// arrives.
-    async fn subscribe(&self, executor: &Executor) -> NatsSubjectIngestorResult<NatsSubscription> {
+    async fn subscribe(
+        &self,
+        executor: &Executor,
+        receive_stop: nervix_connector::ClientReceiveStop,
+    ) -> NatsSubjectIngestorResult<NatsSubscription> {
         let (lost, connection_lost) = mpsc::channel(PENDING_LOSS_SIGNALS);
         let (refusals, refused) =
             NatsRefusals::channel(NatsSubjectIngestor::KIND.external_outcomes());
@@ -192,6 +197,7 @@ impl NatsSubjectIngestorPlan {
             lost,
             refusals,
             NatsSubscriptionCapacity::Driver,
+            receive_stop,
         )
         .await?;
         let subscriber = client
@@ -232,6 +238,7 @@ impl NatsSubjectIngestorPlan {
         lost: mpsc::Sender<()>,
         refusals: NatsRefusals,
         subscriptions: NatsSubscriptionCapacity,
+        receive_stop: nervix_connector::ClientReceiveStop,
     ) -> NatsSubjectIngestorResult<NatsClient> {
         let prepared = match NatsClientOptions::from_config(executor, config).await {
             Ok(prepared) => prepared,
@@ -245,6 +252,7 @@ impl NatsSubjectIngestorPlan {
                 return Err(report.change_context(context));
             }
         };
+        let prepared = prepared.stopping_on_receive_limit(receive_stop);
         let mut options = prepared
             .options
             .max_reconnects(1)
@@ -424,9 +432,12 @@ impl IngestorConnector for NatsSubjectIngestor {
 
     /// Connects and subscribes when the instance holds no subscription. The host shows a refused
     /// login as `misconfigured:` and retries from the initial reconnect delay up to its maximum.
-    async fn resume(&mut self, _host: &IngestorHost) -> IngestorResult<IngestorResume> {
+    async fn resume(&mut self, host: &IngestorHost) -> IngestorResult<IngestorResume> {
         if self.subscription.is_none() {
-            let subscribed = self.plan.subscribe(&self.executor).await;
+            let subscribed = self
+                .plan
+                .subscribe(&self.executor, host.client_receive_stop())
+                .await;
             match subscribed {
                 Ok(subscription) => self.subscription = Some(subscription),
                 Err(failure) => {
@@ -605,7 +616,7 @@ mod tests {
             connection
         });
         let plan = NatsSubjectIngestorPlan::new(
-            vec![entry("addr", &addr)],
+            vec![entry("max_message_size", "1048576"), entry("addr", &addr)],
             NatsSubjectName::try_from("events".to_string()).expect("a valid subject"),
             NatsQueueGroupName::try_from("members".to_string()).expect("a valid queue group"),
         );
@@ -664,7 +675,7 @@ mod tests {
     /// server at `addr`.
     fn events_plan(addr: &str) -> NatsSubjectIngestorPlan {
         NatsSubjectIngestorPlan::new(
-            vec![entry("addr", addr)],
+            vec![entry("max_message_size", "1048576"), entry("addr", addr)],
             NatsSubjectName::try_from("events".to_string()).expect("a valid subject"),
             NatsQueueGroupName::try_from("members".to_string()).expect("a valid queue group"),
         )
@@ -777,7 +788,7 @@ mod tests {
             connection.end().await;
         });
         let plan = NatsSubjectIngestorPlan::new(
-            vec![entry("addr", &addr)],
+            vec![entry("max_message_size", "1048576"), entry("addr", &addr)],
             NatsSubjectName::try_from("events".to_string()).expect("a valid subject"),
             NatsQueueGroupName::try_from("members".to_string()).expect("a valid queue group"),
         );
@@ -891,12 +902,14 @@ mod tests {
         let error = NatsSubjectIngestorPlan::client_from_config(
             &executor,
             &[
+                entry("max_message_size", "1048576"),
                 entry("addr", "nats://127.0.0.1:1"),
                 entry("credentials_file", path),
             ],
             lost,
             ingestor_refusals(),
             NatsSubscriptionCapacity::Driver,
+            nervix_connector::ClientReceiveStop::default(),
         )
         .await
         .expect_err("no bytes can be read without admission");
@@ -938,6 +951,7 @@ mod tests {
         );
         let plan = NatsSubjectIngestorPlan::new(
             vec![
+                entry("max_message_size", "1048576"),
                 entry("addr", "nats://127.0.0.1:1"),
                 entry("credentials_file", path),
             ],
@@ -983,6 +997,7 @@ mod tests {
             lost.clone(),
             ingestor_refusals(),
             NatsSubscriptionCapacity::Driver,
+            nervix_connector::ClientReceiveStop::default(),
         )
         .await
         .expect_err("a missing NATS address must fail");
@@ -994,12 +1009,14 @@ mod tests {
         let error = NatsSubjectIngestorPlan::client_from_config(
             &nervix_execution::Executor::default(),
             &[
+                entry("max_message_size", "1048576"),
                 entry("addr", "tls://127.0.0.1:1"),
                 entry("tls_cert_file", "client.pem"),
             ],
             lost,
             ingestor_refusals(),
             NatsSubscriptionCapacity::Driver,
+            nervix_connector::ClientReceiveStop::default(),
         )
         .await
         .expect_err("a client certificate without a key must fail");
@@ -1113,10 +1130,11 @@ mod tests {
                         let (lost, _losses) = mpsc::channel(PENDING_LOSS_SIGNALS);
                         let client = NatsSubjectIngestorPlan::client_from_config(
                             &nervix_execution::Executor::default(),
-                            &[entry("addr", &addr)],
+                            &[entry("max_message_size", "1048576"), entry("addr", &addr)],
                             lost,
                             ingestor_refusals(),
                             NatsSubscriptionCapacity::Driver,
+                            nervix_connector::ClientReceiveStop::default(),
                         )
                         .await
                         .expect("the ingestor selects ordered transport headers");

@@ -48,6 +48,7 @@ use nervix_models::{
 use nervix_primitives::{
     stream::{StreamExt as _, wrappers::ReceiverStream},
     sync::{Arc, mpsc},
+    time::uuid_v7,
 };
 use nervix_recovery::Reported as _;
 use tokio::{fs::File, io::AsyncReadExt as _};
@@ -182,7 +183,7 @@ impl Client {
         restore: &Restore,
         on_progress: impl Fn(u64) + Send + Sync + Clone + 'static,
     ) -> error_stack::Result<CommandOutcome, ClientError> {
-        let reference = CommandExecutionReference::parse(uuid::Uuid::now_v7().to_string()).assured(
+        let reference = CommandExecutionReference::parse(uuid_v7().to_string()).assured(
             "a hyphenated UUID is 36 ASCII hex digits and hyphens, within the execution reference \
              grammar",
         );

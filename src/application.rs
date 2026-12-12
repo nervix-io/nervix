@@ -145,6 +145,7 @@ mod background_task;
 mod backup;
 mod branch_ownership;
 mod cli;
+#[cfg(not(feature = "turmoil"))]
 mod cli_completions;
 mod cli_values;
 mod client_consumers;
@@ -201,9 +202,11 @@ mod preflight;
 pub use nervix_execution::{
     RuntimeThreadOverrides, RuntimeThreadSettings, RuntimeThreadStackSize, RuntimeWorkerThreads,
 };
+#[cfg(not(feature = "turmoil"))]
 mod process;
+#[cfg(not(feature = "turmoil"))]
 pub use process::run_cli;
-#[cfg(not(feature = "shuttle"))]
+#[cfg(not(any(feature = "shuttle", feature = "turmoil")))]
 pub use process::run_server_process;
 mod listener_capacity;
 mod listener_input;
@@ -235,6 +238,7 @@ mod statement_routing;
 mod storage_keys;
 mod subscription;
 mod teardown_report;
+#[cfg(not(feature = "turmoil"))]
 mod termination_signals;
 #[cfg(test)]
 pub(crate) mod test_fixtures;
@@ -307,15 +311,34 @@ pub struct Application {
     pub shutdown: ShutdownCoordinator,
 }
 
+/// The scenario-owned entropy streams for one incarnation of a simulated Nervix node.
+#[cfg(feature = "turmoil")]
+pub struct SimulationSeeds {
+    /// Transport process identity, relay grant identities and retry jitter.
+    pub transport: nervix_interconnect::TransportEntropy,
+    /// Raft elections and runtime jobs spawned by consensus.
+    pub consensus: u64,
+    /// The peers and updates selected by the gossip server.
+    pub gossip: u64,
+}
+
 impl Application {
+    #[cfg(not(feature = "turmoil"))]
     pub async fn run(self) -> Result<(), Report<AppError>> {
         self.run_with_tracing(None, None).await
+    }
+
+    /// Start the production composition on the current simulated host.
+    #[cfg(feature = "turmoil")]
+    pub async fn run(self, seeds: SimulationSeeds) -> Result<(), Report<AppError>> {
+        self.run_with_tracing(None, None, seeds).await
     }
 
     async fn run_with_tracing(
         self,
         tracing: Option<&TracingGuard>,
         protected_blocking: Option<nervix_execution::BlockingRuntime>,
+        #[cfg(feature = "turmoil")] simulation: SimulationSeeds,
     ) -> Result<(), Report<AppError>> {
         let addr = self.identity.addr;
         let grpc_mode = self.identity.grpc_transport.mode();
@@ -656,6 +679,8 @@ impl Application {
             interconnect_tls,
             nervix_interconnect::TransportOptions {
                 accept_retry_delay: settings.listeners.accept_retry_delay,
+                #[cfg(feature = "turmoil")]
+                entropy: simulation.transport,
                 ..settings.interconnect.options(Some(peer_receive))
             },
             startup.runtime.executor().clone(),
@@ -671,8 +696,12 @@ impl Application {
             }
         };
         startup.interconnect = Some(interconnect.clone());
+        #[cfg(feature = "turmoil")]
+        let _host_registrations = interconnect.bind_to_simulated_host();
 
         let consensus_settings = ConsensusSettings {
+            #[cfg(feature = "turmoil")]
+            simulation_seed: simulation.consensus,
             licensing: self.licensing_test_support.environment(),
             cluster_name: cluster_id.clone(),
             node_id: node_id.clone(),
@@ -745,6 +774,8 @@ impl Application {
         let has_bootstrap_candidates =
             cluster_bootstrap_host.is_some() || !recovered_endpoints.is_empty();
         let cluster_result = cluster::start_cluster(cluster::ClusterSettings {
+            #[cfg(feature = "turmoil")]
+            gossip_seed: simulation.gossip,
             cluster_id,
             node_id: node_id.clone(),
             grpc_listen_addr,
@@ -1149,6 +1180,10 @@ impl Application {
                     .tls_config(config)
                     .change_context(AppError::LoadGrpcTls)?;
             }
+            #[cfg(feature = "turmoil")]
+            let mut builder = builder.layer(tower::util::MapResponseLayer::new(
+                listener_io::with_simulated_response_date::<tonic::body::Body>,
+            ));
             // Closing admission stops this listener accepting and ends every call it carries, a
             // session's after its ending. The connections it accepted are cut only once
             // shutdown's grace period has passed, so a client that reads nothing holds the
@@ -2823,6 +2858,7 @@ impl Application {
 /// `pub(in crate::application)` or narrower, so the binary and the test harness reach the server
 /// only through the names below.
 pub use error::AppError;
+#[cfg(not(feature = "turmoil"))]
 pub use termination_signals::TerminationSignals;
 pub use tracing_setup::{
     NodeTraceExport, TraceCollector, TracingGuard, init_tracing, init_tracing_to_file,

@@ -185,8 +185,10 @@ has an independent fixed provider. [Cryptography](cryptography.md#outward-tls-po
 membership and the governed-path inventory; connectors still own trust roots, identities and
 protocol negotiation. A new connector TLS path takes the committed policy, or joins that
 inventory's driver-owned gaps in the same change. Driver cryptography outside AWS-LC is listed in
-the [inventory](cryptography.md#inventory-outside-aws-lc) with what the later FIPS mode refuses,
-and a connector change adds none.
+the [inventory](cryptography.md#inventory-outside-aws-lc), and a connector change adds none.
+The FIPS image review accounts for the shipped libraries. Customers assess their connector
+authentication, TLS, credentials and storage settings with the peers and services they use.
+See [Customer connector uses](cryptography.md#customer-connector-uses).
 An integration crate may depend on the contract, vocabulary, Arrow, and its own driver stack. It
 must not depend on the server, another integration crate, or runtime collectors. Driver libraries
 belong in that integration's manifest, with test-harness dependencies kept separately. A
@@ -1749,6 +1751,14 @@ lookup that learns neither is `Unavailable`, and a consumer of the wrong kind or
 setup's too. Each but `Unavailable` makes the resume a misconfiguration. The NATS STREAM client's
 required `max_pull_bytes` goes in its `INGESTOR` block. If the consumer's `MaxRequestMaxBytes`
 is smaller, the connector reports both values and waits for a configuration that can run.
+
+The NATS connection reader uses the configured client's required `max_message_size` on every
+incoming protocol frame, including handshake traffic, server replies and subscription messages.
+The driver checks the complete frame size when it reads the size line. The same cap bounds an
+unfinished protocol line. It runs before any per-subscription delivery checks and cannot be
+increased by a server announcement. If the frame exceeds it, the connection closes and the
+driver signals a typed client failure with both sizes. The host ends the connector instance
+and leaves ordinary transport retries and record settlement to their own contracts.
 
 One request at a time asks within the host's delivery window, the consumer's `MaxRequestBatch`
 and `max_pull_bytes`. It waits without expiry or for the consumer's `MaxRequestExpires`. The

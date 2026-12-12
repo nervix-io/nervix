@@ -284,7 +284,7 @@ Feature: Ingestor instances are independent placement units
       CREATE RELAY events SCHEMA event PARAMETRIZED BY by_tenant;
       CREATE NATS CLIENT broker
         CONFIG {
-          'addr' = '{{nats_addr}}'
+          'addr' = '{{nats_addr}}', 'max_message_size' = 1048576
         };
       CREATE NATS SUBJECT INGESTOR spread_ingestor
         FROM broker SUBJECT 'instance_input_{{test_id}}' QUEUE GROUP 'instance_group_{{test_id}}' INSTANCES 3
@@ -735,8 +735,8 @@ Feature: Ingestor instances are independent placement units
 
     Examples:
       | nodes | entity         | connector | config                                                                                                                               | source                                 | after               | mode                                                                                     |
-      | 1     | NATS SUBJECT   | NATS      | 'addr' = 'nats://127.0.0.1:4222'                                                                                                     | SUBJECT 'events' QUEUE GROUP 'readers' |                     | MODE NO ACK ON QUIESCE DROP                                                              |
-      | 3     | NATS SUBJECT   | NATS      | 'addr' = 'nats://127.0.0.1:4222'                                                                                                     | SUBJECT 'events' QUEUE GROUP 'readers' |                     | MODE NO ACK ON QUIESCE DROP                                                              |
+      | 1     | NATS SUBJECT   | NATS      | 'addr' = 'nats://127.0.0.1:4222', 'max_message_size' = 1048576                                                                       | SUBJECT 'events' QUEUE GROUP 'readers' |                     | MODE NO ACK ON QUIESCE DROP                                                              |
+      | 3     | NATS SUBJECT   | NATS      | 'addr' = 'nats://127.0.0.1:4222', 'max_message_size' = 1048576                                                                       | SUBJECT 'events' QUEUE GROUP 'readers' |                     | MODE NO ACK ON QUIESCE DROP                                                              |
       | 1     | RABBITMQ QUEUE | RABBITMQ  | 'addr' = 'amqp://127.0.0.1:5672'                                                                                                     | QUEUE 'events'                         |                     | MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 5s ON QUIESCE SUSPEND |
       | 3     | RABBITMQ QUEUE | RABBITMQ  | 'addr' = 'amqp://127.0.0.1:5672'                                                                                                     | QUEUE 'events'                         |                     | MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 5s ON QUIESCE SUSPEND |
       | 1     | SQS QUEUE      | SQS       | 'endpoint' = 'http://127.0.0.1:1', 'region' = 'us-east-1', 'access_key_id' = 'scenario-key', 'secret_access_key' = 'scenario-secret' | QUEUE 'events'                         |                     | MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 5s ON QUIESCE SUSPEND |

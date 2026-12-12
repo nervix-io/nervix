@@ -46,7 +46,12 @@ packages = [
 features = ["native", "turmoil"]
 manifest = "Cargo.toml"
 name = "turmoil"
-packages = ["nervix-rate-limit", "nervix-primitives", "nervix-interconnect"]
+packages = [
+  "nervix-rate-limit",
+  "nervix-primitives",
+  "nervix-interconnect",
+  "nervix-server",
+]
 
 [[configuration]]
 features = ["native", "deloxide", "testing"]

@@ -1880,6 +1880,10 @@ validation and the inventory of TLS stacks the policy governs. The interconnect'
 needs to reach the cluster depends on a cluster parameter. Protocol versions and signature schemes
 have no additional cluster parameter.
 
+The `fips` alias selects a list of TLS algorithms. FIPS image qualification reviews the shipped
+image and Nervix-owned services. Customers assess the settings and peers used by their connectors.
+See [Customer connector uses](cryptography.md#customer-connector-uses).
+
 ## Fixed Values And The Source Ratchet
 
 A wire format, RFC, persisted layout, ABI or invariant can fix a value. Its exact constant

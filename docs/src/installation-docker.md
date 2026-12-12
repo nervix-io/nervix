@@ -75,6 +75,11 @@ It prints `{"mode":"fips","version":"AWS-LC FIPS 4.2.0","approved_mode":true}` a
 module fails a check. A FIPS server verifies its module the same way in its [startup
 preflight](node-settings.md#the-startup-preflight) and refuses to start when a check fails.
 
+Release qualification covers the shipped image and the security operations Nervix controls.
+Assess how you configure and use your connectors, including their peers, TLS, credentials and
+storage settings, as part of your deployment. See
+[Customer connector uses](cryptography.md#customer-connector-uses).
+
 ## Run Three Nodes With Docker
 
 Choose the image and initial password. The password environment variable is expanded by the shell

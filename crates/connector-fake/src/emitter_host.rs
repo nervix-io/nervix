@@ -53,6 +53,7 @@ pub struct FakeEmitterHost {
     dns: Option<DnsResolver>,
     tls_policy: OutwardTlsPolicy,
     task_end: CancellationToken,
+    client_receive_stop: nervix_connector::ClientReceiveStop,
     observations: Arc<Mutex<EmitterHostObservations>>,
     declared_events: DeclaredEvents,
     events: BTreeMap<ConnectorEvent, Arc<AtomicU64>>,
@@ -65,6 +66,7 @@ impl Default for FakeEmitterHost {
             dns: None,
             tls_policy: OutwardTlsPolicy::default(),
             task_end: CancellationToken::new(),
+            client_receive_stop: nervix_connector::ClientReceiveStop::default(),
             observations: Arc::new(Mutex::new(EmitterHostObservations::default())),
             declared_events: DeclaredEvents::NONE,
             events: BTreeMap::new(),
@@ -331,6 +333,10 @@ impl EmitterOutwardTls for FakeEmitterHost {
 impl EmitterTaskEnd for FakeEmitterHost {
     fn cancellation(&self) -> CancellationToken {
         self.task_end.clone()
+    }
+
+    fn client_receive_stop(&self) -> nervix_connector::ClientReceiveStop {
+        self.client_receive_stop.clone()
     }
 }
 

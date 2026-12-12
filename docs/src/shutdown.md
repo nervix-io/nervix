@@ -1526,6 +1526,12 @@ own branch. A route's flush bounds the hold from above only; see
 
 ## Restart And Recovery
 
+In [whole-node Turmoil scenarios](./interconnect-simulation.md#whole-node-scenarios), a host's
+tasks end together and ordinary destructors run. Its replacement uses the same node identity and
+opens its own stores through the normal startup path. These scenarios exercise rejoining and
+runtime recovery under the recorded network faults. Real-process chaos covers SIGKILL and
+durability when destructors have no opportunity to run.
+
 ### Recovered Ownership Is Fenced
 
 A restarting node does not execute the ownership recorded in its own database until it has proven it
