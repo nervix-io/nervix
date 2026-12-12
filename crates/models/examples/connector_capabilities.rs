@@ -408,6 +408,7 @@ fn wait_bound(bound: WaitBound) -> String {
             format!("node setting `--{setting}`; at the bound, {expiry}")
         }
         WaitBound::Driver(default) => format!("driver default, {default}"),
+        WaitBound::HostCancellation => "the host's cancellation of the read".to_owned(),
         WaitBound::Unbounded => "unbounded".to_owned(),
     }
 }

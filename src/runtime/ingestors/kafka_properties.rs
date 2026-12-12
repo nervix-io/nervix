@@ -16,7 +16,6 @@
 use nervix_arbitrary::{Arbitrary, Domain};
 use nervix_connector_kafka::{
     KafkaGroupCommit, KafkaTopicIngestorOffsetMode, KafkaTopicIngestorPlan,
-    KafkaTopicIngestorSettings,
 };
 use nervix_models::{
     ClientConfigEntry, CreateClientKafka, ExternalPartitionSet, IngestStartPosition,
@@ -57,7 +56,6 @@ impl From<KafkaTopicIngestorPlan> for Declared {
     /// The declaration `plan` was decided from.
     fn from(plan: KafkaTopicIngestorPlan) -> Self {
         let KafkaTopicIngestorPlan {
-            settings: _,
             config,
             topic,
             offset_mode,
@@ -183,12 +181,7 @@ fn bolero_the_plan_a_kafka_ingestors_connector_opens_with_reads_back_as_its_decl
             decided.committed_partitions = committed_partitions;
             let acknowledgement = decided.acknowledgement();
             let entries = decided.client.config.clone();
-            let opened = decided.into_connector_plan(
-                &plan.ingestor,
-                acknowledgement,
-                KafkaTopicIngestorSettings::default(),
-                entries,
-            );
+            let opened = decided.into_connector_plan(&plan.ingestor, acknowledgement, entries);
 
             assert_eq!(Declared::from(opened), expected);
         });

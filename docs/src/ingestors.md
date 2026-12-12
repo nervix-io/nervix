@@ -2127,7 +2127,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Acknowledgement confirmation | answered |
 | External outcomes | `AuthenticationError`: misconfigured<br>`AuthorizationError`: misconfigured<br>`TopicNotFound`: misconfigured<br>`SubscriptionNotFound`: misconfigured |
 | Buffers | the frame the broker is sending, held whole once its length is read; only the broker's maxMessageSize bounds it: unbounded<br>messages the broker sends each partition consumer under its flow-permit window, in the driver's channels before the receiver queue; the driver asks for more once fewer than half its permits remain, and one batch entry can exceed the window: driver default, a flow-permit window of 1000 messages; when full, holds back what fills it<br>messages each partition consumer receives ahead of the host: driver default, a receiver queue of 1000 messages; when full, holds back what fills it |
-| Network waits | name resolution: unbounded<br>connection: TCP, TLS and CONNECT: driver default, 10 s per address, one attempt<br>topic lookup and subscribe: driver default, 30 s, one attempt<br>partition topology observation, including resolution and connection: driver default, one operation timeout per connection or metadata lookup<br>an idle inherited group with no assigned partition topics: driver default, the batch timeout or one driver operation timeout; cancellation ends it earlier<br>an acknowledgement under ACK: driver default, 30 s operation timeout<br>close: unbounded |
+| Network waits | name resolution: unbounded<br>connection: TCP, TLS and CONNECT: driver default, 10 s per address, one attempt<br>topic lookup and subscribe: driver default, 30 s, one attempt<br>partition topology observation, including resolution and connection: driver default, one operation timeout per connection or metadata lookup<br>the read of an instance dealt no partition topic: the host's cancellation of the read<br>an acknowledgement under ACK: driver default, 30 s operation timeout<br>close: unbounded |
 | Driver limits | Inbound frames have no size limit. |
 | Stalled-peer checks | None: no client deadline key bounds a wait. |
 
@@ -4725,14 +4725,17 @@ divides its keys by fingerprint (`PARTITIONS n`), a transport partition still ca
 parametrizer partition, and a record travels once to its key's partition.
 
 For Pulsar, every subscription type deals partition topics this way: each instance subscribes only
-to the partition topics dealt to it, and an instance dealt none stays idle. Its instances wait,
+to the partition topics dealt to it, and an instance dealt none stays idle. An idle instance reads
+nothing and wakes for nothing until Nervix stops, pauses or replaces it. Its instances wait,
 without reading, until the leader has observed the topic's partitions, and a later change of that
 count deals the partition topics again. An unpartitioned topic is one transport partition, read by
 instance `0`.
 
 For Kafka, `PER TRANSPORT PARTITION` requires `OFFSET BY DOMAIN`. Each unit owns the offsets of the
 topic partitions dealt to its global index, and commits through the originator on that unit's
-primary. Changing a domain-offset ingestor's unit count preserves its recorded positions while
+primary. An `OFFSET BY DOMAIN` unit that starts before the leader has committed the topic's
+partitions for it waits, asking the broker nothing, until its node installs the change that commits
+them, and then reads at once. Changing a domain-offset ingestor's unit count preserves its recorded positions while
 running or stopped. Nervix drains the affected units and prepares their redistributed state on the
 new primaries and replicas before publishing the layout. A failed preparation retains the preceding
 layout. Changing the broker topic's partition set with a fixed instance count retains its existing

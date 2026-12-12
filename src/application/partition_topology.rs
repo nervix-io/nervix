@@ -460,6 +460,18 @@ impl WatcherSpec {
                 }
                 continue;
             }
+            // A scenario can hold what the watcher observed before it is published, so the
+            // domain's units wait for partitions the cluster has not committed yet.
+            #[cfg(feature = "testing")]
+            nervix_primitives::select! {
+                _ = cancel.cancelled() => return,
+                _ = service.inner.drain_support_shutdown.cancelled() => return,
+                _ = service
+                    .inner
+                    .runtime
+                    .fault_injection()
+                    .hold_partition_observation_if_armed(domain) => {},
+            }
             let publish = async {
                 let graph = ActiveGraph::from_scheduled_models(scheduled).change_context(
                     ObservationError::Publication {

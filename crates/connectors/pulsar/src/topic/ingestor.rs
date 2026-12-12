@@ -35,7 +35,8 @@
 )]
 
 use std::{
-    borrow::Cow, collections::BTreeMap, fmt, future::Future, io, num::NonZeroUsize, time::Duration,
+    borrow::Cow, collections::BTreeMap, convert::Infallible, fmt, future::Future, io,
+    num::NonZeroUsize, time::Duration,
 };
 
 use async_trait::async_trait;
@@ -1276,21 +1277,18 @@ impl BrokerIngestorConnector for PulsarTopicIngestor {
     ) -> IngestorResult<IngestorBatch<Self::Message>> {
         let connector = PULSAR.keyword();
         if let PulsarIngestorConnection::Idle = self.connection {
-            return Ok(
-                match cancellation
-                    .unless_cancelled(nervix_primitives::expect_lint!(nervix::undeclared_timer, "An unassigned unit wakes to return an empty batch. The host can announce a partition assignment. https://app.clickup.com/t/86bd9gv0y", nervix_primitives::time::sleep(
-                        request.batch_timeout.unwrap_or_else(|| {
-                            pulsar::OperationRetryOptions::default().operation_timeout
-                        }),
-                    )))
-                    .await
-                {
-                    Some(()) => IngestorBatch::Messages(Vec::new()),
-                    None => IngestorBatch::Interrupted {
-                        gathered: Vec::new(),
-                    },
-                },
-            );
+            // An instance dealt no partition topic reads nothing until its host replaces it with
+            // one that is dealt some, so its read waits for the host to cancel it, at a stop, a
+            // pause, a quiesce change or that replacement, and hands back nothing.
+            if let Some(never) = cancellation
+                .unless_cancelled(std::future::pending::<Infallible>())
+                .await
+            {
+                match never {}
+            }
+            return Ok(IngestorBatch::Interrupted {
+                gathered: Vec::new(),
+            });
         }
         if self.pending_read_error.is_some() && cancellation.is_cancelled() {
             return Ok(IngestorBatch::Interrupted {

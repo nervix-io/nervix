@@ -73,7 +73,6 @@ pub(super) fn plan(
         })
         .collect();
     KafkaTopicIngestorPlan {
-        settings: crate::KafkaTopicIngestorSettings::default(),
         config,
         topic: KafkaTopicName::parse(TOPIC).assured("the test topic is a valid Kafka topic"),
         offset_mode: KafkaTopicIngestorOffsetMode::ConsumerGroup {

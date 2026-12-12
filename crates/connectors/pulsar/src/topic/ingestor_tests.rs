@@ -25,8 +25,8 @@ use nervix_connector::{
 };
 use nervix_connector_fake::FakeIngestorHost;
 use nervix_models::{
-    ClientConfigEntry, ConnectorKind, ExternalPartitionRead, ExternalPartitionSet,
-    PulsarSubscription, PulsarSubscriptionName, PulsarSubscriptionOwnership,
+    ClientConfigEntry, ConnectorKind, ExternalPartitionAssignment, ExternalPartitionRead,
+    ExternalPartitionSet, PulsarSubscription, PulsarSubscriptionName, PulsarSubscriptionOwnership,
     PulsarSubscriptionType, PulsarTopicName,
 };
 use nervix_primitives::{
@@ -1256,6 +1256,66 @@ async fn the_positions_of_one_topic_are_confirmed_by_one_acknowledgement() {
     assert_eq!(
         broker.next_received().await,
         Received::ack_with_receipt(TOPIC, &[0, 1, 2]),
+    );
+}
+
+/// An instance the committed assignment deals none of the topic's partitions reads nothing: its
+/// read hands back no empty batch at its batch timeout or at any later time, and ends only when the
+/// host cancels it.
+#[nervix_primitives::test]
+async fn an_instance_dealt_no_partition_topic_reads_until_its_host_cancels_the_read() {
+    let broker = LoopbackBroker::start_partitioned(AckAnswer::Confirm, AckAnswer::Confirm).await;
+    let host = host();
+    let mut plan = plan(
+        &broker,
+        PulsarAckReceipts::Awaited,
+        PulsarSubscriptionOwnership::Ingestor {
+            start_at: nervix_models::IngestStartPosition::Earliest,
+        },
+    );
+    // Four readers share the two partitions, so the fourth reader is dealt neither of them.
+    plan.assignment = Some(ExternalPartitionRead::Assigned(
+        ExternalPartitionAssignment {
+            partitions: ExternalPartitionSet::Partitioned(PARTITION_COUNT),
+            readers: std::num::NonZeroU64::new(4).assured("four is positive"),
+            epoch: 0,
+        },
+    ));
+    let mut ingestor = PulsarTopicIngestor::prepare(plan, &host.tls_policy(), 3, Some(DEADLINE))
+        .assured("the loopback address is valid");
+    assert!(matches!(
+        ingestor
+            .resume(&host)
+            .await
+            .assured("the loopback broker lists the topic's partitions"),
+        IngestorResume::Ready
+    ));
+    assert!(matches!(
+        ingestor.connection,
+        PulsarIngestorConnection::Idle
+    ));
+
+    nervix_primitives::time::pause();
+    let cancellation = IngestorReadCancellation::new();
+    let request = IngestorBatchRequest {
+        max_messages: std::num::NonZeroUsize::MIN,
+        batch_timeout: Some(Duration::from_millis(1)),
+    };
+    let mut reading = std::pin::pin!(ingestor.next_batch(&host, request, &cancellation));
+    assert!(
+        timeout(Duration::from_secs(3600), reading.as_mut())
+            .await
+            .is_err(),
+        "an hour past the batch timeout the read of an idle instance has returned nothing"
+    );
+
+    cancellation.cancel();
+    let batch = reading
+        .await
+        .assured("a cancelled idle read ends without an error");
+    assert!(
+        matches!(&batch, IngestorBatch::Interrupted { gathered } if gathered.is_empty()),
+        "a cancelled idle read hands back nothing"
     );
 }
 

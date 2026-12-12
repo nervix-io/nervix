@@ -522,7 +522,7 @@ mod tests {
             .await
             .assured("a loopback bind completes")
             .assured("the retained ingestor can bind once the port is free");
-        assert_eq!(resumed, IngestorResume::Ready);
+        assert!(matches!(resumed, IngestorResume::Ready));
         assert!(!ingestor.needs_resume());
 
         ingestor
@@ -611,7 +611,7 @@ mod tests {
             .await
             .assured("a loopback bind completes")
             .assured("the retained ingestor can bind once the port is free");
-        assert_eq!(resumed, IngestorResume::Ready);
+        assert!(matches!(resumed, IngestorResume::Ready));
         assert!(
             ingestor.verify_entity(&host).is_none(),
             "a socket address names no entity the ingestor could look up"

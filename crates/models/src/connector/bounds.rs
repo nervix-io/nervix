@@ -242,6 +242,9 @@ pub enum WaitBound {
     },
     /// The driver's own default, which no Nervix key sets, as the matrix states it.
     Driver(&'static str),
+    /// No outside system takes part: the read waits until the host cancels it, as the host does
+    /// at a stop, a pause, a quiesce change or the instance's replacement.
+    HostCancellation,
     /// Nothing ends the wait yet: a peer that stops answering holds it until the host stops the
     /// entity.
     Unbounded,
@@ -257,6 +260,7 @@ impl WaitBound {
             | Self::Fixed(_)
             | Self::NodeSetting { .. }
             | Self::Driver(_)
+            | Self::HostCancellation
             | Self::Unbounded => None,
         }
     }
@@ -270,6 +274,7 @@ impl WaitBound {
             | Self::ClientKey { .. }
             | Self::Fixed(_)
             | Self::Driver(_)
+            | Self::HostCancellation
             | Self::Unbounded => None,
         }
     }
