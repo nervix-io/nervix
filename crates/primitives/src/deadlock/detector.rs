@@ -425,6 +425,14 @@ impl Handoff {
                 return;
             }
             // Context overflow can occur without a Deloxide cycle and must still reach the sink.
+            #[cfg_attr(
+                nervix_lint,
+                nervix::timer(
+                    measurement,
+                    reason = "Samples overflow counters even when the detector produces no cycle \
+                              report"
+                )
+            )]
             thread::park_timeout(FINDINGS_WAKE_PERIOD);
         }
     }

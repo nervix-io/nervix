@@ -46,7 +46,13 @@ impl<IO: AsyncRead + Unpin> RefusedTransport<IO> {
         let mut reader = tokio::io::BufReader::with_capacity(capacity, self.io);
         let mut discarded = tokio::io::sink();
         let drain = tokio::io::copy_buf(&mut reader, &mut discarded);
-        match timeout(self.settings.http_refusal_drain_timeout(), drain).await {
+        match nervix_primitives::declare_timer!(
+            deadline,
+            "Bounds the wait by the operation's deadline",
+            timeout(self.settings.http_refusal_drain_timeout(), drain)
+        )
+        .await
+        {
             Ok(result) => result
                 .map_err(error_stack::Report::new)
                 .reported("finishing an already refused HTTP transport"),
@@ -140,7 +146,11 @@ enum IdleDeadline {
 impl<IO> ListenerIo<IO> {
     pub(super) fn new(io: IO, lease: OwnedSemaphorePermit, timeout: Duration) -> Self {
         let idle = match Instant::now().checked_add(timeout) {
-            Some(deadline) => IdleDeadline::Armed(Box::pin(sleep_until(deadline))),
+            Some(deadline) => IdleDeadline::Armed(Box::pin(nervix_primitives::declare_timer!(
+                silence,
+                "Idle deadline of a client connection, re-armed on I/O",
+                sleep_until(deadline)
+            ))),
             None => IdleDeadline::Unrepresentable,
         };
         Self {
@@ -275,13 +285,21 @@ impl ListenerIo<nervix_primitives::net::TcpStream> {
 pub(super) struct ListenerTimer;
 impl hyper::rt::Timer for ListenerTimer {
     fn sleep(&self, duration: Duration) -> Pin<Box<dyn hyper::rt::Sleep>> {
-        Box::pin(HttpSleep(Box::pin(sleep(duration))))
+        Box::pin(HttpSleep(Box::pin(nervix_primitives::declare_timer!(
+            silence,
+            "Timers Hyper, tonic and the kernel run from this area's settings",
+            sleep(duration)
+        ))))
     }
     fn sleep_until(
         &self,
         deadline: nervix_primitives::unmodeled::time::Instant,
     ) -> Pin<Box<dyn hyper::rt::Sleep>> {
-        Box::pin(HttpSleep(Box::pin(sleep_until(deadline.into()))))
+        Box::pin(HttpSleep(Box::pin(nervix_primitives::declare_timer!(
+            silence,
+            "Timers Hyper, tonic and the kernel run from this area's settings",
+            sleep_until(deadline.into())
+        ))))
     }
     fn now(&self) -> nervix_primitives::unmodeled::time::Instant {
         Instant::now().into()

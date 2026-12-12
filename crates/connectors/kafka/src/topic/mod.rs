@@ -1134,7 +1134,7 @@ impl KafkaTopicEmitter {
                             deadline
                         }
                     };
-                    if timeout_at(deadline, sleep(QUEUE_RECHECK_INTERVAL))
+                    if nervix_primitives::expect_lint!(nervix::undeclared_timer, "Retries a QueueFull enqueue every millisecond because librdkafka frees the place after its callback. https://app.clickup.com/t/86bd9gmv4", timeout_at(deadline, nervix_primitives::expect_lint!(nervix::undeclared_timer, "Retries a QueueFull enqueue every millisecond because librdkafka frees the place after its callback. https://app.clickup.com/t/86bd9gmv4", sleep(QUEUE_RECHECK_INTERVAL))))
                         .await
                         .is_err()
                     {
@@ -1415,7 +1415,12 @@ impl EmitterLifecycle for KafkaTopicEmitter {
         }
         let producer = self.producer();
         let flush = producer.flush_in_background();
-        let drained = timeout_at(deadline, producer.context().drained()).await;
+        let drained = nervix_primitives::declare_timer!(
+            deadline,
+            "Bounds the wait by the operation's deadline",
+            timeout_at(deadline, producer.context().drained())
+        )
+        .await;
         drop(flush);
         if drained.is_ok() {
             return Ok(EmitterFinish::Flushed);

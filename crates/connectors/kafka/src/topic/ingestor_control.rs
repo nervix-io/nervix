@@ -135,20 +135,28 @@ impl KafkaControl {
                 .await
                 .change_context(KafkaTopicIngestorError::ControlExecution)?
         };
-        timeout_at(deadline, running)
-            .await
-            .map_err(|_| Report::new(KafkaTopicIngestorError::ControlTimeout { timeout: bound }))?
+        nervix_primitives::declare_timer!(
+            deadline,
+            "Bounds the wait by the operation's deadline",
+            timeout_at(deadline, running)
+        )
+        .await
+        .map_err(|_| Report::new(KafkaTopicIngestorError::ControlTimeout { timeout: bound }))?
     }
 
     /// Wait for an admitted control operation that could outlive its caller, without admitting
     /// another worker job. The ingestor has exclusive access when it uses this fence.
     pub(super) async fn wait_for_turn(&self) -> Result<(), Report<KafkaTopicIngestorError>> {
-        let _turn = timeout(self.timeout, self.turn.acquire())
-            .await
-            .map_err(|_| KafkaTopicIngestorError::ControlTimeout {
-                timeout: self.timeout,
-            })?
-            .assured("the control owner never closes its semaphore");
+        let _turn = nervix_primitives::declare_timer!(
+            deadline,
+            "Bounds the wait by the operation's deadline",
+            timeout(self.timeout, self.turn.acquire())
+        )
+        .await
+        .map_err(|_| KafkaTopicIngestorError::ControlTimeout {
+            timeout: self.timeout,
+        })?
+        .assured("the control owner never closes its semaphore");
         Ok(())
     }
 

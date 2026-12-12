@@ -188,9 +188,13 @@ impl TransportState {
         T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
     {
         connection.graceful_shutdown();
-        let closed = timeout(
-            self.options.connection_setup_timeout,
-            poll_fn(|context| connection.poll_closed(context)),
+        let closed = nervix_primitives::declare_timer!(
+            deadline,
+            "Bounds the wait by the operation's deadline",
+            timeout(
+                self.options.connection_setup_timeout,
+                poll_fn(|context| connection.poll_closed(context)),
+            )
         )
         .await;
         match closed {

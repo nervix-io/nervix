@@ -4834,6 +4834,11 @@ audit:
 complexity-path path: typed-ratchet-source-build install-cargo-crap
     {{ quote(cargo_target_dir / "typed-ratchet/source/debug/nervix-ratchet") }} crap run -- --path {{ quote(path) }} --no-default-excludes --format json --sort file
 
+# Sample voluntary context switches per idle Nervix server process on Linux.
+[positional-arguments]
+measure-idle-wakeups seconds +pids:
+    python3 scripts/measure_idle_wakeups.py "$@"
+
 # Count the architecture debt and fail when a count is above its baseline in debt-baseline.json.
 ratchet *args: typed-ratchet-build typed-ratchet-source-build install-cargo-crap
     #!/usr/bin/env bash

@@ -270,7 +270,14 @@ impl EndpointPauseWait<'_> {
         let deadline = self.deadline;
         self.finish_until(shutdown, async {
             match deadline {
-                Some(deadline) => sleep_until(deadline).await,
+                Some(deadline) => {
+                    nervix_primitives::declare_timer!(
+                        deadline,
+                        "Bounds the wait by the operation's deadline",
+                        sleep_until(deadline)
+                    )
+                    .await
+                }
                 None => pending::<()>().await,
             }
         })

@@ -76,7 +76,11 @@ impl FailureDetection {
         let mut topology = self.cluster.subscribe_live_node_states().await;
         if self
             .shutdown
-            .run_until_cancelled(sleep(self.startup_delay))
+            .run_until_cancelled(nervix_primitives::expect_lint!(
+                nervix::undeclared_timer,
+                "Delays the first pass by one gossip interval. https://app.clickup.com/t/86bd9gp8d",
+                sleep(self.startup_delay)
+            ))
             .await
             .is_none()
         {
@@ -110,7 +114,7 @@ impl FailureDetection {
                         "the cluster handle retains its Chitchat state sender for the server lifetime",
                     );
                 }
-                _ = sleep(self.cadence) => {}
+                _ = nervix_primitives::declare_timer!(silence, "Sends peer health probes on the heartbeat schedule or when gossip reports a membership change", sleep(self.cadence)) => {}
             }
         }
     }

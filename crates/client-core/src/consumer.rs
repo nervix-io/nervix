@@ -187,7 +187,9 @@ impl Client {
             expected_fields,
             limits,
         };
-        let opened =
+        let opened = nervix_primitives::declare_timer!(
+            deadline,
+            "Bounds the wait by the operation's deadline",
             nervix_primitives::time::timeout(self.inner.connector.retry_timeout(), async {
                 let routing_attempts = self.inner.connector.capabilities().routing_attempts();
                 for _ in 0..routing_attempts.get() {
@@ -293,7 +295,8 @@ impl Client {
                 }
                 Err(Report::new(ClientError::SessionClosed))
             })
-            .await;
+        )
+        .await;
         opened.unwrap_or_else(|_| Err(Report::new(ClientError::RetryDeadline)))
     }
 }
@@ -330,9 +333,13 @@ async fn close_consumer(
     deadline: Duration,
 ) -> error_stack::Result<EmitterCloseDisposition, ClientError> {
     let request = ClientRequest::CloseEmitter(CloseEmitterRequest { consumer: id });
-    let reply = nervix_primitives::time::timeout(
+    let reply = nervix_primitives::declare_timer!(
         deadline,
-        request_on_exchange(&exchange, request, RequestKind::CloseEmitter),
+        "Bounds the wait by the operation's deadline",
+        nervix_primitives::time::timeout(
+            deadline,
+            request_on_exchange(&exchange, request, RequestKind::CloseEmitter),
+        )
     )
     .await;
     let reply = match reply {
