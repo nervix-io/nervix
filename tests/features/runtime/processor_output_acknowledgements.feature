@@ -24,12 +24,12 @@ Feature: A failed output route answers only the rows it could not forward
       CREATE WIRE JSON CODEC output_ack_codec
         FROM WIRE SCHEMA output_ack_wire TO SCHEMA output_ack_event;
       CREATE SCHEMA output_ack_key (branch_name STRING);
-      CREATE PARAMETRIZER output_ack_branch SCHEMA output_ack_key TTL 5m MAX BRANCHES 1024 EVICT LRU;
-      CREATE RELAY output_ack_input SCHEMA output_ack_event PARAMETRIZED BY output_ack_branch;
-      CREATE RELAY output_ack_joined SCHEMA output_ack_event PARAMETRIZED BY output_ack_branch;
-      CREATE RELAY output_ack_first SCHEMA output_ack_event PARAMETRIZED BY output_ack_branch;
-      CREATE RELAY output_ack_failed SCHEMA output_ack_event PARAMETRIZED BY output_ack_branch;
-      CREATE RELAY output_ack_last SCHEMA output_ack_event PARAMETRIZED BY output_ack_branch;
+      CREATE PARAMETRIZER output_ack_parametrizer SCHEMA output_ack_key TTL 5m MAX BRANCHES 1024 EVICT LRU;
+      CREATE RELAY output_ack_input SCHEMA output_ack_event PARAMETRIZED BY output_ack_parametrizer;
+      CREATE RELAY output_ack_joined SCHEMA output_ack_event PARAMETRIZED BY output_ack_parametrizer;
+      CREATE RELAY output_ack_first SCHEMA output_ack_event PARAMETRIZED BY output_ack_parametrizer;
+      CREATE RELAY output_ack_failed SCHEMA output_ack_event PARAMETRIZED BY output_ack_parametrizer;
+      CREATE RELAY output_ack_last SCHEMA output_ack_event PARAMETRIZED BY output_ack_parametrizer;
       CREATE KAFKA CLIENT output_ack_kafka CONFIG {'bootstrap.servers' = '{{kafka_addr}}'};
       CREATE KAFKA TOPIC INGESTOR output_ack_healthy_source
         FROM output_ack_kafka TOPIC 'output_ack_healthy_input_{{test_id}}'
@@ -37,7 +37,7 @@ Feature: A failed output route answers only the rows it could not forward
           <source_mode>
           ON QUIESCE SUSPEND DECODE USING output_ack_codec
         TO output_ack_input INHERIT ALL
-          PARAMETRIZED BY output_ack_branch SET branch_name = message.branch_name
+          PARAMETRIZED BY output_ack_parametrizer SET branch_name = message.branch_name
           FLUSH EACH 1s MAX BATCH SIZE 1MiB;
       CREATE KAFKA TOPIC INGESTOR output_ack_failed_source
         FROM output_ack_kafka TOPIC 'output_ack_failed_input_{{test_id}}'
@@ -45,14 +45,14 @@ Feature: A failed output route answers only the rows it could not forward
           <source_mode>
           ON QUIESCE SUSPEND DECODE USING output_ack_codec
         TO output_ack_input INHERIT ALL
-          PARAMETRIZED BY output_ack_branch SET branch_name = message.branch_name
+          PARAMETRIZED BY output_ack_parametrizer SET branch_name = message.branch_name
           FLUSH EACH 1s MAX BATCH SIZE 1MiB;
       CREATE REORDERER output_ack_combine
         FROM output_ack_input ATTACHED BY input.event_id MAX TIME 1m
-          PARAMETRIZED BY output_ack_branch
+          PARAMETRIZED BY output_ack_parametrizer
         TO output_ack_joined INHERIT ALL FLUSH EACH 10s MAX BATCH SIZE 1MiB;
       CREATE JUNCTION output_ack_split
-        FROM output_ack_joined ATTACHED PARAMETRIZED BY output_ack_branch
+        FROM output_ack_joined ATTACHED PARAMETRIZED BY output_ack_parametrizer
         TO output_ack_first INHERIT ALL WHERE output.lane = 'first' FLUSH IMMEDIATE
         TO output_ack_failed INHERIT ALL WHERE output.lane = 'failed' FLUSH IMMEDIATE
         TO output_ack_last INHERIT ALL WHERE output.lane = 'last' FLUSH IMMEDIATE;

@@ -3174,6 +3174,7 @@ output. Its verdict names
 last symptom includes a missing row, a duplicate row or a row with the wrong identity. The exact
 rows and observations are in `acknowledgements/`, with the verdict copied to
 `results/acknowledgements-progress.json` and `results/symptoms.json`.
+The soak suite includes this scenario as its `acknowledgements` entry.
 
 ### Key Failures
 

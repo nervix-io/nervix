@@ -698,6 +698,13 @@
           "budget_minutes": 10,
           "note": "budget estimated before the first CI measurement",
           "run": ["prerequisite-refusal"]
+        },
+        {
+          "id": "acknowledgements",
+          "shard": 18,
+          "budget_minutes": 15,
+          "note": "the chaos reproduction of acknowledgement shares on a partial output failure",
+          "run": ["acknowledgements", "--nodes", "3"]
         }
       ]
     }

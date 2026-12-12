@@ -1289,7 +1289,10 @@ impl EntrypointDispatchBatch {
         );
         let acks = selected_rows
             .iter()
-            .map(|row| self.acks[*row].clone())
+            .map(|row| match ack_boundary {
+                BranchAckBoundary::Preserve => self.acks[*row].clone(),
+                BranchAckBoundary::Reingestor(_) => AckSet::empty(),
+            })
             .collect();
         let mut batch = match RelayRecordBatch::from_filtered_parts(
             selection.key,
@@ -1317,9 +1320,8 @@ impl EntrypointDispatchBatch {
                 }
             }
             BranchAckBoundary::Reingestor(AckMode::Detached) => {
-                for (row, ack) in selected_rows.iter().zip(&mut batch.acks) {
-                    self.acks[*row].ack_success();
-                    *ack = AckSet::empty();
+                for row in selected_rows {
+                    self.acks[row].ack_success();
                 }
             }
         }

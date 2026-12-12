@@ -778,6 +778,44 @@ async fn a_route_its_branch_cannot_deliver_to_fails_the_batch_as_an_internal_err
 }
 
 #[nervix_primitives::test]
+async fn a_buffered_route_refused_during_force_flush_answers_its_input() {
+    let mut node = OneProcessorBranch::new(|processor| {
+        let mut route = pass_through_route("outgoing");
+        route.flush_policy = Some(RuntimeFlushPolicy::Each {
+            interval: Duration::from_secs(3600),
+            max_batch_size: 1024 * 1024,
+        });
+        processor.operation = RelayProcessorOperationTemplate::Junction {
+            output_routes: RelayProcessorOutputsTemplate {
+                routes: vec![route],
+            },
+        };
+    })
+    .await;
+    node.route_schemas(vec![(
+        "outgoing",
+        test_schema(&[("value", ParseAsType::I64)]),
+    )]);
+    let (acks, completion) = AckSet::root();
+    node.hand(value_batch(acks)).await;
+
+    let snapshot = node
+        .branch
+        .domain_clock
+        .snapshot()
+        .assured("the test domain clock is running");
+    node.branch.force_flush(&snapshot).await;
+
+    let expected = "junction 'node' internal error in domain 'default': failed to forward output \
+                    to relay 'outgoing'";
+    assert_eq!(node.reported().await, expected);
+    assert_eq!(
+        completion.wait().await,
+        AckOutcome::NoAck(expected.to_string())
+    );
+}
+
+#[nervix_primitives::test]
 async fn one_forward_failure_does_not_abandon_the_next_processor_route() {
     let mut node = OneProcessorBranch::new(|processor| {
         processor.operation = RelayProcessorOperationTemplate::Junction {
@@ -794,10 +832,10 @@ async fn one_forward_failure_does_not_abandon_the_next_processor_route() {
 
     let first = node.reported().await;
     assert!(first.contains("relay 'first'"), "{first}");
-    let second = node.events.try_recv();
+    let second = node.reported().await;
     assert!(
-        matches!(second, Ok(RuntimeEvent::Error(_))),
-        "the second route must report its own failed forward: {second:?}"
+        second.contains("relay 'second'"),
+        "the second route must report its own failed forward: {second}"
     );
     assert!(matches!(completion.wait().await, AckOutcome::NoAck(_)));
 }

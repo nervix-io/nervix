@@ -870,6 +870,56 @@ pub(super) struct WasmRouteDispatchContext<'a> {
     pub(super) execution_now: Timestamp,
 }
 
+impl WasmRouteDispatchContext<'_> {
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(reason = "the admitted expression executor owns its generic effects")
+    )]
+    async fn dispatch_forwarded_batch(
+        self,
+        forwarded: RelayRecordBatch,
+        output: &mut RelayProcessorOutputNode,
+    ) -> Option<Vec<AckSet>> {
+        match self
+            .branch
+            .dispatch_output(output, ModelKind::WasmProcessor, self.processor, &forwarded)
+            .await
+        {
+            Ok(()) => Some(forwarded.acks),
+            Err(rejected) => {
+                let admitted_rows = forwarded
+                    .acks
+                    .len()
+                    .checked_sub(rejected.acks.len())
+                    .assured("a relay dispatch returns only a rejected suffix of its input");
+                self.branch
+                    .runtime
+                    .handle_internal_processor_error_for_acks(
+                        &self.branch.domain,
+                        self.node_kind,
+                        self.processor,
+                        rejected.acks.iter(),
+                        &Report::new(RouteOutputError::Forward {
+                            relay: output.relay.clone(),
+                        }),
+                    );
+                self.branch
+                    .runtime
+                    .handle_internal_processor_error_for_acks(
+                        &self.branch.domain,
+                        self.node_kind,
+                        self.processor,
+                        std::iter::empty::<&AckSet>(),
+                        &Report::new(WasmOutputError::Forward {
+                            output: self.callback,
+                        }),
+                    );
+                Some(forwarded.acks.into_iter().take(admitted_rows).collect())
+            }
+        }
+    }
+}
+
 #[cfg_attr(
     nervix_lint,
     nervix::dispatch(reason = "the admitted expression executor owns its generic effects")
@@ -895,50 +945,9 @@ pub(super) async fn dispatch_wasm_output_route(
                 );
             return None;
         }
-        let dispatched_acks = decoded.batch.acks.to_vec();
-        return match context
-            .branch
-            .dispatch_output(
-                output,
-                ModelKind::WasmProcessor,
-                context.processor,
-                &decoded.batch,
-            )
-            .await
-        {
-            Ok(()) => Some(dispatched_acks),
-            Err(rejected) => {
-                let admitted_rows = dispatched_acks
-                    .len()
-                    .checked_sub(rejected.acks.len())
-                    .assured("a relay dispatch returns only a rejected suffix of its input");
-                context
-                    .branch
-                    .runtime
-                    .handle_internal_processor_error_for_acks(
-                        &context.branch.domain,
-                        context.node_kind,
-                        context.processor,
-                        rejected.acks.iter(),
-                        &Report::new(RouteOutputError::Forward {
-                            relay: output.relay.clone(),
-                        }),
-                    );
-                context
-                    .branch
-                    .runtime
-                    .handle_internal_processor_error_for_acks(
-                        &context.branch.domain,
-                        context.node_kind,
-                        context.processor,
-                        std::iter::empty::<&AckSet>(),
-                        &Report::new(WasmOutputError::Forward {
-                            output: context.callback,
-                        }),
-                    );
-                Some(dispatched_acks.into_iter().take(admitted_rows).collect())
-            }
-        };
+        return context
+            .dispatch_forwarded_batch(decoded.batch, output)
+            .await;
     };
     let execution_now = context.execution_now;
     let routing = match context.branch.domain_routing() {
@@ -1269,49 +1278,7 @@ pub(super) async fn dispatch_wasm_output_route(
             return None;
         }
     };
-    match context
-        .branch
-        .dispatch_output(
-            output,
-            ModelKind::WasmProcessor,
-            context.processor,
-            &forwarded,
-        )
-        .await
-    {
-        Ok(()) => Some(dispatched_acks),
-        Err(rejected) => {
-            let admitted_rows = dispatched_acks
-                .len()
-                .checked_sub(rejected.acks.len())
-                .assured("a relay dispatch returns only a rejected suffix of its input");
-            context
-                .branch
-                .runtime
-                .handle_internal_processor_error_for_acks(
-                    &context.branch.domain,
-                    context.node_kind,
-                    context.processor,
-                    rejected.acks.iter(),
-                    &Report::new(RouteOutputError::Forward {
-                        relay: output.relay.clone(),
-                    }),
-                );
-            context
-                .branch
-                .runtime
-                .handle_internal_processor_error_for_acks(
-                    &context.branch.domain,
-                    context.node_kind,
-                    context.processor,
-                    std::iter::empty::<&AckSet>(),
-                    &Report::new(WasmOutputError::Forward {
-                        output: context.callback,
-                    }),
-                );
-            Some(dispatched_acks.into_iter().take(admitted_rows).collect())
-        }
-    }
+    context.dispatch_forwarded_batch(forwarded, output).await
 }
 
 pub(super) fn wasm_output_schema<'a>(
