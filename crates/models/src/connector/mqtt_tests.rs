@@ -553,7 +553,7 @@ fn topic_ingestion_bounds_its_connection_by_the_keep_alive_but_not_its_suback() 
             WaitBound::Unbounded,
             WaitBound::Driver("5 s"),
             ONE_KEEP_ALIVE,
-            TWO_KEEP_ALIVES,
+            INGESTOR_SILENT_CONNECTION,
         ]
     );
     assert!(ingest.bounds.deadline_keys().is_empty());
@@ -568,10 +568,8 @@ fn topic_ingestion_bounds_its_connection_by_the_keep_alive_but_not_its_suback() 
         overflows,
         vec![
             BufferOverflow::PeerDiscards,
-            BufferOverflow::DropAndCount,
             BufferOverflow::Backpressure,
             BufferOverflow::DropAndCount,
-            BufferOverflow::Backpressure,
             BufferOverflow::Backpressure,
             BufferOverflow::Backpressure,
             BufferOverflow::Backpressure,
@@ -585,13 +583,23 @@ fn topic_ingestion_bounds_its_connection_by_the_keep_alive_but_not_its_suback() 
         }
     );
     assert_eq!(
-        ingest.bounds.buffers[1].bound,
+        ingest.bounds.buffers[2].bound,
         BufferBound::Bounded {
             capacity: BufferCapacity::Setting("max_packet_size, 10240 bytes when omitted"),
             overflow: BufferOverflow::DropAndCount,
         }
     );
-    assert_eq!(ingest.bounds.driver_limits.len(), 2);
+    assert_eq!(
+        ingest.bounds.buffers[1].bound,
+        BufferBound::Bounded {
+            capacity: BufferCapacity::Items {
+                count: 1,
+                unit: "packet per driver read"
+            },
+            overflow: BufferOverflow::Backpressure,
+        }
+    );
+    assert_eq!(ingest.bounds.driver_limits.len(), 4);
 }
 
 #[test]

@@ -1529,7 +1529,7 @@ describes, defaults included.
 | `--interconnect-concurrent-handshakes` and the other [transport capacities](#transport-resolver-and-database-capacities) | node capability | interconnect transport |
 | `--interconnect-relay-batch-bytes`, `--interconnect-relay-decoded-bytes`, `--interconnect-bulk-chunk-bytes`, `--interconnect-bulk-receive-window` | node capability | peer receive bounds |
 | `--listener-*`, `--http-body-bytes`, `--http-body-copy-bytes`, `--http-body-timeout`, `--http-refusal-drain-timeout`, `--websocket-message-bytes`, `--websocket-frame-bytes`, `--grpc-header-bytes`, `--grpc-concurrency`, `--grpc-request-timeout`, `--grpc-max-streams`, `--grpc-keepalive-interval`, `--grpc-keepalive-timeout` | node capability | [listener bounds](#listener-bounds) |
-| `--vm-*`, `--wasm-stack-bytes`, `--wasm-memory-reservation-bytes`, `--udf-watchdog`, `--connector-retry-multiplier`, `--connector-retry-jitter-percent`, `--kafka-domain-assignment-retry`, `--partition-topology-poll-interval`, `--syslog-intake-queue-capacity`, `--syslog-read-chunk-bytes`, `--mqtt-read-ahead-headroom` | node capability | [engine and connector host](#engine-and-connector-host-capabilities) |
+| `--vm-*`, `--wasm-stack-bytes`, `--wasm-memory-reservation-bytes`, `--udf-watchdog`, `--connector-retry-multiplier`, `--connector-retry-jitter-percent`, `--kafka-domain-assignment-retry`, `--partition-topology-poll-interval`, `--syslog-intake-queue-capacity`, `--syslog-read-chunk-bytes` | node capability | [engine and connector host](#engine-and-connector-host-capabilities) |
 | `--inspection-max-rows`, `--inspection-max-sections`, `--inspection-read-timeout` | node capability | [state inspection](#state-inspection-capabilities) |
 | `--entity-labels-max-count`, `--entity-labels-max-key-bytes`, `--entity-labels-max-value-bytes`, `--entity-labels-max-bytes` | cluster parameter | [entity label limits](#entity-label-limits) |
 | `--node-unavailability-timeout` | cluster parameter | membership |
@@ -1593,7 +1593,6 @@ not alter a graph's stored execution contract. Each flag has an environment twin
 | `--partition-topology-poll-interval` | 1 s | positive Pulsar partition inspection and topology observer reconciliation cadence; Kafka inspection follows `--control-plane-kafka-partition-watch-interval` |
 | `--syslog-intake-queue-capacity` | 64 frames | positive, within the native channel permit bound; stream intake backpressures when full |
 | `--syslog-read-chunk-bytes` | 8 KiB | positive, addressable bytes per stream read, further limited by the frame bound |
-| `--mqtt-read-ahead-headroom` | 64 publishes | positive, and MQTT's widest Receive Maximum, 65,535, plus it within the native channel permit bound; what every ACK-mode `CONNECT` advertises beyond the acknowledgement window, up to 65,535, the ACK-mode QoS 0 quota, whose overflow is dropped and counted, and the whole `NO ACK` read-ahead |
 
 The Kafka durations and topology polling interval accept at most `u32::MAX` whole seconds. VM programs carry the compiling
 node's resolved settings into prepared regex calls and execution. A program that calls a UDF still
@@ -1650,13 +1649,6 @@ External broker timeouts, connection pools, keep-alive and request behavior rema
 `CONFIG` keys or entity clauses. Read the owning connector section in
 [Ingestors](ingestors.md) or [Emitters](emitters.md) before choosing those values.
 
-The MQTT read-ahead headroom is the host's choice for every MQTT topic ingestor the node runs,
-beside each statement's `ACK PARALLEL MAX`: a larger headroom keeps a connection reading longer
-while the host holds a batch, and in an `ACK` mode lets more QoS 0 publishes wait instead of being
-dropped, at the cost of memory for that many more admitted publishes per connection, each at most
-the client's `max_packet_size`. The connector's declaration names the setting as the capacity of those
-read-ahead buffers, so the [generated capability matrix](connector-capabilities.md) shows it.
-
 ### Membership Capabilities
 
 The membership group holds two local `NodeCapabilities` beside its gossip interval and clock-skew
@@ -1691,8 +1683,6 @@ store, binds a listener or starts a task:
 - The gossip interval and the clock-skew tolerance are each at least one millisecond, and twenty
   gossip intervals fit a duration. The gossip receive queue fits the native channel permit bound
   and the gossip tombstone grace period is positive and at most `u32::MAX` whole seconds.
-- The MQTT read-ahead headroom, beside MQTT's widest Receive Maximum, fits the native channel permit
-  bound.
 - A memory limit and a CPU count, when one is given, are above zero, and so is the node detection
   timeout.
 - The node's tags follow the [tag rules](#tags): at most 64, each key once.

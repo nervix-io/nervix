@@ -972,7 +972,7 @@ iceberg-catalog-rest = { git = "https://github.com/nervix-io/iceberg-rust.git", 
 # take the fork's BrokerSessionResumePolicy::AllowBrokerOnlySubscriber. Nervix ingestors publish
 # nothing, so their sessions hold no client packet identifier.
 # Its sibling packages, below, come from the same revision, so the build holds one copy of each.
-mqttbytes-core-next = { git = "https://github.com/nervix-io/rumqtt.git", rev = "1c9db508917d69c502e87f445a116b937bea1959" }
+mqttbytes-core-next = { git = "https://github.com/nervix-io/rumqtt.git", rev = "18e14b6c80ce3550dbb244febff438f77ae04e60" }
 # Preserve typed permission failures from S3, GCS and Azure Data Lake on HTTP 401.
 opendal-core = { git = "https://github.com/nervix-io/opendal.git", rev = "49944a395d869c53364df378e512d68036db003c" }
 opendal-service-azdls = { git = "https://github.com/nervix-io/opendal.git", rev = "49944a395d869c53364df378e512d68036db003c" }
@@ -980,9 +980,9 @@ opendal-service-azure-common = { git = "https://github.com/nervix-io/opendal.git
 opendal-service-gcs = { git = "https://github.com/nervix-io/opendal.git", rev = "49944a395d869c53364df378e512d68036db003c" }
 opendal-service-s3 = { git = "https://github.com/nervix-io/opendal.git", rev = "49944a395d869c53364df378e512d68036db003c" }
 # The rumqttc packages of the fork named above, at the same revision.
-rumqttc-core-next = { git = "https://github.com/nervix-io/rumqtt.git", rev = "1c9db508917d69c502e87f445a116b937bea1959" }
-rumqttc-next = { git = "https://github.com/nervix-io/rumqtt.git", rev = "1c9db508917d69c502e87f445a116b937bea1959" }
-rumqttc-v5-next = { git = "https://github.com/nervix-io/rumqtt.git", rev = "1c9db508917d69c502e87f445a116b937bea1959" }
+rumqttc-core-next = { git = "https://github.com/nervix-io/rumqtt.git", rev = "18e14b6c80ce3550dbb244febff438f77ae04e60" }
+rumqttc-next = { git = "https://github.com/nervix-io/rumqtt.git", rev = "18e14b6c80ce3550dbb244febff438f77ae04e60" }
+rumqttc-v5-next = { git = "https://github.com/nervix-io/rumqtt.git", rev = "18e14b6c80ce3550dbb244febff438f77ae04e60" }
 # Keep native gRPC accept/channel machinery while supplying explicit TLS configuration.
 tonic = { git = "https://github.com/nervix-io/grpc-rust.git", rev = "dba49c9fc39bfbecf6ed42e9a42e797527150b68" }
 # Capture a live immutable algorithm policy once per connection, including SDK reconnects.

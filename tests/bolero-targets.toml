@@ -4918,7 +4918,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/connectors/mqtt/src/topic/ingestor/__fuzz__/topic__ingestor__plan_properties__bolero_rendered_mqtt_ingestor_plan_preserves_every_setting/corpus"
-domain_version = 1
+domain_version = 2
 features = []
 id = "mqtt-ingestor-plan"
 invariant = "A rendered MQTT ingestor plan preserves every configured client entry and instance identity, derives its shared subscription and domain-qualified fallback identities, keeps the declared session and QoS, and bounds the advertised acknowledgement window by the MQTT Receive Maximum."
@@ -4978,10 +4978,10 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/connectors/mqtt/src/topic/ingestor/__fuzz__/topic__ingestor__delivered_publish__tests__bolero_delivered_publishes_hand_over_their_declared_row_and_user_properties/corpus"
-domain_version = 2
+domain_version = 3
 features = []
 id = "mqtt-publish-metadata"
-invariant = "Every publish the client decodes and the driver admits hands over exactly one value of its declared type for each declared metadata field, in declared order, absent exactly where its packet carries none, and its MQTT 5 user properties in written order with their repeats. The row and the headers survive the copy a quiesce buffer retains. Its read-ahead size is the storage of the owned topic, payload, strings, binary data and property slots."
+invariant = "Every publish the client decodes and the driver admits hands over exactly one value of its declared type for each declared metadata field, in declared order, absent exactly where its packet carries none, and its MQTT 5 user properties in written order with their repeats. The row and the headers survive the copy a quiesce buffer retains."
 manifest = "Cargo.toml"
 max_input_bytes = 1024
 package = "nervix-connector-mqtt"
@@ -5563,7 +5563,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "src/application/cli/__fuzz__/application__cli__properties__bolero_node_settings_survive_their_command_line/corpus"
-domain_version = 41
+domain_version = 42
 features = []
 id = "node-settings-command-line"
 invariant = "Current node settings, complete positive listener bounds and optional capability requests of every group, including the node-wide connector blocking limit and the data-path, password and control permits, render as server options and read back without losing omission. Raft timings are ordered in whole milliseconds and explicit watermarks are paired and ordered. The derived blocking capability provides every semaphore permit, one consensus place and two ordinary I/O places beside the connector count. Generated node tags and human-readable duration and byte quantities read back as the same values."
@@ -6465,7 +6465,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/consensus/src/__fuzz__/node_records__tests__bolero_node_records_preserve_every_committed_value/corpus"
-domain_version = 38
+domain_version = 39
 features = []
 id = "node-records"
 invariant = "Every bounded current committed node record, its incarnation-bound capacity claim with unknown host measurements, the measured database volume and complete transport, DNS, database, consensus, engine, connector host, membership, CPU permit, runtime, shutdown, receive and listener bounds, every detected and undetected property outcome, and tags at their key, value and count bounds, preserves every value through the production canonical storage codec, as do its announcement requests and every publication outcome."
