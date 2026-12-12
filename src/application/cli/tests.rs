@@ -249,7 +249,7 @@ const SETTING_NAMES: [&str; 249] = [
     "client-batch-rows",
     "control-plane-membership-interval",
     "control-plane-scheduling-interval",
-    "control-plane-resource-replication-interval",
+    "control-plane-resource-replication-retry-interval",
     "control-plane-health-probe-interval",
     "control-plane-leadership-sync-retry",
     "control-plane-runtime-state-retry-interval",

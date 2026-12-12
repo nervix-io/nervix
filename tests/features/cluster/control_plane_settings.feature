@@ -84,6 +84,7 @@ Feature: Control-plane and session settings
   Scenario Outline: Configured control-plane cadences are visible through inspection and metrics on a cluster of <cluster_size>
     Given node-1 starts with control-plane-membership-interval = 100ms
     And node-1 starts with control-plane-scheduling-interval = 200ms
+    And node-1 starts with control-plane-resource-replication-retry-interval = 350ms
     And a <cluster_size> node nervix cluster is started
     When these Plexus commands are executed through the client on node "node-1"
       """
@@ -93,8 +94,16 @@ Feature: Control-plane and session settings
       """
       control-plane-membership-interval=100ms control-plane-scheduling-interval=200ms
       """
+    And the last command output contains
+      """
+      control-plane-resource-replication-retry-interval=350ms
+      """
     And node "node-1" control-plane cadence metric for "membership" eventually equals 0.1
     And node "node-1" control-plane cadence metric for "scheduling" eventually equals 0.2
+    And node "node-1" observability metric "nervix_control_plane_cadence_seconds" with labels is eventually absent
+      """
+      operation="resource_replication"
+      """
 
     Examples:
       | cluster_size |

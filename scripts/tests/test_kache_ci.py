@@ -51,6 +51,7 @@ KACHE_JOBS = {
         "loom",
         "loom-qualification",
         "turmoil",
+        "kani",
     },
     "docker-build.yaml": {"benchmark", "build-book"},
     "bolero.yaml": {"bolero-random", "bolero-fuzz"},
@@ -58,7 +59,7 @@ KACHE_JOBS = {
 # The jobs that build before they run, with the cache published and reported between the two, so the
 # run's outcome cannot lose what the build filled and each phase's time is visible on its own.
 BUILD_PHASE_JOBS = {
-    "check.yaml": {"scenarios-build", "client-conformance", "shuttle", "loom", "turmoil", "deloxide"},
+    "check.yaml": {"scenarios-build", "client-conformance", "shuttle", "loom", "turmoil", "deloxide", "kani"},
     "docker-build.yaml": set(),
     "bolero.yaml": {"bolero-random", "bolero-fuzz"},
 }
