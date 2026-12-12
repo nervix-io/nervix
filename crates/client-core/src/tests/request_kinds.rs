@@ -39,6 +39,10 @@ fn every_wire_request_kind_converts_to_the_client_request_kind_of_the_same_reque
             RequestKind::DetachDomainClock,
         ),
         (ClientRequestKind::OpenIngestor, RequestKind::OpenIngestor),
+        (
+            ClientRequestKind::ProducerCredit,
+            RequestKind::ProducerCredit,
+        ),
         (ClientRequestKind::SubmitBatch, RequestKind::SubmitBatch),
         (ClientRequestKind::CloseIngestor, RequestKind::CloseIngestor),
         (ClientRequestKind::OpenEmitter, RequestKind::OpenEmitter),

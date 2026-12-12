@@ -61,9 +61,17 @@ owner = "Driver"
 sources = ["Cargo.lock"]
 scope = "An unused installed engine service."
 reason = "There is no route from this configuration to the service."
+
+[[operation]]
+id = "connector-tls"
+outcome = "customer-managed"
+owner = "Customer connector deployment"
+sources = ["Cargo.lock"]
+scope = "The customer's TLS settings for a database connector."
+reason = "The customer's choice of driver configuration and peer determines the handshake."
 """
 
-OPERATIONS = """
+LOGIN_OBSERVATION = """
 [[operation]]
 id = "login"
 outcome = "approved"
@@ -71,7 +79,9 @@ service = "Key derivation with PBKDF"
 indicator = "approved"
 evidence = "artifacts/login-operation.txt#password-verification"
 parameters = { prf = "HMAC-SHA512", salt_bits = 128 }
+"""
 
+OPERATIONS = LOGIN_OBSERVATION + """
 [[operation]]
 id = "external-key"
 outcome = "refused"
@@ -254,8 +264,33 @@ evidence = "artifacts/readelf.txt#crypto-symbols"
         for unaffected in set(TARGETS) - {target}:
             self.assertEqual(problems[unaffected], [])
 
-    def test_all_exact_candidates_qualify_and_non_security_hash_needs_no_indicator(self) -> None:
+    def test_all_exact_candidates_qualify_without_customer_connector_observations(self) -> None:
         self.assertEqual(self.run_release(), (0, {target: [] for target in TARGETS}, ""))
+
+    def test_missing_nervix_sign_in_evidence_refuses_only_the_affected_image(self) -> None:
+        target = TARGETS[1]
+        self.modify_report("operations", LOGIN_OBSERVATION, "", target=target)
+        self.assert_refusal("login: no evidence for the required approved outcome", target)
+
+    def test_customer_connector_backend_still_needs_a_shipped_library_review(self) -> None:
+        target = TARGETS[2]
+        self.modify_report(
+            "linkage", f'security_backends = ["{BACKEND}"]',
+            f'security_backends = ["{BACKEND}", "connector-backend"]', target=target,
+        )
+        self.assert_refusal("connector-backend: unaccounted native security backend", target)
+        self.modify_report(
+            "review.toml", "[sha256]",
+            '[[backend]]\nname = "connector-backend"\noperations = ["connector-tls"]\n'
+            'evidence = "artifacts/readelf.txt#connector-linkage"\n\n[sha256]',
+            target=target, reviewed=False,
+        )
+        self.assertEqual(self.run_release(), (0, {target: [] for target in TARGETS}, ""))
+
+    def test_customer_connector_use_cannot_be_reported_as_an_approved_service(self) -> None:
+        connector_observation = LOGIN_OBSERVATION.replace('id = "login"', 'id = "connector-tls"')
+        self.modify_report("operations", LOGIN_OBSERVATION, LOGIN_OBSERVATION + connector_observation)
+        self.assert_refusal("connector-tls: customer connector use belongs in the source review")
 
     def test_pending_login_qualification_refuses_every_candidate_with_passing_observations(self) -> None:
         reason = "Written evidence of coverage for application sign-in is pending."
@@ -374,6 +409,20 @@ evidence = "artifacts/readelf.txt#crypto-symbols"
         fips_services.check_sources(inventory, ROOT)
         with self.assertRaisesRegex(fips_services.FipsError, "lacks reason"):
             fips_services.parse_inventory(INVENTORY.replace('reason = "Decline it before reading keys."\n', ""))
+
+    def test_real_inventory_discloses_customer_connector_uses_and_requires_licensing_tls(self) -> None:
+        inventory = fips_services.parse_inventory((ROOT / fips_services.INVENTORY).read_text(encoding="utf-8"))
+        customer_operations = (
+            "configured-connector-tls", "database-password-mechanisms", "kafka-native-credentials",
+            "nats-nonce-signing", "rabbitmq-pkcs12", "cloud-request-signing", "iceberg-parquet-encryption",
+            "kafka-native-curl-cryptography",
+        )
+        for operation in customer_operations:
+            with self.subTest(operation=operation):
+                self.assertIn(operation, inventory)
+                self.assertEqual(inventory[operation].outcome, "customer-managed")
+        self.assertEqual(inventory["licensing-client-tls"].outcome, "approved")
+        self.assertEqual(inventory["unsupported-tls-mode"].outcome, "refused")
 
 
 if __name__ == "__main__":

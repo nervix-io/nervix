@@ -17,11 +17,11 @@ to its `docker run` command:
 
 | Variable | Example value |
 |---|---|
-| `NERVIX_GRPC_MODE` | `https` |
-| `NERVIX_GRPC_HTTPS_LISTEN_ADDR` | `0.0.0.0:47390` |
-| `NERVIX_GRPC_HTTPS_ADVERTISE_ADDR` | `nervix.example.com:47390` |
-| `NERVIX_GRPC_TLS_CERT` | `/etc/nervix/session/chain.pem` |
-| `NERVIX_GRPC_TLS_KEY` | `/etc/nervix/session/key.pem` |
+| `NERVIX_CLIENT_SESSION_GRPC_SERVER_TRANSPORT_MODE` | `https` |
+| `NERVIX_CLIENT_SESSION_GRPC_SERVER_HTTPS_LISTEN_ADDR` | `0.0.0.0:47390` |
+| `NERVIX_CLIENT_SESSION_GRPC_SERVER_HTTPS_ADVERTISE_ADDR` | `nervix.example.com:47390` |
+| `NERVIX_CLIENT_SESSION_GRPC_SERVER_TLS_CERT` | `/etc/nervix/session/chain.pem` |
+| `NERVIX_CLIENT_SESSION_GRPC_SERVER_TLS_KEY` | `/etc/nervix/session/key.pem` |
 
 Publish the HTTPS listener's port and choose a client-reachable advertised host and port for
 every node. The leaf certificate must cover that advertised hostname or IP address. Clients
@@ -75,6 +75,11 @@ It prints `{"mode":"fips","version":"AWS-LC FIPS 4.2.0","approved_mode":true}` a
 module fails a check. A FIPS server verifies its module the same way in its [startup
 preflight](node-settings.md#the-startup-preflight) and refuses to start when a check fails.
 
+Release qualification covers the shipped image and the security operations Nervix controls.
+Assess how you configure and use your connectors, including their peers, TLS, credentials and
+storage settings, as part of your deployment. See
+[Customer connector uses](cryptography.md#customer-connector-uses).
+
 ## Run Three Nodes With Docker
 
 Choose the image and initial password. The password environment variable is expanded by the shell
@@ -123,8 +128,8 @@ docker run --detach \
   --publish 47391:47391 \
   --publish 47421:47420 \
   --publish 9091:9090 \
-  --env NERVIX_ADDR=0.0.0.0:47391 \
-  --env NERVIX_GRPC_ADVERTISE_ADDR=127.0.0.1:47391 \
+  --env NERVIX_CLIENT_SESSION_GRPC_SERVER_HTTP_LISTEN_ADDR=0.0.0.0:47391 \
+  --env NERVIX_CLIENT_SESSION_GRPC_SERVER_HTTP_ADVERTISE_ADDR=127.0.0.1:47391 \
   --env NERVIX_WEB_CONSOLE_LISTEN_ADDR=0.0.0.0:47420 \
   --env NERVIX_WEB_CONSOLE_ADVERTISE_ADDR=127.0.0.1:47421 \
   --env NERVIX_OBSERVABILITY_LISTEN_ADDR=0.0.0.0:9090 \
@@ -166,8 +171,8 @@ docker run --detach \
   --publish 47392:47391 \
   --publish 47422:47420 \
   --publish 9092:9090 \
-  --env NERVIX_ADDR=0.0.0.0:47391 \
-  --env NERVIX_GRPC_ADVERTISE_ADDR=127.0.0.1:47392 \
+  --env NERVIX_CLIENT_SESSION_GRPC_SERVER_HTTP_LISTEN_ADDR=0.0.0.0:47391 \
+  --env NERVIX_CLIENT_SESSION_GRPC_SERVER_HTTP_ADVERTISE_ADDR=127.0.0.1:47392 \
   --env NERVIX_WEB_CONSOLE_LISTEN_ADDR=0.0.0.0:47420 \
   --env NERVIX_WEB_CONSOLE_ADVERTISE_ADDR=127.0.0.1:47422 \
   --env NERVIX_OBSERVABILITY_LISTEN_ADDR=0.0.0.0:9090 \
@@ -195,8 +200,8 @@ docker run --detach \
   --publish 47393:47391 \
   --publish 47423:47420 \
   --publish 9093:9090 \
-  --env NERVIX_ADDR=0.0.0.0:47391 \
-  --env NERVIX_GRPC_ADVERTISE_ADDR=127.0.0.1:47393 \
+  --env NERVIX_CLIENT_SESSION_GRPC_SERVER_HTTP_LISTEN_ADDR=0.0.0.0:47391 \
+  --env NERVIX_CLIENT_SESSION_GRPC_SERVER_HTTP_ADVERTISE_ADDR=127.0.0.1:47393 \
   --env NERVIX_WEB_CONSOLE_LISTEN_ADDR=0.0.0.0:47420 \
   --env NERVIX_WEB_CONSOLE_ADVERTISE_ADDR=127.0.0.1:47423 \
   --env NERVIX_OBSERVABILITY_LISTEN_ADDR=0.0.0.0:9090 \
@@ -280,7 +285,7 @@ x-nervix-common: &nervix-common
   restart: unless-stopped
   stop_grace_period: 720s
   environment: &nervix-environment
-    NERVIX_ADDR: 0.0.0.0:47391
+    NERVIX_CLIENT_SESSION_GRPC_SERVER_HTTP_LISTEN_ADDR: 0.0.0.0:47391
     NERVIX_WEB_CONSOLE_LISTEN_ADDR: 0.0.0.0:47420
     NERVIX_OBSERVABILITY_LISTEN_ADDR: 0.0.0.0:9090
     NERVIX_CLUSTER_ID: nervix-docker
@@ -299,7 +304,7 @@ services:
       <<: *nervix-environment
       NERVIX_NODE_ID: node-1
       NERVIX_NODE_TAGS: rack=r1
-      NERVIX_GRPC_ADVERTISE_ADDR: 127.0.0.1:47391
+      NERVIX_CLIENT_SESSION_GRPC_SERVER_HTTP_ADVERTISE_ADDR: 127.0.0.1:47391
       NERVIX_WEB_CONSOLE_ADVERTISE_ADDR: 127.0.0.1:47421
       NERVIX_INTERCONNECT_ADVERTISE_ADDR: nervix-1:47395
       NERVIX_ALLOW_BOOTSTRAP: "true"
@@ -323,7 +328,7 @@ services:
       <<: *nervix-environment
       NERVIX_NODE_ID: node-2
       NERVIX_NODE_TAGS: rack=r2
-      NERVIX_GRPC_ADVERTISE_ADDR: 127.0.0.1:47392
+      NERVIX_CLIENT_SESSION_GRPC_SERVER_HTTP_ADVERTISE_ADDR: 127.0.0.1:47392
       NERVIX_WEB_CONSOLE_ADVERTISE_ADDR: 127.0.0.1:47422
       NERVIX_INTERCONNECT_ADVERTISE_ADDR: nervix-2:47395
       NERVIX_CLUSTER_BOOTSTRAP_HOST: nervix-1:47395
@@ -346,7 +351,7 @@ services:
       <<: *nervix-environment
       NERVIX_NODE_ID: node-3
       NERVIX_NODE_TAGS: rack=r3
-      NERVIX_GRPC_ADVERTISE_ADDR: 127.0.0.1:47393
+      NERVIX_CLIENT_SESSION_GRPC_SERVER_HTTP_ADVERTISE_ADDR: 127.0.0.1:47393
       NERVIX_WEB_CONSOLE_ADVERTISE_ADDR: 127.0.0.1:47423
       NERVIX_INTERCONNECT_ADVERTISE_ADDR: nervix-3:47395
       NERVIX_CLUSTER_BOOTSTRAP_HOST: nervix-1:47395
@@ -401,7 +406,7 @@ timeout. To permanently delete all three nodes' persisted state, add `--volumes`
 
 ## Size The Containers
 
-A node sizes its worker pools, memory budgets, client credit and memory-pressure watermarks from
+A node sizes its worker pools, memory budgets and memory-pressure watermarks from
 the CPUs and memory its container may use, as [Sizing A Node](sizing.md) describes. The examples
 above set no container limits, so each node counts every CPU of the Docker host and the host's
 physical memory, and the three nodes on one host each size themselves for all of it. Give each

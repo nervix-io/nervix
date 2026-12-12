@@ -242,14 +242,20 @@ fn the_budget_word_holds_exactly_the_inline_states() {
     assert_eq!(State::from_direct(word), state);
 }
 
+fn any_inline_word() -> u64 {
+    let word: u64 = kani::any();
+    let limit = (word >> LIMIT_SHIFT) & FIELD_MAX;
+    // `direct` writes the tag and a positive limit; every other field takes every value.
+    kani::assume(word >> TAG_SHIFT == 1 && limit != 0);
+    word
+}
+
 #[kani::proof]
 fn every_inline_word_decodes_to_the_state_it_encodes() {
-    let word: u64 = kani::any();
+    let word = any_inline_word();
     let used = word & FIELD_MAX;
     let limit = (word >> LIMIT_SHIFT) & FIELD_MAX;
     let waiting = (word >> WAITING_SHIFT) & WAITING_MAX;
-    // `direct` writes the tag and a positive limit; every other field takes every value.
-    kani::assume(word >> TAG_SHIFT == 1 && limit != 0);
     kani::cover!(word == u64::MAX, "the word with every field at its maximum");
     kani::cover!(
         used == 0 && limit == 1 && waiting == 0,
@@ -264,4 +270,160 @@ fn every_inline_word_decodes_to_the_state_it_encodes() {
     assert_eq!(state.limit.get(), limit);
     assert_eq!(u64::try_from(state.waiting).ok(), Some(waiting));
     assert_eq!(state.direct(), Some(word));
+}
+
+fn encoded_inline_state(expected: State) -> u64 {
+    expected
+        .direct()
+        .assured("these transitions keep the state inline")
+}
+
+#[kani::proof]
+fn an_inline_reservation_follows_the_budget_rule() {
+    let word = any_inline_word();
+    let state = State::from_direct(word);
+    let weight: NonZeroU64 = kani::any();
+    let admission = expected_admission(state, weight);
+    let waiting_for_turn = admission == Admission::Granted && state.waiting != 0;
+    let expected = if waiting_for_turn {
+        Admission::Waiting
+    } else {
+        admission
+    };
+
+    let limit = u128::from(state.limit.get());
+    let used = u128::from(state.used);
+    let requested = u128::from(weight.get());
+    kani::cover!(
+        expected == Admission::Granted
+            && limit == u128::from(FIELD_MAX)
+            && used + requested == limit,
+        "an exact fit at the largest inline limit"
+    );
+    kani::cover!(
+        expected == Admission::Waiting
+            && state.waiting == 0
+            && requested <= limit
+            && used <= limit
+            && used + requested == limit + 1,
+        "one byte beyond the remaining room"
+    );
+    kani::cover!(
+        waiting_for_turn,
+        "room exists but a queued request has priority"
+    );
+    kani::cover!(
+        admission == Admission::Waiting && state.waiting == 0 && used > limit,
+        "a shrink leaves more bytes charged than the inline limit"
+    );
+    kani::cover!(
+        matches!(expected, Admission::Oversized { .. })
+            && state.waiting != 0
+            && requested == limit + 1,
+        "an oversized request is refused even with queued requests"
+    );
+
+    let actual = State::direct_reserve(word, weight);
+    if expected == Admission::Granted {
+        let next = State {
+            used: state.used + weight.get(),
+            ..state
+        };
+        assert_eq!(actual, Ok(encoded_inline_state(next)));
+    } else {
+        assert_eq!(actual, Err(expected));
+    }
+}
+
+#[kani::proof]
+fn an_inline_head_grant_returns_a_held_charge_and_removes_one_waiter() {
+    let word = any_inline_word();
+    let state = State::from_direct(word);
+    let weight: NonZeroU64 = kani::any();
+    let returned_weight: u64 = kani::any();
+    kani::assume(state.waiting != 0 && returned_weight <= state.used);
+
+    let after_return = State {
+        used: state.used - returned_weight,
+        ..state
+    };
+    let admission = expected_admission(after_return, weight);
+    let granted = admission == Admission::Granted;
+    let takes_whole_limit = weight == state.limit;
+    kani::cover!(
+        granted && takes_whole_limit && returned_weight > 0 && state.limit.get() == FIELD_MAX,
+        "returning a charge lets the head take the entire largest inline limit"
+    );
+    kani::cover!(
+        granted && !takes_whole_limit && returned_weight == 0,
+        "the head fits alongside a charge with no return"
+    );
+    kani::cover!(
+        admission == Admission::Waiting && returned_weight > 0,
+        "the head still waits after a return"
+    );
+    kani::cover!(
+        matches!(admission, Admission::Oversized { .. }) && returned_weight > 0,
+        "the head is oversized even with a return"
+    );
+    kani::cover!(
+        admission == Admission::Waiting && returned_weight == 0 && state.used > state.limit.get(),
+        "the head waits after a shrink with no return"
+    );
+
+    let actual = State::direct_reserve_head(word, weight, returned_weight);
+    if granted {
+        let next = State {
+            used: after_return.used + weight.get(),
+            waiting: state.waiting - 1,
+            ..state
+        };
+        assert_eq!(
+            actual,
+            Some((encoded_inline_state(next), takes_whole_limit))
+        );
+    } else {
+        assert_eq!(
+            actual, None,
+            "an ungranted head goes to the state-based path"
+        );
+    }
+}
+
+#[kani::proof]
+fn an_inline_return_defers_only_when_requested_and_waiters_exist() {
+    let word = any_inline_word();
+    let state = State::from_direct(word);
+    let weight: NonZeroU64 = kani::any();
+    kani::assume(weight.get() <= state.used);
+    let defer: bool = kani::any();
+    let waiting = state.waiting != 0;
+    kani::cover!(
+        defer && !waiting && weight.get() == state.used,
+        "a return that can defer clears the whole charge with no waiters"
+    );
+    kani::cover!(
+        defer && waiting,
+        "a return leaves the charge for a queued request"
+    );
+    kani::cover!(
+        !defer && waiting && state.used > state.limit.get(),
+        "an immediate return sees waiters even above a shrunken limit"
+    );
+    kani::cover!(!defer && !waiting, "an immediate return with no waiters");
+
+    let actual = if defer {
+        State::direct_return_charge::<true>(word, weight)
+    } else {
+        State::direct_return_charge::<false>(word, weight)
+    };
+    if defer && waiting {
+        assert_eq!(actual, None);
+    } else {
+        let next = State {
+            used: state.used - weight.get(),
+            ..state
+        };
+        assert_eq!(actual, Some((encoded_inline_state(next), waiting)));
+    }
 }

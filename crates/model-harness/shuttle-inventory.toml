@@ -106,6 +106,7 @@ checks = [
   "confirmation_window::shuttle_tests::shuttle_answers_racing_a_full_window_settle_each_record_exactly_once",
   "confirmation_window::shuttle_tests::shuttle_driver_backpressure_settles_below_max_in_flight",
   "tls::replacement_ca::shuttle_tests::shuttle_connections_opening_at_once_never_share_the_trust_of_another_reading",
+  "client_stop::shuttle_tests::shuttle_client_receive_failure_wakes_its_observer_and_keeps_the_first_fault",
 ]
 name = "nervix-connector"
 
@@ -126,7 +127,8 @@ checks = [
   "topic::ingestor::driver::shuttle_tests::shuttle_a_cancelled_discard_preserves_acknowledgement_and_batch_order",
   "topic::ingestor::driver::shuttle_tests::shuttle_a_granted_subscription_on_a_kept_session_keeps_every_publish_around_its_answer",
   "topic::ingestor::driver::shuttle_tests::shuttle_a_refused_subscription_on_a_kept_session_is_reported_after_what_it_delivered",
-  "topic::ingestor::driver::shuttle_tests::shuttle_an_acknowledgement_stays_writable_during_qos_zero_overflow",
+  "topic::ingestor::driver::shuttle_tests::shuttle_an_acknowledgement_stays_writable_while_reads_are_paused",
+  "topic::ingestor::driver::shuttle_tests::shuttle_a_cancelled_demand_reuses_its_reply",
   "topic::ingestor::driver::shuttle_tests::shuttle_an_acknowledgement_returns_once_the_loop_wrote_every_acknowledgement_it_requested",
   "topic::ingestor::driver::shuttle_tests::shuttle_admitted_publishes_keep_order_while_the_first_acknowledgement_is_written",
   "topic::ingestor::driver::shuttle_tests::shuttle_an_acknowledgement_whose_connection_ends_fails_with_the_loss",
@@ -163,6 +165,8 @@ name = "nervix-connector-rabbitmq"
 [[package]]
 checks = [
   "application::client_producers::link::shuttle_tests::shuttle_the_link_opening_precedes_a_heartbeat_racing_receiver_close",
+  "application::session::producers::shuttle_tests::shuttle_a_credit_waiting_for_room_racing_its_producers_release_hands_its_pump_one_outcome",
+  "application::session::producers::shuttle_tests::shuttle_a_credit_whose_pump_stops_returns_its_memory_whichever_comes_first",
   "application::listener_input::shuttle_checks::shuttle_read_allocation_racing_input_cancellation_returns_its_entire_charge",
   "application::observation::inspection_pages::tests::shuttle_checks::shuttle_a_census_read_and_a_state_read_holder_that_needs_bulk_both_end",
   "application::licensing::request_turn::shuttle_tests::shuttle_a_release_holding_the_turn_always_gives_it_back_to_a_waiting_operator",
@@ -198,8 +202,6 @@ checks = [
   "runtime::inferencer::stateful::tests::shuttle_initial_tensor_bytes_follow_competing_branches",
   "runtime::branch_lifecycle_state::shuttle_tests::shuttle_an_announced_branch_racing_the_replica_round_is_never_missed",
   "runtime::branch_lifecycle_state::shuttle_tests::shuttle_announcements_of_one_branch_keep_the_newest_pending",
-  "runtime::client_emitter::shuttle_tests::shuttle_a_reservation_waiting_for_a_full_budget_takes_the_bytes_a_release_returns",
-  "runtime::client_emitter::shuttle_tests::shuttle_competing_consumer_grants_never_exceed_the_node_budget",
   "runtime::client_emitter::shuttle_tests::shuttle_consumer_loss_and_ack_race_release_one_retained_delivery",
   "runtime::client_emitter::shuttle_tests::shuttle_publish_cancellation_and_ack_race_release_one_reservation",
   "runtime::client_ingestor::shuttle_tests::shuttle_a_batch_racing_a_quiesce_is_either_counted_by_its_drain_or_refused_undispatched",
@@ -208,7 +210,6 @@ checks = [
   "runtime::client_ingestor::shuttle_tests::shuttle_a_detach_racing_a_clearance_admits_only_a_cleared_batch_and_returns_its_slot",
   "runtime::client_ingestor::shuttle_tests::shuttle_an_end_racing_clearances_reports_a_batch_not_admitted_exactly_when_the_worker_never_took_it",
   "runtime::client_ingestor::shuttle_tests::shuttle_an_ending_endpoint_answers_every_batch_once_and_ends_its_producer_last",
-  "runtime::client_ingestor::shuttle_tests::shuttle_racing_reservations_never_exceed_the_node_budget_and_return_every_byte",
   "runtime::domain_clock::shuttle_lifecycle_tests::a_clock_bound_to_a_replaced_generation_is_refused_by_revalidation",
   "runtime::domain_clock::shuttle_lifecycle_tests::a_logical_waiter_wakes_when_a_replacement_mapping_reaches_its_deadline",
   "runtime::domain_clock::shuttle_lifecycle_tests::a_logical_waiter_wakes_when_its_domain_is_removed",

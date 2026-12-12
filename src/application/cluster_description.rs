@@ -105,11 +105,6 @@ impl LocalExecutionDescription<'_> {
                 memory.capacity_bytes
             ));
         }
-        lines.push(format!(
-            "  client byte credit: producer={} consumer={}",
-            runtime.client_endpoint_capacities().0,
-            runtime.client_endpoint_capacities().1
-        ));
         let limits = runtime.executor().limits();
         lines.push(format!(
             "  execution operation limits: relay_encoded={} relay_decoded={} relay_scratch={} \
@@ -620,7 +615,7 @@ fn engine_capability_line(values: nervix_models::EngineCapabilities) -> String {
 
 fn connector_host_capability_line(values: nervix_models::ConnectorHostCapabilities) -> String {
     format!(
-        "{}={} {}={} {}={} {}={} {}={} {}={} {}={}",
+        "{}={} {}={} {}={} {}={} {}={} {}={}",
         nervix_connector::ConnectorRetryMultiplier::NAME,
         values.retry_multiplier,
         nervix_connector::ConnectorRetryJitterPercent::NAME,
@@ -633,8 +628,6 @@ fn connector_host_capability_line(values: nervix_models::ConnectorHostCapabiliti
         values.syslog_intake_queue_capacity,
         nervix_connector_syslog::SyslogReadChunkBytes::NAME,
         values.syslog_read_chunk_bytes,
-        nervix_connector_mqtt::MqttReadAheadHeadroom::NAME,
-        values.mqtt_read_ahead_headroom,
     )
 }
 
@@ -968,11 +961,6 @@ mod tests {
             membership_line(&configured),
             "  membership: gossip-receive-queue-capacity=512 gossip-tombstone-grace-period=1m 30s"
         );
-        configured
-            .capabilities
-            .connector_host
-            .mqtt_read_ahead_headroom = std::num::NonZeroU64::new(32).expect("positive");
-        assert!(capability_line(&configured).contains(" mqtt-read-ahead-headroom=32 "));
         let effective = first
             .capabilities
             .receive

@@ -35,6 +35,7 @@ Feature: NATS TLS resource mounts
         MOUNT nats_tls_identity VERSION 1
         CONFIG {
           'addr' = '{{nats_tls_addr}}',
+          'max_message_size' = 1048576,
           'tls_ca_file' = '{{nats_tls_identity}}/ca.pem'
         };
         CREATE NATS SUBJECT INGESTOR nats_notifications
