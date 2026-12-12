@@ -59,8 +59,8 @@ Feature: Declared public listener bounds
       | 3            | length  |
 
   Scenario Outline: A half-open gRPC session is reaped by transport keepalive on <cluster_size> nodes
-    Given node-1 starts with grpc-keepalive-interval = 500ms
-    And node-1 starts with grpc-keepalive-timeout = 2s
+    Given node-1 starts with client-session-grpc-server-keepalive-ping-interval = 500ms
+    And node-1 starts with client-session-grpc-server-keepalive-ping-timeout = 2s
     And a <cluster_size> node nervix cluster is started
     Then node "node-1" releases a gRPC session whose peer stops reading within "30s"
 
@@ -273,7 +273,7 @@ Feature: Declared public listener bounds
   # their connections through the hold.
   Scenario Outline: An HTTP request buffered past the idle deadline is answered when its ingestor resumes on <cluster_size> nodes
     Given <intake_node> starts with listener-idle-timeout = 5s
-    And <intake_node> starts with grpc-keepalive-interval = 500ms
+    And <intake_node> starts with client-session-grpc-server-keepalive-ping-interval = 500ms
     And entity gate deadline is configured as "60s"
     And a <cluster_size> node nervix cluster is started
     And the active domain is "{{domain}}"
@@ -376,11 +376,11 @@ Feature: Declared public listener bounds
     Then a gRPC client of node "node-1" may send <granted> bytes ahead on a new stream
 
     Examples:
-      | cluster_size | window     | setting                      | declared | granted |
-      | 1            | stream     | grpc-stream-window-bytes     | 96KiB    | 98304   |
-      | 3            | stream     | grpc-stream-window-bytes     | 96KiB    | 98304   |
-      | 1            | connection | grpc-connection-window-bytes | 160KiB   | 163840  |
-      | 3            | connection | grpc-connection-window-bytes | 160KiB   | 163840  |
+      | cluster_size | window     | setting                                                    | declared | granted |
+      | 1            | stream     | client-session-grpc-server-stream-receive-window-bytes     | 96KiB    | 98304   |
+      | 3            | stream     | client-session-grpc-server-stream-receive-window-bytes     | 96KiB    | 98304   |
+      | 1            | connection | client-session-grpc-server-connection-receive-window-bytes | 160KiB   | 163840  |
+      | 3            | connection | client-session-grpc-server-connection-receive-window-bytes | 160KiB   | 163840  |
 
   Scenario Outline: A stalled gRPC TLS handshake ends at its declared deadline on <cluster_size> nodes
     Given client grpc transport is configured with mode "https"
@@ -402,13 +402,13 @@ Feature: Declared public listener bounds
     And node-1 starts with http-body-copy-bytes = 32KiB
     And node-1 starts with http-refusal-drain-timeout = 750ms
     And node-1 starts with websocket-write-buffer-bytes = 64KiB
-    And node-1 starts with grpc-concurrency = 7
-    And node-1 starts with grpc-max-streams = 9
-    And node-1 starts with grpc-stream-window-bytes = 2MiB
-    And node-1 starts with grpc-connection-window-bytes = 4MiB
-    And node-1 starts with grpc-send-buffer-bytes = 256KiB
-    And node-1 starts with grpc-max-pending-reset-streams = 30
-    And node-1 starts with grpc-max-error-reset-streams = 512
+    And node-1 starts with client-session-grpc-server-max-handlers-per-connection = 7
+    And node-1 starts with client-session-grpc-server-max-streams-per-connection = 9
+    And node-1 starts with client-session-grpc-server-stream-receive-window-bytes = 2MiB
+    And node-1 starts with client-session-grpc-server-connection-receive-window-bytes = 4MiB
+    And node-1 starts with client-session-grpc-server-stream-send-buffer-bytes = 256KiB
+    And node-1 starts with client-session-grpc-server-max-pending-reset-streams = 30
+    And node-1 starts with client-session-grpc-server-max-error-reset-streams = 512
     And a <cluster_size> node nervix cluster is started
     Then node "node-<cluster_size>" eventually describes committed capabilities for node "node-1"
     When these Plexus commands are executed through the client on node "node-<cluster_size>"

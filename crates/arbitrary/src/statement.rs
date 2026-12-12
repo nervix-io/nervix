@@ -615,10 +615,7 @@ impl Arbitrary<'_> {
                 })
             }
             StatementVariant::AlterParametrizer => {
-                let operations =
-                    self.operations(|arbitrary| AlterParametrizerOperation::SetPartitions {
-                        partitions: arbitrary.parametrizer_partitions(),
-                    });
+                let operations = self.operations(Self::alter_parametrizer_operation);
                 Statement::AlterParametrizer(AlterParametrizer {
                     parametrizer: self.name(),
                     operations,
@@ -1338,6 +1335,19 @@ impl Arbitrary<'_> {
                 field: self.name(),
                 optional: self.entropy.flag(),
             },
+        }
+    }
+
+    /// A change of a parametrizer's partition count or of its maximum, each as likely.
+    fn alter_parametrizer_operation(&mut self) -> AlterParametrizerOperation {
+        if self.entropy.flag() {
+            AlterParametrizerOperation::SetPartitions {
+                partitions: self.parametrizer_partitions(),
+            }
+        } else {
+            AlterParametrizerOperation::SetMaxBranches {
+                max_branches: self.positive_u64(),
+            }
         }
     }
 

@@ -209,7 +209,9 @@ ownership move in the report: a move of one partition of a partitioned relay nam
 rendered as `unit=partition:<p>` after its node, while a node with one unit names no unit. The
 transaction report folds those identities to their logical node when attributing ownership and its
 affected subgraph, so moving one partition gates its relay. A schedule rebuild can raise a narrower
-model change to `DOMAIN_PAUSE`. `ALTER PARAMETRIZER ... SET PARTITIONS` is a `ParametrizerPartitions` change,
+model change to `DOMAIN_PAUSE`. `ALTER PARAMETRIZER ... SET MAX BRANCHES` is a `ParametrizerLifecycle`
+change, as a changed `TTL` is, and pauses the domain while its execution is rebuilt around the new
+shares. `ALTER PARAMETRIZER ... SET PARTITIONS` is a `ParametrizerPartitions` change,
 which pauses only the entities its parametrizer reaches: the schedule's next partition epoch
 replaces the parametrizer's relays, the processors and generators it divides into partitions and
 every producer into and consumer of those relays in an `ENTITY_PAUSE` swap, and a stopped domain

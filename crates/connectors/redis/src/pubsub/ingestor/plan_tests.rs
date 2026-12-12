@@ -148,7 +148,7 @@ struct Declaration {
     tls_ca_file: Option<Text>,
     connect_timeout_ms: Option<NonZeroU32>,
     idle_timeout_ms: NonZeroU32,
-    subscription_buffer_messages: NonZeroU32,
+    max_message_size: NonZeroU32,
     pool_idle_timeout_ms: Option<NonZeroU32>,
     pool_max_lifetime_ms: Option<NonZeroU32>,
     target: Target,
@@ -190,10 +190,7 @@ impl Declaration {
         let mut entries = vec![
             entry("addr", &self.addr()),
             entry("idle_timeout_ms", &self.idle_timeout_ms.to_string()),
-            entry(
-                "subscription_buffer_messages",
-                &self.subscription_buffer_messages.to_string(),
-            ),
+            entry("max_message_size", &self.max_message_size.to_string()),
         ];
         if let Some(file) = &self.tls_ca_file {
             entries.push(entry("tls_ca_file", &file.drawn(&TEXT)));
@@ -269,8 +266,8 @@ impl Declaration {
             milliseconds(Some(self.idle_timeout_ms), Duration::ZERO)
         );
         assert_eq!(
-            bounds.buffer_messages.to_string(),
-            self.subscription_buffer_messages.to_string()
+            bounds.max_message_size.to_string(),
+            self.max_message_size.to_string()
         );
 
         let lifetimes =

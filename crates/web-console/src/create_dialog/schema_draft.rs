@@ -532,6 +532,13 @@ impl ParametrizerDraft {
             .trim()
             .parse::<NonZeroU64>()
             .map_err(|cause| Report::new(cause).change_context(SchemaDraftError::MaxBranches))?;
+        // The partitions divide the parametrizer's maximum into their shares, and every partition
+        // needs room for one branch, as registry validation also requires.
+        if max_branches.get() < u64::from(partitions.get()) {
+            return Err(Report::new(SchemaDraftError::MaxBranchesBelowPartitions {
+                partitions,
+            }));
+        }
         Ok(CreateParametrizer {
             labels: Default::default(),
             name,
@@ -573,6 +580,8 @@ pub(super) enum SchemaDraftError {
     Partitions,
     #[error("Maximum branches must be a positive integer")]
     MaxBranches,
+    #[error("Maximum branches must be at least the partition count, {partitions}")]
+    MaxBranchesBelowPartitions { partitions: NonZeroU16 },
 }
 
 #[cfg(test)]
@@ -827,6 +836,40 @@ mod tests {
             draft_error(parametrizer.build()),
             SchemaDraftError::MaxBranches
         );
+    }
+
+    #[test]
+    fn a_maximum_below_the_partition_count_is_refused_and_one_per_partition_is_kept() {
+        let schema = SchemaName::parse("branch_key").assured("the test name is valid");
+        let mut parametrizer = ParametrizerDraft {
+            name: "by_key".to_string(),
+            schema: Some(SelectedReference::chosen(schema)),
+            ttl: "5m".to_string(),
+            partitions: "4".to_string(),
+            max_branches: "3".to_string(),
+            ..ParametrizerDraft::default()
+        };
+        let error = draft_error(parametrizer.build());
+        assert_eq!(
+            error,
+            SchemaDraftError::MaxBranchesBelowPartitions {
+                partitions: std::num::NonZeroU16::new(4).assured("positive test count"),
+            }
+        );
+        assert_eq!(
+            error.to_string(),
+            "Maximum branches must be at least the partition count, 4"
+        );
+
+        parametrizer.max_branches = "4".to_string();
+        let model = parametrizer
+            .build()
+            .assured("every partition has room for one branch");
+        assert_eq!(
+            model.max_branches,
+            NonZeroU64::new(4).assured("positive test maximum")
+        );
+        assert_canonical_round_trip(Model::Parametrizer(model), false);
     }
 
     #[test]
