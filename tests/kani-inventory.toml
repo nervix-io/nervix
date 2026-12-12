@@ -235,6 +235,42 @@ timeout_seconds = 45
 witnesses = 3
 
 [[proof]]
+assumptions = "a word with the inline tag and a positive limit, with one sequential decision"
+bound = "all inline words and all positive u64 weights"
+harness = "budget::kani_proofs::an_inline_reservation_follows_the_budget_rule"
+id = "relay-inline-reservation"
+invariant = "the inline reservation refuses oversized requests, waits when a queued request has priority or the weight does not fit, and otherwise returns the encoding of the same state with exactly that weight added"
+package = "nervix-relay-channel"
+solver = "cadical"
+source = "crates/relay-channel/src/budget/kani_proofs.rs"
+timeout_seconds = 45
+witnesses = 5
+
+[[proof]]
+assumptions = "a word with the inline tag, a positive limit and at least one waiter, with any returned charge still held"
+bound = "all such inline words, all positive u64 weights, and returned charges from zero through all charged bytes"
+harness = "budget::kani_proofs::an_inline_head_grant_returns_a_held_charge_and_removes_one_waiter"
+id = "relay-inline-head-grant"
+invariant = "after applying any returned charge, the inline decision grants exactly when the head fits. It encodes the new charge and one fewer waiter and reports whether the head takes the whole limit"
+package = "nervix-relay-channel"
+solver = "cadical"
+source = "crates/relay-channel/src/budget/kani_proofs.rs"
+timeout_seconds = 45
+witnesses = 5
+
+[[proof]]
+assumptions = "a word with the inline tag and a positive limit, and a positive returned charge still held by the budget"
+bound = "all such inline words, all positive returned charges up to the used count, and both deferral modes"
+harness = "budget::kani_proofs::an_inline_return_defers_only_when_requested_and_waiters_exist"
+id = "relay-inline-return-charge"
+invariant = "the inline decision defers the whole return only when requested and a waiter exists. Otherwise it returns the exact encoding after subtracting the charge and reports whether waiters exist"
+package = "nervix-relay-channel"
+solver = "cadical"
+source = "crates/relay-channel/src/budget/kani_proofs.rs"
+timeout_seconds = 45
+witnesses = 4
+
+[[proof]]
 assumptions = "a slot key whose generation has not passed the last one a slot reaches"
 bound = "all u32 slot indices and every generation from 0 to 2^31 - 1"
 harness = "budget::slots::kani_proofs::every_key_round_trips_and_retires_at_its_last_generation"

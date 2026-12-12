@@ -334,14 +334,16 @@ fn subject_ingestion_declares_the_drivers_read_ahead_and_unkeyed_waits() {
     assert_eq!(
         buffers,
         vec![
-            BufferBound::Unbounded,
+            BufferBound::Bounded {
+                capacity: BufferCapacity::Setting(NATS_MAX_MESSAGE_SIZE_KEY),
+                overflow: BufferOverflow::CloseSession,
+            },
             BufferBound::Bounded {
                 capacity: BufferCapacity::Driver("65,536 messages"),
                 overflow: BufferOverflow::DropUncounted,
             },
         ]
     );
-    assert!(ingest.bounds.buffers[0].holds.contains("max_payload"));
     let waits: Vec<WaitBound> = ingest.bounds.waits.iter().map(|wait| wait.bound).collect();
     assert_eq!(
         waits,
@@ -360,9 +362,16 @@ fn subject_ingestion_declares_the_drivers_read_ahead_and_unkeyed_waits() {
 fn subject_emission_bounds_a_core_write_by_its_client_timeout() {
     let emit = EmitterEntityKind::Nats(NatsEmitterEntity::Subject).capabilities();
 
-    assert_eq!(emit.bounds.buffers.len(), 1);
+    assert_eq!(emit.bounds.buffers.len(), 2);
     assert_eq!(
         emit.bounds.buffers[0].bound,
+        BufferBound::Bounded {
+            capacity: BufferCapacity::Setting(NATS_MAX_MESSAGE_SIZE_KEY),
+            overflow: BufferOverflow::CloseSession,
+        }
+    );
+    assert_eq!(
+        emit.bounds.buffers[1].bound,
         BufferBound::Bounded {
             capacity: BufferCapacity::Driver("2048 commands"),
             overflow: BufferOverflow::Backpressure,
@@ -390,9 +399,16 @@ fn subject_emission_bounds_a_core_write_by_its_client_timeout() {
 #[test]
 fn stream_emission_bounds_pub_ack_answers_by_its_window() {
     let emit = EmitterEntityKind::Nats(NatsEmitterEntity::Stream).capabilities();
-    assert_eq!(emit.bounds.buffers.len(), 2);
+    assert_eq!(emit.bounds.buffers.len(), 3);
     assert_eq!(
-        emit.bounds.buffers[1].bound,
+        emit.bounds.buffers[0].bound,
+        BufferBound::Bounded {
+            capacity: BufferCapacity::Setting(NATS_MAX_MESSAGE_SIZE_KEY),
+            overflow: BufferOverflow::CloseSession,
+        }
+    );
+    assert_eq!(
+        emit.bounds.buffers[2].bound,
         BufferBound::Bounded {
             capacity: BufferCapacity::Setting("ACK PARALLEL MAX, 1 under ACK SEQUENTIAL"),
             overflow: BufferOverflow::Backpressure,
@@ -423,6 +439,7 @@ fn client_declaration_keeps_the_address_at_the_driver_boundary() {
         vec![
             "addr",
             "credentials_file",
+            NATS_MAX_MESSAGE_SIZE_KEY,
             NATS_MAX_PULL_BYTES_KEY,
             "nkey_seed",
             "timeout_ms",
@@ -446,6 +463,11 @@ fn client_declaration_keeps_the_address_at_the_driver_boundary() {
         .assured("the NATS client declares its server address");
     assert_eq!(address.presence, ClientConfigPresence::Required);
     assert_eq!(address.value, ClientConfigValue::DriverAddress);
+    let receive_size = config
+        .key(NATS_MAX_MESSAGE_SIZE_KEY)
+        .assured("every NATS client declares a receive size");
+    assert_eq!(receive_size.presence, ClientConfigPresence::Required);
+    assert_eq!(receive_size.value, ClientConfigValue::PositiveInteger);
     let pull_bytes = config
         .key(NATS_MAX_PULL_BYTES_KEY)
         .assured("a NATS STREAM ingestor requires a pull byte limit");
@@ -505,10 +527,14 @@ fn client_declaration_keeps_the_address_at_the_driver_boundary() {
 fn client_schema_accepts_the_current_connection_settings() {
     let schema = CreateClientNats::<u64>::DECLARATION.config;
     schema
-        .validate(&[config_entry("addr", "nats://reader:secret@127.0.0.1:4222")])
+        .validate(&[
+            config_entry("max_message_size", "1048576"),
+            config_entry("addr", "nats://reader:secret@127.0.0.1:4222"),
+        ])
         .assured("URL userinfo stays with the driver, which authenticates with it");
     schema
         .validate(&[
+            config_entry("max_message_size", "1048576"),
             config_entry("addr", "tls://nats.example.com:4222"),
             config_entry("timeout_ms", "2500"),
             config_entry("tls_ca_file", "trust.pem"),
@@ -528,6 +554,7 @@ fn authentication_inspection_preserves_complete_configuration_and_masks_the_secr
 ) {
     let schema = CreateClientNats::<u64>::DECLARATION.config;
     let entries = [
+        config_entry("max_message_size", "1048576"),
         config_entry("addr", "nats://127.0.0.1:4222"),
         config_entry(key, value),
     ];
@@ -538,16 +565,18 @@ fn authentication_inspection_preserves_complete_configuration_and_masks_the_secr
         schema.inspection_entries(&entries),
         [
             entries[0].clone(),
+            entries[1].clone(),
             config_entry(key, crate::CLIENT_CONFIG_REDACTION),
         ]
     );
-    assert_eq!(entries[1].value, value);
+    assert_eq!(entries[2].value, value);
 }
 
 #[rstest]
 #[case::zero_timeout("timeout_ms", "0")]
 #[case::fractional_timeout("timeout_ms", "1.5s")]
 #[case::empty_address("addr", "")]
+#[case::zero_receive_size("max_message_size", "0")]
 fn client_schema_refuses_values_outside_their_declared_type(
     #[case] key: &str,
     #[case] value: &str,
@@ -555,6 +584,9 @@ fn client_schema_refuses_values_outside_their_declared_type(
     let mut entries = vec![config_entry(key, value)];
     if key != "addr" {
         entries.push(config_entry("addr", "nats://127.0.0.1:4222"));
+    }
+    if key != NATS_MAX_MESSAGE_SIZE_KEY {
+        entries.push(config_entry(NATS_MAX_MESSAGE_SIZE_KEY, "1048576"));
     }
     let refusal = CreateClientNats::<u64>::DECLARATION
         .config
@@ -579,6 +611,7 @@ fn client_schema_refuses_a_missing_address_and_an_undeclared_key() {
 
     let undeclared = schema
         .validate(&[
+            config_entry("max_message_size", "1048576"),
             config_entry("addr", "nats://127.0.0.1:4222"),
             config_entry("adrr", "nats://127.0.0.1:4222"),
         ])
@@ -600,7 +633,11 @@ fn client_schema_requires_both_halves_of_a_tls_identity() {
         ("tls_key_file", "tls_cert_file"),
     ] {
         let refusal = schema
-            .validate(&[address.clone(), config_entry(present, "identity.pem")])
+            .validate(&[
+                address.clone(),
+                config_entry(NATS_MAX_MESSAGE_SIZE_KEY, "1048576"),
+                config_entry(present, "identity.pem"),
+            ])
             .expect_err("one half of a TLS client identity cannot authenticate a NATS client");
         assert_eq!(
             refusal.current_context(),
@@ -881,7 +918,10 @@ fn stream_ingestion_declares_the_pull_window_and_release_waits() {
     assert_eq!(
         buffers,
         vec![
-            BufferBound::Unbounded,
+            BufferBound::Bounded {
+                capacity: BufferCapacity::Setting(NATS_MAX_MESSAGE_SIZE_KEY),
+                overflow: BufferOverflow::CloseSession,
+            },
             BufferBound::Bounded {
                 capacity: BufferCapacity::Setting(NATS_MAX_PULL_BYTES_KEY),
                 overflow: BufferOverflow::Backpressure,

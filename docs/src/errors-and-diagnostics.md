@@ -51,9 +51,9 @@ Public command projections render the invalid key and client identity without dr
 including through transaction planning and commit wrappers. Resource resolution, file inspection,
 execution admission and cancellation have distinct contexts. Admission failure never claims that a
 key failed validation. Rendered WebSockets and Prometheus values retain their owning configuration
-errors; the public projection uses their value-free key contexts. Redis's capacity refusal keeps
-the ingestor's typed range error beneath `OfflineClientConfigError` for
-`subscription_buffer_messages`. See [Connector Contract](connector-contract.md) for the offline boundary.
+errors; the public projection uses their value-free key contexts. Redis's message size refusal
+keeps the ingestor's typed range error beneath `OfflineClientConfigError` for `max_message_size`.
+See [Connector Contract](connector-contract.md) for the offline boundary.
 
 Kafka's offline check retains `rdkafka::error::KafkaError` beneath `OfflineClientConfigError`.
 A native property with an invalid value and an unknown native property both project as
@@ -1273,11 +1273,15 @@ name check or failed Redis protocol setup is a connection failure, or a misconfi
 refused the login, the database selection or the `PING`: none rejects an input message or changes Redis Pub/Sub's server-acceptance
 boundary for `PUBLISH`.
 
-A Redis ingestor client must declare `subscription_buffer_messages` and `idle_timeout_ms`.
-A missing key is `RedisPubSubIngestorError::MissingConfiguration`, naming only that key; a capacity
-outside the bounded channel's range is `InvalidBufferCapacity`, and an invalid idle deadline keeps
-`ClientConfigError::InvalidDeadline` beneath `InvalidIdleTimeout`. These are ingestor configuration
-failures beneath `IngestorError::Open`, before a subscription is established, not record rejections.
+A Redis ingestor client must declare `max_message_size` and `idle_timeout_ms`.
+A missing key is `RedisPubSubIngestorError::MissingConfiguration`, naming only that key; a message
+size that is not a positive whole number one allocation can hold is `InvalidMaxMessageSize`, and an
+invalid idle deadline keeps `ClientConfigError::InvalidDeadline` beneath `InvalidIdleTimeout`. These
+are ingestor configuration failures beneath `IngestorError::Open`, before a subscription is
+established, not record rejections. A message above `max_message_size` is no error: the ingestor
+counts it in `nervix_ingestor_oversized_payloads_total` and reads on. A reply above it while the
+subscription is being set up, such as a `HELLO` answer, is `OversizedReply`, naming the command and
+the size, a transient failure of that connection.
 
 A Redis client's command-pool lifetimes, `pool_idle_timeout_ms` and `pool_max_lifetime_ms`, are
 refused at `CREATE CLIENT` unless they are positive, schedulable whole milliseconds. The pool reads
@@ -1401,10 +1405,8 @@ those beneath `IngestorError`, so `DESCRIBE INGESTOR` shows the deepest cause: t
 error or the driver's description. The task that drives an ingestor's connection hands the lost
 connection to the ingestor's next read, or to an acknowledgement that finds the connection ended,
 which keeps it beneath `MqttTopicIngestorError::Acknowledge`; a task that fails without a report keeps its
-`JoinError` beneath `MqttTopicIngestorError::Driver`. An acknowledgement that meets the task holding a
-publish for room in a full read-ahead fails as `MqttTopicIngestorError::ReadAheadFull`, naming the
-read-ahead's capacity, because nothing would write it before the host reads again, and one whose
-connection wrote nothing for a keep-alive interval fails as
+`JoinError` beneath `MqttTopicIngestorError::Driver`. An acknowledgement whose connection wrote
+nothing for one keep-alive interval fails as
 `MqttTopicIngestorError::AcknowledgementDeadline`, naming the keep-alive. The same causes apply when an
 ingestor read acknowledges an oversized publish: they remain beneath `IngestorError::Read`, and the
 ingestor drops the connection. A successfully acknowledged oversized publish is an ordinary
@@ -2093,6 +2095,16 @@ retain their typed causes. The reporting boundary renders that chain once. A qua
 moves its exact hard group; an unqualified member selects all its declared units. See
 [Control Plane](./control-plane.md) for activation and [Typed States And Validation
 Boundaries](./typed-states.md) for required state.
+
+A parametrizer whose `MAX BRANCHES` is smaller than its declared partition count, direct or
+grouped inherited, is refused before anything is committed with
+`RegistryError::BranchMaximumBelowPartitions`, which names the domain, the parametrizer and both
+numbers, such as `parametrizer 'by_tenant' in domain 'payments' declares MAX BRANCHES 3 for 4
+partitions; every partition needs room for at least one branch`. `CREATE PARAMETRIZER`,
+`ALTER PARAMETRIZER ... SET PARTITIONS` and `ALTER PARAMETRIZER ... SET MAX BRANCHES` meet it alike,
+since registry validation reads the declaration they leave. An automatic inherited count is
+observed after the commit and is never refused; see
+[Inherited Partitions](./partitioning.md#the-branch-maximum-of-an-observed-count).
 
 `ALTER PARAMETRIZER <parametrizer> SET PARTITIONS <n>` to a count other than the current one, while the
 parametrizer's previous partition count still has keys to move, is refused before anything is

@@ -36,7 +36,7 @@ Feature: Emitter batching configuration
         'addr' = 'mqtt://127.0.0.1:1883',
         'client_id' = 'emitter-batching-{{test_id}}'
       };
-      CREATE NATS CLIENT nats_main CONFIG { 'addr' = 'nats://127.0.0.1:4222' };
+      CREATE NATS CLIENT nats_main CONFIG { 'addr' = 'nats://127.0.0.1:4222', 'max_message_size' = 1048576 };
       CREATE ZEROMQ CLIENT zeromq_main CONFIG {
         'addr' = 'tcp://127.0.0.1:63002',
         'bind' = 'false',

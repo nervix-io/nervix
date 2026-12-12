@@ -40,19 +40,44 @@ pub const NODE_TAGS_OPTION: &str = "node-tags";
 #[derive(clap::Args, Debug, Clone, PartialEq)]
 #[command(next_help_heading = "Identity, addresses and paths")]
 pub struct NodeArgs {
-    #[arg(long, env = "NERVIX_ADDR", default_value = "127.0.0.1:47391")]
+    #[arg(
+        long = "client-session-grpc-server-http-listen-addr",
+        env = "NERVIX_CLIENT_SESSION_GRPC_SERVER_HTTP_LISTEN_ADDR",
+        default_value = "127.0.0.1:47391",
+        help = "Plaintext HTTP/2 listen address for native client sessions"
+    )]
     pub addr: String,
-    #[arg(long, env = "NERVIX_GRPC_MODE", value_enum, default_value_t)]
+    #[arg(
+        long = "client-session-grpc-server-transport-mode",
+        env = "NERVIX_CLIENT_SESSION_GRPC_SERVER_TRANSPORT_MODE",
+        value_enum,
+        default_value_t,
+        help = "Transport used by the native client-session gRPC server"
+    )]
     pub grpc_mode: InternalTransportMode,
-    #[arg(long, env = "NERVIX_GRPC_HTTPS_LISTEN_ADDR")]
+    #[arg(
+        long = "client-session-grpc-server-https-listen-addr",
+        env = "NERVIX_CLIENT_SESSION_GRPC_SERVER_HTTPS_LISTEN_ADDR",
+        help = "HTTPS listen address for native client sessions"
+    )]
     pub grpc_https_listen_addr: Option<String>,
-    #[arg(long, env = "NERVIX_GRPC_HTTPS_ADVERTISE_ADDR")]
+    #[arg(
+        long = "client-session-grpc-server-https-advertise-addr",
+        env = "NERVIX_CLIENT_SESSION_GRPC_SERVER_HTTPS_ADVERTISE_ADDR",
+        help = "HTTPS address advertised to native session clients"
+    )]
     pub grpc_https_advertise_addr: Option<String>,
     /// PEM certificate chain presented to native session clients in HTTPS mode; loaded at startup.
-    #[arg(long, env = "NERVIX_GRPC_TLS_CERT")]
+    #[arg(
+        long = "client-session-grpc-server-tls-cert",
+        env = "NERVIX_CLIENT_SESSION_GRPC_SERVER_TLS_CERT"
+    )]
     pub grpc_tls_cert: Option<PathBuf>,
     /// Matching PEM private key for the native session certificate; loaded at startup.
-    #[arg(long, env = "NERVIX_GRPC_TLS_KEY")]
+    #[arg(
+        long = "client-session-grpc-server-tls-key",
+        env = "NERVIX_CLIENT_SESSION_GRPC_SERVER_TLS_KEY"
+    )]
     pub grpc_tls_key: Option<PathBuf>,
     #[arg(long, env = "NERVIX_HTTP_LISTEN_ADDR", default_value = "0.0.0.0:8080")]
     pub http_listen_addr: String,
@@ -101,7 +126,11 @@ pub struct NodeArgs {
                 text without a comma; at most 64 tags, each key once"
     )]
     pub node_tags: Vec<String>,
-    #[arg(long, env = "NERVIX_GRPC_ADVERTISE_ADDR")]
+    #[arg(
+        long = "client-session-grpc-server-http-advertise-addr",
+        env = "NERVIX_CLIENT_SESSION_GRPC_SERVER_HTTP_ADVERTISE_ADDR",
+        help = "Plaintext HTTP/2 address advertised to native session clients"
+    )]
     pub grpc_advertise_addr: Option<String>,
     #[arg(long, env = "NERVIX_INTERCONNECT_LISTEN_ADDR")]
     pub interconnect_listen_addr: Option<String>,

@@ -2,15 +2,9 @@
 //! under Shuttle.
 //!
 //! Layer: test harness.
-//! - **Owns.** The invariants a connection holds at any interleaving of a broker task's deliveries,
-//!   the connection's end and the ingestor's acknowledgement: an acknowledgement returns only once
-//!   the event loop wrote every acknowledgement it requested, it never waits on a driver that
-//!   stopped polling and fails only when the driver cannot poll before the ingestor reads again, and
-//!   admitted publishes retain packet order, and a discarded publish's acknowledgement and size
-//!   outcome survive cancellation exactly once without losing its ordinary neighbours; and, on a
-//!   kept session whose SUBSCRIBE waits for its answer, the wait for that answer ends at the grant
-//!   or the refusal with every publish the session delivered around it still read exactly once, in
-//!   order, and a refusal reported only after the publishes delivered before it.
+//! - **Owns.** Read interest and cancellation, packet order, acknowledgement writes during a
+//!   pause or a connection ending, compact discard progress, and subscriptions whose answers
+//!   follow publishes on the broker stream.
 //! - **Depends on.** The connection and its driver, a fake event loop that writes the
 //!   acknowledgements the ingestor requested ahead of what it reads, as the client's does, and the
 //!   model harness's Shuttle runner.
@@ -22,8 +16,11 @@
 )]
 
 use std::{
+    future::{Future, poll_fn},
     io,
-    num::{NonZeroU16, NonZeroU32, NonZeroUsize},
+    num::{NonZeroU32, NonZeroUsize},
+    pin::pin,
+    task::Poll,
     time::Duration,
 };
 
@@ -38,11 +35,13 @@ use nervix_primitives::{
     task::JoinHandle,
 };
 use rumqttc::{
-    ClientError, ConnectionError, Event, Incoming, ManualAck, Outgoing, PubAck, Publish, QoS,
-    Request, SubAck, SubscribeReasonCode,
+    AckMode, ClientError, ConnectionError, Event, Incoming, ManualAck, Outgoing, PubAck, Publish,
+    PublishPoll, QoS, Request, SubAck, SubscribeReasonCode,
 };
 
-use super::{AcknowledgementRequests, ConnectionEvents, MqttConnection, SubscriptionGrant};
+use super::{
+    AcknowledgementRequests, ConnectionEvents, DriverActivity, MqttConnection, SubscriptionGrant,
+};
 
 /// The largest complete publish a client that leaves `max_packet_size` out admits, below the checks'
 /// 20 KiB publishes, so those are discards.
@@ -56,14 +55,9 @@ fn default_admission() -> NonZeroU32 {
         .max_packet_size()
 }
 
-/// The read-ahead headroom a node runs with when it is not given one.
-fn default_headroom() -> NonZeroUsize {
-    MqttReadAheadSettings::default().headroom()
-}
 use crate::topic::ingestor::{
-    IngestorAcknowledgement, MqttReadAheadSettings, MqttTopicIngestor, MqttTopicIngestorError,
-    MqttTopicIngestorPosition, PublishRead as _, PublishReadOutcome,
-    overflow_fixture::ReadAheadOverflowFixture,
+    MqttTopicIngestor, MqttTopicIngestorError, MqttTopicIngestorPosition, PublishRead as _,
+    PublishReadOutcome,
 };
 
 const CHECK_TASK_JOINS: &str =
@@ -75,35 +69,49 @@ const CHECK_TASK_JOINS: &str =
 struct FakeEventLoop {
     requests: mpsc::UnboundedReceiver<u16>,
     deliveries: mpsc::UnboundedReceiver<Publish>,
+    waiting: Option<Publish>,
     /// Every acknowledgement the loop wrote to the connection, in the order it wrote them.
     written: mpsc::UnboundedSender<u16>,
 }
 
 impl ConnectionEvents for FakeEventLoop {
-    async fn next_event(&mut self) -> Result<Event, ConnectionError> {
-        let closed = || {
-            ConnectionError::Io(io::Error::new(
-                io::ErrorKind::ConnectionReset,
-                "the broker closed the connection",
-            ))
-        };
+    async fn next_event(
+        &mut self,
+        allow_publish: bool,
+        interest_changed: impl Future<Output = ()> + Send,
+    ) -> Result<PublishPoll, ConnectionError> {
+        if allow_publish && let Some(publish) = self.waiting.take() {
+            return Ok(PublishPoll::Event(Event::Incoming(Incoming::Publish(
+                publish,
+            ))));
+        }
         nervix_primitives::select! {
             biased;
+            () = interest_changed => Ok(PublishPoll::InterestChanged),
             requested = self.requests.recv() => {
-                let Some(packet_id) = requested else {
-                    return Err(closed());
-                };
+                let packet_id = requested.ok_or_else(closed)?;
                 self.written
                     .send(packet_id)
                     .assured("the check keeps the record of writes until it ends");
-                Ok(Event::Outgoing(Outgoing::PubAck(packet_id)))
+                Ok(PublishPoll::Event(Event::Outgoing(Outgoing::PubAck(packet_id))))
             }
-            delivered = self.deliveries.recv() => match delivered {
-                Some(publish) => Ok(Event::Incoming(Incoming::Publish(publish))),
-                None => Err(closed()),
+            delivered = self.deliveries.recv(), if self.waiting.is_none() => {
+                let publish = delivered.ok_or_else(closed)?;
+                if allow_publish {
+                    return Ok(PublishPoll::Event(Event::Incoming(Incoming::Publish(publish))));
+                }
+                self.waiting = Some(publish);
+                Ok(PublishPoll::PublishWaiting)
             },
         }
     }
+}
+
+fn closed() -> ConnectionError {
+    ConnectionError::Io(io::Error::new(
+        io::ErrorKind::ConnectionReset,
+        "the broker closed the connection",
+    ))
 }
 
 /// A client that hands every requested acknowledgement to the fake event loop, and fails once the
@@ -143,11 +151,9 @@ fn id(publish: &Publish) -> u8 {
     *id
 }
 
-/// A connection over a fake event loop with a read-ahead of `read_ahead` publishes, the broker's
-/// end to deliver publishes through, and the record of the acknowledgements the loop wrote.
-fn connection(
-    read_ahead: usize,
-) -> (
+/// A connection over a fake event loop, the broker's end to deliver publishes through, and the
+/// record of written acknowledgements.
+fn connection() -> (
     MqttConnection<FakeClient>,
     mpsc::UnboundedSender<Publish>,
     mpsc::UnboundedReceiver<u16>,
@@ -158,23 +164,17 @@ fn connection(
     let events = FakeEventLoop {
         requests: requested,
         deliveries: delivered,
+        waiting: None,
         written,
     };
-    let read_ahead =
-        u16::try_from(read_ahead).assured("a check's read-ahead fits MQTT's Receive Maximum");
-    let read_ahead = NonZeroU16::new(read_ahead).assured("a check's read-ahead holds a publish");
     // The checks explore the driver's interleavings rather than its deadline, so the connection
     // keeps no keep-alive.
     let connection = MqttConnection::start(
         FakeClient { requests },
         events,
-        IngestorAcknowledgement::Manual {
-            receive_maximum: read_ahead,
-            headroom: default_headroom(),
-        },
+        AckMode::Manual,
         None,
         default_admission(),
-        ReadAheadOverflowFixture::new().report(),
         super::SubscriptionGrant::Held,
     );
     (connection, deliveries, record)
@@ -211,7 +211,7 @@ fn written(record: &mut mpsc::UnboundedReceiver<u16>) -> Vec<u16> {
 /// An ingestor reads three publishes and acknowledges them while the broker delivers two more.
 fn an_acknowledgement_returns_once_the_loop_wrote_every_acknowledgement_it_requested() {
     shuttle::future::block_on(async {
-        let (mut connection, deliveries, mut record) = connection(8);
+        let (mut connection, deliveries, mut record) = connection();
         let mut publishes = Vec::new();
         for id in 1..=5 {
             publishes.push(publish(id, QoS::AtLeastOnce));
@@ -265,112 +265,89 @@ fn an_acknowledgement_returns_once_the_loop_wrote_every_acknowledgement_it_reque
     });
 }
 
-/// A broker observation that the driver reached the following QoS 1 publish, after classifying
-/// the complete QoS 0 flood. It cannot unblock a driver waiting for read-ahead room.
-struct OverflowObservedEventLoop {
-    events: FakeEventLoop,
-    following: mpsc::Sender<()>,
-}
-
-impl ConnectionEvents for OverflowObservedEventLoop {
-    async fn next_event(&mut self) -> Result<Event, ConnectionError> {
-        let event = self.events.next_event().await?;
-        if let Event::Incoming(Incoming::Publish(publish)) = &event
-            && publish.pkid == 200
-        {
-            self.following
-                .send(())
-                .await
-                .assured("the check waits for its delivery witness");
-        }
-        Ok(event)
-    }
-}
-
-/// QoS 0 overflow cannot stop polling or occupy the capacity the following QoS 1 publish needs.
-fn an_acknowledgement_stays_writable_during_qos_zero_overflow() {
+/// Hold a later publish at the driver while the first is acknowledged. Only a new read
+/// admits the waiting publish.
+fn an_acknowledgement_stays_writable_while_reads_are_paused() {
     shuttle::future::block_on(async {
-        let overflow = ReadAheadOverflowFixture::new();
-        let (requests, requested) = mpsc::unbounded_channel();
-        let (deliveries, delivered) = mpsc::unbounded_channel();
-        let (written_to, mut record) = mpsc::unbounded_channel();
-        let (following, mut reached) = mpsc::channel(1);
-        let events = OverflowObservedEventLoop {
-            events: FakeEventLoop {
-                requests: requested,
-                deliveries: delivered,
-                written: written_to,
-            },
-            following,
-        };
-        let mut connection = MqttConnection::start(
-            FakeClient { requests },
-            events,
-            IngestorAcknowledgement::Manual {
-                receive_maximum: NonZeroU16::new(65)
-                    .assured("the sequential window includes headroom"),
-                headroom: default_headroom(),
-            },
-            None,
-            default_admission(),
-            overflow.report(),
-            super::SubscriptionGrant::Held,
+        let (mut connection, deliveries, mut record) = connection();
+        let broker = deliver(
+            deliveries,
+            vec![
+                publish(1, QoS::AtLeastOnce),
+                publish(2, QoS::AtMostOnce),
+                publish(3, QoS::AtLeastOnce),
+            ],
         );
-        let first = publish(1, QoS::AtLeastOnce);
-        deliveries
-            .send(first.clone())
-            .assured("the driver keeps its receiver");
-        let read = connection
+        let first = connection
             .next_publish()
             .await
-            .assured("the first publish arrives");
-        assert!(matches!(read, PublishReadOutcome::Message(read) if *read == first));
-
-        let mut flood = Vec::new();
-        for id in 2..=67 {
-            flood.push(publish(id, QoS::AtMostOnce));
-        }
-        let following = publish(200, QoS::AtLeastOnce);
-        flood.push(following.clone());
-        let broker = deliver(deliveries, flood);
-        reached
-            .recv()
-            .await
-            .assured("the driver keeps polling after QoS 0 overflow");
+            .assured("the broker delivered a publish");
+        let PublishReadOutcome::Message(first) = first else {
+            panic!("the first publish fits");
+        };
         connection
-            .acknowledge(&[MqttTopicIngestorPosition { publish: first }])
+            .progress
+            .wait_for(|progress| progress.activity == DriverActivity::PublishWaiting)
             .await
-            .assured("the first QoS 1 acknowledgement stays writable");
+            .assured("the broker delivered the next publish while the read was paused");
+        assert!(connection.replies.is_empty());
+        connection
+            .acknowledge(&[MqttTopicIngestorPosition { publish: *first }])
+            .await
+            .assured("the driver writes the acknowledgement during the pause");
         assert_eq!(written(&mut record), [1]);
-
-        for id in 2..=65 {
-            let read = connection
+        for expected in [2, 3] {
+            let next = connection
                 .next_publish()
                 .await
-                .assured("the admitted prefix is retained");
-            let expected = publish(id, QoS::AtMostOnce);
-            assert!(matches!(read, PublishReadOutcome::Message(read) if *read == expected));
+                .assured("the next read resumes the stream");
+            let PublishReadOutcome::Message(next) = next else {
+                panic!("the following publishes fit");
+            };
+            assert_eq!(id(&next), expected);
         }
-        let read = connection
-            .next_publish()
-            .await
-            .assured("QoS 0 cannot take the following QoS 1 slot");
-        assert!(matches!(read, PublishReadOutcome::Message(read) if *read == following));
-        connection
-            .acknowledge(&[MqttTopicIngestorPosition { publish: following }])
-            .await
-            .assured("the following QoS 1 acknowledgement is written");
-        assert_eq!(written(&mut record), [200]);
-        assert_eq!(overflow.dropped(), 2);
         drop(broker.await.assured(CHECK_TASK_JOINS));
     });
 }
 
-/// Reading and acknowledging an admitted prefix preserves the order and full contents of the
-/// remaining QoS 0 publishes.
+/// Cancel the active read while the broker is delivering its response. The read that resumes gets
+/// the first publish exactly once, whether or not it was handed over during cancellation.
+fn a_cancelled_demand_reuses_its_reply() {
+    shuttle::future::block_on(async {
+        let (mut connection, deliveries, _record) = connection();
+        let first = {
+            let mut read = pin!(connection.next_publish());
+            // Drive the actual read once, while the broker has sent nothing.
+            poll_fn(|cx| {
+                assert!(read.as_mut().poll(cx).is_pending());
+                Poll::Ready(())
+            })
+            .await;
+            let broker = deliver(
+                deliveries,
+                vec![publish(1, QoS::AtMostOnce), publish(2, QoS::AtMostOnce)],
+            );
+            nervix_primitives::task::consume_budget().await;
+            broker
+        };
+        for expected in [1, 2] {
+            let next = connection
+                .next_publish()
+                .await
+                .assured("withdrawn demand keeps its publish");
+            let PublishReadOutcome::Message(next) = next else {
+                panic!("the small publishes fit");
+            };
+            assert_eq!(id(&next), expected);
+        }
+        drop(first.await.assured(CHECK_TASK_JOINS));
+    });
+}
+
+/// Admitted publishes stay in stream order across an acknowledgement.
 fn admitted_publishes_keep_order_while_the_first_acknowledgement_is_written() {
     shuttle::future::block_on(async {
-        let (mut connection, deliveries, mut record) = connection(1);
+        let (mut connection, deliveries, mut record) = connection();
         let mut publishes = vec![publish(1, QoS::AtLeastOnce)];
         for id in 2..=3 {
             publishes.push(publish(id, QoS::AtMostOnce));
@@ -425,7 +402,7 @@ fn admitted_publishes_keep_order_while_the_first_acknowledgement_is_written() {
 /// An ingestor acknowledges a publish while the broker closes the connection at any point.
 fn an_acknowledgement_whose_connection_ends_fails_with_the_loss() {
     shuttle::future::block_on(async {
-        let (mut connection, deliveries, mut record) = connection(8);
+        let (mut connection, deliveries, mut record) = connection();
         let broker = deliver(deliveries, vec![publish(1, QoS::AtLeastOnce)]);
         let first = connection
             .next_publish()
@@ -487,7 +464,7 @@ fn an_acknowledgement_whose_connection_ends_fails_with_the_loss() {
 /// either read must preserve packet order, one discard ACK and one size outcome.
 fn a_cancelled_discard_preserves_acknowledgement_and_batch_order() {
     shuttle::future::block_on(async {
-        let (mut connection, deliveries, mut record) = connection(8);
+        let (mut connection, deliveries, mut record) = connection();
         let mut oversized = publish(2, QoS::AtLeastOnce);
         oversized.payload = vec![2; 20_480].into();
         let broker = deliver(
@@ -610,25 +587,36 @@ fn a_cancelled_discard_preserves_acknowledgement_and_batch_order() {
 struct KeptSessionEventLoop {
     requests: mpsc::UnboundedReceiver<u16>,
     incoming: mpsc::UnboundedReceiver<Incoming>,
+    waiting: Option<Publish>,
 }
 
 impl ConnectionEvents for KeptSessionEventLoop {
-    async fn next_event(&mut self) -> Result<Event, ConnectionError> {
-        let closed = || {
-            ConnectionError::Io(io::Error::new(
-                io::ErrorKind::ConnectionReset,
-                "the broker closed the connection",
-            ))
-        };
+    async fn next_event(
+        &mut self,
+        allow_publish: bool,
+        interest_changed: impl Future<Output = ()> + Send,
+    ) -> Result<PublishPoll, ConnectionError> {
+        if allow_publish && let Some(publish) = self.waiting.take() {
+            return Ok(PublishPoll::Event(Event::Incoming(Incoming::Publish(
+                publish,
+            ))));
+        }
         nervix_primitives::select! {
             biased;
-            requested = self.requests.recv() => match requested {
-                Some(packet_id) => Ok(Event::Outgoing(Outgoing::PubAck(packet_id))),
-                None => Err(closed()),
+            () = interest_changed => Ok(PublishPoll::InterestChanged),
+            requested = self.requests.recv() => {
+                let packet_id = requested.ok_or_else(closed)?;
+                Ok(PublishPoll::Event(Event::Outgoing(Outgoing::PubAck(packet_id))))
             },
-            received = self.incoming.recv() => match received {
-                Some(incoming) => Ok(Event::Incoming(incoming)),
-                None => Err(closed()),
+            received = self.incoming.recv(), if self.waiting.is_none() => {
+                let incoming = received.ok_or_else(closed)?;
+                match incoming {
+                    Incoming::Publish(publish) if !allow_publish => {
+                        self.waiting = Some(publish);
+                        Ok(PublishPoll::PublishWaiting)
+                    }
+                    incoming => Ok(PublishPoll::Event(Event::Incoming(incoming))),
+                }
             },
         }
     }
@@ -648,29 +636,20 @@ fn subscription_answer(granted: bool) -> Incoming {
     })
 }
 
-/// A connection of a kept session whose QoS 1 SUBSCRIBE waits for its answer, with a read-ahead of
-/// `read_ahead` publishes, and the broker's end of it.
-fn kept_session(
-    read_ahead: usize,
-) -> (MqttConnection<FakeClient>, mpsc::UnboundedSender<Incoming>) {
+/// A kept session whose QoS 1 SUBSCRIBE waits for its answer, and the broker's end of it.
+fn kept_session() -> (MqttConnection<FakeClient>, mpsc::UnboundedSender<Incoming>) {
     let (requests, requested) = mpsc::unbounded_channel();
     let (broker, incoming) = mpsc::unbounded_channel();
-    let read_ahead =
-        u16::try_from(read_ahead).assured("a check's read-ahead fits MQTT's Receive Maximum");
-    let read_ahead = NonZeroU16::new(read_ahead).assured("a check's read-ahead holds a publish");
     let connection = MqttConnection::start(
         FakeClient { requests },
         KeptSessionEventLoop {
             requests: requested,
             incoming,
+            waiting: None,
         },
-        IngestorAcknowledgement::Manual {
-            receive_maximum: read_ahead,
-            headroom: default_headroom(),
-        },
+        AckMode::Manual,
         None,
         default_admission(),
-        ReadAheadOverflowFixture::new().report(),
         SubscriptionGrant::Requested(QoS::AtLeastOnce),
     );
     (connection, broker)
@@ -697,7 +676,7 @@ fn send(
 /// ingestor waits for the answer and then reads.
 fn a_granted_subscription_on_a_kept_session_keeps_every_publish_around_its_answer() {
     shuttle::future::block_on(async {
-        let (mut connection, broker) = kept_session(8);
+        let (mut connection, broker) = kept_session();
         let broker = send(
             broker,
             vec![
@@ -713,8 +692,8 @@ fn a_granted_subscription_on_a_kept_session_keeps_every_publish_around_its_answe
             .await
             .assured("a granted subscription ends the wait without a failure");
         assert!(
-            connection.subscription_granted(),
-            "a read-ahead with room never ends the wait before the answer"
+            !connection.subscription_granted(),
+            "the grant follows the waiting publishes"
         );
         let mut ids = Vec::new();
         for _ in 0..4 {
@@ -732,6 +711,7 @@ fn a_granted_subscription_on_a_kept_session_keeps_every_publish_around_its_answe
             [1, 2, 3, 4],
             "every publish the session delivered around its answer is read exactly once, in order"
         );
+        assert!(connection.subscription_granted());
         drop(broker.await.assured(CHECK_TASK_JOINS));
     });
 }
@@ -740,7 +720,7 @@ fn a_granted_subscription_on_a_kept_session_keeps_every_publish_around_its_answe
 /// for the answer and then reads.
 fn a_refused_subscription_on_a_kept_session_is_reported_after_what_it_delivered() {
     shuttle::future::block_on(async {
-        let (mut connection, broker) = kept_session(8);
+        let (mut connection, broker) = kept_session();
         let broker = send(
             broker,
             vec![
@@ -775,8 +755,7 @@ fn a_refused_subscription_on_a_kept_session_is_reported_after_what_it_delivered(
     });
 }
 
-/// The wait for a kept session's subscription ends at its grant, and every publish the session
-/// delivered around the grant is read exactly once, in order.
+/// Every publish the kept session delivered around its subscription grant is read in order.
 #[test]
 fn shuttle_a_granted_subscription_on_a_kept_session_keeps_every_publish_around_its_answer() {
     check_interleavings(
@@ -799,7 +778,7 @@ fn shuttle_a_cancelled_discard_preserves_acknowledgement_and_batch_order() {
 }
 
 /// An acknowledgement returns only once the connection's event loop wrote every acknowledgement it
-/// requested, while the driver keeps reading what the broker delivers for the ingestor's next reads.
+/// requested, while later broker deliveries wait for the next read.
 #[test]
 fn shuttle_an_acknowledgement_returns_once_the_loop_wrote_every_acknowledgement_it_requested() {
     check_interleavings(
@@ -807,11 +786,14 @@ fn shuttle_an_acknowledgement_returns_once_the_loop_wrote_every_acknowledgement_
     );
 }
 
-/// An acknowledgement remains writable after the driver drops a QoS 0 flood, and the following
-/// QoS 1 publish retains its reserved read-ahead capacity.
 #[test]
-fn shuttle_an_acknowledgement_stays_writable_during_qos_zero_overflow() {
-    check_interleavings(an_acknowledgement_stays_writable_during_qos_zero_overflow);
+fn shuttle_an_acknowledgement_stays_writable_while_reads_are_paused() {
+    check_interleavings(an_acknowledgement_stays_writable_while_reads_are_paused);
+}
+
+#[test]
+fn shuttle_a_cancelled_demand_reuses_its_reply() {
+    check_interleavings(a_cancelled_demand_reuses_its_reply);
 }
 
 /// Admitted publishes retain packet order while the first acknowledgement is written.

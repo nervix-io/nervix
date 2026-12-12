@@ -5,18 +5,17 @@
 //! - **Owns.** The MQTT client and event loop each ingestor instance subscribes through. `open`
 //!   takes the prepared connector plan, host handle and instance index. `resume` connects that
 //!   instance to the broker and starts its subscription driver. The connector owns the session and
-//!   quality-of-service settings, the Maximum Packet Size and the Receive Maximum every
-//!   connection advertises, the node's read-ahead headroom that widens it and sizes the read-ahead,
-//!   and local admission of publishes within the client's bound, the shared
+//!   quality-of-service settings, the Maximum Packet Size and Receive Maximum every connection
+//!   advertises, local admission of publishes within the client's bound, the shared
 //!   subscription every instance joins with Retain As Published, the client identity each instance
 //!   connects with and the conflict among identities its instances render alike, the batches a read
-//!   gathers from its connection's read-ahead and how a read ends when the host cancels it, manual
+//!   requests from its connection and how a read ends when the host cancels it, manual
 //!   acknowledgement of publishes and its confirmation once written, the local replay of publishes
 //!   the host rejected, retirement of obsolete broker sessions, the retirement an instance owes a
 //!   session its preceding input left with another subscription before it first connects, and
 //!   ownership of pending SUBACK across cancellation of the host's wait.
 //! - **Depends on.** The connector contract and the host handle through which an instance takes
-//!   the node DNS resolver and its unit's read-ahead overflow report, the crate's connection
+//!   the node DNS resolver, the crate's connection
 //!   options and its broker connection through that resolver, the driver task that keeps each
 //!   connection's event loop polled, the vocabulary's typed client configuration, `error-stack`,
 //!   Tokio and `rumqttc`.
@@ -39,21 +38,18 @@
     nervix::host_services(
         dns,
         executor,
-        metrics,
         session_retirement,
-        reason = "the MQTT topic ingestor dials its broker through its node's resolver, records \
-                  the publishes its read-ahead has no room for and records the retirement it owes \
-                  the session it resumes, and reports owned read-ahead allocations"
+        reason = "the MQTT topic ingestor dials its broker through its node's resolver and \
+                  records the retirement it owes the session it resumes"
     )
 )]
 
 mod delivered_publish;
 mod driver;
-mod settings;
 
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque, btree_map::Entry},
-    future::Future,
+    future::{Future, pending},
     num::{NonZeroU16, NonZeroU32, NonZeroU64, NonZeroUsize},
     pin::Pin,
     time::Duration,
@@ -61,7 +57,7 @@ use std::{
 
 use arch_into::ArchInto as _;
 use async_trait::async_trait;
-use driver::{MqttConnection, ReadAheadReports, SubscriptionGrant};
+use driver::{MqttConnection, SubscriptionGrant};
 use error_stack::{Report, ResultExt as _};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_connector::{
@@ -83,9 +79,8 @@ use nervix_primitives::{
 use rumqttc::{
     AckMode, AsyncClient, BrokerSessionResumePolicy, ConnectionError, DisconnectProperties,
     DisconnectReasonCode, Event, EventLoop, Incoming, ManualAck, Outgoing, PubAck, PubRec, Publish,
-    QoS, SessionMode, SubAck, SubscribeFilter, SubscribeReasonCode, UnsubAckReason,
+    PublishPoll, QoS, SessionMode, SubAck, SubscribeFilter, SubscribeReasonCode, UnsubAckReason,
 };
-pub use settings::{MqttReadAheadHeadroom, MqttReadAheadSettings, MqttReadAheadSettingsError};
 use thiserror::Error;
 
 use crate::topic::{
@@ -141,12 +136,6 @@ pub enum MqttTopicIngestorError {
     Disconnected,
     #[error("failed to acknowledge an MQTT message")]
     Acknowledge,
-    #[error(
-        "the {connector} connection stopped reading with its read-ahead of {publishes} publishes \
-         full, so it writes no acknowledgement until the ingestor reads again",
-        connector = ConnectorKind::Mqtt
-    )]
-    ReadAheadFull { publishes: NonZeroUsize },
     #[error(
         "the {connector} connection did not write the acknowledgements within its keep-alive of \
          {keep_alive:?}",
@@ -229,10 +218,16 @@ impl MqttTopicIngestorError {
                 | Self::Driver
                 | Self::Disconnected
                 | Self::Acknowledge
-                | Self::ReadAheadFull { .. }
                 | Self::AcknowledgementDeadline { .. }
                 | Self::SubscriptionRefused { .. }
                 | Self::SubscriptionDowngraded { .. }
+        )
+    }
+
+    fn is_subscription_refusal(&self) -> bool {
+        matches!(
+            self,
+            Self::SubscriptionRefused { .. } | Self::SubscriptionDowngraded { .. }
         )
     }
 
@@ -401,9 +396,7 @@ impl MqttSessionRetirement {
 
 /// What one MQTT ingestor subscribes with.
 ///
-/// The node resolver every instance resolves its broker host through when it connects, and the
-/// host's report of QoS 0 publishes that do not fit ACK-mode read-ahead, reach each instance
-/// through its host handle.
+/// Each instance takes its node's resolver from the host when it opens.
 pub struct MqttTopicIngestorSettings {
     /// The client entries every instance connects with, rendered for that instance.
     pub instances: Arc<[Vec<ClientConfigEntry>]>,
@@ -418,89 +411,49 @@ pub struct MqttTopicIngestorSettings {
     /// acknowledges each publish itself once the host accepted it. Absent, the client acknowledges
     /// each publish on receipt.
     pub acknowledgement_window: Option<NonZeroU64>,
-    /// The node's read-ahead headroom, which the host resolved once for every MQTT ingestor it
-    /// runs.
-    pub read_ahead: MqttReadAheadSettings,
 }
 
-/// Who acknowledges an ingestor's publishes, how many of them may wait on their acknowledgements,
-/// and how many more publishes its connection reads ahead: the node's read-ahead headroom.
+/// Who acknowledges an ingestor's publishes and the Receive Maximum it advertises.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum IngestorAcknowledgement {
-    /// The client acknowledges each publish on receipt, and the connection reads at most
-    /// `headroom` publishes ahead of the ingestor before it holds the next one back.
-    OnReceipt { headroom: NonZeroUsize },
-    /// The ingestor acknowledges each publish once the host accepted it. Every connection
-    /// advertises `receive_maximum`, the window and `headroom`, as its Receive Maximum, so the
-    /// broker sends no further publish at quality of service 1 or 2 while that many wait on their
-    /// acknowledgements. The read-ahead holds `headroom` QoS 0 outcomes beside them.
-    Manual {
-        receive_maximum: NonZeroU16,
-        headroom: NonZeroUsize,
-    },
+    /// The MQTT client acknowledges each publish on receipt.
+    OnReceipt,
+    /// The ingestor acknowledges each publish once the host accepted it. The broker holds back
+    /// QoS 1 and 2 publishes when the advertised Receive Maximum is in flight.
+    Manual { receive_maximum: NonZeroU16 },
 }
 
 impl IngestorAcknowledgement {
-    /// The acknowledgement of an ingestor whose publishes may wait on their acknowledgements `window`
-    /// at a time, or that acknowledges none itself, with the node's `read_ahead` headroom.
-    fn of(window: Option<NonZeroU64>, read_ahead: MqttReadAheadSettings) -> Self {
-        let headroom = read_ahead.headroom();
+    fn of(window: Option<NonZeroU64>) -> Self {
         let Some(window) = window else {
-            return Self::OnReceipt { headroom };
+            return Self::OnReceipt;
         };
-        let advertised_headroom: u64 = headroom.get().arch_into();
-        // MQTT carries the Receive Maximum as a Two Byte Integer, so a wider one is advertised as
-        // the widest one the protocol holds: the broker sends no more unacknowledged publishes.
-        let Some(admitted) = window.checked_add(advertised_headroom) else {
-            return Self::Manual {
-                receive_maximum: NonZeroU16::MAX,
-                headroom,
-            };
-        };
-        let receive_maximum = match NonZeroU16::try_from(admitted) {
-            Ok(receive_maximum) => receive_maximum,
-            Err(_) => NonZeroU16::MAX,
-        };
-        Self::Manual {
-            receive_maximum,
-            headroom,
-        }
+        // The host's acknowledgement window can exceed the protocol's two-byte capacity.
+        let receive_maximum = NonZeroU16::try_from(window).unwrap_or(NonZeroU16::MAX);
+        Self::Manual { receive_maximum }
     }
 
     fn ack_mode(self) -> AckMode {
         match self {
-            Self::OnReceipt { .. } => AckMode::Automatic,
+            Self::OnReceipt => AckMode::Automatic,
             Self::Manual { .. } => AckMode::Manual,
         }
     }
 
-    /// How many requests the client queues for its event loop: the most a connection queues before
-    /// its event loop takes them. A subscription, an unsubscription and a disconnection each queue
-    /// one and poll until it is written, and an acknowledgement queues one for each publish of its
-    /// batch, which holds no more of them than the Receive Maximum admits.
-    fn request_capacity(self) -> NonZeroUsize {
+    fn receive_maximum(self) -> NonZeroU16 {
         match self {
-            Self::OnReceipt { .. } => NonZeroUsize::MIN,
-            Self::Manual {
-                receive_maximum, ..
-            } => NonZeroUsize::from(receive_maximum),
+            // State the protocol default explicitly for a client that acknowledges on receipt.
+            Self::OnReceipt => NonZeroU16::MAX,
+            Self::Manual { receive_maximum } => receive_maximum,
         }
     }
 
-    /// Every acknowledged outcome the Receive Maximum admits, plus separate QoS 0 headroom.
-    /// Automatic acknowledgement keeps only the headroom and its existing backpressure.
-    fn read_ahead(self) -> NonZeroUsize {
+    /// Bounds outgoing subscription and acknowledgement requests. Manual mode can owe at most the
+    /// advertised number of publish acknowledgements at once.
+    fn request_capacity(self) -> NonZeroUsize {
         match self {
-            Self::OnReceipt { headroom } => headroom,
-            Self::Manual {
-                receive_maximum,
-                headroom,
-            } => NonZeroUsize::from(receive_maximum)
-                .checked_add(headroom.get())
-                .assured(
-                    "the headroom's definition keeps it within the native channel bound beside \
-                     MQTT's 65,535 slots",
-                ),
+            Self::OnReceipt => NonZeroUsize::MIN,
+            Self::Manual { receive_maximum } => NonZeroUsize::from(receive_maximum),
         }
     }
 }
@@ -510,8 +463,8 @@ impl IngestorAcknowledgement {
 /// prepared client configurations and their identity validation.
 ///
 /// A plan carries no service of its node. Each instance takes the node resolver it connects
-/// through and its executing unit's read-ahead overflow report from its host handle when it
-/// opens, and [`MqttTopicIngestorPlan::retire`] takes the resolver from the handle it is given.
+/// through from its host handle when it opens. [`MqttTopicIngestorPlan::retire`] takes the resolver
+/// from the handle it is given.
 #[derive(Clone)]
 pub struct MqttTopicIngestorPlan {
     instances: Arc<[Vec<ClientConfigEntry>]>,
@@ -570,27 +523,38 @@ impl UnstartedConnection {
             .change_context(MqttTopicIngestorError::Subscribe)
     }
 
-    /// Sends the one filter and drives its answer through the broker's QoS grant.
+    /// Starts the subscription and drives it until the grant or a publish ahead of it.
     async fn subscribe(
         &mut self,
         filter: SubscribeFilter,
         qos: QoS,
-    ) -> MqttTopicIngestorResult<()> {
+    ) -> MqttTopicIngestorResult<SubscriptionGrant> {
         self.request_subscription(filter).await?;
         loop {
             nervix_primitives::task::consume_budget().await;
-            match self.eventloop.poll().await {
-                Ok(Event::Incoming(Incoming::SubAck(suback))) => {
-                    return MqttTopicIngestorError::subscription_answer(suback, qos);
+            let event = self
+                .eventloop
+                .poll_with_publish_control(false, pending())
+                .await
+                .map_err(|error| {
+                    MqttConnectionError::report(error)
+                        .change_context(MqttTopicIngestorError::Connect)
+                })?;
+            match event {
+                PublishPoll::Event(Event::Incoming(Incoming::SubAck(suback))) => {
+                    MqttTopicIngestorError::subscription_answer(suback, qos)?;
+                    return Ok(SubscriptionGrant::Held);
                 }
-                Ok(Event::Incoming(_) | Event::Outgoing(_) | Event::Auth(_)) => {}
-                Err(error) => {
-                    return Err(MqttConnectionError::report(error)
-                        .change_context(MqttTopicIngestorError::Connect));
-                }
+                PublishPoll::PublishWaiting => return Ok(SubscriptionGrant::Requested(qos)),
+                PublishPoll::Event(_) | PublishPoll::InterestChanged => {}
             }
         }
     }
+}
+
+struct StartedSubscription {
+    connection: UnstartedConnection,
+    grant: SubscriptionGrant,
 }
 
 /// One SUBSCRIBE/SUBACK exchange, started only after DNS, transport and CONNACK completed.
@@ -598,12 +562,12 @@ impl UnstartedConnection {
 /// No task drives it during suspension, and terminal close drops it. The outer box keeps the
 /// connection phase's established size.
 struct SubscriptionSetup {
-    completion: Pin<Box<dyn Future<Output = MqttTopicIngestorResult<UnstartedConnection>> + Send>>,
+    completion: Pin<Box<dyn Future<Output = MqttTopicIngestorResult<StartedSubscription>> + Send>>,
 }
 
 impl SubscriptionSetup {
     fn new(
-        completion: impl Future<Output = MqttTopicIngestorResult<UnstartedConnection>> + Send + 'static,
+        completion: impl Future<Output = MqttTopicIngestorResult<StartedSubscription>> + Send + 'static,
     ) -> Box<Self> {
         Box::new(Self {
             completion: Box::pin(completion),
@@ -615,17 +579,15 @@ impl SubscriptionSetup {
         nervix::dispatch(reason = "the private future drives only this connection's \
                                    SUBSCRIBE/SUBACK exchange after connection setup completed")
     )]
-    async fn wait(&mut self) -> MqttTopicIngestorResult<UnstartedConnection> {
+    async fn wait(&mut self) -> MqttTopicIngestorResult<StartedSubscription> {
         self.completion.as_mut().await
     }
 }
 
-/// The publishes an ingestor instance reads from its broker connection: the read-ahead its
-/// connection's driver hands them over through, and a fake connection in the checks of how a read
-/// meets the host's cancellation.
+/// The connection's demand-driven publish reads, with a fake for checks of host cancellation.
 ///
-/// A read stops waiting for the next publish when the host cancels it or its batch timeout
-/// passes. The connection keeps every publish it already handed over for its next read.
+/// Cancelling a read or ending its batch window withdraws its demand. If a publish has already
+/// been handed over for that read, the connection returns it on the next read.
 #[cfg_attr(
     nervix_lint,
     nervix::context(
@@ -668,7 +630,6 @@ impl MqttTopicIngestorPlan {
             session,
             qos,
             acknowledgement_window,
-            read_ahead,
         } = settings;
         let client_id_conflict = Self::identity_conflict(&instances);
         Self {
@@ -684,7 +645,7 @@ impl MqttTopicIngestorPlan {
                 MqttQos::Qos1 => QoS::AtLeastOnce,
                 MqttQos::Qos2 => QoS::ExactlyOnce,
             },
-            acknowledgement: IngestorAcknowledgement::of(acknowledgement_window, read_ahead),
+            acknowledgement: IngestorAcknowledgement::of(acknowledgement_window),
             client_id_conflict,
         }
     }
@@ -941,6 +902,8 @@ impl MqttTopicIngestorPlan {
             .assured("the vocabulary bounds the declared size by MQTT's Four Byte Integer");
         options.set_max_packet_size(Some(maximum_packet_size));
         options.set_read_batch_size(DECODED_PACKET_BATCH);
+        // Aliases would retain topic bytes after a publish was delivered.
+        options.set_topic_alias_max(Some(0));
         if session == MqttSession::Persistent {
             // Nervix deliberately keeps in-flight messages and ACK state in memory. After an
             // owner change, accept the broker's retained session and let it redeliver pending
@@ -952,14 +915,7 @@ impl MqttTopicIngestorPlan {
             );
         }
         options.set_ack_mode(acknowledgement.ack_mode());
-        if let IngestorAcknowledgement::Manual {
-            receive_maximum, ..
-        } = acknowledgement
-        {
-            // The broker sends no further publish that asks for an acknowledgement while this many
-            // wait on theirs, so neither the read-ahead nor the client's requests fill with them.
-            options.set_receive_maximum(Some(receive_maximum.get()));
-        }
+        options.set_receive_maximum(Some(acknowledgement.receive_maximum().get()));
         let options = client.dialing_through(dns);
         let (client, eventloop) = AsyncClient::builder(options)
             .capacity(acknowledgement.request_capacity().get())
@@ -1065,7 +1021,11 @@ enum MqttIngestorConnection {
     /// A session the broker kept, whose driver keeps every publish it delivers while the
     /// instance's first SUBSCRIBE of this start waits for its answer.
     Confirming(Box<MqttConnection>),
-    Running(Box<MqttConnection>),
+    Running {
+        connection: Box<MqttConnection>,
+        /// A fresh session whose subscription answer follows a publish still retires on refusal.
+        retire_if_refused: bool,
+    },
 }
 
 /// One MQTT ingestor instance: its connection, absent while suspended or reconnecting, the
@@ -1076,8 +1036,6 @@ pub struct MqttTopicIngestor {
     instance_index: u64,
     /// The node resolver the instance resolves its broker host through whenever it connects.
     dns: DnsResolver,
-    /// The host's read-ahead reports, resolved once for the executing unit.
-    read_ahead_reports: ReadAheadReports,
     connection: MqttIngestorConnection,
     /// The retirement the instance owes its broker session before it first subscribes, as its host
     /// handed it when it opened, absent when it owes none.
@@ -1089,10 +1047,16 @@ pub struct MqttTopicIngestor {
 }
 
 impl MqttTopicIngestor {
-    /// Hands a subscribed connection to the driver that owns its established session.
-    fn install_connection(&mut self, connection: UnstartedConnection) {
-        let connection = self.drive(connection, SubscriptionGrant::Held);
-        self.connection = MqttIngestorConnection::Running(Box::new(connection));
+    /// Starts the driver. If a publish precedes the grant, reads let the connection reach it.
+    fn install_connection(&mut self, connection: UnstartedConnection, grant: SubscriptionGrant) {
+        if grant == SubscriptionGrant::Held {
+            self.subscribed = true;
+        }
+        let connection = self.drive(connection, grant);
+        self.connection = MqttIngestorConnection::Running {
+            connection: Box::new(connection),
+            retire_if_refused: grant != SubscriptionGrant::Held,
+        };
     }
 
     /// Starts the driver of `connection`.
@@ -1113,10 +1077,9 @@ impl MqttTopicIngestor {
         MqttConnection::start(
             client,
             eventloop,
-            self.plan.acknowledgement,
+            self.plan.acknowledgement.ack_mode(),
             keep_alive,
             admission,
-            self.read_ahead_reports.clone(),
             grant,
         )
     }
@@ -1126,7 +1089,7 @@ impl MqttTopicIngestor {
     /// session delivers them again on resume.
     fn disconnect(&mut self) {
         match &self.connection {
-            MqttIngestorConnection::Running(connection)
+            MqttIngestorConnection::Running { connection, .. }
             | MqttIngestorConnection::Confirming(connection) => {
                 if connection.subscription_granted() {
                     self.subscribed = true;
@@ -1138,6 +1101,24 @@ impl MqttTopicIngestor {
             | MqttIngestorConnection::Establishing(_) => {}
         }
         self.replay.clear();
+    }
+
+    fn disconnect_failed_connection(&mut self, error: &Report<MqttTopicIngestorError>) {
+        let retire = matches!(
+            self.connection,
+            MqttIngestorConnection::Running {
+                retire_if_refused: true,
+                ..
+            }
+        ) && error.frames().any(|frame| {
+            frame
+                .downcast_ref::<MqttTopicIngestorError>()
+                .is_some_and(MqttTopicIngestorError::is_subscription_refusal)
+        });
+        self.disconnect();
+        if retire {
+            self.connection = MqttIngestorConnection::RetiringSubscription;
+        }
     }
 
     /// The phase an instance takes when its subscription setup ends without an answer. While the
@@ -1269,13 +1250,6 @@ impl IngestorConnector for MqttTopicIngestor {
         instance_index: u64,
     ) -> impl Future<Output = IngestorResult<Self>> + Send {
         async move {
-            // The instance takes its unit's overflow report and its node's resolver once, here, and
-            // keeps both for every connection it opens. A node without its resolver opens no
-            // instance.
-            let read_ahead_reports = ReadAheadReports {
-                overflow: host.read_ahead_overflow(),
-                memory: host.held_buffer_line(),
-            };
             let dns = host.dns().change_context(IngestorError::Open {
                 connector: ConnectorKind::Mqtt.keyword(),
             })?;
@@ -1293,7 +1267,6 @@ impl IngestorConnector for MqttTopicIngestor {
                 plan,
                 instance_index,
                 dns,
-                read_ahead_reports,
                 connection,
                 retirement,
                 subscribed: false,
@@ -1303,7 +1276,7 @@ impl IngestorConnector for MqttTopicIngestor {
     }
 
     fn needs_resume(&mut self) -> bool {
-        !matches!(self.connection, MqttIngestorConnection::Running(_))
+        !matches!(self.connection, MqttIngestorConnection::Running { .. })
     }
 
     /// Suspension disconnects an established session and keeps an unobserved subscription grant.
@@ -1363,33 +1336,30 @@ impl IngestorConnector for MqttTopicIngestor {
             } else if session_present {
                 // Broker-only resume keeps its accepted grant and queued QoS publishes, without
                 // allocating another outbound packet identifier.
-                self.install_connection(connection);
+                self.install_connection(connection, SubscriptionGrant::Held);
             } else {
                 let filter = self.plan.subscription();
                 let qos = self.plan.qos;
                 self.connection =
                     MqttIngestorConnection::Establishing(SubscriptionSetup::new(async move {
-                        connection.subscribe(filter, qos).await?;
-                        Ok(connection)
+                        let grant = connection.subscribe(filter, qos).await?;
+                        Ok(StartedSubscription { connection, grant })
                     }));
             }
         }
         if let MqttIngestorConnection::Establishing(setup) = &mut self.connection {
-            let connection = match setup.wait().await {
-                Ok(connection) => connection,
+            let subscription = match setup.wait().await {
+                Ok(subscription) => subscription,
                 Err(error) => {
-                    self.connection = match error.downcast_ref::<MqttTopicIngestorError>() {
-                        Some(
-                            MqttTopicIngestorError::SubscriptionRefused { .. }
-                            | MqttTopicIngestorError::SubscriptionDowngraded { .. },
-                        ) => MqttIngestorConnection::RetiringSubscription,
-                        _ => self.phase_after_lost_setup(),
+                    self.connection = if error.current_context().is_subscription_refusal() {
+                        MqttIngestorConnection::RetiringSubscription
+                    } else {
+                        self.phase_after_lost_setup()
                     };
                     return Err(MqttTopicIngestorError::report_resume(error));
                 }
             };
-            self.subscribed = true;
-            self.install_connection(connection);
+            self.install_connection(subscription.connection, subscription.grant);
         }
         if let MqttIngestorConnection::Confirming(connection) = &mut self.connection
             && let Err(error) = connection.subscription_answered().await
@@ -1406,7 +1376,10 @@ impl IngestorConnector for MqttTopicIngestor {
                 if connection.subscription_granted() {
                     self.subscribed = true;
                 }
-                MqttIngestorConnection::Running(connection)
+                MqttIngestorConnection::Running {
+                    connection,
+                    retire_if_refused: false,
+                }
             }
             connection => connection,
         };
@@ -1434,7 +1407,7 @@ impl BrokerIngestorConnector for MqttTopicIngestor {
         if let Some(messages) = self.replayed_batch(request.max_messages) {
             return Ok(IngestorBatch::Messages(messages));
         }
-        let MqttIngestorConnection::Running(connection) = &mut self.connection else {
+        let MqttIngestorConnection::Running { connection, .. } = &mut self.connection else {
             return Ok(IngestorBatch::ResumeRequired);
         };
         match Self::read_batch(connection.as_mut(), request, cancellation).await {
@@ -1443,7 +1416,7 @@ impl BrokerIngestorConnector for MqttTopicIngestor {
                 // A read that loses its connection drops it, and with it every publish the read
                 // took, which a persistent session delivers again once the ingestor resumes.
                 if error.current_context().ends_connection() {
-                    self.disconnect();
+                    self.disconnect_failed_connection(&error);
                 }
                 Err(error.change_context(IngestorError::Read {
                     connector: ConnectorKind::Mqtt.keyword(),
@@ -1461,7 +1434,7 @@ impl BrokerIngestorConnector for MqttTopicIngestor {
         let context = IngestorError::Acknowledge {
             connector: ConnectorKind::Mqtt.keyword(),
         };
-        let MqttIngestorConnection::Running(connection) = &mut self.connection else {
+        let MqttIngestorConnection::Running { connection, .. } = &mut self.connection else {
             return Err(Report::new(MqttTopicIngestorError::Disconnected).change_context(context));
         };
         let Err(error) = connection.acknowledge(positions).await else {
@@ -1470,7 +1443,7 @@ impl BrokerIngestorConnector for MqttTopicIngestor {
         // An acknowledgement left unwritten waits where nothing writes it, so the connection is
         // dropped with it: the broker delivers again what it never saw acknowledged once the
         // ingestor resumes, and a later acknowledgement can never repeat one written late.
-        self.disconnect();
+        self.disconnect_failed_connection(&error);
         Err(error.change_context(context))
     }
 
@@ -1481,7 +1454,7 @@ impl BrokerIngestorConnector for MqttTopicIngestor {
     /// ingestor resumes, and no other connection can reject it, so its rejection fails.
     async fn reject(&mut self, positions: &[Self::Position]) -> IngestorResult<()> {
         let ended = match &self.connection {
-            MqttIngestorConnection::Running(connection) => connection.has_ended(),
+            MqttIngestorConnection::Running { connection, .. } => connection.has_ended(),
             MqttIngestorConnection::Disconnected
             | MqttIngestorConnection::RetiringSubscription
             | MqttIngestorConnection::Establishing(_)
@@ -1558,7 +1531,7 @@ mod tests {
             config,
             "default-client",
             MqttSession::Clean,
-            IngestorAcknowledgement::of(None, MqttReadAheadSettings::default()),
+            IngestorAcknowledgement::of(None),
             fixture.dns.clone(),
         )
     }
@@ -1605,7 +1578,6 @@ mod tests {
             session,
             qos: MqttQos::Qos1,
             acknowledgement_window: Some(nonzero!(1u64)),
-            read_ahead: MqttReadAheadSettings::default(),
         }
     }
 
@@ -1620,7 +1592,7 @@ mod tests {
             &config,
             "fallback",
             MqttSession::Persistent,
-            IngestorAcknowledgement::of(Some(nonzero!(1u64)), MqttReadAheadSettings::default()),
+            IngestorAcknowledgement::of(Some(nonzero!(1u64))),
             fixture.dns.clone(),
         )
         .expect("persistent MQTT client must be valid");
@@ -1641,7 +1613,7 @@ mod tests {
                 &config,
                 "bounded",
                 session,
-                IngestorAcknowledgement::of(Some(nonzero!(1u64)), MqttReadAheadSettings::default()),
+                IngestorAcknowledgement::of(Some(nonzero!(1u64))),
                 fixture.dns.clone(),
             )
             .expect("the bounded MQTT client is valid");
@@ -1652,193 +1624,38 @@ mod tests {
                 "a {session:?} session receives the full MQTT Remaining Length and fixed header"
             );
             assert_eq!(eventloop.options.read_batch_size(), 1);
+            assert_eq!(eventloop.options.topic_alias_max(), Some(0));
         }
     }
 
     #[nervix_primitives::test]
-    async fn an_acknowledging_connection_advertises_its_window_and_headroom_as_receive_maximum() {
-        struct Advertisement {
-            window: NonZeroU64,
-            headroom: NonZeroUsize,
-            advertised: u16,
-        }
-
+    async fn receive_maximum_matches_the_acknowledgement_window_within_protocol_limits() {
         let config = [entry("addr", "mqtt://127.0.0.1:1883")];
         let fixture = DnsFixture::start().await;
-        let default = MqttReadAheadSettings::default().headroom();
-        let configured = nonzero!(10usize);
-        let advertisements = [
-            Advertisement {
-                window: nonzero!(1u64),
-                headroom: default,
-                advertised: 65,
-            },
-            Advertisement {
-                window: nonzero!(2_000u64),
-                headroom: default,
-                advertised: 2_064,
-            },
-            Advertisement {
-                window: nonzero!(65_471u64),
-                headroom: default,
-                advertised: u16::MAX,
-            },
-            Advertisement {
-                window: nonzero!(65_472u64),
-                headroom: default,
-                advertised: u16::MAX,
-            },
-            Advertisement {
-                window: NonZeroU64::MAX,
-                headroom: default,
-                advertised: u16::MAX,
-            },
-            Advertisement {
-                window: nonzero!(1u64),
-                headroom: configured,
-                advertised: 11,
-            },
-            Advertisement {
-                window: nonzero!(2_000u64),
-                headroom: configured,
-                advertised: 2_010,
-            },
-            Advertisement {
-                window: nonzero!(65_525u64),
-                headroom: configured,
-                advertised: u16::MAX,
-            },
-            Advertisement {
-                window: nonzero!(65_526u64),
-                headroom: configured,
-                advertised: u16::MAX,
-            },
-        ];
-        for advertisement in advertisements {
-            nervix_primitives::task::consume_budget().await;
-            let read_ahead = MqttReadAheadSettings::resolve(Some(advertisement.headroom))
-                .assured("the fixture's headroom fits the native channel");
+        for (window, advertised, request_capacity) in [
+            (Some(NonZeroU64::MIN), 1, 1),
+            (Some(nonzero!(2_000u64)), 2_000, 2_000),
+            (Some(nonzero!(65_535u64)), u16::MAX, u16::MAX),
+            (Some(nonzero!(65_536u64)), u16::MAX, u16::MAX),
+            (Some(NonZeroU64::MAX), u16::MAX, u16::MAX),
+            (None, u16::MAX, 1),
+        ] {
+            let acknowledgement = IngestorAcknowledgement::of(window);
             let UnstartedConnection { eventloop, .. } = MqttTopicIngestorPlan::client_from_config(
                 &config,
                 "windowed",
                 MqttSession::Persistent,
-                IngestorAcknowledgement::of(Some(advertisement.window), read_ahead),
+                acknowledgement,
                 fixture.dns.clone(),
             )
-            .expect("an acknowledging MQTT client is valid");
+            .expect("the MQTT client is valid");
 
+            assert_eq!(eventloop.options.receive_maximum(), Some(advertised));
             assert_eq!(
-                eventloop.options.receive_maximum(),
-                Some(advertisement.advertised),
-                "a window of {} is advertised with a headroom of {}, as far as MQTT can carry",
-                advertisement.window,
-                advertisement.headroom
+                acknowledgement.request_capacity().get(),
+                usize::from(request_capacity)
             );
         }
-        let UnstartedConnection { eventloop, .. } = MqttTopicIngestorPlan::client_from_config(
-            &config,
-            "on-receipt",
-            MqttSession::Clean,
-            IngestorAcknowledgement::of(None, MqttReadAheadSettings::default()),
-            fixture.dns.clone(),
-        )
-        .expect("a client that acknowledges on receipt is valid");
-        assert_eq!(
-            eventloop.options.receive_maximum(),
-            None,
-            "a client that acknowledges every publish on receipt advertises no window"
-        );
-    }
-
-    #[test]
-    fn read_ahead_reserves_the_receive_maximum_and_separate_qos_zero_headroom() {
-        let default = MqttReadAheadSettings::default();
-        let on_receipt = IngestorAcknowledgement::of(None, default);
-        assert_eq!(on_receipt.read_ahead().get(), 64);
-        assert_eq!(
-            on_receipt.request_capacity(),
-            NonZeroUsize::MIN,
-            "a connection that acknowledges on receipt queues one request at a time"
-        );
-
-        let sequential = IngestorAcknowledgement::of(Some(NonZeroU64::MIN), default);
-        assert_eq!(
-            sequential,
-            IngestorAcknowledgement::Manual {
-                receive_maximum: nonzero!(65u16),
-                headroom: nonzero!(64usize),
-            }
-        );
-        assert_eq!(sequential.read_ahead().get(), 129);
-        assert_eq!(sequential.request_capacity().get(), 65);
-
-        let parallel = IngestorAcknowledgement::of(Some(nonzero!(2_000u64)), default);
-        assert_eq!(
-            parallel,
-            IngestorAcknowledgement::Manual {
-                receive_maximum: nonzero!(2_064u16),
-                headroom: nonzero!(64usize),
-            }
-        );
-        assert_eq!(parallel.read_ahead().get(), 2_128);
-        assert_eq!(parallel.request_capacity().get(), 2_064);
-
-        let wide = IngestorAcknowledgement::of(Some(nonzero!(70_000u64)), default);
-        assert_eq!(
-            wide,
-            IngestorAcknowledgement::Manual {
-                receive_maximum: NonZeroU16::MAX,
-                headroom: nonzero!(64usize),
-            }
-        );
-        assert_eq!(wide.read_ahead().get(), 65_599);
-        assert_eq!(wide.request_capacity().get(), usize::from(u16::MAX));
-    }
-
-    #[test]
-    fn a_configured_headroom_sizes_the_advertised_window_qos_zero_quota_and_no_ack_read_ahead() {
-        let read_ahead = MqttReadAheadSettings::resolve(Some(nonzero!(3usize)))
-            .assured("three publishes fit the native channel");
-
-        let on_receipt = IngestorAcknowledgement::of(None, read_ahead);
-        assert_eq!(
-            on_receipt,
-            IngestorAcknowledgement::OnReceipt {
-                headroom: nonzero!(3usize)
-            }
-        );
-        assert_eq!(
-            on_receipt.read_ahead().get(),
-            3,
-            "NO ACK reads ahead exactly the configured headroom"
-        );
-        assert_eq!(on_receipt.request_capacity(), NonZeroUsize::MIN);
-
-        let sequential = IngestorAcknowledgement::of(Some(NonZeroU64::MIN), read_ahead);
-        assert_eq!(
-            sequential,
-            IngestorAcknowledgement::Manual {
-                receive_maximum: nonzero!(4u16),
-                headroom: nonzero!(3usize),
-            }
-        );
-        assert_eq!(
-            sequential.read_ahead().get(),
-            7,
-            "the advertised window and a QoS 0 quota of the configured headroom"
-        );
-        assert_eq!(sequential.request_capacity().get(), 4);
-
-        let wide = IngestorAcknowledgement::of(Some(nonzero!(70_000u64)), read_ahead);
-        assert_eq!(
-            wide,
-            IngestorAcknowledgement::Manual {
-                receive_maximum: NonZeroU16::MAX,
-                headroom: nonzero!(3usize),
-            },
-            "MQTT still caps the advertised Receive Maximum at 65,535"
-        );
-        assert_eq!(wide.read_ahead().get(), 65_538);
     }
 
     #[test]
@@ -1880,7 +1697,7 @@ mod tests {
     }
 
     #[nervix_primitives::test]
-    async fn prepared_clients_keep_each_units_read_ahead_count_separate() {
+    async fn instances_open_from_shared_prepared_client_settings() {
         let fixture = DnsFixture::start().await;
         let first_unit = resolving_node(&fixture);
         let second_unit = resolving_node(&fixture);
@@ -1892,16 +1709,6 @@ mod tests {
         let second = MqttTopicIngestor::open(prepared, &second_unit.host(), 0)
             .await
             .expect("an MQTT ingestor opens without connecting");
-
-        for _ in 0..3 {
-            first.read_ahead_reports.overflow.record_dropped_payload();
-        }
-        for _ in 0..7 {
-            second.read_ahead_reports.overflow.record_dropped_payload();
-        }
-
-        assert_eq!(first_unit.observations().dropped_payloads, 3);
-        assert_eq!(second_unit.observations().dropped_payloads, 7);
         assert!(Arc::ptr_eq(&first.plan.instances, &second.plan.instances));
     }
 
@@ -2143,7 +1950,6 @@ mod tests {
             session: MqttSession::Persistent,
             qos: MqttQos::Qos1,
             acknowledgement_window: Some(nonzero!(1u64)),
-            read_ahead: MqttReadAheadSettings::default(),
         });
         assert_eq!(
             plan.subscribe_filter,
@@ -2310,7 +2116,7 @@ mod tests {
         };
         let (resumed, mut connection) = tokio::join!(ingestor.resume(&host), grant);
         resumed.expect("the scripted broker granted the subscription");
-        // The connection reads this publish into its read-ahead, behind the rejected ones.
+        // This publish waits on the connection while the rejected ones are replayed.
         connection.write_publish(3, b"3").await;
         let first = MqttTopicIngestorPosition {
             publish: Publish::new("events", QoS::AtLeastOnce, b"1".to_vec(), None),
@@ -2483,7 +2289,3 @@ mod plan_properties;
 #[cfg(all(test, feature = "shuttle"))]
 #[path = "ingestor_shuttle_tests.rs"]
 mod shuttle_tests;
-
-#[cfg(test)]
-#[path = "ingestor/overflow_fixture.rs"]
-mod overflow_fixture;

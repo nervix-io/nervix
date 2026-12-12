@@ -443,7 +443,13 @@ impl Runtime {
             parked_capacity,
         } = spec;
         let branch_ttl = retention.map(|policy| policy.ttl);
-        let branch_capacity = retention.map(|policy| policy.max_branches);
+        // The unit keeps the share of the count that schedules it, current or, while keys move,
+        // previous.
+        let previous = transition.as_ref().map(|transition| transition.previous);
+        let branch_capacity = match retention {
+            None => None,
+            Some(policy) => partitioning.unit_branch_share(previous, policy.max_branches, unit),
+        };
         let runtime = self.clone();
         let domain = domain.clone();
         let expiration_scan_interval = self.inner.branch_expiration_scan_interval;
