@@ -90,17 +90,21 @@ mod shuttle_tests {
                 required: 4096,
                 maximum: 1024,
             };
-            let first_reporter = shuttle::thread::spawn(move || first.stop(first_fault));
-            let second_reporter = shuttle::thread::spawn(move || second.stop(second_fault));
-            let observed = shuttle::future::block_on(stop.wait());
-            first_reporter
-                .join()
-                .expect("the first driver callback finishes");
-            second_reporter
-                .join()
-                .expect("the second driver callback finishes");
-            assert!(observed == first_fault || observed == second_fault);
-            assert_eq!(stop.failure(), Some(observed));
+            shuttle::future::block_on(async {
+                let first_reporter =
+                    nervix_primitives::task::spawn(async move { first.stop(first_fault) });
+                let second_reporter =
+                    nervix_primitives::task::spawn(async move { second.stop(second_fault) });
+                let observed = stop.wait().await;
+                first_reporter
+                    .await
+                    .expect("the first driver callback finishes");
+                second_reporter
+                    .await
+                    .expect("the second driver callback finishes");
+                assert!(observed == first_fault || observed == second_fault);
+                assert_eq!(stop.failure(), Some(observed));
+            });
         });
     }
 }
