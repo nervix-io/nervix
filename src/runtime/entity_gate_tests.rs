@@ -11,8 +11,8 @@ use std::time::Duration;
 use nervix_interconnect::EntityGatePurpose;
 use nervix_models::{
     AckMode, ClusterNodeName, CoordinationIdentity, CreateEmitter, CreateJunction, CreateRelay,
-    EmitterEntity, EmitterName, GateOperation, IngestQuiesceMode, IngestorName,
-    ModelKind, ModelName, NodeParametrization, NodeRef, ProcessorInputWhere, ProcessorInputs,
+    EmitterEntity, EmitterName, GateOperation, IngestQuiesceMode, IngestorName, ModelKind,
+    ModelName, NodeParametrization, NodeRef, ProcessorInputWhere, ProcessorInputs,
     ProcessorOutputs, RelayName, RelayParametrization, RetryPolicy, ScheduledDomain, ZeroMqEmitter,
     ZeroMqPushEmitter,
 };

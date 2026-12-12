@@ -24,7 +24,9 @@ use std::{
 
 use arrow_array::{Int64Array, RecordBatch};
 use meticulous::{OptionExt as _, ResultExt as _};
-use nervix_client_core::{Client, CommandOutcome, ConnectOptions, ExecutionHandle, ProducerOutcome};
+use nervix_client_core::{
+    Client, CommandOutcome, ConnectOptions, ExecutionHandle, ProducerOutcome,
+};
 use nervix_client_wire::{
     CellView, Leadership, StateInspectionPage, StateInspectionResult, StateInspectionUnit,
 };
@@ -102,8 +104,9 @@ fn whole_nodes_replay_partition_restart_and_leader_loss_during_relocation() {
 fn whole_nodes_end_a_move_whose_leader_is_lost_before_its_switch() {
     Scenario {
         name: "a move whose leader is lost before its switch",
-        fault_plan: "crash the leader while it holds the relocation of the deduplicator before the \
-                     switch; the next leader ends the move and the resumed command moves it once",
+        fault_plan: "crash the leader while it holds the relocation of the deduplicator before \
+                     the switch; the next leader ends the move and the resumed command moves it \
+                     once",
         seeds: &[41],
     }
     .check(configuration, |run| {
@@ -132,14 +135,18 @@ fn whole_nodes_finish_a_move_whose_leader_is_lost_after_its_switch() {
 fn whole_nodes_keep_the_copy_of_a_destination_restarted_before_the_switch() {
     Scenario {
         name: "a move whose destination restarts before its switch",
-        fault_plan: "crash and restart the destination of the relocation after it confirmed its copy \
-                     and before the switch, holding back its new run's record until the switch",
+        fault_plan: "crash and restart the destination of the relocation after it confirmed its \
+                     copy and before the switch, holding back its new run's record until the \
+                     switch",
         seeds: &[41],
     }
     .check(configuration, |run| {
         Fixture::new()
             .assured("the simulation provisions node directories and certificates")
-            .run(run, Check::Move(MoveFault::DestinationRestartedBeforeSwitch))
+            .run(
+                run,
+                Check::Move(MoveFault::DestinationRestartedBeforeSwitch),
+            )
     });
 }
 
@@ -147,8 +154,8 @@ fn whole_nodes_keep_the_copy_of_a_destination_restarted_before_the_switch() {
 fn whole_nodes_complete_a_move_whose_source_is_cut_off_from_the_leader_while_it_prepares() {
     Scenario {
         name: "a move whose source is cut off from the leader while it prepares",
-        fault_plan: "sever the link between the deduplicator's owner and the leader as the relocation \
-                     starts, for less than the unavailability timeout, then mend it",
+        fault_plan: "sever the link between the deduplicator's owner and the leader as the \
+                     relocation starts, for less than the unavailability timeout, then mend it",
         seeds: &[41],
     }
     .check(configuration, |run| {
@@ -308,14 +315,16 @@ impl Fixture {
         };
         match check {
             Check::Start => run.simulate(setup),
-            Check::Disrupt | Check::Move(_) => run.simulate_with_control(setup, move |simulation| {
-                if let Ok(FaultRequest { fault, applied }) = requested.try_recv() {
-                    fault.apply(simulation, &controls);
-                    applied
-                        .send(())
-                        .assured("the observer waits for the controller to apply its fault");
-                }
-            }),
+            Check::Disrupt | Check::Move(_) => {
+                run.simulate_with_control(setup, move |simulation| {
+                    if let Ok(FaultRequest { fault, applied }) = requested.try_recv() {
+                        fault.apply(simulation, &controls);
+                        applied
+                            .send(())
+                            .assured("the observer waits for the controller to apply its fault");
+                    }
+                })
+            }
         }
     }
 
@@ -690,9 +699,12 @@ async fn move_plan(
             let moving = AbortOnDropHandle::new(spawn(async move {
                 coordinator.execute_prepared(&attempt).await
             }));
-            timeout(READY, pauses.wait_for_ownership_handoff_commit_pause(&domain))
-                .await
-                .map_err(|_| io::Error::other("the relocation never reached its switch"))?;
+            timeout(
+                READY,
+                pauses.wait_for_ownership_handoff_commit_pause(&domain),
+            )
+            .await
+            .map_err(|_| io::Error::other("the relocation never reached its switch"))?;
             expect_move_line(survivor, roles.source, "preparing").await?;
             trace.record(
                 "observer",
@@ -730,14 +742,20 @@ async fn move_plan(
             let moving = AbortOnDropHandle::new(spawn(async move {
                 coordinator.execute_prepared(&attempt).await
             }));
-            timeout(READY, pauses.wait_for_ownership_handoff_commit_pause(&domain))
-                .await
-                .map_err(|_| io::Error::other("the relocation never reached its switch"))?;
+            timeout(
+                READY,
+                pauses.wait_for_ownership_handoff_commit_pause(&domain),
+            )
+            .await
+            .map_err(|_| io::Error::other("the relocation never reached its switch"))?;
             request(&faults, Fault::Crash(roles.destination)).await?;
             request(&faults, Fault::Restart(roles.destination)).await?;
             trace.record(
                 "observer",
-                format!("{} restarted after it confirmed its copy", roles.destination),
+                format!(
+                    "{} restarted after it confirmed its copy",
+                    roles.destination
+                ),
             );
             pauses.release_ownership_handoff_commit_pause(&domain);
             wait_for_dedupe_line(survivor, |line| {
@@ -778,7 +796,10 @@ async fn move_plan(
             answer.message
         )));
     }
-    trace.record("observer", "the relocation answered once with the move it made");
+    trace.record(
+        "observer",
+        "the relocation answered once with the move it made",
+    );
     wait_for_dedupe_line(survivor, |line| !line.contains("move=")).await?;
     wait_for_state(survivor, Some(&roles.destination_node())).await?;
     trace.record(

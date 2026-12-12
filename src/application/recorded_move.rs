@@ -49,8 +49,10 @@ use nervix_primitives::{
 use tracing::{debug, info, warn};
 
 use super::{completion::ApplicationProgressObserver, session_service::SessionServiceImpl};
-use crate::cluster::ClusterStateWatcher;
-use crate::runtime::{OwnershipHandoffError, OwnershipHandoffResult};
+use crate::{
+    cluster::ClusterStateWatcher,
+    runtime::{OwnershipHandoffError, OwnershipHandoffResult},
+};
 
 /// The recorded moves a run of this node carries.
 #[derive(Debug, Default)]

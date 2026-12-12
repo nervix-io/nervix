@@ -5,7 +5,8 @@ use nonzero_ext::nonzero;
 use crate::{
     AckMode, BranchKeyFingerprint, ClusterNodeIncarnation, ClusterNodeName, ClusterSchedule,
     CommandExecutionReference, CreateIngestor, CreateJunction, CreateRelay, CreateSchema,
-    DomainName, DomainSchedule, DomainWrites, EndpointIngestMode, FlushPolicy, HttpEndpointIngestor, HttpIngestor, IngestQuiesceMode, IngestorEntity, Model, ModelKind,
+    DomainName, DomainSchedule, DomainWrites, EndpointIngestMode, FlushPolicy,
+    HttpEndpointIngestor, HttpIngestor, IngestQuiesceMode, IngestorEntity, Model, ModelKind,
     MoveId, MoveKind, MovePhase, MoveRecord, NodeParametrization, NodeRef, NodeRun, NodeSchedule,
     NodeUnitRef, OwnershipStateComponent, PlacementGroup, ProcessorInputs, ProcessorOutput,
     ProcessorOutputs, RelayParametrization, ResolvedParametrization, ScheduledDomain,
