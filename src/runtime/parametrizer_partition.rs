@@ -1062,13 +1062,16 @@ impl Runtime {
             ),
             unit,
         );
-        let service = nervix_primitives::expect_lint!(
-            nervix::sync_acquisition,
-            "one short lookup finds the partition's published view and releases the map guard",
-            self.inner.parametrizer_partitions.get(&key),
-        )
-        .map(|service| service.value().clone())
-        .ok_or_else(|| Report::new(BranchOwnershipError::Unavailable))?;
+        let service = {
+            let Some(service) = nervix_primitives::expect_lint!(
+                nervix::sync_acquisition,
+                "one short lookup finds the partition's published view and releases the map guard",
+                self.inner.parametrizer_partitions.get(&key),
+            ) else {
+                return Err(Report::new(BranchOwnershipError::Unavailable));
+            };
+            service.value().clone()
+        };
         let view = service.view.load_full();
         if view.owner.as_ref() != Some(&service.scheduled_owner) {
             return Err(Report::new(BranchOwnershipError::Unavailable));
