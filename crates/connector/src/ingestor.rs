@@ -1305,8 +1305,6 @@ mod tests {
         task::Poll,
     };
 
-    use nervix_primitives::sync::Arc;
-
     use super::*;
 
     #[nervix_primitives::test]
