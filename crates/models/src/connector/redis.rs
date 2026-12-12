@@ -161,6 +161,7 @@ pub struct RedisPubSubIngestor {
     pub client: ClientName,
     pub subscription: RedisSubscriptionTarget,
     pub mode: RedisPubSubIngestMode,
+    pub rate_limits: crate::RateLimits,
     pub quiesce: IngestQuiesceMode,
 }
 
@@ -314,7 +315,7 @@ impl IngestorDeclaration for RedisPubSubIngestor {
         // Redis has no retained Pub/Sub backlog. Intake must keep reading and buffer or drop.
         quiesce: &[DeclaredQuiesce::BUFFER, DeclaredQuiesce::DROP],
         // Redis sends every Pub/Sub message the moment it is published and keeps none.
-        rate_limit: crate::RateLimitDeclaration::Unheld,
+        rate_limit: crate::RateLimitDeclaration::Throttled,
         locator: Some(CHANNEL_LOCATOR),
         options: &[],
         bounds: REDIS_INGESTOR_BOUNDS,
@@ -346,6 +347,14 @@ impl IngestorEntityBody for RedisPubSubIngestor {
 
     fn quiesce_mut(&mut self) -> &mut IngestQuiesceMode {
         &mut self.quiesce
+    }
+
+    fn rate_limits(&self) -> &crate::RateLimits {
+        &self.rate_limits
+    }
+
+    fn rate_limits_mut(&mut self) -> Option<&mut crate::RateLimits> {
+        Some(&mut self.rate_limits)
     }
 
     fn acknowledgement(&self) -> IngestAcknowledgement<'_> {

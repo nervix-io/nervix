@@ -184,6 +184,7 @@ pub struct NatsSubjectIngestor {
     pub queue_group: NatsQueueGroupName,
     pub instances: crate::IngestorInstances,
     pub mode: NatsIngestMode,
+    pub rate_limits: crate::RateLimits,
     pub quiesce: IngestQuiesceMode,
 }
 
@@ -333,7 +334,7 @@ impl IngestorDeclaration for NatsSubjectIngestor {
         quiesce: &[DeclaredQuiesce::BUFFER, DeclaredQuiesce::DROP],
         // Core NATS sends every message to its subscribers the moment it is published and keeps
         // none for a subscriber that has not read it.
-        rate_limit: crate::RateLimitDeclaration::Unheld,
+        rate_limit: crate::RateLimitDeclaration::Throttled,
         locator: Some(LocatorDeclaration {
             keywords: "SUBJECT",
             name: LocatorName::External(NatsSubjectName::DECLARATION),
@@ -375,6 +376,14 @@ impl IngestorEntityBody for NatsSubjectIngestor {
 
     fn quiesce_mut(&mut self) -> &mut IngestQuiesceMode {
         &mut self.quiesce
+    }
+
+    fn rate_limits(&self) -> &crate::RateLimits {
+        &self.rate_limits
+    }
+
+    fn rate_limits_mut(&mut self) -> Option<&mut crate::RateLimits> {
+        Some(&mut self.rate_limits)
     }
 
     fn acknowledgement(&self) -> IngestAcknowledgement<'_> {

@@ -2564,10 +2564,10 @@ delivers them again, possibly after the held delivery was admitted.
 ### Read budgets and rate-limit holds
 
 An ingestor's [`RATE LIMIT`](./ingestors.md#rate-limits) is host policy: the entity declares only
-whether, and in which delivery modes, its transport keeps what the host has not taken, and the host
-owns the allowance of each execution unit, its waits and its rejections. A connector learns of an
-allowance through the size of the reads it is asked for and the optional `IngestorReadHold`
-session-control hook, which the host also drives while a payload it took waits for a data-path
+whether each delivery mode holds its source or immediately consumes excess payloads as `THROTTLED`
+errors, and the host owns the allowance of each execution unit, its waits and its rejections. A
+connector learns of an allowance through the size of the reads it is asked for and the optional
+`IngestorReadHold` session-control hook, which the host also drives while a payload it took waits for a data-path
 permit.
 
 Before every broker read the host asks its services for the read's budget,
@@ -2578,8 +2578,9 @@ to how many one-unit payloads the clauses without `OF` admit now, or is `WaitUnt
 while any clause has no room for a single unit. A read takes no more than `max_messages`: an SQS
 receive and a NATS STREAM pull ask for no more, the gathering reads of Kafka, Pulsar, RabbitMQ and
 MQTT stop once they hold that many, and a ZeroMQ or Syslog read takes one message, so everything
-else stays with the transport. On `WaitUntil` the loop
-holds before reading, on a deadline of the boundary's timer, servicing its ingest group's flush
+else stays with the transport in a source-holding mode. A source that cannot be held back reads
+within its delivery window; its excess payloads become `THROTTLED` errors without a hold. On
+`WaitUntil` in a source-holding mode, the loop holds before reading, on a deadline of the boundary's timer, servicing its ingest group's flush
 cadence; a quiesce change or a stop ends the hold, and every turn asks for the budget again.
 `IngestorLoopServices::record_rate_limit_hold_started` counts each hold as it starts and
 `record_rate_limit_hold_ended` adds its length once it ended.

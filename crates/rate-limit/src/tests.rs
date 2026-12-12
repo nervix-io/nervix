@@ -54,7 +54,10 @@ fn a_later_refusal_refunds_every_earlier_clause_and_reports_the_latest_wait() {
     let before = limiter.generation(now).assured("same clock");
     assert_eq!(
         limiter.admit_at(&charges, now).assured("valid charges"),
-        Admission::WaitUntil(now + Duration::from_nanos(50))
+        Admission::WaitUntil {
+            clause: 2,
+            until: now + Duration::from_nanos(50),
+        }
     );
     assert_eq!(limiter.generation(now).assured("same clock"), before);
 }
@@ -257,7 +260,10 @@ fn a_refused_keyed_payload_neither_spends_nor_evicts_an_existing_key() {
                 now
             )
             .assured("second payload"),
-        Admission::WaitUntil(now + Duration::from_nanos(30))
+        Admission::WaitUntil {
+            clause: 1,
+            until: now + Duration::from_nanos(30),
+        }
     );
     assert_eq!(limiter.generation(now).assured("same clock"), before);
     assert_eq!(limiter.key_statistics(now).assured("same clock").evicted, 0);
@@ -347,7 +353,10 @@ fn rounded_rate_and_whole_burst_obey_the_exact_refill_boundary() {
         limiter
             .admit_at(&charges, now + Duration::from_nanos(7))
             .assured("one nanosecond short"),
-        Admission::WaitUntil(now + Duration::from_nanos(8))
+        Admission::WaitUntil {
+            clause: 0,
+            until: now + Duration::from_nanos(8),
+        }
     );
     assert_eq!(
         limiter
@@ -610,7 +619,7 @@ fn bolero_unit_capacity_is_exactly_what_admission_takes_before_it_waits() {
                                 .assured("a clause admits at most its burst of eight at once");
                             assert!(admitted <= 8, "admitted beyond every burst");
                         }
-                        Admission::WaitUntil(until) => break until,
+                        Admission::WaitUntil { until, .. } => break until,
                         refused => {
                             panic!("a unit charge of direct clauses was refused: {refused:?}")
                         }
@@ -729,7 +738,7 @@ fn admit_units_until_wait(limiter: &mut Limiter, now: Instant) -> (u32, Instant)
                     .checked_add(1)
                     .assured("a test burst is far below u32::MAX");
             }
-            Admission::WaitUntil(until) => return (admitted, until),
+            Admission::WaitUntil { until, .. } => return (admitted, until),
             other => {
                 panic!("a one-unit payload within every burst is admitted or waits: {other:?}")
             }

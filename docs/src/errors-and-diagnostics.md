@@ -2524,6 +2524,9 @@ own arms, which receive the failures before any route, read no `partial_output`.
 refused (the value that failed, for a payload read value by value) or of a payload its `RATE LIMIT`
 refused, and is null for every other error; only an ingestor's own arms
 receive such a payload, and the ingestor copies the bytes only while one of them reads the field.
+The optional `error.retry_after` is a `DURATION` when the failure says how long to wait before
+trying again. A `THROTTLED` rate-limit error fills it from the allowance engine's next admission
+time; other rate-limit errors leave it null. It is available in error-arm conditions and actions.
 An error handler whose own construction fails does not recursively invoke itself.
 
 A failed window result counts as one error with operation `window`. The output route's arms
@@ -2757,13 +2760,15 @@ ingestor could not decode one message it read: invalid Prometheus sample value: 
 same arms, the same counters and the same last decode rejection as a codec's refusal, with a null
 `error.payload`. Such a message has no row, so no route's error arms can receive it.
 
-A payload an ingestor's [`RATE LIMIT`](./ingestors.md#rate-limits) can never admit, because it
-costs more than a clause's `BURST`, or whose measure fails, is consumed the same way as a
-`RateLimitRejection`: a UUIDv7 reference, the class `limit` for a payload above the burst or
-`evaluation` for a failed measure, the operation `rate_limit`, the
-position of the clause from 1, the instant the host rejected it, the transport position its ingest
+A payload an ingestor's [`RATE LIMIT`](./ingestors.md#rate-limits) cannot admit is consumed as a
+`RateLimitRejection`: a UUIDv7 reference, the class `limit` for a payload above the burst,
+`evaluation` for a failed measure, or `throttled` when a source that cannot be held back has no
+allowance at arrival, and the operation `rate_limit`. A throttle names its clause from 1 in
+`error.operation_index`; other rate-limit rejections name it in their message. The rejection keeps
+the instant the host rejected it and the transport position its ingest
 metadata row names, and its cause, either the cost and the burst it exceeds or the measure's typed
-failure rendered once. The cause carries `nervix::error_boundary(outcome, ...)`, since the
+failure rendered once, or the remaining duration for a throttle. The cause carries
+`nervix::error_boundary(outcome, ...)`, since the
 rejection is a record outcome the host performs. The host offers it to the ingestor's own error
 arms as it offers a decode rejection, with the payload's bytes as `error.payload` only while an arm
 reads that field. A `LOG` action, or an arm list that does not handle it, publishes `ingestor
@@ -2773,7 +2778,8 @@ costing 40 exceeds the burst 16 of RATE LIMIT clause 1 from Kafka topic 'orders'
 operation as fields. The payload is never presented again, whatever the arms do: its
 acknowledgement root resolves with the rest of its batch once what the arms send is accepted, and
 `nervix_ingestor_rate_limit_rejected_total` or `nervix_ingestor_rate_limit_program_rejections_total`
-counts it. A `CLIENT PRODUCER` batch rejected this way is answered `processing_failed` with cause
+counts a permanent rejection; `nervix_ingestor_rate_limit_throttled_total` counts a throttle.
+A `CLIENT PRODUCER` batch rejected this way is answered `processing_failed` with cause
 `rejected` and the same record as its detail, while the ingestor's own arms run beside that answer
 with a null `error.payload`. A measure that could not run at all, as opposed to failing for one
 payload, ends the intake of its batch as `IngestorIntakeError::RateLimit`, which the host reports as

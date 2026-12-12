@@ -163,6 +163,12 @@ impl RuntimeEnvironment {
     /// admitted work goes through `executor`. A database a caller adds to it stages up to the
     /// default restore quota, since no volume was measured for it.
     pub(crate) fn transient(executor: Executor) -> Self {
+        // Unit tests may put temporary files on a separate volume. Product construction supplies
+        // its resolved path instead of using this transient fixture.
+        #[cfg(test)]
+        let temp_dir = std::env::temp_dir();
+        #[cfg(not(test))]
+        let temp_dir = PathBuf::from(super::DEFAULT_TEMP_DIR);
         Self {
             executor,
             outward_tls: nervix_tls::OutwardTlsPolicy::default(),
@@ -170,7 +176,7 @@ impl RuntimeEnvironment {
             db: None,
             restore_staging_max_bytes: RestoreStagingMaxBytes::default_value(&()),
             fault_injection: ConfiguredFaultInjection::default(),
-            temp_dir: PathBuf::from(super::DEFAULT_TEMP_DIR),
+            temp_dir,
         }
     }
 }
