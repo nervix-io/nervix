@@ -235,11 +235,6 @@ pub struct MqttTopicIngestor {
     pub quiesce: IngestQuiesceMode,
 }
 
-/// The node setting that sets the extra acknowledged publishes every `ACK`-mode `CONNECT`
-/// advertises, the separate QoS 0 read-ahead quota beside them, and the whole read-ahead under
-/// `NO ACK`, named as its definition in the MQTT connector names it.
-const READ_AHEAD_HEADROOM: &str = "mqtt-read-ahead-headroom";
-
 /// The largest Remaining Length an MQTT packet can declare. Its variable byte integer holds at most
 /// four bytes of seven value bits each.
 #[cfg_attr(
@@ -306,56 +301,50 @@ const SILENT_CONNECTION: WaitBound = WaitBound::ClientKey {
            s when omitted",
 };
 
+/// The ordinary broker silence bound applies while the stream is readable.
+const INGESTOR_SILENT_CONNECTION: WaitBound = WaitBound::ClientKey {
+    key: KEEP_ALIVE.name,
+    rule: "while reads can progress, two intervals, pinging after the first; uses the broker's \
+           Server Keep Alive when supplied, otherwise 60 s when omitted. While a publish waits \
+           for a read request, pings continue and the driver waits for demand before judging a \
+           missing reply",
+};
+
 /// What the connector of a MQTT TOPIC ingestor holds and how long it waits.
 const MQTT_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
     buffers: &[
         DeclaredBuffer {
-            holds: "each raw MQTT frame, whose protocol bound every CONNECT advertises as its \
-                    Maximum Packet Size; one packet is decoded before admission",
+            holds: "each raw MQTT frame, bounded by the Maximum Packet Size advertised at CONNECT",
             bound: BufferBound::Bounded {
                 capacity: BufferCapacity::Bytes(MQTT_MAXIMUM_PACKET_BYTES),
                 overflow: BufferOverflow::PeerDiscards,
             },
         },
         DeclaredBuffer {
-            holds: "each admitted publish including its packet headers, copied out of raw framing",
+            holds: "one decoded incoming packet, whose publish is taken only for an active read",
+            bound: BufferBound::Bounded {
+                capacity: BufferCapacity::Items {
+                    count: 1,
+                    unit: "packet per driver read",
+                },
+                overflow: BufferOverflow::Backpressure,
+            },
+        },
+        DeclaredBuffer {
+            holds: "the ingestor read's single reply, with admitted topic, payload and headers",
             bound: BufferBound::Bounded {
                 capacity: BufferCapacity::Setting("max_packet_size, 10240 bytes when omitted"),
                 overflow: BufferOverflow::DropAndCount,
             },
         },
         DeclaredBuffer {
-            holds: "ACK-mode QoS 1/2 outcomes in the packet-ordered read-ahead queue",
+            holds: "QoS 1 and QoS 2 outcomes the broker can have in flight; the driver tracks \
+                    these by MQTT packet identifier without retaining their payloads",
             bound: BufferBound::Bounded {
                 capacity: BufferCapacity::Setting(
-                    "the Receive Maximum every CONNECT advertises, ACK PARALLEL MAX or 1 under \
-                     ACK SEQUENTIAL plus node setting mqtt-read-ahead-headroom up to 65,535",
+                    "the advertised Receive Maximum: 1 under ACK SEQUENTIAL, ACK PARALLEL MAX up \
+                     to 65,535 under ACK PARALLEL, 65,535 under NO ACK",
                 ),
-                overflow: BufferOverflow::Backpressure,
-            },
-        },
-        DeclaredBuffer {
-            holds: "ACK-mode QoS 0 outcomes alongside the reserved acknowledged capacity in the \
-                    same packet-ordered read-ahead queue",
-            bound: BufferBound::Bounded {
-                capacity: BufferCapacity::NodeSetting(READ_AHEAD_HEADROOM),
-                overflow: BufferOverflow::DropAndCount,
-            },
-        },
-        DeclaredBuffer {
-            holds: "NO ACK outcomes in the packet-ordered read-ahead queue",
-            bound: BufferBound::Bounded {
-                capacity: BufferCapacity::NodeSetting(READ_AHEAD_HEADROOM),
-                overflow: BufferOverflow::Backpressure,
-            },
-        },
-        DeclaredBuffer {
-            holds: "the next classified packet outcome held for room in read-ahead",
-            bound: BufferBound::Bounded {
-                capacity: BufferCapacity::Items {
-                    count: 1,
-                    unit: "outcome",
-                },
                 overflow: BufferOverflow::Backpressure,
             },
         },
@@ -397,16 +386,20 @@ const MQTT_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
         },
         DeclaredWait {
             wait: "a silent connection",
-            bound: SILENT_CONNECTION,
+            bound: INGESTOR_SILENT_CONNECTION,
         },
     ],
     driver_limits: &[
-        "A publish above the admission bound is acknowledged before it is counted as oversized; \
-         its topic, payload and properties never enter read-ahead. The raw framing bound is \
-         MQTT's protocol maximum, separate from the admission bound.",
-        "ACK-mode QoS 0 overflow is counted immediately and never consumes an acknowledged \
-         outcome's reserved capacity. An oversized QoS 0 publish refused here counts as overflow \
-         only. NO ACK retains backpressure.",
+        "The driver reads one packet at a time, accepts no incoming topic aliases and leaves the \
+         next publish unread between host reads. A read interrupted during the handoff can take \
+         the same reply on its next read.",
+        "Nervix keeps writing keep-alive pings and requested acknowledgements while a publish \
+         waits. A reply behind that publish can be read only when the host asks for it.",
+        "An oversized publish is acknowledged before the ingestor counts its size rejection. The \
+         raw packet bound is MQTT's protocol maximum, separate from max_packet_size.",
+        "MQTT flow control only limits in-flight QoS 1 and 2. The TCP receive window holds the \
+         broker back when the socket fills. The broker's queue and session policies determine \
+         whether unread publishes remain available, including best-effort QoS 0.",
     ],
 };
 

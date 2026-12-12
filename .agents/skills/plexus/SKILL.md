@@ -53,8 +53,8 @@ alteration operations that the owning chapter supports.
 For MQTT ingestors, read [Ingestors → MQTT](../../../docs/src/ingestors.md#mqtt) for the session/QoS/mode
 pairings and the broker's shared-subscription requirement, including with one instance. Read its
 session and identity rules before sharing a client between entities or promising recovery after an
-owner change. Its acknowledgement section distinguishes QoS 0 overflow, acknowledged capacity,
-keep-alive during downstream stalls and the refusal of a broker grant below the declared QoS.
+owner change. Its acknowledgement section explains the MQTT Receive Maximum, keep-alive during a slow graph,
+and the broker policies that govern unread QoS 0 publishes.
 For MQTT retained publication, typed publish properties and user-property headers, read
 [Emitters → MQTT](../../../docs/src/emitters.md#mqtt) for their exact types, limits and retry contract.
 For an MQTT broker refusal, check the outcome tables in the MQTT sections for the affected ingestor or

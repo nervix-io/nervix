@@ -1401,10 +1401,8 @@ those beneath `IngestorError`, so `DESCRIBE INGESTOR` shows the deepest cause: t
 error or the driver's description. The task that drives an ingestor's connection hands the lost
 connection to the ingestor's next read, or to an acknowledgement that finds the connection ended,
 which keeps it beneath `MqttTopicIngestorError::Acknowledge`; a task that fails without a report keeps its
-`JoinError` beneath `MqttTopicIngestorError::Driver`. An acknowledgement that meets the task holding a
-publish for room in a full read-ahead fails as `MqttTopicIngestorError::ReadAheadFull`, naming the
-read-ahead's capacity, because nothing would write it before the host reads again, and one whose
-connection wrote nothing for a keep-alive interval fails as
+`JoinError` beneath `MqttTopicIngestorError::Driver`. An acknowledgement whose connection wrote
+nothing for one keep-alive interval fails as
 `MqttTopicIngestorError::AcknowledgementDeadline`, naming the keep-alive. The same causes apply when an
 ingestor read acknowledges an oversized publish: they remain beneath `IngestorError::Read`, and the
 ingestor drops the connection. A successfully acknowledged oversized publish is an ordinary

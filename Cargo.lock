@@ -6615,7 +6615,7 @@ dependencies = [
 [[package]]
 name = "mqttbytes-core-next"
 version = "0.34.0"
-source = "git+https://github.com/nervix-io/rumqtt.git?rev=1c9db508917d69c502e87f445a116b937bea1959#1c9db508917d69c502e87f445a116b937bea1959"
+source = "git+https://github.com/nervix-io/rumqtt.git?rev=18e14b6c80ce3550dbb244febff438f77ae04e60#18e14b6c80ce3550dbb244febff438f77ae04e60"
 dependencies = [
  "bytes",
  "thiserror 2.0.21",
@@ -11536,7 +11536,7 @@ dependencies = [
 [[package]]
 name = "rumqttc-core-next"
 version = "0.34.0"
-source = "git+https://github.com/nervix-io/rumqtt.git?rev=1c9db508917d69c502e87f445a116b937bea1959#1c9db508917d69c502e87f445a116b937bea1959"
+source = "git+https://github.com/nervix-io/rumqtt.git?rev=18e14b6c80ce3550dbb244febff438f77ae04e60#18e14b6c80ce3550dbb244febff438f77ae04e60"
 dependencies = [
  "async-tungstenite",
  "rustls-native-certs",
@@ -11550,7 +11550,7 @@ dependencies = [
 [[package]]
 name = "rumqttc-next"
 version = "0.34.0"
-source = "git+https://github.com/nervix-io/rumqtt.git?rev=1c9db508917d69c502e87f445a116b937bea1959#1c9db508917d69c502e87f445a116b937bea1959"
+source = "git+https://github.com/nervix-io/rumqtt.git?rev=18e14b6c80ce3550dbb244febff438f77ae04e60#18e14b6c80ce3550dbb244febff438f77ae04e60"
 dependencies = [
  "rumqttc-v5-next",
 ]
@@ -11558,7 +11558,7 @@ dependencies = [
 [[package]]
 name = "rumqttc-v5-next"
 version = "0.34.0"
-source = "git+https://github.com/nervix-io/rumqtt.git?rev=1c9db508917d69c502e87f445a116b937bea1959#1c9db508917d69c502e87f445a116b937bea1959"
+source = "git+https://github.com/nervix-io/rumqtt.git?rev=18e14b6c80ce3550dbb244febff438f77ae04e60#18e14b6c80ce3550dbb244febff438f77ae04e60"
 dependencies = [
  "async-tungstenite",
  "bytes",

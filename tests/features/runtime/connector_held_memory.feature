@@ -235,8 +235,6 @@ Feature: Connector buffers contribute to the node's held memory
     Then every node eventually reports held memory "total" between 0 and 0 bytes
 
     Examples:
-      | nodes | broker | client                                                                                                                                                  | kind         | locator                                      | destination |
-      | 1     | Redis  | CREATE REDIS CLIENT broker POOL SIZE MIN 1 MAX 1 CONFIG {'addr' = '{{redis_addr}}', 'subscription_buffer_messages' = '2', 'idle_timeout_ms' = '60000'}; | REDIS PUBSUB | CHANNEL 'held_{{test_id}}'                   | channel     |
-      | 3     | Redis  | CREATE REDIS CLIENT broker POOL SIZE MIN 1 MAX 1 CONFIG {'addr' = '{{redis_addr}}', 'subscription_buffer_messages' = '2', 'idle_timeout_ms' = '60000'}; | REDIS PUBSUB | CHANNEL 'held_{{test_id}}'                   | channel     |
-      | 1     | MQTT   | CREATE MQTT CLIENT broker CONFIG {'addr' = '{{mqtt_addr}}', 'client_id' = 'read-ahead-{{test_id}}'};                                                    | MQTT TOPIC   | TOPIC 'held_{{test_id}}' SESSION CLEAN QOS 0 | topic       |
-      | 3     | MQTT   | CREATE MQTT CLIENT broker CONFIG {'addr' = '{{mqtt_addr}}', 'client_id' = 'read-ahead-{{test_id}}'};                                                    | MQTT TOPIC   | TOPIC 'held_{{test_id}}' SESSION CLEAN QOS 0 | topic       |
+      | nodes | broker | client                                                                                                                                                  | kind         | locator                    | destination |
+      | 1     | Redis  | CREATE REDIS CLIENT broker POOL SIZE MIN 1 MAX 1 CONFIG {'addr' = '{{redis_addr}}', 'subscription_buffer_messages' = '2', 'idle_timeout_ms' = '60000'}; | REDIS PUBSUB | CHANNEL 'held_{{test_id}}' | channel     |
+      | 3     | Redis  | CREATE REDIS CLIENT broker POOL SIZE MIN 1 MAX 1 CONFIG {'addr' = '{{redis_addr}}', 'subscription_buffer_messages' = '2', 'idle_timeout_ms' = '60000'}; | REDIS PUBSUB | CHANNEL 'held_{{test_id}}' | channel     |
