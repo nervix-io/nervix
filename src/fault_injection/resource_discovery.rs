@@ -10,8 +10,9 @@
     nervix::layer(harness, reason = "scenario-owned resource source visibility")
 )]
 
+use meticulous::OptionExt as _;
 use nervix_models::ClusterNodeName;
-use nervix_primitives::sync::atomic::Ordering;
+use nervix_primitives::sync::{atomic::Ordering, watch};
 
 use super::{CommandPausePoint, FaultInjection};
 
@@ -27,12 +28,23 @@ impl FaultInjection {
             .await;
     }
 
-    /// Restore the real source view; the next ordinary reconciliation may transfer the archive.
+    /// Restore the real source view and wake a resource owner waiting for an actual source event.
     pub fn resume_resource_source_discovery_on(&self, node: &ClusterNodeName) {
         let point = CommandPausePoint::ResourceSourceDiscovery(node.clone());
         let pause = self.command_pause(&point);
         self.inner.command_pauses.remove(&point);
         pause.release();
+        self.inner
+            .resource_source_discovery_changes
+            .send_modify(|revision| {
+                *revision = revision
+                    .checked_add(1)
+                    .assured("the scenario revision fits in u64");
+            });
+    }
+
+    pub(crate) fn subscribe_resource_source_discovery_changes(&self) -> watch::Receiver<u64> {
+        self.inner.resource_source_discovery_changes.subscribe()
     }
 
     pub(crate) fn resource_source_discovery_is_deferred(&self, node: &ClusterNodeName) -> bool {

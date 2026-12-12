@@ -61,9 +61,12 @@ This is the part of Nervix where Raft-backed consistency matters. It keeps clust
 ## Durability And Recovery
 
 Reconciliation cadences and local concurrency are node capabilities. Membership, scheduling,
-resource replication, application-health probing, transaction/archive maintenance and restore
-staging each use the immutable settings of their node incarnation. Transaction recovery retains
-its rotating cursor while bounding concurrent recoveries; lowering its concurrency does not
+application-health probing, transaction/archive maintenance and restore staging each use the
+immutable settings of their node incarnation. Resource replication wakes when a version or replica
+status commits, node availability changes, leadership changes, or an in-flight upload installation
+ends while the leader waits to recover it. Only a failed copy with no recovery notification uses
+the node's resource replication retry interval. Transaction recovery
+retains its rotating cursor while bounding concurrent recoveries; lowering its concurrency does not
 favor the first transaction identities. Resource replication keeps its independent concurrency
 bound. [Node Settings](node-settings.md#control-plane-and-session-capabilities) owns the
 declarations, defaults and inspection of these capabilities.
