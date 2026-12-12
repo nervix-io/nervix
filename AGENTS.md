@@ -2024,9 +2024,10 @@ text calls CRAP a gate; report integrity is mandatory, and the only complexity v
   `tests/kani-inventory.toml`. Use the pinned verifier through `just install-kani`,
   `just validate-kani` and `just test-kani [proof-id]`; retain typed results and raw logs under
   `target/kani/results`. A timeout, unsupported reachable operation, absent witness or missing
-  compiled harness is a failed claim, never a passing skip. Proofs complement owner unit tests,
-  public scenarios and applicable concurrency checks; they do not assert network delivery or
-  physical durability.
+  compiled harness is a failed claim, never a passing skip. CI verifies the complete inventory for
+  a pull request labeled `kani` and judges its run record for the tested revision; release
+  evidence requires that check. Proofs complement owner unit tests, public scenarios and
+  applicable concurrency checks; they do not assert network delivery or physical durability.
 - Run every Rust build, check, lint and test through host-configured kache. Bypassing it
   recompiles cached work and copies artifacts privately. Never unset, clear or override
   `RUSTC_WRAPPER`, `CARGO_BUILD_RUSTC_WRAPPER` or `build.rustc-wrapper` (an empty
@@ -2084,7 +2085,8 @@ runs, and adding, removing or renaming one updates that table. Adding or removin
 and restarts a running Check, so set labels before the run you mean to keep.
 
 - Carry the label of each optional check a change affects: `shuttle`, `loom` or `turmoil` for that
-  mode, each running in its own job with its replay check or qualification; `client-conformance` for
+  mode, each running in its own job with its replay check or qualification; `kani` for a registered
+  proof, a decision one proves or the Kani tooling; `client-conformance` for
   the client protocol, a binding, a probe or a host suite; and, for the optional `extra-tests` job,
   which runs only the steps its labels select, `extra-compiler` for a compiler rule or fixture,
   `extra-primitives` for a primitive, `extra-completion-walk` for grammar, `extra-connector-matrix`

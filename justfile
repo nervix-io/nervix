@@ -52,6 +52,16 @@ validate-kani:
 test-kani filter="":
     python3 scripts/kani_runner.py test {{ quote(filter) }}
 
+# Verify every registered proof after the proof packages' unit tests, and also keep the run's
+# record at the given path, as the `kani` CI job does.
+test-kani-inventory record:
+    python3 scripts/kani_runner.py test --owner-tests --record {{ quote(record) }}
+
+# Judge a run record: every registered proof discovered and verified on the given revision of a
+# clean checkout, with its evidence beside the record.
+verify-kani-record record revision:
+    python3 scripts/kani_runner.py verify {{ quote(record) }} --revision {{ quote(revision) }}
+
 # Start one bounded invocation and retain the caller's repository variable overrides.
 [private]
 run-with-jobs recipe jobs:
