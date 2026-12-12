@@ -829,10 +829,10 @@ impl Drop for Place<'_> {
 
 /// The part of `total` above `data`, none when it is within.
 fn above_data(total: u64, data: u64) -> u64 {
-    match total.checked_sub(data) {
-        Some(above) => above,
-        None => 0,
-    }
+    let Some(above) = total.checked_sub(data) else {
+        return 0;
+    };
+    above
 }
 
 impl Admission {
