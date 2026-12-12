@@ -2071,7 +2071,7 @@ dependencies = [
 [[package]]
 name = "chitchat"
 version = "0.10.1"
-source = "git+https://github.com/nervix-io/chitchat.git?rev=381e6888e128d6d9b4279e2e2daaaba1c1f66c01#381e6888e128d6d9b4279e2e2daaaba1c1f66c01"
+source = "git+https://github.com/nervix-io/chitchat.git?rev=668d8becb065309585e2430536b688ba1557beb5#668d8becb065309585e2430536b688ba1557beb5"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -4475,8 +4475,7 @@ checksum = "17e2ac29387b1aa07a1e448f7bb4f35b500787971e965b02842b900afa5c8f6f"
 [[package]]
 name = "h2"
 version = "0.4.20"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7d29020232d6aa3fb1daca64c1127cf662cf97f254ae16c18c05b8ab635fc118"
+source = "git+https://github.com/nervix-io/h2.git?rev=f81b35a091efff45439e4785b3c53c85949a7b7f#f81b35a091efff45439e4785b3c53c85949a7b7f"
 dependencies = [
  "atomic-waker",
  "bytes",
@@ -6962,6 +6961,7 @@ dependencies = [
  "tikv-jemallocator",
  "tokio",
  "tonic 0.13.1",
+ "tower-service",
  "tracing",
  "url",
  "uuid",
@@ -7764,6 +7764,8 @@ dependencies = [
  "nervix-primitives",
  "nervix-recovery",
  "openraft",
+ "openraft-rt",
+ "openraft-rt-tokio",
  "rcgen 0.13.2",
  "rkyv",
  "serde",
@@ -8061,6 +8063,7 @@ dependencies = [
  "shuttle",
  "tracing",
  "tracing-subscriber",
+ "turmoil",
 ]
 
 [[package]]
@@ -8204,6 +8207,7 @@ dependencies = [
  "tokio-util",
  "triomphe",
  "turmoil",
+ "uuid",
 ]
 
 [[package]]
@@ -8312,6 +8316,7 @@ dependencies = [
  "http",
  "http-body-util",
  "httparse",
+ "httpdate",
  "humantime",
  "hyper",
  "hyper-util",
@@ -8338,6 +8343,7 @@ dependencies = [
  "nervix-interconnect",
  "nervix-licensing-protocol",
  "nervix-licensing-test-service",
+ "nervix-model-harness",
  "nervix-models",
  "nervix-plexus",
  "nervix-primitives",
@@ -8427,6 +8433,7 @@ dependencies = [
  "hdrhistogram",
  "http",
  "http-body-util",
+ "httpdate",
  "humantime",
  "hyper",
  "hyper-util",
@@ -8538,6 +8545,7 @@ dependencies = [
  "tokio-tungstenite 0.24.0",
  "tonic 0.13.1",
  "tonic 0.14.9",
+ "tower",
  "tower-service",
  "tracing",
  "tracing-opentelemetry",

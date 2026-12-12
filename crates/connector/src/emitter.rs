@@ -44,7 +44,7 @@ use nervix_models::{
 };
 use nervix_primitives::{
     sync::{Arc, CancellationToken},
-    time::Instant,
+    time::{Instant, uuid_v7},
 };
 use nervix_tls::OutwardTlsPolicy;
 use thiserror::Error;
@@ -513,7 +513,7 @@ impl UnavailableRowRequest {
         Self {
             id,
             error: RaisedMessageError {
-                reference: uuid::Uuid::now_v7(),
+                reference: uuid_v7(),
                 class: FailedErrorClass::Unavailable,
                 message,
                 operation: MessageErrorOperation::Publish,
@@ -744,7 +744,7 @@ impl<Id> RejectedEmitterMember<Id> {
         Self {
             id,
             error: RaisedMessageError {
-                reference: uuid::Uuid::now_v7(),
+                reference: uuid_v7(),
                 class,
                 message,
                 operation,

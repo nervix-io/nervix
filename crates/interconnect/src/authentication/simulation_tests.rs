@@ -31,9 +31,10 @@ use rcgen::{
 use crate::{
     TlsConfigBundle, TransportClock, TransportEntropy, TransportError,
     simulation_runner::{
-        ClockSkew, HostSupervisor, NetworkParameters, SemanticTrace, SimulatedEntropy,
-        SimulatedUtc, SimulationBounds, SimulationConfig, Topology,
+        HostSupervisor, NetworkParameters, SemanticTrace, SimulatedEntropy, SimulationBounds,
+        SimulationConfig, Topology,
     },
+    simulation_utc::{ClockSkew, SimulatedUtc},
 };
 
 const CLUSTER: &str = "simulated";
@@ -271,7 +272,7 @@ fn find(trace: &SemanticTrace, host: &str, event: &str) -> Duration {
         .iter()
         .find(|candidate| candidate.host == host && candidate.event == event)
     else {
-        panic!("{host} never recorded {event:?}:\n{}", trace.render());
+        panic!("{host} never recorded {event:?}:\n{trace}");
     };
     found.at
 }
@@ -279,7 +280,7 @@ fn find(trace: &SemanticTrace, host: &str, event: &str) -> Duration {
 #[test]
 fn certificate_validity_and_expiry_deadlines_follow_simulated_time_on_both_peers() {
     let trace = validity_window_trace(7);
-    let rendered = trace.render();
+    let rendered = trace.to_string();
     // Link latency decides how the two hosts interleave, so each host's own decisions are compared
     // in order, apart from the other's.
     let decisions = |host: &str| {
@@ -372,7 +373,7 @@ fn skewed_handshake(server_skew: ClockSkew, client_skew: ClockSkew) -> SemanticT
 fn client_rustls_verification_reads_the_bundle_clock() {
     // The client reads 130 s: its own certificate is current, the server's expired at 100 s.
     let trace = skewed_handshake(ClockSkew::Exact, ClockSkew::Ahead(Duration::from_secs(80)));
-    let rendered = trace.render();
+    let rendered = trace.to_string();
     let events = trace.events();
     let [client, server] = events.as_slice() else {
         panic!("expected one decision per peer:\n{rendered}");
@@ -402,7 +403,7 @@ fn client_rustls_verification_reads_the_bundle_clock() {
 fn server_rustls_verification_reads_the_bundle_clock() {
     // The server reads 30 s: its own certificate is current, the client's starts at 40 s.
     let trace = skewed_handshake(ClockSkew::Behind(Duration::from_secs(20)), ClockSkew::Exact);
-    let rendered = trace.render();
+    let rendered = trace.to_string();
     let events = trace.events();
     let Some(server) = events.iter().find(|event| event.host == "server") else {
         panic!("the server recorded no decision:\n{rendered}");
@@ -435,7 +436,7 @@ fn skewed_clocks_accept_current_certificates() {
         ClockSkew::Ahead(Duration::from_secs(10)),
         ClockSkew::Behind(Duration::from_secs(5)),
     );
-    let rendered = trace.render();
+    let rendered = trace.to_string();
     let decisions = trace
         .events()
         .into_iter()
@@ -511,12 +512,11 @@ fn stalled_handshake_times_out_after_the_simulated_setup_deadline() {
     assert!(result.is_ok(), "{result:?}");
     let events = trace.events();
     let [timed_out] = events.as_slice() else {
-        panic!("expected one timeout:\n{}", trace.render());
+        panic!("expected one timeout:\n{trace}");
     };
     assert!(
         timed_out.at >= SETUP_TIMEOUT && timed_out.at < SETUP_TIMEOUT + Duration::from_secs(1),
-        "{}",
-        trace.render()
+        "{trace}"
     );
 }
 
@@ -587,7 +587,7 @@ fn a_server_certificate_for_another_node_is_rejected() {
         });
     });
     assert!(result.is_ok(), "{result:?}");
-    let rendered = trace.render();
+    let rendered = trace.to_string();
     let client_decisions = trace
         .events()
         .into_iter()
@@ -615,10 +615,10 @@ fn outcome_names_the_failure_without_payload() {
 
 #[test]
 fn semantic_trace_replays_within_one_process() {
-    let first = validity_window_trace(21).render();
-    let second = validity_window_trace(21).render();
+    let first = validity_window_trace(21).to_string();
+    let second = validity_window_trace(21).to_string();
     assert_eq!(first, second);
-    let other_seed = validity_window_trace(22).render();
+    let other_seed = validity_window_trace(22).to_string();
     assert_ne!(
         first, other_seed,
         "the seed must reach the process epoch and link latency"
@@ -632,7 +632,7 @@ fn semantic_trace_replays_within_one_process() {
 fn replay_trace_in_fresh_process() {
     let path = std::env::var_os(REPLAY_TRACE_VARIABLE)
         .verified("the parent test sets the trace path before starting this process");
-    std::fs::write(path, validity_window_trace(21).render())
+    std::fs::write(path, validity_window_trace(21).to_string())
         .assured("the parent test created a writable trace directory");
 }
 
@@ -658,7 +658,7 @@ fn semantic_trace_replays_in_fresh_processes() {
     }
     assert!(!traces[0].is_empty());
     assert_eq!(traces[0], traces[1]);
-    assert_eq!(traces[0], validity_window_trace(21).render());
+    assert_eq!(traces[0], validity_window_trace(21).to_string());
 }
 
 #[test]

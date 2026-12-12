@@ -57,7 +57,7 @@ use nervix_models::{
     ClientProducerGrant, ClientProducerLimits, ClientProducerPolicy, ClientProducerRefusal,
     ClientSubmissionOutcome, ClientSubmissionRefusal, SchemaField, UserName,
 };
-use nervix_primitives::sync::atomic::AtomicU64;
+use nervix_primitives::{sync::atomic::AtomicU64, time::uuid_v7};
 
 use super::*;
 use crate::runtime_schema::{ClientBatchLimits, IpcMessages};
@@ -1184,7 +1184,7 @@ impl Endpoint {
         let (events, outcomes) = mpsc::unbounded_channel();
         let (admission, admission_receiver) = watch::channel(admission_state);
         // A fresh identity, ordered by the time the attachment was made.
-        let id = ClientAttachmentId::from_u128(uuid::Uuid::now_v7().as_u128());
+        let id = ClientAttachmentId::from_u128(uuid_v7().as_u128());
         let description = ClientProducerDescription {
             attachment: id,
             fields: execution.fields.clone(),

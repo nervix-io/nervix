@@ -62,6 +62,13 @@ impl FaultInjection {
         );
     }
 
+    /// Release the handles a test keeps outside a simulated host when it discards that host.
+    #[cfg(feature = "turmoil")]
+    pub fn unregister_simulated_host(&self, node_id: &ClusterNodeName) {
+        self.unregister_consensus(node_id);
+        drop(self.inner.executions.remove(node_id));
+    }
+
     /// Hold every permit of `semaphore` on `node_id` and return once every occupying job is
     /// running.
     pub async fn occupy_semaphore(&self, node_id: &ClusterNodeName, semaphore: CpuSemaphore) {

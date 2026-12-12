@@ -15,6 +15,8 @@ mod runner;
 mod scenario;
 #[path = "simulation/transport.rs"]
 mod transport;
+#[path = "simulation/utc.rs"]
+mod utc;
 
 use std::{
     net::Ipv4Addr,
@@ -35,11 +37,14 @@ use nervix_primitives::{
     time::{Instant, sleep, timeout},
 };
 use runner::{
-    ClockSkew, HostSupervisor, NetworkParameters, SchedulerPhase, SemanticTrace, SimulatedEntropy,
-    SimulatedUtc, SimulationBounds, SimulationConfig, SimulationError, Topology,
+    HostSupervisor, NetworkParameters, SchedulerPhase, SemanticTrace, SimulatedEntropy,
+    SimulationBounds, SimulationConfig, SimulationError, Topology,
 };
 use rustls::time_provider::TimeProvider as _;
 use scenario::Scenario;
+use utc::{ClockSkew, SimulatedUtc};
+
+const WORKSPACE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
 
 fn config(seed: u64) -> SimulationConfig {
     SimulationConfig {
@@ -555,7 +560,7 @@ fn semantic_trace_records_hosts_in_simulated_order() {
     assert_eq!(events.len(), 2);
     assert_eq!(events[0].event, "first");
     assert_eq!(events[1].at, events[0].at + Duration::from_millis(20));
-    let rendered = trace.render();
+    let rendered = trace.to_string();
     assert!(rendered.contains("observer second"), "{rendered}");
 }
 
