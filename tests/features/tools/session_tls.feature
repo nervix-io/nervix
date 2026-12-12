@@ -44,7 +44,7 @@ Feature: Operator-provisioned session TLS
       | 3            |
 
   Scenario: A node refuses session TLS files without HTTPS mode
-    When a nervix-server process is started with command-line option "--grpc-tls-cert" set to "/operator/session.pem"
+    When a nervix-server process is started with command-line option "--client-session-grpc-server-tls-cert" set to "/operator/session.pem"
     Then the server process exits with status 1
     And the server process log contains "gRPC TLS certificate/key requires https mode"
 

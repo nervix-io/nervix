@@ -56,15 +56,15 @@ nervix-server \
   --interconnect-tls-ca /etc/nervix/cluster/ca.pem \
   --interconnect-tls-cert /etc/nervix/cluster/node-1.pem \
   --interconnect-tls-key /etc/nervix/cluster/node-1-key.pem \
-  --grpc-mode https \
-  --grpc-https-listen-addr 0.0.0.0:47390 \
-  --grpc-https-advertise-addr nervix.example.com:47390 \
-  --grpc-tls-cert /etc/nervix/session/node-1.pem \
-  --grpc-tls-key /etc/nervix/session/node-1-key.pem
+  --client-session-grpc-server-transport-mode https \
+  --client-session-grpc-server-https-listen-addr 0.0.0.0:47390 \
+  --client-session-grpc-server-https-advertise-addr nervix.example.com:47390 \
+  --client-session-grpc-server-tls-cert /etc/nervix/session/node-1.pem \
+  --client-session-grpc-server-tls-key /etc/nervix/session/node-1-key.pem
 ```
 
-The corresponding variables are `NERVIX_GRPC_MODE`, `NERVIX_GRPC_HTTPS_LISTEN_ADDR`,
-`NERVIX_GRPC_HTTPS_ADVERTISE_ADDR`, `NERVIX_GRPC_TLS_CERT`, and `NERVIX_GRPC_TLS_KEY`. The server
+The corresponding variables are `NERVIX_CLIENT_SESSION_GRPC_SERVER_TRANSPORT_MODE`, `NERVIX_CLIENT_SESSION_GRPC_SERVER_HTTPS_LISTEN_ADDR`,
+`NERVIX_CLIENT_SESSION_GRPC_SERVER_HTTPS_ADVERTISE_ADDR`, `NERVIX_CLIENT_SESSION_GRPC_SERVER_TLS_CERT`, and `NERVIX_CLIENT_SESSION_GRPC_SERVER_TLS_KEY`. The server
 requires explicit material for HTTPS and refuses TLS files in HTTP mode. Unreadable, malformed or
 mismatched material fails startup. To rotate the certificate, replace its files and restart the
 node; neither the native listener nor the console watches certificate files.
