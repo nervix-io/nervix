@@ -5,7 +5,7 @@ and the providers it builds by purpose; the algorithm policy, with the interconn
 and the outward TLS policy; digests, randomness, password credentials, signing and symmetric
 encryption; the register of non-security hashes; the inventory of cryptography outside AWS-LC in
 the product graph; the check and the `non_aws_lc_crypto` count that hold these rules; the steps the
-FIPS 140-3 migration takes and what it will refuse; the FIPS module manifest, the FIPS images and
+FIPS 140-3 migration takes and the services it covers; the FIPS module manifest, the FIPS images and
 what a release and a deployment may claim about the validated module; and the guarantees, limits and
 evidence of all of it. The
 Cryptography section of `AGENTS.md` states the rules every change follows, and this chapter
@@ -231,6 +231,11 @@ filtering contracts remain in place; the cluster policy does not claim to govern
 TLS listener or client takes the committed policy through `nervix-tls`, or, when its driver owns
 the configuration, joins this list of gaps in the same change.
 
+Nervix reviews its own licensing client's TLS as a service of the product. For customer connector
+traffic, the deployment assessment covers the configured transport, credentials and peer. This
+applies both to shared-provider and driver-owned connections. See
+[Customer connector uses](#customer-connector-uses).
+
 ## Digests And Randomness
 
 The one-shot digests use `aws_lc_rs::digest`. Incremental SHA-256 wraps the maintained native
@@ -300,12 +305,11 @@ returned bytes; neither the codec nor credentials parser includes secret values 
 
 The signing operation lives in `nervix_crypto::ed25519`.
 `crates/connectors/nats/src/client/authentication.rs` owns wire decoding and maps the boundary's
-typed errors into the driver's authentication callback. This is preparation, with no
-FIPS-validation claim. The
+typed errors into the driver's authentication callback. The
 pinned [aws-lc-rs Ed25519 implementation](https://github.com/aws/aws-lc-rs/blob/v1.19.0/aws-lc-rs/src/ed25519.rs)
-marks signing as unsuitable for FIPS use, so the future FIPS mode must refuse these NATS methods
-until its boundary has a validated signing service for the protocol. Token authentication has no
-Nervix-owned nonce-signing operation.
+marks signing as unsuitable for FIPS use. A customer assessing a deployment includes that signing
+operation when using NKey or credentials-file authentication. Token authentication sends the
+configured token without signing a nonce.
 
 ## P-256 Signing And Private-Key Ownership
 
@@ -493,38 +497,39 @@ scope of the check below.
 The product graph is what the release image builds: `nervix-server` for
 `x86_64-unknown-linux-gnu` and `aarch64-unknown-linux-gnu`, with its normal and build dependencies.
 Each row names cryptography that graph implements outside AWS-LC, the path that brings it from
-`nervix-server`, what uses it, whether that use is a security purpose, and what the later [FIPS
-mode](#the-fips-migration) does with it: it refuses the security rows until they move onto AWS-LC,
-and the non-security rows stay.
+`nervix-server`, and the purpose of the use. The inventory describes what ships. The
+[release review](#fips-release-security-services) also accounts for the packaged executables and
+their linked and loaded libraries. Customers assess the security operations their connector
+settings select.
 
 Nervix's own crates bring:
 
-| Crates | Path | Use | Purpose | FIPS mode |
-| --- | --- | --- | --- | --- |
-| `md5` | `nervix-vm` | The expression function `md5()` | Non-security checksum | Not refused |
-| `blake3` | `nervix-server`, `nervix-backup`, `nervix-consensus`, `nervix-models`, `nervix-roto` | Content checks, identities, fingerprints, sampling and sketches recorded above | Non-security | Not refused |
+| Crates | Path | Use | Purpose |
+| --- | --- | --- | --- |
+| `md5` | `nervix-vm` | The expression function `md5()` | Non-security checksum |
+| `blake3` | `nervix-server`, `nervix-backup`, `nervix-consensus`, `nervix-models`, `nervix-roto` | Content checks, identities, fingerprints, sampling and sketches recorded above | Non-security |
 
 Libraries bring:
 
-| Crates | Path | Use | Purpose | FIPS mode |
-| --- | --- | --- | --- | --- |
-| `sha1`, `sha2`, `hmac`, `pbkdf2`, `md-5` | `nervix-connector-mongodb` → `mongodb` | SCRAM-SHA-1 and SCRAM-SHA-256 authentication | Security | Refuses MongoDB password authentication |
-| `sha2`, `hmac`, `md-5` | `nervix-connector-postgres` → `sqlx` → `sqlx-postgres` | SCRAM-SHA-256 and MD5 password authentication | Security | Refuses Postgres password authentication |
-| `hkdf`, with `hmac` | `sqlx` → `sqlx-postgres` | Advisory-lock keys derived from lock names | Non-security | Not refused |
-| `sha2` | `sqlx` → `sqlx-core` | Migration checksums | Non-security | Not refused |
-| `sha1`, `sha2` | `nervix-connector-mysql` → `mysql_async` → `mysql_common` | `mysql_native_password` and `caching_sha2_password` authentication | Security | Refuses MySQL password authentication |
-| `sha2`, `hmac` | `nervix-connector-sqs` → `aws-config` → `aws-runtime` → `aws-sigv4` | SigV4 request signing | Security | Refuses SQS request signing |
-| `sha1` | `nervix-connector-sqs` → `aws-config` | SSO token cache file names | Non-security | Not refused |
-| `sha1`, `sha2`, `hmac`, `rsa` | `nervix-connector-iceberg` → `opendal` → `reqsign-core`, `reqsign-azure-storage`, `reqsign-google` | Object-storage request signing: S3 SigV4, Azure Shared Key and client certificates, and GCS service-account keys | Security | Refuses object-storage request signing |
-| `sha1` | `opendal` → `reqsign-aws-v4` → `reqsign-aws-core` | SSO token cache file names | Non-security | Not refused |
-| `sha2`, `aes`, `cbc`, `pbkdf2`, `scrypt`, with `hmac` and `salsa20` | `reqsign-core` → `rsa` → `pkcs8` → `pkcs5` | Encrypted PKCS#8 private keys, and RSA's own digests | Security | Refused with object-storage request signing |
-| `md-5` | `opendal` → `opendal-core`, `opendal-service-s3` | `Content-MD5` request headers | Non-security | Not refused |
-| `aes-gcm`, with `aes`, `ctr`, `ghash` and `polyval` | `nervix-connector-iceberg` → `iceberg` | Parquet modular encryption | Security | Refuses Parquet encryption in Iceberg |
-| `ring` | `nervix-connector-iceberg` → `parquet` | Parquet modular encryption | Security | Refuses Parquet encryption in Iceberg |
-| `des`, `rc2`, `cbc`, `hmac`, `sha1`, `sha2` | `nervix-connector-rabbitmq` → `lapin` → `amq-protocol` → `amq-protocol-tcp` → `tcp-stream` → `p12-keystore` | PKCS#12 client identities | Security | Refuses RabbitMQ PKCS#12 client identities |
-| `sha1` | `tokio-tungstenite` → `tungstenite` | The WebSocket handshake's accept key | Non-security | Not refused |
-| `sha2` | `nervix-roto` → `roto` → `cranelift-codegen`; `nervix-wasm` → `wasmtime` → `wasmtime-environ` | Compilation cache keys and artifact checksums | Non-security | Not refused |
-| `chacha20`, `rand_chacha` | `rand`, through `chitchat`, `pulsar`, `apache-avro` and other libraries | The default generators of `rand` | Depends on the caller | Refuses a caller with a security purpose until it draws from AWS-LC |
+| Crates | Path | Use | Purpose |
+| --- | --- | --- | --- |
+| `sha1`, `sha2`, `hmac`, `pbkdf2`, `md-5` | `nervix-connector-mongodb` → `mongodb` | SCRAM-SHA-1 and SCRAM-SHA-256 authentication | Security |
+| `sha2`, `hmac`, `md-5` | `nervix-connector-postgres` → `sqlx` → `sqlx-postgres` | SCRAM-SHA-256 and MD5 password authentication | Security |
+| `hkdf`, with `hmac` | `sqlx` → `sqlx-postgres` | Advisory-lock keys derived from lock names | Non-security |
+| `sha2` | `sqlx` → `sqlx-core` | Migration checksums | Non-security |
+| `sha1`, `sha2` | `nervix-connector-mysql` → `mysql_async` → `mysql_common` | `mysql_native_password` and `caching_sha2_password` authentication | Security |
+| `sha2`, `hmac` | `nervix-connector-sqs` → `aws-config` → `aws-runtime` → `aws-sigv4` | SigV4 request signing | Security |
+| `sha1` | `nervix-connector-sqs` → `aws-config` | SSO token cache file names | Non-security |
+| `sha1`, `sha2`, `hmac`, `rsa` | `nervix-connector-iceberg` → `opendal` → `reqsign-core`, `reqsign-azure-storage`, `reqsign-google` | Object-storage request signing: S3 SigV4, Azure Shared Key and client certificates, and GCS service-account keys | Security |
+| `sha1` | `opendal` → `reqsign-aws-v4` → `reqsign-aws-core` | SSO token cache file names | Non-security |
+| `sha2`, `aes`, `cbc`, `pbkdf2`, `scrypt`, with `hmac` and `salsa20` | `reqsign-core` → `rsa` → `pkcs8` → `pkcs5` | Encrypted PKCS#8 private keys, and RSA's own digests | Security |
+| `md-5` | `opendal` → `opendal-core`, `opendal-service-s3` | `Content-MD5` request headers | Non-security |
+| `aes-gcm`, with `aes`, `ctr`, `ghash` and `polyval` | `nervix-connector-iceberg` → `iceberg` | Parquet modular encryption in the library | Security |
+| `ring` | `nervix-connector-iceberg` → `parquet` | Parquet modular encryption in the library | Security |
+| `des`, `rc2`, `cbc`, `hmac`, `sha1`, `sha2` | `nervix-connector-rabbitmq` → `lapin` → `amq-protocol` → `amq-protocol-tcp` → `tcp-stream` → `p12-keystore` | PKCS#12 client identities | Security |
+| `sha1` | `tokio-tungstenite` → `tungstenite` | The WebSocket handshake's accept key | Non-security |
+| `sha2` | `nervix-roto` → `roto` → `cranelift-codegen`; `nervix-wasm` → `wasmtime` → `wasmtime-environ` | Compilation cache keys and artifact checksums | Non-security |
+| `chacha20`, `rand_chacha` | `rand`, through `chitchat`, `pulsar`, `apache-avro` and other libraries | The default generators of `rand` | Depends on the caller |
 
 Native libraries that a crate of the graph builds from source are outside the count, which reads
 crate names. librdkafka takes its TLS, the HMAC of SASL SCRAM and the signatures of OAUTHBEARER
@@ -532,10 +537,10 @@ client assertions from the product's one AWS-LC, the FIPS module in the FIPS bui
 which librdkafka uses for OAUTHBEARER token requests, takes TLS and randomness from rustls on
 `aws-lc-rs`. They also bring:
 
-| Code | Path | Use | Purpose | FIPS mode |
-| --- | --- | --- | --- | --- |
-| `rd_jitter`, librdkafka's `rand_r` generator seeded from the clock and the thread | `nervix-connector-kafka` → `rdkafka` → `rdkafka-sys` | SASL SCRAM client nonces | Security | Refuses Kafka SASL SCRAM while librdkafka draws its nonce from `rd_jitter` |
-| MD5, SHA-256, SHA-512/256 and HMAC built into libcurl | `rdkafka-sys` → `curl-sys` | HTTP Digest authentication and AWS SigV4 signing | Unused: librdkafka's token requests ask for neither | Not refused |
+| Code | Path | Use | Purpose |
+| --- | --- | --- | --- |
+| `rd_jitter`, librdkafka's `rand_r` generator seeded from the clock and the thread | `nervix-connector-kafka` → `rdkafka` → `rdkafka-sys` | SASL SCRAM client nonces | Security |
+| MD5, SHA-256, SHA-512/256 and HMAC built into libcurl | `rdkafka-sys` → `curl-sys` | HTTP Digest authentication and AWS SigV4 signing | Security code present in the library. Librdkafka's token client does not request those modes. |
 
 ## The Check And The Count
 
@@ -623,8 +628,8 @@ authored location and the complete source and site representations.
 
 ## The FIPS Migration
 
-The preparation leaves the migration to replace the module underneath the boundary and to refuse
-what FIPS 140-3 does not approve. On top of it, the migration:
+The migration selects the FIPS module underneath the boundary and qualifies its use in the
+services Nervix controls:
 
 1. **Links the FIPS module.** Done: `nervix-server`'s `fips` feature enables the boundary's
    `fips` feature, for `aws-lc-rs` on `aws-lc-fips-sys`, the rustls FIPS provider and its native
@@ -640,18 +645,16 @@ what FIPS 140-3 does not approve. On top of it, the migration:
    method; a claim rests on the assumption, recorded in [FIPS Module Claims](#fips-module-claims),
    that this build is an accepted installation of the validated module. A build option that changes
    the compiled module further, such as that crate's size-optimized build, may void its validation.
-3. **Refuses a non-approved policy.** A FIPS build refuses to start, and refuses a commit, when a
-   resolved TLS policy names an algorithm FIPS 140-3 does not approve. The record holds resolved
-   typed lists, never an alias, so the refusal judges members. Signature schemes, which the
-   preparation leaves with the TLS stack, are the migration's to restrict.
-4. **Refuses unvalidated security paths.** It refuses each security path of the
-   [inventory](#inventory-outside-aws-lc) until that path moves onto AWS-LC: password
-   authentication through the MongoDB, Postgres and MySQL drivers, Kafka SASL SCRAM while
-   librdkafka draws its client nonce from `rd_jitter`, SQS and object-storage request signing,
-   RabbitMQ PKCS#12 client identities and Parquet encryption in Iceberg. It refuses NATS nkey and
-   credentials-file authentication until the boundary has a validated signing service for it
-   ([NATS Signing](#nats-signing-and-the-preparation-boundary)). Non-security uses, the register's
-   entries and the inventory's non-security and unused rows, are not refused.
+3. **Qualifies TLS on Nervix services.** The interconnect enforces its fixed provider and peer
+   credential policy. The release review covers the native session, administration, web console
+   and licensing connections, including how their owners refuse an unqualified policy or
+   connection before it takes effect. Reviews of the resolved policy check the actual algorithms
+   and signature schemes used by each service.
+4. **Accounts for product security operations and shipped dependencies.** The
+   [release service inventory](#fips-release-security-services) requires evidence for Nervix's own
+   sign-in, licensing, storage and other security operations. It also identifies shipped code
+   used in customer connector configurations. The [customer connector assessment](#customer-connector-uses)
+   covers the settings and external services the customer uses.
 5. **States the certificate's scope.** A FIPS 140-3 certificate validates one module source on the
    operational environments it lists. [FIPS Module Claims](#fips-module-claims) records the
    module, the certificates and the release images, and decides what each release and each
@@ -836,12 +839,14 @@ evidence and its host's NVIDIA driver to each deployment's.
 
 ## FIPS Release Security Services
 
-A qualifying image needs evidence for the operations it can actually perform. The
-[module claim](#fips-module-claims) identifies the module, its source and its certificate.
-`tests/fips-services.toml` records the service dispositions required for the image claim. Each
-entry names the owner, the relevant sources, the scope to exercise and the reason for the
-disposition. This covers native and indirect operations as well as calls through
-`nervix-crypto`.
+A qualifying image needs evidence for the software it ships and the security operations Nervix
+controls. The [module claim](#fips-module-claims) identifies the module, its source and its
+certificate. A module certificate covers the module itself. The release review establishes how
+Nervix uses it. [NIST CMVP FAQ](https://csrc.nist.gov/projects/cryptographic-module-validation-program/faqs)
+
+`tests/fips-services.toml` records the required service outcomes and the customer connector uses
+shipped with the image. Each entry names its owner, relevant sources, scope and reason. The
+inventory covers native and indirect operations as well as calls through `nervix-crypto`.
 
 An approved outcome may also name a `qualification_blocker`. It records a gap in service
 coverage that refuses promotion even when the candidate's observations and evidence pass.
@@ -849,14 +854,14 @@ Password sign-in carries this blocker until written coverage establishes that th
 module and verifier in the image cover application sign-in. Operational password tests
 and a module service indicator support that review.
 
-During qualification, the reviewer traces every enabled configuration from the source and the
-locked build graph to the packaged executables, every server dispatch payload, linked native
-objects and objects observed at runtime. For an approved operation, retain the service, the
-parameters and the module's executed service indication where it is exposed. For a refused
-mode, retain the typed refusal and exercise the boundary far enough to show that it stopped the
-operation before its effect. For a non-security or unreachable operation, retain the call path
-or build and configuration evidence that justifies the classification. A checksum with a
-documented non-security purpose needs no approved-service indication.
+During qualification, trace the source and the locked build graph to the packaged executables,
+every server dispatch payload, linked native objects and objects observed at runtime. Exercise
+the settings and paths that reach Nervix-owned services. For an approved operation, retain the
+service, the parameters and the module's executed service indication where it is exposed. For a
+refused mode, retain the typed refusal and exercise the boundary far enough to show that it
+stopped the operation before its effect. For a non-security or unreachable operation, retain the
+call path or build and configuration evidence that justifies the classification. A checksum
+with a documented non-security purpose needs no approved-service indication.
 
 For the optional ONNX engine, exercise the CPU provider and the CUDA provider where the image
 ships it. Observe the native dependencies the providers load as well as the main model library.
@@ -874,6 +879,27 @@ in the storage sealer differs from the approved non-TLS encryption path describe
 When a production caller makes that operation reachable, the release review needs evidence of
 an approved service or an exercised refusal before it can take effect.
 
+### Customer connector uses
+
+A release reviewer can sign off on the shipped image using its build and library records and
+evidence from Nervix's own services. A customer using that image assesses their connector
+settings, peers and services. That assessment covers authentication, negotiated TLS and
+reconnects, credential providers, request signing and storage encryption. It includes operations
+that a connector library performs inside the Nervix process. Both the ordinary and FIPS images
+use the connector's documented configuration and its driver's negotiation and error handling.
+
+Rows marked `customer-managed` describe these uses in the source review. A reviewer can map a
+shipped native backend to one of these rows with the library's linkage evidence, for example to
+record librdkafka and the libcurl it uses for token requests. The shipped binaries' module,
+build-graph, linked-library and loaded-library evidence is still required. The customer-managed
+rows require no handshake, login, test credential, encrypted table or observed refusal in
+`operations.toml`.
+
+The library inventory records the cryptography present in Iceberg and Parquet dependencies. The
+Iceberg emitter refuses tables that declare a file encryption key because it writes plain data
+files. That rule applies to both builds. Object-store encryption settings are part of the customer
+deployment assessment.
+
 ### Release evidence
 
 Collect the evidence while building and exercising the candidate. Use one subdirectory per
@@ -884,12 +910,12 @@ of the records.
 | File | What to record |
 | --- | --- |
 | `image.toml` | The existing [module image record](#releases), with every cryptographic server payload and tool |
-| `source-review.txt` | The exact revision and reviewed source paths from shipped entry points to the operation, including the configuration that can reach it |
+| `source-review.txt` | The exact revision and reviewed source paths from shipped entry points to the operations, with the settings that reach Nervix-owned services and the shipped code available to customer connector configurations |
 | `cargo-build-graph.toml` | One `[[executable]]` per packaged Rust executable or dispatch payload. Give its image `path`, locked `packages` as `name version` strings, its actual `features`, and an `evidence` attachment for the build graph. Keep the target-specific normal and build dependencies from the build, including the native build inputs. |
 | `native-linkage.toml` | One `[[object]]` per executable or native object examined. Give its canonical image `path`, file `sha256`, `kind` (`rust-executable`, `native-executable` or `library`), resolved direct dependency paths in `links`, and identified `security_backends`. Attach the ELF and static linkage inspection in `evidence`. |
 | `runtime-loads.toml` | One `[[run]]` per exercised `executable` and `configuration`, with an `evidence` attachment and the path and file `sha256` of each mapped object in `[[run.object]]`. Use the running image, including provider registration, to capture loads that do not appear in ELF dependencies. |
-| `operations.toml` | Apply every inventory `id` in `[[operation]]` and record its `outcome` and `evidence`. Approved entries name the `service`, `indicator` and observed `parameters`. Refused entries name the typed `refusal` and record whether it completed `before_effect`. |
-| `review.toml` | The `reviewer`, `review` link, `reviewed_on` and `expires_on` dates. Record each observed native backend by `name` with its inventoried `operations` and supporting `evidence` in `[[backend]]`. Record the exact input hashes in `[sha256]` and the SHA-256 of each cited attachment in `[artifacts]`, keyed by its relative path. |
+| `operations.toml` | Record the `outcome` and `evidence` for each required inventory `id` in `[[operation]]`. Approved entries name the `service`, `indicator` and observed `parameters`. Refused entries name the typed `refusal` and record whether it completed `before_effect`. The source review owns the `customer-managed` entries. |
+| `review.toml` | The `reviewer`, `review` link, `reviewed_on` and `expires_on` dates. Record each observed native backend by `name` with its inventoried `operations` and supporting `evidence` in `[[backend]]`. The mapping may reference `customer-managed` entries and still ties every approved operation to the selected AWS-LC module. Record the exact input hashes in `[sha256]` and the SHA-256 of each cited attachment in `[artifacts]`, keyed by its relative path. |
 
 Attach the sanitized build graph, ELF inspection, loaded-image observations and operation
 results under `artifacts/` in each candidate directory. An `evidence` reference names one of
@@ -930,8 +956,8 @@ The preparation and the FIPS build guarantee:
   an executable that links another module or cryptography library.
 - A FIPS server binds no listener and opens no store until its module has reported approved mode,
   passed its integrity test and self-tests and reported the version string the manifest pins.
-- Every security digest, security random value, password credential and signature Nervix computes
-  comes from AWS-LC through the boundary, and every non-approved hash Nervix computes has a
+- Every security digest, security random value, password credential and signature authored by
+  Nervix comes from AWS-LC through the boundary. Each non-approved hash authored by Nervix has a
   recorded non-security purpose.
 - The interconnect speaks only TLS 1.3 with mutual certificate authentication and the fixed
   approved set, which every client and server bundle checks when it is built.
@@ -957,8 +983,8 @@ Its limits:
 - The policy does not govern the driver-owned TLS configurations listed under [Outward TLS
   Policy](#outward-tls-policy), nor signature schemes. Rustls's process default stays AWS-LC's
   default provider for SDKs that build their own configurations.
-- The libraries in the [inventory](#inventory-outside-aws-lc) still implement security
-  cryptography outside AWS-LC; the count records them and the FIPS mode will refuse them.
+- Some shipped libraries [implement security cryptography outside AWS-LC](#inventory-outside-aws-lc).
+  Customers assess the operations those libraries perform in their connector deployments.
 - AWS-LC marks its Ed25519 signing, which NATS authentication uses, unsuitable for FIPS.
 - A non-security checksum is no seal: whoever can replace the data and its checksum together can
   construct a self-consistent input.

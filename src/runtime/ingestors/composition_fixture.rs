@@ -356,7 +356,7 @@ impl ComposingNode {
         self.runtime.inner.ingestors.insert(
             self.ingestor().runtime_key(),
             IngestorRuntime {
-                shutdown,
+                shutdown: StdArc::new(shutdown),
                 parametrized: Vec::new(),
                 tasks: Vec::new(),
                 domain_offsets: start.domain_offsets.clone(),

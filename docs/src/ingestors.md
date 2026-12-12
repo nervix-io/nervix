@@ -808,7 +808,7 @@ While a payload waits, its ingestor keeps its transport within the transport's o
 | `KAFKA TOPIC` | A consumer group's member stays in its group: from half of `max.poll.interval.ms` after the consumer's last poll, Nervix pauses fetching and services the group for as long as the payload waits, and fetching resumes at the next unread offset. A domain-offset reader keeps its assignment. Kafka's retention keeps what the ingestor has not read. |
 | `PULSAR TOPIC` | The consumer keeps its connection, and the broker stops sending once the receiver queue's flow permits are spent. |
 | `RABBITMQ QUEUE` | The connection keeps its heartbeats. In an acknowledged mode the prefetch bounds what the broker sends; in `MODE NO ACK` the client keeps receiving deliveries into a buffer without a bound, as it does whenever the ingestor falls behind. |
-| `MQTT TOPIC` | The connection keeps polling, and with it its keep-alive, while it reads up to `--mqtt-read-ahead-headroom` publishes, 64 by default, ahead in `MODE NO ACK`. Once those fill it stops reading, and a broker closes a connection that sends nothing for one and a half keep-alive intervals, so a wait longer than that ends the connection until the ingestor reconnects. |
+| `MQTT TOPIC` | The connection waits for a host read before taking the next publish. Keep-alive pings and requested acknowledgements still go out. The broker and TCP govern unread publishes. |
 | `REDIS PUBSUB` | The dedicated reader keeps reading and probing until `subscription_buffer_messages` messages wait, then stops reading. Redis closes a subscriber whose output buffer passes its `client-output-buffer-limit`. |
 | `WEBSOCKETS CONNECTION` | The connection keeps reading, so the client answers the server's pings and writes its own on their cadence, and it parks the first data frame it reads. Once a frame is parked it reads nothing further, so a server that pings with a deadline shorter than the rest of the wait closes the connection until the ingestor reconnects. |
 
@@ -2783,9 +2783,9 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Position class | broker_redelivered |
 | Acknowledgement confirmation | written |
 | External outcomes | `CONNACK ProtocolError`: misconfigured<br>`CONNACK UnsupportedProtocolVersion`: misconfigured<br>`CONNACK ClientIdentifierNotValid`: misconfigured<br>`CONNACK BadUserNamePassword`: misconfigured<br>`CONNACK NotAuthorized`: misconfigured<br>`CONNACK ServerUnavailable`: transient<br>`CONNACK ServerBusy`: transient<br>`CONNACK Banned`: misconfigured<br>`CONNACK BadAuthenticationMethod`: misconfigured<br>`CONNACK QuotaExceeded`: transient<br>`CONNACK ConnectionRateExceeded`: transient<br>`CONNACK shared subscriptions unavailable`: misconfigured<br>`135`: misconfigured<br>`151`: transient<br>`158`: misconfigured |
-| Buffers | each raw MQTT frame, whose protocol bound every CONNECT advertises as its Maximum Packet Size; one packet is decoded before admission: at most 268435460 bytes; when full, its peer, told this capacity, discards what does not fit instead of sending it<br>each admitted publish including its packet headers, copied out of raw framing: set by max_packet_size, 10240 bytes when omitted; when full, drops and counts what does not fit<br>ACK-mode QoS 1/2 outcomes in the packet-ordered read-ahead queue: set by the Receive Maximum every CONNECT advertises, ACK PARALLEL MAX or 1 under ACK SEQUENTIAL plus node setting mqtt-read-ahead-headroom up to 65,535; when full, holds back what fills it<br>ACK-mode QoS 0 outcomes alongside the reserved acknowledged capacity in the same packet-ordered read-ahead queue: set by node setting `--mqtt-read-ahead-headroom`; when full, drops and counts what does not fit<br>NO ACK outcomes in the packet-ordered read-ahead queue: set by node setting `--mqtt-read-ahead-headroom`; when full, holds back what fills it<br>the next classified packet outcome held for room in read-ahead: at most 1 outcome; when full, holds back what fills it<br>a deferred or in-progress size rejection retained across reads: at most 1 discard; when full, holds back what fills it<br>SUBSCRIBE, PUBACK and PUBREC requests for the connection: set by the Receive Maximum, or 1 under NO ACK; when full, holds back what fills it |
-| Network waits | connection: name resolution, TCP, TLS and CONNECT: driver default, 5 s<br>SUBACK: unbounded<br>retire a refused or downgraded subscription, or a session its preceding input left with another subscription, before subscribing: driver default, 5 s<br>ordinary and oversized-discard acknowledgements written to the connection: client key `keep_alive_ms`; one interval of it, or of the broker's Server Keep Alive; 60 s when omitted<br>a silent connection: client key `keep_alive_ms`; two intervals of it, pinging after the first, or of the broker's Server Keep Alive; 60 s when omitted |
-| Driver limits | A publish above the admission bound is acknowledged before it is counted as oversized; its topic, payload and properties never enter read-ahead. The raw framing bound is MQTT's protocol maximum, separate from the admission bound.<br>ACK-mode QoS 0 overflow is counted immediately and never consumes an acknowledged outcome's reserved capacity. An oversized QoS 0 publish refused here counts as overflow only. NO ACK retains backpressure. |
+| Buffers | each raw MQTT frame, bounded by the Maximum Packet Size advertised at CONNECT: at most 268435460 bytes; when full, its peer, told this capacity, discards what does not fit instead of sending it<br>one decoded incoming packet, whose publish is taken only for an active read: at most 1 packet per driver read; when full, holds back what fills it<br>the ingestor read's single reply, with admitted topic, payload and headers: set by max_packet_size, 10240 bytes when omitted; when full, drops and counts what does not fit<br>QoS 1 and QoS 2 outcomes the broker can have in flight; the driver tracks these by MQTT packet identifier without retaining their payloads: set by the advertised Receive Maximum: 1 under ACK SEQUENTIAL, ACK PARALLEL MAX up to 65,535 under ACK PARALLEL, 65,535 under NO ACK; when full, holds back what fills it<br>a deferred or in-progress size rejection retained across reads: at most 1 discard; when full, holds back what fills it<br>SUBSCRIBE, PUBACK and PUBREC requests for the connection: set by the Receive Maximum, or 1 under NO ACK; when full, holds back what fills it |
+| Network waits | connection: name resolution, TCP, TLS and CONNECT: driver default, 5 s<br>SUBACK: unbounded<br>retire a refused or downgraded subscription, or a session its preceding input left with another subscription, before subscribing: driver default, 5 s<br>ordinary and oversized-discard acknowledgements written to the connection: client key `keep_alive_ms`; one interval of it, or of the broker's Server Keep Alive; 60 s when omitted<br>a silent connection: client key `keep_alive_ms`; while reads can progress, two intervals, pinging after the first; uses the broker's Server Keep Alive when supplied, otherwise 60 s when omitted. While a publish waits for a read request, pings continue and the driver waits for demand before judging a missing reply |
+| Driver limits | The driver reads one packet at a time, accepts no incoming topic aliases and leaves the next publish unread between host reads. A read interrupted during the handoff can take the same reply on its next read.<br>Nervix keeps writing keep-alive pings and requested acknowledgements while a publish waits. A reply behind that publish can be read only when the host asks for it.<br>An oversized publish is acknowledged before the ingestor counts its size rejection. The raw packet bound is MQTT's protocol maximum, separate from max_packet_size.<br>MQTT flow control only limits in-flight QoS 1 and 2. The TCP receive window holds the broker back when the socket fills. The broker's queue and session policies determine whether unread publishes remain available, including best-effort QoS 0. |
 | Stalled-peer checks | None: no client deadline key bounds a wait. |
 
 See the [MQTT TOPIC capability and mirror reference](connector-capabilities.md#mqtt-topic-ingest).
@@ -2815,11 +2815,11 @@ of their own, and `CREATE MQTT CLIENT` refuses any key it does not declare:
 | `tls_ca_file`, `tls_cert_file`, `tls_key_file` | The TLS files of an `mqtts` connection, refused with `mqtt`. An `mqtts` client requires `tls_ca_file`, its only trust root, and writes the certificate and key together. |
 
 Every `CONNECT` asks the broker for the client's `keep_alive_ms`. A broker that supplies a Server
-Keep Alive in `CONNACK` replaces it for that connection. The connection pings its broker after one
-interval without traffic and ends when the following interval passes without an answer, and one
-interval bounds each acknowledgement write. A broker-supplied zero disables the keep-alive and the
-acknowledgement-write deadline derived from it; it does not make a silent connection fail within a
-fixed time.
+Keep Alive replaces it for that connection. The connection sends a ping after one interval without
+traffic. When it can read the stream, a second full interval without an answer ends the connection.
+If a publish is waiting for the host, the connection keeps sending pings while later replies wait
+behind that publish. One interval bounds each acknowledgement write. A broker-supplied zero
+disables keep-alive and the acknowledgement-write deadline derived from it.
 
 #### MQTT broker refusals
 
@@ -2885,19 +2885,16 @@ Delivery constraints:
 - `ACK PARALLEL MAX <n>` is the in-flight ACK window and `BATCH TIMEOUT` is the maximum partial-batch wait;
   a quiesce change or a stop that meets a partial batch takes in the publishes it gathered at once
   rather than after its batch timeout
-- every `CONNECT` in an `ACK` mode advertises the in-flight window plus the node's
-  `--mqtt-read-ahead-headroom`, 64 by default, as its Receive Maximum, at most MQTT's 65,535: at
-  the default, 65 under `ACK SEQUENTIAL` and `MAX` plus 64 under `ACK PARALLEL`. The broker then
-  sends no further QoS 1 or QoS 2 publish while that many wait on their acknowledgements, and a
-  batch above 65,535 gathers at most 65,535 of them before its `BATCH TIMEOUT` ends it. The extra
-  capacity lets the connection keep reading while the ingestor holds a batch. The headroom is a node
-  capability, the same for every MQTT ingestor a node runs, which [Node
-  Settings](node-settings.md#engine-and-connector-host-capabilities) owns
+- every `CONNECT` sets the Receive Maximum, the number of QoS 1 and 2 publishes that can wait
+  on MQTT acknowledgements at once. It is 1 under `ACK SEQUENTIAL`, `MAX` up to 65,535 under
+  `ACK PARALLEL`, and 65,535 under `NO ACK`. When the broker reaches this limit, it waits for
+  acknowledgements before sending more QoS 1 or 2 publishes
 - `INSTANCES <count>` controls Nervix consumer parallelism within the shared subscription group
 
-A new subscription becomes ready only when the broker grants the declared QoS. A lower grant
-fails readiness, and `DESCRIBE INGESTOR` names the requested and granted
-levels. This applies to `NO ACK` too: its QoS still determines the broker's storage and redelivery
+A new subscription normally becomes ready when the broker grants the declared QoS. A broker can
+send publishes before its answer. In that case the host reads them in order so the connection can
+reach the answer, then checks the grant. For a lower grant, `DESCRIBE INGESTOR` names the requested
+and granted levels. This applies to `NO ACK` too: its QoS still determines the broker's storage and redelivery
 contract. An explicit subscription refusal also fails readiness, even when the broker keeps the
 empty persistent session. After either refusal, the next attempt first retires that broker session
 through a clean connection, unsubscription and session expiry zero. Cleanup failure keeps retirement pending, so a
@@ -2906,8 +2903,7 @@ pending retirement. Permission granted later permits a fresh subscription attemp
 persistent session keeps its original grant across reconnects; changing the filter or QoS retires
 that session. Each start of a persistent instance (a domain `START`, a node start, a move or a
 failover) subscribes once to its filter even when the broker kept its session, so a session the
-broker kept without the subscription still delivers the filter. The publishes the broker sends
-before it answers are kept and read in order, and a refused or lower grant fails readiness as above.
+broker kept without the subscription still delivers the filter. The ingestor keeps the broker’s answer and the publish order under the same rules as for a fresh subscription.
 Reconnects within one start resume the session without subscribing again.
 
 After connection setup completes, if a quiesce change cancels the wait for a subscription grant,
@@ -2954,29 +2950,23 @@ interval. The broker answers a `PUBACK` with nothing, and a `PUBREC` with a `PUB
 connection completes with `PUBCOMP` on its own. Nothing is written for a publish the ingestor
 rejects: it delivers that publish again from its own replay, ahead of anything the broker sends
 next, on the mode's `RETRY POLICY`, and writes its one acknowledgement once the publish is
-accepted. Its connection keeps writing those acknowledgements and sending its keep-alive while the
-ingestor waits on a batch's acknowledgement trees, however long a downstream emitter holds them, so
-the broker keeps the session connected and delivers nothing again. In an `ACK` mode the read-ahead
-reserves its full Receive Maximum for QoS 1/2 outcomes and holds up to `--mqtt-read-ahead-headroom`
-QoS 0 outcomes, 64 by default, alongside them. A QoS 0 publisher is not held back by the broker, even through a QoS 1 or QoS 2 subscription.
-Nervix drops and counts QoS 0 publishes that do not fit, keeping the connection polling and
-retaining the reserved capacity and acknowledgements of QoS 1 and QoS 2 publishes. Admitted
-outcomes retain packet order.
+accepted.
 
-Under `NO ACK` the connection acknowledges each QoS 1 or QoS 2 publish as it receives it, before
-the ingestor reads it. At `QOS 2` the broker sends a publish again only until a connection has
-written its `PUBREC`; after that it releases the publish once with `PUBREL`. Nervix keeps the
-delivery attempts and acknowledgements of a connection in memory only, so a publish whose
-acknowledgement a lost connection never wrote is delivered again once a persistent session
-resumes, at QoS 2 as at QoS 1.
-The per-unit Prometheus counter `nervix_ingestor_read_ahead_dropped_payloads_total` counts each
-overflow immediately, including during an acknowledgement wait. [Ingestor intake and payload
-handling](metrics-and-observability.md#ingestor-intake-and-payload-handling) lists its labels and
-the transport-redelivery counter that `DESCRIBE INGESTOR` reports.
-An oversized QoS 0 publish dropped at this boundary counts as overflow only. Under `NO ACK` the
-read-ahead holds `--mqtt-read-ahead-headroom` outcomes, 64 by default, and applies backpressure
-when full, which also stops its keep-alive until the ingestor reads again. See
-[MQTT ingestor connections](connector-contract.md#mqtt-ingestor-connections).
+While the host is busy with a batch, the connection leaves the next publish unread. In every mode,
+it keeps writing scheduled pings and requested acknowledgements. MQTT sends broker packets in
+order, so a ping reply behind the waiting publish stays unread until the host asks for that publish.
+The driver does not treat such a delayed reply as a lost connection.
+
+The broker's queue and session rules govern unread publishes. MQTT's Receive Maximum applies to
+QoS 1 and 2. When the TCP receive window fills, the broker has to wait or apply its own queue
+policy to further traffic. QoS 0 has no acknowledgement or delivery guarantee. For example, on
+EMQX the message queue length and whether it stores QoS 0 are broker settings. Nervix does not drop
+an admitted publish because the host is slow.
+
+Under `NO ACK` the MQTT connection acknowledges QoS 1 or 2 when it reads the publish, before the
+graph processes it. At QoS 2, once the connection writes `PUBREC` the broker releases the publish
+with `PUBREL`. Nervix keeps local delivery attempts and acknowledgements in memory. A persistent
+session can redeliver an unacknowledged publish when the ingestor reconnects.
 
 Every MQTT connection advertises the full protocol framing limit of 268,435,460 bytes in its
 `CONNECT`. Nervix separately admits complete publishes of at most the `max_packet_size` in
@@ -3079,6 +3069,18 @@ of its subjects as it stores a JetStream one, and a subscription receives a JetS
 to its subject as it receives a Core one, so either entity reads what either
 [NATS emitter](emitters.md#nats) publishes to a subject it reads.
 
+Every `NATS CLIENT` requires a positive `max_message_size` in its `CONFIG` block. It is the
+maximum byte count of one incoming NATS protocol frame, including the protocol line, headers,
+payload and terminators. The same cap applies during the handshake and after reconnecting.
+Changes to the server's advertised `max_payload` cannot change this receive cap.
+Allow room for those protocol bytes when choosing a limit for a payload near the server's maximum.
+
+If an incoming frame exceeds the cap, the driver closes the connection before reading the whole
+frame. The ingestor stops and reports the required and configured sizes as a client error. To
+resume, correct the server's traffic or the client configuration and restart the ingestor. A
+JetStream delivery that fits this connection cap but exceeds `max_pull_bytes` still follows
+the STREAM delivery rule below.
+
 Both ingestors preserve header order, including repeated names separated by other headers.
 For headers `Trace=one`, `Route=blue`, `Trace=two` in that order, `read_header('Trace')`
 returns `one` and `read_headers('Trace')` returns `['one', 'two']`. Names match exactly, so
@@ -3118,7 +3120,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Position class | none |
 | Acknowledgement confirmation | none |
 | External outcomes | `Authorization Violation`: misconfigured<br>`text containing Permissions Violation for Subscription to`: misconfigured |
-| Buffers | the connection's read buffer, grown to hold a whole message; only the server's max_payload bounds it: unbounded<br>messages the subscription holds ahead of the host: driver default, 65,536 messages; when full, drops what does not fit without counting it |
+| Buffers | one incoming NATS protocol frame, including its line, headers and terminators: set by max_message_size; when exceeded, closes only that peer's session<br>messages the subscription holds ahead of the host: driver default, 65,536 messages; when full, drops what does not fit without counting it |
 | Network waits | name resolution: unbounded<br>connection: driver default, 5 s per address<br>the subscription's flush: unbounded<br>a silent connection: driver default, a ping every 60 s; the connection ends after 2 go unanswered |
 | Driver limits | None declared. |
 | Stalled-peer checks | None: no client deadline key bounds a wait. |
@@ -3218,7 +3220,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Position class | broker_redelivered |
 | Acknowledgement confirmation | answered |
 | External outcomes | `Authorization Violation`: misconfigured<br>`text containing Permissions Violation for Publish to`: misconfigured<br>`text containing Permissions Violation for Subscription to`: misconfigured<br>`10059`: misconfigured<br>`10014`: misconfigured |
-| Buffers | the shared connection read buffer; the driver discards an oversized JetStream body as it arrives while control responses use the connection's ordinary reader: unbounded<br>deliveries a pull request brought ahead of the host, including the original subject, acknowledgement subject, serialized headers and payload: set by max_pull_bytes; when full, holds back what fills it<br>the pull's inbox subscription, which holds one request's deliveries and two completion statuses: set by ACK PARALLEL MAX plus 2, 3 under ACK SEQUENTIAL; when full, holds back what fills it |
+| Buffers | one incoming NATS protocol frame, including its line, headers and terminators: set by max_message_size; when exceeded, closes only that peer's session<br>deliveries a pull request brought ahead of the host, including the original subject, acknowledgement subject, serialized headers and payload: set by max_pull_bytes; when full, holds back what fills it<br>the pull's inbox subscription, which holds one request's deliveries and two completion statuses: set by ACK PARALLEL MAX plus 2, 3 under ACK SEQUENTIAL; when full, holds back what fills it |
 | Network waits | name resolution: unbounded<br>connection: driver default, 5 s per address<br>the consumer lookup: driver default, 5 s request timeout<br>the answer to an acknowledgement, negative acknowledgement or terminal acknowledgement: driver default, 10 s request timeout<br>a pull request, and a silent connection: driver default, a ping every 60 s; the connection ends after 2 go unanswered<br>queueing the inbox drain on a live connection during release: `timeout_ms`; unbounded when omitted<br>taking deliveries until the driver closes the inbox during release: `timeout_ms`; unbounded when omitted<br>queueing negative acknowledgements on a live connection during release: `timeout_ms`; unbounded when omitted<br>flushing the negative acknowledgements to the socket during release: `timeout_ms`; unbounded when omitted |
 | Driver limits | A pull request asks for at most the consumer's MaxRequestBatch and waits at most its MaxRequestExpires, where its operator set them.<br>The consumer's MaxRequestMaxBytes must be at least max_pull_bytes when it is set.<br>The driver holds at most 2^61 - 1 messages on a 64-bit node, including two completion statuses, so a pull request asks for at most 2^61 - 3 deliveries.<br>The release waits share one timeout_ms if set. Loss of the original connection also ends the release. |
 | Stalled-peer checks | `STALLED PEER timeout_ms` |
@@ -3235,7 +3237,7 @@ Set a positive `max_pull_bytes` in the client’s `INGESTOR` block. A STREAM ing
 this key. A SUBJECT ingestor refuses a client whose INGESTOR block contains it.
 
 ```plexus
-CREATE NATS CLIENT orders_reader CONFIG { 'addr' = 'nats://nats.example.net:4222' }
+CREATE NATS CLIENT orders_reader CONFIG { 'addr' = 'nats://nats.example.net:4222', 'max_message_size' = 1048576 }
   INGESTOR { 'max_pull_bytes' = 65536 };
 ```
 

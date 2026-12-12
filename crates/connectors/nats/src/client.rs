@@ -30,12 +30,14 @@
     nervix::input(plans, reason = "the host supplies resolved client entries")
 )]
 
+use std::num::NonZeroUsize;
+
 use async_nats::{ConnectOptions, ServerAddr};
 use error_stack::ResultExt as _;
 use meticulous::OptionExt as _;
 use nervix_connector::{client_config_value, client_tls_paths, optional_client_config_value};
 use nervix_execution::Executor;
-use nervix_models::{ClientConfigEntry, ConnectorKind};
+use nervix_models::{ClientConfigEntry, ConnectorKind, NATS_MAX_MESSAGE_SIZE_KEY};
 use thiserror::Error;
 
 mod authentication;
@@ -45,6 +47,11 @@ mod credentials;
 pub(crate) enum NatsClientOptionsError {
     #[error("invalid {connector} client configuration", connector = ConnectorKind::Nats)]
     Configuration,
+    #[error(
+        "'max_message_size' must be a positive byte count within a single buffer's allocation \
+         limit"
+    )]
+    ReceiveSize,
     #[error("failed to parse the {connector} server address", connector = ConnectorKind::Nats)]
     Address,
     #[error("failed to load the {connector} credentials_file", connector = ConnectorKind::Nats)]
@@ -58,6 +65,7 @@ pub(crate) enum NatsClientOptionsError {
 pub(crate) struct NatsClientOptions {
     pub(crate) address: ServerAddr,
     pub(crate) options: ConnectOptions,
+    max_message_size: NonZeroUsize,
 }
 
 impl NatsClientOptions {
@@ -72,6 +80,7 @@ impl NatsClientOptions {
         schema
             .validate_rendered(config)
             .change_context(NatsClientOptionsError::Configuration)?;
+        let max_message_size = receive_size(config)?;
         let address = client_config_value(config, "addr", ConnectorKind::Nats)
             .change_context(NatsClientOptionsError::Configuration)?;
         let address = address
@@ -97,8 +106,44 @@ impl NatsClientOptions {
         if let (Some(cert_file), Some(key_file)) = (tls.cert_file, tls.key_file) {
             options = options.add_client_certificate(cert_file, key_file);
         }
-        Ok(Self { address, options })
+        Ok(Self {
+            address,
+            options,
+            max_message_size,
+        })
     }
+
+    /// Carries the driver's typed connection failure into the owning Nervix instance.
+    pub(crate) fn stopping_on_receive_limit(
+        mut self,
+        receive_stop: nervix_connector::ClientReceiveStop,
+    ) -> Self {
+        self.options = self
+            .options
+            .max_receive_bytes(self.max_message_size, move |error| {
+                receive_stop.stop(nervix_connector::ClientReceiveLimitExceeded {
+                    required: error.required,
+                    maximum: error.maximum,
+                });
+            });
+        self
+    }
+}
+
+pub(crate) fn receive_size(
+    config: &[ClientConfigEntry],
+) -> error_stack::Result<NonZeroUsize, NatsClientOptionsError> {
+    let value = client_config_value(config, NATS_MAX_MESSAGE_SIZE_KEY, ConnectorKind::Nats)
+        .change_context(NatsClientOptionsError::ReceiveSize)?;
+    let size = value
+        .parse::<NonZeroUsize>()
+        .change_context(NatsClientOptionsError::ReceiveSize)?;
+    if size.get() > isize::MAX.cast_unsigned() {
+        return Err(error_stack::Report::new(
+            NatsClientOptionsError::ReceiveSize,
+        ));
+    }
+    Ok(size)
 }
 
 #[cfg(test)]
@@ -119,7 +164,10 @@ mod tests {
     async fn preparation_preserves_the_driver_address_refusal() {
         let Err(report) = NatsClientOptions::from_config(
             &nervix_execution::Executor::default(),
-            &[entry("addr", "https://localhost:4222")],
+            &[
+                entry("max_message_size", "1048576"),
+                entry("addr", "https://localhost:4222"),
+            ],
         )
         .await
         else {
@@ -140,6 +188,7 @@ mod tests {
         let Err(report) = NatsClientOptions::from_config(
             &nervix_execution::Executor::default(),
             &[
+                entry("max_message_size", "1048576"),
                 entry("addr", "nats://localhost:4222"),
                 entry("token", "test-token"),
                 entry("nkey_seed", "test-seed"),
@@ -163,6 +212,26 @@ mod tests {
     }
 
     #[nervix_primitives::test]
+    async fn preparation_refuses_a_receive_size_above_the_allocation_limit() {
+        let too_large = isize::MAX
+            .cast_unsigned()
+            .checked_add(1)
+            .expect("the maximum signed allocation is smaller than usize::MAX");
+        let config = [
+            entry("addr", "nats://127.0.0.1:1"),
+            entry("max_message_size", &too_large.to_string()),
+        ];
+        let error = NatsClientOptions::from_config(&nervix_execution::Executor::default(), &config)
+            .await
+            .err()
+            .assured("one frame cannot require more bytes than a single allocation supports");
+        assert!(matches!(
+            error.current_context(),
+            NatsClientOptionsError::ReceiveSize
+        ));
+    }
+
+    #[nervix_primitives::test]
     async fn preparation_preserves_credentials_file_io_without_rendering_its_path() {
         let missing_path = concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -171,6 +240,7 @@ mod tests {
         let Err(report) = NatsClientOptions::from_config(
             &nervix_execution::Executor::default(),
             &[
+                entry("max_message_size", "1048576"),
                 entry("addr", "nats://localhost:4222"),
                 entry("credentials_file", missing_path),
             ],
@@ -206,6 +276,7 @@ mod tests {
         let Err(report) = NatsClientOptions::from_config(
             &nervix_execution::Executor::default(),
             &[
+                entry("max_message_size", "1048576"),
                 entry("addr", "nats://localhost:4222"),
                 entry("credentials_file", seed_path),
             ],
@@ -236,6 +307,7 @@ mod tests {
         let _prepared = NatsClientOptions::from_config(
             &executor,
             &[
+                entry("max_message_size", "1048576"),
                 entry("addr", "nats://127.0.0.1:1"),
                 entry("credentials_file", path),
             ],

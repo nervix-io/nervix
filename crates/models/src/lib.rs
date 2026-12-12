@@ -144,8 +144,6 @@ pub use completion::{
     BuiltinFunctionScope, CodecDirection, RelayQuestion, RelayRule, SemanticReference,
     WindowRouteValue,
 };
-/// The required byte limit of a NATS STREAM pull.
-pub use connector::NATS_MAX_PULL_BYTES_KEY;
 pub use connector::{
     AcknowledgementConfirmation, AlterClient, AlterClientError, AlterClientOperation,
     AzureBlobConfigEntry, BufferBound, BufferCapacity, BufferOverflow, CLICKHOUSE_EXCEPTION_NAMES,
@@ -304,6 +302,8 @@ pub use connector::{
     ZeroMqPushEmitterChange, ZeroMqPushEmitterMode, ZeroMqPushPublishingMode,
     validate_clickhouse_client_config, validate_syslog_client_config,
 };
+/// The required byte limit of a NATS STREAM pull.
+pub use connector::{NATS_MAX_MESSAGE_SIZE_KEY, NATS_MAX_PULL_BYTES_KEY};
 pub use construction_alteration::{ConstructionAlteration, ConstructionAlterationError};
 pub use domain_clock::{
     DomainAdmissionWindow, DomainClockAdvancement, DomainClockAuthority,
