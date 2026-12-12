@@ -60,6 +60,28 @@ impl TransferHold {
         executor: &Executor,
         cancelled: impl Future<Output = ()>,
     ) -> Result<TransferHolding, Report<AdmissionError>> {
+        // A charge the total has room for takes it at once. Only a charge without room waits, and
+        // its wait lives on the heap: every remote delivery builds this future, and the wait's
+        // timer and place in line would otherwise grow each of them, and the stack that builds
+        // them, by their size.
+        match executor.try_reserve(DataKind::Transfer, self.bytes) {
+            Ok(reservation) => return Ok(TransferHolding::Charged(reservation)),
+            Err(refusal)
+                if matches!(
+                    refusal.current_context(),
+                    AdmissionError::BudgetExhausted { .. }
+                ) => {}
+            Err(refusal) => return Err(refusal),
+        }
+        Box::pin(self.wait_for_room(executor, cancelled)).await
+    }
+
+    /// Wait in line for room for the charge, until `cancelled` resolves or the deadline passes.
+    async fn wait_for_room(
+        self,
+        executor: &Executor,
+        cancelled: impl Future<Output = ()>,
+    ) -> Result<TransferHolding, Report<AdmissionError>> {
         let mut cancelled = std::pin::pin!(cancelled);
         let reserving = nervix_primitives::declare_timer!(
             deadline,
