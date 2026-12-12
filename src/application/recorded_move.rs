@@ -518,9 +518,11 @@ impl SessionServiceImpl {
     }
 
     /// Finishes or ends move `id`, which no run of this node carried, under `tenure`. A takeover
-    /// that fails keeps its run until the next poll, so the executor tries it again then rather
-    /// than as soon as the run ends: a destination that keeps failing to prepare the move's
-    /// revision answers at once, and is asked again only at the poll's cadence.
+    /// that fails keeps its run and tries again once an input that can clear its failure changes,
+    /// so the executor starts no second takeover of the move meanwhile: a destination that keeps
+    /// failing to prepare the move's revision answers at once, and is asked again only once
+    /// something it depends on changed. It ends once the move ends, once this node stops, or once
+    /// `tenure` ends, and the next leader then takes the move over from the record.
     async fn take_over_move(
         &self,
         run: MoveRun,
