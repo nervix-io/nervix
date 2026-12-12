@@ -41,7 +41,7 @@ journal carries only Raft state.
 
 The server exposes:
 
-- the session gRPC API on `127.0.0.1:47391` (`--addr`), used by `nervix-cli` and the
+- the session gRPC API on `127.0.0.1:47391` (`--client-session-grpc-server-http-listen-addr`), used by `nervix-cli` and the
   [Rust client library](client-library.md)
 - the [web console](client-tools-web-console.md) at `http://127.0.0.1:47420/console/`, which
   combines a command line with a live graph view

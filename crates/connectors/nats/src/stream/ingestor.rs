@@ -31,8 +31,9 @@
     nervix_lint,
     nervix::host_services(
         executor,
+        cancellation,
         reason = "the NATS stream ingestor runs its client's credential work on its node's \
-                  bounded executor"
+                  bounded executor and stops its instance on a receive-limit failure"
     )
 )]
 
@@ -260,6 +261,7 @@ impl NatsStreamIngestorPlan {
         &self,
         executor: &Executor,
         pull_bytes: NonZeroUsize,
+        receive_stop: nervix_connector::ClientReceiveStop,
     ) -> NatsStreamIngestorResult<NatsStreamPull> {
         let (lost, connection_lost) = mpsc::channel(PENDING_LOSS_SIGNALS);
         let (refusals, mut refused) =
@@ -271,6 +273,7 @@ impl NatsStreamIngestorPlan {
             lost,
             refusals,
             NatsSubscriptionCapacity::Messages(inbox.capacity()),
+            receive_stop,
         )
         .await
         .change_context(NatsStreamIngestorError::Connect)?;
@@ -744,9 +747,12 @@ impl IngestorConnector for NatsStreamIngestor {
     /// Connects, looks the consumer up and opens the inbox when the instance holds no pull. The
     /// host shows a missing stream or consumer, a refused login or lookup, or an unreadable
     /// consumer as `misconfigured:`. Retries grow from the initial reconnect delay to its maximum.
-    async fn resume(&mut self, _host: &IngestorHost) -> IngestorResult<IngestorResume> {
+    async fn resume(&mut self, host: &IngestorHost) -> IngestorResult<IngestorResume> {
         if self.pull.is_none() {
-            let pulled = self.plan.pull(&self.executor, self.pull_bytes).await;
+            let pulled = self
+                .plan
+                .pull(&self.executor, self.pull_bytes, host.client_receive_stop())
+                .await;
             match pulled {
                 Ok(pull) => self.pull = Some(pull),
                 Err(failure) => {
@@ -890,6 +896,10 @@ mod tests {
                 ClientConfigEntry {
                     key: "addr".to_string(),
                     value: addr.to_string(),
+                },
+                ClientConfigEntry {
+                    key: "max_message_size".into(),
+                    value: "1048576".into(),
                 },
                 ClientConfigEntry {
                     key: NATS_MAX_PULL_BYTES_KEY.to_string(),
@@ -2144,6 +2154,10 @@ mod tests {
                     value: "nats://127.0.0.1:1".to_string(),
                 },
                 ClientConfigEntry {
+                    key: "max_message_size".into(),
+                    value: "1048576".into(),
+                },
+                ClientConfigEntry {
                     key: "credentials_file".to_string(),
                     value: path.to_string(),
                 },
@@ -2209,10 +2223,16 @@ mod tests {
     #[nervix_primitives::test]
     async fn the_jetstream_name_rule_is_the_clients_refusal_with_the_servers_additions() {
         let server = ScriptedServer::start().await;
-        let config = vec![ClientConfigEntry {
-            key: "addr".to_string(),
-            value: server.addr(),
-        }];
+        let config = vec![
+            ClientConfigEntry {
+                key: "addr".to_string(),
+                value: server.addr(),
+            },
+            ClientConfigEntry {
+                key: "max_message_size".into(),
+                value: "1048576".into(),
+            },
+        ];
         let (lost, _connection_lost) = mpsc::channel(PENDING_LOSS_SIGNALS);
         let (client, _connection) = join(
             NatsSubjectIngestorPlan::client_from_config(
@@ -2221,6 +2241,7 @@ mod tests {
                 lost,
                 NatsRefusals::channel(NatsStreamIngestor::KIND.external_outcomes()).0,
                 NatsSubscriptionCapacity::Driver,
+                nervix_connector::ClientReceiveStop::default(),
             ),
             server.accept(1024),
         )

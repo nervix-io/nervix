@@ -1,5 +1,37 @@
 Feature: Server command-line values
 
+  Scenario: A native session listener starts with its named header limit
+    Given a nervix-server process is started with these command-line options
+      | option                                             | value |
+      | --client-session-grpc-server-max-header-list-bytes | 16KiB |
+    When these Plexus commands are executed on the server process
+      """
+      SHOW CLUSTER STATUS;
+      """
+    Then the last command output contains
+      """
+      node-1
+      """
+
+  Scenario: A native session listener validates its named environment value
+    When a nervix-server process is started with environment variable "NERVIX_CLIENT_SESSION_GRPC_SERVER_MAX_HEADER_LIST_BYTES" set to "0B"
+    Then the server process exits with status 1
+    And the server process log contains "client-session-grpc-server-max-header-list-bytes"
+
+  Scenario: A native session command-line value wins over its environment value
+    Given a nervix-server process is started with these launch inputs
+      | source      | name                                                    | value |
+      | environment | NERVIX_CLIENT_SESSION_GRPC_SERVER_MAX_HEADER_LIST_BYTES | 0B    |
+      | option      | --client-session-grpc-server-max-header-list-bytes      | 16KiB |
+    When these Plexus commands are executed on the server process
+      """
+      SHOW CLUSTER STATUS;
+      """
+    Then the last command output contains
+      """
+      node-1
+      """
+
   Scenario Outline: A node refuses a duration option it cannot read and says why
     When a nervix-server process is started with command-line option "<option>" set to "<value>"
     Then the server process exits with status 2
@@ -55,7 +87,7 @@ Feature: Server command-line values
     And the server process log contains "otel-otlp-endpoint"
     And the server process log does not contain "panicked"
 
-  Scenario Outline: A node refuses a gossip or MQTT read-ahead capability <option> outside its bounds and names it
+  Scenario Outline: A node refuses a gossip capability <option> outside its bounds and names it
     When a nervix-server process is started with command-line option "<option>" set to "<value>"
     Then the server process exits with status 1
     And the server process log contains "<refusal>"
@@ -65,7 +97,6 @@ Feature: Server command-line values
       | option                          | value               | refusal                                                                                                   |
       | --gossip-receive-queue-capacity | 2305843009213693952 | gossip-receive-queue-capacity (2305843009213693952) exceeds the 2305843009213693951 items a channel holds |
       | --gossip-tombstone-grace-period | 0s                  | gossip-tombstone-grace-period (0ns) must be positive and at most 4294967295s                              |
-      | --mqtt-read-ahead-headroom      | 2305843009213693952 | mqtt-read-ahead-headroom (2305843009213693952) exceeds the 2305843009213628416 publishes                  |
 
   Scenario Outline: A node refuses a capacity of no items for <option> as a value it cannot read
     When a nervix-server process is started with command-line option "<option>" set to "0"
@@ -77,7 +108,6 @@ Feature: Server command-line values
     Examples:
       | option                          |
       | --gossip-receive-queue-capacity |
-      | --mqtt-read-ahead-headroom      |
 
   Scenario Outline: A native node refuses an execution capacity that cannot back its runtime
     When a nervix-server process is started with command-line option "<option>" set to "<value>"

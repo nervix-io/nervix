@@ -53,8 +53,8 @@ alteration operations that the owning chapter supports.
 For MQTT ingestors, read [Ingestors → MQTT](../../../docs/src/ingestors.md#mqtt) for the session/QoS/mode
 pairings and the broker's shared-subscription requirement, including with one instance. Read its
 session and identity rules before sharing a client between entities or promising recovery after an
-owner change. Its acknowledgement section distinguishes QoS 0 overflow, acknowledged capacity,
-keep-alive during downstream stalls and the refusal of a broker grant below the declared QoS.
+owner change. Its acknowledgement section explains the MQTT Receive Maximum, keep-alive during a slow graph,
+and the broker policies that govern unread QoS 0 publishes.
 For MQTT retained publication, typed publish properties and user-property headers, read
 [Emitters → MQTT](../../../docs/src/emitters.md#mqtt) for their exact types, limits and retry contract.
 For an MQTT broker refusal, check the outcome tables in the MQTT sections for the affected ingestor or
@@ -889,6 +889,9 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   PUSH sends one payload frame without a receiver receipt. TCP hostnames use the ZeroMQ driver's
   system resolver. Read [Ingestors](../../../docs/src/ingestors.md#zeromq) and
   [Emitters](../../../docs/src/emitters.md#zeromq) before setting bind direction and deadlines.
+- Set the required `max_message_size` in every `NATS CLIENT` before creating its ingestors or
+  emitters. Read [NATS client configuration](../../../docs/src/ingestors.md#nats) for what counts
+  towards this limit and how to recover a client that stops.
 - Client deadline keys mean the same thing everywhere: `timeout_ms` bounds a whole request,
   name resolution, connection and TLS included, `connect_timeout_ms` bounds establishing a
   connection, the protocol handshake included, and `idle_timeout_ms` bounds how long a connection

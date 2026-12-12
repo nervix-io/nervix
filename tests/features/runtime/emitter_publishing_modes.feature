@@ -31,7 +31,7 @@ Feature: Emitter publishing modes
         'client_id' = 'publishing-modes-{{test_id}}'
       };
       CREATE NATS CLIENT nats_main CONFIG {
-        'addr' = 'nats://127.0.0.1:4222'
+        'addr' = 'nats://127.0.0.1:4222', 'max_message_size' = 1048576
       };
       CREATE REDIS CLIENT redis_main POOL SIZE MIN 1 MAX 4 CONFIG {
         'addr' = 'redis://127.0.0.1:6379/'

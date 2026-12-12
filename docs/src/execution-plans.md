@@ -612,8 +612,8 @@ snapshots locally owned retiring inputs before withdrawing the installed revisio
 composition root dispatches retirement. Passive revisions retain the
 same plans, so removing an ingestor after `STOP` can still release its MQTT sessions. The MQTT
 host prepares its rendered client configurations, connector plan and resource mounts once
-per logical declaration on a node. Unit starts clone that immutable plan with their own read-ahead
-metric handle, preserving the global instance indices and avoiding repeated identity scans.
+per logical declaration on a node. Unit starts clone that immutable plan, preserving the global
+instance indices and avoiding repeated identity scans.
 Its connector compares validated session identities and subscriptions and cleans up obsolete
 identities best-effort. An entity swap then prepares the changed sessions at the replacement
 endpoint before its ingestor starts; after a rebuild, the replacement instance that starts retires

@@ -9,7 +9,7 @@ Feature: NATS reply subject validation
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( seq integer );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE RELAY events SCHEMA event UNPARAMETRIZED;
-      CREATE NATS CLIENT nats_main CONFIG { 'addr' = 'nats://127.0.0.1:9' };
+      CREATE NATS CLIENT nats_main CONFIG { 'addr' = 'nats://127.0.0.1:9', 'max_message_size' = 1048576 };
       """
     When these Plexus statements fail with "NATS REPLY TO requires a valid publication subject"
       """

@@ -650,10 +650,6 @@ impl<'bytes> GeneratedSettings<'bytes> {
                         .assured("bounded queue fits usize"),
                 ),
                 syslog_read_chunk_bytes: Some(self.entropy.boundary_biased(1..=65_536)),
-                mqtt_read_ahead_headroom: std::num::NonZeroUsize::new(
-                    usize::try_from(self.entropy.boundary_biased(1..=65_536))
-                        .assured("a bounded headroom fits usize"),
-                ),
             },
         )
         .assured("generated connector host bounds validate");

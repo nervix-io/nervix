@@ -2071,7 +2071,7 @@ Feature: Web console Plexus REPL
       CREATE RELAY location_distance_alerts SCHEMA activity PARAMETRIZED BY by_iot_device_activity;
       CREATE KAFKA CLIENT kafka_auth CONFIG { 'bootstrap.servers' = '127.0.0.1:9092' };
       CREATE MQTT CLIENT mqtt_devices CONFIG { 'addr' = 'mqtt://127.0.0.1:1883' };
-      CREATE NATS CLIENT nats_edge CONFIG { 'addr' = 'nats://127.0.0.1:4222' };
+      CREATE NATS CLIENT nats_edge CONFIG { 'addr' = 'nats://127.0.0.1:4222', 'max_message_size' = 1048576 };
       CREATE S3 CLIENT s3_lakehouse CONFIG {
         'endpoint' = 'http://127.0.0.1:9900',
         'region' = 'us-east-1',
