@@ -2722,13 +2722,13 @@ impl Runtime {
         let branch_capacity = match retention {
             None => None,
             Some(policy) => {
-                let share = services
-                    .partitioning
-                    .branch_share(policy.max_branches, unit);
-                Some(share.ok_or_else(|| {
+                let total = policy.max_branches;
+                let Some(share) = services.partitioning.branch_share(total, unit) else {
                     let relay = relay.clone();
-                    Report::new(ExecutionBuildError::RelayUnitNotScheduled { relay, unit })
-                })?)
+                    let refusal = ExecutionBuildError::RelayUnitNotScheduled { relay, unit };
+                    return Err(Report::new(refusal));
+                };
+                Some(share)
             }
         };
         let expiration_scan_interval = self.inner.branch_expiration_scan_interval;
