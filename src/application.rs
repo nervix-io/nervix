@@ -2467,6 +2467,10 @@ impl Application {
             );
             let mut cluster_changed = resource_service.inner.cluster.subscribe_state_changes().await;
             let mut topology_changed = resource_service.inner.consensus.subscribe_topology();
+            let mut upload_execution_released = resource_service
+                .inner
+                .resource_upload_executions
+                .subscribe_releases();
             #[cfg(feature = "testing")]
             let mut source_discovery_changed = resource_service
                 .inner
@@ -2485,6 +2489,7 @@ impl Application {
                 );
                 resource_service.reconcile_resources_once(&mut reconciliation).await;
                 let retry_at = reconciliation.next_retry();
+                let waiting_on_upload_execution = reconciliation.waiting_on_upload_execution();
                 let retry = async move {
                     if let Some(deadline) = retry_at {
                         nervix_primitives::declare_timer!(
@@ -2492,6 +2497,15 @@ impl Application {
                             "Retry a failed resource fetch or local installation at control-plane-resource-replication-retry-interval because no event announces recovery",
                             setting = "control-plane-resource-replication-retry-interval" => nervix_primitives::time::sleep_until(deadline)
                         ).await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                };
+                let upload_release = async {
+                    if waiting_on_upload_execution {
+                        upload_execution_released.changed().await.assured(
+                            "the resource service retains its upload execution owner",
+                        );
                     } else {
                         std::future::pending::<()>().await;
                     }
@@ -2513,6 +2527,7 @@ impl Application {
                         reconciliation.publication_conditions_changed();
                     }
                     _ = source_change => {}
+                    _ = upload_release => {}
                     open = topology_changed.changed() => {
                         if !open { break; }
                         reconciliation.publication_conditions_changed();

@@ -241,6 +241,7 @@ pub(in crate::application) struct ResourceReconciliation {
     /// owner write cannot bounce immediately between them and start another failed attempt.
     failures: HashMap<ResourceId, HashMap<ClusterNodeIdentity, ResourceRetry>>,
     next_retry: Option<Instant>,
+    waiting_on_upload_execution: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -274,6 +275,10 @@ impl ResourceReconciliation {
         self.next_retry
     }
 
+    pub(in crate::application) fn waiting_on_upload_execution(&self) -> bool {
+        self.waiting_on_upload_execution
+    }
+
     pub(in crate::application) fn publication_conditions_changed(&mut self) {
         self.failures.retain(|_, failures| {
             failures.retain(|_, retry| !matches!(retry, ResourceRetry::Publication));
@@ -283,6 +288,7 @@ impl ResourceReconciliation {
 
     fn begin_pass(&mut self) {
         self.next_retry = None;
+        self.waiting_on_upload_execution = false;
     }
 
     fn wait_until(&mut self, deadline: Instant) {
@@ -933,6 +939,7 @@ impl SessionServiceImpl {
                 let Some(execution_guard) =
                     self.inner.resource_upload_executions.try_lock(&upload.key)
                 else {
+                    reconciliation.waiting_on_upload_execution = true;
                     continue;
                 };
                 let service = self.clone();

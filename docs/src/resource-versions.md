@@ -215,9 +215,12 @@ failed replica, the command reports that failure although the version stays comp
 outcome is terminal: a failed version never becomes completed, and a completed version never fails.
 
 If an applying upload loses the task that was installing it, the leader resumes it when the upload
-record commits or leadership changes. The task ends without recording an outcome when leadership
-moves, when a console upload's connection is aborted, or when consensus refuses one of the task's
-writes, as it refuses a leader that cannot currently confirm it still leads. A published version
+record commits, leadership changes, or an installation that reconciliation found in flight ends.
+The node subscribes to that local completion before reading the upload record, so an installation
+ending between the read and the wait still wakes recovery. The task ends without recording an
+outcome when leadership moves, when a console upload's connection is aborted, or when consensus
+refuses one of the task's writes, as it refuses a leader that cannot currently confirm it still
+leads. A published version
 keeps waiting for the live set as above.
 
 A version that was never published is published from the leader's own installed copy. The node
