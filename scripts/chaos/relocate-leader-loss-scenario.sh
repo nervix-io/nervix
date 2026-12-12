@@ -581,8 +581,8 @@ relocate_leader_loss_round() {
     # The moves that take every unit off this round's leader run with no record in flight: a relay
     # moved while a delivery to it is still on its way is not what this scenario judges.
     wait_for "every record of the rounds before round ${round} delivered" "${relocate_leader_loss_settle_bound}" \
-        relocate_leader_loss_delivered_through "$((round - 1))" \
-        || relocate_leader_loss_fail product "the records of the rounds before round ${round} did not all reach the output and window topics within ${relocate_leader_loss_settle_bound}s"
+        relocate_leader_loss_delivered_through "$((round - 1))" "${round_dir}/delivered.ndjson" \
+        || relocate_leader_loss_fail product "the records of the rounds before round ${round} did not all reach the output and window topics within ${relocate_leader_loss_settle_bound}s; see relocate-leader-loss/round-${round}/delivered.ndjson"
     local leader
     leader="$(<"${round_dir}/before/leader.txt")"
     relocate_leader_loss_leader="${leader}"
@@ -709,19 +709,36 @@ relocate_leader_loss_round() {
 # RECORDS from each source, so it adds twice that many outputs and RECORDS window results.
 relocate_leader_loss_delivered_through() {
     local rounds="$1"
+    # Each observation is appended here when given, so a round that never sees its records delivered
+    # shows which source or output stopped short.
+    local observations="${2:-}"
     local source topic end committed
+    local -A ends=() commits=()
     for source in acked unacked; do
         topic="chaos_move_${source}_input"
         end="$(topic_end_offset "${topic}")" || return 1
+        ends[${source}]="${end}"
         # A source that sent nothing has nothing to confirm, and its group may not exist yet.
         if ((end > 0)); then
             committed="$(burst_load_committed "chaos_move_${source}" "${topic}")" || return 1
-            ((committed == end)) || return 1
+            commits[${source}]="${committed}"
+        else
+            commits[${source}]=0
         fi
     done
     local output_end windows_end
     output_end="$(topic_end_offset "${relocate_leader_loss_output_topic}")" || return 1
     windows_end="$(topic_end_offset "${relocate_leader_loss_window_topic}")" || return 1
+    if [[ -n "${observations}" ]]; then
+        jq -nc --argjson at_ms "$(epoch_ms)" --argjson rounds "${rounds}" \
+            --argjson acked_end "${ends[acked]}" --argjson acked_committed "${commits[acked]}" \
+            --argjson unacked_end "${ends[unacked]}" --argjson unacked_committed "${commits[unacked]}" \
+            --argjson output_end "${output_end}" --argjson windows_end "${windows_end}" \
+            '{at_ms: $at_ms, rounds: $rounds, acked_end: $acked_end, acked_committed: $acked_committed,
+              unacked_end: $unacked_end, unacked_committed: $unacked_committed,
+              output_end: $output_end, windows_end: $windows_end}' >>"${observations}"
+    fi
+    ((commits[acked] == ends[acked] && commits[unacked] == ends[unacked])) || return 1
     ((output_end >= rounds * 2 * relocate_leader_loss_records)) || return 1
     ((windows_end >= rounds * relocate_leader_loss_records))
 }

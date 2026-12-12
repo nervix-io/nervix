@@ -275,6 +275,18 @@ relocate_leader_loss_settled "${tmp_dir}/failed-recovery" \
     burst_load_committed() { return 1; }
     relocate_leader_loss_delivered_through 0 \
         || fail 'the first round waited for consumer groups that do not exist before any record'
+    # Every observation is kept when asked for, delivered or not, so a round that waits in vain
+    # shows which source or output stopped short.
+    stub_end=([chaos_move_acked_input]=2000 [chaos_move_unacked_input]=2000
+        [chaos_move_output]=3999 [chaos_move_windows]=2000)
+    burst_load_committed() { printf '%s\n' "${stub_committed[$2]}"; }
+    epoch_ms() { printf '%s\n' 1000; }
+    observed="${tmp_dir}/delivered.ndjson"
+    expect_status 'an output one record short keeps the next round waiting' 1 \
+        relocate_leader_loss_delivered_through 2 "${observed}"
+    jq -se '. == [{at_ms: 1000, rounds: 2, acked_end: 2000, acked_committed: 3000,
+        unacked_end: 2000, unacked_committed: 2000, output_end: 3999, windows_end: 2000}]' \
+        "${observed}" >/dev/null || fail 'a delivery observation was not recorded as observed'
 ) || fail 'the delivery of the rounds before a round was misjudged'
 
 # Placement off the leader: every unit of every domain on node-1, and the window processor away from
