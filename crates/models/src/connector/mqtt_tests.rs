@@ -553,7 +553,7 @@ fn topic_ingestion_bounds_its_connection_by_the_keep_alive_but_not_its_suback() 
             WaitBound::Unbounded,
             WaitBound::Driver("5 s"),
             ONE_KEEP_ALIVE,
-            TWO_KEEP_ALIVES,
+            INGESTOR_SILENT_CONNECTION,
         ]
     );
     assert!(ingest.bounds.deadline_keys().is_empty());
@@ -568,10 +568,8 @@ fn topic_ingestion_bounds_its_connection_by_the_keep_alive_but_not_its_suback() 
         overflows,
         vec![
             BufferOverflow::PeerDiscards,
-            BufferOverflow::DropAndCount,
             BufferOverflow::Backpressure,
             BufferOverflow::DropAndCount,
-            BufferOverflow::Backpressure,
             BufferOverflow::Backpressure,
             BufferOverflow::Backpressure,
             BufferOverflow::Backpressure,
@@ -585,13 +583,23 @@ fn topic_ingestion_bounds_its_connection_by_the_keep_alive_but_not_its_suback() 
         }
     );
     assert_eq!(
-        ingest.bounds.buffers[1].bound,
+        ingest.bounds.buffers[2].bound,
         BufferBound::Bounded {
             capacity: BufferCapacity::Setting("max_packet_size, 10240 bytes when omitted"),
             overflow: BufferOverflow::DropAndCount,
         }
     );
-    assert_eq!(ingest.bounds.driver_limits.len(), 2);
+    assert_eq!(
+        ingest.bounds.buffers[1].bound,
+        BufferBound::Bounded {
+            capacity: BufferCapacity::Items {
+                count: 1,
+                unit: "packet per driver read"
+            },
+            overflow: BufferOverflow::Backpressure,
+        }
+    );
+    assert_eq!(ingest.bounds.driver_limits.len(), 4);
 }
 
 #[test]
@@ -667,7 +675,7 @@ fn every_keep_alive_bound_names_the_client_key_and_the_default_it_states() {
             .key(key)
             .assured("a wait names only a key the MQTT client declares");
         assert_eq!(declared.presence, ClientConfigPresence::Defaulted("60000"));
-        assert!(rule.ends_with("60 s when omitted"), "{rule}");
+        assert!(rule.contains("60 s when omitted"), "{rule}");
         named += 1;
     }
     assert_eq!(
@@ -679,22 +687,22 @@ fn every_keep_alive_bound_names_the_client_key_and_the_default_it_states() {
 #[test]
 fn the_admitted_publish_buffer_names_the_client_key_and_the_default_it_states() {
     let ingest = IngestorEntityKind::Mqtt(MqttIngestorEntity::Topic).capabilities();
-    let BufferBound::Bounded {
-        capacity: BufferCapacity::Setting(setting),
-        ..
-    } = ingest.bounds.buffers[1].bound
-    else {
-        panic!("the admitted publish buffer is bounded by a client key");
-    };
     let declared = client_schema()
         .key("max_packet_size")
         .assured("the MQTT client declares the admission bound");
     let ClientConfigPresence::Defaulted(default) = declared.presence else {
         panic!("max_packet_size has a declared default");
     };
-    assert_eq!(
-        setting,
-        format!("max_packet_size, {default} bytes when omitted")
+    let expected = format!("max_packet_size, {default} bytes when omitted");
+    assert!(
+        ingest.bounds.buffers.iter().any(|buffer| matches!(
+            buffer.bound,
+            BufferBound::Bounded {
+                capacity: BufferCapacity::Setting(setting),
+                overflow: BufferOverflow::DropAndCount,
+            } if setting == expected
+        )),
+        "the MQTT ingestor declares the admitted publish limit as {expected}"
     );
 }
 

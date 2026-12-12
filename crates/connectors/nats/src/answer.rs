@@ -79,7 +79,9 @@ impl NatsAnswer {
             | ConnectErrorKind::TimedOut
             | ConnectErrorKind::Tls
             | ConnectErrorKind::Io
-            | ConnectErrorKind::MaxReconnects => None,
+            | ConnectErrorKind::MaxReconnects
+            // The driver signals this terminal client fault separately from server answers.
+            | ConnectErrorKind::ReceiveLimit(_) => None,
         }
     }
 

@@ -123,7 +123,8 @@ CREATE RELAY site_critical_signals SCHEMA machine_signal PARAMETRIZED BY by_site
 
 CREATE NATS CLIENT nats_edge
   CONFIG {
-    'addr' = 'nats://127.0.0.1:4222'
+    'addr' = 'nats://127.0.0.1:4222',
+    'max_message_size' = '1048576'
   };
 
 CREATE NATS SUBJECT INGESTOR nats_machine_signals

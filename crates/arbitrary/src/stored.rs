@@ -136,7 +136,6 @@ impl Arbitrary<'_> {
             partition_topology_poll_interval: topology_poll,
             syslog_intake_queue_capacity: positive(),
             syslog_read_chunk_bytes: positive(),
-            mqtt_read_ahead_headroom: positive(),
         }
     }
 

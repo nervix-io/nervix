@@ -1711,6 +1711,11 @@ fn when_controlled_nats_endpoint_forwards_everything(world: &mut ScenarioWorld) 
     controlled_nats_endpoint(world).forward_everything();
 }
 
+#[when(expr = "the controlled NATS endpoint forwards with an advertised maximum of {int} bytes")]
+fn when_controlled_nats_endpoint_advertises_maximum(world: &mut ScenarioWorld, bytes: u32) {
+    controlled_nats_endpoint(world).forward_with_max_payload(bytes);
+}
+
 /// Each connection forwards `publishes` more publishes and then stops reading what its client
 /// sends, while what the server sends still reaches the client.
 #[when(expr = "the controlled NATS endpoint holds what each client sends after {int} publishes")]
@@ -7502,7 +7507,7 @@ impl IngestorLogicTransportFixture {
                 r#"
       CREATE NATS CLIENT logic_nats
         CONFIG {
-          'addr' = '{{nats_addr}}'
+          'addr' = '{{nats_addr}}', 'max_message_size' = 1048576
         };
 "#
             }
@@ -25115,7 +25120,7 @@ impl UnacknowledgedSourceFixture {
             Self::Nats => {
                 r#"
       CREATE NATS CLIENT unacknowledged_client CONFIG {
-        'addr' = '{{nats_addr}}'
+        'addr' = '{{nats_addr}}', 'max_message_size' = 1048576
       };"#
             }
             Self::Pulsar => {
