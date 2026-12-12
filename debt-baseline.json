@@ -291,5 +291,8 @@
     "nervix_server::runtime::materialized_state::{impl#2}::restored::entries": "nervix_server::runtime::materialized_state::{impl#3}::install_restored::entries",
     "nervix_server::runtime::materialized_state::{impl#3}::restored_branch_instances::instances": "nervix_server::runtime::materialized_state::{impl#4}::restored_branches::instances",
     "nervix_server::runtime::processor_branch_task::run_processor_node_runtime::instances": "nervix_server::runtime::processor_branch_task::node_runtime::run_processor_node_runtime::instances"
+  },
+  "timer_expectation_renames": {
+    "src/runtime/processor_branch_task.rs | nervix_server::runtime::processor_branch_task::run_processor_node_runtime | runtime_wake::after | Rechecks a failed branch restore or partition claim alongside branch maintenance. https://app.clickup.com/t/86bd9guq8": "src/runtime/processor_branch_task/node_runtime.rs | nervix_server::runtime::processor_branch_task::node_runtime::run_processor_node_runtime | runtime_wake::after | Rechecks a failed branch restore or partition claim alongside branch maintenance. https://app.clickup.com/t/86bd9guq8"
   }
 }

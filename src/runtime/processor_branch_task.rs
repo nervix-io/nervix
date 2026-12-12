@@ -652,7 +652,12 @@ pub(super) async fn dispatch_processor_node_input_beside_builds(
                     domain.as_str(),
                 )),
             }
-            nervix_primitives::time::sleep(runtime_handle.branch_follow_retry_interval()).await;
+            nervix_primitives::declare_timer!(
+                retry,
+                "Retry the branch table refresh after an owner or transport failure",
+                setting = "ownership-handoff-poll-interval" => nervix_primitives::time::sleep(runtime_handle.branch_follow_retry_interval())
+            )
+            .await;
         };
         Some(incarnation)
     } else {
@@ -704,8 +709,12 @@ pub(super) async fn dispatch_processor_node_input_beside_builds(
                             error = %format_args!("{error:#}"),
                             "processor branch activity will retry after owner handoff"
                         );
-                        nervix_primitives::time::sleep(
-                            runtime_handle.branch_follow_retry_interval(),
+                        nervix_primitives::declare_timer!(
+                            retry,
+                            "Retry reporting processor branch activity after an owner or transport failure",
+                            setting = "ownership-handoff-poll-interval" => nervix_primitives::time::sleep(
+                                runtime_handle.branch_follow_retry_interval(),
+                            )
                         )
                         .await;
                     }

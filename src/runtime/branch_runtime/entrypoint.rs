@@ -216,8 +216,12 @@ impl IngestorRouteTask {
                                             self.domain.as_str(),
                                         ));
                                         nervix_primitives::select! {
-                                            () = nervix_primitives::time::sleep(
-                                                self.runtime_handle.branch_follow_retry_interval()
+                                            () = nervix_primitives::declare_timer!(
+                                                retry,
+                                                "Retry reporting branch activity after an owner or transport failure",
+                                                setting = "ownership-handoff-poll-interval" => nervix_primitives::time::sleep(
+                                                    self.runtime_handle.branch_follow_retry_interval()
+                                                )
                                             ) => {},
                                             () = wait_for_enforced_route_stop(&mut stop_rx) => break,
                                         }
@@ -271,8 +275,12 @@ impl IngestorRouteTask {
                                             self.domain.as_str(),
                                         ));
                                         nervix_primitives::select! {
-                                            () = nervix_primitives::time::sleep(
-                                                self.runtime_handle.branch_follow_retry_interval()
+                                            () = nervix_primitives::declare_timer!(
+                                                retry,
+                                                "Retry placing a branch after an owner or transport failure",
+                                                setting = "ownership-handoff-poll-interval" => nervix_primitives::time::sleep(
+                                                    self.runtime_handle.branch_follow_retry_interval()
+                                                )
                                             ) => {},
                                             () = wait_for_enforced_route_stop(&mut stop_rx) => {
                                                 break;

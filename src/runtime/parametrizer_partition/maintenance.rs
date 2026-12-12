@@ -132,7 +132,11 @@ impl Runtime {
                     break;
                 }
                 nervix_primitives::select! {
-                    () = nervix_primitives::time::sleep(maintenance_interval) => {},
+                    () = nervix_primitives::declare_timer!(
+                        cadence,
+                        "Wake for the partition's branch expiry scan or state snapshot",
+                        nervix_primitives::time::sleep(maintenance_interval)
+                    ) => {},
                     _ = node_save.changed() => {},
                 }
                 if *node_save.borrow() == NodeSave::Saving {
