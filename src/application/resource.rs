@@ -1140,8 +1140,8 @@ impl SessionServiceImpl {
             .replicas
             .iter()
             .any(|replica| replica.key == local_key && replica.state == ResourceNodeState::Failed);
-        if !already_failed {
-            if let Err(error) = self
+        if !already_failed
+            && let Err(error) = self
                 .publish_resource_replica_if_changed(ResourceNodeStatus {
                     key: local_key.clone(),
                     state: ResourceNodeState::Pending,
@@ -1151,10 +1151,9 @@ impl SessionServiceImpl {
                     error: None,
                 })
                 .await
-            {
-                self.broadcast_error(format!("{error:#}"));
-                return ResourceReplicationOutcome::PublicationFailed;
-            }
+        {
+            self.broadcast_error(format!("{error:#}"));
+            return ResourceReplicationOutcome::PublicationFailed;
         }
 
         let archive = match fetch_resource_archive(
@@ -1180,17 +1179,15 @@ impl SessionServiceImpl {
                     && previous_retries
                         .iter()
                         .any(|retry| matches!(retry, ResourceRetry::SourceAt(_))))
-                {
-                    if let Err(publish_error) = self
+                    && let Err(publish_error) = self
                         .publish_resource_replica_if_changed(failed_replica(
                             None,
                             format!("{error:#}"),
                         ))
                         .await
-                    {
-                        self.broadcast_error(format!("{publish_error:#}"));
-                        return ResourceReplicationOutcome::PublicationFailed;
-                    }
+                {
+                    self.broadcast_error(format!("{publish_error:#}"));
+                    return ResourceReplicationOutcome::PublicationFailed;
                 }
                 return ResourceReplicationOutcome::FetchFailed;
             }
@@ -1201,8 +1198,7 @@ impl SessionServiceImpl {
                 && previous_retries
                     .iter()
                     .any(|retry| matches!(retry, ResourceRetry::AnotherSource)))
-            {
-                if let Err(error) = self
+                && let Err(error) = self
                     .publish_resource_replica_if_changed(failed_replica(
                         Some(archive.root_checksum().to_string()),
                         format!(
@@ -1212,10 +1208,9 @@ impl SessionServiceImpl {
                         ),
                     ))
                     .await
-                {
-                    self.broadcast_error(format!("{error:#}"));
-                    return ResourceReplicationOutcome::PublicationFailed;
-                }
+            {
+                self.broadcast_error(format!("{error:#}"));
+                return ResourceReplicationOutcome::PublicationFailed;
             }
             return ResourceReplicationOutcome::ChecksumMismatch;
         }
@@ -1238,17 +1233,15 @@ impl SessionServiceImpl {
                     && previous_retries
                         .iter()
                         .any(|retry| matches!(retry, ResourceRetry::LocalAt(_))))
-                {
-                    if let Err(publish_error) = self
+                    && let Err(publish_error) = self
                         .publish_resource_replica_if_changed(failed_replica(
                             None,
                             format!("{error:#}"),
                         ))
                         .await
-                    {
-                        self.broadcast_error(format!("{publish_error:#}"));
-                        return ResourceReplicationOutcome::PublicationFailed;
-                    }
+                {
+                    self.broadcast_error(format!("{publish_error:#}"));
+                    return ResourceReplicationOutcome::PublicationFailed;
                 }
                 return ResourceReplicationOutcome::InstallFailed;
             }
@@ -1264,17 +1257,15 @@ impl SessionServiceImpl {
                 && previous_retries
                     .iter()
                     .any(|retry| matches!(retry, ResourceRetry::LocalAt(_))))
-            {
-                if let Err(publish_error) = self
+                && let Err(publish_error) = self
                     .publish_resource_replica_if_changed(failed_replica(
                         Some(manifest.resource.root_checksum),
                         INJECTED_RESOURCE_INSTALLATION_FAILURE.to_string(),
                     ))
                     .await
-                {
-                    self.broadcast_error(format!("{publish_error:#}"));
-                    return ResourceReplicationOutcome::PublicationFailed;
-                }
+            {
+                self.broadcast_error(format!("{publish_error:#}"));
+                return ResourceReplicationOutcome::PublicationFailed;
             }
             return ResourceReplicationOutcome::InstallFailed;
         }
