@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from pathlib import Path
 import re
 import shlex
@@ -42,6 +43,14 @@ def server_identity(images: list[dict], revision: str, architecture: str, reques
     actual = image["Config"]["Labels"].get("org.opencontainers.image.revision")
     if actual != revision or image["Architecture"] != architecture:
         raise ValueError(f"server image is {actual}/{image['Architecture']}, expected {revision}/{architecture}")
+    return image_reference(image, requested, pull_output)
+
+
+def operator_identity(images: list[dict], revision: str, requested: str, pull_output: str,
+                      paired: bool) -> str:
+    image, = images
+    if paired and image.get("Config", {}).get("Labels", {}).get("org.opencontainers.image.revision") != revision:
+        raise ValueError("paired operator image does not match the checked-out source revision")
     return image_reference(image, requested, pull_output)
 
 
@@ -243,12 +252,14 @@ class DeploymentCheck:
         server_pull = self.command("docker", "pull", self.image, timeout=600)
         server = json.loads(self.command("docker", "image", "inspect", self.image).stdout)
         image = server_identity(server, self.revision, self.architecture, self.image, server_pull.stdout)
-        operator = "ghcr.io/nervix-io/nervix-k8s-operator:latest"
+        paired_operator = os.environ.get("NERVIX_OPERATOR_IMAGE")
+        operator = paired_operator or "ghcr.io/nervix-io/nervix-k8s-operator:latest"
         operator_pull = self.command("docker", "pull", operator, timeout=600)
         operator_metadata = json.loads(self.command("docker", "image", "inspect", operator).stdout)
-        operator_digest = image_reference(operator_metadata[0], operator, operator_pull.stdout)
-        repository, digest = operator_digest.split("@")
         source_revision = self.command("git", "-C", str(self.source), "rev-parse", "HEAD").stdout.strip()
+        operator_digest = operator_identity(operator_metadata, source_revision, operator,
+                                            operator_pull.stdout, bool(paired_operator))
+        repository, digest = operator_digest.split("@")
         self.save("images.json", {
             "server": image, "server_revision": self.revision, "architecture": self.architecture,
             "operator": operator_digest, "operator_source_revision": source_revision,

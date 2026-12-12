@@ -3,7 +3,7 @@
 # certificates, and they join the run's network so they read and write the same broker topics as
 # the original cluster. Every resource carries the run's label, so the run's cleanup removes it.
 x-nervix-environment: &nervix-environment
-  NERVIX_ADDR: 0.0.0.0:47391
+  NERVIX_CLIENT_SESSION_GRPC_SERVER_HTTP_LISTEN_ADDR: 0.0.0.0:47391
   NERVIX_WEB_CONSOLE_LISTEN_ADDR: 0.0.0.0:47420
   NERVIX_OBSERVABILITY_LISTEN_ADDR: 0.0.0.0:9090
   NERVIX_CLUSTER_ID: ${CHAOS_FRESH_CLUSTER_ID:?CHAOS_FRESH_CLUSTER_ID is required}
@@ -45,7 +45,7 @@ services:
     environment:
       <<: *nervix-environment
       NERVIX_NODE_ID: fresh-1
-      NERVIX_GRPC_ADVERTISE_ADDR: nervix-fresh-1:47391
+      NERVIX_CLIENT_SESSION_GRPC_SERVER_HTTP_ADVERTISE_ADDR: nervix-fresh-1:47391
       NERVIX_WEB_CONSOLE_ADVERTISE_ADDR: nervix-fresh-1:47420
       NERVIX_INTERCONNECT_ADVERTISE_ADDR: nervix-fresh-1:47395
       NERVIX_ALLOW_BOOTSTRAP: "true"
@@ -70,7 +70,7 @@ services:
     environment:
       <<: *nervix-environment
       NERVIX_NODE_ID: fresh-2
-      NERVIX_GRPC_ADVERTISE_ADDR: nervix-fresh-2:47391
+      NERVIX_CLIENT_SESSION_GRPC_SERVER_HTTP_ADVERTISE_ADDR: nervix-fresh-2:47391
       NERVIX_WEB_CONSOLE_ADVERTISE_ADDR: nervix-fresh-2:47420
       NERVIX_INTERCONNECT_ADVERTISE_ADDR: nervix-fresh-2:47395
       NERVIX_CLUSTER_BOOTSTRAP_HOST: nervix-fresh-1:47395
@@ -94,7 +94,7 @@ services:
     environment:
       <<: *nervix-environment
       NERVIX_NODE_ID: fresh-3
-      NERVIX_GRPC_ADVERTISE_ADDR: nervix-fresh-3:47391
+      NERVIX_CLIENT_SESSION_GRPC_SERVER_HTTP_ADVERTISE_ADDR: nervix-fresh-3:47391
       NERVIX_WEB_CONSOLE_ADVERTISE_ADDR: nervix-fresh-3:47420
       NERVIX_INTERCONNECT_ADVERTISE_ADDR: nervix-fresh-3:47395
       NERVIX_CLUSTER_BOOTSTRAP_HOST: nervix-fresh-1:47395

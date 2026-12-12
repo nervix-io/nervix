@@ -157,7 +157,7 @@ These are ceilings that admission charges work against, not memory allocated at 
 state, engines and thread stacks need memory beside them; the 8 MiB `--runtime-thread-stack-size`
 of each runtime thread, for example, is not part of any pool. Neither are the public listeners'
 transport buffers, which their [listener bounds](node-settings.md#listener-bounds) cap instead:
-gRPC clients hold at most `--listener-max-connections` times `--grpc-connection-window-bytes` of
+gRPC clients hold at most `--listener-max-connections` times `--client-session-grpc-server-connection-receive-window-bytes` of
 input on a node, 1 GiB at the defaults. Nor are the databases' memtables, the buffers that collect
 new writes before they reach disk. Each of the 15 keyspaces, 11 in the node database and 4 in the
 consensus database, fills one up to 64 MiB, and a keyspace whose writes outpace its disk writes
