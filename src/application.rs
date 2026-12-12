@@ -928,10 +928,6 @@ impl Application {
         let membership_interval = settings.operational.control_plane.membership_interval();
         let scheduling_interval = settings.operational.control_plane.scheduling_interval();
         let health_interval = settings.operational.control_plane.health_probe_interval();
-        let resource_interval = settings
-            .operational
-            .control_plane
-            .resource_replication_interval();
         let leadership_sync_retry = settings.operational.control_plane.leadership_sync_retry();
         let transaction_sweep_interval = settings
             .operational
@@ -2466,16 +2462,77 @@ impl Application {
         let resource_service = service.clone();
         let resource_shutdown = shutdown.clone();
         background_tasks.push(nervix_primitives::task::spawn(async move {
-            if resource_shutdown.run_until_cancelled(nervix_primitives::expect_lint!(nervix::undeclared_timer, "Resource replication delays its first pass by a gossip interval. https://app.clickup.com/t/86bd9guzd", sleep(startup_delay))).await.is_none() { return; }
+            let mut resources_changed = resource::ResourceChanges::new(
+                resource_service.inner.consensus.subscribe_resources(),
+            );
+            let mut cluster_changed = resource_service.inner.cluster.subscribe_state_changes().await;
+            let mut topology_changed = resource_service.inner.consensus.subscribe_topology();
+            let mut upload_execution_released = resource_service
+                .inner
+                .resource_upload_executions
+                .subscribe_releases();
+            #[cfg(feature = "testing")]
+            let mut source_discovery_changed = resource_service
+                .inner
+                .runtime
+                .fault_injection()
+                .subscribe_resource_source_discovery_changes();
+            let mut reconciliation = resource::ResourceReconciliation::default();
             loop {
                 nervix_primitives::task::consume_budget().await;
                 if resource_shutdown.is_cancelled() {
                     break;
                 }
-                resource_service.reconcile_resources_once().await;
+                #[cfg(feature = "testing")]
+                resource_service.inner.runtime.fault_injection().record_resource_reconciliation_pass(
+                    resource_service.inner.consensus.local_node_id(),
+                );
+                resource_service.reconcile_resources_once(&mut reconciliation).await;
+                let retry_at = reconciliation.next_retry();
+                let waiting_on_upload_execution = reconciliation.waiting_on_upload_execution();
+                let retry = async move {
+                    if let Some(deadline) = retry_at {
+                        nervix_primitives::declare_timer!(
+                            retry,
+                            "Retry a failed resource fetch or local installation at control-plane-resource-replication-retry-interval because no event announces recovery",
+                            setting = "control-plane-resource-replication-retry-interval" => nervix_primitives::time::sleep_until(deadline)
+                        ).await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                };
+                let upload_release = async {
+                    if waiting_on_upload_execution {
+                        upload_execution_released.changed().await.assured(
+                            "the resource service retains its upload execution owner",
+                        );
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                };
+                #[cfg(feature = "testing")]
+                let source_change = async {
+                    source_discovery_changed.changed().await.assured(
+                        "the testing fault owner retains its source-discovery sender while the application runs",
+                    );
+                };
+                #[cfg(not(feature = "testing"))]
+                let source_change = std::future::pending::<()>();
                 nervix_primitives::select! {
                     _ = resource_shutdown.cancelled() => break,
-                    _ = nervix_primitives::expect_lint!(nervix::undeclared_timer, "Every node re-reads committed resources and availability every second. https://app.clickup.com/t/86bd9guzd", sleep(resource_interval)) => {}
+                    open = resources_changed.changed() => {
+                        if !open { break; }
+                    }
+                    _ = cluster_changed.wait_for_change_or_next_unavailability() => {
+                        reconciliation.publication_conditions_changed();
+                    }
+                    _ = source_change => {}
+                    _ = upload_release => {}
+                    open = topology_changed.changed() => {
+                        if !open { break; }
+                        reconciliation.publication_conditions_changed();
+                    }
+                    _ = retry => {}
                 }
             }
         }));

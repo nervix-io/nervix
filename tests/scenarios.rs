@@ -784,6 +784,9 @@ struct ScenarioWorld {
     consensus_commit_delays: BTreeMap<String, Duration>,
     burst_raft_retention_peak: Option<nervix_consensus::RaftLogRetention>,
     saved_raft_log_heads: BTreeMap<String, Option<u64>>,
+    saved_resource_revisions: BTreeMap<String, u64>,
+    saved_resource_states: BTreeMap<String, nervix_models::ResourceVersionStatus>,
+    saved_resource_passes: BTreeMap<String, (u64, Instant)>,
     durable_catch_up: Option<DurableCatchUpObservation>,
     append_setup_observation: Option<AppendSetupObservation>,
     moving_catch_up: Option<paced_replication::MovingCatchUp>,
@@ -990,6 +993,7 @@ impl fmt::Debug for ScenarioWorld {
             .field("avro_http_field_types", &self.avro_http_field_types)
             .field("burst_raft_retention_peak", &self.burst_raft_retention_peak)
             .field("saved_raft_log_heads", &self.saved_raft_log_heads)
+            .field("saved_resource_revisions", &self.saved_resource_revisions)
             .field("transaction_qualification", &self.transaction_qualification)
             .field("temp_root_initialized", &self.temp_root.is_some())
             .field("browser_initialized", &self.browser.is_some())
@@ -16844,6 +16848,185 @@ async fn given_resource_installation_failure(world: &mut ScenarioWorld, node_id:
     world
         .fault_injection
         .fail_next_resource_installation_on(crate::common::cluster::node_name(&node_id));
+}
+
+#[given(expr = "resource fetches on node {string} fail until released")]
+fn given_resource_fetches_fail_until_released(world: &mut ScenarioWorld, node_id: String) {
+    let node_id = expand_placeholders(world, &node_id);
+    world
+        .fault_injection
+        .block_resource_fetches_on(crate::common::cluster::node_name(&node_id));
+}
+
+#[when(expr = "resource fetches on node {string} resume")]
+fn when_resource_fetches_resume(world: &mut ScenarioWorld, node_id: String) {
+    let node_id = expand_placeholders(world, &node_id);
+    world
+        .fault_injection
+        .allow_resource_fetches_on(&crate::common::cluster::node_name(&node_id));
+}
+
+#[then(expr = "within {string} node {string} has at least {int} failed resource fetches")]
+async fn then_node_has_failed_resource_fetches(
+    world: &mut ScenarioWorld,
+    within: String,
+    node_id: String,
+    expected: usize,
+) {
+    let node_id = expand_placeholders(world, &node_id);
+    let within = parse_duration_text(&within).expect("the observation budget is valid");
+    let node = crate::common::cluster::node_name(&node_id);
+    let deadline = Instant::now() + within;
+    loop {
+        nervix_primitives::task::consume_budget().await;
+        let failures = world.fault_injection.resource_fetch_failures(&node);
+        if failures >= u64::try_from(expected).expect("the expected count fits in u64") {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "node '{node_id}' recorded only {failures} failed fetches before {within:?}"
+        );
+        nervix_primitives::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+#[then(expr = "node {string} resource fetch attempt count is {int}")]
+fn then_node_resource_fetch_attempt_count(
+    world: &mut ScenarioWorld,
+    node_id: String,
+    expected: usize,
+) {
+    let node_id = expand_placeholders(world, &node_id);
+    let attempts = world
+        .fault_injection
+        .resource_fetch_attempts(&crate::common::cluster::node_name(&node_id));
+    assert_eq!(
+        attempts,
+        u64::try_from(expected).expect("the expected count fits in u64"),
+        "node '{node_id}' fetched an unexpected number of resource archives"
+    );
+}
+
+#[given(expr = "node {string} resource revision is saved")]
+async fn given_node_resource_revision_is_saved(world: &mut ScenarioWorld, node_id: String) {
+    let node_id = expand_placeholders(world, &node_id);
+    let observer = world
+        .fault_injection
+        .consensus_observer(&crate::common::cluster::node_name(&node_id));
+    let resources = observer.subscribe_resources();
+    let revision = *resources.borrow();
+    let state = observer.current_resources().await;
+    world.saved_resource_states.insert(node_id.clone(), state);
+    world.saved_resource_revisions.insert(node_id, revision);
+}
+
+#[given(expr = "node {string} resource replication pass count is saved")]
+fn given_node_resource_replication_pass_count_is_saved(world: &mut ScenarioWorld, node_id: String) {
+    let node_id = expand_placeholders(world, &node_id);
+    let node = crate::common::cluster::node_name(&node_id);
+    let count = world.fault_injection.resource_reconciliation_passes(&node);
+    world
+        .saved_resource_passes
+        .insert(node_id, (count, Instant::now()));
+}
+
+#[then(expr = "node {string} resource replication pass rate is reported for the upload burst")]
+fn then_node_resource_replication_pass_rate_is_reported(
+    world: &mut ScenarioWorld,
+    node_id: String,
+) {
+    let node_id = expand_placeholders(world, &node_id);
+    let (before, started_at) = world
+        .saved_resource_passes
+        .remove(&node_id)
+        .expect("the scenario saved this node's resource pass count");
+    let after = world
+        .fault_injection
+        .resource_reconciliation_passes(&crate::common::cluster::node_name(&node_id));
+    let passes = after
+        .checked_sub(before)
+        .expect("the pass count only increases");
+    let seconds = started_at.elapsed().as_secs_f64();
+    assert!(passes > 0, "the uploads must wake resource replication");
+    println!(
+        "RESOURCE_BURST_PASSES node={node_id} passes={passes} elapsed_s={seconds:.3} \
+         passes_per_s={:.2}",
+        f64::from(u32::try_from(passes).expect("the scenario pass count fits in u32")) / seconds
+    );
+}
+
+#[then(expr = "within {string} node {string} resource replication makes no new pass for {string}")]
+async fn then_node_resource_replication_becomes_idle(
+    world: &mut ScenarioWorld,
+    within: String,
+    node_id: String,
+    quiet: String,
+) {
+    let node_id = expand_placeholders(world, &node_id);
+    let within = parse_duration_text(&within).expect("the observation budget is valid");
+    let quiet = parse_duration_text(&quiet).expect("the quiet interval is valid");
+    let node = crate::common::cluster::node_name(&node_id);
+    let deadline = Instant::now() + within;
+    loop {
+        nervix_primitives::task::consume_budget().await;
+        let before = world.fault_injection.resource_reconciliation_passes(&node);
+        nervix_primitives::time::sleep(quiet).await;
+        let after = world.fault_injection.resource_reconciliation_passes(&node);
+        if after == before {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "node '{node_id}' kept checking idle resources: {before} to {after} passes"
+        );
+    }
+}
+
+#[then(expr = "node {string} resource revision remains unchanged for {string}")]
+async fn then_node_resource_revision_remains_unchanged(
+    world: &mut ScenarioWorld,
+    node_id: String,
+    duration: String,
+) {
+    let node_id = expand_placeholders(world, &node_id);
+    let duration = parse_duration_text(&duration).expect("the observation duration is valid");
+    let mut expected = *world
+        .saved_resource_revisions
+        .get(&node_id)
+        .expect("the scenario saved this node's resource revision");
+    let mut expected_state = world
+        .saved_resource_states
+        .get(&node_id)
+        .cloned()
+        .expect("the scenario saved this node's resource state");
+    let observer = world
+        .fault_injection
+        .consensus_observer(&crate::common::cluster::node_name(&node_id));
+    let deadline = Instant::now() + duration;
+    loop {
+        nervix_primitives::task::consume_budget().await;
+        let resources = observer.subscribe_resources();
+        let revision = *resources.borrow();
+        if revision != expected {
+            let state = observer.current_resources().await;
+            assert_eq!(
+                state.replicas, expected_state.replicas,
+                "node '{node_id}' changed a replica status while its failed copy was retrying"
+            );
+            assert_ne!(
+                state, expected_state,
+                "node '{node_id}' committed the same resource state again without changing an \
+                 outcome"
+            );
+            expected = revision;
+            expected_state = state;
+        }
+        if Instant::now() >= deadline {
+            return;
+        }
+        nervix_primitives::time::sleep(Duration::from_millis(100)).await;
+    }
 }
 
 #[given(
