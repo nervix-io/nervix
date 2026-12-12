@@ -16,16 +16,15 @@
     )
 )]
 
-use std::{
-    fs,
-    net::{IpAddr, SocketAddr},
-    path::{Path, PathBuf},
-    str::FromStr as _,
-    time::Duration,
-};
+#[cfg(not(feature = "turmoil"))]
+use std::{fs, net::IpAddr, path::Path, str::FromStr as _, time::Duration};
+use std::{net::SocketAddr, path::PathBuf};
 
+#[cfg(not(feature = "turmoil"))]
 use arch_into::ArchInto as _;
+#[cfg(not(feature = "turmoil"))]
 use error_stack::Report;
+#[cfg(not(feature = "turmoil"))]
 use hickory_resolver::{
     config::{
         ConnectionConfig, LookupIpStrategy, NameServerConfig, ResolveHosts, ResolverConfig,
@@ -34,8 +33,10 @@ use hickory_resolver::{
     proto::rr::Name,
 };
 use thiserror::Error;
+#[cfg(not(feature = "turmoil"))]
 use tracing::warn;
 
+#[cfg(not(feature = "turmoil"))]
 use crate::hosts::HostsTable;
 
 /// The host's resolver configuration file.
@@ -44,12 +45,14 @@ pub const SYSTEM_RESOLVER_CONFIGURATION: &str = "/etc/resolv.conf";
 pub const SYSTEM_HOSTS_FILE: &str = "/etc/hosts";
 
 /// The port a `nameserver` line of the resolver configuration names implicitly.
+#[cfg(not(feature = "turmoil"))]
 #[cfg_attr(
     nervix_lint,
     nervix::constant(fixed, reason = "RFC 1035 assigns DNS's standard service port 53")
 )]
 const DNS_PORT: u16 = 53;
 /// The search-list entry the `resolv.conf` grammar uses to say the list is empty.
+#[cfg(not(feature = "turmoil"))]
 const EMPTY_SEARCH_LIST: &str = "--";
 
 /// Where one node's resolver reads its configuration.
@@ -93,6 +96,7 @@ pub enum DnsConfigurationError {
 }
 
 /// A resolver configuration read from disk, ready to construct a resolver from.
+#[cfg(not(feature = "turmoil"))]
 pub(crate) struct LoadedConfiguration {
     pub(crate) resolver: ResolverConfig,
     pub(crate) options: ResolverOpts,
@@ -111,6 +115,7 @@ impl DnsConfiguration {
     }
 
     /// Read both files. Blocking file I/O: callers run it on the blocking pool.
+    #[cfg(not(feature = "turmoil"))]
     pub(crate) fn read(
         self,
         settings: crate::DnsSettings,
@@ -132,11 +137,13 @@ impl DnsConfiguration {
 }
 
 /// One parsed `resolv.conf`-format file and where it was read from.
+#[cfg(not(feature = "turmoil"))]
 struct ResolverConfigurationFile {
     path: PathBuf,
     parsed: resolv_conf::Config,
 }
 
+#[cfg(not(feature = "turmoil"))]
 impl ResolverConfigurationFile {
     /// Read and parse the file at `path`. A line the grammar cannot read is ignored with a warning,
     /// as the C library ignores it; a file that cannot be read at all is an error.
@@ -253,6 +260,7 @@ impl ResolverConfigurationFile {
 
 /// The name server at `address`, asked over UDP and, for a truncated answer, over TCP. A negative
 /// answer from it is trusted only when the node's declared resolver policy requests it.
+#[cfg(not(feature = "turmoil"))]
 fn name_server(address: SocketAddr, trust_negative: bool) -> NameServerConfig {
     let mut udp = ConnectionConfig::udp();
     udp.port = address.port();
@@ -261,7 +269,7 @@ fn name_server(address: SocketAddr, trust_negative: bool) -> NameServerConfig {
     NameServerConfig::new(address.ip(), trust_negative, vec![udp, tcp])
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "turmoil")))]
 mod tests {
     use std::io::Write as _;
 

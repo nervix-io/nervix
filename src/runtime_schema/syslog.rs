@@ -832,7 +832,8 @@ fn parse_rfc3164_timestamp(body: &str) -> (Option<DateTime<FixedOffset>>, &str) 
         return (None, body);
     }
     let timestamp = &body[..15];
-    let with_year = format!("{} {timestamp}", Utc::now().year());
+    let wall_time = DateTime::<Utc>::from(nervix_primitives::time::system_time());
+    let with_year = format!("{} {timestamp}", wall_time.year());
     let Ok(timestamp) = NaiveDateTime::parse_from_str(&with_year, "%Y %b %e %H:%M:%S") else {
         return (None, body);
     };

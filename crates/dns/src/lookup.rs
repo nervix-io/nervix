@@ -19,6 +19,7 @@
 use std::{error::Error, fmt};
 
 use error_stack::Report;
+#[cfg(not(feature = "turmoil"))]
 use hickory_resolver::net::{DnsError, NetError};
 use strum::AsRefStr;
 use thiserror::Error;
@@ -47,6 +48,7 @@ pub enum DnsLookupFailure {
     InvalidName,
 }
 
+#[cfg(not(feature = "turmoil"))]
 impl DnsLookupFailure {
     /// The failure `error` reports. With a search list, Hickory reports the last name it tried.
     pub(crate) fn of(error: &NetError) -> Self {

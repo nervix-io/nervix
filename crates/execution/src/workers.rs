@@ -127,6 +127,11 @@ impl OrderedConsensusIo {
     pub fn snapshot(&self) -> OrderedLaneSnapshot {
         self.pool.snapshot()
     }
+
+    #[cfg(all(test, not(feature = "loom")))]
+    pub(crate) fn hold_worker(&self) -> HeldWorker {
+        HeldWorker::new(&self.pool)
+    }
 }
 
 #[derive(Debug)]

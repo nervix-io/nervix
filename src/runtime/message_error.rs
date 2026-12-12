@@ -12,6 +12,7 @@
 )]
 
 use arrow_buffer::BooleanBuffer;
+use nervix_primitives::time::uuid_v7;
 
 use super::{vm_compile::RuntimeVmCompileError, *};
 
@@ -206,7 +207,7 @@ pub(super) fn raised_message_error<Class>(
     fields: impl IntoIterator<Item = FieldPath>,
 ) -> RaisedMessageError<Class> {
     RaisedMessageError {
-        reference: uuid::Uuid::now_v7(),
+        reference: uuid_v7(),
         class,
         message,
         operation,

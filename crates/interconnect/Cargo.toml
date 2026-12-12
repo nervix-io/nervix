@@ -24,7 +24,10 @@ shuttle = [
 testing = []
 turmoil = [
   "dep:turmoil",
+  "h2/tokio-time",
+  "nervix-dns/turmoil",
   "nervix-execution/turmoil",
+  "nervix-model-harness/turmoil",
   "nervix-primitives/turmoil",
 ]
 

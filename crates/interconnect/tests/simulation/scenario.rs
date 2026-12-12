@@ -1,4 +1,4 @@
-//! Seed selection, failure records and fresh-process replay for the interconnect simulations.
+//! Seed selection, failure records and fresh-process replay for the Turmoil scenarios.
 //!
 //! Layer: test harness outside the product layer order.
 //!
@@ -28,13 +28,17 @@ use std::{
 
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_crypto::digest::sha256;
+use nervix_model_harness::turmoil;
 use nervix_models::parse_duration_text;
 use nervix_primitives::{sync::blocking::OnceLock, thread, unmodeled::time::Instant};
 use nervix_recovery::Discarded as _;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use super::runner::{PanicReport, SemanticTrace, SimulationConfig, SimulationError, TraceEvent};
+use super::{
+    WORKSPACE,
+    runner::{PanicReport, SemanticTrace, SimulationConfig, SimulationError, TraceEvent},
+};
 
 /// The directory failure records are written to. Unset, they go under the build's scratch
 /// directory, `CARGO_TARGET_TMPDIR`.
@@ -54,8 +58,6 @@ const ATTEMPT_PROCESS_MARGIN: Duration = Duration::from_secs(30);
 const ATTEMPT_POLL: Duration = Duration::from_millis(5);
 /// How much of an unreported attempt's output its record keeps.
 const OUTPUT_TAIL_LINES: usize = 40;
-/// The workspace root, where the lockfile and the toolchain file live.
-const WORKSPACE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
 /// The line a replay prints when it reproduced the recorded outcome and every recorded event.
 const REPRODUCED: &str = "turmoil replay: reproduced the recorded outcome and trace";
 
@@ -297,7 +299,8 @@ impl ScenarioRun {
     where
         F: for<'a> FnOnce(&mut turmoil::Sim<'a>) + Send + 'static,
     {
-        self.simulate_with_control(setup, |_| {})
+        let setup = Self::configure(setup, self.inputs.injected_failure);
+        self.inputs.config.run(self.name, setup)
     }
 
     /// Run the simulation, observing each completed step as the runner's control does.
@@ -306,17 +309,25 @@ impl ScenarioRun {
         F: for<'a> FnOnce(&mut turmoil::Sim<'a>) + Send + 'static,
         C: for<'a> FnMut(&mut turmoil::Sim<'a>) + Send + 'static,
     {
-        let injection = self.inputs.injected_failure;
-        self.inputs.config.run_with_control(
-            self.name,
-            move |simulation| {
-                setup(simulation);
-                if let Some(injection) = injection {
-                    injection.install(simulation);
-                }
-            },
-            control,
-        )
+        let setup = Self::configure(setup, self.inputs.injected_failure);
+        self.inputs
+            .config
+            .run_with_control(self.name, setup, control)
+    }
+
+    fn configure<F>(
+        setup: F,
+        injection: Option<InjectedFailure>,
+    ) -> impl for<'a> FnOnce(&mut turmoil::Sim<'a>) + Send + 'static
+    where
+        F: for<'a> FnOnce(&mut turmoil::Sim<'a>) + Send + 'static,
+    {
+        move |simulation| {
+            setup(simulation);
+            if let Some(injection) = injection {
+                injection.install(simulation);
+            }
+        }
     }
 }
 

@@ -29,7 +29,8 @@ mod exploration;
 pub mod loom;
 #[cfg(feature = "shuttle")]
 pub mod shuttle;
-
 pub use exploration::{
     InvariantId, LOOM_BRANCH_LIMIT, REFUSED_LOOM_SETTINGS, refused_loom_settings,
 };
+#[cfg(feature = "turmoil")]
+pub use turmoil;
