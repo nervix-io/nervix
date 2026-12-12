@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use error_stack::{Report, ResultExt as _};
 use meticulous::{OptionExt as _, ResultExt as _};
+use nervix_connector::{BodyChunk, BoundedBody};
 use nervix_consensus::{
     ClusterLicensingState, LeadershipObservation, LicensingEnvironment, LicensingMode,
 };
@@ -174,21 +175,24 @@ impl<'a> LicensingClient<'a> {
         &self,
         response: reqwest::Response,
     ) -> Result<T, Report<LicensingRequestError>> {
-        let mut response = response;
-        let mut bytes = Vec::new();
+        let bytes = Self::read_body(response, self.environment.document_bytes()).await?;
+        serde_json::from_slice(&bytes).change_context(LicensingRequestError::Response)
+    }
+
+    async fn read_body(
+        mut response: reqwest::Response,
+        bound: u64,
+    ) -> Result<Vec<u8>, Report<LicensingRequestError>> {
+        let mut body = BoundedBody::empty(bound, None);
         while let Some(chunk) = response.chunk().await.map_err(|error| {
             Report::new(error.without_url()).change_context(LicensingRequestError::Transport)
         })? {
             nervix_primitives::task::consume_budget().await;
-            let Some(total) = bytes.len().checked_add(chunk.len()) else {
-                return Err(Report::new(LicensingRequestError::Bounds));
-            };
-            if total > self.environment.limits().bytes.get() {
+            if let BodyChunk::PastBound = body.take(&chunk) {
                 return Err(Report::new(LicensingRequestError::Bounds));
             }
-            bytes.extend_from_slice(&chunk);
         }
-        serde_json::from_slice(&bytes).change_context(LicensingRequestError::Response)
+        Ok(body.into_read().bytes)
     }
 
     async fn challenge(
@@ -696,7 +700,49 @@ pub(super) fn refresh(cluster: &ClusterLicensingState) -> Option<Operation> {
 
 #[cfg(test)]
 mod tests {
+    use std::convert::Infallible;
+
+    use bytes::Bytes;
+    use futures_util::stream;
+    use http_body_util::StreamBody;
+    use hyper::body::Frame;
+
     use super::*;
+
+    fn response_with_chunks(chunks: [&'static [u8]; 2]) -> reqwest::Response {
+        let frames =
+            chunks.map(|chunk| Ok::<_, Infallible>(Frame::data(Bytes::from_static(chunk))));
+        let stream = StreamBody::new(stream::iter(frames));
+        reqwest::Response::from(http::Response::new(reqwest::Body::wrap(stream)))
+    }
+
+    #[nervix_primitives::test]
+    async fn licensing_response_buffer_capacity_stays_within_the_envelope_bound() {
+        let response = response_with_chunks([b"0123456789abcdef", b"g"]);
+        let bytes = LicensingClient::read_body(response, 17)
+            .await
+            .expect("an answer at the limit must be accepted");
+
+        assert_eq!(bytes, b"0123456789abcdefg");
+        let capacity = bytes.capacity();
+        assert!(
+            capacity <= 17,
+            "response buffer capacity {capacity} exceeds the 17-byte limit"
+        );
+    }
+
+    #[nervix_primitives::test]
+    async fn licensing_response_one_byte_past_the_envelope_bound_is_rejected() {
+        let response = response_with_chunks([b"0123456789abcdef", b"gh"]);
+        let error = LicensingClient::read_body(response, 17)
+            .await
+            .expect_err("an answer over the limit must be rejected");
+
+        assert!(matches!(
+            error.current_context(),
+            LicensingRequestError::Bounds
+        ));
+    }
 
     #[test]
     fn local_admission_refusal_is_retryable_without_claiming_a_service_outage() {
