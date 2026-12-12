@@ -1303,13 +1303,15 @@ class WorkflowTests(unittest.TestCase):
 
     def test_every_producer_job_retains_the_load_of_its_runner(self) -> None:
         # The ordinary report's producer jobs, every job of this workflow a requirement names, and
-        # the qualification jobs whose budgets the same measurements size.
+        # the qualification jobs whose budgets the same measurements size. The Kani proofs produce
+        # no coverage, and no requirement names their job.
         coverage = job_section(self.workflow, "coverage")
         jobs = set(re.search(r"needs: \[(.*)\]", coverage)[1].split(", "))
         for requirement in REQUIREMENTS:
             if requirement.job not in ("coverage", "bolero"):
                 jobs.add(requirement.job)
-        jobs.update(("loom-qualification", "client-conformance"))
+        self.assertNotIn("kani", jobs)
+        jobs.update(("loom-qualification", "client-conformance", "kani"))
         artifacts = []
         for name in sorted(jobs):
             with self.subTest(job=name):
