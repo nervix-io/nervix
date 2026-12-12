@@ -786,6 +786,7 @@ struct ScenarioWorld {
     saved_raft_log_heads: BTreeMap<String, Option<u64>>,
     saved_resource_revisions: BTreeMap<String, u64>,
     saved_resource_states: BTreeMap<String, nervix_models::ResourceVersionStatus>,
+    saved_resource_passes: BTreeMap<String, (u64, Instant)>,
     durable_catch_up: Option<DurableCatchUpObservation>,
     append_setup_observation: Option<AppendSetupObservation>,
     moving_catch_up: Option<paced_replication::MovingCatchUp>,
@@ -16918,6 +16919,41 @@ async fn given_node_resource_revision_is_saved(world: &mut ScenarioWorld, node_i
     let state = observer.current_resources().await;
     world.saved_resource_states.insert(node_id.clone(), state);
     world.saved_resource_revisions.insert(node_id, revision);
+}
+
+#[given(expr = "node {string} resource replication pass count is saved")]
+fn given_node_resource_replication_pass_count_is_saved(world: &mut ScenarioWorld, node_id: String) {
+    let node_id = expand_placeholders(world, &node_id);
+    let node = crate::common::cluster::node_name(&node_id);
+    let count = world.fault_injection.resource_reconciliation_passes(&node);
+    world
+        .saved_resource_passes
+        .insert(node_id, (count, Instant::now()));
+}
+
+#[then(expr = "node {string} resource replication pass rate is reported for the upload burst")]
+fn then_node_resource_replication_pass_rate_is_reported(
+    world: &mut ScenarioWorld,
+    node_id: String,
+) {
+    let node_id = expand_placeholders(world, &node_id);
+    let (before, started_at) = world
+        .saved_resource_passes
+        .remove(&node_id)
+        .expect("the scenario saved this node's resource pass count");
+    let after = world
+        .fault_injection
+        .resource_reconciliation_passes(&crate::common::cluster::node_name(&node_id));
+    let passes = after
+        .checked_sub(before)
+        .expect("the pass count only increases");
+    let seconds = started_at.elapsed().as_secs_f64();
+    assert!(passes > 0, "the uploads must wake resource replication");
+    println!(
+        "RESOURCE_BURST_PASSES node={node_id} passes={passes} elapsed_s={seconds:.3} \
+         passes_per_s={:.2}",
+        f64::from(u32::try_from(passes).expect("the scenario pass count fits in u32")) / seconds
+    );
 }
 
 #[then(expr = "within {string} node {string} resource replication makes no new pass for {string}")]

@@ -37,6 +37,36 @@ Feature: Resource lifecycle
       | 1            |
       | 3            |
 
+  Scenario: A burst of uploads wakes resource replication only while files are changing
+    Given a 3 node nervix cluster is started
+    And the active domain is "{{domain}}"
+    And node "node-1" has resource directory "burst_first" containing
+      """
+      {
+        "content.txt": "first"
+      }
+      """
+    And node "node-1" has resource directory "burst_second" containing
+      """
+      {
+        "content.txt": "second"
+      }
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE DOMAIN {{domain}};
+      CREATE RESOURCE burst_first;
+      CREATE RESOURCE burst_second;
+      """
+    Given client "uploader" is connected to the leader node
+    When client "uploader" selects domain "{{domain}}"
+    Then within "10s" node "node-3" resource replication makes no new pass for "2s"
+    Given node "node-3" resource replication pass count is saved
+    When client "uploader" uploads resource "burst_first" from "{{burst_first}}" with identity "burst-first"
+    And client "uploader" uploads resource "burst_second" from "{{burst_second}}" with identity "burst-second"
+    Then node "node-3" resource replication pass rate is reported for the upload burst
+    And within "10s" node "node-3" resource replication makes no new pass for "2s"
+
   Scenario: A failed copy does not write its unchanged status again
     Given node-3 starts with control-plane-resource-replication-retry-interval = 1s
     And a 3 node nervix cluster is started
