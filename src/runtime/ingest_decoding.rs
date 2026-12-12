@@ -21,7 +21,7 @@ use std::collections::VecDeque;
 
 use bytes::{Buf as _, Bytes, BytesMut};
 use error_stack::Report;
-use nervix_execution::{ExecutionError, Executor};
+use nervix_execution::{AdmissionError, DataKind, ExecutionError, Executor};
 
 use super::*;
 use crate::runtime_schema::{
@@ -219,12 +219,47 @@ impl<'p> BatchDecoding<'p> {
             let Some((payload, next)) = self.waiting.pop_front() else {
                 return Ok(DecodeEvent::Finished);
             };
+            if self.codec.transforms_on_ingestion() {
+                self.start(collector, payload, next);
+                continue;
+            }
+            // A schemaful payload is decoded at once, as the one message it holds, and its decoding
+            // is new work from a source: it first reserves the payload's bytes in Data, holding
+            // nothing while it waits, so a node whose Data has no room holds its source back here,
+            // as an unfolding does for each piece it reads.
+            let payload_bytes: u64 = next.bytes().len().arch_into();
+            let charge = match runtime
+                .executor()
+                .reserve(DataKind::Source, payload_bytes)
+                .await
+            {
+                Ok(charge) => charge,
+                Err(report) => {
+                    let AdmissionError::ExceedsBudget { .. } = report.current_context() else {
+                        return Err(report.change_context(UnfoldingNotAdmitted));
+                    };
+                    // A payload larger than all of Data could never be decoded, as a value of an
+                    // unfolding larger than its whole budget could not.
+                    let report = report.change_context(CodecError::ValueExceedsMemory {
+                        codec: self.codec.name.as_str().to_string(),
+                    });
+                    let bytes = next.refused(self.refused_bytes, ValueBytes::WHOLE);
+                    self.events.push_back(DecodeEvent::Failed {
+                        payload,
+                        ran: false,
+                        report,
+                        bytes,
+                    });
+                    continue;
+                }
+            };
             self.start(collector, payload, next);
+            drop(charge);
         }
     }
 
     /// Starts decoding the payload at `payload`. A schemaful codec decodes it here, as the one
-    /// message it holds.
+    /// message it holds, under the charge the caller reserved for its bytes.
     fn start(
         &mut self,
         collector: &mut IngestRouteCollector,

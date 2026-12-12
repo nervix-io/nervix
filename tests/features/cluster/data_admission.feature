@@ -37,7 +37,7 @@ Feature: Data limits the work a node holds in motion
         INHERIT ALL FLUSH IMMEDIATE;
       START;
       """
-    And these Plexus statements are executed on the leader node
+    And the leader node is configured with these Plexus statements
       """
       RELOCATE INGESTOR data_ingestor ONTO NODE node-1 IGNORE PREFERENCES;
       """
@@ -97,6 +97,8 @@ Feature: Data limits the work a node holds in motion
       CREATE SCHEMA extras_event ( tenant STRING, event_id STRING );
       CREATE WIRE JSON SCHEMA extras_wire MODE STRICT ( tenant string, event_id string );
       CREATE WIRE JSON CODEC extras_codec FROM WIRE SCHEMA extras_wire TO SCHEMA extras_event;
+      CREATE JAQ JSON CODEC extras_emitting_codec TO SCHEMA extras_event
+        WITH JAQ TRANSFORMATIONS ON EMITTING '.';
       CREATE SCHEMA extras_key ( tenant STRING );
       CREATE PARAMETRIZER extras_branch SCHEMA extras_key TTL 5m MAX BRANCHES 16 EVICT LRU;
       CREATE RELAY extras_records SCHEMA extras_event PARAMETRIZED BY extras_branch;
@@ -114,11 +116,11 @@ Feature: Data limits the work a node holds in motion
       CREATE KAFKA TOPIC EMITTER extras_emitter FROM extras_records
         TO extras_kafka TOPIC 'extras_out_{{test_id}}'
           MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
-          ENCODE USING extras_codec
+          ENCODE USING extras_emitting_codec
         INHERIT ALL FLUSH IMMEDIATE;
       START;
       """
-    And these Plexus statements are executed on the leader node
+    And the leader node is configured with these Plexus statements
       """
       RELOCATE INGESTOR extras_ingestor ONTO NODE node-1 IGNORE PREFERENCES;
       RELOCATE RELAY extras_records ONTO NODE <consumer_node> IGNORE PREFERENCES;
@@ -134,7 +136,8 @@ Feature: Data limits the work a node holds in motion
     # The records are decoded and accepted. Filling Data now leaves the work that carries them on
     # nothing but its own extra: preparing the group's batches on the Completion Extra, and then
     # encoding them for an emitter on this node on the Emitting Extra, or sending them to the
-    # relay's owner on another node on the Transfer Extra.
+    # relay's owner on another node on the Transfer Extra. The emitter's codec runs a JAQ program,
+    # so its encoding runs behind the data path under a reservation of its own.
     When node "node-1" fills its Data
     And ingestor "extras_ingestor" leaves the dispatch pause
     Then within "60s" the observed broker receives exactly these payloads
@@ -202,7 +205,7 @@ Feature: Data limits the work a node holds in motion
         INHERIT ALL FLUSH IMMEDIATE;
       START;
       """
-    And these Plexus statements are executed on the leader node
+    And the leader node is configured with these Plexus statements
       """
       RELOCATE INGESTOR pause_ingestor ONTO NODE node-1 IGNORE PREFERENCES;
       RELOCATE RELAY pause_in ONTO NODE node-1 IGNORE PREFERENCES;

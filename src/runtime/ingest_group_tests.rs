@@ -756,6 +756,106 @@ async fn a_payload_decoded_whole_appends_every_value_or_fails_at_the_value_it_ca
 
 /// A payload with more messages than its group has room for closes the group as soon as its
 /// messages fill it, and goes on into the next one while the rest of it is read.
+/// A collector for the decoding tests below, whose group no test fills.
+fn decoding_collector() -> IngestRouteCollector {
+    IngestRouteCollector::new(
+        IngestMetadataProjection::none(),
+        8,
+        grouped_event_ingestor_metrics(),
+        nervix_models::DataPlaneSettings::default().ingest_group_idle_flush(),
+    )
+}
+
+/// A schemaful payload's decoding is new work from a source: while Data has no room it waits in
+/// line, holding nothing, and the payload is decoded once room returns.
+#[nervix_primitives::test]
+async fn a_schemaful_payload_waits_for_room_in_data_before_it_is_decoded() {
+    let runtime = Runtime::default();
+    let held =
+        crate::runtime::fill_room_for(runtime.executor(), nervix_execution::DataKind::Source);
+    let codec = grouped_event_codec();
+    let payload: &[u8] = br#"{"user_id":1}"#;
+    let mut collector = decoding_collector();
+    let mut decoding = BatchDecoding::new(
+        &codec,
+        [BatchPayload::Lent(payload)],
+        1_024,
+        RefusedPayloadBytes::Discard,
+    );
+
+    let mut next = Box::pin(decoding.next(&runtime, &mut collector));
+    assert!(
+        futures_util::poll!(next.as_mut()).is_pending(),
+        "a source's payload waits while Data has no room"
+    );
+    assert_eq!(
+        runtime
+            .executor()
+            .data_memory()
+            .waiting_of(nervix_execution::DataKind::Source),
+        1
+    );
+    drop(held);
+    let event = next.await.expect("the test executor admits every job");
+
+    assert!(
+        matches!(
+            event,
+            DecodeEvent::Run {
+                payload: 0,
+                messages: 1
+            }
+        ),
+        "{event:?}"
+    );
+}
+
+/// A schemaful payload larger than all of Data could never be decoded, so it is refused at once as
+/// a value its codec cannot hold, as an unfolding refuses one.
+#[nervix_primitives::test]
+async fn a_schemaful_payload_larger_than_data_is_refused_as_beyond_memory() {
+    let executor = Executor::new(nervix_execution::ExecutionConfig {
+        data: nervix_execution::DataLimits {
+            data: ubyte::ByteUnit::Kibibyte(64),
+            ..nervix_execution::ExecutionConfig::default().data
+        },
+        limits: nervix_execution::OperationLimits {
+            relay_encoded_bytes: ubyte::ByteUnit::Kibibyte(4),
+            relay_decoded_bytes: ubyte::ByteUnit::Kibibyte(4),
+            relay_scratch_bytes: ubyte::ByteUnit::Kibibyte(4),
+            ..nervix_execution::OperationLimits::default()
+        },
+        ..nervix_execution::ExecutionConfig::default()
+    })
+    .assured("a Data that holds two small relay operations is consistent");
+    let runtime = Runtime::with_executor(executor);
+    let mut payload = br#"{"user_id":1}"#.to_vec();
+    payload.resize(80 * 1024, b' ');
+    let mut collector = decoding_collector();
+
+    let events = decode_batch(
+        &runtime,
+        &mut collector,
+        &grouped_event_codec(),
+        &[&payload],
+    )
+    .await;
+
+    let failed = failed_payloads(&events);
+    assert_eq!(failed.len(), 1, "{events:?}");
+    assert_eq!(failed[0].0, 0);
+    assert!(
+        matches!(
+            failed[0].1.current_context(),
+            CodecError::ValueExceedsMemory { .. }
+        ),
+        "{:?}",
+        failed[0].1
+    );
+    assert!(decoded_runs(&events).is_empty());
+    assert_eq!(runtime.executor().data_memory().total_bytes, 0);
+}
+
 #[nervix_primitives::test]
 async fn a_payload_that_fills_its_group_goes_on_into_the_next_one() {
     let runtime = Runtime::default();
