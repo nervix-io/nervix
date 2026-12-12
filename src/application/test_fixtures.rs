@@ -449,6 +449,7 @@ fn test_session_service(
             authentication_pacing: SessionServiceImpl::new_authentication_pacing(
                 &nervix_models::ControlPlaneCapabilities::default(),
             ),
+            authentication_salts: super::authentication::AuthenticationSalts::generate(),
             traffic,
             transaction_bindings: DashMap::with_hasher(RandomState::new()),
             command_executions: super::command_execution::CommandExecutionOwners::default(),

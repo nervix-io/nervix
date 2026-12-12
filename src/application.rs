@@ -41,7 +41,7 @@ use std::{
 
 use admitted_connection::AdmittingListener;
 use ahash::{HashMap, HashMapExt, HashSet, RandomState};
-use authentication::prepare_user_record;
+use authentication::{AuthenticationSalts, prepare_user_record};
 use automatic_schedule::AutomaticSchedulePublication;
 use background_task::{
     await_background_task_shutdown, join_public_listeners, request_shutdown_on_completion,
@@ -1068,6 +1068,7 @@ impl Application {
                 authentication_pacing: SessionServiceImpl::new_authentication_pacing(
                     &settings.operational.control_plane,
                 ),
+                authentication_salts: AuthenticationSalts::generate(),
                 traffic: client_traffic::ClientTraffic::new(runtime.metrics().client_traffic()),
                 transaction_bindings: DashMap::with_hasher(RandomState::new()),
                 command_executions: Default::default(),
