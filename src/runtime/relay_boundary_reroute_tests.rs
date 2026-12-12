@@ -609,7 +609,7 @@ async fn a_batch_waiting_to_store_its_records_follows_the_route_that_replaces_it
     runtime
         .inner
         .fault_injection
-        .fill_relay_memory_before_next_record_storage_on(local.clone());
+        .fill_transfer_room_before_next_record_storage_on(local.clone());
     let (batch, acks, completion) = acknowledged_batch();
     let forward = nervix_primitives::task::spawn({
         let runtime = runtime.clone();
@@ -626,7 +626,7 @@ async fn a_batch_waiting_to_store_its_records_follows_the_route_that_replaces_it
         runtime
             .inner
             .fault_injection
-            .relay_memory_fill_holds_on(&local),
+            .room_fill_holds_on(&local),
         "the delivery reached the storage of its records"
     );
     assert!(
@@ -644,7 +644,7 @@ async fn a_batch_waiting_to_store_its_records_follows_the_route_that_replaces_it
     runtime
         .inner
         .fault_injection
-        .release_relay_memory_fill_on(&local);
+        .release_room_fill_on(&local);
     let mut new_owner = installation.complete(&runtime, &services);
 
     timeout(Duration::from_secs(5), forward)

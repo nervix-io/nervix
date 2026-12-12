@@ -195,12 +195,12 @@ async fn a_grant_asked_while_the_relay_budget_is_full_waits_and_is_granted_once_
         acks: Vec::new(),
         admission: Some(registration(1, &node_a)),
     };
-    let relay_memory = executor_b.data_memory();
-    let room = relay_memory
+    let data = executor_b.data_memory();
+    let room = data
         .limits
         .data
         .as_u64()
-        .checked_sub(relay_memory.total_bytes)
+        .checked_sub(data.total_bytes)
         .expect("an idle receiver's total is within Data");
     let occupied = executor_b
         .try_reserve(nervix_execution::DataKind::Source, room)
@@ -274,12 +274,12 @@ async fn a_grant_request_larger_than_the_free_relay_room_waits_and_is_granted_on
     };
     // The request and its decoding need more than what is left.
     let left = 8 * 1024;
-    let relay_memory = executor_b.data_memory();
-    let room = relay_memory
+    let data = executor_b.data_memory();
+    let room = data
         .limits
         .data
         .as_u64()
-        .checked_sub(relay_memory.total_bytes)
+        .checked_sub(data.total_bytes)
         .expect("an idle receiver's total is within Data");
     let taken = room
         .checked_sub(left)
@@ -357,12 +357,12 @@ async fn a_grant_still_without_room_when_its_wait_ends_is_refused_for_capacity_a
         acks: Vec::new(),
         admission: Some(registration(1, &node_a)),
     };
-    let relay_memory = executor_b.data_memory();
-    let room = relay_memory
+    let data = executor_b.data_memory();
+    let room = data
         .limits
         .data
         .as_u64()
-        .checked_sub(relay_memory.total_bytes)
+        .checked_sub(data.total_bytes)
         .expect("an idle receiver's total is within Data");
     let occupied = executor_b
         .try_reserve(nervix_execution::DataKind::Source, room)

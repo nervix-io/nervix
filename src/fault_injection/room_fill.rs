@@ -16,10 +16,10 @@ use super::FaultInjection;
 
 /// The room of one node's total a scenario fills.
 #[derive(Debug)]
-pub(super) enum RelayMemoryFill {
+pub(super) enum RoomFill {
     /// The node takes the free room its relay work at this point needs when its relay work next
     /// reaches it.
-    Armed(RelayMemoryFillPoint),
+    Armed(RoomFillPoint),
     /// The room the fill took, held until the scenario releases it.
     Holding {
         // Held for as long as the fill lasts and never read: the charge is the reservations'
@@ -28,9 +28,9 @@ pub(super) enum RelayMemoryFill {
     },
 }
 
-/// Where in its relay work a node takes the free relay memory an armed fill names.
+/// Where in its relay work a node takes the free room an armed fill names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum RelayMemoryFillPoint {
+pub(super) enum RoomFillPoint {
     /// Just before the node charges the acknowledgement watches of the next delivery another node
     /// sends it.
     AcknowledgementWatches,
@@ -48,62 +48,62 @@ struct FillRoom {
 }
 
 impl FaultInjection {
-    /// Lets the scenario fill the relay memory of `node_id` at once. A node registers the
+    /// Lets the scenario fill the room of `node_id`'s total at once. A node registers the
     /// execution budgets its relay work charges when it joins its cluster.
     #[cfg_attr(
         nervix_lint,
         nervix::context(
             lifecycle,
-            reason = "a node registers its relay memory once, as it joins its cluster"
+            reason = "a node registers its executor once, as it joins its cluster"
         )
     )]
-    pub(crate) fn register_relay_memory_owner(
+    pub(crate) fn register_room_fill_executor(
         &self,
         node_id: &ClusterNodeName,
         executor: &Executor,
     ) {
         self.inner
-            .relay_memory_owners
+            .room_fill_executors
             .insert(node_id.clone(), executor.clone());
     }
 
-    /// Arms `node_id` to take all of its free relay memory just before it charges the
+    /// Arms `node_id` to take all of the free room its transfers use just before it charges the
     /// acknowledgement watches of the next delivery another node sends it, and to hold that memory
     /// until the scenario releases it.
-    pub fn fill_relay_memory_before_next_acknowledgement_watches_on(
+    pub fn fill_transfer_room_before_next_acknowledgement_watches_on(
         &self,
         node_id: ClusterNodeName,
     ) {
-        self.inner.relay_memory_fills.insert(
+        self.inner.room_fills.insert(
             node_id,
-            RelayMemoryFill::Armed(RelayMemoryFillPoint::AcknowledgementWatches),
+            RoomFill::Armed(RoomFillPoint::AcknowledgementWatches),
         );
     }
 
-    /// Arms `node_id` to take all of its free relay memory just before it stores the
+    /// Arms `node_id` to take all of the free room its transfers use just before it stores the
     /// acknowledgement records of the next delivery it sends another node, and to hold that
     /// memory until the scenario releases it.
-    pub fn fill_relay_memory_before_next_record_storage_on(&self, node_id: ClusterNodeName) {
-        self.inner.relay_memory_fills.insert(
+    pub fn fill_transfer_room_before_next_record_storage_on(&self, node_id: ClusterNodeName) {
+        self.inner.room_fills.insert(
             node_id,
-            RelayMemoryFill::Armed(RelayMemoryFillPoint::RecordStorage),
+            RoomFill::Armed(RoomFillPoint::RecordStorage),
         );
     }
 
-    /// Takes all of the free relay memory of `node_id` now, except one operation's decode scratch
+    /// Takes all of the free room of `node_id`'s Data now, except one operation's decode scratch
     /// room, and holds it until the scenario releases it.
     ///
     /// The room left lets the node read and answer the relay grant requests it receives, and is
     /// smaller than any grant: a grant reserves a delivery's body, the largest decoded batch and
     /// that same scratch room together, so every grant another node asks this one for is refused
     /// while the fill holds.
-    pub fn fill_relay_memory_leaving_room_for_no_grant_on(&self, node_id: &ClusterNodeName) {
+    pub fn fill_data_leaving_room_for_no_grant_on(&self, node_id: &ClusterNodeName) {
         let executor = self
             .inner
-            .relay_memory_owners
+            .room_fill_executors
             .get(node_id)
             .verified(
-                "a node registers its relay memory as it joins the cluster the scenario started",
+                "a node registers its executor as it joins the cluster the scenario started",
             )
             .value()
             .clone();
@@ -115,9 +115,9 @@ impl FaultInjection {
                 transfer_extra: false,
             },
         );
-        self.inner.relay_memory_fills.insert(
+        self.inner.room_fills.insert(
             node_id.clone(),
-            RelayMemoryFill::Holding { _memory: memory },
+            RoomFill::Holding { _memory: memory },
         );
     }
 
@@ -127,10 +127,10 @@ impl FaultInjection {
     pub fn fill_data_on(&self, node_id: &ClusterNodeName) {
         let executor = self
             .inner
-            .relay_memory_owners
+            .room_fill_executors
             .get(node_id)
             .verified(
-                "a node registers its relay memory as it joins the cluster the scenario started",
+                "a node registers its executor as it joins the cluster the scenario started",
             )
             .value()
             .clone();
@@ -141,90 +141,90 @@ impl FaultInjection {
                 transfer_extra: false,
             },
         );
-        self.inner.relay_memory_fills.insert(
+        self.inner.room_fills.insert(
             node_id.clone(),
-            RelayMemoryFill::Holding { _memory: memory },
+            RoomFill::Holding { _memory: memory },
         );
     }
 
-    /// Returns the relay memory an armed fill took on `node_id`, and disarms a fill that has not
+    /// Returns the room an armed fill took on `node_id`, and disarms a fill that has not
     /// taken any yet.
-    pub fn release_relay_memory_fill_on(&self, node_id: &ClusterNodeName) {
-        self.inner.relay_memory_fills.remove(node_id);
+    pub fn release_room_fill_on(&self, node_id: &ClusterNodeName) {
+        self.inner.room_fills.remove(node_id);
     }
 
-    /// Whether the fill armed on `node_id` holds its relay memory.
-    pub fn relay_memory_fill_holds_on(&self, node_id: &ClusterNodeName) -> bool {
-        let Some(fill) = self.inner.relay_memory_fills.get(node_id) else {
+    /// Whether the fill armed on `node_id` holds the room it took.
+    pub fn room_fill_holds_on(&self, node_id: &ClusterNodeName) -> bool {
+        let Some(fill) = self.inner.room_fills.get(node_id) else {
             return false;
         };
-        matches!(fill.value(), RelayMemoryFill::Holding { .. })
+        matches!(fill.value(), RoomFill::Holding { .. })
     }
 
-    /// Takes all of `node_id`'s free relay memory, once, when a scenario armed the fill before the
+    /// Takes all of `node_id`'s free room, once, when a scenario armed the fill before the
     /// node charges acknowledgement watches.
     #[cfg_attr(
         nervix_lint,
         nervix::context(
             bounded,
-            reason = "the scenario fills a node's relay memory only before the first watches the \
+            reason = "the scenario fills the room of a node's total only before the first watches the \
                       node charges after the fill was armed",
-            key = "one test node's armed relay memory fill",
+            key = "one test node's armed room fill",
             bound = "one keyed entry and one charge of the free room; no guard across await"
         )
     )]
-    pub(crate) fn fill_relay_memory_before_acknowledgement_watches_if_armed(
+    pub(crate) fn fill_transfer_room_before_acknowledgement_watches_if_armed(
         &self,
         node_id: &ClusterNodeName,
         executor: &Executor,
     ) {
-        self.fill_relay_memory_at(
+        self.fill_transfer_room_at(
             node_id,
             executor,
-            RelayMemoryFillPoint::AcknowledgementWatches,
+            RoomFillPoint::AcknowledgementWatches,
         );
     }
 
-    /// Takes all of `node_id`'s free relay memory, once, when a scenario armed the fill before the
+    /// Takes all of `node_id`'s free room, once, when a scenario armed the fill before the
     /// node stores the acknowledgement records of a delivery it sends.
     #[cfg_attr(
         nervix_lint,
         nervix::context(
             bounded,
-            reason = "the scenario fills a node's relay memory only before the first record \
+            reason = "the scenario fills the room of a node's total only before the first record \
                       storage the node charges after the fill was armed",
-            key = "one test node's armed relay memory fill",
+            key = "one test node's armed room fill",
             bound = "one keyed entry and one charge of the free room; no guard across await"
         )
     )]
-    pub(crate) fn fill_relay_memory_before_record_storage_if_armed(
+    pub(crate) fn fill_transfer_room_before_record_storage_if_armed(
         &self,
         node_id: &ClusterNodeName,
         executor: &Executor,
     ) {
-        self.fill_relay_memory_at(node_id, executor, RelayMemoryFillPoint::RecordStorage);
+        self.fill_transfer_room_at(node_id, executor, RoomFillPoint::RecordStorage);
     }
 
     #[cfg_attr(
         nervix_lint,
         nervix::context(
             bounded,
-            reason = "the scenario fills a node's relay memory only at the first point of its \
+            reason = "the scenario fills the room of a node's total only at the first point of its \
                       relay work it armed the fill for",
-            key = "one test node's armed relay memory fill",
+            key = "one test node's armed room fill",
             bound = "one keyed entry and one charge of the free room; no guard across await"
         )
     )]
-    fn fill_relay_memory_at(
+    fn fill_transfer_room_at(
         &self,
         node_id: &ClusterNodeName,
         executor: &Executor,
-        point: RelayMemoryFillPoint,
+        point: RoomFillPoint,
     ) {
-        let Some(mut fill) = self.inner.relay_memory_fills.get_mut(node_id) else {
+        let Some(mut fill) = self.inner.room_fills.get_mut(node_id) else {
             return;
         };
-        let RelayMemoryFill::Armed(armed) = fill.value() else {
+        let RoomFill::Armed(armed) = fill.value() else {
             return;
         };
         if *armed != point {
@@ -239,7 +239,7 @@ impl FaultInjection {
                 transfer_extra: true,
             },
         );
-        *fill.value_mut() = RelayMemoryFill::Holding { _memory: memory };
+        *fill.value_mut() = RoomFill::Holding { _memory: memory };
     }
 }
 

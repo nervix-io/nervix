@@ -278,21 +278,21 @@ impl ConfiguredFaultInjection {
         None
     }
 
-    pub(in crate::runtime) fn fill_relay_memory_before_acknowledgement_watches_if_armed(
+    pub(in crate::runtime) fn fill_transfer_room_before_acknowledgement_watches_if_armed(
         &self,
         _node_id: &ClusterNodeName,
         _executor: &nervix_execution::Executor,
     ) {
     }
 
-    pub(in crate::runtime) fn fill_relay_memory_before_record_storage_if_armed(
+    pub(in crate::runtime) fn fill_transfer_room_before_record_storage_if_armed(
         &self,
         _node_id: &ClusterNodeName,
         _executor: &nervix_execution::Executor,
     ) {
     }
 
-    pub(in crate::runtime) fn register_relay_memory_owner(
+    pub(in crate::runtime) fn register_room_fill_executor(
         &self,
         _node_id: &ClusterNodeName,
         _executor: &nervix_execution::Executor,

@@ -1,4 +1,4 @@
-@remote_relay_memory_hold
+@remote_relay_watch_hold
 Feature: Remote relay delivery held back while the receiver has no room for it
 
   Scenario: A delivery whose acknowledgement watches find the relay owner's memory full is held back and delivered once room returns

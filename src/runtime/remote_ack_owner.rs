@@ -33,7 +33,7 @@ use nervix_primitives::{
 };
 
 use super::{
-    relay_memory_hold::{RelayMemoryHold, RelayMemoryHolding},
+    transfer_hold::{TransferHold, TransferHolding},
     remote_dispatch::{RelayAdmissionUpdate, RemoteDispatchError},
     *,
 };
@@ -674,11 +674,11 @@ impl RemoteDispatchRegistry {
                 timing,
             });
         };
-        let holding = RelayMemoryHold::new(bytes, deadline)
+        let holding = TransferHold::new(bytes, deadline)
             .charge(executor, cancelled)
             .await
             .change_context(RemoteDispatchError::CorrelationMemory)?;
-        let RelayMemoryHolding::Charged(memory) = holding else {
+        let TransferHolding::Charged(memory) = holding else {
             return Ok(RecordStorage::Cancelled { acks });
         };
         let registrations =

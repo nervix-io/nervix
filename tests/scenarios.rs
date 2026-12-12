@@ -17732,20 +17732,20 @@ async fn then_remote_acknowledgement_send_failed(
     expr = "node {string} fills the room for its transfers before it charges its next \
             acknowledgement watches"
 )]
-async fn when_node_fills_relay_memory_before_acknowledgement_watches(
+async fn when_node_fills_transfer_room_before_acknowledgement_watches(
     world: &mut ScenarioWorld,
     node_id: String,
 ) {
     let node_id = expand_placeholders(world, &node_id);
     world
         .fault_injection
-        .fill_relay_memory_before_next_acknowledgement_watches_on(
+        .fill_transfer_room_before_next_acknowledgement_watches_on(
             crate::common::cluster::node_name(&node_id),
         );
 }
 
 #[then(expr = "within {string} node {string} has filled the room for its transfers")]
-async fn then_node_has_filled_relay_memory(
+async fn then_node_has_filled_transfer_room(
     world: &mut ScenarioWorld,
     duration: String,
     node_id: String,
@@ -17756,7 +17756,7 @@ async fn then_node_has_filled_relay_memory(
         + parse_duration_text(&duration).expect("step duration must be a valid duration");
     loop {
         nervix_primitives::task::consume_budget().await;
-        if world.fault_injection.relay_memory_fill_holds_on(&node) {
+        if world.fault_injection.room_fill_holds_on(&node) {
             return;
         }
         assert!(
@@ -17768,25 +17768,25 @@ async fn then_node_has_filled_relay_memory(
 }
 
 #[when(expr = "node {string} releases the room it filled")]
-async fn when_node_releases_filled_relay_memory(world: &mut ScenarioWorld, node_id: String) {
+async fn when_node_releases_filled_room(world: &mut ScenarioWorld, node_id: String) {
     let node_id = expand_placeholders(world, &node_id);
     world
         .fault_injection
-        .release_relay_memory_fill_on(&crate::common::cluster::node_name(&node_id));
+        .release_room_fill_on(&crate::common::cluster::node_name(&node_id));
 }
 
 /// Takes all of a node's free room in Data now, except the little the node needs to read and answer
 /// the relay grant requests it receives, so every grant another node asks it for, which reserves
 /// within Data, finds no room for its delivery.
 #[when(expr = "node {string} fills its Data, leaving room for no relay grant")]
-async fn when_node_fills_relay_memory_leaving_room_for_no_grant(
+async fn when_node_fills_data_leaving_room_for_no_grant(
     world: &mut ScenarioWorld,
     node_id: String,
 ) {
     let node_id = expand_placeholders(world, &node_id);
     world
         .fault_injection
-        .fill_relay_memory_leaving_room_for_no_grant_on(&crate::common::cluster::node_name(
+        .fill_data_leaving_room_for_no_grant_on(&crate::common::cluster::node_name(
             &node_id,
         ));
 }
@@ -17809,14 +17809,14 @@ async fn when_node_fills_its_data(world: &mut ScenarioWorld, node_id: String) {
     expr = "node {string} fills the room for its transfers before it stores the records of its \
             next delivery"
 )]
-async fn when_node_fills_relay_memory_before_record_storage(
+async fn when_node_fills_transfer_room_before_record_storage(
     world: &mut ScenarioWorld,
     node_id: String,
 ) {
     let node_id = expand_placeholders(world, &node_id);
     world
         .fault_injection
-        .fill_relay_memory_before_next_record_storage_on(crate::common::cluster::node_name(
+        .fill_transfer_room_before_next_record_storage_on(crate::common::cluster::node_name(
             &node_id,
         ));
 }
@@ -17827,7 +17827,7 @@ async fn when_node_fills_relay_memory_before_record_storage(
 /// happen: a shortage that outlasts the sender's five-second dispatch bound is what tells a
 /// delivery held back apart from one its sender gave up on.
 #[when(expr = "node {string} keeps the room it filled for {string} before releasing it")]
-async fn when_node_keeps_relay_memory_filled_before_releasing(
+async fn when_node_keeps_room_filled_before_releasing(
     world: &mut ScenarioWorld,
     node_id: String,
     duration: String,
@@ -17836,11 +17836,11 @@ async fn when_node_keeps_relay_memory_filled_before_releasing(
     let node = crate::common::cluster::node_name(&node_id);
     let duration = parse_duration_text(&duration).expect("step duration must be a valid duration");
     assert!(
-        world.fault_injection.relay_memory_fill_holds_on(&node),
+        world.fault_injection.room_fill_holds_on(&node),
         "node '{node_id}' holds no room it filled to keep"
     );
     nervix_primitives::time::sleep(duration).await;
-    world.fault_injection.release_relay_memory_fill_on(&node);
+    world.fault_injection.release_room_fill_on(&node);
 }
 
 #[given(expr = "relay owner fan-out for domain {string} is paused before dispatch")]

@@ -29,21 +29,21 @@ use super::*;
 
 /// A charge of `bytes` of a transfer's bookkeeping that waits for room until `deadline`.
 #[derive(Debug, Clone, Copy)]
-pub(super) struct RelayMemoryHold {
+pub(super) struct TransferHold {
     bytes: u64,
     deadline: Instant,
 }
 
 /// How a hold for transfer memory ended without a refusal.
 #[derive(Debug)]
-pub(super) enum RelayMemoryHolding {
+pub(super) enum TransferHolding {
     /// The node's total took the charge.
     Charged(Reservation),
     /// The work stopped needing the charge while it was held.
     Cancelled,
 }
 
-impl RelayMemoryHold {
+impl TransferHold {
     pub(super) fn new(bytes: u64, deadline: Instant) -> Self {
         Self { bytes, deadline }
     }
@@ -59,7 +59,7 @@ impl RelayMemoryHold {
         self,
         executor: &Executor,
         cancelled: impl Future<Output = ()>,
-    ) -> Result<RelayMemoryHolding, Report<AdmissionError>> {
+    ) -> Result<TransferHolding, Report<AdmissionError>> {
         let mut cancelled = std::pin::pin!(cancelled);
         let reserving = nervix_primitives::declare_timer!(
             deadline,
@@ -72,14 +72,14 @@ impl RelayMemoryHold {
         let mut reserving = std::pin::pin!(reserving);
         nervix_primitives::select! {
             biased;
-            () = &mut cancelled => Ok(RelayMemoryHolding::Cancelled),
+            () = &mut cancelled => Ok(TransferHolding::Cancelled),
             reserved = &mut reserving => match reserved {
-                Ok(reserved) => reserved.map(RelayMemoryHolding::Charged),
+                Ok(reserved) => reserved.map(TransferHolding::Charged),
                 // The deadline passed with the charge still in line: it was given up there, and
                 // only room free now takes it.
                 Err(_) => executor
                     .try_reserve(DataKind::Transfer, self.bytes)
-                    .map(RelayMemoryHolding::Charged),
+                    .map(TransferHolding::Charged),
             },
         }
     }

@@ -1853,13 +1853,13 @@ async fn a_grant_the_relay_budget_has_no_room_for_waits_and_is_granted_once_room
         acks: Vec::new(),
         admission: Some(registration(1, &node_a)),
     };
-    let relay_memory = executor_b.data_memory();
+    let data = executor_b.data_memory();
     let room_for_no_grant = executor_b.limits().relay_scratch_bytes.as_u64();
-    let room = relay_memory
+    let room = data
         .limits
         .data
         .as_u64()
-        .checked_sub(relay_memory.total_bytes)
+        .checked_sub(data.total_bytes)
         .expect("an idle receiver's total is within Data");
     let filled = room
         .checked_sub(room_for_no_grant)

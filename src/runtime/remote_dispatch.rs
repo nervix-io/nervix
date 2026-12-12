@@ -542,7 +542,7 @@ impl RemoteDispatcher {
     ) -> error_stack::Result<RemoteAckStorage, RemoteDispatchError> {
         if acks.iter().any(|acks| !acks.is_empty()) {
             self.fault_injection
-                .fill_relay_memory_before_record_storage_if_armed(
+                .fill_transfer_room_before_record_storage_if_armed(
                     self.local_node_id(),
                     &self.executor,
                 );
@@ -1554,7 +1554,7 @@ impl Runtime {
     ) {
         self.inner
             .fault_injection
-            .register_relay_memory_owner(interconnect.node_id(), &self.inner.executor);
+            .register_room_fill_executor(interconnect.node_id(), &self.inner.executor);
         // The transport is how this node learns that a receiver left or its run ended, which
         // gives up the acknowledgements that receiver admitted.
         let membership = interconnect.clone();
@@ -2214,7 +2214,7 @@ impl Runtime {
         };
         self.inner
             .fault_injection
-            .fill_relay_memory_before_acknowledgement_watches_if_armed(
+            .fill_transfer_room_before_acknowledgement_watches_if_armed(
                 dispatcher.local_node_id(),
                 &dispatcher.executor,
             );
