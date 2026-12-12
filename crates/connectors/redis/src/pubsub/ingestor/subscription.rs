@@ -110,9 +110,10 @@ impl RedisSubscription {
             if is_pong(&value) {
                 continue;
             }
-            return DeliveredMessage::from_value(value)
-                .map(Delivery::Message)
-                .ok_or_else(Self::unexpected_reply);
+            let Some(message) = DeliveredMessage::from_value(value) else {
+                return Err(Self::unexpected_reply());
+            };
+            return Ok(Delivery::Message(message));
         }
     }
 
