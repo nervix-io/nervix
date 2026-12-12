@@ -33973,6 +33973,49 @@ async fn when_nats_message_is_published(
         .expect("failed to publish nats message");
 }
 
+#[when(expr = "One NATS message is published to subject {string}")]
+async fn when_one_nats_message_is_published(
+    world: &mut ScenarioWorld,
+    subject: String,
+    #[step] step: &Step,
+) {
+    let subject = expand_placeholders(world, &subject);
+    let payload = expand_placeholders(world, docstring(step));
+    world
+        .cluster()
+        .publish_nats_payloads(&subject, &[payload])
+        .await
+        .expect("failed to publish one NATS message");
+}
+
+#[when(expr = "NATS message with headers {string} is published to subject {string}")]
+async fn when_nats_message_with_headers_is_published(
+    world: &mut ScenarioWorld,
+    headers: String,
+    subject: String,
+    #[step] step: &Step,
+) {
+    let subject = expand_placeholders(world, &subject);
+    let payload = expand_placeholders(world, docstring(step));
+    let headers = headers
+        .split(',')
+        .map(str::trim)
+        .filter(|header| !header.is_empty())
+        .map(|header| {
+            header
+                .split_once('=')
+                .assured("the scenario writes each NATS header as name=value")
+        })
+        .collect::<Vec<_>>();
+    if let Err(error) = world
+        .cluster()
+        .publish_nats_with_headers(&subject, &payload, &headers)
+        .await
+    {
+        panic!("failed to publish NATS message with headers: {error:#}");
+    }
+}
+
 #[when(expr = "NATS message with reply {string} is published to subject {string}")]
 async fn when_nats_message_with_reply_is_published(
     world: &mut ScenarioWorld,

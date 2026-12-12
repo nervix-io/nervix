@@ -1750,8 +1750,8 @@ impl Arbitrary<'_> {
 
     /// One operation every ingestor accepts, whose `SET FROM` states a source `source` builds and
     /// whose changes `change` builds. Plexus writes `SET CLIENT` only for an entity that reads
-    /// through a client, and `SET RATE LIMIT` and `DROP RATE LIMIT` only for an entity that holds
-    /// its source back in some delivery mode.
+    /// through a client, and `SET RATE LIMIT` and `DROP RATE LIMIT` only for an entity that accepts
+    /// an allowance in some delivery mode.
     fn alter_ingestor_operation<Source: IngestorEntityModel>(
         &mut self,
         source: impl Fn(&mut Self) -> Source,
@@ -1761,7 +1761,10 @@ impl Arbitrary<'_> {
             Source::KIND.capabilities().reference,
             IngestorReferenceKind::Client(_)
         );
-        let holds_its_source_back = Source::KIND.capabilities().rate_limit.holds_in_some_mode();
+        let accepts_rate_limit = Source::KIND
+            .capabilities()
+            .rate_limit
+            .accepts_in_some_mode();
         match self.entropy.byte() % 16 {
             0 => AlterIngestorOperation::SetSource {
                 source: source(self),
@@ -1808,12 +1811,12 @@ impl Arbitrary<'_> {
                 relay: self.name(),
                 alteration: self.construction_alteration(RouteShape::Transforming),
             },
-            12 if holds_its_source_back || self.domain != Domain::Plexus => {
+            12 if accepts_rate_limit || self.domain != Domain::Plexus => {
                 AlterIngestorOperation::SetRateLimit {
                     limits: self.written_rate_limits(),
                 }
             }
-            13 if holds_its_source_back || self.domain != Domain::Plexus => {
+            13 if accepts_rate_limit || self.domain != Domain::Plexus => {
                 AlterIngestorOperation::DropRateLimit
             }
             14 => AlterIngestorOperation::AlterRouteErrorArms {

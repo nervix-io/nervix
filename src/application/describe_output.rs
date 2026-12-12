@@ -53,11 +53,15 @@ use crate::{
 /// The `source:` lines of an ingestor unit's rate-limit counters, in the families' own names.
 fn format_rate_limit_counter_lines(
     totals: &crate::runtime::IngestorRateLimitTotals,
-) -> [String; 4] {
+) -> [String; 5] {
     [
         format!(
             "nervix_ingestor_rate_limit_held_total: {}",
             totals.held_total
+        ),
+        format!(
+            "nervix_ingestor_rate_limit_throttled_total: {}",
+            totals.throttled_total
         ),
         format!(
             "nervix_ingestor_rate_limit_hold_seconds_total: {}",
@@ -127,6 +131,7 @@ pub(in crate::application) fn runtime_ingestor_describe_to_envelope(
         rate_limit: summary.rate_limit.map(|totals| {
             nervix_interconnect::IngestorRateLimitDescribeEnvelope {
                 held_total: totals.held_total,
+                throttled_total: totals.throttled_total,
                 hold_millis_total: totals.hold_millis_total,
                 rejected_total: totals.rejected_total,
                 program_rejections_total: totals.program_rejections_total,
@@ -185,6 +190,7 @@ pub(in crate::application) fn runtime_ingestor_describe_from_envelope(
                 .rate_limit
                 .map(|totals| crate::runtime::IngestorRateLimitTotals {
                     held_total: totals.held_total,
+                    throttled_total: totals.throttled_total,
                     hold_millis_total: totals.hold_millis_total,
                     rejected_total: totals.rejected_total,
                     program_rejections_total: totals.program_rejections_total,

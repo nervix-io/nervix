@@ -321,7 +321,8 @@ routes before setting a count or following parametrizer partitions. Use `DESCRIB
 verify the planned instance placement.
 To cap how fast an ingestor takes from its source, read [Ingestors → Rate
 Limits](../../../docs/src/ingestors.md#rate-limits) first: write `RATE LIMIT` clauses between `MODE`
-and `ON QUIESCE` only for an entity and mode its table says holds the source back, remember that
+and `ON QUIESCE` only for an entity and mode its table says holds the source back or throttles
+excess payloads, remember that
 each instance keeps its own allowance, and give an `OF` measure an exact, required `U64` over
 payload facts, metadata and headers.
 For payload sizes, client batch row counts or peer-address keys, read [Ingestors → Payload

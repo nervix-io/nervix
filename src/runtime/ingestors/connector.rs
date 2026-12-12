@@ -1878,7 +1878,10 @@ impl IngestorLoopServices for RuntimeIngestorHost {
 
     fn read_budget(&mut self, window: NonZeroUsize) -> IngestorReadBudget {
         match &self.allowance {
-            Some(allowance) => allowance.read_budget(window),
+            Some(allowance) if allowance.handling() == nervix_models::RateLimitHandling::Hold => {
+                allowance.read_budget(window)
+            }
+            Some(_) => IngestorReadBudget::Take(window),
             None => IngestorReadBudget::Take(window),
         }
     }

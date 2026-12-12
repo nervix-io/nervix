@@ -78,6 +78,7 @@ fn planned_connection(
                                 client: named("upstream"),
                                 headers: Vec::new(),
                                 mode: WebsocketsIngestMode::NoAck,
+                                rate_limits: nervix_models::RateLimits::NONE,
                                 quiesce: IngestQuiesceMode::Drop,
                             },
                         )),

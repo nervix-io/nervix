@@ -287,16 +287,17 @@ where
     choice(operations).boxed()
 }
 
-/// `SET RATE LIMIT <clause> …` and `DROP RATE LIMIT` where the pair `S` holds its source back in
-/// some delivery mode. Whether the mode of the complete result holds it back is checked once every
-/// operation applied. Elsewhere both are refused by name and never offered.
+/// `SET RATE LIMIT <clause> …` and `DROP RATE LIMIT` where the pair `S` can hold its source or
+/// throttle excess payloads. Elsewhere both are refused by name and never offered.
 fn rate_limit_operations<'src, S>()
 -> Vec<Boxed<'src, 'src, &'src [Token], AlterIngestorOperation<S>, extra::Err<ParseError<'src>>>>
 where
     S: IngestorEntityModel + Clone + 'src,
 {
     let refusal = match S::KIND.capabilities().rate_limit {
-        RateLimitDeclaration::Held | RateLimitDeclaration::HeldIn(_) => {
+        RateLimitDeclaration::Held
+        | RateLimitDeclaration::HeldIn(_)
+        | RateLimitDeclaration::Throttled => {
             let set = kw(Identifier::Set)
                 .ignore_then(delivery::rate_limit_sequence())
                 .map(|limits| AlterIngestorOperation::SetRateLimit { limits });
@@ -1323,6 +1324,7 @@ mod tests {
                         .expect("valid channel identifier")
                 ),
                 mode: RedisPubSubIngestMode::NoAck,
+                rate_limits: nervix_models::RateLimits::NONE,
                 quiesce: IngestQuiesceMode::Drop,
             }))
         );
@@ -1881,6 +1883,7 @@ mod tests {
                 .expect("valid queue group identifier"),
                 instances: nervix_models::IngestorInstances::Count(nonzero!(3u64)),
                 mode: NatsIngestMode::NoAck,
+                rate_limits: nervix_models::RateLimits::NONE,
                 quiesce: IngestQuiesceMode::Drop,
             }))
         );
@@ -2317,6 +2320,7 @@ mod tests {
                     client: nervix_models::ClientName::try_from("ws_main")
                         .expect("valid client identifier"),
                     mode: WebsocketsIngestMode::NoAck,
+                    rate_limits: nervix_models::RateLimits::NONE,
                     quiesce: IngestQuiesceMode::Drop,
                 }
             ))

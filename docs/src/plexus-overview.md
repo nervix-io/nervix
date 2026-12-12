@@ -361,8 +361,9 @@ The generated [Connector Capabilities](./connector-capabilities.md) catalog list
 and the [Ingestors](./ingestors.md) and [Emitters](./emitters.md) manuals give each complete body.
 Completion offers each composed head as one item. Inspection and addressing use the named Model
 kind: `DESCRIBE INGESTOR`, `SHOW CREATE EMITTER` and `DROP CLIENT`. An ingestor body whose entity
-holds its source back may write repeatable `RATE LIMIT <count> [OF <measure>] PER <duration> BURST
-<count>` clauses between its `MODE` and `ON QUIESCE`; see [Rate Limits](./ingestors.md#rate-limits).
+holds its source back or throttles excess payloads may write repeatable
+`RATE LIMIT <count> [OF <measure>] PER <duration> BURST <count>` clauses between its `MODE` and `ON QUIESCE`; see
+[Rate Limits](./ingestors.md#rate-limits).
 
 An endpoint ingestor's pause buffer writes when to respond after its size, using
 `RESPOND IMMEDIATE` or `RESPOND AFTER RESUME` where its delivery mode supports that choice.

@@ -117,6 +117,7 @@ const INGESTOR_DECODE_REJECTIONS_TOTAL: &str = "ingestor_decode_rejections_total
 const INGESTOR_OVERSIZED_PAYLOADS_TOTAL: &str = "ingestor_oversized_payloads_total";
 const INGESTOR_HEADER_VALUES_DROPPED_TOTAL: &str = "ingestor_header_values_dropped_total";
 const INGESTOR_RATE_LIMIT_HELD_TOTAL: &str = "ingestor_rate_limit_held_total";
+const INGESTOR_RATE_LIMIT_THROTTLED_TOTAL: &str = "ingestor_rate_limit_throttled_total";
 const INGESTOR_RATE_LIMIT_HOLD_SECONDS_TOTAL: &str = "ingestor_rate_limit_hold_seconds_total";
 const INGESTOR_RATE_LIMIT_REJECTED_TOTAL: &str = "ingestor_rate_limit_rejected_total";
 const INGESTOR_RATE_LIMIT_PROGRAM_REJECTIONS_TOTAL: &str =
@@ -1940,6 +1941,7 @@ struct PrometheusMetrics {
     ingestor_oversized_payloads_total: IntCounterVec,
     ingestor_header_values_dropped_total: IntCounterVec,
     ingestor_rate_limit_held_total: IntCounterVec,
+    ingestor_rate_limit_throttled_total: IntCounterVec,
     ingestor_rate_limit_hold_seconds_total: CounterVec,
     ingestor_rate_limit_rejected_total: IntCounterVec,
     ingestor_rate_limit_program_rejections_total: IntCounterVec,
@@ -2304,6 +2306,19 @@ impl PrometheusMetrics {
             "the metric name, help text and label names are constants that satisfy Prometheus \
              naming rules",
         );
+        let ingestor_rate_limit_throttled_total = IntCounterVec::new(
+            Opts::new(
+                INGESTOR_RATE_LIMIT_THROTTLED_TOTAL,
+                "Total payloads an ingestor consumed as THROTTLED errors because its RATE LIMIT \
+                 allowance had no room at arrival.",
+            )
+            .namespace("nervix"),
+            INGESTOR_QUIESCE_PROMETHEUS_LABELS,
+        )
+        .assured(
+            "the metric name, help text and label names are constants that satisfy Prometheus \
+             naming rules",
+        );
         let ingestor_rate_limit_hold_seconds_total = CounterVec::new(
             Opts::new(
                 INGESTOR_RATE_LIMIT_HOLD_SECONDS_TOTAL,
@@ -2482,6 +2497,7 @@ impl PrometheusMetrics {
             );
         for family in [
             &ingestor_rate_limit_held_total,
+            &ingestor_rate_limit_throttled_total,
             &ingestor_rate_limit_rejected_total,
             &ingestor_rate_limit_program_rejections_total,
         ] {
@@ -2754,6 +2770,7 @@ impl PrometheusMetrics {
             ingestor_oversized_payloads_total,
             ingestor_header_values_dropped_total,
             ingestor_rate_limit_held_total,
+            ingestor_rate_limit_throttled_total,
             ingestor_rate_limit_hold_seconds_total,
             ingestor_rate_limit_rejected_total,
             ingestor_rate_limit_program_rejections_total,
@@ -3579,6 +3596,8 @@ pub(crate) struct NodeBatchMetricsSpec<'a> {
 pub(crate) struct IngestorRateLimitCounters {
     /// How many times the unit held its source back for its allowances.
     pub(crate) held: IntCounter,
+    /// Payloads consumed when an allowance cannot admit them now.
+    pub(crate) throttled: IntCounter,
     /// How long, in seconds of the physical clock, the unit held its source back.
     pub(crate) hold_seconds: Counter,
     /// Payloads consumed because they cost more than a clause's burst.
@@ -4274,6 +4293,9 @@ impl RuntimeMetrics {
             held: prometheus
                 .ingestor_rate_limit_held_total
                 .with_label_values(&labels),
+            throttled: prometheus
+                .ingestor_rate_limit_throttled_total
+                .with_label_values(&labels),
             hold_seconds: prometheus
                 .ingestor_rate_limit_hold_seconds_total
                 .with_label_values(&labels),
@@ -4754,6 +4776,7 @@ impl RuntimeMetrics {
                 &prometheus.ingestor_oversized_payloads_total,
                 &prometheus.ingestor_header_values_dropped_total,
                 &prometheus.ingestor_rate_limit_held_total,
+                &prometheus.ingestor_rate_limit_throttled_total,
                 &prometheus.ingestor_rate_limit_rejected_total,
                 &prometheus.ingestor_rate_limit_program_rejections_total,
             ] {

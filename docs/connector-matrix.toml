@@ -173,5 +173,7 @@ written = "Once the acknowledgement is written to the connection. AMQP does not 
 
 [rate_limit]
 held = "In every mode the table lists, the transport keeps what the host has not taken, within its own bounds, so the ingestor reads no more than its allowance admits and waits while it admits nothing."
+held_or_throttled = "The transport can hold its source in acknowledged modes. In `NO ACK`, excess payloads become `THROTTLED` errors at arrival."
 paced = "The entity reads on its `EVERY` cadence, which already decides how often it reads."
-unheld = "The transport or its peers push every message the moment it arrives, so the ingestor cannot hold them back without losing them."
+throttled = "The source cannot be held back; excess payloads become `THROTTLED` errors at arrival."
+unheld = "This endpoint does not yet admit a rate-limit clause."
