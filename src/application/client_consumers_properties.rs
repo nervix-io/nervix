@@ -93,11 +93,10 @@ enum ConsumerFrame {
 }
 
 /// Every reason an emitter endpoint refuses an open or a settlement.
-const EVERY_REFUSAL: [ClientEmitterRefusal; 7] = [
+const EVERY_REFUSAL: [ClientEmitterRefusal; 6] = [
     ClientEmitterRefusal::Closed,
     ClientEmitterRefusal::SchemaMismatch,
     ClientEmitterRefusal::InvalidWindow,
-    ClientEmitterRefusal::RelayBoundTooSmall,
     ClientEmitterRefusal::StaleReference,
     ClientEmitterRefusal::WrongConsumer,
     ClientEmitterRefusal::InvalidReason,
@@ -110,10 +109,9 @@ fn refusal_position(refusal: ClientEmitterRefusal) -> usize {
         ClientEmitterRefusal::Closed => 0,
         ClientEmitterRefusal::SchemaMismatch => 1,
         ClientEmitterRefusal::InvalidWindow => 2,
-        ClientEmitterRefusal::RelayBoundTooSmall => 3,
-        ClientEmitterRefusal::StaleReference => 4,
-        ClientEmitterRefusal::WrongConsumer => 5,
-        ClientEmitterRefusal::InvalidReason => 6,
+        ClientEmitterRefusal::StaleReference => 3,
+        ClientEmitterRefusal::WrongConsumer => 4,
+        ClientEmitterRefusal::InvalidReason => 5,
     }
 }
 
@@ -665,10 +663,9 @@ fn a_chunk_is_at_most_one_mebibyte_and_a_bound_below_its_envelope_carries_none()
         Some(NonZeroU32::MIN)
     );
     assert_eq!(
-        ConsumerEvent::largest_chunk_within(64),
-        None,
-        "a 64-byte relay batch bound, which the scenario of a node that refuses forwarded \
-         consumers sets, carries no chunk beside the {envelope}-byte envelope"
+        ConsumerEvent::smallest_chunk_frame().get(),
+        one_more,
+        "the smallest frame bound that carries a chunk is the envelope and one byte"
     );
 }
 

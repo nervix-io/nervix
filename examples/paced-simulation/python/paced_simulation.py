@@ -50,7 +50,6 @@ REFUSALS = {
     nx.OpenRefusal.SCHEMA_MISMATCH: "schema mismatch",
     nx.OpenRefusal.TOO_MANY_ENDPOINTS: "too many endpoints",
     nx.OpenRefusal.SESSION_CAPACITY_EXHAUSTED: "session capacity exhausted",
-    nx.OpenRefusal.NODE_CAPACITY_EXHAUSTED: "node capacity exhausted",
     nx.OpenRefusal.INVALID_LIMITS: "invalid limits",
     nx.OpenRefusal.IN_TRANSACTION: "in transaction",
 }

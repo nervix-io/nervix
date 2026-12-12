@@ -2583,10 +2583,6 @@ enum ProducerRefusal : ubyte {
   TooManyProducers,
   /// The session's 32 MiB producer budget cannot hold the requested bytes.
   SessionCapacityExhausted,
-  /// The serving node, or the node the producer is forwarded to, cannot carry one batch between
-  /// them: its relay bound holds less than a forwarded batch frame's envelope and one byte of batch.
-  /// It stays so until that node runs with another bound.
-  NodeCapacityExhausted,
   /// The requested limits exceed what one producer may ask for.
   InvalidLimits,
   /// The session holds a transaction. Producers belong to the session, not to a transaction.
@@ -2769,7 +2765,6 @@ enum EmitterOpenRefusal : ubyte {
   SchemaMismatch,
   TooManyConsumers,
   SessionCapacityExhausted,
-  NodeCapacityExhausted,
   InvalidLimits,
   InTransaction
 }
