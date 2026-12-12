@@ -15,10 +15,10 @@
 # change; one that renames or moves a registered scenario updates its entry. Endpoint pause
 # response choices have public request outcomes and are covered here. Streaming quiesce, header
 # access and `RATE LIMIT` stay with their hosts: the host owns how a source is quiesced and how
-# it is held back for an allowance, which a connector sees only as the size of the reads it is asked
+# it is held back or throttled for an allowance, which a connector sees only as the size of the reads it is asked
 # for, the registry checks a program's header access against the declaration, and the generated
 # conformance tests hold the grammar to all three. `tests/features/runtime/ingestor_rate_limit.feature`
-# observes the host's admission, holds and read budget through the public interface.
+# observes the host's admission, holds, throttling and read budget through the public interface.
 
 [[capability]]
 capability = "ON QUIESCE BUFFER RESPOND IMMEDIATE"

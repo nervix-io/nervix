@@ -22,7 +22,7 @@ use sorted_vec::SortedSet;
 use strum::{AsRefStr, EnumString, IntoStaticStr};
 use uuid::Uuid;
 
-use crate::{NodeRef, Timestamp};
+use crate::{DurationValue, NodeRef, Timestamp};
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -424,6 +424,9 @@ pub struct RaisedMessageError<Class = MessageErrorClass> {
     pub fields: SortedSet<FieldPath>,
     pub occurred_at: Timestamp,
     pub external_code: Option<ExternalErrorCode>,
+    /// How long to wait before retrying, when this failure knows that interval. Only an error
+    /// carrying a delay allocates it; the common error value keeps its previous size.
+    pub retry_after: Option<Box<DurationValue>>,
 }
 
 impl<Class: Into<MessageErrorClass>> RaisedMessageError<Class> {
@@ -438,11 +441,13 @@ impl<Class: Into<MessageErrorClass>> RaisedMessageError<Class> {
             fields: self.fields,
             occurred_at: self.occurred_at,
             external_code: self.external_code,
+            retry_after: self.retry_after,
         }
     }
 
     /// The record of this error that `node`, whose operation raised it, keeps.
     pub fn attributed_to(self, node: NodeRef) -> StructuredMessageError {
+        let retry_after = self.retry_after.map(|duration| *duration);
         StructuredMessageError {
             reference: self.reference,
             class: self.class.into(),
@@ -453,6 +458,7 @@ impl<Class: Into<MessageErrorClass>> RaisedMessageError<Class> {
             occurred_at: self.occurred_at,
             node,
             external_code: self.external_code,
+            retry_after,
         }
     }
 }
@@ -471,6 +477,8 @@ pub struct StructuredMessageError {
     pub node: NodeRef,
     /// The outside system's own code, when the failure carries one.
     pub external_code: Option<ExternalErrorCode>,
+    /// How long to wait before retrying, when this failure knows that interval.
+    pub retry_after: Option<DurationValue>,
 }
 
 impl StructuredMessageError {
@@ -515,6 +523,7 @@ pub mod message_error_scope {
     pub const NODE: &str = "node";
     pub const NODE_KIND: &str = "node_kind";
     pub const EXTERNAL_CODE: &str = "external_code";
+    pub const RETRY_AFTER: &str = "retry_after";
     /// The bytes of a payload that failed before it became rows, which only an ingestor's own arms
     /// see. It is always sensitive.
     pub const PAYLOAD: &str = "payload";
@@ -553,6 +562,7 @@ impl StructuredMessageError {
             Field::new(NODE, DataType::Utf8, false),
             Field::new(NODE_KIND, DataType::Utf8, false),
             Field::new(EXTERNAL_CODE, DataType::Utf8, true),
+            Field::new(RETRY_AFTER, DataType::Duration(TimeUnit::Nanosecond), true),
             Field::new(PAYLOAD, DataType::Binary, true),
         ]))
     }
@@ -660,6 +670,7 @@ mod tests {
             fields: SortedSet::from_unsorted(vec![FieldPath::new("input.id")]),
             occurred_at: Timestamp::from_unix_nanos(7),
             external_code: ExternalErrorCode::new("23505"),
+            retry_after: Some(Box::new(DurationValue::from_nanoseconds(5_000_000_000))),
         };
         let node = NodeRef::new(
             crate::ModelKind::Emitter,
@@ -674,6 +685,10 @@ mod tests {
         assert_eq!(attributed.fields, raised.fields);
         assert_eq!(attributed.occurred_at, raised.occurred_at);
         assert_eq!(attributed.external_code, raised.external_code);
+        assert_eq!(
+            attributed.retry_after,
+            raised.retry_after.as_deref().copied()
+        );
         assert_eq!(attributed.node, node);
         assert_eq!(
             attributed.reported(),

@@ -78,7 +78,10 @@ fn refunded(world: &mut EngineWorld) {
         let first = unit.first.assured("first payload was admitted");
         assert_eq!(
             unit.refusal,
-            Some(Admission::WaitUntil(first + Duration::from_millis(40)))
+            Some(Admission::WaitUntil {
+                clause: 1,
+                until: first + Duration::from_millis(40),
+            })
         );
         assert_eq!(
             Some(
@@ -95,7 +98,10 @@ fn refunded(world: &mut EngineWorld) {
 async fn waited(world: &mut EngineWorld) {
     for unit in &mut world.units {
         nervix_primitives::task::consume_budget().await;
-        let Some(Admission::WaitUntil(deadline)) = unit.refusal else {
+        let Some(Admission::WaitUntil {
+            until: deadline, ..
+        }) = unit.refusal
+        else {
             panic!("the payload must wait for its latest clause");
         };
         sleep_until(deadline).await;
@@ -143,7 +149,10 @@ fn restored_debt(world: &mut EngineWorld) {
             unit.limiter
                 .admit_at(&charges(), now)
                 .assured("same payload"),
-            Admission::WaitUntil(now + Duration::from_millis(30))
+            Admission::WaitUntil {
+                clause: 1,
+                until: now + Duration::from_millis(30),
+            }
         );
         assert_eq!(
             unit.limiter
