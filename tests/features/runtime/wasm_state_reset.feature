@@ -1299,8 +1299,7 @@ Feature: Coordinated WASM processor state reset
         INHERIT ALL
         PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE WASM PROCESSOR filter_even_rows FROM raw_metrics
         USING RESOURCE wasm_guest_reset_filter VERSION 1
         FILE 'processors/filter_even.wasm'
@@ -1309,8 +1308,7 @@ Feature: Coordinated WASM processor state reset
         MAX TABLE ELEMENTS 4096
         PARAMETRIZED BY by_tenant
         TO filtered_metrics
-        SET value = value, tenant = tenant
-        ON GLOBAL ERROR LOG;
+        SET value = value, tenant = tenant;
       CREATE SUBSCRIPTION filtered_metrics_subscription TO filtered_metrics;
       START;
       """
@@ -1411,8 +1409,7 @@ Feature: Coordinated WASM processor state reset
         INHERIT ALL
         PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE WASM PROCESSOR filter_even_rows FROM raw_metrics
         USING RESOURCE wasm_guest_reset_filter VERSION 1
         FILE 'processors/filter_even.wasm'
@@ -1421,8 +1418,7 @@ Feature: Coordinated WASM processor state reset
         MAX TABLE ELEMENTS 4096
         PARAMETRIZED BY by_tenant
         TO filtered_metrics
-        SET value = value, tenant = tenant
-        ON GLOBAL ERROR LOG;
+        SET value = value, tenant = tenant;
       CREATE SUBSCRIPTION filtered_metrics_subscription TO filtered_metrics;
       START;
       """

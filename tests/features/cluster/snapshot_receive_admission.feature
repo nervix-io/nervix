@@ -24,8 +24,7 @@ Feature: Snapshot receive decoding under overlapping bulk memory
       CREATE HTTP ENDPOINT INGESTOR ingestor FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO events INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE DEDUPLICATOR unique_events FROM events DEDUPLICATE ON input.value, input.source
         MAX TIME 30m PARAMETRIZED BY by_tenant
         TO accepted INHERIT ALL FLUSH IMMEDIATE;

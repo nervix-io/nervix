@@ -336,7 +336,7 @@ checklists.
   the position class and acknowledgement confirmation its transport gives, and `acknowledge` returns
   only once that confirmation arrives, so progress, drains and handoffs wait for the transport. A
   cancelled read returns every message it took, and a payload the codec refuses is consumed as a
-  decode rejection through the ingestor's general error policy, never presented again. Every emitter
+  decode rejection, offered to the ingestor's own error arms, never presented again. Every emitter
   implements `finish` for what its client holds, by the host's deadline, and a brokered `MODE ACK`
   emitter awaits its broker through the shared `ConfirmationWindow`, so a retry never resends a
   confirmed record. An emitter entity whose transfer can break partway declares it with its
@@ -399,16 +399,22 @@ real primitives in [Execution Primitives](docs/src/execution-primitives.md).
   UTC and physical deadlines keep the owners in `scripts/check_clock_boundaries.py`. Logical
   deadlines use the domain clock's coordinate. Only elapsed-time tests enable `test-util`'s
   paused clock.
-- **Execution.** Offload through `nervix-execution` with a memory charge and `Cancellation`
-  checks between bounded units. Operator files and non-consensus database calls use the blocking
-  runtime directly. Connector calls use one node-wide FIFO semaphore. Consensus uses one ordered
-  lane with runtime capacity protected alongside CPU work. Unbounded operator code (UDF, JAQ,
-  ONNX and WASM state render) uses the data-path semaphore with one permit per CPU. Password
-  hashing uses one password permit. Wait without a thread and run admitted CPU work on a
-  protected blocking thread. Pin or disable embedded parallelism when the executor owns it
-  (ONNX Runtime threads, WASM parallel compilation).
-- **Backpressure.** A worker class is a FIFO semaphore with no queue or waiter cap. Worker,
-  semaphore and memory admission apply backpressure to all work, including requests. While
+- **Execution.** Run CPU work through `nervix-execution` with a memory charge, in one of its
+  forms. Small bounded work runs inline on the async worker. Work that can yield runs on the
+  async worker in cooperative units (`COOPERATIVE_UNIT_BYTES`, `COOPERATIVE_UNIT_ITEMS`) with a
+  yield between them. Data-plane and interconnect work that cannot yield runs behind the data-path
+  semaphore, one permit per CPU, unbounded operator code (UDF, JAQ, ONNX and WASM state render)
+  included; a job sized by its input runs inline up to `INLINE_JOB_BYTES` and behind the semaphore
+  above it. Heavy control-plane work that cannot yield, such as compiling for a statement,
+  inspection captures and restore conversions, runs behind the control semaphore. Password
+  hashing uses one password permit. Operator files, non-consensus database calls and probes that
+  may never return use the blocking runtime directly. Connector calls use one node-wide FIFO
+  semaphore. Consensus uses one ordered lane with runtime capacity protected alongside the
+  semaphores. Wait without a thread, run admitted CPU work on a protected blocking thread and check
+  `Cancellation` between bounded units. Pin or disable embedded parallelism when the executor owns
+  it (ONNX Runtime threads, WASM parallel compilation).
+- **Backpressure.** A CPU semaphore is FIFO with no queue or waiter cap. Semaphore and memory
+  admission apply backpressure to all work, including requests. While
   waiting, the owner holds back input, honors its own limit (statement deadline, request
   lifetime, shutdown, new quiesce) and keeps or re-decides the work. Admission fails only for
   work exceeding the entire class or closed executor admission, treated as the owner's own stop.
@@ -423,7 +429,7 @@ real primitives in [Execution Primitives](docs/src/execution-primitives.md).
   such as caching or rows after the first on an inspection page. A miss skips the extra (leaving a
   continuation for a short page) and never reruns an operation within an allowance. Release all
   holdings before admitting a larger or newly known size, such as from a descriptor naming
-  bodies. Synchronous work that outgrows its charge reruns via `Executor::run_cpu_growing`.
+  bodies. Synchronous work that outgrows its charge reruns via `Executor::run_growing`.
   Take state-read and restore metadata classes before bulk and before opening the bulk stream.
   Charge what survives later waits to the first class taken. Derive sizes from actual work
   (such as lengths supplied before bytes) and the spending owner's charge rule. Keep derived
@@ -436,7 +442,7 @@ real primitives in [Execution Primitives](docs/src/execution-primitives.md).
   or `thread::{spawn, Builder, scope, spawn_detached}` or `unmodeled::thread::Builder` use, list the
   exact items, file, owner, reason to bypass the executor and work bounds in
   `crates/primitives/blocking-permissions.toml`. Include thread count and lifetime. See the
-  replacement of memory and worker classes and `spawn_blocking` ownership in
+  replacement of memory classes and `spawn_blocking` ownership in
   [Node memory and CPU](#node-memory-and-cpu).
 - **Unmodeled permissions.** Take real primitives outside every model from
   `nervix_primitives::unmodeled`. In `crates/primitives/unmodeled-permissions.toml` record the
@@ -506,6 +512,8 @@ own contract.
 - Language-to-Model boundary, statement heads and body properties, kind-preserving alterations,
   addressing identities and new statement kinds.
   [Architecture Overview](docs/src/architecture.md#statement-heads-and-body-properties)
+- Parametrization vocabulary, topology and lifecycle, the points where a record gains or leaves a
+  branch key, and how these identities travel across layers. [Parametrization](docs/src/parametrization.md)
 - Connector crates, shared contract, planning, composition and host ingestor and emitter
   execution. [Connector Crates And The Connector Contract](docs/src/connector-contract.md)
 - Compatible-row packing, exact encoded-size boundaries and subdivision, retained payload
@@ -615,6 +623,9 @@ own contract.
   pinned nightly's consumers, declarations and compiler flags.
   [Architecture Rules And The Debt Ratchet](docs/src/architecture-enforcement.md) This file
   summarizes the rules under [Architecture Rules and the Debt Ratchet](#architecture-rules-and-the-debt-ratchet).
+- Timer purposes, event delivery and reconciliation waits.
+  [Event-driven waits](docs/src/data-plane-concurrency.md#event-driven-waits)
+  [Declared timers](docs/src/architecture-enforcement.md#declared-timers)
 - Coverage producers and exports, source mapping and exclusions, ordinary report ownership, merge
   records and integrity verdicts, patch coverage, advisory CRAP, workspace union and mandatory
   complexity count. [Coverage Reports And The Complexity Gate](docs/src/coverage-reports.md)
@@ -765,13 +776,21 @@ own contract.
 
 ### Branches
 
-- Unparametrized execution has no branch key. A branch key is non-empty and typed. Never encode
-  unparametrized execution with an empty string, empty map, zero-field schema, synthetic root branch
-  or reserved user identifier.
+- **Parametrization** splits records into keyed branches. A **parametrizer** is the named declaration
+  of its key schema, idle lifetime, partitions and live-branch limit. A **branch** is a key mapped
+  to the running subgraph for that key, with isolated execution and state. **Unparametrized** work
+  runs once outside any branch, with no branch key.
+- Use the *parametriz-* root for the declaration and the operation. Use *branch* for one path or its
+  key. Apply the rule to Models, statements, types, labels, messages, metrics, protocol names and
+  documentation. The terms "branch schema" and "branch fields" refer to the key. Prohibit using
+  "branch" for the declared entity, "branched", "unbranched" or "branching" for the procedure, and
+  qualifying a branch as "concrete" or an "instance".
+- A branch key is non-empty and typed. Never encode unparametrized execution with an empty string,
+  empty map, zero-field schema, synthetic root branch or reserved user identifier.
 - Ingestors parametrize their output route by route.
-- Reingestors are parametrization-boundary nodes. Each route becomes unparametrized or constructs a
-  key for a named parametrization distinct from every input relay's. Equal key schemas or values
-  still require the route to evaluate the destination's key assignments.
+- Reingestors are parametrization-boundary nodes. Each normal output route becomes unparametrized
+  or constructs a key for a parametrizer distinct from every input relay's. Equal key schemas or
+  values still require the route to evaluate the destination's key assignments.
 - Junctions, deduplicators, reorderers, window processors, inferencers, WASM processors, correlators
   and generators preserve the parametrization. Their parametrizer is declared node-wide, and every
   input and output uses that exact parametrizer.
@@ -843,8 +862,12 @@ precedent.
 
 ### Flush and route errors
 
-- `FLUSH` and error arms are route-local contracts; a general or global error policy is
-  node-wide.
+- `FLUSH` is a route-local contract. Error arms are route-local or the node's own: a node with
+  routes, a generator excepted, writes its own arms once before its first `TO`, and they handle
+  only what fails before its routes, a route's arms only what fails inside that route. Neither
+  level handles the other's errors: an error a route's arms rethrow or leave unmatched never
+  reaches the node's arms. A failure that names no row has no arms and is always reported and
+  refused.
 - Every flush-based route requires either `FLUSH EACH <duration> MAX BATCH SIZE <bytes>` or
   `FLUSH IMMEDIATE`; hidden defaults and optional fallback cadences are forbidden. Emitters always
   require a flush policy, and Iceberg also requires an explicit commit cadence and maximum commit
@@ -859,11 +882,15 @@ precedent.
   a defect to repair or report, and sending early or late never by itself loses or repeats a row.
 - Message errors are structured and carry a stable reference, class, operation, affected fields,
   timestamp and non-sensitive message. Error arms may inspect the original eligible input, the exact
-  captured materialized-state snapshot and an all-optional `partial_output` view.
-- A route, or an emitter, which has none, handles the errors of its rows with the ordered `ON
-  <class> ERROR [WHERE …]` arms it writes, and nothing else handles one: the first arm whose class
-  covers the error and whose condition holds runs, an arm no error can reach is refused before the
-  commit, and a row no arm handles is reported and not acknowledged. `LOG`, an unhandled error and a
+  captured materialized-state snapshot and an all-optional `partial_output` view; an ingestor's
+  own arms also read the sensitive `error.payload` of a payload refused before it became rows,
+  and the registry refuses an arm that reads `input` where its class can arrive without a row.
+- A route, a node's own list, or an emitter, which has no routes, handles the errors that reach it
+  with the ordered `ON <class> ERROR [WHERE …]` arms it writes, and nothing else handles one: the
+  first arm whose class covers the error and whose condition holds runs, an arm no error can reach
+  is refused before the commit, and a row no arm handles is reported and not acknowledged; a
+  payload refused before it became rows is consumed whatever its arms do, since presenting it again
+  would repeat the refusal. `LOG`, an unhandled error and a
   failed arm report; `RETHROW` writes no event and no warning, since rethrowing can be the ordinary
   way to handle data on the hot path. [Message errors](docs/src/processors.md#message-errors) owns
   the outcomes.
@@ -910,7 +937,7 @@ precedent.
   Callers never choose blocking, yielding, batching, throttling or similar safety behavior unless it
   is an explicit typed part of the operation's contract.
 - Planned operations cost backpressure, never data. A stop, a shutdown, an ownership move or an
-  alteration waits for the work in motion, a payload an ingestor holds while it waits for a worker or
+  alteration waits for the work in motion, a payload an ingestor holds while it waits for a permit or
   for room on the bounded executor included, rather than cutting it, and a full queue or memory
   class holds back what feeds it rather than dropping or refusing what it was handed.
 - Backpressure is the one control of data-plane resources, and the data plane has no magic limits.
@@ -1043,7 +1070,6 @@ apply throughout the transition.
 | The `bulk`, `bulk_window` and `restore_metadata` pools | [Node Memory 07](https://app.clickup.com/t/86bd821tg) |
 | The `management`, `commands` and `credentials` pools and the memory-class machinery | [Node Memory 08](https://app.clickup.com/t/86bd821tw) |
 | The allocator watermarks and the memory-pressure pause | [Node Memory 12](https://app.clickup.com/t/86bd821vf) |
-| The `data`, `control` and `bulk` CPU classes | [Node Memory 15](https://app.clickup.com/t/86bd821zm) |
 | Relay grants, capacity refusals, held deliveries and `REMOTE_RELAY_TOTAL_TIMEOUT` | [Node Memory 16](https://app.clickup.com/t/86bd8220c) |
 
 ### Branch-local runtime state
@@ -1142,7 +1168,7 @@ apply throughout the transition.
   what the receiver kept or let a host, connector or fixed rule override the declared policy.
 - Keep all accepted records through planned and routine operations (alteration, move, drain,
   rebalance, handoff, pause, quiesce, repartition, reconciliation retry, orderly restart) and
-  healthy-cluster conditions (closed gate, full queue or buffer, busy worker pool, owner or
+  healthy-cluster conditions (closed gate, full queue or buffer, held CPU permits, owner or
   channel replacement, slow consumer or peer). Wait, hold or apply backpressure. Never negatively
   acknowledge, drop, fail, return for resending or divert accepted work to an error route to make
   progress. Hold only as much and as long as the change needs.
@@ -1161,7 +1187,7 @@ may end unanswered only through liveness, its operation ceiling, the waiting cal
 or owner shutdown or cancellation.
 
 - A busy, slow or backpressured live peer, including closed flow-control windows and waits for
-  a queue, memory or worker, costs time only. Surface a counterpart that never answers as a defect.
+  a queue, memory or a permit, costs time only. Surface a counterpart that never answers as a defect.
   No exchange, stream, request, delivery, task or step timer declares it dead or converts that
   defect into failure and retry. The transport has no per-stream progress timeout or per-request
   deadline class.
@@ -1182,6 +1208,27 @@ or owner shutdown or cancellation.
   [Bounds and deadlines](docs/src/connector-contract.md#bounds-and-deadlines)
 
 The interconnect chapter owns the contract. [Cluster Interconnect](docs/src/interconnect.md#liveness-and-deadlines)
+
+### Event-driven waits
+
+- Use a timer when time is an input to the decision. These purposes are silence detection, a
+  deadline or operation budget, a cadence declared in Plexus, periodic measurement, an outside
+  system that cannot notify, deliberate pacing, and retrying a failure whose recovery nothing
+  can announce. Give that retry its own declared setting and arm it only while a retry is owed.
+- Subscribe to every input before reading any of them. Use an event to trigger a fresh read.
+  Run one pass at a time and coalesce changes during it into one more pass. Wait until the
+  exact instant when a time-dependent state will change. Publish only when state changes so a
+  pass that wakes on its own publication converges.
+- Wait for an input that can clear a failed step, and include each child task's completion in
+  the wait. Periodic safety checks alongside these events are reserved for file reloads. Send live
+  events only through committed state or the interconnect, and preserve any announcement the
+  waiter depends on. Declare each channel's capacity and keep the cooperative
+  budget call in every loop.
+- Declare each timer's purpose at its source operation. Existing polls carry a narrow expectation
+  naming the ClickUp task that removes them. Use the event behind an existing poll when new code
+  needs the same fact. Each changed polling loop names the inputs that will wake it. The set of
+  polling expectations can only shrink.
+  [Event-driven waits](docs/src/data-plane-concurrency.md#event-driven-waits)
 
 ### Time limits belong to whole operations
 
@@ -1312,9 +1359,13 @@ register, the inventory, the check and the count these rules refer to, and their
 - No change adds a dependency that brings a cryptography implementation other than AWS-LC into the
   `nervix-server` product graph; a connector need that cannot be met is recorded on its connector
   epic.
-- A second `aws-lc-*-sys` crate in the product, or a second version of one, is a defect that
-  `just ratchet` refuses. An `aws-lc-rs` upgrade that moves to another `aws-lc-sys` moves Nervix's
-  `rust-rdkafka` fork to it in the same change.
+- The product links one AWS-LC module: `aws-lc-sys`, or `aws-lc-fips-sys` alone in the FIPS build,
+  the `fips` feature of `nervix-server` and `nervix-cli`. Each crate that links AWS-LC selects the
+  FIPS module under its own `fips` feature, as `aws-lc-rs` does, and the FIPS build enables it. A
+  second module or version, or a crate in the FIPS build that depends on `aws-lc-sys` without being
+  such a selector, is a defect that `just ratchet` refuses. An `aws-lc-rs` upgrade that moves to
+  another `aws-lc-sys` or `aws-lc-fips-sys` moves Nervix's `rust-rdkafka` fork to it in the same
+  change.
 - The `non_aws_lc_crypto` count, of each dependency edge of the `nervix-server` normal and build
   graph onto a crate implementing other cryptography, only decreases until the FIPS migration and
   the connector epics drain it; `just ratchet --show non_aws_lc_crypto` lists every edge.
@@ -1603,6 +1654,9 @@ catalog, count allowance or filename exception substitutes for one.
   function reference that reaches a service it does not list, or that no contract covers. Harness
   code, outside the product layer order, declares none. The finite list of services is Rust code
   in the rules.
+- `nervix::timer(<kind>, reason = "...")` classifies one resolved timer operation.
+  `nervix::timer(caller, ...)` gives each caller of a shared timer helper the obligation to classify
+  its call. `nervix::undeclared_timer` enforces the rule across the checked configurations.
 - `nervix::identity(node, ...)` marks the shared vocabulary identity types and every field,
   parameter, alias or return interface whose value is a node identity; a mixed aggregate is not one
   because one member is typed.
@@ -1658,6 +1712,8 @@ cast expressions, struct fields whose presence depends on `cfg(feature = "testin
 whose cyclomatic complexity exceeds 30 over tracked and newly authored Rust,
 [`non_aws_lc_crypto`](#cryptography) over the product dependency graph, and
 [`branch_inversions`](#a-branch-owns-its-runtime) over the complete checked compiler matrix.
+`timer_expectations` pins the resolved polling waits from that matrix. Removing an expectation
+updates its set and count together with `just ratchet --update`.
 Its stable source parser sees inactive branches and named or tuple fields; raw identifiers, import
 aliases, qualified paths and conditional documentation attributes are not those facts. CI fails
 when a structural count exceeds `debt-baseline.json`. A change may lower a count, never raise one;
@@ -1963,6 +2019,14 @@ text calls CRAP a gate; report integrity is mandatory, and the only complexity v
   environment and order. Add and use a focused recipe when needed. Run `just validate` for
   formatting and validation after each development cycle, plus changed or added focused tests.
   `just test` runs the suite and `just test-scenarios --input <feature> ...` selects scenarios.
+- A Kani proof checks a registered, bounded claim on the production decision. Register its
+  package, harness, assumptions, target, invariant and reachable witnesses in
+  `tests/kani-inventory.toml`. Use the pinned verifier through `just install-kani`,
+  `just validate-kani` and `just test-kani [proof-id]`; retain typed results and raw logs under
+  `target/kani/results`. A timeout, unsupported reachable operation, absent witness or missing
+  compiled harness is a failed claim, never a passing skip. Proofs complement owner unit tests,
+  public scenarios and applicable concurrency checks; they do not assert network delivery or
+  physical durability.
 - Run every Rust build, check, lint and test through host-configured kache. Bypassing it
   recompiles cached work and copies artifacts privately. Never unset, clear or override
   `RUSTC_WRAPPER`, `CARGO_BUILD_RUSTC_WRAPPER` or `build.rustc-wrapper` (an empty

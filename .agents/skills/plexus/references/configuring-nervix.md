@@ -27,14 +27,15 @@ Keep detailed grammar in those chapters when reviewing a configuration.
 | --- | --- |
 | Domain timing and lifecycle | `Domains And Time` |
 | Detected or overridden node CPU/memory, committed capability rolls, negotiated peer receive bounds and proportional placement | `Node Settings` → `Committed Node Capabilities`, then `Placement` → `Capacity At The Load Tier` |
-| Detected node properties, GPU and ONNX Runtime availability, the FIPS image's model library policy, operator tags, and the record `DESCRIBE CLUSTER` prints | `Node Settings` → `The Node Record` |
-| Executor workers/queues, memory ceilings, runtime threads, client node credit and pressure thresholds | `Node Settings` → `Execution Capabilities`, then `Capacity Planning` |
+| Detected node properties (architecture, CPU model, GPUs, ONNX Runtime and its CUDA provider), the FIPS image's model library policy, operator tags from `--node-tags`, and the node record `DESCRIBE CLUSTER` prints | `Node Settings` → `The Node Record` |
+| Executor CPU semaphore permits, memory ceilings, runtime threads, client node credit and pressure thresholds | `Node Settings` → `Execution Capabilities`, then `Capacity Planning` |
 | Administrative durability, storage errors, and recovery of uncertain commits | `Control Plane` → `Durability and recovery` |
 | Internal/wire schemas, schema evolution, codecs, JAQ, Protobuf, and type mapping | `Schemas And Codecs` and `Control Plane` |
 | Expressions, operators, casts, built-in functions, window aggregates, and approximate sketches | `Expression Functions` |
 | Trusted Roto user-defined expression functions | `User-Defined Functions` |
 | Roto language syntax for UDF bodies | `Roto Language Reference` |
-| Branches, relays, capacity, TTL, and materialized state | `Relay` |
+| Parametrization, branch keys and boundaries | Follow `Relay` → `Parametrization` in the selected documentation version |
+| Relay capacity, TTL and materialized state | `Relay` |
 | Resources, uploads, mounts, and TLS files | `Resources` |
 | Syslog wire schema, codec fields, UDP/TCP/TLS framing and frame limits, buffer bounds, per-direction client keys, listener quiesce and collector delivery | `Common` → `Syslog`, then `Ingestors` → `Syslog`, `Emitters` → `Syslog` and `Connector Capabilities` |
 | Ingestor transports, delivery modes, headers, and routes | `Ingestors` |
@@ -71,6 +72,12 @@ Keep detailed grammar in those chapters when reviewing a configuration.
 | Applications that pace producers and consumers by an attached domain clock, and the `TIMESTAMP AT`/`TIMESTAMP NOW` admission they meet | `Paced Simulation Drivers` and `Domains And Time` |
 | WASM guest ABI and output timing | `WASM Processor Guests` |
 | Writing Rust WASM guests with the SDK | `Rust WASM Guest SDK` |
+
+For the memory stateful steps keep, use the private and shared resident counts in
+[State Inspection](../../../../docs/src/state-inspection.md#resident-memory). For a node-wide
+reading, use the `state` holder in `DESCRIBE CLUSTER` or `SHOW NODES`. A row slice can keep a
+whole input allocation alive. Each step reports the backing it retains and the physical node
+total counts each allocation once.
 
 For transaction preview scopes, operation and step impact, actual engagement, and retained
 inspection, read [Transaction Quiescence And Impact Inspection](https://docs.nervix.io/transaction-quiescence.html)
@@ -126,7 +133,7 @@ Capture these decisions before choosing syntax:
 | Domain | Is input paced by event time or admitted on arrival? What are period, skew and restart semantics? |
 | Input contract | What sample payload and wire format arrive? Which fields are optional or sensitive? |
 | Runtime record | What exact internal type and nullability does each field have? |
-| Isolation | Which fields form the branch key? How long should inactive branches live? Is an instance cap required? |
+| Isolation | Which routes are unparametrized? For each parametrizer, which fields form the key, how long can a branch stay idle, and what branch limit and partition policy should apply? |
 | Ingest | Which connector/client, external entity, offset policy, delivery mode, ordering, timestamp source, and headers are required? Or does an application publish typed batches through a client ingestor, and with which acknowledgement window, ACK timeout, and retry backoff? |
 | Processing | Which records are filtered, transformed, deduplicated, reordered, aggregated, correlated, inferred, enriched, or handled by a trusted Roto UDF? |
 | State | Which relays are materialized? Should missing state wait, skip, or use a typed default? |
@@ -964,4 +971,4 @@ Runtime events and report-bearing log fields show the owning operation followed 
 chain. Read the deepest cause together with the node or clock context when diagnosing cadence,
 partition inspection, relay delivery, checkpoint, or error-route failures. A failed error-route
 dispatch includes the same report chain in its runtime event and negative acknowledgement;
-the configured error policy and retry classification still determine recovery.
+the configured error arms and retry classification still determine recovery.

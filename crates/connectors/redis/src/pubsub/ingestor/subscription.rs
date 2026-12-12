@@ -201,7 +201,11 @@ impl RedisSubscription {
             Report::new(idle.elapsed("waiting for subscription activity"))
                 .change_context(RedisPubSubIngestorError::IdleProbe)
         };
-        let mut quiet_for = std::pin::pin!(sleep(quiet));
+        let mut quiet_for = std::pin::pin!(nervix_primitives::declare_timer!(
+            silence,
+            "Sends PING once the connection has been quiet for half the idle bound",
+            sleep(quiet)
+        ));
         let mut probed = false;
         loop {
             let Self {
@@ -228,7 +232,11 @@ impl RedisSubscription {
                     probed = true;
                     probe.start();
                 }
-                () = sleep(budget.remaining()), if probed => return Err(elapsed()),
+                () = nervix_primitives::declare_timer!(
+                    deadline,
+                    "Fails the idle read once the whole idle bound has passed without a reply",
+                    sleep(budget.remaining())
+                ), if probed => return Err(elapsed()),
             }
         }
     }

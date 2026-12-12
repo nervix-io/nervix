@@ -338,7 +338,7 @@ impl JoinSupervision {
                         return JoinOutcome::Stopping;
                     }
                 }
-                () = sleep(self.probe_retry_interval) => {}
+                () = nervix_primitives::expect_lint!(nervix::undeclared_timer, "Reissues unanswered clock probes while waiting for a reply. https://app.clickup.com/t/86bd9guby", sleep(self.probe_retry_interval)) => {}
             }
         }
     }

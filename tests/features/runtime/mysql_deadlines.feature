@@ -18,7 +18,7 @@ Feature: MySQL operation deadlines
       CREATE HTTP ENDPOINT ingress ON edge PATH '/notifications';
       CREATE HTTP ENDPOINT INGESTOR incoming FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
-        TO notifications INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO notifications INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE MYSQL CLIENT db POOL SIZE MIN 0 MAX 1 CONFIG {
         'addr' = '{{mysql_addr}}', 'timeout_ms' = '3000'
       };
@@ -29,7 +29,7 @@ Feature: MySQL operation deadlines
           'mysql_now' = NOW() AS STRING,
           'mysql_action' = LOWER(input.action)
         } ON CONFLICT DO UPDATE
-        BATCH MAX MESSAGES 1 MAX SIZE 1MiB FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        BATCH MAX MESSAGES 1 MAX SIZE 1MiB FLUSH IMMEDIATE;
       START;
       """
     Then node "node-1" eventually accepts http traffic for host "deadline-{{test_id}}.example.com" path "/notifications"
@@ -79,7 +79,7 @@ Feature: MySQL operation deadlines
       CREATE MYSQL TABLE EMITTER outgoing FROM notifications TO db TABLE 'notifications'
         MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
         VALUES { 'mysql_user_id' = input.user_id }
-        BATCH MAX MESSAGES 1 MAX SIZE 1MiB FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        BATCH MAX MESSAGES 1 MAX SIZE 1MiB FLUSH IMMEDIATE;
       START;
       """
     Then the silent endpoint "mysql_peer" eventually accepts a connection
@@ -111,7 +111,7 @@ Feature: MySQL operation deadlines
       CREATE MYSQL TABLE EMITTER outgoing FROM notifications TO db TABLE 'notifications'
         MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
         VALUES { 'mysql_user_id' = input.user_id }
-        BATCH MAX MESSAGES 1 MAX SIZE 1MiB FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        BATCH MAX MESSAGES 1 MAX SIZE 1MiB FLUSH IMMEDIATE;
       START;
       """
     Then the silent endpoint "mysql_peer" eventually accepts a connection

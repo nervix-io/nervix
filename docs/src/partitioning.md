@@ -2,8 +2,9 @@
 
 A direct parametrizer divides keys by their field fingerprint. An inherited parametrizer follows the
 external partition in which its producer received the record. The branch's fields still identify the
-business key; the external coordinate decides which execution unit owns it. See [Relay
-Partitions](relay.md#relay-partitions) for buffers, ordering, replicas and direct partitioning.
+business key. The external coordinate decides which execution unit serves it. See
+[Parametrization](parametrization.md) for the model and [Relay Partitions](relay.md#relay-partitions)
+for buffering, ordering and replicas.
 
 ## Automatic And Grouped Inheritance
 
@@ -14,7 +15,8 @@ CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m PARTITIONS INHERITED MAX 
 
 `PARTITIONS INHERITED` follows the observed partition count. A topic with twelve partitions gives
 the parametrizer twelve partitions, with external partition `p` assigned to parametrizer partition
-`p`. Until the external topology is observed, the branch awaits topology and has no execution units.
+`p`. Until the external topology is observed, the parametrizer awaits topology and has no scheduled
+units for its partitions.
 It never assumes a partition count of one. An observed unpartitioned Pulsar topic has one external
 coordinate, zero.
 
@@ -42,14 +44,14 @@ construct the key fields. NATS, RabbitMQ, SQS, MQTT and Redis have no transport 
 an operator splits into several queues, subjects, topics or channels is a convention Nervix cannot
 observe, so those transports cannot feed an inherited parametrizer.
 
-Parametrization-preserving processor routes carry inherited keys through their own parametrization.
+Processor routes preserve the branch key and its inherited partition origin.
 A key's canonical field text and fingerprint remain field-based across external partitions.
 
 Co-producing topics must have equal observed partition counts. They must also publish each key
 consistently to its partition to preserve that key's source order. Nervix checks the observed
 counts; it does not reconstruct an undeclared publisher's hash function. A count mismatch is
-reported through the ingestors' general error policies, suspends their intake and retains the last
-committed layout and state until coherent observations are available.
+always reported as each ingestor's partition observation failure, suspends their intake and retains
+the last committed layout and state until coherent observations are available.
 
 ## Reader Placement
 
@@ -75,7 +77,7 @@ The next topology publication replaces the readers to admit newly observed parti
 
 ## Topology Changes And State
 
-The leader observes every branch's producing topics and publishes the coherent external set,
+The leader observes the topics that feed the parametrizer and publishes the coherent external set,
 grouping, reader layout and partition epoch together. Broker observations belong to the exact
 configuration and leader tenure that requested them. A delayed result cannot replace a newer
 configuration or a successor leader's decision. Publication changes the affected entities while

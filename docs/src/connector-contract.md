@@ -243,8 +243,8 @@ outward TLS policy and hands it to the inspector's constructor: Kafka's
 consumer's destruction, and Pulsar's `PulsarTopicPartitionInspector::connect` the TLS policy its
 client connects under. Neither inspector dials through the node's resolver, because each driver
 resolves broker names itself, as [Residual Resolution](./name-resolution.md#residual-resolution)
-lists, and neither publishes a status, an event or a measurement: the leader reports a failed
-observation under the ingestor's general error policy.
+lists, and neither publishes a status, an event or a measurement: the leader always reports a failed
+observation, as `ingestor '<name>' partition observation failure in domain '<domain>': <cause>`.
 
 Every public method of a handle hands over one service:
 
@@ -258,7 +258,7 @@ Every public method of a handle hands over one service:
 | `cancellation` | `cancellation` | Both | A token cancelled once the host has let the instance go, for work a connector started beside its reads or publishes. |
 | `metrics` | `event_counter`, `read_ahead_overflow` on an ingestor, `record_prepared_payload` and `record_payload_subdivisions` on an emitter | Both | The recorders of what only the connector can count. No connector crate names a metrics type. |
 | `staging` | `staging_directory` | Emitter | The directory an emitter stages local files in. |
-| `general_errors` | `handle_general_error` | Emitter | The node's general error policy, applied to acknowledgements the emitter retained. |
+| `batch_failures` | `handle_batch_failure` | Emitter | The failure of a batch no row of which is at fault, reported and refused on the acknowledgements the emitter retained. |
 | `pool` | `pool::<K>` | Emitter | The pooled client the host leased for the emitter, as the [pooled-client service](#the-pooled-client-service) describes. |
 | `domain_offsets` | `domain_offsets` | Ingestor | The offsets an ingestor's domain keeps for it: a Kafka ingestor in `DOMAIN` offset mode reads, replaces and commits them through `DomainOffsets`, which the contract defines. |
 | `session_retirement` | `session_retirement` | Ingestor | The retirement an instance owes the broker session it resumes, which the cluster committed with the alteration that left the session holding a subscription the replacement does not declare. An MQTT topic ingestor takes it once when it opens, retires the session unless the handle says the host already did, records the retirement through `SessionRetirement` and only then subscribes, as [MQTT session retirement](#mqtt-session-retirement) describes. |
@@ -574,8 +574,9 @@ including a path another feature adds or changes. Each rule names the section th
   graceful stop wait for that confirmation within their deadlines; see
   [Confirmed acknowledgements](#confirmed-acknowledgements).
 - **A codec's refusal is consumed once.** A payload its codec refuses leaves its batch as a decode
-  rejection, which the ingestor's `ON GENERAL ERROR` policy reports, and in an acknowledged mode its
-  position is acknowledged with the batch's other positions instead of being presented again. A
+  rejection, which the ingestor's own error arms handle, and in an acknowledged mode its position is
+  acknowledged with the batch's other positions, once what the arms send of it is accepted, instead
+  of being presented again. A
   refusal for room judged nothing and stays a retry; see
   [Decode Rejections](./errors-and-diagnostics.md#decode-rejections).
 - **A cancelled read keeps what it took.** The host awaits every read it starts, and a read it
@@ -1123,7 +1124,8 @@ itself, such as writing or reading a local file, goes through the node's bounded
 emitter host supplies it as `EmitterHost::executor`, the ingestor host as `IngestorHost::executor`,
 and the host of a pooled client or a partition inspector as `PooledClientHost::executor` or
 `PartitionInspectorHost::executor`, the same node-owned handle. The connector chooses whether its
-work runs in a CPU class or on the runtime's blocking threads, and the memory it charges; the
+work runs inline, cooperatively, behind a CPU semaphore or on the runtime's blocking threads, and the
+memory it charges; the
 executor admits that work beside the rest of the node's, and a refusal is the connector's own typed
 failure. The Iceberg emitter appends to and reads its Arrow IPC staging files as blocking work, on
 the runtime's shared blocking threads. A staging write waits for its admission to the bulk memory
@@ -1243,6 +1245,14 @@ The host supplies the accounting handle when the connector opens. Ingestors repo
 `ingest` and emitters under `emitters`. The current owner's count follows its allocation until
 the owner releases the storage or hands it on. Each buffer's capacity and each wait still
 follow the entity's declaration.
+
+A connector that reads an answer's body whole reads it into the contract's `BoundedBody`. The
+body takes chunks as they arrive and refuses one that would take it past its bound, which the
+connector reports as its own failure of the read. The body's storage doubles as chunks arrive, or
+grows to what the next chunk needs when that is more, but stops at the bound, so neither what it
+holds nor what its line counts passes the bound however the chunks arrive. `HTTP REQUEST` and
+`PROMETHEUS QUERY` ingestors read whole response bodies within `MAX BODY SIZE` this way, and
+OTLP/HTTP emitters read an Export answer within its 4 MiB bound.
 
 HTTP and WebSocket endpoint declarations include the HTTP/1 request head they accept and its
 deadline. The WebSocket endpoint also declares its frame and assembled-message caps and the
@@ -1732,7 +1742,7 @@ count. The delivered reply is the `$JS.ACK` subject used for settlement. Deliver
 decoded only for fields a program requests. The ingestor retains its opaque acknowledgement
 independently of metadata decoding. A malformed metadata field, a nonpositive sequence or delivery
 count, or an out-of-range publication timestamp carries a typed field failure through retention
-and replay. A requested invalid field refuses its row through every route's error arms, after
+and replay. A requested invalid field refuses its row through the ingestor's own error arms, after
 `FILTER WHERE` and before event-time selection. An unread field refuses nothing. One synchronous
 visit borrows and parses the acknowledgement once, only if a requested stream field needs it;
 no metadata is persisted.
@@ -1741,10 +1751,22 @@ and refuses a push consumer and one whose acknowledgement policy is not explicit
 instance's verification, so it performs no separate one: a stream or consumer JetStream does not
 have is `EntityVerificationError::Missing` naming it, a lookup the server refuses is `Refused`, a
 lookup that learns neither is `Unavailable`, and a consumer of the wrong kind or policy is the
-setup's too. Each but `Unavailable` makes the resume a misconfiguration. One pull request
-at a time asks for at most the host's window, and at most the consumer's `MaxRequestBatch`, and
-waits without expiry or for the consumer's `MaxRequestExpires`, so the deliveries it holds ahead of
-the host stay within one window. Each delivery is settled individually: acknowledging sends `+ACK`
+setup's too. Each but `Unavailable` makes the resume a misconfiguration. The NATS STREAM client's
+required `max_pull_bytes` goes in its `INGESTOR` block. If the consumer's `MaxRequestMaxBytes`
+is smaller, the connector reports both values and waits for a configuration that can run.
+
+One request at a time asks within the host's delivery window, the consumer's `MaxRequestBatch`
+and `max_pull_bytes`. It waits without expiry or for the consumer's `MaxRequestExpires`. The
+inbox holds the requested deliveries and the completion notices from the current and preceding
+requests. JetStream counts the original subject, acknowledgement subject, headers and payload.
+An exact fit ends the request at once. When the next delivery exceeds the remaining bytes,
+the connector requests one delivery alone. The driver applies the same subscription size limit
+and discards an oversized delivery incrementally. The connector sends `+TERM` for it and hands
+the host its permanent error after JetStream confirms the settlement. The host counts the
+oversized delivery and reports it as a failure that names no row. A delivery that fits the limit
+follows the ordinary intake path.
+
+Each ordinary delivery is settled individually: acknowledging sends `+ACK`
 and rejecting sends `-NAK` to the delivery's own subject as a request, and each returns once the
 server answered, within the client's request timeout. Suspending or closing releases the pull.
 The driver enqueues the drain command. The connection task queues an unsubscribe frame and checks for
@@ -2045,10 +2067,12 @@ current Model. Its declaration supplies the connector/entity phrase, locator key
 order and effective defaults. Canonical Plexus and `DESCRIBE` consume that projection; canonical
 text preserves omitted optional Model fields, while inspection includes their effective defaults.
 `DESCRIBE INGESTOR` and `DESCRIBE EMITTER` begin their configuration block with `from:` or `to:`,
-then `options:`, `mode:`, `quiesce:`, `envelope:`, `batch:`, `flush:` and `errors:`. Empty options,
+then `options:`, `mode:`, `quiesce:`, `envelope:`, `batch:` and `flush:`. Empty options,
 unavailable quiesce, an absent envelope and absent batching print `none`. An emitter's `envelope:`
-is the envelope section it writes, as one line of canonical Plexus. An ingestor's flush policies and
-error arms name their output relays; its general error policy belongs to the node. Runtime
+is the envelope section it writes, as one line of canonical Plexus, and its error arms follow
+`flush:` as `error arm <n>: <arm>` lines. An ingestor's flush policies name their output relays; its
+own error arms are listed as `error arm <n>: <arm>` lines, or `error arms: none`, before its
+outputs, and each route's as `output <i> error arm <n>: <arm>`. Runtime
 health and counters follow configuration, including Kafka's observed partition assignments.
 
 `SHOW INGESTORS`, `SHOW EMITTERS` and graph transport labels use the same declared entity phrase.
@@ -2177,9 +2201,9 @@ declared fields its arrival filter, route programs and `TIMESTAMP AT metadata.<f
 group of the ingestor builds Arrow columns for those fields and no others. A group of an ingestor
 that reads none visits no metadata value at all. A message whose value for a read field is
 unrepresentable or invalid is refused once its ingestor's `FILTER WHERE` has kept it and before
-its event time is selected: each output route's error arms receive a message error
+its event time is selected: the ingestor's own error arms receive one message error
 with class `validation` and operation `admit` that names `metadata.<field>` and describes the value
-or typed failure. The message's ACK resolves through that policy as any other refused message's
+or typed failure. The message's ACK resolves through those arms as any other failed message's
 does. An unrepresentable or invalid value in a field no program reads refuses nothing, so the lazy
 projection still decides what a message costs and whether it can fail. Transport headers keep their
 projection whatever the programs read, because an ingestor's error-route programs may call
@@ -2255,20 +2279,22 @@ tree or an intermediate row representation. A rejected payload abandons only the
 it started, including any list value it left half-filled at any depth, preserving the accepted rows
 and transport positions around it: every payload decodes into its group exactly as it would alone.
 A payload its codec refuses leaves its batch instead of failing it, because presenting it again
-would repeat the refusal. The host consumes it as a decode rejection, which the ingestor's
-`ON GENERAL ERROR` policy reports and which names the transport position the payload's typed
-metadata carries; see [When The Codec Refuses A Payload](./ingestors.md#when-the-codec-refuses-a-payload).
-In an acknowledged mode the host gives the refused payload a confirmed root and resolves it at once,
-so its position is acknowledged together with the batch's other positions and a drain or an
-ownership handoff waits for that confirmation, as it waits for a dispatched payload's. In
-`MODE NO ACK` the host drops it. A payload whose unfolding finds every data-path permit held has not
-been judged, so its whole batch waits for a permit, whatever its delivery mode, as the unfolding
-admission above describes.
-At group execution, the host resolves event timestamps into one Arrow column and tests paced-domain
-admission with one bitmap. It selects the accepted batch and its ACK and metadata sidecars together.
-Each timestamp rejection retains the source row's ACK for its route-local message-error delivery;
-accepted neighbors continue into the graph. An ingestor position is acknowledged only after every
-message it unfolded into has completed its own route or error delivery.
+would repeat the refusal. The host consumes it as a decode rejection, which the ingestor's own
+error arms handle and which names the transport position the payload's typed metadata carries; the
+host keeps a copy of the refused bytes (the value that failed, for a payload read value by value)
+for the arms only while one of them reads `error.payload`.
+See [When The Codec Refuses A Payload](./ingestors.md#when-the-codec-refuses-a-payload).
+In an acknowledged mode the host gives the refused payload a confirmed root and resolves it once
+the arms are done with it and what they sent is accepted, so its position is acknowledged together
+with the batch's other positions and a drain or an ownership handoff waits for that confirmation, as
+it waits for a dispatched payload's. In `MODE NO ACK` the host drops it. A payload whose unfolding
+finds every data-path permit held has not been judged, so its whole batch waits for a permit,
+whatever its delivery mode, as the unfolding admission above describes. At group execution, the host
+resolves event timestamps into one Arrow column and tests paced-domain admission with one bitmap. It
+selects the accepted batch and its ACK and metadata sidecars together. Each timestamp rejection
+retains the source row's ACK for its route-local message-error delivery; accepted neighbors continue
+into the graph. An ingestor position is acknowledged only after every message it unfolded into has
+completed its own route or error delivery.
 
 Remote delivery retains that host-owned ACK share in a bounded delivery owner, with independent
 row outcomes and an exact generation identity. Admission refusal or cancellation before admission
@@ -2568,7 +2594,7 @@ its native poll. The connector counts from the last poll it observed, one that h
 record or its own maintenance poll, never from the moment a read ended: a read that waits out its
 batch deadline or ends at a failure records no poll, so it does not postpone maintenance. A hold
 that ends before maintenance is due takes no control job, so a short hold never pauses fetching.
-On the connector control workers, it pauses the current assignment and polls the driver once. The
+In a blocking call behind the connector semaphore, it pauses the current assignment and polls the driver once. The
 stream wakes again for group events or at its native half-interval cadence.
 It yields after handling a rebalance callback, so the connector can pause newly assigned
 partitions before the next poll. The driver can discard prefetched copies as it pauses
@@ -4034,7 +4060,7 @@ writes carried, and a write that follows starts the next file. Without `BATCH` e
 write is one staged batch, and its commit writes the rows with the 512 MiB Parquet rollover target.
 With `BATCH`, the typed
 start plan hands the row and byte limits to the connector. It projects selected rows onto the
-loaded table schema, counts the complete Parquet encoding on the bounded bulk CPU workers, and
+loaded table schema, counts the complete Parquet encoding behind the node's data-path semaphore, and
 uses the shared fallible row division to make staged Arrow IPC segments. A row whose own file is
 too large is refused alone through the emitter's error arms; each accepted segment is one staged
 batch, which becomes one data file in the catalog commit. The connector retains a carrier's one
@@ -4102,15 +4128,21 @@ retained request lives with the buffer. Its rows are never mapped or converted a
 identify the rejected members.
 
 An OTLP/gRPC export whose receiver never answered because of a timeout or lost connection is
-retried. Tonic gives those failures a local cause. A gRPC response above the declared 4 MiB receive
-bound, including after decompression, can follow an accepted export. OTLP requires that response
-limit to end the export without an automatic resend. The connector distinguishes the local size
-error from a real collector `OUT_OF_RANGE` or `RESOURCE_EXHAUSTED` status by marking those codes
-when the collector actually sends them in response headers or trailers. The host removes the
-unreadable request from its retryable store, keeps its member rows prepared while it reports one
-shared `unavailable` / `publish` error without an external code for each, and can resume that error
-delivery after an interrupted drain. Later prepared requests remain ready for another write.
-OTLP/HTTP still retries a connection failure, a timeout and a lost response. An answered status,
+retried. Tonic gives those failures a local cause. A response above the declared 4 MiB receive
+bound, including after decompression, can follow an accepted export over either transport. OTLP
+requires a client to limit that response and to end the export without an automatic resend when it
+passes the limit. Tonic enforces the bound on a gRPC response. The connector distinguishes that
+local size error from a real collector `OUT_OF_RANGE` or `RESOURCE_EXHAUSTED` status by marking
+those codes when the collector actually sends them in response headers or trailers. The connector
+reads an OTLP/HTTP response itself, as it arrives and as Reqwest decompresses it: a response that
+declares a longer body fails before any of it is read, and one that declares none, or grows once
+decompressed, fails at the first chunk that takes it past the bound, so the connector never holds
+more of a response than the bound. It counts what it holds of a response on the emitter's
+held-memory line until it decodes it. The host removes the unreadable request from its retryable
+store, keeps its member rows prepared while it reports one shared `unavailable` / `publish` error
+without an external code for each, and can resume that error delivery after an interrupted drain.
+Later prepared requests remain ready for another write. OTLP/HTTP still retries a connection
+failure, a timeout, a lost response and a response it could not read. An answered status,
 the decimal gRPC status code
 or the three-digit HTTP status, is classified in one place by the outcome the OTEL emitters declare
 for it in `OTEL_EXPORT_STATUS_CODES`, which the capability matrix renders as their `External
@@ -4221,12 +4253,12 @@ reports sent metrics only after the commit reports publication. A failed commit 
 emitter's declared backoff until it succeeds, the stop deadline ends the attempt, or the emitter's
 `GIVE UP AFTER`, counted from the first failed commit attempt, passes. Then the host calls
 `EmitterLifecycle::abandon_staged`, which drops what the emitter staged, with its staging state, and
-returns the staged rows' acknowledgements; the host reports them through the emitter's general error
-policy with the class `unavailable`. Giving up undoes nothing the destination applied, such as a
-commit it applied without its answer reaching the emitter. A connector that stages nothing keeps the
-default, which returns nothing. See
-[ACK Semantics And Effective Delivery](./emitters.md#ack-semantics-and-effective-delivery) for the
-user-visible delivery consequences.
+returns the staged rows' acknowledgements; the host reports a batch failure with the class
+`unavailable` and refuses those acknowledgements. Giving up undoes nothing the destination applied,
+such as a commit it applied without its answer reaching the emitter. A connector that stages nothing
+keeps the default, which returns nothing. See [ACK Semantics And Effective
+Delivery](./emitters.md#ack-semantics-and-effective-delivery) for the user-visible delivery
+consequences.
 
 ```mermaid
 sequenceDiagram
@@ -5105,7 +5137,12 @@ scheduled, so a capped hint reads shorter there.
   resolver with `tcp_keepalive_ms`, and the Hyper pool with `pool_idle_timeout_ms`, as
   [DNS for ClickHouse and SQS](#dns-for-clickhouse-and-sqs) describes. Where the client names TLS
   files, the shared `RustlsClientConfigProvider` builds its TLS from them and from the host's trust
-  store. An entry it cannot use fails the start as `EmitterOpenError::InvalidConfiguration`. It
+  store. An entry it cannot use fails the start as `EmitterOpenError::InvalidConfiguration`, with
+  the entry's typed refusal beneath it: `ClientConfigError` for a required key it leaves out,
+  `ClientConfigSchemaError` for a value its declaration refuses, and `TlsClientConfigError` for a
+  TLS file it cannot read or parse, with the file's own `ClientConfigError` beneath where reading
+  it failed. That refusal's description, which names the key or the file and never what a file
+  holds, is how the start describes its failure to the host. It
   makes no lookup and no connection. The emitter keeps that client, whose Hyper pool holds the
   connections, for as long as it lives. It therefore has no transport to acquire, end or repair,
   and keeps the contract's defaults for `resume`, `suspend` and `close`. It verifies its table
@@ -5140,6 +5177,12 @@ scheduled, so a capped hint reads shorter there.
   which is transient. Either leaves that insert's rows and every later one unanswered for the host's
   retry policy, with a declared exception attached as the external code, and a failed lookup as the
   typed `DnsLookupError` beneath it. No report keeps ClickHouse's text, which can quote a row.
+  Every diagnostic, failure and rejection names the connector `CLICKHOUSE` and the emitter
+  `CLICKHOUSE TABLE` as their declarations display them, such as `CLICKHOUSE rejected record with
+  VIOLATED_CONSTRAINT`. A row over `MAX SIZE` is rejected naming the body it measured by the entity
+  and the format the body is written in, `CLICKHOUSE TABLE RowBinaryWithNamesAndTypes body`, and a
+  value its column cannot hold exactly is rejected naming its column beneath the lowercase
+  `clickhouse` namespace of the host's mapped-value diagnostics, such as `clickhouse.sample`.
 
   Reading the TLS files and the trust store still runs on the host's asynchronous task rather than
   on the [node's bounded executor](#blocking-work-and-the-nodes-executor).
@@ -5424,9 +5467,10 @@ An entity whose transport carries no answer at all declares `ExternalAnswers::No
 `EXTERNAL_ANSWERS`, and the capability matrix states that in the same `External outcomes` row.
 Such an entity has nothing to classify, so it declares no outcome and no external code, which its
 declaration checks when it compiles. Every failed send or receive is transient, no record is
-rejected by its peer, and its connector verifies no entity. `ZEROMQ PULL` and `ZEROMQ PUSH` declare
-it: a ZeroMQ peer never answers a frame, and a socket address locates a peer, not a queue, topic or
-table that a lookup could confirm.
+rejected by its peer, and its connector verifies no entity. `ZEROMQ PULL`, `ZEROMQ PUSH`,
+`SYSLOG LISTENER` and `SYSLOG COLLECTOR` declare it. A ZeroMQ peer never answers a frame.
+A Syslog peer never answers a record over UDP, TCP or TLS. The socket address identifies a
+transport endpoint.
 
 An entity whose outside system answers, but whose every answer judges a whole operation, never a
 single record, declares `ExternalAnswers::WholeOperation`. Its declared outcomes classify the answers
@@ -5603,8 +5647,8 @@ The emitter host observes one publish or due staged-commit attempt through retai
 children. Its existing typed result selects `succeeded`, `transient`, `misconfigured` or
 `violation`; cancellation before a definitive answer is transient. A settled record rejection
 does not itself fail the attempt. Unknown or repeated record answers remain contract violations.
-The observation keeps the original report, retry decision, pending acknowledgements, error arms and
-general error policy intact. The owner reports the attempt and its duration under `destination:`.
+The observation keeps the original report, retry decision, pending acknowledgements and error arms
+intact. The owner reports the attempt and its duration under `destination:`.
 
 Each entity's vocabulary declaration names its native payload format; codec formats and their
 batch container selection remain with the codec Model. Inspection projects the emitter and codec
@@ -5659,13 +5703,14 @@ records that failure held. The connector takes the code from the typed answer it
 status, a reason code or an error code its driver hands it, never from message text, and gives none
 for a refusal its own client made before the outside system answered; the entity's declaration
 states what the code holds. The host reports transient and misconfigured status and events,
-retries unresolved work, and preserves the configured error arms and general error policy. The
-general error policy receives the host's typed report of a failure that ended a batch's work and
-renders its whole chain once: the event and every negative acknowledgement carry it after the
-emitter's name and domain, and the log records it beside them. A general error the connector reports
-itself, through `EmitterHost::handle_general_error`, reaches the same policy with the connector's
+retries unresolved work, and preserves the configured error arms. A failure that ended a batch's
+work and names no row has no policy: the host always reports its typed report, as `emitter '<name>'
+batch failure in domain '<domain>': <cause>`, rendering its whole chain once, and refuses the
+acknowledgements the work held. The event and every negative acknowledgement carry it after the
+emitter's name and domain, and the log records it beside them. A batch failure the connector reports
+itself, through `EmitterHost::handle_batch_failure`, is reported the same way with the connector's
 description and the error class the connector names, because only the connector knows what failed;
-the policy's event carries that class and the emitter as the producing node. An emitter that does
+the event carries that class and the emitter as the producing node. An emitter that does
 not start on a node reports an `EmitterStartError` naming the emitter, its domain and the step that
 failed, such as a client configuration that does not resolve, a codec that cannot hold a batch, or a
 program that does not compile. A swap whose old task does not stop keeps that task installed and
@@ -5698,15 +5743,19 @@ it does not classify network or server failures as validation outcomes. HTTP res
 retains its UTF-8 and numeric parsing causes beneath the response-head failure.
 
 A MySQL mapped column that the emitter cannot bind fails the whole publish with its exact column
-and Arrow type retained beneath the publish context. It is not a per-record rejection. The task
+and Arrow type retained beneath the publish context. It is not a per-record rejection. A mapping
+one row of which needs more placeholders than one statement binds fails the write as
+`Misconfigured`, with the mapped column count as a typed cause beneath it, since no insert can
+carry the row. The task
 that keeps a MySQL pool at `POOL SIZE MIN` reports a pass that ends below it as
 `PoolMinimumError::NotRestored`, naming the minimum, above the failed checkout's `CheckOut` and the
 driver's error, before its next pass retries; a later writer's failure remains a separate
 diagnostic. MySQL retains its effective `pool_acquire_timeout_ms` checkout budget, defaulted by
 its client schema to 30 seconds, and optional `timeout_ms` operation budget through
 `ConfiguredDeadline`. Every checkout, including the minimum keeper's, takes the shorter applicable
-bound and names that bound's key on expiry. Initial validation and each insert separately retain
-the operation bound; without `timeout_ms` those operations remain unbounded after checkout.
+bound and names that bound's key on expiry. Initial validation, the table check's prepare and its
+`information_schema.COLUMNS` read, and each insert separately retain the operation bound; without
+`timeout_ms` those operations remain unbounded after checkout.
 An elapsed operation keeps the typed `DeadlineElapsed` beneath its MySQL and host contexts and
 attaches its safe operation, key and duration for public emitter diagnostics. MySQL composition
 preserves the shared-client report through initialization. An elapsed operation is infrastructure

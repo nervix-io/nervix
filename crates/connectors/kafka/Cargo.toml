@@ -11,6 +11,9 @@ workspace = true
 [features]
 benchmarks = []
 default = []
+# Builds librdkafka's TLS, and libcurl's Rustls backend beneath its OIDC token requests, on AWS-LC's
+# FIPS module in place of the ordinary one, the module the rest of a FIPS server uses.
+fips = ["rdkafka/fips"]
 shuttle = [
   "dep:shuttle",
   "nervix-connector/shuttle",

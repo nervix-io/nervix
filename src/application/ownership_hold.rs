@@ -214,7 +214,7 @@ impl SessionServiceImpl {
                      lifetime",
                 ),
                 () = progress.changed() => {}
-                _ = sleep(poll) => {}
+                _ = nervix_primitives::expect_lint!(nervix::undeclared_timer, "A participant ends its hold once it runs the committed schedule. https://app.clickup.com/t/86bd9gubh", sleep(poll)) => {}
             }
         }
         let result = self

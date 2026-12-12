@@ -44,7 +44,7 @@ use nervix_vm::program::{FunctionName, WindowAggregateFunction};
 use tracing::warn;
 
 use super::{
-    authentication::AuthenticationPacing,
+    authentication::{AuthenticationPacing, AuthenticationSalts},
     backup::{CaptureSectionKey, CapturedSectionStage, ServerRetainedBackups},
     client_consumers::ClientConsumerRouter,
     client_producers::ClientProducerRouter,
@@ -238,6 +238,7 @@ pub(in crate::application) struct SessionServiceInner {
     pub(in crate::application) client_consumers: ClientConsumerRouter,
     pub(in crate::application) service_tasks: ServiceTasks,
     pub(in crate::application) authentication_pacing: AuthenticationPacing,
+    pub(in crate::application) authentication_salts: AuthenticationSalts,
     /// The series the traffic of this node's client listeners is recorded into.
     pub(in crate::application) traffic: ClientTraffic,
     pub(in crate::application) transaction_bindings: DashMap<String, String, RandomState>,
@@ -2211,7 +2212,7 @@ mod tests {
         let ingestor: ModelName = named("logs");
         let query = "CREATE SYSLOG LISTENER INGESTOR logs FROM forwarder MODE NO ACK ON QUIESCE \
                      SUSPEND DECODE USING lines TO events INHERIT ALL UNPARAMETRIZED FLUSH \
-                     IMMEDIATE ON GENERAL ERROR LOG;";
+                     IMMEDIATE;";
         let err =
             error_stack::Report::new(nervix_models::ClientConfigSchemaError::MissingEntityKey {
                 key: "max_connections",
@@ -2245,7 +2246,7 @@ mod tests {
 
         let query = "CREATE SYSLOG LISTENER INGESTOR logs FROM cache MODE NO ACK ON QUIESCE \
                      SUSPEND DECODE USING lines TO events INHERIT ALL UNPARAMETRIZED FLUSH \
-                     IMMEDIATE ON GENERAL ERROR LOG;";
+                     IMMEDIATE;";
         let err = error_stack::Report::new(RegistryError::IngestorClientConnectorMismatch {
             domain: domain.clone(),
             ingestor: ingestor.clone(),
@@ -2266,7 +2267,7 @@ mod tests {
 
         let query = "CREATE HTTP ENDPOINT INGESTOR logs FROM socket MODE NO ACK ON QUIESCE BUFFER \
                      MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING lines TO events INHERIT ALL \
-                     UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;";
+                     UNPARAMETRIZED FLUSH IMMEDIATE;";
         let err = error_stack::Report::new(RegistryError::IngestorEndpointTypeMismatch {
             domain: domain.clone(),
             ingestor: ingestor.clone(),

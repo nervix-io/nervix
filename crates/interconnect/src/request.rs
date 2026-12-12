@@ -22,7 +22,7 @@ use arch_into::ArchInto as _;
 use error_stack::Report;
 use futures_util::{Stream, StreamExt as _};
 use meticulous::ResultExt as _;
-use nervix_execution::{ChargedBytes, Executor, Reservation};
+use nervix_execution::{ChargedBytes, CpuSemaphore, Executor, Reservation};
 use nervix_models::{
     ClusterNodeIdentity, ClusterNodeName, CoordinationIdentity, DomainClockAuthorityRevision,
     DomainName,
@@ -203,8 +203,8 @@ impl RequestContext {
     }
 }
 
-/// A value that the transport can validate and encode as bounded rkyv. Each job waits for a place
-/// on its class's CPU queue like every job.
+/// A value that the transport can validate and encode as bounded rkyv. A small message is encoded or
+/// decoded inline, a larger one behind the data-path semaphore.
 #[doc(hidden)]
 pub trait RkyvMessage: Archive + Sized + Send + 'static {
     fn encode_rkyv(
@@ -217,11 +217,13 @@ pub trait RkyvMessage: Archive + Sized + Send + 'static {
     /// Serialize as [`Self::encode_rkyv`] does, into `charge`, memory of the class the caller
     /// already holds for it, instead of first waiting for room in the class. The message grows past
     /// `charge` only while the class can back it at once, and an output it cannot hold fails rather
-    /// than waiting for room while its caller holds memory.
+    /// than waiting for room while its caller holds memory. An encoding whose `charge` is larger
+    /// than an inline job waits for a permit of `semaphore`, the semaphore of the work the message
+    /// serves.
     fn encode_rkyv_within(
         self,
         executor: Executor,
-        class: PoolClass,
+        semaphore: CpuSemaphore,
         limit: u64,
         charge: Reservation,
     ) -> impl Future<Output = Result<(Vec<u8>, Reservation), Report<TransportError>>> + Send;
@@ -229,10 +231,11 @@ pub trait RkyvMessage: Archive + Sized + Send + 'static {
     /// Validate and deserialize from `payload`, bytes whose charge the caller holds, into
     /// `decoded`, memory of the class the caller already holds for the decoded value: as many bytes
     /// as the payload. Neither is reserved here, so the decoding never waits for or fails for
-    /// memory.
+    /// memory. A decoding whose `decoded` charge is larger than an inline job waits for a permit of
+    /// `semaphore`, the semaphore of the work the message serves.
     fn decode_rkyv_charged_within(
         executor: Executor,
-        class: PoolClass,
+        semaphore: CpuSemaphore,
         payload: ChargedBytes,
         decoded: Reservation,
     ) -> impl Future<Output = Result<(Self, Reservation), Report<TransportError>>> + Send;
@@ -248,7 +251,6 @@ pub trait RkyvMessage: Archive + Sized + Send + 'static {
     /// that input. Room beyond what the payload needs is given back.
     fn decode_rkyv_within(
         executor: Executor,
-        class: PoolClass,
         payload: Vec<u8>,
         room: Reservation,
     ) -> impl Future<Output = Result<(Self, Reservation), Report<TransportError>>> + Send;
@@ -266,36 +268,30 @@ where
         class: PoolClass,
         limit: u64,
     ) -> Result<(Vec<u8>, Reservation), Report<TransportError>> {
-        wire::encode_rkyv_payload(
-            &executor,
-            class.memory_class(),
-            class.cpu_class(),
-            limit,
-            self,
-        )
-        .await
-        .map(wire::EncodedPayload::into_parts)
+        wire::encode_rkyv_payload(&executor, class.memory_class(), limit, self)
+            .await
+            .map(wire::EncodedPayload::into_parts)
     }
 
     async fn encode_rkyv_within(
         self,
         executor: Executor,
-        class: PoolClass,
+        semaphore: CpuSemaphore,
         limit: u64,
         charge: Reservation,
     ) -> Result<(Vec<u8>, Reservation), Report<TransportError>> {
-        wire::encode_rkyv_payload_within(&executor, class.cpu_class(), limit, self, charge)
+        wire::encode_rkyv_payload_within(&executor, semaphore, limit, self, charge)
             .await
             .map(wire::EncodedPayload::into_parts)
     }
 
     async fn decode_rkyv_charged_within(
         executor: Executor,
-        class: PoolClass,
+        semaphore: CpuSemaphore,
         payload: ChargedBytes,
         decoded: Reservation,
     ) -> Result<(Self, Reservation), Report<TransportError>> {
-        wire::decode_rkyv_within::<Self>(&executor, class.cpu_class(), payload, decoded)
+        wire::decode_rkyv_within_behind::<Self>(&executor, semaphore, payload, decoded)
             .await
             .map(wire::Decoded::into_parts)
     }
@@ -305,23 +301,17 @@ where
         class: PoolClass,
         payload: Vec<u8>,
     ) -> Result<(Self, Reservation), Report<TransportError>> {
-        wire::decode_rkyv_payload::<Self>(
-            &executor,
-            class.memory_class(),
-            class.cpu_class(),
-            payload,
-        )
-        .await
-        .map(wire::Decoded::into_parts)
+        wire::decode_rkyv_payload::<Self>(&executor, class.memory_class(), payload)
+            .await
+            .map(wire::Decoded::into_parts)
     }
 
     async fn decode_rkyv_within(
         executor: Executor,
-        class: PoolClass,
         payload: Vec<u8>,
         room: Reservation,
     ) -> Result<(Self, Reservation), Report<TransportError>> {
-        wire::decode_rkyv_payload_within::<Self>(&executor, class.cpu_class(), payload, room)
+        wire::decode_rkyv_payload_within::<Self>(&executor, payload, room)
             .await
             .map(wire::Decoded::into_parts)
     }
@@ -1280,7 +1270,7 @@ where
                 .map_err(|error| RemoteRequestFailure::ResponseEncode(error.to_string()))?;
             let frames = responses.into_stream().then(move |response| {
                 // The encoding starts here, so the answer keeps no borrow of the codec. It waits for
-                // a place on a full class, and the stream's reset ends that wait.
+                // a permit or for room in a full class, and the stream's reset ends that wait.
                 let encoding = response.map(|response| codec.encode(response));
                 async move {
                     let encoded = encoding?.await.map_err(StreamHandlerError::with_cause)?;
@@ -1831,7 +1821,6 @@ impl Transport {
         let body = wire::encode_rkyv(
             self.inner.executor(),
             M::CLASS.memory_class(),
-            M::CLASS.cpu_class(),
             M::CLASS.control_body_limit(self.inner.executor()),
             opening,
         )

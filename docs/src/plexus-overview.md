@@ -47,6 +47,11 @@ and optional collection policy, as the
 [processor](processors.md#shared-input-and-parametrization-contracts) and
 [emitter](emitters.md#statement-heads-and-external-names) synopses show.
 
+Declare keyed processing with `CREATE PARAMETRIZER`. An entry route applies the parametrizer and
+computes a branch key with `PARAMETRIZED BY … SET …`. Nodes that keep this key declare
+`PARAMETRIZED BY` with the same name. The model and its boundaries are described in
+[Parametrization](parametrization.md).
+
 Every creation form of a Model, a domain, a logical resource and a user accepts one optional
 trailing `LABELS { '<key>' = '<value>', ... }` clause. `SET LABELS ON <entity> { ... }` edits the
 labels of an existing entity and `SHOW LABELS ON <entity>` reads them, addressing the entity as
@@ -115,11 +120,13 @@ CREATE [IF NOT EXISTS] PROTOBUF CODEC <name>
 CREATE [IF NOT EXISTS] SYSLOG CODEC <name>
   TO SCHEMA <schema>;
 
-CREATE [IF NOT EXISTS] BRANCH <name> SCHEMA <schema> TTL <duration>
-  [PARTITIONS <n>]
-  [MAX BRANCHES <n> EVICT LRU];
+CREATE [IF NOT EXISTS] PARAMETRIZER <name> SCHEMA <schema> TTL <duration>
+  [PARTITIONS <n> | PARTITIONS INHERITED | PARTITIONS <n> INHERITED]
+  MAX BRANCHES <n> EVICT LRU;
 
-CREATE [IF NOT EXISTS] RELAY <name> SCHEMA <schema> [CAPACITY <n>]
+CREATE [IF NOT EXISTS] RELAY <name> SCHEMA <schema>
+  (PARAMETRIZED BY <parametrizer> | UNPARAMETRIZED)
+  [CAPACITY <n>]
   [WITH MATERIALIZED STATE LAST BY TIMESTAMP];
 
 CREATE [IF NOT EXISTS] PLACEMENT <name>
@@ -166,7 +173,9 @@ ALTER JUNCTION <name>
   SET ATTACHED | SET DETACHED |
   SET PARAMETRIZED BY <parametrizer> | SET UNPARAMETRIZED |
   ADD|DROP|ALTER MATERIALIZED STATE ... |
-  ADD|DROP|REPLACE ROUTE ...
+  ADD|DROP|REPLACE ROUTE ... |
+  ALTER ROUTE TO <relay> <error arm change> |
+  <error arm change>
   [, ...];
 
 ALTER DEDUPLICATOR <name>
@@ -178,7 +187,9 @@ ALTER DEDUPLICATOR <name>
   SET ATTACHED | SET DETACHED |
   SET PARAMETRIZED BY <parametrizer> | SET UNPARAMETRIZED |
   ADD|DROP|ALTER MATERIALIZED STATE ... |
-  ADD|DROP|REPLACE ROUTE ...
+  ADD|DROP|REPLACE ROUTE ... |
+  ALTER ROUTE TO <relay> <error arm change> |
+  <error arm change>
   [, ...];
 
 ALTER REORDERER <name>
@@ -191,7 +202,28 @@ ALTER REORDERER <name>
   SET PARAMETRIZED BY <parametrizer> | SET UNPARAMETRIZED |
   ADD|DROP|ALTER MATERIALIZED STATE ... |
   ADD|DROP|REPLACE ROUTE ... |
-  ALTER ROUTE TO <relay> <error arm change>
+  ALTER ROUTE TO <relay> <error arm change> |
+  <error arm change>
+  [, ...];
+
+ALTER WINDOW PROCESSOR <name>
+  ALTER ROUTE TO <relay> <error arm change> |
+  <error arm change>
+  [, ...];
+
+ALTER CORRELATOR <name>
+  ALTER ROUTE TO <relay> <error arm change> |
+  <error arm change>
+  [, ...];
+
+ALTER INFERENCER <name>
+  ALTER ROUTE TO <relay> <error arm change> |
+  <error arm change>
+  [, ...];
+
+ALTER WASM PROCESSOR <name>
+  ALTER ROUTE TO <relay> <error arm change> |
+  <error arm change>
   [, ...];
 
 ALTER <CONNECTOR> <ENTITY> EMITTER <name>
@@ -215,8 +247,7 @@ ALTER <CONNECTOR> <ENTITY> EMITTER <name>
   SET INSTANCES <count> | SET INSTANCES PER PARTITION |
   SET BATCH MAX MESSAGES <n> MAX SIZE <bytes> | DROP BATCH |
   SET FLUSH EACH <duration> MAX BATCH SIZE <bytes> | SET FLUSH IMMEDIATE |
-  <error arm change> |
-  SET GENERAL ERROR IGNORE|LOG
+  <error arm change>
   [, ...];
 
 ALTER <CONNECTOR> <ENTITY> INGESTOR <name>
@@ -233,7 +264,7 @@ ALTER <CONNECTOR> <ENTITY> INGESTOR <name>
   ADD|DROP|REPLACE ROUTE ... |
   ALTER ROUTE TO <relay> <construction change> |
   ALTER ROUTE TO <relay> <error arm change> |
-  SET GENERAL ERROR IGNORE|LOG
+  <error arm change>
   [, ...];
 
 ALTER REINGESTOR <name>
@@ -243,7 +274,8 @@ ALTER REINGESTOR <name>
   SET ATTACHED | SET DETACHED |
   ADD|DROP|ALTER MATERIALIZED STATE ... |
   ADD|DROP|REPLACE ROUTE TO <relay> <construction> PARAMETRIZED BY <parametrizer>|UNPARAMETRIZED ... |
-  ALTER ROUTE TO <relay> <error arm change>
+  ALTER ROUTE TO <relay> <error arm change> |
+  <error arm change>
   [, ...];
 
 ALTER GENERATOR <name>
@@ -283,19 +315,20 @@ ALTER WIRE JSON|CBOR|AVRO SCHEMA <name>
 ```
 
 Operations in one `ALTER RELAY`, `ALTER JUNCTION`, `ALTER DEDUPLICATOR`, `ALTER REORDERER`,
-`ALTER <CONNECTOR> <ENTITY> EMITTER`, `ALTER <CONNECTOR> <ENTITY> INGESTOR`, `ALTER REINGESTOR`, `ALTER GENERATOR`, or
-`ALTER PLACEMENT` execute in written order. An ingestor or emitter `ALTER` repeats its stored
-connector and entity, such as `ALTER KAFKA TOPIC INGESTOR` or `ALTER OTEL METRICS EMITTER`, and
-preserves that pair. Its replacement body uses the same entity's grammar. See
-[Streams And State](relay.md#altering-relays) for relay operations and
-[Relay Partitions](relay.md#changing-the-partition-count) for `ALTER PARAMETRIZER ... SET PARTITIONS`,
-which moves each key's state to its new partition on a running domain,
-[Processors](processors.md) for the full processor operation shapes, and
-[Emitters](emitters.md#altering-emitters) and
-[Ingestors](ingestors.md#altering-ingestors) for boundary-node operations. See
-[Schemas And Codecs](schemas-and-codecs.md#altering-schemas) for ordered schema changes and atomic
-migrations, and [Placement Policies](placement.md) for placement rank, path coverage, and
-enforcement.
+`ALTER WINDOW PROCESSOR`, `ALTER CORRELATOR`, `ALTER INFERENCER`, `ALTER WASM PROCESSOR`,
+`ALTER <CONNECTOR> <ENTITY> EMITTER`, `ALTER <CONNECTOR> <ENTITY> INGESTOR`, `ALTER REINGESTOR`,
+`ALTER GENERATOR`, or `ALTER PLACEMENT` execute in written order. `ALTER WINDOW PROCESSOR`,
+`ALTER CORRELATOR`, `ALTER INFERENCER` and `ALTER WASM PROCESSOR` change only error arms: the
+processor's own list directly, and a route's inside `ALTER ROUTE TO <relay>`. An ingestor or emitter
+`ALTER` repeats its stored connector and entity, such as `ALTER KAFKA TOPIC INGESTOR` or `ALTER OTEL
+METRICS EMITTER`, and preserves that pair. Its replacement body uses the same entity's grammar. See
+[Streams And State](relay.md#altering-relays) for relay operations and [Relay
+Partitions](relay.md#changing-the-partition-count) for `ALTER PARAMETRIZER ... SET PARTITIONS`,
+which moves each key's state to its new partition on a running domain, [Processors](processors.md)
+for the full processor operation shapes, and [Emitters](emitters.md#altering-emitters) and
+[Ingestors](ingestors.md#altering-ingestors) for boundary-node operations. See [Schemas And
+Codecs](schemas-and-codecs.md#altering-schemas) for ordered schema changes and atomic migrations,
+and [Placement Policies](placement.md) for placement rank, path coverage, and enforcement.
 
 All `CREATE` statements may optionally insert `IF NOT EXISTS` immediately after `CREATE`.
 
@@ -576,7 +609,7 @@ the VM batch-size sweep (`crates/nervix-vm/benches/vm.rs`, criterion, one develo
 September 2026) relative to the 1,024-row value for each program shape: at 64 rows it is 12–60%
 of that value and climbs steeply; above 1,024 rows most shapes are flat within measurement noise,
 float arithmetic dips, and only the cheapest shape, nullable casts, keeps gaining, because batches
-above 1,024 rows execute on the node's data workers and their per-batch admission and hand-off
+above 1,024 rows execute behind the node's data-path semaphore and their per-batch admission and hand-off
 is no longer amortized by more work. Absolute rates are machine-specific; the shape is not.
 
 | program shape | 64 | 256 | 1,024 | 4,096 | 16,384 | 65,536 |
@@ -718,8 +751,7 @@ CREATE HTTP ENDPOINT INGESTOR notifications_in
     SET amount = message.amount + 1,
         normalized = lower(input.raw)
     PARAMETRIZED BY by_tenant SET tenant = message.tenant
-    FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-  ON GENERAL ERROR LOG;
+    FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
 ```
 
 Another example showing nested conditions and chained calls:
@@ -735,8 +767,7 @@ CREATE KAFKA TOPIC EMITTER outbound
   SET normalized = lower(trim(input.raw)), magnitude = abs(input.amount)
   WHERE (output.active AND output.amount > 5) OR contains(lower(trim(input.raw)), 'urgent')
   INVOKE write_header('tenant', input.tenant)
-  FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-  ON GENERAL ERROR LOG;
+  FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
 ```
 
 The leader parses and validates these structured expressions immediately when the statement is
@@ -766,14 +797,16 @@ Generator-specific rules:
   unpaced domains receive actual UTC through the same domain capability, with no missing-clock
   fallback
 
-## Runtime Node Error Policies
+## Runtime Node Error Arms
 
 The [Errors And Diagnostics](./errors-and-diagnostics.md) chapter explains how failures are
-classified before these policies receive them.
+classified before error arms receive them.
 
-A route of an ingestor, a reingestor, a processor or a generator handles the errors of its rows with
-the error arms it writes after its construction and flush, and an emitter with the arms it writes
-after its flush:
+A route of an ingestor, a reingestor, a processor or a generator handles the errors of its rows
+inside that route with the error arms it writes after its construction and flush. Every node with
+routes except a generator may also write its own arms, once, among its node-wide clauses before its
+first `TO`, for the failures that happen before any route. An emitter, which has no routes, writes
+one list after its flush:
 
 ```plexus,ignore
 ON <class> ERROR [WHERE <condition>] <action> ... [RETHROW]
@@ -796,12 +829,20 @@ ON REFUSED ERROR WHERE error.external_code = '23505' DROP
 ON REJECTED ERROR LOG RETHROW
 ```
 
+The `error` scope holds `reference`, `class`, `node`, `node_kind`, `external_code`, `message`,
+`operation`, `operation_index`, `fields`, `occurred_at` and `payload`. `error.payload` is an
+optional `SENSITIVE` `BYTES` value: the bytes a transport payload's codec refused (the value that
+failed, for a payload read value by value) or of a payload its `RATE LIMIT` refused, which only an
+ingestor's own arms receive, and null otherwise.
+
 The `SET` of a `SEND TO` sets every required field of the error relay's schema, and a statement that
 leaves one unset is refused. The first arm, from top to bottom, whose class covers the error and
 whose `WHERE` holds handles it, and no other runs. A row whose arm ends normally is acknowledged. A
 row whose arm ends with `RETHROW` is not, and neither is a row that no arm handles, which is
-reported as `LOG` reports it. A route that writes no arm is valid. An `ALTER` changes a list by
-position:
+reported as `LOG` reports it. A route or a node that writes no arm is valid. The node's own list
+and its routes' lists are independent: an error a route's arms rethrow or do not handle never
+reaches the node's own arms. An `ALTER` changes a list by position, written directly for the node's
+own list and inside `ALTER ROUTE TO <relay>` for a route's:
 
 ```plexus,ignore
 <error arm change> ::=
@@ -813,22 +854,16 @@ position:
 ```
 
 [Message errors](processors.md#message-errors) defines matching, the scopes an arm reads, every
-outcome and [altering error arms](processors.md#altering-error-arms).
+outcome, [errors before the routes](processors.md#errors-before-the-routes) and
+[altering error arms](processors.md#altering-error-arms).
 
-An ingestor additionally declares its node-level general policy after the ingestor configuration:
-
-```plexus,ignore
-ON GENERAL ERROR IGNORE | LOG
-```
-
-An ingestor's general policy also reports the decode rejection that replaces every payload its
-codec refuses. Either form consumes the payload rather than having its ingestor present it again:
-`LOG` reports the rejection and `IGNORE` does not. See
-[When The Codec Refuses A Payload](ingestors.md#when-the-codec-refuses-a-payload).
-
-Emitters write their error arms for their single external route and retain `ON GENERAL ERROR` at
-node level. WASM processors keep `ON GLOBAL ERROR` at node level for guest failures that are not
-tied to a message.
+An ingestor's own arms also receive the decode rejection that replaces every payload its codec
+refuses, and the rejection of a payload its `RATE LIMIT` refuses. Such a payload is consumed
+whatever the arms do, rather than presented again; the arms keep only what they send. See
+[Errors Before The Routes](ingestors.md#errors-before-the-routes). A WASM processor's own arms
+receive its guest failures, once for each input the guest held; see
+[Guest Failures](wasm-processor-guests.md#guest-failures). A failure that names no row, such as an
+emitter's batch failure, reaches no arm: it is always reported, and the work it held is refused.
 
 Message errors carry a stable UUIDv7 reference, class, operation, optional operation index, sorted
 affected field paths, timestamp, and a non-sensitive message. Error construction can read the
@@ -837,8 +872,8 @@ and the structured `error` scope. The error route preserves the branch in which 
 occurred. On flush-based nodes, `SEND TO` records are buffered independently for the owning `TO`
 route and branch, then emitted when that route's `FLUSH` interval or maximum batch size fires. They
 are not dispatched immediately. An arm that fails while it handles an error is reported, and its row
-is not acknowledged; no arm is tried for that second failure. General and global errors remain
-node-wide and do not inherit a route-local `FLUSH` policy.
+is not acknowledged; no arm is tried for that second failure. What a node's own arms send does not
+belong to a route and is delivered at once, without a route-local `FLUSH` policy.
 
 Plexus names a client's connector in its head, such as `CREATE KAFKA CLIENT` or
 `CREATE HTTP CLIENT`. Put the settings every use shares in `CONFIG`. Put settings that apply

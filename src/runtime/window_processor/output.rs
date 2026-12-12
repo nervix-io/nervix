@@ -15,9 +15,7 @@
 
 use error_stack::{Report, ResultExt as _};
 
-use super::{
-    WindowProcessorError, WindowProcessorState, WindowResultRoots, evaluate_window_aggregate,
-};
+use super::{WindowProcessorError, WindowProcessorState, evaluate_window_aggregate};
 use crate::runtime::{
     message_error::{finalized_partial_output, partial_output_batch},
     message_error_program::MessageErrorRemains,
@@ -34,7 +32,7 @@ pub(super) async fn build_window_output(
     program: &CompiledWindowAggregateProgram,
     key: &Option<BranchKey>,
     metadata: &RuntimeRecordMetadata,
-    roots: &WindowResultRoots,
+    roots: &NewRowRoots,
 ) -> error_stack::Result<RelayRecordBatch, WindowProcessorError> {
     let schema = dispatch
         .branch
@@ -165,6 +163,7 @@ pub(super) async fn report_failed_window_output(
                     .map(|output| &output.0),
                 materialized_state: &materialized_state,
                 ingest_metadata: None,
+                payload: None,
             },
         )
         .await;

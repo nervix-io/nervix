@@ -45,6 +45,11 @@ deloxide-stress = [
   "nervix-primitives/deloxide-stress",
   "nervix-rate-limit/deloxide-stress",
 ]
+# Builds the FIPS server: every crate that links AWS-LC selects AWS-LC's FIPS module from
+# aws-lc-fips-sys in place of aws-lc-sys (aws-lc-rs, the crypto boundary and librdkafka), and the
+# server refuses to start unless that module runs in approved mode. `just ratchet` holds the
+# selection; docs/src/cryptography.md owns the rule.
+fips = ["nervix-crypto/fips", "nervix-connector-kafka/fips"]
 # Selects Loom's primitives for the whole graph, and runs the Loom models of the server's owners.
 loom = [
   "nervix-tls/loom",
@@ -96,6 +101,7 @@ shuttle = [
 # Test-only feature used by the standard test recipes for fault injection, random multinode
 # scheduling, and lower intentionally expensive password hashing parameters.
 testing = [
+  "nervix-interconnect/testing",
   "dep:nervix-connector-fake",
   "nervix-connector-kafka/testing",
   "nervix-connector-syslog/testing",
@@ -445,6 +451,7 @@ version = "0.1.0-dev"
 unexpected_cfgs = { level = "warn", check-cfg = [
   "cfg(tokio_unstable)",
   "cfg(nervix_lint)",
+  "cfg(kani)",
 ] }
 
 [workspace.lints.clippy]
@@ -486,9 +493,8 @@ axum = { version = "0.8.9", default-features = false, features = [
   "json",
   "tokio",
 ] }
-jose-b64 = { version = "0.1.2", default-features = false, features = ["json"] }
-jose-jws = { version = "0.1.2", default-features = false }
-jsonwebtoken = { version = "11.1.0", default-features = false, features = [
+# RFC 9964 support and key-import fixes live in the maintained Nervix integration branch.
+jsonwebtoken = { git = "https://github.com/nervix-io/jsonwebtoken.git", rev = "2529d56b4769837a11e29e9375827db1cb60f6f3", default-features = false, features = [
   "aws_lc_rs",
 ] }
 num-rational = { version = "0.4.2", default-features = false, features = [
@@ -782,9 +788,12 @@ rcgen = { version = "0.13", default-features = false, features = [
   "aws_lc_rs",
   "pem",
 ] }
+# The cluster test fixture uses the newer maintained generator for ML-DSA-65 certificates.
+rcgen-pq = { package = "rcgen", version = "0.14.10", default-features = false }
 # Keep the AWS-LC support from PR #850 and the librdkafka 2.12.1 backport of duplicate FETCH_STOP fix #5574.
 # The fork builds librdkafka's TLS on the aws-lc-sys that aws-lc-rs links, so an aws-lc-rs upgrade
-# that moves to another aws-lc-sys moves the fork too; `just ratchet` refuses a second AWS-LC.
+# that moves to another aws-lc-sys or aws-lc-fips-sys moves the fork too; `just ratchet` refuses a
+# second AWS-LC.
 # It also names an error code as librdkafka's rd_kafka_err2name does, which the Kafka emitter
 # reports to its error routes, and tells a broker's codes from librdkafka's own. And it flushes a
 # producer on its own polling thread, which lets the Kafka emitter's finish park no thread. It reads
@@ -793,6 +802,9 @@ rcgen = { version = "0.13", default-features = false, features = [
 # confluentinc/librdkafka#5706 and fede1024/rust-rdkafka#884). And it gives every failed
 # OAUTHBEARER OIDC token request a message, which librdkafka needs to report the failure and ask
 # again; without one a client stayed without a token, silently.
+# Its `fips` feature builds librdkafka, and libcurl's Rustls backend beneath its OIDC token
+# requests, on aws-lc-fips-sys, the FIPS module aws-lc-rs selects with its own `fips`, and takes
+# precedence over `aws-lc` as aws-lc-rs's does, so a FIPS server links that module alone.
 rdkafka = { git = "https://github.com/nervix-io/rust-rdkafka.git", branch = "nervix-aws-lc-fetch-stop-error-names", default-features = false }
 redis = { version = "1.8.4", default-features = false, features = [
   "aio",
@@ -961,7 +973,7 @@ openraft = { git = "https://github.com/nervix-io/openraft.git", rev = "1fa0ac534
 # Header pairs retain their wire order, including interleaved names; JetStream metadata can be
 # parsed from an acknowledgement subject without constructing another client context.
 # The same maintained driver also exposes borrowed credentials for external nonce signers.
-async-nats = { git = "https://github.com/nervix-io/nats.rs.git", rev = "572ef042d3afaeb2eff67896843599cd7ee5c6f7" }
+async-nats = { git = "https://github.com/nervix-io/nats.rs.git", rev = "3d010776b60461cd523444226ce91e5c32d1799e" }
 # Chitchat 0.10.1 lists every run it knows in a digest and fits nothing but the delta after it into
 # one 65,507-byte message: a digest close to that size panics the gossip server task, and a larger
 # one makes a message too large to send. Pin the 0.10.1 fork whose digests leave out the oldest dead

@@ -196,6 +196,7 @@ impl Runtime {
                 udf_settings: settings.udf,
                 inspection_instances: AtomicU64::new(0),
                 inspection_settings: settings.inspection,
+                state_memory: super::state_memory::StateMemoryObservations::default(),
                 dns,
                 ingestors: Arc::new(DashMap::default()),
                 ingestor_quiescence: Arc::new(DashMap::default()),
@@ -1154,6 +1155,7 @@ impl Runtime {
         // client held and the final snapshot is written. Only now does this node report what the
         // stop cut, so the stop answers after every node's teardown.
         if let Some(teardown) = self.stop_teardown(domain) {
+            self.release_stopped_graph_state(domain);
             self.complete_stop_ledger(domain, teardown);
         }
         if !self.inner.domains.contains_key(domain) {

@@ -370,7 +370,7 @@ impl RemoteDispatcher {
             () = channel.cancelled() => DepartedOwnerWait::ChannelEnded,
             () = self.interconnect.target_returned(owner) => DepartedOwnerWait::OwnerReturned,
             () = self.node_stops() => DepartedOwnerWait::NodeStopping,
-            () = nervix_primitives::time::sleep_until(deadline) => DepartedOwnerWait::BoundPassed,
+            () = nervix_primitives::declare_timer!(deadline, "Bounds the wait by the operation's deadline", nervix_primitives::time::sleep_until(deadline)) => DepartedOwnerWait::BoundPassed,
         }
     }
 

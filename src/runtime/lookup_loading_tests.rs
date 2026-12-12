@@ -3,16 +3,19 @@ use std::{collections::BTreeMap, time::Duration};
 use nervix_execution::{CapacityWaits, ExecutionConfig, MemoryBudgets, OperationLimits};
 use nervix_models::{
     CodecJaqFormat, CodecJaqTransformations, CodecWireFormat, CreateCodec, CreateSchema,
-    CreateWireSchema, JsonType, ParseAsType, ResolvedCodecWireFormat, SchemaField, WireSchemaField,
+    CreateWireSchema, HeldMemoryHolder, JsonType, ParseAsType, ResolvedCodecWireFormat, ResourceId,
+    SchemaField, Timestamp, WireSchemaField,
 };
+use nervix_primitives::sync::StdArc;
 use tempfile::{TempDir, tempdir};
 use tokio::io::AsyncBufReadExt as _;
 use ubyte::ByteUnit;
 
 use super::*;
 use crate::{
-    runtime::test_fixtures::named,
-    runtime_schema::{RuntimeValue, compile_codec, compile_schema},
+    resource::ResourceStore,
+    runtime::test_fixtures::{domain, named},
+    runtime_schema::{ArrowBackings, RuntimeValue, compile_codec, compile_schema},
 };
 
 /// The lookup every test reads.
@@ -138,7 +141,7 @@ fn executor(relay: ByteUnit, piece: ByteUnit, chunk: ByteUnit) -> Executor {
 
 /// A lookup file, removed with the test.
 struct LookupFile {
-    _directory: TempDir,
+    directory: TempDir,
     path: PathBuf,
 }
 
@@ -146,10 +149,7 @@ fn lookup_file(contents: &[u8]) -> LookupFile {
     let directory = tempdir().expect("a temporary directory for the lookup file");
     let path = directory.path().join("zip_codes");
     std::fs::write(&path, contents).expect("the lookup file is written");
-    LookupFile {
-        _directory: directory,
-        path,
-    }
+    LookupFile { directory, path }
 }
 
 /// What reading a lookup file produced: its entries' cities by zip, in key order.
@@ -518,6 +518,103 @@ fn padded_line(zip: &str, city: &str, bytes: usize) -> String {
         "{{\"zip\":\"{zip}\",\"city\":\"{city}\",\"note\":\"{}\"}}\n",
         "x".repeat(bytes)
     )
+}
+
+#[nervix_primitives::test]
+async fn lookup_backings_count_while_each_loaded_copy_is_held() {
+    let runtime = Runtime::new();
+    let file = lookup_file(padded_line("60601", "Chicago", 4096).as_bytes());
+    let store_root = tempdir().expect("a directory for installed lookup resources");
+    let store = ResourceStore::open(store_root.path(), runtime.executor().clone())
+        .expect("the resource store opens");
+    let resource = ResourceId::new(domain("lookup_accounting"), named("zip_codes"), 1);
+    store
+        .install_from_directory(
+            resource.clone(),
+            file.directory.path(),
+            named("node-1"),
+            Timestamp::from_unix_nanos(0),
+        )
+        .await
+        .expect("the lookup resource installs");
+    runtime.attach_resource_store(StdArc::new(store));
+
+    let plan = LookupResourcePlan {
+        name: lookup_name(),
+        key_field: named("zip"),
+        resource,
+        path: "zip_codes".to_string(),
+        codec: named("zip_code_codec"),
+    };
+    let codec = wire_json_codec(false);
+    let lookup = runtime
+        .load_lookup_runtime(plan.clone(), codec.clone())
+        .await
+        .expect("the original lookup loads");
+    let bytes = lookup_backing_bytes(&lookup);
+    assert!(bytes >= 4096, "the table holds the padded value");
+    assert_lookup_memory(&runtime, bytes);
+
+    let replacement = runtime
+        .load_lookup_runtime(plan, codec)
+        .await
+        .expect("a separate replacement lookup loads");
+    let replacement_bytes = lookup_backing_bytes(&replacement);
+    let both = bytes
+        .checked_add(replacement_bytes)
+        .assured("both test tables fit in node memory");
+    assert_lookup_memory(&runtime, both);
+    drop(lookup);
+    assert_lookup_memory(&runtime, replacement_bytes);
+    drop(replacement);
+    assert_lookup_memory(&runtime, 0);
+}
+
+fn lookup_backing_bytes(lookup: &LookupRuntime) -> u64 {
+    let mut backings = ArrowBackings::default();
+    backings.include_batch(lookup.batch.batch());
+    backings.bytes()
+}
+
+fn assert_lookup_memory(runtime: &Runtime, bytes: u64) {
+    let report = runtime.held_memory_report();
+    assert_eq!(report.bytes_of(HeldMemoryHolder::State), Some(bytes));
+    assert_eq!(report.total_bytes, bytes);
+}
+
+#[nervix_primitives::test]
+async fn a_long_lookup_line_counts_its_reservation_until_it_is_released() {
+    let file = lookup_file(padded_line("60601", "Chicago", 4096).as_bytes());
+    let lookup = lookup_name();
+    let executor = executor(
+        ByteUnit::Kibibyte(64),
+        ByteUnit::Kibibyte(4),
+        ByteUnit::Byte(256),
+    );
+    let codec = wire_json_codec(false);
+    let reading = LookupFileReading {
+        executor: &executor,
+        lookup: &lookup,
+        path: &file.path,
+        codec: &codec,
+        set_messages: 1,
+        chunk_bytes: 256,
+    };
+
+    let long = reading
+        .read_long_line(0, 1)
+        .await
+        .expect("the long line loads");
+    let charged = long.charge.bytes();
+    assert!(charged > 4096, "the reservation grew to hold the long line");
+    let report = executor.held_memory().report();
+    assert_eq!(report.bytes_of(HeldMemoryHolder::State), Some(charged));
+    assert_eq!(report.total_bytes, charged);
+
+    drop(long);
+    let report = executor.held_memory().report();
+    assert_eq!(report.bytes_of(HeldMemoryHolder::State), Some(0));
+    assert_eq!(report.total_bytes, 0);
 }
 
 #[nervix_primitives::test]

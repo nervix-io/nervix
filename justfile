@@ -40,6 +40,18 @@ default_jobs := num_jobs() || "4"
 help:
     just --list
 
+# Build the pinned Kani driver with the configured compiler wrapper intact.
+install-kani:
+    bash tools/kani/install.sh
+
+# Validate proof registrations without running the solver.
+validate-kani:
+    python3 scripts/kani_runner.py validate
+
+# Verify the selected proof and retain typed evidence and the raw log under target/.
+test-kani filter="":
+    python3 scripts/kani_runner.py test {{ quote(filter) }}
+
 # Start one bounded invocation and retain the caller's repository variable overrides.
 [private]
 run-with-jobs recipe jobs:
@@ -659,14 +671,18 @@ test-outward-tls-policy *args: build-deps build-plexus-format build-test-cli bui
     cargo test --package nervix-scenarios --test scenarios -- --input tests/features/cluster/outward_tls_policy.feature {{ quote(args) }}
 
 # Sign Kafka ingestors and emitters in over TLS with the certificate authority alone, a SCRAM-SHA-512
-# password and an OIDC token, without preparing unrelated paced client drivers.
-test-kafka-sign-in *args: build-deps build-plexus-format build-test-cli build-deadlock-report
+# password and an OIDC token, without preparing unrelated paced client drivers, on one AWS-LC build:
+# `ordinary`, or `fips`, the server's FIPS build, whose librdkafka and the libcurl beneath its OIDC
+# token requests run on AWS-LC's FIPS module.
+test-kafka-sign-in build="ordinary" *args: build-deps build-plexus-format build-test-cli build-deadlock-report
     #!/usr/bin/env bash
     set -euo pipefail
     export ORT_DYLIB_PATH="$(bash scripts/download_onnxruntime.sh --print-path)"
-    cargo test --package nervix-scenarios --test scenarios -- \
+    cargo test --package nervix-scenarios --test scenarios {{ server_build_features(build) }} -- \
         --input {{ quote(justfile_directory() / "tests/features/runtime/kafka_{authentication,tls_resource_mounts}.feature") }} \
         {{ quote(args) }}
+
+server_build_features(build) := if build == "ordinary" { "" } else if build == "fips" { "--features nervix-server/fips" } else { error("the AWS-LC build is ordinary or fips, not " + build) }
 
 # Guard Kafka OIDC sign-in when curl opens sockets above FD_SETSIZE.
 test-kafka-sign-in-high-fd: build-deps build-plexus-format build-test-cli build-deadlock-report
@@ -2425,7 +2441,7 @@ test-signature-vectors build="ordinary":
     cargo test --package nervix-crypto --package nervix-licensing-protocol --lib {{ aws_lc_build_features(build) }}
 
 # Rewrite the signature vectors one AWS-LC build signs, `ordinary` or `fips`: the boundary's P-256
-# signature and a compact JWS of every licensing document type. ECDSA signatures are randomized, so
+# signature and the ML-DSA-65 licensing documents. AWS-LC uses randomized signatures in both cases, so
 # every run writes new vectors. When a signed document's shape changes, rewrite and commit both
 # builds' vectors together; `just test-signature-vectors` on either build then verifies both.
 signature-vectors build:
@@ -2453,9 +2469,22 @@ test-crypto-scenarios *args: build-deps build-plexus-format build-test-cli build
 test-interconnect *args:
     cargo test --package nervix-interconnect --lib -- {{ args }}
 
+# Exercise cluster peer admission and credential rotation on the selected AWS-LC build.
+test-interconnect-scenarios build="ordinary" *args: build-deps build-plexus-format build-test-cli build-deadlock-report
+    #!/usr/bin/env bash
+    set -euo pipefail
+    export ORT_DYLIB_PATH="$(bash scripts/download_onnxruntime.sh --print-path)"
+    cargo test --package nervix-scenarios --test scenarios {{ server_build_features(build) }} -- \
+        --input {{ quote(justfile_directory() / "tests/features/cluster/internal_tls.feature") }} \
+        --concurrency 2 --retry 0 {{ quote(args) }}
+
 # Run the interconnect's API examples, optionally matching one API.
 test-interconnect-docs filter="":
     cargo test --package nervix-interconnect --doc {{ quote(filter) }}
+
+# Exercise the fixed FIPS interconnect profile with OpenSSL 3.5 as each TLS peer.
+test-interconnect-openssl:
+    cargo test --package nervix-interconnect --features nervix-crypto/fips --lib -- --ignored tests::fips_tls::
 
 # Run the resolver's unit tests and its focused protocol tests, which ask local DNS authorities the
 # tests start themselves.
@@ -2994,7 +3023,9 @@ test-relay-channel-mutants *args:
         'replace Channel<T, K>::finish_retirements with \(\)$'
         'replace != with == in Snapshot<T, K>::check$'
     )
-    arguments=(--package nervix-relay-channel --timeout 10)
+    # The ordinary tests never compile the cfg(kani) proof modules, so no test can catch a mutant
+    # of them; `just test-kani` owns their evidence.
+    arguments=(--package nervix-relay-channel --timeout 10 --exclude 'kani_proofs.rs')
     for selector in "${selectors[@]}"; do arguments+=(--re "$selector"); done
     listed=$(cargo mutants "${arguments[@]}" --list)
     for selector in "${selectors[@]}"; do
@@ -4808,6 +4839,11 @@ audit:
 complexity-path path: typed-ratchet-source-build install-cargo-crap
     {{ quote(cargo_target_dir / "typed-ratchet/source/debug/nervix-ratchet") }} crap run -- --path {{ quote(path) }} --no-default-excludes --format json --sort file
 
+# Sample voluntary context switches per idle Nervix server process on Linux.
+[positional-arguments]
+measure-idle-wakeups seconds +pids:
+    python3 scripts/measure_idle_wakeups.py "$@"
+
 # Count the architecture debt and fail when a count is above its baseline in debt-baseline.json.
 ratchet *args: typed-ratchet-build typed-ratchet-source-build install-cargo-crap
     #!/usr/bin/env bash
@@ -5049,7 +5085,7 @@ coverage-typed-ratchet-python: typed-ratchet-source-build install-cargo-crap tes
 validate jobs=default_jobs: (run-with-jobs "validate-targets" jobs)
 
 [private]
-validate-targets: fmt lint-targets validate-skill validate-client-suites validate-plexus-docs validate-connector-capabilities validate-connector-matrix validate-clock-boundaries validate-typed-errors validate-primitive-boundary validate-execution-mode-dependencies validate-execution-mode-conflicts validate-dns-dependencies ratchet validate-deloxide-applicability test-go-ci-tool validate-fips-module
+validate-targets: fmt lint-targets validate-skill validate-client-suites validate-plexus-docs validate-connector-capabilities validate-connector-matrix validate-clock-boundaries validate-typed-errors validate-primitive-boundary validate-execution-mode-dependencies validate-execution-mode-conflicts validate-dns-dependencies ratchet validate-deloxide-applicability test-go-ci-tool validate-fips-module validate-kani
 
 # Check each connector as a consumer root. Cargo tree limits feature unification to that root;
 # the full workspace build alone can hide a missing resolver feature in a leaf connector.
@@ -5177,7 +5213,7 @@ validate-ci-shard-1: validate-ci-shard-1-checks
 validate-ci-shard-2: validate-ci-shard-2-checks ratchet validate-deloxide-applicability
 
 [private, parallel]
-validate-ci-shard-1-checks: fmt-check validate-ci-shard-1-lints validate-skill validate-client-suites validate-plexus-docs validate-connector-capabilities validate-connector-matrix validate-clock-boundaries validate-typed-errors validate-primitive-boundary validate-execution-mode-dependencies validate-execution-mode-conflicts validate-dns-dependencies test-go-ci-tool validate-fips-module
+validate-ci-shard-1-checks: fmt-check validate-ci-shard-1-lints validate-skill validate-client-suites validate-plexus-docs validate-connector-capabilities validate-connector-matrix validate-clock-boundaries validate-typed-errors validate-primitive-boundary validate-execution-mode-dependencies validate-execution-mode-conflicts validate-dns-dependencies test-go-ci-tool validate-fips-module validate-kani
 
 [private, parallel]
 validate-ci-shard-2-checks: validate-ci-shard-2-lints typed-ratchet-build typed-ratchet-source-build install-cargo-crap
@@ -6309,20 +6345,57 @@ docker-build-diagnostic selection="deloxide-order" llvm_version="23" tag="nervix
         {{ quote(tag) }} {{ quote(platform) }} {{ quote(push) }} {{ quote(cache_from) }} {{ quote(cache_to) }} \
         {{ quote(selection) }}
 
+# Build the FIPS candidate image of the CPU runtime for amd64 or arm64: the server, each of its
+# CPU-dispatch payloads and the CLI built on AWS-LC's FIPS module, which the builder inspects before
+# the image exists, with the record of how the module was built. It is labelled with its module and
+# as a candidate until release qualification; see docs/src/cryptography.md.
+docker-build-fips llvm_version="23" tag="nervix:fips" platform="linux/amd64" push="false" cache_from="" cache_to="":
+    just docker-build-linux cpu-fips {{ quote(llvm_version) }} \
+        {{ quote(tag) }} {{ quote(platform) }} {{ quote(push) }} {{ quote(cache_from) }} {{ quote(cache_to) }} "" "" "" fips
+
+# Build the FIPS candidate image of the CUDA runtime, for linux/amd64, as docker-build-fips does the
+# CPU one.
+docker-build-cuda-fips llvm_version="23" tag="nervix:cuda-fips" platform="linux/amd64" push="false" cache_from="" cache_to="":
+    just docker-build-linux cuda-fips {{ quote(llvm_version) }} \
+        {{ quote(tag) }} {{ quote(platform) }} {{ quote(push) }} {{ quote(cache_from) }} {{ quote(cache_to) }} "" "" "" fips
+
+# Refuse a built image whose executables link an AWS-LC module other than their build's, a second
+# module or another cryptography library: `fips` for a FIPS image, `ordinary` for any other.
+fips-image-inspect image build="fips" platform="linux/amd64" nm="llvm-nm-23" readelf="llvm-readelf-23":
+    python3 -m scripts.fips_module inspect --build {{ quote(build) }} --image {{ quote(image) }} \
+        --platform {{ quote(platform) }} --nm {{ quote(nm) }} --readelf {{ quote(readelf) }}
+
+# Record a built FIPS image's evidence for `just fips-module-release`: its digest, revision, platform,
+# operating system, module build and, for every executable that links the module, the version
+# symbol and what the executable reports when it runs in the image.
+fips-image-evidence image target output nm="llvm-nm-23" readelf="llvm-readelf-23":
+    python3 -m scripts.fips_module evidence --image {{ quote(image) }} --target {{ quote(target) }} \
+        --output {{ quote(output) }} --nm {{ quote(nm) }} --readelf {{ quote(readelf) }}
+
+# Write an image's software bill of materials as SPDX JSON, with the pinned syft release: its Amazon
+# Linux packages and the Rust crates `cargo auditable` records in each executable.
+fips-image-sbom image output:
+    docker run --rm -v /var/run/docker.sock:/var/run/docker.sock \
+        "anchore/syft:v1.57.2@sha256:e97e20b6e6d1699c60296b66ab337941724f9bd06ac279d893eda89601fc4b2a" \
+        "docker:{{ image }}" -o spdx-json > {{ quote(output) }}
+
 # Build one target of Dockerfile.al2023. A local build (NERVIX_LOCAL_BUILD) compiles what a local
 # chaos recipe packages: the local-artifacts target exports its files to `output`, and the
-# chaos-client target packages a debug wheel.
+# chaos-client target packages a debug wheel. The FIPS targets, cpu-fips and cuda-fips, build their
+# executables on AWS-LC's FIPS module (crypto_module `fips`), and their labels name the module and
+# mark them candidates until release qualification.
 [private]
-docker-build-linux image_target llvm_version tag platform push cache_from cache_to diagnostic_selection local_build="" output="":
+docker-build-linux image_target llvm_version tag platform push cache_from cache_to diagnostic_selection local_build="" output="" crypto_module="":
     #!/usr/bin/env bash
     set -euo pipefail
-    case {{ quote(image_target) }}:{{ quote(diagnostic_selection) }}:{{ quote(local_build) }} in
-        cpu:: | cuda:: | chaos-client:: | diagnostic:deloxide: | diagnostic:deloxide-order: | diagnostic:deloxide-stress:) ;;
-        chaos-client::chaos-client) ;;
-        local-artifacts::debug | local-artifacts::release) ;;
-        local-artifacts::deloxide | local-artifacts::deloxide-order | local-artifacts::deloxide-stress) ;;
+    case {{ quote(image_target) }}:{{ quote(diagnostic_selection) }}:{{ quote(local_build) }}:{{ quote(crypto_module) }} in
+        cpu::: | cuda::: | chaos-client::: | diagnostic:deloxide:: | diagnostic:deloxide-order:: | diagnostic:deloxide-stress::) ;;
+        cpu-fips:::fips | cuda-fips:::fips) ;;
+        chaos-client::chaos-client:) ;;
+        local-artifacts::debug: | local-artifacts::release:) ;;
+        local-artifacts::deloxide: | local-artifacts::deloxide-order: | local-artifacts::deloxide-stress:) ;;
         *)
-            echo "the {{ image_target }} image cannot be built with diagnostic selection '{{ diagnostic_selection }}' and local build '{{ local_build }}'" >&2
+            echo "the {{ image_target }} image cannot be built with diagnostic selection '{{ diagnostic_selection }}', local build '{{ local_build }}' and crypto module '{{ crypto_module }}'" >&2
             exit 1
             ;;
     esac
@@ -6344,7 +6417,7 @@ docker-build-linux image_target llvm_version tag platform push cache_from cache_
     if [[ "${normalized_platform}" == "linux/aarch64" ]]; then
         normalized_platform="linux/arm64"
     fi
-    if [[ {{ quote(image_target) }} == "cuda" && "${normalized_platform}" != "linux/amd64" ]]; then
+    if [[ {{ quote(image_target) }} == cuda* && "${normalized_platform}" != "linux/amd64" ]]; then
         echo "CUDA images require linux/amd64; ONNX Runtime publishes no GPU archive for ${normalized_platform}" >&2
         exit 1
     fi
@@ -6367,6 +6440,12 @@ docker-build-linux image_target llvm_version tag platform push cache_from cache_
     if [[ -n {{ quote(cache_to) }} ]]; then
         cache_flags+=(--cache-to={{ quote(cache_to) }})
     fi
+    label_flags=(--label "org.opencontainers.image.revision=${revision}")
+    if [[ {{ quote(crypto_module) }} == "fips" ]]; then
+        # The module the manifest pins, as the image's evidence and the release check name it.
+        module="$(python3 -c 'import tomllib; module = tomllib.load(open("tests/fips-module.toml", "rb"))["module"]; print(module["crate"], module["crate_version"])')"
+        label_flags+=(--label "io.nervix.crypto.module=${module}" --label "io.nervix.fips.qualification=candidate")
+    fi
     # The remote compiler cache is optional: without its settings the builder keeps its cache in its
     # local store alone.
     docker buildx build \
@@ -6374,7 +6453,7 @@ docker-build-linux image_target llvm_version tag platform push cache_from cache_
         --target {{ quote(image_target) }} \
         --progress=plain \
         --platform "${normalized_platform}" \
-        --build-arg "KACHE_VERSION=${KACHE_VERSION:-2.0.0}" \
+        --build-arg "KACHE_VERSION=${KACHE_VERSION:-2.5.1}" \
         --build-arg RUST_VERSION={{ rust_toolchain_version }} \
         --build-arg LLVM_VERSION={{ quote(llvm_version) }} \
         --build-arg "KACHE_S3_BUCKET=${KACHE_S3_BUCKET:-}" \
@@ -6384,8 +6463,9 @@ docker-build-linux image_target llvm_version tag platform push cache_from cache_
         --build-arg "KACHE_S3_SECRET_KEY=${KACHE_S3_SECRET_KEY:-}" \
         --build-arg NERVIX_DIAGNOSTIC_SELECTION={{ quote(diagnostic_selection) }} \
         --build-arg NERVIX_LOCAL_BUILD={{ quote(local_build) }} \
+        --build-arg NERVIX_CRYPTO_MODULE={{ quote(crypto_module) }} \
         --build-arg "NERVIX_SOURCE_REVISION=${revision}" \
-        --label "org.opencontainers.image.revision=${revision}" \
+        "${label_flags[@]}" \
         "${cache_flags[@]}" \
         "${output_flags[@]}" \
         .

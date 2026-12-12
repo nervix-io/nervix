@@ -71,9 +71,9 @@ from top to bottom, so a route can treat one class of error differently from the
 
 `INHERIT ALL EXCEPT status` inherits everything but the one field `priced_order` does not
 declare. Error routes preserve the branch in which the failure executed — this junction is
-unparametrized, so `order_errors` is unparametrized too. The node-level `ON GENERAL ERROR` policy exists
-only on ingestors and emitters
-([Runtime Node Error Policies](plexus-overview.md#runtime-node-error-policies)).
+unparametrized, so `order_errors` is unparametrized too. A failure before any route, such as one in
+a junction's `FILTER WHERE`, goes to the arms the junction writes before its first `TO`
+([Runtime Node Error Arms](plexus-overview.md#runtime-node-error-arms)).
 
 ## Trigger A Failure
 

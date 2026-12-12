@@ -1914,7 +1914,7 @@ struct MembershipJudgments {
     refused: RefusedRuns,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct StateMachineData {
     cluster_identity: Option<Arc<ClusterIdentityRecord>>,
     licensing: Option<Arc<LicensingRecord>>,
@@ -1943,7 +1943,43 @@ struct StateMachineData {
     command_executions: command_execution::CommandExecutionRecords,
 }
 
+#[cfg(test)]
+impl Default for StateMachineData {
+    fn default() -> Self {
+        Self::empty(Arc::default())
+    }
+}
+
 impl StateMachineData {
+    fn empty(licensing_environment: Arc<LicensingEnvironment>) -> Self {
+        Self {
+            cluster_identity: None,
+            licensing: None,
+            licensing_environment,
+            licensing_verification: None,
+            parameters: None,
+            password_work: None,
+            last_applied_log_id: None,
+            last_membership: Arc::default(),
+            runtime_revision: 0,
+            schedule: ScheduleRecords::default(),
+            domains: Records::default(),
+            domain_clock_authorities: Records::default(),
+            users: Records::default(),
+            resources: ResourceRecords::default(),
+            cordoned_node_ids: Records::default(),
+            node_admission_fences: Records::default(),
+            node_records: Records::default(),
+            node_losses: Records::default(),
+            domain_mutations: Records::default(),
+            domain_restore_installations: Records::default(),
+            transactions: Records::default(),
+            transaction_commit_plans: transaction_plan::TransactionCommitPlanRecords::default(),
+            transaction_reports: TransactionReportRecords::default(),
+            command_executions: command_execution::CommandExecutionRecords::default(),
+        }
+    }
+
     fn raise_password_work(&mut self, cost: nervix_models::PasswordCost) {
         if self
             .password_work
@@ -5325,15 +5361,19 @@ impl Administrator {
                         let operation = format!("update address of '{node_id}' to {endpoint}");
                         self.inner.events.report(format!("raft {operation}"));
                         let proposed_under = self.inner.leader_tenure();
-                        let update = timeout(
-                            *self.inner.operations.membership_mutation_timeout.value(),
-                            self.inner.raft.change_membership(
-                                ChangeMembers::SetNodes(BTreeMap::from([(
-                                    node_id,
-                                    BasicNode::new(endpoint.to_string()),
-                                )])),
-                                true,
-                            ),
+                        let update = nervix_primitives::declare_timer!(
+                            deadline,
+                            "Bounds the wait by the operation's deadline",
+                            timeout(
+                                *self.inner.operations.membership_mutation_timeout.value(),
+                                self.inner.raft.change_membership(
+                                    ChangeMembers::SetNodes(BTreeMap::from([(
+                                        node_id,
+                                        BasicNode::new(endpoint.to_string()),
+                                    )])),
+                                    true,
+                                ),
+                            )
                         )
                         .await;
                         let result = match update {
@@ -5357,13 +5397,17 @@ impl Administrator {
                         };
                         self.inner.events.report(format!("raft {operation}"));
                         let proposed_under = self.inner.leader_tenure();
-                        let admission = timeout(
-                            *self.inner.operations.membership_mutation_timeout.value(),
-                            membership_admission::catch_up_learner(
-                                &self.inner.raft,
-                                node_id,
-                                endpoint.to_string(),
-                            ),
+                        let admission = nervix_primitives::declare_timer!(
+                            deadline,
+                            "Bounds the wait by the operation's deadline",
+                            timeout(
+                                *self.inner.operations.membership_mutation_timeout.value(),
+                                membership_admission::catch_up_learner(
+                                    &self.inner.raft,
+                                    node_id,
+                                    endpoint.to_string(),
+                                ),
+                            )
                         )
                         .await;
                         let result = match admission {
@@ -5385,11 +5429,15 @@ impl Administrator {
                         }
                         let operation = format!("promote voters {voters:?}");
                         let proposed_under = self.inner.leader_tenure();
-                        let membership = timeout(
-                            *self.inner.operations.membership_mutation_timeout.value(),
-                            self.inner
-                                .membership_interruption
-                                .change(&self.inner.raft, voters.clone()),
+                        let membership = nervix_primitives::declare_timer!(
+                            deadline,
+                            "Bounds the wait by the operation's deadline",
+                            timeout(
+                                *self.inner.operations.membership_mutation_timeout.value(),
+                                self.inner
+                                    .membership_interruption
+                                    .change(&self.inner.raft, voters.clone()),
+                            )
                         )
                         .await;
                         let result = match membership {
@@ -5453,9 +5501,13 @@ impl Administrator {
                 }
             }
         };
-        match timeout(
-            *self.inner.operations.membership_mutation_timeout.value(),
-            completion,
+        match nervix_primitives::declare_timer!(
+            deadline,
+            "Bounds the wait by the operation's deadline",
+            timeout(
+                *self.inner.operations.membership_mutation_timeout.value(),
+                completion,
+            )
         )
         .await
         {
@@ -5607,11 +5659,15 @@ impl Administrator {
 
         let operation = format!("remove node '{node_id}'");
         let proposed_under = self.inner.leader_tenure();
-        let membership = timeout(
-            *self.inner.operations.membership_mutation_timeout.value(),
-            self.inner
-                .raft
-                .change_membership(desired_voters.clone(), false),
+        let membership = nervix_primitives::declare_timer!(
+            deadline,
+            "Bounds the wait by the operation's deadline",
+            timeout(
+                *self.inner.operations.membership_mutation_timeout.value(),
+                self.inner
+                    .raft
+                    .change_membership(desired_voters.clone(), false),
+            )
         )
         .await;
         let result = match membership {
@@ -5695,16 +5751,16 @@ impl ConsensusState {
         let cap = self.raft_retention.retained_log_cap_bytes;
         if self.store.retained_log_bytes() > cap {
             let deadline = self.raft_retention.retention_admission_timeout;
-            let reclaimed = timeout(deadline, async {
+            let reclaimed = nervix_primitives::expect_lint!(nervix::undeclared_timer, "A mutation re-reads the retained log size until it is under the cap. https://app.clickup.com/t/86bd9grvy", timeout(deadline, async {
                 loop {
                     nervix_primitives::task::consume_budget().await;
-                    nervix_primitives::time::sleep(self.raft_retention.retention_admission_poll)
+                    nervix_primitives::expect_lint!(nervix::undeclared_timer, "A mutation re-reads the retained log size until it is under the cap. https://app.clickup.com/t/86bd9grvy", nervix_primitives::time::sleep(self.raft_retention.retention_admission_poll))
                         .await;
                     if self.store.retained_log_bytes() <= cap {
                         return;
                     }
                 }
-            })
+            }))
             .await;
             if reclaimed.is_err() {
                 return Err(Report::new(ConsensusError::LogRetentionSaturated {
@@ -11320,9 +11376,9 @@ mod tests {
     /// instance.
     fn mqtt_domain(raw: &str, topic: &str) -> ScheduledDomain {
         use nervix_models::{
-            CreateIngestor, GeneralErrorPolicy, IngestQuiesceMode, IngestorEntity,
-            IngestorInstances, Model, MqttIngestMode, MqttIngestor, MqttQos, MqttSession,
-            MqttTopicFilter, MqttTopicIngestor, NodeSchedule, ProcessorOutputs, SchemaFingerprint,
+            CreateIngestor, IngestQuiesceMode, IngestorEntity, IngestorInstances, Model,
+            MqttIngestMode, MqttIngestor, MqttQos, MqttSession, MqttTopicFilter, MqttTopicIngestor,
+            NodeSchedule, ProcessorOutputs, SchemaFingerprint,
         };
         let input = MqttTopicIngestor {
             client: "broker".try_into().assured("a valid client name"),
@@ -11343,7 +11399,7 @@ mod tests {
                 codec: "codec".try_into().assured("a valid codec name"),
             }),
             timestamp_source: None,
-            general_error_policy: GeneralErrorPolicy::Log,
+            error_arms: nervix_models::ErrorArms::NONE,
             filter_where: None,
         });
         let mut node = NodeSchedule::new(ingestor, SchemaFingerprint::from_digest([1; 32]));

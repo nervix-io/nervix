@@ -230,7 +230,7 @@ module RubySuite
              'RETRY POLICY BACKOFF 100ms MAX 1s ON QUIESCE SUSPEND'
       completed("CREATE CLIENT PRODUCER INGESTOR #{ingestor} #{body % '60s'} TIMESTAMP NOW " \
                 'TO watched_rows INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant ' \
-                'FLUSH IMMEDIATE ON GENERAL ERROR LOG;')
+                'FLUSH IMMEDIATE;')
       writing = producer(session, ingestor)
       completed("ALTER CLIENT PRODUCER INGESTOR #{ingestor} SET #{body % '30s'};")
       RubySuite.wait_until('the contract alteration did not require reopening') do
@@ -316,7 +316,7 @@ module RubySuite
              'RETRY POLICY BACKOFF 100ms MAX 1s ON QUIESCE SUSPEND'
       completed("CREATE CLIENT PRODUCER INGESTOR #{ingestor} #{body % '60s'} TIMESTAMP NOW " \
                 'TO typed_rows INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant ' \
-                'FLUSH IMMEDIATE ON GENERAL ERROR LOG;')
+                'FLUSH IMMEDIATE;')
       reading = consumer
       writing = producer(session, ingestor)
       submission = writing.submit(build(writing.schema, 151), cancel: RubySuite.deadline)

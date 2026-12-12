@@ -22,8 +22,7 @@ Feature: Redis trust in the host's certificates
       };
       CREATE HTTP REQUEST INGESTOR poller FROM api METHOD 'GET' EVERY 1s
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING polled_codec
-        TO polled INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        TO polled INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE REDIS CLIENT secure POOL SIZE MIN 0 MAX 1 CONFIG {
         'addr' = '{{redis_tls_addr}}',
         'max_message_size' = '1048576',
@@ -32,16 +31,15 @@ Feature: Redis trust in the host's certificates
       CREATE REDIS PUBSUB EMITTER published FROM polled
         TO secure CHANNEL 'trust_{{test_id}}'
         MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 1s ENCODE USING polled_codec
-        INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        INHERIT ALL FLUSH IMMEDIATE;
       CREATE REDIS PUBSUB INGESTOR subscribed
         FROM secure CHANNEL 'trust_{{test_id}}' MODE NO ACK
         ON QUIESCE DROP DECODE USING polled_codec
-        TO delivered INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        TO delivered INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP REQUEST EMITTER observed FROM delivered
         TO api METHOD 'POST' PATH '/events'
           MODE ACK RETRY POLICY BACKOFF 250ms MAX 1s ENCODE USING polled_codec
-        INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        INHERIT ALL FLUSH IMMEDIATE;
       START;
       """
     Then Redis channel "trust_{{test_id}}" eventually has 1 subscribers

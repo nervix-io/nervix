@@ -128,9 +128,12 @@ impl GiveUpClock {
     pub(super) async fn until_run_out(deadline: Option<PhysicalDeadline>) {
         match deadline {
             Some(deadline) => {
-                PhysicalDeadlineCapability::operational()
-                    .wait_until(deadline)
-                    .await;
+                nervix_primitives::declare_timer!(
+                    deadline,
+                    "Ends the batch collection period at its recorded deadline",
+                    PhysicalDeadlineCapability::operational().wait_until(deadline)
+                )
+                .await;
             }
             None => std::future::pending::<()>().await,
         }

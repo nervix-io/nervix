@@ -2585,8 +2585,9 @@ profile is exact.
    must acknowledge every record and the emitter return to `status: OK`.
 5. **A force flush.** Six records reach the buffered path. Once the nodes' metrics count them
    received, the output must still be empty. `ALTER KAFKA TOPIC INGESTOR chaos_life_flush_ingestor
-   SET GENERAL ERROR IGNORE` then holds the ingestor and force-flushes its buffer, and the records
-   must arrive within 60 seconds. A second alteration finds the pipeline idle.
+   ADD ON ANY ERROR DROP`, a change of the ingestor's own error arms, then holds the ingestor and
+   force-flushes its buffer, and the records must arrive within 60 seconds. A second alteration,
+   `DROP ON ERROR`, finds the pipeline idle.
 6. **A full pool.** Four pooled records reach both tables. The run then locks both tables in one
    transaction and produces eight more. One emitter's insert must wait for its table lock while it
    holds the pool's one connection, and the other emitter must report `status: WAITING` with
@@ -3229,8 +3230,8 @@ stays strict.
 
 **The graph.** `fixtures/correlator-comparison.plexus` runs in its own domain, `chaos_correlate`.
 Two Kafka ingestors of orders, one that acknowledges, in `MODE ACK PARALLEL MAX 64`, and one in
-`MODE NO ACK`, and a Kafka ingestor of payments in `MODE NO ACK` each read their own topic,
-parametrized by the record's branch name. The
+`MODE NO ACK`, and a Kafka ingestor of payments in `MODE NO ACK` each read their own topic.
+The fixture uses the record's `branch_name` field as its branch key. The
 correlator `chaos_correlate_settle` pairs an order with a payment of its branch when
 `left.order_id = right.order_id AND right.amount / right.units > 0`, `MATCH EARLIEST`, with a `MAX
 TIME` of 30 minutes that no record reaches. It writes each pair as one record whose `event_id` names

@@ -20,8 +20,7 @@ Feature: Web console visual window processor and correlator creation
       CREATE HTTP ENDPOINT INGESTOR visual_window_ingestor FROM visual_window_endpoint MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING visual_window_codec
         TO visual_window_input INHERIT ALL PARAMETRIZED BY visual_window_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       """
     And the web console is opened on the leader node
     Then selector ".domain-menu [data-domain='{{domain}}'].active" exists
@@ -135,13 +134,11 @@ Feature: Web console visual window processor and correlator creation
       CREATE HTTP ENDPOINT INGESTOR visual_orders_ingestor FROM visual_orders_endpoint MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING visual_order_codec
         TO visual_orders INHERIT ALL PARAMETRIZED BY visual_correlate_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE HTTP ENDPOINT INGESTOR visual_payments_ingestor FROM visual_payments_endpoint MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING visual_payment_codec
         TO visual_payments INHERIT ALL PARAMETRIZED BY visual_correlate_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       """
     And the web console is opened on the leader node
     Then selector ".domain-menu [data-domain='{{domain}}'].active" exists

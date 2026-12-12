@@ -56,6 +56,10 @@ impl<A: MergeableAggregate> TwoStacks<A> {
         }
     }
 
+    pub(super) fn private_heap_bytes(&self) -> u64 {
+        super::super::state_memory::slots::<A>(self.front.capacity())
+    }
+
     /// Extend the window with the aggregate of rows admitted after every retained row.
     pub(super) fn admit(&mut self, newer: A) {
         self.back = A::merge(self.back, newer);

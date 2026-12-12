@@ -481,7 +481,13 @@ where
             .in_flight
             .front_mut()
             .verified("each caller checks the window is nonempty before waiting for the oldest");
-        let Ok(answer) = timeout_at(deadline, &mut oldest.answer).await else {
+        let Ok(answer) = nervix_primitives::declare_timer!(
+            deadline,
+            "Bounds the wait by the operation's deadline",
+            timeout_at(deadline, &mut oldest.answer)
+        )
+        .await
+        else {
             return None;
         };
         let oldest = self

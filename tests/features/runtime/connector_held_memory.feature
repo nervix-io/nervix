@@ -17,7 +17,7 @@ Feature: Connector buffers contribute to the node's held memory
       };
       CREATE SYSLOG LISTENER INGESTOR intake
         FROM syslog_listener MODE NO ACK ON QUIESCE SUSPEND DECODE USING syslog_codec
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION received TO events;
       START;
       """
@@ -71,7 +71,7 @@ Feature: Connector buffers contribute to the node's held memory
       };
       CREATE HTTP REQUEST INGESTOR intake FROM api METHOD 'GET' MAX BODY SIZE 1KiB EVERY 1s
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING event_codec
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION received TO events;
       START;
       """
@@ -112,14 +112,14 @@ Feature: Connector buffers contribute to the node's held memory
       CREATE CLIENT PRODUCER INGESTOR input
         FROM SCHEMA event MODE ACK SEQUENTIAL ACK TIMEOUT 1m
         RETRY POLICY BACKOFF 100ms MAX 1s ON QUIESCE SUSPEND TIMESTAMP NOW
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE OTEL CLIENT otel_main CONFIG {
         'endpoint' = '{{otlp_receiver.collector}}', 'protocol' = 'http/protobuf', 'timeout_ms' = 60000
       };
       CREATE OTEL LOGS EMITTER output FROM events TO otel_main
         MODE ACK RETRY POLICY BACKOFF 250ms MAX 1s VALUES {'time' = now(), 'body' = input.body}
         RESOURCE {'service.name' = 'nervix-cucumber'} SCOPE 'memory' VERSION '1.0'
-        BATCH MAX MESSAGES 1 MAX SIZE 1MiB FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        BATCH MAX MESSAGES 1 MAX SIZE 1MiB FLUSH IMMEDIATE;
       START;
       RELOCATE EMITTER output ONTO NODE node-1 IGNORE PREFERENCES;
       """
@@ -164,7 +164,7 @@ Feature: Connector buffers contribute to the node's held memory
       };
       CREATE PROMETHEUS QUERY INGESTOR intake FROM prometheus QUERY 'up' EVERY 1s
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING sample_codec
-        TO samples INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO samples INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION received TO samples;
       START;
       """
@@ -203,7 +203,7 @@ Feature: Connector buffers contribute to the node's held memory
       <client>
       CREATE <kind> INGESTOR intake FROM broker <locator> MODE NO ACK
         ON QUIESCE DROP DECODE USING event_codec
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION received TO events;
       START;
       """
@@ -253,7 +253,7 @@ Feature: Connector buffers contribute to the node's held memory
       CREATE REDIS CLIENT broker POOL SIZE MIN 1 MAX 1 CONFIG {'addr' = '{{redis_addr}}', 'max_message_size' = '4096', 'idle_timeout_ms' = '60000'};
       CREATE REDIS PUBSUB INGESTOR intake FROM broker CHANNEL 'held_{{test_id}}' MODE NO ACK
         ON QUIESCE DROP DECODE USING event_codec
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION received TO events;
       START;
       """

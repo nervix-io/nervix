@@ -167,43 +167,45 @@ obligations = [
   "Use none of ptrace, gdb, strace, ftrace, systemtap or userspace live patching in the operational environment: the security policy (section 6.2) says their use means the module runs in a non-validated operational environment.",
 ]
 
-# The images a claim is for, as the repository builds them today: on Amazon Linux 2023. No build
-# enables the FIPS module yet (FIPS Release 04).
+# The images a claim is for: the FIPS stages of Dockerfile.al2023 on Amazon Linux 2023, whose
+# server, every CPU-dispatch payload of it and CLI link the module above and no other. `just
+# docker-build-fips` and `just docker-build-cuda-fips` build them, labelled as candidates, and `just
+# fips-image-evidence` records the evidence of each built image that the release check reads.
 [[target]]
 accelerator = "none"
-description = "Nervix CPU image for linux/amd64"
+description = "Nervix FIPS CPU image for linux/amd64"
 dockerfile = "Dockerfile.al2023"
-fips_build = false
+fips_build = true
 id = "cpu-linux-amd64"
 os = "Amazon Linux 2023"
 os_id = "amzn"
 os_version_id = "2023"
 platform = "linux/amd64"
-stage = "cpu"
+stage = "cpu-fips"
 
 [[target]]
 accelerator = "none"
-description = "Nervix CPU image for linux/arm64"
+description = "Nervix FIPS CPU image for linux/arm64"
 dockerfile = "Dockerfile.al2023"
-fips_build = false
+fips_build = true
 id = "cpu-linux-arm64"
 os = "Amazon Linux 2023"
 os_id = "amzn"
 os_version_id = "2023"
 platform = "linux/arm64"
-stage = "cpu"
+stage = "cpu-fips"
 
 [[target]]
 accelerator = "cuda"
-description = "Nervix CUDA image for linux/amd64, on the host's NVIDIA driver"
+description = "Nervix FIPS CUDA image for linux/amd64, on the host's NVIDIA driver"
 dockerfile = "Dockerfile.al2023"
-fips_build = false
+fips_build = true
 id = "cuda-linux-amd64"
 os = "Amazon Linux 2023"
 os_id = "amzn"
 os_version_id = "2023"
 platform = "linux/amd64"
-stage = "cuda"
+stage = "cuda-fips"
 
 # Written confirmations from AWS or atsec that an Amazon Linux 2023 container on a host running
 # another operating system counts as Amazon Linux 2023 (Decision 3 on FIPS Release 03). None is

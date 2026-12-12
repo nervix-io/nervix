@@ -16,7 +16,7 @@ It is responsible for:
 - receiving records from ingestors
 - decoding payloads through codecs
 - evaluating structured filters, construction expressions, and side-effect invocations
-- grouping records into isolated execution branches
+- computing branch keys at entry and carrying each key through its part of the graph
 - batching rows into Arrow record batches at node boundaries
 - moving Arrow batches across processors and relays
 - materializing selected state
@@ -31,6 +31,11 @@ remain volatile here.
 
 [Errors And Diagnostics](./errors-and-diagnostics.md) defines how branch-local failures,
 materialized-state outcomes, message errors, and recovery classes reach their reporting boundary.
+
+An entry route applies the compiled parametrization once to select a key and partition.
+The relay unit for that partition delivers batches with their key, and processors use that key's
+state. An unparametrized route carries records without a branch key. See
+[Parametrization](./parametrization.md) for the lifecycle and scope of a branch.
 
 Decoded messages are processed in memory as Apache Arrow batches, including batches with one row.
 That gives the runtime a columnar format suitable for vectorized processing and batch transfer.

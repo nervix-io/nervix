@@ -121,8 +121,7 @@ mod tests {
     fn a_connection_accepts_literal_upgrade_headers_before_its_mode() {
         let statement = "CREATE WEBSOCKETS CONNECTION INGESTOR events FROM socket HEADERS { \
                          'authorization' = 'Bearer token' } MODE NO ACK ON QUIESCE DROP DECODE \
-                         USING codec TO events UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR \
-                         LOG;";
+                         USING codec TO events UNPARAMETRIZED FLUSH IMMEDIATE;";
         assert!(created_model(statement).is_some(), "{statement}");
     }
 
@@ -151,8 +150,7 @@ mod tests {
         ] {
             let statement = format!(
                 "CREATE WEBSOCKETS CONNECTION INGESTOR events FROM socket {headers} MODE NO ACK \
-                 ON QUIESCE DROP DECODE USING codec TO events UNPARAMETRIZED FLUSH IMMEDIATE ON \
-                 GENERAL ERROR LOG;"
+                 ON QUIESCE DROP DECODE USING codec TO events UNPARAMETRIZED FLUSH IMMEDIATE;"
             );
             assert!(refused(&statement), "{statement}");
         }

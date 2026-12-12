@@ -21,8 +21,7 @@ Feature: Explicit list arithmetic over retained window values
         FROM source_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING source_codec
         TO sources INHERIT ALL UNPARAMETRIZED
-          FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+          FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       CREATE WINDOW PROCESSOR collect_samples FROM sources
         WIDTH 3 MESSAGES STEP 3 MESSAGES
         UNPARAMETRIZED

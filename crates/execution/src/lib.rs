@@ -3,7 +3,7 @@
 //!
 //! Layer: engines and infrastructure.
 //!
-//! - **Owns.** CPU admission, the data-path and password semaphores, native blocking dispatch, the
+//! - **Owns.** The data-path, password and control semaphores, native blocking dispatch, the
 //!   connector semaphore, the mechanism for the consensus store's ordered lane, the byte budgets
 //!   that back the allocations that job performs, the cancellation boundary it checks between
 //!   bounded units, and the incremental writer that fails at its budget boundary instead of
@@ -13,9 +13,9 @@
 //!   its graphs hold, with a line for each kind of holder, which holders report to through handles
 //!   they resolve when they are bound. It also declares the caller-driven native
 //!   runtime profile, validating its threads and stacks against the same CPU, semaphore and
-//!   connector capacities before constructing a runtime. Operator code, password hashing and
-//!   connector driver calls run behind semaphores of their own because they can retain a thread
-//!   beyond other work's latency or cancellation budget.
+//!   connector capacities before constructing a runtime. Work that consumes CPU and cannot yield,
+//!   password hashing and connector driver calls run behind semaphores of their own because they
+//!   can retain a thread beyond other work's latency or cancellation budget.
 //! - **Depends on.** The primitive boundary for its atomics, semaphores and clock and for the
 //!   mechanisms that run a job on the runtime's blocking threads or on the selected modeled
 //!   scheduler. Also the byte
@@ -29,9 +29,8 @@
 //! exits, because the memory is still allocated until then.
 //!
 //! A full class is backpressure, never a refusal. A memory charge waits for room in its class, and
-//! a job that finds every worker of its class busy, or every permit of its semaphore held, waits
-//! for one, ahead of any job asking afterwards. A worker class is a semaphore over its workers, not
-//! a queue with places of its own: nothing bounds how many jobs wait. The caller bounds either wait
+//! a job that finds every permit of its semaphore held waits for one, ahead of any job asking
+//! afterwards. Nothing bounds how many jobs wait. The caller bounds either wait
 //! by dropping the future, which gives up its place in line and returns what it holds. Admission
 //! fails only for an operation larger than its whole class, which could never fit, and once the
 //! executor admits no more work.
@@ -41,33 +40,37 @@
 //! owner takes the whole charge an operation needs at once, and a synchronous job, which cannot
 //! wait at all, that outgrows its charge gives everything back and reports the charge it needs: its
 //! owner waits for that charge while holding nothing and runs the job again under it
-//! ([`Executor::run_cpu_growing`]).
+//! ([`Executor::run_growing`]).
 //!
 //! An owner that must keep serving others while its own work waits submits through a handle that
-//! tells it, with [`CapacityWaits`], while that work waits for a worker or for memory room.
+//! tells it, with [`CapacityWaits`], while that work waits for a permit or for memory room.
 //!
-//! Operator code the node cannot bound, such as user-defined functions, JAQ transformations and
-//! inferencer model runs, runs behind the data-path semaphore, one permit for each CPU by default,
-//! and password hashing behind the password semaphore, one permit by default. A job waits for a
-//! permit holding no thread and runs on a blocking thread once granted one.
+//! There are no worker classes and no CPU priorities. Work that can yield runs cooperatively on the
+//! async workers, in bounded units with a yield between them, and submits nothing here. Work that
+//! cannot yield runs in a [`CpuForm`]: inline when its largest input is small, or on a blocking
+//! thread behind a semaphore. Data-plane and interconnect work, operator code the node cannot bound
+//! (user-defined functions, JAQ transformations, inferencer model runs) included, runs behind the
+//! data-path semaphore, one permit for each CPU by default; heavy control-plane work, such as
+//! compiling for a statement, behind the control semaphore, one permit by default; and password
+//! hashing behind the password semaphore, one permit by default. A job waits for a permit holding
+//! no thread and runs on a blocking thread once granted one.
 //!
-//! The admitted CPU jobs, the jobs the CPU semaphores admit and one consensus job use a protected
+//! The jobs the CPU semaphores admit and one consensus job use a protected
 //! native blocking pool sized to their combined capacity. Ordinary file and database jobs and admitted connector calls use
 //! the shared blocking pool. An embedded node supplies this pool itself. This pool is also available to the limited owners in
 //! `crates/primitives/blocking-permissions.toml`. At node startup the derived total sizes both
 //! pools, leaving room for a file read and a state write even when every connector permit is held.
 //!
-//! A worker that finishes a job takes the next waiting job itself, in the order the jobs asked,
-//! retaining one blocking-pool dispatch until no job waits, so a freed worker never waits for an
-//! async wake-up to hand on its place. Submission and the last worker's idle transition share one
-//! bounded fence over the waiting jobs; callbacks and charge release run outside it. A withdrawn
-//! waiting job is removed exactly.
+//! The consensus store's ordered lane has one worker. When it finishes a job it takes the next
+//! waiting job itself, in the order the jobs asked, so the lane never waits for an async wake-up to
+//! hand on its place. Submission and the worker's idle transition share one bounded fence over the
+//! waiting jobs; callbacks and charge release run outside it. A withdrawn waiting job is removed
+//! exactly.
 //!
-//! In the Turmoil test build, the boundary runs a CPU worker on the simulated scheduler and yields
-//! between callbacks, so each bounded synchronous job body is one scheduling step. Storage jobs still use
-//! the blocking pool and are outside the simulated target. The same admission, cancellation and
-//! charge ownership apply in every build mode, and this executor is the only caller of the CPU-job
-//! mechanism.
+//! In the Turmoil test build, the boundary runs an admitted CPU job on the simulated scheduler, so
+//! each bounded synchronous job body is one scheduling step. Storage jobs still use the blocking
+//! pool and are outside the simulated target. The same admission, cancellation and charge ownership
+//! apply in every build mode, and this executor is the only caller of the CPU-job mechanism.
 
 #![cfg_attr(
     nervix_lint,
@@ -81,6 +84,7 @@ mod blocking;
 mod blocking_capacity;
 mod cancellation;
 mod capacity_waits;
+mod cooperative;
 mod cpu_semaphore;
 mod executor;
 mod growing;
@@ -96,12 +100,11 @@ pub use runtime_capacity::{
     RuntimeWorkerThreads,
 };
 pub use settings::{
-    BulkChunkBytes, BulkCpuWorkers, BulkMemory, BulkWindowMemory, CommandsMemory,
-    ControlCpuWorkers, CredentialsMemory, DataCpuWorkers, DataPathPermits, ExecutionOverrides,
-    ExecutionSettings, IntakeMemory, ManagementMemory, PasswordPermits, PermitSettings,
-    RelayDecodedBytes, RelayEncodedBytes, RelayMemory, RelayScratchBytes,
-    ResidentReplicationBatches, RestoreMetadataMemory, StateReadCacheMemory, StateReadMemory,
-    WorkerSettings,
+    BulkChunkBytes, BulkMemory, BulkWindowMemory, CommandsMemory, ControlPermits,
+    CredentialsMemory, DataPathPermits, ExecutionOverrides, ExecutionSettings, IntakeMemory,
+    ManagementMemory, PasswordPermits, PermitSettings, RelayDecodedBytes, RelayEncodedBytes,
+    RelayMemory, RelayScratchBytes, ResidentReplicationBatches, RestoreMetadataMemory,
+    StateReadCacheMemory, StateReadMemory,
 };
 
 pub use crate::{
@@ -111,22 +114,23 @@ pub use crate::{
     blocking_capacity::{BlockingCapacity, ConnectorBlockingPermits},
     cancellation::{Cancellation, Cancelled},
     capacity_waits::CapacityWaits,
+    cooperative::{COOPERATIVE_UNIT_BYTES, COOPERATIVE_UNIT_ITEMS, CooperativeUnits, yield_unit},
     cpu_semaphore::{CpuSemaphore, CpuSemaphoreSnapshot},
     executor::{
-        ADMISSION_TOKEN_BYTES, DeferredBlockingCleanup, ExecutionFailure, Executor,
-        ExecutorSnapshot,
+        ADMISSION_TOKEN_BYTES, CpuForm, DeferredBlockingCleanup, ExecutionFailure, Executor,
+        ExecutorSnapshot, INLINE_JOB_BYTES,
     },
     growing::Attempt,
     held::{HeldBytes, HeldClaim, HeldLine, HeldMemory},
     limits::{
-        CpuClass, CpuPermitCounts, ExecutionConfig, ExecutionConfigError, MemoryBudgets,
-        MemoryClass, OperationLimits, WorkerCounts,
+        CpuPermitCounts, ExecutionConfig, ExecutionConfigError, MemoryBudgets, MemoryClass,
+        OperationLimits,
     },
     memory::{
         AdmissionError, BudgetedBuffer, BufferGrowthError, BufferLimitExceeded, ChargedBytes,
         GrowingCharge, MemoryBudgetSnapshot, Reservation, Shortfall,
     },
-    workers::{ExecutionError, OrderedConsensusIo, WorkerClassSnapshot},
+    workers::{ExecutionError, OrderedConsensusIo, OrderedLaneSnapshot},
 };
 
 // The ordinary tests build executors whose atomics would be Loom's in a Loom build, outside any

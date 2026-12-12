@@ -339,6 +339,9 @@ impl Runtime {
                 nervix_models::DomainStatus::Stopped => {}
             }
 
+            if !desired_passive_only && !matches!(delta, ExecutionDelta::Unchanged) {
+                self.release_unassigned_graph_state(&domain.domain, local_node_id);
+            }
             if let nervix_models::DomainStatus::Running = domain_status {
                 let build = || RuntimeError::build_domain_execution(&domain.domain);
                 self.purge_stale_runtime_state(&domain.domain)

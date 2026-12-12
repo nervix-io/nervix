@@ -49,7 +49,7 @@ async fn start_session_ingestor(
               FROM broker TOPIC 'session_{{{{test_id}}}}' INSTANCES {instances}
               SESSION PERSISTENT QOS 1 MODE NO ACK
               ON QUIESCE SUSPEND DECODE USING item_codec
-              TO output INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+              TO output INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
             START;
             "#
         ),

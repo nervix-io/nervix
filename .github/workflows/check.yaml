@@ -11,7 +11,7 @@ env:
   CARGO_NET_GIT_FETCH_WITH_CLI: "true"
   # scripts/kache_remote.py lets each job's local store hold a quarter of its cache volume, so a
   # runner's disk still sets the store's budget.
-  KACHE_VERSION: "2.0.0"
+  KACHE_VERSION: "2.5.1"
   KACHE_REMOTE_KEY_LISTING: "false"
   # Kache disables free-space recovery in CI unless a decimal-byte floor is explicit: 64 GiB.
   KACHE_AUTO_RECOVER_MIN_FREE_BYTES: "68719476736"
@@ -246,14 +246,14 @@ jobs:
         with:
           label: validate
 
-      # The 32 GB runner cannot hold several server Clippy configurations at once. Keep the same
-      # validation recipes, but compile one recipe and one Cargo build job at a time.
+      # Memory limits this job, not CPUs: each recipe's Cargo already uses every CPU, so a recipe
+      # per CPU adds no speed, and on a run that compiled the server cold it overlapped enough
+      # Clippy compilations to pass the runner's 32 GB. Four recipes run at a time.
       - name: Validate
         run: |
           just toolchains-install
-          just validate-ci 1 "${SHARD}"
+          just validate-ci 4 "${SHARD}"
         env:
-          CARGO_BUILD_JOBS: "1"
           GH_TOKEN: ${{ github.token }}
           SHARD: ${{ matrix.shard }}/${{ strategy.job-total }}
 

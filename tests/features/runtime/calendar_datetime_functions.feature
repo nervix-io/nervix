@@ -52,8 +52,7 @@ Feature: Calendar, time zone and formatted datetime functions
         TO events
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE JUNCTION localize_events
         FROM events
         UNPARAMETRIZED
@@ -167,8 +166,7 @@ Feature: Calendar, time zone and formatted datetime functions
         TO readings
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+          FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       CREATE JUNCTION parse_strict_local_times
         FROM readings
         UNPARAMETRIZED

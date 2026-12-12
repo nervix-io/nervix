@@ -56,7 +56,11 @@ impl ApplicationBound {
         match self {
             Self::ClusterBudget => std::future::pending().await,
             Self::Deadline(deadline) => {
-                let timer = nervix_primitives::time::sleep_until(deadline);
+                let timer = nervix_primitives::declare_timer!(
+                    deadline,
+                    "Bounds the wait by the operation's deadline",
+                    nervix_primitives::time::sleep_until(deadline)
+                );
                 tokio::pin!(timer);
                 std::future::poll_fn(|context| {
                     // The timer rounds up to a millisecond tick. A ready installation must not

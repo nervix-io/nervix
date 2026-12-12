@@ -277,7 +277,7 @@ public final class RecoveryTests {
         try (var session = cluster.connect()) {
             completed(session, "CREATE CLIENT PRODUCER INGESTOR " + ingestor + " " + body.formatted("60s")
                 + " TIMESTAMP NOW TO typed_rows INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant "
-                + "FLUSH IMMEDIATE ON GENERAL ERROR LOG;");
+                + "FLUSH IMMEDIATE;");
             try (var producer = cluster.producer(session, ingestor); var consumer = cluster.consumer(session);
                     var schema = producer.schema(); var batch = build(schema, 1101); var cancel = deadline();
                     var workers = Executors.newSingleThreadExecutor()) {

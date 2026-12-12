@@ -9,7 +9,7 @@ use std::num::NonZeroU64;
 
 use error_stack::{Report, ResultExt as _};
 use meticulous::OptionExt as _;
-use nervix_execution::{CpuClass, MemoryClass};
+use nervix_execution::{CpuForm, CpuSemaphore, MemoryClass};
 use nervix_licensing_protocol::document::DocumentSigner;
 use nervix_models::Timestamp;
 use nervix_primitives::sync::Arc;
@@ -256,7 +256,7 @@ impl ClusterIdentityRecord {
             .get()
             .checked_add(1)
             .ok_or_else(|| Report::new(ClusterIdentityError::GenerationExhausted))?;
-        let private = nervix_crypto::ecdsa::EcdsaP256KeyPair::generate_pkcs8()
+        let private = nervix_crypto::ml_dsa::MlDsa65KeyPair::generate_pkcs8()
             .change_context(ClusterIdentityError::Generate)?;
         let signer = DocumentSigner::from_pkcs8(private.as_ref())
             .change_context(ClusterIdentityError::PrivateKey)?;
@@ -303,8 +303,8 @@ impl Proposer {
             .change_context(ConsensusError::ClusterIdentity)?;
         let expected = basis.clone();
         let pending = executor
-            .run_cpu(
-                CpuClass::Control,
+            .run(
+                CpuForm::Behind(CpuSemaphore::Control),
                 reservation,
                 move |_reservation, cancellation| {
                     cancellation

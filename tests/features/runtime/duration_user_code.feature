@@ -45,8 +45,7 @@ Feature: DURATION values in user code
           END
         PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE WASM PROCESSOR total_waits FROM timed_metrics
         USING RESOURCE wasm_wait_totals VERSION 1
         FILE 'processors/filter_even.wasm'
@@ -55,8 +54,7 @@ Feature: DURATION values in user code
         MAX TABLE ELEMENTS 4096
         PARAMETRIZED BY by_tenant
         TO wait_totals
-        SET value = value, tenant = tenant, wait = wait, total_wait = total_wait
-        ON GLOBAL ERROR LOG;
+        SET value = value, tenant = tenant, wait = wait, total_wait = total_wait;
       CREATE SUBSCRIPTION wait_totals_subscription TO wait_totals;
       START;
       """
@@ -186,7 +184,7 @@ Feature: DURATION values in user code
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING job_codec
         TO jobs INHERIT ALL PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE JUNCTION time_jobs FROM jobs PARAMETRIZED BY by_tenant
         TO job_waits
           SET tenant = input.tenant,

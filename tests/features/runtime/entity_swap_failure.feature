@@ -26,11 +26,11 @@ Feature: A failed entity swap keeps the running domain
       CREATE HTTP ENDPOINT INGESTOR acknowledged FROM ack_endpoint MODE ACK MAX 8 ACK TIMEOUT 2m
         ON QUIESCE REJECT RETRY AFTER 1s DECODE USING readings_codec
         TO readings INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE HTTP ENDPOINT INGESTOR unacknowledged FROM no_ack_endpoint MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING readings_codec
         TO readings_without_receipts INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE WINDOW PROCESSOR reading_window FROM readings, readings_without_receipts
         WIDTH 2 MESSAGES STEP 2 MESSAGES
         PARAMETRIZED BY by_tenant
@@ -59,13 +59,13 @@ Feature: A failed entity swap keeps the running domain
       "tenant":"beta" | "samples":2 | "last_value":101
       """
     # Restart from sealed windows. The first replacement fails before the old task can reopen
-    # them, so the restored task also has to decode the stored windows on the busy bulk worker.
+    # them, so the restored task also has to decode the stored windows in full Bulk memory.
     When the next branch restore of window processor "reading_window" is held
     And the cluster is restarted
     Then within "60s" the branch restore of window processor "reading_window" reaches its hold
-    When bulk execution on node "{{window_owner}}" is saturated
+    When bulk memory on node "{{window_owner}}" keeps only "1" bytes free
     And the held branch restore of window processor "reading_window" is released
-    Then within "60s" a bulk job waits for a place on node "{{window_owner}}"
+    Then within "60s" a charge waits for bulk memory on node "{{window_owner}}"
     When these Plexus commands are executed on the leader node
       """
       CREATE SUBSCRIPTION summaries_after_restart TO summaries;
@@ -86,7 +86,7 @@ Feature: A failed entity swap keeps the running domain
     Then within "60s" the branch restore of window processor "reading_window" reaches its hold
     And node "{{window_owner}}" reaches its runtime installation pause
     When the held branch restore of window processor "reading_window" is released
-    Then within "60s" a bulk job waits for a place on node "{{window_owner}}"
+    Then within "60s" a charge waits for bulk memory on node "{{window_owner}}"
     And the background Plexus execution is discarded
     # Those batches must reach the old processor's receive queue before the local retry fences it.
     Given relay owner fan-out for domain "{{domain}}" is paused before dispatch
@@ -110,7 +110,7 @@ Feature: A failed entity swap keeps the running domain
     When entity swaps in domain "{{domain}}" on node "{{window_owner}}" stop failing
     And runtime installation on node "{{window_owner}}" is released
     Then within "60s" the handover reaches queued input while window processor "reading_window" is restoring
-    When bulk execution is released on every node
+    When bulk memory on every node is released
     Then the entity swap in domain "{{domain}}" on node "{{window_owner}}" reaches its replacement pause
     When the entity swap in domain "{{domain}}" on node "{{window_owner}}" is released from its replacement pause
     Then the background http publish succeeds
@@ -164,8 +164,7 @@ Feature: A failed entity swap keeps the running domain
           INHERIT ALL
           PARAMETRIZED BY by_swap_tenant
           SET tenant = message.tenant
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE KAFKA TOPIC INGESTOR swap_unacked
         FROM swap_kafka TOPIC 'swap_unacked_{{test_id}}'
           OFFSET BY CONSUMER GROUP 'swap_unacked_{{test_id}}' START AT EARLIEST
@@ -175,8 +174,7 @@ Feature: A failed entity swap keeps the running domain
           INHERIT ALL
           PARAMETRIZED BY by_swap_tenant
           SET tenant = message.tenant
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE DEDUPLICATOR swap_dedup FROM swap_events
         DEDUPLICATE ON input.event_id
         MAX TIME 10m
@@ -190,8 +188,7 @@ Feature: A failed entity swap keeps the running domain
           RETRY POLICY BACKOFF 200ms MAX 5s
           ENCODE USING swap_event_codec
         INHERIT ALL
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     When these Plexus commands are executed on the leader node
@@ -380,8 +377,7 @@ Feature: A failed entity swap keeps the running domain
           INHERIT ALL
           PARAMETRIZED BY by_swap_tenant
           SET tenant = message.tenant
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE KAFKA TOPIC INGESTOR swap_unacked
         FROM swap_kafka TOPIC 'swap_unacked_{{test_id}}'
           OFFSET BY CONSUMER GROUP 'swap_unacked_{{test_id}}' START AT EARLIEST
@@ -391,8 +387,7 @@ Feature: A failed entity swap keeps the running domain
           INHERIT ALL
           PARAMETRIZED BY by_swap_tenant
           SET tenant = message.tenant
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE DEDUPLICATOR swap_dedup FROM swap_events
         DEDUPLICATE ON input.event_id
         MAX TIME 10m
@@ -406,8 +401,7 @@ Feature: A failed entity swap keeps the running domain
           RETRY POLICY BACKOFF 200ms MAX 5s
           ENCODE USING swap_event_codec
         INHERIT ALL
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     When these Plexus commands are executed on the leader node

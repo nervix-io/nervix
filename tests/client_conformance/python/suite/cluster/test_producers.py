@@ -232,7 +232,7 @@ def test_a_changed_contract_requires_the_producer_to_open_again(
         session,
         f"CREATE CLIENT PRODUCER INGESTOR {ingestor} {body.format(timeout='60s')} TIMESTAMP NOW "
         "TO watched_rows INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant "
-        "FLUSH IMMEDIATE ON GENERAL ERROR LOG;",
+        "FLUSH IMMEDIATE;",
     )
     producer = session.open_ingestor(cluster.domain, ingestor, input_fields(), batches=2, bytes=1 << 20)
     completed(session, f"ALTER CLIENT PRODUCER INGESTOR {ingestor} SET {body.format(timeout='30s')};")

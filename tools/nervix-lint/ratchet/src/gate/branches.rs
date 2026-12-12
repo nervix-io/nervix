@@ -183,11 +183,7 @@ pub(super) fn renamed(
     Ok(renamed)
 }
 
-pub(super) fn verify_previous_baseline(
-    root: &Path,
-    current: &BTreeSet<String>,
-    renames: &BTreeMap<String, String>,
-) -> Result<()> {
+pub(super) fn accepted_baseline(root: &Path) -> Result<Option<serde_json::Value>> {
     let merge_ref = std::env::var("GITHUB_REF")
         .is_ok_and(|value| value.starts_with("refs/pull/") && value.ends_with("/merge"));
     let revision = if merge_ref { "HEAD^1" } else { "origin/main" };
@@ -198,16 +194,23 @@ pub(super) fn verify_previous_baseline(
         .output()
         .context("cannot read the accepted debt baseline")?;
     if !git.status.success() && !merge_ref {
-        return Ok(());
+        return Ok(None);
     }
     ensure!(
         git.status.success(),
         "cannot read the pull request's base debt baseline: {}",
         String::from_utf8_lossy(&git.stderr)
     );
-    let previous: serde_json::Value = serde_json::from_slice(&git.stdout)?;
+    Ok(Some(serde_json::from_slice(&git.stdout)?))
+}
+
+pub(super) fn verify_accepted(
+    current: &BTreeSet<String>,
+    renames: &BTreeMap<String, String>,
+    accepted: &serde_json::Value,
+) -> Result<()> {
     // The introducing pull request is the only one whose accepted base has no branch inventory.
-    if let Some(declarations) = previous.get("branch_inversion_sites") {
+    if let Some(declarations) = accepted.get("branch_inversion_sites") {
         let accepted: BTreeSet<String> = serde_json::from_value(declarations.clone())?;
         let accepted = renamed(&accepted, current, renames)?;
         let added = added(current, &accepted)?;

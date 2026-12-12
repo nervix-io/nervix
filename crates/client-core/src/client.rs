@@ -440,7 +440,13 @@ impl Client {
                 let channel = connector.connect(&candidate).await?;
                 Exchange::open(channel, &connector, events.emitters.clone()).await
             };
-            match nervix_primitives::time::timeout_at(deadline, attempt).await {
+            match nervix_primitives::declare_timer!(
+                deadline,
+                "Bounds the wait by the operation's deadline",
+                nervix_primitives::time::timeout_at(deadline, attempt)
+            )
+            .await
+            {
                 Err(_) => {
                     return Err(
                         last_error.unwrap_or_else(|| Report::new(ClientError::RetryDeadline))
@@ -868,15 +874,19 @@ impl Client {
         id: impl Into<String>,
     ) -> error_stack::Result<CommandOutcome, ClientError> {
         let id = id.into();
-        match nervix_primitives::time::timeout(self.inner.connector.retry_timeout(), async {
-            let _command_guard = self.inner.command_lock.lock().await;
-            let outcome = self.attach_with_redirects(&id).await?;
-            let outcome = CommandOutcome::from(outcome);
-            if let Some(transaction) = outcome.transaction.clone() {
-                self.adopt_transaction_status(transaction).await;
-            }
-            Ok(outcome)
-        })
+        match nervix_primitives::declare_timer!(
+            deadline,
+            "Bounds the wait by the operation's deadline",
+            nervix_primitives::time::timeout(self.inner.connector.retry_timeout(), async {
+                let _command_guard = self.inner.command_lock.lock().await;
+                let outcome = self.attach_with_redirects(&id).await?;
+                let outcome = CommandOutcome::from(outcome);
+                if let Some(transaction) = outcome.transaction.clone() {
+                    self.adopt_transaction_status(transaction).await;
+                }
+                Ok(outcome)
+            })
+        )
         .await
         {
             Ok(result) => result,
@@ -902,7 +912,9 @@ impl Client {
         target: TransactionInspectionTarget,
         operation: Option<TransactionOperationNumber>,
     ) -> error_stack::Result<InspectionOutcome, ClientError> {
-        let inspected =
+        let inspected = nervix_primitives::declare_timer!(
+            deadline,
+            "Bounds the wait by the operation's deadline",
             nervix_primitives::time::timeout(self.inner.connector.retry_timeout(), async {
                 let _command_guard = self.inner.command_lock.lock().await;
                 let routing_attempts = self.inner.connector.capabilities().routing_attempts();
@@ -965,7 +977,8 @@ impl Client {
                 // Only a session that closed again on the last attempt leaves the loop.
                 Err(Report::new(ClientError::SessionClosed))
             })
-            .await;
+        )
+        .await;
         match inspected {
             Ok(result) => result,
             Err(_) => Err(Report::new(ClientError::RetryDeadline)),
@@ -1528,7 +1541,13 @@ impl Client {
                 let frame = message
                     .encode(&exchange.limits)
                     .change_context(ClientError::EncodeRequest { request: kind })?;
-                match nervix_primitives::time::timeout(wait, exchange.frames.send(frame)).await {
+                match nervix_primitives::declare_timer!(
+                    deadline,
+                    "Bounds the wait by the operation's deadline",
+                    nervix_primitives::time::timeout(wait, exchange.frames.send(frame))
+                )
+                .await
+                {
                     Ok(Ok(())) => {}
                     Ok(Err(_)) => {
                         exchange.pending.lock().close();
@@ -1851,7 +1870,9 @@ impl Client {
         &self,
         request: ClientRequest,
     ) -> error_stack::Result<ReplyBody, ClientError> {
-        let answered =
+        let answered = nervix_primitives::declare_timer!(
+            deadline,
+            "Bounds the wait by the operation's deadline",
             nervix_primitives::time::timeout(self.inner.connector.retry_timeout(), async {
                 let routing_attempts = self.inner.connector.capabilities().routing_attempts();
                 for _ in 0..routing_attempts.get() {
@@ -1876,7 +1897,8 @@ impl Client {
                 // Only a session that closed again on the last attempt leaves the loop.
                 Err(Report::new(ClientError::SessionClosed))
             })
-            .await;
+        )
+        .await;
         match answered {
             Ok(result) => result,
             Err(_) => Err(Report::new(ClientError::RetryDeadline)),
@@ -1995,7 +2017,7 @@ impl Client {
         if !Self::retries_remain(attempt, routing_attempts) {
             return false;
         }
-        sleep(self.inner.connector.capabilities().retry_delay(attempt)).await;
+        nervix_primitives::expect_lint!(nervix::undeclared_timer, "Pause before a routed request is sent again. no leader known, outcome unknown, or a transfer call failed. https://app.clickup.com/t/86bd9gnkj", sleep(self.inner.connector.capabilities().retry_delay(attempt))).await;
         true
     }
 
@@ -2106,9 +2128,13 @@ impl Client {
                 }
                 for server in candidates {
                     nervix_primitives::task::consume_budget().await;
-                    match nervix_primitives::time::timeout_at(
+                    match nervix_primitives::declare_timer!(
                         deadline,
-                        self.reconnect_unlocked(&server),
+                        "Bounds the wait by the operation's deadline",
+                        nervix_primitives::time::timeout_at(
+                            deadline,
+                            self.reconnect_unlocked(&server),
+                        )
                     )
                     .await
                     {
@@ -2126,7 +2152,7 @@ impl Client {
                         last_error.unwrap_or_else(|| Report::new(ClientError::RetryDeadline))
                     );
                 }
-                sleep(delay.min(remaining)).await;
+                nervix_primitives::declare_timer!(retry, "Reconnect loop over every known server", setting = "retry-backoff, retry-max-backoff" => sleep(delay.min(remaining))).await;
                 let doubled = nervix_primitives::expect_lint!(
                     nervix::hidden_tunable,
                     "the connect retry delay keeps doubling until its repair task decides how it \
