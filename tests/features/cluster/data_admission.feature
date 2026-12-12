@@ -29,13 +29,12 @@ Feature: Data limits the work a node holds in motion
           ON QUIESCE SUSPEND DECODE USING data_codec
         TO data_records INHERIT ALL
           PARAMETRIZED BY data_branch SET tenant = message.tenant
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE KAFKA TOPIC EMITTER data_emitter FROM data_records
         TO data_kafka TOPIC 'data_out_{{test_id}}'
           MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
           ENCODE USING data_codec
-        INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        INHERIT ALL FLUSH IMMEDIATE;
       START;
       """
     And these Plexus statements are executed on the leader node
@@ -111,13 +110,12 @@ Feature: Data limits the work a node holds in motion
           ON QUIESCE SUSPEND DECODE USING extras_codec
         TO extras_records INHERIT ALL
           PARAMETRIZED BY extras_branch SET tenant = message.tenant
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE KAFKA TOPIC EMITTER extras_emitter FROM extras_records
         TO extras_kafka TOPIC 'extras_out_{{test_id}}'
           MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
           ENCODE USING extras_codec
-        INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        INHERIT ALL FLUSH IMMEDIATE;
       START;
       """
     And these Plexus statements are executed on the leader node
@@ -193,8 +191,7 @@ Feature: Data limits the work a node holds in motion
           MODE ACK SEQUENTIAL ACK TIMEOUT 5m RETRY POLICY BACKOFF 100ms MAX 1s
           ON QUIESCE SUSPEND DECODE USING pause_codec
         TO pause_in INHERIT ALL UNPARAMETRIZED
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE JUNCTION pause_junction FROM pause_in
         DETACHED FILTER WHERE input.event_id != '' UNPARAMETRIZED
         TO pause_out INHERIT ALL FLUSH IMMEDIATE;
@@ -202,7 +199,7 @@ Feature: Data limits the work a node holds in motion
         TO pause_kafka TOPIC 'pause_out_{{test_id}}'
           MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
           ENCODE USING pause_codec
-        INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        INHERIT ALL FLUSH IMMEDIATE;
       START;
       """
     And these Plexus statements are executed on the leader node

@@ -32,7 +32,7 @@ Feature: A RabbitMQ emitter can choose what to do when a write loses its broker 
         FROM events_endpoint MODE ACK MAX 8 ACK TIMEOUT 120s
         ON QUIESCE REJECT RETRY AFTER 1s DECODE USING intake_codec
         TO events INHERIT ALL PARAMETRIZED BY by_branch SET branch = message.branch
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE RABBITMQ CLIENT cut_broker CONFIG { 'addr' = '{{rabbitmq_stallable_addr}}' };
       CREATE RABBITMQ CLIENT direct_broker CONFIG { 'addr' = '{{rabbitmq_addr}}' };
       CREATE RABBITMQ <entity> EMITTER rabbit_out FROM events WHERE input.branch = 'alpha' ATTACHED
@@ -40,18 +40,16 @@ Feature: A RabbitMQ emitter can choose what to do when a write loses its broker 
         MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 1s ON LOST IN FLIGHT <action>
         ENCODE USING event_codec INHERIT ALL FLUSH EACH 100ms MAX BATCH SIZE 2MiB
         ON ANY ERROR SEND TO failed_events
-          SET record = input.record, error_code = error.class, operation = error.operation
-        ON GENERAL ERROR LOG;
+          SET record = input.record, error_code = error.class, operation = error.operation;
       CREATE RABBITMQ <entity> EMITTER rabbit_control FROM events WHERE input.branch = 'beta' ATTACHED
         TO direct_broker <destination>
         MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 1s ON LOST IN FLIGHT RESEND
-        ENCODE USING event_codec INHERIT ALL FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        ENCODE USING event_codec INHERIT ALL FLUSH IMMEDIATE;
       CREATE RABBITMQ QUEUE INGESTOR rabbit_in
         FROM direct_broker QUEUE 'written_{{test_id}}' MODE NO ACK
         ON QUIESCE SUSPEND DECODE USING event_codec
         TO received_events SET branch = message.branch, record = message.record UNPARAMETRIZED
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION received_subscription TO received_events;
       CREATE SUBSCRIPTION failed_subscription TO failed_events;
       START;
@@ -135,7 +133,7 @@ Feature: A RabbitMQ emitter can choose what to do when a write loses its broker 
       """
       CREATE RABBITMQ <entity> EMITTER outgoing FROM events TO broker <destination>
         MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 1s
-        ENCODE USING event_codec INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        ENCODE USING event_codec INHERIT ALL FLUSH IMMEDIATE;
       """
     Then the last command error contains
       """
@@ -146,7 +144,7 @@ Feature: A RabbitMQ emitter can choose what to do when a write loses its broker 
       CREATE RABBITMQ <entity> EMITTER outgoing FROM events TO broker <destination>
         MODE ACK SEQUENTIAL ACK TIMEOUT 5s RETRY POLICY BACKOFF 100ms MAX 1s
         ON LOST IN FLIGHT RESEND
-        ENCODE USING event_codec INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        ENCODE USING event_codec INHERIT ALL FLUSH IMMEDIATE;
       """
     Then the last command error contains
       """
@@ -156,7 +154,7 @@ Feature: A RabbitMQ emitter can choose what to do when a write loses its broker 
       """
       CREATE RABBITMQ <entity> EMITTER outgoing FROM events TO broker <destination>
         MODE ACK SEQUENTIAL ACK TIMEOUT 5s RETRY POLICY BACKOFF 100ms MAX 1s
-        ENCODE USING event_codec INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        ENCODE USING event_codec INHERIT ALL FLUSH IMMEDIATE;
       """
     And these Plexus commands fail
       """

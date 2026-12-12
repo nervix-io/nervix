@@ -47,6 +47,7 @@
 )]
 
 mod backoff_hint;
+mod bounded_body;
 mod client_config;
 mod client_deadline;
 mod client_places;
@@ -72,6 +73,7 @@ mod session_retirement;
 mod tls;
 
 pub use backoff_hint::{BackoffHint, BackoffHintSource};
+pub use bounded_body::{BodyChunk, BoundedBody, ReadBody};
 pub use client_config::{
     ClientConfigError, ClientConfigResult, ClientResourceMounts, ClientTlsPaths,
     OfflineClientConfigError, ParsedRetryPolicy, ResolvedClientConfig, client_config_value,
@@ -95,11 +97,11 @@ pub use domain_offsets::{
     DomainOffsetServices, DomainOffsetStart, DomainOffsets,
 };
 pub use emitter::{
-    AckConfirmation, BrokerPublishingMode, EmitterBoundedExecution, EmitterCommitReport,
-    EmitterConnector, EmitterEventReporter, EmitterFinish, EmitterFinishError, EmitterFinishResult,
-    EmitterGeneralErrorHandler, EmitterHost, EmitterHostServices, EmitterHttpRequest,
-    EmitterLifecycle, EmitterLifecycleError, EmitterLifecycleResult, EmitterLifecycleStep,
-    EmitterNameResolution, EmitterOpenError, EmitterOutwardTls, EmitterReadiness, EmitterRecord,
+    AckConfirmation, BrokerPublishingMode, EmitterBatchFailureHandler, EmitterBoundedExecution,
+    EmitterCommitReport, EmitterConnector, EmitterEventReporter, EmitterFinish, EmitterFinishError,
+    EmitterFinishResult, EmitterHost, EmitterHostServices, EmitterHttpRequest, EmitterLifecycle,
+    EmitterLifecycleError, EmitterLifecycleResult, EmitterLifecycleStep, EmitterNameResolution,
+    EmitterOpenError, EmitterOutwardTls, EmitterReadiness, EmitterRecord,
     EmitterRecordAcknowledgementServices, EmitterRecordAcknowledgements, EmitterRecordId,
     EmitterRecordPosition, EmitterResume, EmitterRowRequest, EmitterStagedCommit,
     EmitterStagingDirectory, EmitterStartResult, EmitterTaskEnd, EmitterTransientErrorStatus,

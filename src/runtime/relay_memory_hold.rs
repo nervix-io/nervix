@@ -61,9 +61,13 @@ impl RelayMemoryHold {
         cancelled: impl Future<Output = ()>,
     ) -> Result<RelayMemoryHolding, Report<AdmissionError>> {
         let mut cancelled = std::pin::pin!(cancelled);
-        let reserving = timeout_at(
-            self.deadline,
-            executor.reserve(DataKind::Transfer, self.bytes),
+        let reserving = nervix_primitives::declare_timer!(
+            deadline,
+            "Bounds the wait for room by the delivery's admission bound",
+            timeout_at(
+                self.deadline,
+                executor.reserve(DataKind::Transfer, self.bytes),
+            )
         );
         let mut reserving = std::pin::pin!(reserving);
         nervix_primitives::select! {

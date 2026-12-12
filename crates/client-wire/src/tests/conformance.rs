@@ -211,7 +211,7 @@ fn corpus_frames() -> Vec<(&'static str, Bytes)> {
     let runtime_error_notice = ServerNotice {
         level: NoticeLevel::Error,
         kind: NoticeKind::Runtime,
-        message: "ingestor 'orders_in' general error in domain 'tenant': decode rejection"
+        message: "ingestor 'orders_in' message error in domain 'tenant': decode rejection"
             .to_string(),
         error: Some(nervix_models::ReportedError {
             class: nervix_models::MessageErrorClass::CODEC,

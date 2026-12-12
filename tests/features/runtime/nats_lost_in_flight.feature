@@ -29,7 +29,7 @@ Feature: A Core NATS publisher chooses what to do when its connection breaks dur
         FROM events_endpoint MODE ACK MAX 8 ACK TIMEOUT 120s
         ON QUIESCE REJECT RETRY AFTER 1s DECODE USING intake_codec
         TO events INHERIT ALL PARAMETRIZED BY by_branch SET branch = message.branch
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE NATS CLIENT nats_out CONFIG {
         'addr' = '{{nats_controlled_addr}}',
         'timeout_ms' = '60000'
@@ -46,8 +46,7 @@ Feature: A Core NATS publisher chooses what to do when its connection breaks dur
         INHERIT ALL FLUSH IMMEDIATE
         ON ANY ERROR SEND TO failed_events
           SET branch = input.branch, record = input.record,
-              error_code = error.class, operation = error.operation
-        ON GENERAL ERROR LOG;
+              error_code = error.class, operation = error.operation;
       CREATE SUBSCRIPTION failed_subscription TO failed_events;
       START;
       """

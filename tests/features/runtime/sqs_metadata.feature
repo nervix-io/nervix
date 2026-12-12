@@ -33,7 +33,7 @@ Feature: SQS message metadata
             sent_time_present = NOT is_null(metadata.sent_at),
             first_receive_present = NOT is_null(metadata.first_received_at),
             sender_present = NOT is_null(metadata.sender_id), group_absent = is_null(metadata.group_id)
-          UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+          UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION observed TO events;
       START;
       """
@@ -97,7 +97,7 @@ Feature: SQS message metadata
         ON QUIESCE SUSPEND DECODE USING event_codec TIMESTAMP AT metadata.sent_at
         TO events INHERIT ALL SET sent_at = metadata.sent_at
           PARAMETRIZED BY tenants SET tenant = message.tenant
-          FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE WINDOW PROCESSOR totals FROM events WIDTH 1s DURATION STEP 1s DURATION
         PARAMETRIZED BY tenants
         TO summaries SET tenant = FIRST(input.tenant), samples = COUNT(input.value),
@@ -157,8 +157,7 @@ Feature: SQS message metadata
             group_id = metadata.group_id, deduplication_id = metadata.deduplication_id,
             sequence_number = metadata.sequence_number, sender_id = metadata.sender_id
           WHERE metadata.receive_count >= (2 AS U32)
-          UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION retried TO retries;
       """
     When a redelivered SQS FIFO message with group "tenant-{{test_id}}" and deduplication id "order-{{test_id}}" is ready in queue "redelivered_{{test_id}}.fifo"

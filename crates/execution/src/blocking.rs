@@ -151,15 +151,20 @@ impl BlockingRuntime {
                       callback selects and runs one admitted job."
         )
     )]
-    pub(crate) fn dispatch(
-        &self,
-        mut next: impl FnMut() -> bool + Send + 'static,
-    ) -> JoinHandle<()> {
-        #[cfg(not(any(feature = "shuttle", feature = "loom", feature = "turmoil")))]
-        if let Some(protected) = &self.protected {
-            return task::spawn_blocking_on(&protected.handle, move || while next() {});
+    pub(crate) fn dispatch(&self, next: impl FnMut() -> bool + Send + 'static) -> JoinHandle<()> {
+        #[cfg(feature = "turmoil")]
+        {
+            task::spawn_cpu(next)
         }
-        task::spawn_blocking(move || while next() {})
+        #[cfg(not(feature = "turmoil"))]
+        {
+            let mut next = next;
+            #[cfg(not(any(feature = "shuttle", feature = "loom")))]
+            if let Some(protected) = &self.protected {
+                return task::spawn_blocking_on(&protected.handle, move || while next() {});
+            }
+            task::spawn_blocking(move || while next() {})
+        }
     }
 
     /// Run one CPU job a semaphore already admitted: on the protected blocking threads, which hold

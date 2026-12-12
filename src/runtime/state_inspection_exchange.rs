@@ -791,7 +791,13 @@ async fn admit_read(
 ) -> Result<ReadAdmission, Report<StatePageExchangeError>> {
     let waiting = executor.reserve(MemoryClass::Bulk, bytes);
     let admitted = match deadline {
-        Some(deadline) => match nervix_primitives::time::timeout_at(deadline, waiting).await {
+        Some(deadline) => match nervix_primitives::declare_timer!(
+            deadline,
+            "Bounds the wait by the operation's deadline",
+            nervix_primitives::time::timeout_at(deadline, waiting)
+        )
+        .await
+        {
             Ok(admitted) => admitted,
             Err(_) => return Ok(ReadAdmission::Refused(StateInspectionRejection::Deadline)),
         },

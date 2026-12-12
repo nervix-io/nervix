@@ -296,7 +296,7 @@ impl Runtime {
                     nervix_primitives::task::consume_budget().await;
                     nervix_primitives::select! {
                         _ = last_write.arrived() => break,
-                        _ = sleep(runtime.inner.state_replication_poll_interval.min(runtime.state_snapshot_interval())) => {
+                        _ = nervix_primitives::expect_lint!(nervix::undeclared_timer, "The Kafka offset checkpoint writer rechecks whether it is time to save or the interval changed. https://app.clickup.com/t/86bd9gucu", sleep(runtime.inner.state_replication_poll_interval.min(runtime.state_snapshot_interval()))) => {
                             if !cadence.poll(runtime.state_snapshot_interval(), Instant::now()) { continue; }
                             match flush_latest_snapshot(&state, &store) {
                                 Ok(Some(lsm)) => {
@@ -385,7 +385,7 @@ impl Runtime {
                         runtime.persist_stopped_branch_state(&state, &store, &reporter).await;
                         break;
                     }
-                    _ = sleep(runtime.inner.state_replication_poll_interval.min(runtime.state_snapshot_interval())) => {
+                    _ = nervix_primitives::expect_lint!(nervix::undeclared_timer, "The branch snapshot writer rechecks whether a checkpoint or publication is due. https://app.clickup.com/t/86bd9gucu", sleep(runtime.inner.state_replication_poll_interval.min(runtime.state_snapshot_interval()))) => {
                         if let Err(error) = state.request_publication(&snapshot_requests).await
                             && (!R::REPORTS_FAILURES || reporter.failed(&runtime))
                         {
@@ -437,7 +437,12 @@ impl Runtime {
             placement.kind,
             &placement.identifier,
         ) {
-            sleep(delay).await;
+            nervix_primitives::declare_timer!(
+                pacing,
+                "Delays state publication by the time supplied by the test",
+                sleep(delay)
+            )
+            .await;
         }
     }
 
@@ -530,7 +535,7 @@ impl Runtime {
                     nervix_primitives::task::consume_budget().await;
                     nervix_primitives::select! {
                         _ = last_write.arrived() => break,
-                        _ = sleep(runtime.inner.state_replication_poll_interval.min(runtime.state_snapshot_interval())) => {
+                        _ = nervix_primitives::expect_lint!(nervix::undeclared_timer, "The materialized relay checkpoint writer rechecks whether it is time to save or the interval changed. https://app.clickup.com/t/86bd9gucu", sleep(runtime.inner.state_replication_poll_interval.min(runtime.state_snapshot_interval()))) => {
                             if !cadence.poll(runtime.state_snapshot_interval(), Instant::now()) { continue; }
                             match flush_latest_snapshot(&state, &store).await {
                                 Ok(Some(lsm)) => {
@@ -601,7 +606,7 @@ impl Runtime {
                     nervix_primitives::task::consume_budget().await;
                     nervix_primitives::select! {
                         _ = last_write.arrived() => break,
-                        _ = sleep(runtime.inner.state_replication_poll_interval.min(runtime.state_snapshot_interval())) => {
+                        _ = nervix_primitives::expect_lint!(nervix::undeclared_timer, "The branch aggregation checkpoint writer rechecks whether it is time to save or the interval changed. https://app.clickup.com/t/86bd9gucu", sleep(runtime.inner.state_replication_poll_interval.min(runtime.state_snapshot_interval()))) => {
                             if !cadence.poll(runtime.state_snapshot_interval(), Instant::now()) { continue; }
                             match flush_latest_snapshot(&state, &metrics, &store) {
                                 Ok(Some(lsm)) => runtime.announce_checkpoint(

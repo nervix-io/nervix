@@ -128,7 +128,11 @@ impl NodeObservations {
     /// therefore the delay every other task on that worker paid, which is what an operator reads
     /// when a control answer arrives late while a bulk transfer is running.
     pub async fn sample_scheduler_delay(self, shutdown: CancellationToken) {
-        let mut ticks = interval(SCHEDULER_SAMPLE_INTERVAL);
+        let mut ticks = nervix_primitives::declare_timer!(
+            measurement,
+            "Measures how late the reactor wakes a timer",
+            interval(SCHEDULER_SAMPLE_INTERVAL)
+        );
         ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
         ticks.tick().await;
         let mut expected_at = Instant::now();

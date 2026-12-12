@@ -69,7 +69,13 @@ impl PostgresStatementDeadline {
         operation: &'static str,
         request: F,
     ) -> error_stack::Result<F::Output, DeadlineElapsed> {
-        match timeout(self.0.bound(), request).await {
+        match nervix_primitives::declare_timer!(
+            deadline,
+            "Bounds the wait by the operation's deadline",
+            timeout(self.0.bound(), request)
+        )
+        .await
+        {
             Ok(response) => Ok(response),
             Err(source) => {
                 let elapsed = self.0.elapsed(operation);

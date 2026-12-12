@@ -78,7 +78,7 @@ mod tests {
         ] {
             let text = format!(
                 "CREATE ZEROMQ PULL INGESTOR events FROM socket MODE NO ACK ON QUIESCE {quiesce} \
-                 DECODE USING codec TO output UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;"
+                 DECODE USING codec TO output UNPARAMETRIZED FLUSH IMMEDIATE;"
             );
             let parsed = parse_create_ingestor(&text).assured("a declared quiesce mode parses");
             let canonical = parsed
@@ -107,7 +107,7 @@ mod tests {
     fn zeromq_pull_refuses_acknowledged_delivery() {
         let text = "CREATE ZEROMQ PULL INGESTOR events FROM socket MODE ACK SEQUENTIAL ACK \
                     TIMEOUT 5s RETRY POLICY BACKOFF 1s MAX 30s ON QUIESCE SUSPEND DECODE USING \
-                    codec TO output UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;";
+                    codec TO output UNPARAMETRIZED FLUSH IMMEDIATE;";
         assert!(parse_create_ingestor(text).is_err());
     }
 }

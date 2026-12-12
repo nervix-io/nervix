@@ -132,6 +132,9 @@ impl io::Write for BoundedWriter {
     }
 }
 
+#[cfg(kani)]
+mod kani_proofs;
+
 #[cfg(test)]
 #[path = "properties_tests.rs"]
 mod properties;

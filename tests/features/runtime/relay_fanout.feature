@@ -39,13 +39,11 @@ Feature: Relay fan-out
         TO notifications
         INHERIT ALL
         UNPARAMETRIZED
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
 
       CREATE ZEROMQ PUSH EMITTER zeromq_fanout_out FROM notifications TO zeromq_fanout MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING notification_codec
         INHERIT ALL
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
 
       START;
       CREATE SUBSCRIPTION notification_view TO notifications;

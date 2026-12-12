@@ -28,7 +28,7 @@ Feature: Kafka read failures
         RETRY POLICY BACKOFF 30s MAX 30s
         ON QUIESCE SUSPEND DECODE USING fetch_codec
         TO fetched_events INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION fetch_subscription TO fetched_events;
       START;
       """

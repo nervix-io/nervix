@@ -388,7 +388,8 @@ instance by at most the callback in progress.
 
 A render that fails is reported in its branch's entry, with the `state description` failure stage,
 or the stage of the operation that failed before it, and its diagnostic. It never latches the live
-instance, fails a checkpoint, applies `ON GLOBAL ERROR` or reaches a session as a runtime error.
+instance, fails a checkpoint, reaches the processor's error arms or reaches a session as a runtime
+error.
 [WASM Processor Guests](./wasm-processor-guests.md#state-description) owns the export, the payload
 and its validation; [Rust WASM Guest SDK](./wasm-guest-sdk.md#describing-state) owns
 `Processor::describe_state` and its empty default.

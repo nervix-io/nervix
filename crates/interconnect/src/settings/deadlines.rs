@@ -63,9 +63,13 @@ pub(crate) async fn within<F: std::future::Future>(
     operation: F,
 ) -> Result<F::Output, ExchangeDeadlineKind> {
     match deadline {
-        Some(deadline) => nervix_primitives::time::timeout_at(deadline.at(), operation)
-            .await
-            .map_err(|_| deadline.kind()),
+        Some(deadline) => nervix_primitives::declare_timer!(
+            deadline,
+            "Bounds the wait by the operation's deadline",
+            nervix_primitives::time::timeout_at(deadline.at(), operation)
+        )
+        .await
+        .map_err(|_| deadline.kind()),
         None => Ok(operation.await),
     }
 }
@@ -75,7 +79,12 @@ pub(crate) async fn within<F: std::future::Future>(
 pub(crate) async fn passed(deadline: Option<ExchangeDeadline>) -> ExchangeDeadlineKind {
     match deadline {
         Some(deadline) => {
-            nervix_primitives::time::sleep_until(deadline.at()).await;
+            nervix_primitives::declare_timer!(
+                deadline,
+                "Bounds the wait by the operation's deadline",
+                nervix_primitives::time::sleep_until(deadline.at())
+            )
+            .await;
             deadline.kind()
         }
         None => std::future::pending().await,

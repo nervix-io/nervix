@@ -39,7 +39,7 @@ const EXCLUDED_PACKAGES: [&str; 5] = [
 /// Whether the crate being checked is a target of an excluded package. A package's binaries
 /// compile as crates of their own names, so the package is the one Cargo names in
 /// `CARGO_PKG_NAME` for every crate it compiles.
-fn excluded() -> bool {
+pub(crate) fn excluded() -> bool {
     match std::env::var("CARGO_PKG_NAME") {
         Ok(package) => EXCLUDED_PACKAGES.contains(&package.as_str()),
         Err(_) => false,

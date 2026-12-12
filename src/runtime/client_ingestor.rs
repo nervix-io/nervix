@@ -57,7 +57,7 @@ use nervix_models::{
     ClientProducerGrant, ClientProducerLimits, ClientProducerPolicy, ClientProducerRefusal,
     ClientSubmissionOutcome, ClientSubmissionRefusal, SchemaField, UserName,
 };
-use nervix_primitives::sync::atomic::AtomicU64;
+use nervix_primitives::{sync::atomic::AtomicU64, time::uuid_v7};
 
 use super::*;
 use crate::runtime_schema::{ClientBatchLimits, IpcMessages};
@@ -784,6 +784,7 @@ impl Runtime {
         dependencies: IngestorDependencies,
     ) {
         let IngestorDependencies {
+            routing,
             handles,
             output_routes,
             filter_where,
@@ -810,12 +811,9 @@ impl Runtime {
                         runtime: self.clone(),
                         domain: domain.clone(),
                         ingestor: ingestor.name.clone(),
-                        policy: ingestor.general_error_policy.clone(),
+                        routing,
+                        metadata: output_routes.metadata.clone(),
                         counters,
-                        errors: self.inner.metrics.node_message_errors(
-                            domain,
-                            &NodeRef::new(ModelKind::Ingestor, ingestor.name.clone()),
-                        ),
                     },
                 ))
             }
@@ -1186,7 +1184,7 @@ impl Endpoint {
         let (events, outcomes) = mpsc::unbounded_channel();
         let (admission, admission_receiver) = watch::channel(admission_state);
         // A fresh identity, ordered by the time the attachment was made.
-        let id = ClientAttachmentId::from_u128(uuid::Uuid::now_v7().as_u128());
+        let id = ClientAttachmentId::from_u128(uuid_v7().as_u128());
         let description = ClientProducerDescription {
             attachment: id,
             fields: execution.fields.clone(),
@@ -1789,8 +1787,12 @@ async fn await_client_acknowledgement(
 ) -> ClientAcknowledgement {
     loop {
         nervix_primitives::task::consume_budget().await;
-        let progress =
-            nervix_primitives::time::timeout(ack_timeout, completion.wait_for_progress()).await;
+        let progress = nervix_primitives::declare_timer!(
+            silence,
+            "Silence bound on a client batch's root",
+            nervix_primitives::time::timeout(ack_timeout, completion.wait_for_progress())
+        )
+        .await;
         match progress {
             Ok(AckProgress::Alive) => {}
             Ok(AckProgress::Complete(AckOutcome::Ack)) => {
@@ -1900,7 +1902,7 @@ impl AdmissionWorker {
             let stopped = matches!(allowance, BatchAllowance::Stopped);
             let result = match allowance {
                 BatchAllowance::Admitted => self.intake.admit(job).await,
-                BatchAllowance::Rejected(rejection) => self.consume_rejected(&rejection),
+                BatchAllowance::Rejected(rejection) => self.consume_rejected(&rejection).await,
                 BatchAllowance::Refused(refusal) => AdmissionResult::Refused {
                     refusal,
                     detail: None,
@@ -2022,7 +2024,12 @@ impl AdmissionWorker {
                 break BatchAllowance::Stopped;
             }
             // The deadline is the boundary's timer; once it passes, the allowance is asked again.
-            let changed = timeout_at(until, self.mailbox.shutdown.changed()).await;
+            let changed = nervix_primitives::declare_timer!(
+                pacing,
+                "Hold a client batch until its allowance returns",
+                timeout_at(until, self.mailbox.shutdown.changed())
+            )
+            .await;
             if let Ok(changed) = changed
                 && (changed.is_err() || *self.mailbox.shutdown.borrow())
             {
@@ -2035,11 +2042,11 @@ impl AdmissionWorker {
         decided
     }
 
-    /// Consumes a batch no allowance can ever admit: reports it under the ingestor's general error
-    /// policy, counts it, and answers it `processing_failed` with cause `rejected` through an ACK
-    /// root that fails at once. Under a quiesce the batch is refused instead and charged nothing,
-    /// since its producer sends it again once admission reopens.
-    fn consume_rejected(&self, rejection: &RateLimitRejection) -> AdmissionResult {
+    /// Consumes a batch no allowance can ever admit: offers its error to the ingestor's own arms,
+    /// counts it, and answers it `processing_failed` with cause `rejected` through an ACK root
+    /// that fails at once. Under a quiesce the batch is refused instead and charged nothing, since
+    /// its producer sends it again once admission reopens.
+    async fn consume_rejected(&self, rejection: &RateLimitRejection) -> AdmissionResult {
         let (root, completion) = match self
             .intake
             .quiesce
@@ -2057,7 +2064,18 @@ impl AdmissionWorker {
             .allowance
             .as_ref()
             .verified("only an execution with a RATE LIMIT allowance rejects a batch through it");
-        allowance.reject(rejection);
+        // The batch's answer is its rejection, so what the ingestor's arms send of it waits for
+        // nothing the producer waits for. A client batch has no transport payload or metadata.
+        allowance
+            .reject(
+                rejection,
+                RefusedPayload {
+                    bytes: None,
+                    metadata: None,
+                    acks: AckSet::empty(),
+                },
+            )
+            .await;
         root.no_ack(format!("rate limit rejection {rejection}"));
         AdmissionResult::Admitted {
             completion,

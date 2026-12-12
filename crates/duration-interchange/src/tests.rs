@@ -162,6 +162,18 @@ fn a_whole_count_rounds_only_in_the_direction_named() {
 }
 
 #[test]
+fn a_whole_write_reports_the_unit_that_needs_rounding() {
+    for unit in [Unit::Microseconds, Unit::Milliseconds, Unit::Seconds] {
+        for nanoseconds in [-1, 1] {
+            let report = count(unit, None)
+                .write_whole(nanoseconds)
+                .expect_err("a fraction needs a rounding rule");
+            assert_eq!(*report.current_context(), WriteRefusal::NotWhole { unit });
+        }
+    }
+}
+
+#[test]
 fn a_float_count_is_the_float_that_reads_back_as_the_same_nanoseconds() {
     let cases = [
         (Unit::Seconds, SECOND + SECOND / 2, Some(1.5)),
@@ -276,6 +288,27 @@ fn a_whole_count_reads_back_within_the_nanosecond_range() {
                 .current_context(),
             ReadRefusal::OutOfRange { unit }
         );
+    }
+}
+
+#[test]
+fn a_whole_read_reports_the_unit_on_both_sides_of_its_range() {
+    for unit in Unit::ALL {
+        let scale = i128::from(unit.nanoseconds());
+        let lower = i128::from(i64::MIN) / scale;
+        let upper = i128::from(i64::MAX) / scale;
+        for count in [lower, upper] {
+            assert_eq!(
+                unit.read_whole(count).ok().map(i128::from),
+                Some(count * scale)
+            );
+        }
+        for count in [i128::MIN, lower - 1, upper + 1, i128::MAX] {
+            let report = unit
+                .read_whole(count)
+                .expect_err("count outside the nanosecond range");
+            assert_eq!(*report.current_context(), ReadRefusal::OutOfRange { unit });
+        }
     }
 }
 

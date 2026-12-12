@@ -51,8 +51,7 @@ Feature: Error classes, the producing node and the outside system's code
         INHERIT ALL
         PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE JUNCTION scorer
         FROM readings
         PARAMETRIZED BY by_tenant
@@ -143,8 +142,7 @@ Feature: Error classes, the producing node and the outside system's code
         TO readings
         INHERIT ALL
         UNPARAMETRIZED
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE JUNCTION scorer
         FROM readings
         UNPARAMETRIZED

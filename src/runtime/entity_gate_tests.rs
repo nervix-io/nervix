@@ -11,9 +11,9 @@ use std::time::Duration;
 use nervix_interconnect::EntityGatePurpose;
 use nervix_models::{
     AckMode, ClusterNodeName, CoordinationIdentity, CreateEmitter, CreateJunction, CreateRelay,
-    EmitterEntity, EmitterName, GeneralErrorPolicy, IngestQuiesceMode, IngestorName, ModelKind,
-    ModelName, NodeParametrization, NodeRef, ProcessorInputWhere, ProcessorInputs,
-    ProcessorOutputs, RelayName, RelayParametrization, RetryPolicy, ScheduledDomain, ZeroMqEmitter,
+    EmitterEntity, EmitterName, IngestQuiesceMode, IngestorName, ModelKind, ModelName,
+    NodeParametrization, NodeRef, ProcessorInputWhere, ProcessorInputs, ProcessorOutputs,
+    RelayName, RelayParametrization, RetryPolicy, ScheduledDomain, ZeroMqEmitter,
     ZeroMqPushEmitter,
 };
 use nervix_primitives::{
@@ -1257,7 +1257,6 @@ fn emitter_entity_pause_gates_every_input_relay() {
         batch: None,
         flush_policy: FlushPolicy::Immediate,
         error_arms: nervix_models::ErrorArms::NONE,
-        general_error_policy: GeneralErrorPolicy::Log,
         mode: AckMode::Attached,
         construction: nervix_models::RouteConstruction::default(),
         materialized_state: Vec::new(),
@@ -1376,6 +1375,7 @@ fn ownership_handoff_keeps_internal_moved_group_relays_open() {
             mode: AckMode::Attached,
             filter_where: None,
             materialized_state: Vec::new(),
+            error_arms: nervix_models::ErrorArms::NONE,
         }))
     };
     let schedule = ScheduledDomain::new(

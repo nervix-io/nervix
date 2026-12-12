@@ -32,8 +32,7 @@ Feature: Pulsar ingestion
         INHERIT ALL
         PARAMETRIZED BY by_pulsar_notifications
         SET user_id = message.user_id
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE SUBSCRIPTION notifications_subscription TO notifications;
         START;
       """
@@ -86,8 +85,7 @@ Feature: Pulsar ingestion
       TO notifications
       INHERIT ALL
       UNPARAMETRIZED
-      FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-      ON GENERAL ERROR LOG;
+      FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       CREATE SUBSCRIPTION notifications_subscription TO notifications;
       START;
       """
@@ -151,8 +149,7 @@ Feature: Pulsar ingestion
         INHERIT ALL
         PARAMETRIZED BY by_pulsar_notifications
         SET user_id = message.user_id
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE SUBSCRIPTION notifications_subscription TO notifications;
         START;
       """
@@ -207,7 +204,7 @@ Feature: Pulsar ingestion
         SUBSCRIPTION 'while_unreachable_{{test_id}}' OWNED BY INGESTOR START AT EARLIEST TYPE SHARED
         MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 2s
         ON QUIESCE SUSPEND DECODE USING notification_codec
-        TO notifications INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO notifications INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       """
     Then within "45s" DESCRIBE INGESTOR "waiting" on the leader node contains
       """
@@ -269,15 +266,13 @@ Feature: Pulsar ingestion
         TO notifications
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE PULSAR TOPIC EMITTER forwarded_notifications FROM notifications
         TO pulsar_egress TOPIC 'confirmed_acks_out_{{test_id}}'
           MODE ACK SEQUENTIAL ACK TIMEOUT 120s RETRY POLICY BACKOFF 100ms MAX 1s
           ENCODE USING notification_codec
         INHERIT ALL
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     And emitter "forwarded_notifications" enters stall mode
@@ -356,15 +351,13 @@ Feature: Pulsar ingestion
         TO notifications
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE PULSAR TOPIC EMITTER forwarded_notifications FROM notifications
         TO pulsar_egress TOPIC 'unsent_redeliveries_out_{{test_id}}'
           MODE ACK SEQUENTIAL ACK TIMEOUT 120s RETRY POLICY BACKOFF 100ms MAX 1s
           ENCODE USING notification_codec
         INHERIT ALL
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     And emitter "forwarded_notifications" enters stall mode

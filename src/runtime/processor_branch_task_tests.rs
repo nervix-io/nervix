@@ -7,8 +7,8 @@ use std::time::Duration;
 
 use ahash::HashMap;
 use nervix_models::{
-    CommandExecutionReference, CreateSchema, GeneralErrorPolicy, ModelKind, ModelName, NodeRef,
-    ParseAsType, RelayName, SchemaField,
+    CommandExecutionReference, CreateSchema, ModelKind, ModelName, NodeRef, ParseAsType, RelayName,
+    SchemaField,
 };
 use nervix_primitives::{
     sync::{
@@ -40,7 +40,6 @@ fn reset_target_template(entity_kind: ModelKind, parametrized: bool) -> BranchTe
         parametrizer: parametrized.then(|| named("by_tenant")),
         branch_ttl: None,
         branch_max_branches: None,
-        general_error_policy: GeneralErrorPolicy::Log,
         relays: HashMap::default(),
         processors: HashMap::default(),
         wasm_state_reset: None,
@@ -429,7 +428,6 @@ async fn processor_branch_tasks_are_created_and_reused_per_branch_key() {
         parametrizer: None,
         branch_ttl: None,
         branch_max_branches: None,
-        general_error_policy: GeneralErrorPolicy::Log,
         relays: [(
             named("projected_orders"),
             RelayProcessorRelayTemplate {
@@ -445,7 +443,6 @@ async fn processor_branch_tasks_are_created_and_reused_per_branch_key() {
                 processor: named("dedup_users"),
                 input_relays: vec![named("orders")],
                 input_collect_policies: HashMap::default(),
-                general_error_policy: GeneralErrorPolicy::Log,
                 from_where: HashMap::default(),
                 compiled_from_where: HashMap::default(),
                 filter_where: None,

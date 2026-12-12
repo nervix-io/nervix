@@ -21,6 +21,8 @@
     )
 )]
 
+use nervix_primitives::time::uuid_v7;
+
 use super::{
     relay_channel::{RelayAudience, RelayConsumerSelection, RelayPublication, RelayTryBroadcast},
     relay_held_messages::RelayHeldMessages,
@@ -326,7 +328,7 @@ impl RelayOutboundSequence {
     fn opened_at(now: Instant) -> Self {
         Self {
             idle_rotation: Duration::MAX,
-            channel_incarnation: uuid::Uuid::now_v7().into_bytes(),
+            channel_incarnation: uuid_v7().into_bytes(),
             next_sequence: 0,
             last_active_at: now,
         }
@@ -2803,7 +2805,7 @@ impl Runtime {
                     }
                     _ = async {
                         if branch_ttl.is_some() {
-                            sleep_until(next_expiration_scan).await;
+                            nervix_primitives::declare_timer!(deadline, "The relay owner checks the branches whose time to live can now have expired", sleep_until(next_expiration_scan)).await;
                         } else {
                             std::future::pending::<()>().await;
                         }

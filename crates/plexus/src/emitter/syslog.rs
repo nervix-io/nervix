@@ -59,7 +59,7 @@ mod tests {
     fn statement(mode: &str, batch: &str) -> String {
         format!(
             "CREATE SYSLOG COLLECTOR EMITTER publishing FROM events TO syslog_main MODE {mode} \
-             ENCODE USING syslog_codec INHERIT ALL {batch}FLUSH IMMEDIATE ON GENERAL ERROR LOG;"
+             ENCODE USING syslog_codec INHERIT ALL {batch}FLUSH IMMEDIATE;"
         )
     }
 

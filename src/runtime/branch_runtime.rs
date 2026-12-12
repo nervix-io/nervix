@@ -92,7 +92,6 @@ pub(super) struct BranchRuntime {
     pub(super) domain_clock: DomainClock,
     pub(super) owner: NodeUnitRef,
     pub(super) root_relay: RelayName,
-    pub(super) general_error_policy: GeneralErrorPolicy,
     pub(super) relays: HashMap<RelayName, ConcreteRelayRuntime>,
     pub(super) materialized_states: HashMap<RelayName, MaterializedRelayStateOriginator>,
     pub(super) relay_state_epoch: Option<u64>,
@@ -901,10 +900,9 @@ impl BranchRuntime {
         if self.dispatch_stream(&root_relay, &batch).await.is_err() {
             let error = Report::new(RouteOutputError::Forward { relay: root_relay });
             if self.owner.node.kind == ModelKind::Ingestor {
-                self.runtime.handle_general_error_for_acks(
+                self.runtime.handle_batch_failure_for_acks(
                     &self.domain,
                     &self.owner.node,
-                    &self.general_error_policy,
                     batch.acks.iter(),
                     // The entrypoint's own route machinery failed, as a processor's internal error.
                     MessageErrorClass::INTERNAL,
@@ -915,7 +913,6 @@ impl BranchRuntime {
                     &self.domain,
                     self.owner.node.kind,
                     &self.owner.node.identifier,
-                    &self.general_error_policy,
                     batch.acks.iter(),
                     &error,
                 );
@@ -992,7 +989,6 @@ impl BranchRuntime {
                     &self.domain,
                     processor.kind,
                     &processor.processor,
-                    &processor.general_error_policy,
                     batch.acks.iter(),
                     &error.change_context(RelayProcessorError::ExecutionTime),
                 );
@@ -1175,17 +1171,16 @@ impl BranchRuntime {
 }
 
 impl IngestorRouteTask {
-    /// Routes a failure of the route this task buffers through the entrypoint's own error policy.
-    pub(super) fn handle_general_error<C: error_stack::Context>(
+    /// Reports a failure of the route this task buffers, which names no row, and refuses `acks`.
+    pub(super) fn handle_batch_failure<C: error_stack::Context>(
         &self,
         acks: &[AckSet],
         error: &Report<C>,
     ) {
         if self.template.branch.owner.node.kind == ModelKind::Ingestor {
-            self.runtime_handle.handle_general_error_for_acks(
+            self.runtime_handle.handle_batch_failure_for_acks(
                 &self.domain,
                 &NodeRef::new(self.template.branch.owner.node.kind, &self.ingestor),
-                &self.template.branch.general_error_policy,
                 acks.iter(),
                 // The entrypoint's own route machinery failed, as a processor's internal error.
                 MessageErrorClass::INTERNAL,
@@ -1197,7 +1192,6 @@ impl IngestorRouteTask {
                     &self.domain,
                     self.template.branch.owner.node.kind,
                     &self.ingestor,
-                    &self.template.branch.general_error_policy,
                     acks.iter(),
                     error,
                 );
@@ -1215,7 +1209,7 @@ impl IngestorRouteTask {
         {
             Ok(branches) => branches,
             Err(failure) => {
-                self.handle_general_error(
+                self.handle_batch_failure(
                     &failure.preserved,
                     &failure
                         .error
@@ -1229,7 +1223,7 @@ impl IngestorRouteTask {
             nervix_primitives::task::consume_budget().await;
             match branch {
                 Ok(batch) => prepared.push(batch),
-                Err(failure) => self.handle_general_error(
+                Err(failure) => self.handle_batch_failure(
                     &failure.preserved,
                     &failure
                         .error
@@ -1253,7 +1247,7 @@ impl IngestorRouteTask {
         let batch = match RelayRecordBatch::concat(pending.batches) {
             Ok(batch) => batch,
             Err(error) => {
-                self.handle_general_error(
+                self.handle_batch_failure(
                     &acks,
                     &error.change_context(RouteOutputError::Concatenate {
                         relay: self.template.branch.root_relay.clone(),
@@ -1264,7 +1258,7 @@ impl IngestorRouteTask {
         };
         if let Err(error) = self.branch_sender.send(batch).await {
             let batch = error.0;
-            self.handle_general_error(
+            self.handle_batch_failure(
                 &batch.acks,
                 &Report::new(RouteOutputError::Forward {
                     relay: self.template.branch.root_relay.clone(),
@@ -1291,7 +1285,7 @@ impl IngestorRouteTask {
                 let snapshot = match domain_clock.snapshot() {
                     Ok(snapshot) => snapshot,
                     Err(error) => {
-                        self.handle_general_error(
+                        self.handle_batch_failure(
                             &batch.acks,
                             &error.change_context(RouteOutputError::BufferClock),
                         );
@@ -1302,7 +1296,7 @@ impl IngestorRouteTask {
                 if let Err(error) =
                     flush_timer.arm_flush(self.template.flush_policy, domain_clock, &snapshot)
                 {
-                    self.handle_general_error(
+                    self.handle_batch_failure(
                         &batch.acks,
                         &error.change_context(RouteOutputError::StartFlushDeadline {
                             relay: self.template.branch.root_relay.clone(),
@@ -1551,7 +1545,7 @@ impl IngestorRouteTask {
                 {
                     if let Err(error) = result {
                         let acks = self.pending_acks();
-                        self.handle_general_error(
+                        self.handle_batch_failure(
                             &acks,
                             &error.change_context(RouteOutputError::WaitFlushDeadline),
                         );
@@ -1561,7 +1555,7 @@ impl IngestorRouteTask {
                     if let Err(error) = self.flush_due(&domain_clock).await {
                         let acks = self.pending_acks();
                         let relay = self.template.branch.root_relay.clone();
-                        self.handle_general_error(
+                        self.handle_batch_failure(
                             &acks,
                             &error.change_context(RouteOutputError::InspectFlushDeadline { relay }),
                         );
@@ -1920,10 +1914,10 @@ impl BranchExecutionRuntime {
         }
     }
 
-    /// Routes one dispatch failure through the entrypoint's own error policy.
+    /// Reports one dispatch failure, which names no row.
     ///
-    /// Ingestors own a general error policy for their own intake, while every other branch
-    /// entrypoint reports through the internal processor policy.
+    /// An ingestor reports it as a batch failure of its own intake, while every other branch
+    /// entrypoint reports it as an internal processor error.
     fn report_dispatch_error<'a, C: error_stack::Context>(
         runtime_handle: &Runtime,
         domain: &DomainName,
@@ -1933,10 +1927,9 @@ impl BranchExecutionRuntime {
         error: &Report<C>,
     ) {
         if template.owner.node.kind == ModelKind::Ingestor {
-            runtime_handle.handle_general_error_for_acks(
+            runtime_handle.handle_batch_failure_for_acks(
                 domain,
                 &NodeRef::new(template.owner.node.kind, ingestor),
-                &template.general_error_policy,
                 acks,
                 // The entrypoint's own route machinery failed, as a processor's internal error.
                 MessageErrorClass::INTERNAL,
@@ -1947,7 +1940,6 @@ impl BranchExecutionRuntime {
                 domain,
                 template.owner.node.kind,
                 ingestor,
-                &template.general_error_policy,
                 acks,
                 error,
             );
@@ -1971,7 +1963,6 @@ impl BranchExecutionRuntime {
                     domain,
                     template.owner.node.kind,
                     ingestor,
-                    &template.general_error_policy,
                     completion.acks.iter(),
                     &Report::new(error).change_context(BranchEntrypointError::DispatchTask {
                         branch: BranchScope::from(&completion.key),
@@ -2394,7 +2385,7 @@ impl BranchExecutionRuntime {
                             break;
                         }
                     }
-                    _ = sleep(maintenance_sleep), if !ownership_frozen => {}
+                    _ = nervix_primitives::declare_timer!(deadline, "Wakes when the entry-point supervisor must scan for expired branches or save its next lifecycle snapshot", sleep(maintenance_sleep)), if !ownership_frozen => {}
                 }
             }
 
@@ -2912,7 +2903,6 @@ pub(super) async fn flush_branch_junction(
         branch,
         node_kind,
         processor,
-        general_error_policy,
         output_routes,
         materialized_values,
         execution_now,
@@ -2923,7 +2913,6 @@ pub(super) async fn flush_branch_junction(
             node_kind,
             entity_kind: ModelKind::Junction,
             processor,
-            general_error_policy,
             materialized_state: ProcessorMaterializedState::Admitted(materialized_values),
             execution_now,
         },

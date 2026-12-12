@@ -1698,8 +1698,12 @@ impl RequestState {
         }
     }
 
-    pub(crate) fn shutdown(&self) {
+    pub(crate) fn release_handlers(&self) {
         self.handlers.store(StdArc::new(HandlerTable::default()));
+    }
+
+    pub(crate) fn shutdown(&self) {
+        self.release_handlers();
         self.membership_changed.notify_waiters();
     }
 }

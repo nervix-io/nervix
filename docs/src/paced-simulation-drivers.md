@@ -32,7 +32,7 @@ with a 100 ms tick period and an equal admission skew, and this graph in it:
 | `simulated_readings` | Client ingestor of `reading` with `TIMESTAMP AT occurred_at` |
 | `live_readings` | Client ingestor of the same schema with `TIMESTAMP NOW`, for comparison |
 | `readings` | Relay of `observed_reading`, parametrized by sensor |
-| `rejected_readings` | Unparametrized relay of the rejection notices the ingestors' error routes publish |
+| `rejected_readings` | Unparametrized relay of the rejection notices the ingestors' error arms publish |
 | `observed_readings` | Attached client emitter of the constructed readings |
 | `rejection_notices` | Attached client emitter of the rejection notices |
 
@@ -44,14 +44,13 @@ of an error in a log:
 CREATE CLIENT PRODUCER INGESTOR simulated_readings
   FROM SCHEMA reading MODE ACK PARALLEL MAX 8 ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 2s ON QUIESCE SUSPEND
   TIMESTAMP AT occurred_at
+  ON VALIDATION ERROR SEND TO rejected_readings SET reading_id = input.reading_id, occurred_at = input.occurred_at, error_code = error.class, error_message = error.message
   TO readings
     INHERIT ALL
     SET admitted_at = now(),
         timestamp_source = 'at'
     PARAMETRIZED BY by_sensor SET sensor = message.sensor
-    FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-    ON ANY ERROR SEND TO rejected_readings SET reading_id = input.reading_id, occurred_at = input.occurred_at, error_code = error.class, error_message = error.message
-  ON GENERAL ERROR LOG;
+    FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
 ```
 
 The output emitter is attached, so a reading's batch completes for its producer only once a
@@ -66,8 +65,7 @@ CREATE CLIENT CONSUMER EMITTER observed_readings
     MODE ACK PARALLEL MAX 4 ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 2s
   INHERIT ALL
   BATCH MAX MESSAGES 256 MAX SIZE 256KiB
-  FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-  ON GENERAL ERROR LOG;
+  FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
 ```
 
 The exported schema carries the reading's own event time, `occurred_at`, and the domain time the

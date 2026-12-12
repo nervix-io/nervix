@@ -1354,7 +1354,7 @@ impl Runtime {
                     }
                     nervix_primitives::select! {
                         _ = changed => {}
-                        _ = sleep(self.inner.state_replication_poll_interval) => {}
+                        _ = nervix_primitives::expect_lint!(nervix::undeclared_timer, "REQUIRED WAIT recheck for a held batch (hybrid). https://app.clickup.com/t/86bd9guq8", sleep(self.inner.state_replication_poll_interval)) => {}
                         result = shutdown_rx.changed() => {
                             if result.is_err() || *shutdown_rx.borrow() {
                                 for ack in batch.acks.iter() {

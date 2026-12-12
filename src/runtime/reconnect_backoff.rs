@@ -109,7 +109,12 @@ impl SharedRemoteAckTiming {
     )]
     pub(in crate::runtime) async fn ack_alive_beat(&self, interval: &mut Option<Duration>) {
         let interval = *interval.get_or_insert_with(|| self.ack_alive_interval());
-        sleep(interval).await;
+        nervix_primitives::declare_timer!(
+            silence,
+            "Acknowledgement keepalive beat of held work",
+            sleep(interval)
+        )
+        .await;
     }
 }
 
@@ -293,11 +298,22 @@ impl RuntimeReconnectBackoff {
         shutdown_rx: &mut watch::Receiver<bool>,
         acks: &(impl AcknowledgementKeepalive + ?Sized),
     ) -> bool {
-        Self::wait_reporting_alive(Instant::now() + delay, None, timing, shutdown_rx, acks).await
+        nervix_primitives::declare_timer!(
+            retry,
+            "Waits to retry publishing or committing emitter work after failure",
+            setting = "RETRY POLICY BACKOFF, MAX or runtime-reconnect-initial, runtime-reconnect-max" => Self::wait_reporting_alive(Instant::now() + delay, None, timing, shutdown_rx, acks)
+        ).await
     }
 
     /// Waits one committed alive interval of `timing`, reporting `acks` alive as the wait starts
     /// and as it ends, unless shutdown ends it first.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::timer(
+            caller,
+            reason = "The caller decides why it revisits work on the next acknowledgement beat"
+        )
+    )]
     pub(in crate::runtime) async fn wait_ack_alive_interval(
         timing: &SharedRemoteAckTiming,
         shutdown_rx: &mut watch::Receiver<bool>,
@@ -316,6 +332,14 @@ impl RuntimeReconnectBackoff {
 
     /// Waits until `deadline`, reporting `acks` alive as the wait starts, every alive interval and
     /// as it ends. `interval` is the alive interval the wait already read, if any.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::timer(
+            caller,
+            reason = "The caller supplies the reason for waiting while it keeps acknowledgements \
+                      alive"
+        )
+    )]
     async fn wait_reporting_alive(
         deadline: Instant,
         mut interval: Option<Duration>,

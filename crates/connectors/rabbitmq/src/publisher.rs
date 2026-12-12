@@ -804,7 +804,13 @@ impl RabbitMqChannel {
         let Some(deadline) = deadline else {
             return answered.await.map_err(UnconfirmedStop::ChannelLost);
         };
-        match timeout(deadline.bound(), answered).await {
+        match nervix_primitives::declare_timer!(
+            deadline,
+            "Bounds the wait by the operation's deadline",
+            timeout(deadline.bound(), answered)
+        )
+        .await
+        {
             Ok(answer) => answer.map_err(UnconfirmedStop::ChannelLost),
             Err(_) => Err(UnconfirmedStop::RoundTripElapsed(
                 deadline.elapsed("the round trip that ends a NO ACK write"),

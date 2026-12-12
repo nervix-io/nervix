@@ -79,7 +79,7 @@ class ValidationEntrypointTests(unittest.TestCase):
         shards = {}
         for value in values:
             shard = f"{value}/{len(values)}"
-            shards[shard] = self.nested_recipe("validate-ci", "1", shard)
+            shards[shard] = self.nested_recipe("validate-ci", "4", shard)
         return shards
 
     def work(self, *roots: str) -> set[str]:
@@ -116,8 +116,7 @@ class ValidationEntrypointTests(unittest.TestCase):
         self.assertIn("uses: actions/checkout@v4", checkout)
         self.assertIsNone(re.search(r"^          (ref|path|repository):", checkout, re.MULTILINE))
         validate = step_section(self.job, "Validate")
-        self.assertIn('          just validate-ci 1 "${SHARD}"\n', validate)
-        self.assertIn('          CARGO_BUILD_JOBS: "1"\n', validate)
+        self.assertIn('          just validate-ci 4 "${SHARD}"\n', validate)
         self.assertIn("          SHARD: ${{ matrix.shard }}/${{ strategy.job-total }}\n", validate)
         for key in ("if", "continue-on-error", "working-directory"):
             with self.subTest(key=key):

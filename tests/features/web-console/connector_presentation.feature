@@ -167,7 +167,6 @@ Feature: Visual connector choices follow the entity declarations
     When selector ".create-ingestor-route .create-ingestor-relay [data-value='events']" is clicked
     And selector ".create-ingestor-route .create-ingestor-inherit [data-inherit='all']" is clicked
     And selector ".create-ingestor-route .create-ingestor-flush [data-flush='immediate']" is clicked
-    And selector ".create-ingestor-general-error [data-error='log']" is clicked
     Then selector ".create-preview" contains "HEADERS { 'x-trace' = 'stream' }"
     When selector ".create-submit" is clicked
     Then selector ".create-status" contains "Completed"
@@ -227,7 +226,6 @@ Feature: Visual connector choices follow the entity declarations
     When selector ".create-ingestor-route .create-ingestor-relay [data-value='events']" is clicked
     And selector ".create-ingestor-route .create-ingestor-inherit [data-inherit='all']" is clicked
     And selector ".create-ingestor-route .create-ingestor-flush [data-flush='immediate']" is clicked
-    And selector ".create-ingestor-general-error [data-error='log']" is clicked
     Then selector ".create-preview" contains "MODE ACK PARALLEL MAX 12 BATCH TIMEOUT 250ms ACK TIMEOUT 5s"
     When selector ".create-submit" is clicked
     Then selector ".create-status" contains "Completed"

@@ -20,7 +20,7 @@ Feature: ClickHouse answers and table verification
         FROM SCHEMA event MODE ACK PARALLEL MAX 4 ACK TIMEOUT 30s
           RETRY POLICY BACKOFF 100ms MAX 1s ON QUIESCE SUSPEND
         TIMESTAMP NOW
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE CLICKHOUSE CLIENT db CONFIG {
         'addr' = '{{clickhouse_addr}}', 'user' = 'default', 'password' = 'nervix', 'timeout_ms' = '5000'
       };
@@ -28,7 +28,7 @@ Feature: ClickHouse answers and table verification
         MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s ON LOST IN FLIGHT RESEND
         VALUES { "clickhouse_user_id" = input.seq, "clickhouse_now" = NOW() AS STRING, "clickhouse_action" = input.action }
         BATCH MAX MESSAGES 1 MAX SIZE 1MiB
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     Then within "30s" DESCRIBE EMITTER "checked" on the leader node contains
@@ -68,7 +68,7 @@ Feature: ClickHouse answers and table verification
         FROM SCHEMA event MODE ACK PARALLEL MAX 4 ACK TIMEOUT 30s
           RETRY POLICY BACKOFF 100ms MAX 1s ON QUIESCE SUSPEND
         TIMESTAMP NOW
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE CLICKHOUSE CLIENT db CONFIG {
         'addr' = '{{clickhouse_addr}}', 'user' = 'default', 'password' = 'nervix', 'timeout_ms' = '5000'
       };
@@ -76,7 +76,7 @@ Feature: ClickHouse answers and table verification
         MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s ON LOST IN FLIGHT RESEND
         VALUES { "clickhouse_user_id" = input.seq, "clickhouse_now" = NOW() AS STRING, "clickhouse_action" = input.action }
         BATCH MAX MESSAGES 1 MAX SIZE 1MiB
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     And client "publisher" is connected to the leader node
@@ -124,7 +124,7 @@ Feature: ClickHouse answers and table verification
         FROM SCHEMA event MODE ACK PARALLEL MAX 4 ACK TIMEOUT 30s
           RETRY POLICY BACKOFF 100ms MAX 1s ON QUIESCE SUSPEND
         TIMESTAMP NOW
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE CLICKHOUSE CLIENT db CONFIG {
         'addr' = '{{clickhouse_addr}}', 'user' = 'default', 'password' = 'nervix', 'timeout_ms' = '5000'
       };
@@ -132,7 +132,7 @@ Feature: ClickHouse answers and table verification
         MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s ON LOST IN FLIGHT RESEND
         VALUES { "clickhouse_user_id" = input.seq, "clickhouse_now" = NOW() AS STRING, "clickhouse_action" = input.action }
         BATCH MAX MESSAGES 1 MAX SIZE 1MiB
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     And client "publisher" is connected to the leader node
@@ -173,7 +173,7 @@ Feature: ClickHouse answers and table verification
         FROM SCHEMA event MODE ACK PARALLEL MAX 4 ACK TIMEOUT 30s
           RETRY POLICY BACKOFF 100ms MAX 1s ON QUIESCE SUSPEND
         TIMESTAMP NOW
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE CLICKHOUSE CLIENT db CONFIG {
         'addr' = '{{clickhouse_addr}}', 'user' = 'reader_{{test_id}}', 'password' = 'reader', 'timeout_ms' = '5000'
       };
@@ -181,7 +181,7 @@ Feature: ClickHouse answers and table verification
         MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s ON LOST IN FLIGHT RESEND
         VALUES { "clickhouse_user_id" = input.seq, "clickhouse_now" = NOW() AS STRING, "clickhouse_action" = input.action }
         BATCH MAX MESSAGES 1 MAX SIZE 1MiB
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     And client "publisher" is connected to the leader node
@@ -221,7 +221,7 @@ Feature: ClickHouse answers and table verification
         FROM SCHEMA event MODE ACK PARALLEL MAX 4 ACK TIMEOUT 30s
           RETRY POLICY BACKOFF 100ms MAX 1s ON QUIESCE SUSPEND
         TIMESTAMP NOW
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE CLICKHOUSE CLIENT db CONFIG {
         'addr' = '{{clickhouse_addr}}', 'user' = 'late_{{test_id}}', 'password' = 'late', 'timeout_ms' = '5000'
       };
@@ -229,7 +229,7 @@ Feature: ClickHouse answers and table verification
         MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s ON LOST IN FLIGHT RESEND
         VALUES { "clickhouse_user_id" = input.seq, "clickhouse_now" = NOW() AS STRING, "clickhouse_action" = input.action }
         BATCH MAX MESSAGES 1 MAX SIZE 1MiB
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     Then within "30s" DESCRIBE EMITTER "checked" on the leader node contains
@@ -274,7 +274,7 @@ Feature: ClickHouse answers and table verification
         MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s ON LOST IN FLIGHT RESEND
         VALUES { "clickhouse_user_id" = input.seq, "clickhouse_now" = NOW() AS STRING, "clickhouse_action" = input.action }
         BATCH MAX MESSAGES 1 MAX SIZE 1MiB
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     Then within "30s" DESCRIBE EMITTER "checked" on the leader node contains
@@ -303,7 +303,7 @@ Feature: ClickHouse answers and table verification
       CREATE RELAY rejected_events SCHEMA rejected_event UNPARAMETRIZED;
       CREATE CLIENT PRODUCER INGESTOR events_in FROM SCHEMA event MODE ACK PARALLEL MAX 4 ACK TIMEOUT 30s
         RETRY POLICY BACKOFF 100ms MAX 1s ON QUIESCE SUSPEND TIMESTAMP NOW
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE CLICKHOUSE CLIENT db CONFIG {
         'addr' = '{{clickhouse_addr}}', 'user' = 'default', 'password' = 'nervix', 'timeout_ms' = '5000'
       };
@@ -311,8 +311,7 @@ Feature: ClickHouse answers and table verification
         MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s ON LOST IN FLIGHT RESEND
         VALUES { "clickhouse_user_id" = input.code, "clickhouse_action" = input.action }
         BATCH MAX MESSAGES 10 MAX SIZE 1MiB FLUSH IMMEDIATE
-        ON VALIDATION ERROR SEND TO rejected_events SET code = input.code, detail = error.message
-        ON GENERAL ERROR LOG;
+        ON VALIDATION ERROR SEND TO rejected_events SET code = input.code, detail = error.message;
       CREATE SUBSCRIPTION rejected_events_subscription TO rejected_events;
       START;
       """
@@ -349,7 +348,7 @@ Feature: ClickHouse answers and table verification
         FROM SCHEMA event MODE ACK PARALLEL MAX 4 ACK TIMEOUT 30s
           RETRY POLICY BACKOFF 100ms MAX 1s ON QUIESCE SUSPEND
         TIMESTAMP NOW
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE CLICKHOUSE CLIENT db CONFIG {
         'addr' = '{{clickhouse_addr}}', 'user' = 'default', 'password' = 'nervix', 'timeout_ms' = '5000'
       };
@@ -362,8 +361,7 @@ Feature: ClickHouse answers and table verification
           SET code = input.code,
               error_code = error.class,
               error_operation = error.operation,
-              external_code = error.external_code
-        ON GENERAL ERROR LOG;
+              external_code = error.external_code;
       CREATE SUBSCRIPTION rejected_events_subscription TO rejected_events;
       START;
       """

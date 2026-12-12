@@ -6,7 +6,8 @@
 //!
 //! - **Owns.** The eleven error classes and their typed ancestry, the outside system's code, the
 //!   error an operation raises before a node is named on it, the record its node attributes, the
-//!   class and node a runtime event reports, and the Arrow shape of the `error` scope.
+//!   class and node a runtime event reports, and the Arrow shape of the `error` scope with the
+//!   fields of it a program reads as sensitive.
 //! - **Depends on.** Node references, timestamps and Arrow's schema types.
 //! - **Must not know.** How an error is handled, routed, logged, counted or carried between nodes.
 
@@ -514,6 +515,9 @@ pub mod message_error_scope {
     pub const NODE: &str = "node";
     pub const NODE_KIND: &str = "node_kind";
     pub const EXTERNAL_CODE: &str = "external_code";
+    /// The bytes of a payload that failed before it became rows, which only an ingestor's own arms
+    /// see. It is always sensitive.
+    pub const PAYLOAD: &str = "payload";
 }
 
 #[cfg(feature = "arrow")]
@@ -549,8 +553,13 @@ impl StructuredMessageError {
             Field::new(NODE, DataType::Utf8, false),
             Field::new(NODE_KIND, DataType::Utf8, false),
             Field::new(EXTERNAL_CODE, DataType::Utf8, true),
+            Field::new(PAYLOAD, DataType::Binary, true),
         ]))
     }
+
+    /// The fields of the `error` scope a program reads as sensitive: the payload's bytes, which
+    /// can hold anything its source sent.
+    pub const SCOPE_SENSITIVE_FIELDS: [&'static str; 1] = [message_error_scope::PAYLOAD];
 }
 
 #[cfg(test)]

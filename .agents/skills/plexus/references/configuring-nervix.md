@@ -971,4 +971,4 @@ Runtime events and report-bearing log fields show the owning operation followed 
 chain. Read the deepest cause together with the node or clock context when diagnosing cadence,
 partition inspection, relay delivery, checkpoint, or error-route failures. A failed error-route
 dispatch includes the same report chain in its runtime event and negative acknowledgement;
-the configured error policy and retry classification still determine recovery.
+the configured error arms and retry classification still determine recovery.

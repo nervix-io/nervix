@@ -20,7 +20,7 @@ use async_trait::async_trait;
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_connector::*;
 use nervix_dns::{DnsConfiguration, DnsResolver, DnsSettings, NameServers};
-use nervix_execution::{Executor, MemoryClass};
+use nervix_execution::Executor;
 use nervix_models::{
     ClientConfigEntry, ClientPoolBounds, ConnectorEvent, ConnectorKind, DeclaredEvents,
     MessageErrorClass,
@@ -61,13 +61,13 @@ async fn resolver() -> (DnsResolver, tempfile::TempDir) {
 }
 
 /// Whether `handed` is the node's own `executor`: a charge taken through one shows in the other's
-/// budget.
+/// total.
 fn is_the_nodes_executor(handed: &Executor, executor: &Executor) -> bool {
-    let before = executor.memory(MemoryClass::Intake).reserved_bytes;
+    let before = executor.data_memory().total_bytes;
     let charge = handed
-        .try_reserve(MemoryClass::Intake, 64)
-        .assured("the fixture's intake class has room for sixty-four bytes");
-    let charged = executor.memory(MemoryClass::Intake).reserved_bytes;
+        .try_reserve(nervix_execution::DataKind::Source, 64)
+        .assured("the fixture's Data has room for sixty-four bytes");
+    let charged = executor.data_memory().total_bytes;
     drop(charge);
     charged == before + 64
 }
@@ -333,7 +333,7 @@ async fn an_ingestor_publishes_its_failures_through_the_handle_it_is_driven_with
     );
 }
 
-/// Acknowledgements that record how the node's general error policy settled them.
+/// Acknowledgements that record how a reported batch failure settled them.
 #[derive(Default)]
 struct RecordedAcknowledgements {
     rejected: Arc<Mutex<Vec<String>>>,
@@ -384,7 +384,7 @@ async fn an_emitter_keeps_the_handle_it_was_opened_with_and_reaches_every_servic
     host.record_prepared_payload(EmitterPayloadMeasurement::sized(2, 64));
     host.record_payload_subdivisions(3);
     host.report_error("session replaced".to_string());
-    host.handle_general_error(
+    host.handle_batch_failure(
         &EmitterRecordAcknowledgements::new(RecordedAcknowledgements::default()),
         MessageErrorClass::INTERNAL,
         "the destination refused the write".to_string(),
@@ -398,7 +398,7 @@ async fn an_emitter_keeps_the_handle_it_was_opened_with_and_reaches_every_servic
     assert_eq!(observed.subdivisions, 3);
     assert_eq!(observed.reported_errors, ["session replaced"]);
     assert_eq!(
-        observed.general_errors,
+        observed.batch_failures,
         [(
             MessageErrorClass::INTERNAL,
             "the destination refused the write".to_string()

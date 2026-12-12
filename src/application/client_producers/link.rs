@@ -330,9 +330,13 @@ impl ProducerLinks {
             let link = self.link_to(owner);
             match link.commands.send(command) {
                 Ok(()) => {
-                    return match nervix_primitives::time::timeout(
-                        self.inner.settings.producer_open_timeout(),
-                        answer,
+                    return match nervix_primitives::declare_timer!(
+                        deadline,
+                        "Bounds the wait by the operation's deadline",
+                        nervix_primitives::time::timeout(
+                            self.inner.settings.producer_open_timeout(),
+                            answer,
+                        )
                     )
                     .await
                     {
@@ -530,15 +534,19 @@ struct ServingLink {
 impl ServingLink {
     async fn run(mut self, mut commands: mpsc::UnboundedReceiver<LinkCommand>) {
         let deadline = Instant::now() + self.links.inner.settings.producer_open_timeout();
-        let opened = nervix_primitives::time::timeout_at(
+        let opened = nervix_primitives::declare_timer!(
             deadline,
-            self.links.inner.interconnect.open_duplex_stream(
-                &self.owner,
-                OpenClientProducerLink {
-                    serving_node: self.links.inner.local_node.clone(),
-                    heartbeat: self.links.inner.settings.announced_heartbeat(),
-                },
-            ),
+            "Bounds the wait by the operation's deadline",
+            nervix_primitives::time::timeout_at(
+                deadline,
+                self.links.inner.interconnect.open_duplex_stream(
+                    &self.owner,
+                    OpenClientProducerLink {
+                        serving_node: self.links.inner.local_node.clone(),
+                        heartbeat: self.links.inner.settings.announced_heartbeat(),
+                    },
+                ),
+            )
         )
         .await;
         let (sender, mut receiver) = match opened {
@@ -553,14 +561,19 @@ impl ServingLink {
                 return;
             }
         };
-        let peer_heartbeat =
-            match nervix_primitives::time::timeout_at(deadline, receiver.next()).await {
-                Ok(Ok(Some(ClientProducerLinkEvent::LinkOpened { heartbeat }))) => heartbeat,
-                _ => {
-                    self.end(&mut commands);
-                    return;
-                }
-            };
+        let peer_heartbeat = match nervix_primitives::declare_timer!(
+            deadline,
+            "Bounds the wait by the operation's deadline",
+            nervix_primitives::time::timeout_at(deadline, receiver.next())
+        )
+        .await
+        {
+            Ok(Ok(Some(ClientProducerLinkEvent::LinkOpened { heartbeat }))) => heartbeat,
+            _ => {
+                self.end(&mut commands);
+                return;
+            }
+        };
         let (items, queued) = mpsc::unbounded_channel();
         let mut writer = nervix_primitives::task::spawn(write_link(
             sender,
@@ -593,7 +606,7 @@ impl ServingLink {
                     };
                     self.command(command, &items);
                 }
-                () = nervix_primitives::time::sleep_until(last_heard + peer_heartbeat.silence_limit()) => {
+                () = nervix_primitives::declare_timer!(silence, "Ends the link when the owning node is silent", nervix_primitives::time::sleep_until(last_heard + peer_heartbeat.silence_limit())) => {
                     debug!(owner = %self.owner, "the owning node fell silent on a client producer link");
                     break;
                 }
@@ -823,7 +836,11 @@ async fn write_link(
     mut items: mpsc::UnboundedReceiver<ClientProducerLinkItem>,
     heartbeat_interval: Duration,
 ) {
-    let mut heartbeat = nervix_primitives::time::interval(heartbeat_interval);
+    let mut heartbeat = nervix_primitives::declare_timer!(
+        silence,
+        "Serving node's idle heartbeat on a producer link",
+        nervix_primitives::time::interval(heartbeat_interval)
+    );
     heartbeat.set_missed_tick_behavior(MissedTickBehavior::Delay);
     loop {
         nervix_primitives::task::consume_budget().await;
@@ -918,7 +935,11 @@ struct OwnerLink {
 
 impl OwnerLink {
     async fn run(mut self, mut items: DuplexItems<ClientProducerLinkItem>) {
-        let mut heartbeat = nervix_primitives::time::interval(self.settings.heartbeat_interval());
+        let mut heartbeat = nervix_primitives::declare_timer!(
+            silence,
+            "Owning node's heartbeat on a producer link",
+            nervix_primitives::time::interval(self.settings.heartbeat_interval())
+        );
         heartbeat.set_missed_tick_behavior(MissedTickBehavior::Delay);
         let mut last_heard = Instant::now();
         loop {
@@ -953,7 +974,7 @@ impl OwnerLink {
                         break;
                     }
                 }
-                () = nervix_primitives::time::sleep_until(last_heard + self.peer_heartbeat.silence_limit()) => {
+                () = nervix_primitives::declare_timer!(silence, "Ends the link when the serving node is silent", nervix_primitives::time::sleep_until(last_heard + self.peer_heartbeat.silence_limit())) => {
                     debug!(
                         serving_node = %self.serving_node,
                         "a serving node fell silent on a client producer link"

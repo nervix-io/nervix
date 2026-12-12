@@ -34,6 +34,12 @@ use tempfile::{TempDir, tempdir};
 
 use super::*;
 
+#[cfg(all(
+    unix,
+    not(any(feature = "loom", feature = "shuttle", feature = "turmoil"))
+))]
+mod fips_tls;
+
 /// Counts allocations per thread, so a test can prove that an operation allocates nothing.
 #[global_allocator]
 static ALLOCATIONS: alloc_count::AllocCounter = alloc_count::AllocCounter(std::alloc::System);

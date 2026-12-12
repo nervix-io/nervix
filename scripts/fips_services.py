@@ -41,6 +41,7 @@ class Operation:
     service: str | None
     parameters: tuple[str, ...]
     indicator_unavailable: str | None
+    qualification_blocker: str | None
 
 
 def parse_inventory(text: str) -> dict[str, Operation]:
@@ -56,17 +57,20 @@ def parse_inventory(text: str) -> dict[str, Operation]:
         service = None
         parameters = ()
         indicator_unavailable = None
+        qualification_blocker = None
         if outcome == "approved":
             service = row.text("service")
             parameters = row.texts("parameters", empty=False)
             indicator_unavailable = row.text("indicator_unavailable", required=False)
+            qualification_blocker = row.text("qualification_blocker", required=False)
         row.finish()
         assert identifier is not None and outcome is not None and owner is not None
         assert scope is not None and reason is not None
         if identifier in inventory:
             raise FipsError(f"the service inventory declares {identifier} twice")
         inventory[identifier] = Operation(
-            identifier, outcome, owner, sources, scope, reason, service, parameters, indicator_unavailable
+            identifier, outcome, owner, sources, scope, reason, service, parameters,
+            indicator_unavailable, qualification_blocker,
         )
     fields.finish()
     return inventory
@@ -255,7 +259,11 @@ def judge(
 ) -> list[str]:
     """Return every failed condition for the named candidate. A missing input refuses the release."""
 
-    problems: list[str] = []
+    problems = [
+        f"{operation.identifier}: qualification pending. {operation.qualification_blocker}"
+        for operation in inventory.values()
+        if operation.qualification_blocker is not None
+    ]
     try:
         image, image_digest = _record(directory / REPORTS["image"])
         verdict = fips_module.judge_release(module, identity.target, as_of, image)

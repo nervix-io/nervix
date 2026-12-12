@@ -634,12 +634,16 @@ impl SessionServiceImpl {
         processor: &CreateInferencer,
         path: &std::path::Path,
     ) -> error_stack::Result<(), InferencerBindingValidationError> {
-        let model_metadata = match nervix_primitives::time::timeout(
-            self.inner
-                .operational
-                .control_plane
-                .model_inspection_timeout(),
-            self.inspect_inferencer_model_metadata(processor, path),
+        let model_metadata = match nervix_primitives::declare_timer!(
+            deadline,
+            "Bounds the wait by the operation's deadline",
+            nervix_primitives::time::timeout(
+                self.inner
+                    .operational
+                    .control_plane
+                    .model_inspection_timeout(),
+                self.inspect_inferencer_model_metadata(processor, path),
+            )
         )
         .await
         {
@@ -1593,6 +1597,7 @@ mod tests {
             mode: AckMode::Attached,
             filter_where: None,
             materialized_state: Vec::new(),
+            error_arms: nervix_models::ErrorArms::NONE,
         }
     }
 

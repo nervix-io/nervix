@@ -21,8 +21,7 @@ Feature: Typed array and vector expressions
         TO numbers
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+          FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       CREATE JUNCTION make_arrays
         FROM numbers
         UNPARAMETRIZED
@@ -85,8 +84,7 @@ Feature: Typed array and vector expressions
         TO sources
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+          FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       CREATE JUNCTION vector_functions
         FROM sources
         UNPARAMETRIZED
@@ -162,8 +160,7 @@ Feature: Typed array and vector expressions
         TO sources
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+          FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       """
     And these Plexus commands fail with "SET field 'exposed' would store sensitive data in a non-sensitive output field"
       """

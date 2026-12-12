@@ -447,10 +447,10 @@ and invocation argument.
    names its fields.
 4. It passes every remaining row on as output. The rows it exports are set in a filter bitmap
    directly from their indices.
-5. A returned `RuntimeError` fails the whole batch through the node's general error handling. The
-   host keeps its report beneath a `PlannedGeneralError` that names the program by its clause and
-   the step that failed, and hands back the acknowledgements of every message of the batch with
-   it; the report is rendered only when the error policy reports the failure.
+5. A returned `RuntimeError` fails the whole batch, which no error arm handles. The host keeps its
+   report beneath a `PlannedGeneralError` that names the program by its clause and the step that
+   failed, and hands back the acknowledgements of every message of the batch with it; the report is
+   rendered only when the node reports the failure.
 
 A parametrization program keeps the same split. A row whose key assignment failed keeps its
 `SideError` as a typed outcome for its route. A `RuntimeError` fails the whole batch.
@@ -1386,7 +1386,7 @@ uses a fixed-size Arrow list.
 | Fixed shape | Arrow's `i32::MAX` bounds each fixed width and the product of the necessarily present consecutive fixed levels in a fixed collection. `ArrayDimensions` checks the positive literal widths and addressable product of a reshape, which must equal the input element count. Flattening two fixed levels checks their product against the same fixed-width limit. |
 | Collected values | `CollectedSequence` requires the retained count to fit `i32`. During measurement, `SelectionShape` checks cumulative string bytes and variable-list offsets at each represented level against `i32::MAX`. Child capacities and byte charges use checked arithmetic. |
 | List statistic arguments | `ListPercentile` accepts literal percentiles in the inclusive range 0–100. Numeric elements and results follow the exact type and finite-result rules of the respective list functions. |
-| Expression execution and gather admission | `VmInlineRowLimit` defaults to 1,024 rows for inline VM execution. The gather reserves from `RelayMemory` and runs behind the data-path semaphore, whose permits default to one for each CPU (`--execution-data-path-permits`). |
+| Expression execution and gather admission | `VmInlineRowLimit` defaults to 1,024 rows for inline VM execution. The gather reserves in Data, as accepted work, and runs behind the data-path semaphore, whose permits default to one for each CPU (`--execution-data-path-permits`). |
 | Emitted batch | `RelayDecodedBytes` bounds the final decoded output. A bounded Arrow IPC writer applies `RelayEncodedBytes`. Both default to 1/96 of the node's memory, capped at 32 MiB. [Node Settings](node-settings.md#execution-capabilities). |
 
 The `window_collection` benchmark measures full emission, including IPC size qualification.
@@ -1534,7 +1534,7 @@ The failure is an `evaluation` error of operation `window`, offered to the route
 input row's acknowledgement is affected, since the window confirmed each row as it admitted it, and
 the window keeps its rows and steps as after any result. The routes the window emitted before the
 failing one keep their output. A failure after admission never empties the window: a window that
-cannot compute its results reports the failure through the processor's general error policy and
+cannot compute its results reports the failure, which names no row and so meets no error rule, and
 keeps its rows, and a publication of the live window that fails keeps every row, is reported as an
 `INTERNAL` error the same way and is tried again at the next publication. Only the eviction or
 expiry of a branch, and a window whose routes are all gone, clear rows the window accepted.
