@@ -320,11 +320,16 @@ bytes to the transport unchanged and verifies what it receives. The server speak
 accepts no message compression, and sets gRPC's message limits to the frame limit, so a message
 above it is refused before it is buffered.
 
-The listener serves plaintext HTTP/2 on `--addr` (`NERVIX_ADDR`, default `127.0.0.1:47391`) and
-advertises `--grpc-advertise-addr` (`NERVIX_GRPC_ADVERTISE_ADDR`), or the listen address when that
-is unset. `--grpc-mode https` (`NERVIX_GRPC_MODE`) serves the listener over TLS on
-`--grpc-https-listen-addr` instead and advertises `--grpc-https-advertise-addr`. HTTPS requires
-`--grpc-tls-cert` (`NERVIX_GRPC_TLS_CERT`) and `--grpc-tls-key` (`NERVIX_GRPC_TLS_KEY`), naming the
+The listener serves plaintext HTTP/2 on `--client-session-grpc-server-http-listen-addr`
+(`NERVIX_CLIENT_SESSION_GRPC_SERVER_HTTP_LISTEN_ADDR`, default `127.0.0.1:47391`). It advertises
+`--client-session-grpc-server-http-advertise-addr`
+(`NERVIX_CLIENT_SESSION_GRPC_SERVER_HTTP_ADVERTISE_ADDR`), or the listen address when that is unset.
+`--client-session-grpc-server-transport-mode https`
+(`NERVIX_CLIENT_SESSION_GRPC_SERVER_TRANSPORT_MODE`) serves the listener over TLS on
+`--client-session-grpc-server-https-listen-addr` instead and advertises
+`--client-session-grpc-server-https-advertise-addr`. HTTPS requires
+`--client-session-grpc-server-tls-cert` (`NERVIX_CLIENT_SESSION_GRPC_SERVER_TLS_CERT`) and
+`--client-session-grpc-server-tls-key` (`NERVIX_CLIENT_SESSION_GRPC_SERVER_TLS_KEY`), naming the
 operator's PEM certificate chain and private key. The first certificate is the server's leaf and
 must cover the advertised hostname or IP address. Every node needs its own reachable advertised
 address and provisioned identity. The Kubernetes deployment runs the listener in plaintext mode.

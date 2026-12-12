@@ -224,11 +224,12 @@ admission prefixes remain volatile. A peer-pool publication retains the committe
 slots, and `RelaySliceCursor` advances a contiguous prefix only after confirmed admission.
 
 A Redis ingestor's plan carries its client's resolved entries and its subscription. Opening the
-ingestor reads a nonzero bounded message capacity and a validated idle deadline from those entries,
-so an opened instance always holds both. The ingestor's absent subscription means it needs a resume.
-An installed subscription owns its bounded receiver and exact reader task; close and suspend join
-that task before replacing it. Queued messages precede its terminal read failure. These handles,
-queued payloads and parsing state remain volatile and are never part of a persisted Model.
+ingestor reads a validated `max_message_size` and idle deadline from those entries, so an opened
+instance always holds both. The ingestor's absent subscription means it needs a resume. An
+installed subscription owns its connection, its bounded reply reader and its idle probe's progress;
+a read the host cancels leaves them for the next read, and close, suspend and a failed read drop
+them. The connection, partial replies and probe state remain volatile and are never part of a
+persisted Model.
 
 Running MQTT acknowledgement state distinguishes automatic acknowledgement from manual
 acknowledgement with its bounded QoS 0 capacity. Each queued QoS 0 outcome owns its permit until

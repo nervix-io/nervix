@@ -271,10 +271,10 @@ Clustered startup example:
 
 ```bash
 just server -- \
-  --addr 127.0.0.1:47391 \
+  --client-session-grpc-server-http-listen-addr 127.0.0.1:47391 \
   --http-listen-addr 0.0.0.0:8080 \
   --https-listen-addr 0.0.0.0:8443 \
-  --grpc-advertise-addr 10.0.0.10:47391 \
+  --client-session-grpc-server-http-advertise-addr 10.0.0.10:47391 \
   --cluster-id production \
   --node-id node-1 \
   --interconnect-listen-addr 0.0.0.0:47395 \

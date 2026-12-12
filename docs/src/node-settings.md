@@ -77,17 +77,17 @@ Each public listener enforces its own connection ceiling, independently of place
 | `--websocket-message-bytes` | 64 MiB | Ingest endpoint WebSocket message |
 | `--websocket-frame-bytes` | 16 MiB | Ingest endpoint WebSocket frame |
 | `--websocket-write-buffer-bytes` | 128 KiB | Outgoing bytes an endpoint or console WebSocket collects before writing |
-| `--grpc-header-bytes` | 16 KiB | HTTP/2 header list |
-| `--grpc-concurrency` | 128 | Concurrent request handlers per gRPC connection |
-| `--grpc-request-timeout` | 120 s | gRPC handler response deadline; an established streaming response keeps its lifetime |
-| `--grpc-max-streams` | 256 | HTTP/2 streams per gRPC connection |
-| `--grpc-stream-window-bytes` | 1 MiB | HTTP/2 receive window of one gRPC stream |
-| `--grpc-connection-window-bytes` | 1 MiB | HTTP/2 receive window of one gRPC connection |
-| `--grpc-send-buffer-bytes` | 400 KiB | Response bytes one gRPC stream queues before it waits |
-| `--grpc-max-pending-reset-streams` | 20 | Client-reset gRPC streams that may wait unaccepted |
-| `--grpc-max-error-reset-streams` | 1,024 | gRPC streams the listener resets for a client's protocol errors |
-| `--grpc-keepalive-interval` | 30 s | HTTP/2 server ping interval |
-| `--grpc-keepalive-timeout` | 20 s | HTTP/2 ping acknowledgement budget |
+| `--client-session-grpc-server-max-header-list-bytes` | 16 KiB | HTTP/2 header list |
+| `--client-session-grpc-server-max-handlers-per-connection` | 128 | Concurrent request handlers per gRPC connection |
+| `--client-session-grpc-server-request-handler-timeout` | 120 s | gRPC handler response deadline; an established streaming response keeps its lifetime |
+| `--client-session-grpc-server-max-streams-per-connection` | 256 | HTTP/2 streams per gRPC connection |
+| `--client-session-grpc-server-stream-receive-window-bytes` | 1 MiB | HTTP/2 receive window of one gRPC stream |
+| `--client-session-grpc-server-connection-receive-window-bytes` | 1 MiB | HTTP/2 receive window of one gRPC connection |
+| `--client-session-grpc-server-stream-send-buffer-bytes` | 400 KiB | Response bytes one gRPC stream queues before it waits |
+| `--client-session-grpc-server-max-pending-reset-streams` | 20 | Client-reset gRPC streams that may wait unaccepted |
+| `--client-session-grpc-server-max-error-reset-streams` | 1,024 | gRPC streams the listener resets for a client's protocol errors |
+| `--client-session-grpc-server-keepalive-ping-interval` | 30 s | HTTP/2 server ping interval |
+| `--client-session-grpc-server-keepalive-ping-timeout` | 20 s | HTTP/2 ping acknowledgement budget |
 | `--listener-tcp-keepalive-time` | 60 s | Kernel TCP keepalive idle time |
 | `--listener-tcp-keepalive-interval` | 10 s | Kernel keepalive probe interval |
 | `--listener-tcp-keepalive-retries` | 3 | Kernel unanswered probe count |
@@ -110,20 +110,20 @@ bound, so the default refuses nothing the byte bound admits.
 
 The gRPC listener sets every HTTP/2 limit itself rather than inheriting a library default. Its
 receive windows bound what clients send ahead of the listener's reading: one stream at most
-`--grpc-stream-window-bytes`, one connection across all of its streams at most
-`--grpc-connection-window-bytes`. Both are at most 2,147,483,647 bytes, the largest window HTTP/2
+`--client-session-grpc-server-stream-receive-window-bytes`, one connection across all of its streams at most
+`--client-session-grpc-server-connection-receive-window-bytes`. Both are at most 2,147,483,647 bytes, the largest window HTTP/2
 can advertise, and the connection window is at least 65,535 bytes, the window RFC 9113 gives every
 new connection, which a receiver can only raise. Clients of the gRPC listener therefore hold at
 most `--listener-max-connections` connection windows of input on a node, 1 GiB at the defaults. Each
-stream queues at most `--grpc-send-buffer-bytes` of responses before it waits for its client, at
-most 4,294,967,295 bytes, so one connection queues at most `--grpc-max-streams` times that. These
+stream queues at most `--client-session-grpc-server-stream-send-buffer-bytes` of responses before it waits for its client, at
+most 4,294,967,295 bytes, so one connection queues at most `--client-session-grpc-server-max-streams-per-connection` times that. These
 bounds are declared rather than charged to the intake pool, and the startup memory check does not
 add them. The windows never adapt to measured bandwidth, which would grow them past their declared
 size. The listener accepts HTTP/2 frames of up to 16 KiB, the frame every HTTP/2 peer must accept;
 the windows, not the frame size, bound what a connection buffers. HTTP/2's rapid-reset protection
 ends a connection with `ENHANCE_YOUR_CALM` when its client resets more than
-`--grpc-max-pending-reset-streams` streams the listener has not accepted yet, or makes the listener
-reset more than `--grpc-max-error-reset-streams` streams for its protocol errors.
+`--client-session-grpc-server-max-pending-reset-streams` streams the listener has not accepted yet, or makes the listener
+reset more than `--client-session-grpc-server-max-error-reset-streams` streams for its protocol errors.
 
 An endpoint or console WebSocket collects up to `--websocket-write-buffer-bytes` of outgoing frames
 before writing them to its connection. A peer that stops reading holds at most that buffer, one
@@ -1490,7 +1490,7 @@ on defaults too. Typed reports retain the definition owner's cause without flatt
 `nervix-server` reads its command line as one options group per area, each in its own file at the
 server's command-line edge and printed under its own heading by `--help`. One group holds the
 node's identity, its tags, listen and advertised addresses, the session transport mode
-(`--grpc-mode`), TLS files, name resolution files, storage paths, the collector it exports its own
+(`--client-session-grpc-server-transport-mode`), TLS files, name resolution files, storage paths, the collector it exports its own
 traces to, how it bootstraps or joins the cluster (`--allow-bootstrap`, `--cluster-bootstrap-host`),
 its initial administrator (`--default-user`, `--init-default-user-password`) and its storage key
 document (`--storage-keys-file` or `--storage-keys`, [Storage Keys](storage-keys.md)). Those are
@@ -1503,8 +1503,8 @@ named by its definition's
 the default its definition returns. Cluster-parameter help identifies it as a bootstrap default. Durations and byte quantities print in the edge's forms, such as `250ms`,
 `15m` and `64MiB`, which read back to exactly the same value.
 
-The session listener's `--grpc-tls-cert` and `--grpc-tls-key` paths belong to that provisioning
-group, with `NERVIX_GRPC_TLS_CERT` and `NERVIX_GRPC_TLS_KEY` as their environment variables. They
+The session listener's `--client-session-grpc-server-tls-cert` and `--client-session-grpc-server-tls-key` paths belong to that provisioning
+group, with `NERVIX_CLIENT_SESSION_GRPC_SERVER_TLS_CERT` and `NERVIX_CLIENT_SESSION_GRPC_SERVER_TLS_KEY` as their environment variables. They
 have no default and are both required in HTTPS mode; HTTP mode refuses them. Resolution produces
 an HTTP transport or an HTTPS transport carrying both paths. Material is validated and loaded
 once before startup opens listeners; changing it requires a node restart. Console TLS paths have
@@ -1528,7 +1528,7 @@ describes, defaults included.
 | `--dns-cache-entries`, `--dns-positive-max-ttl`, `--dns-negative-max-ttl`, `--dns-hook-lookup-budget`, `--dns-address-family-policy`, `--dns-trust-negative-answers`, `--dns-concurrent-lookups` | node capability | name resolution |
 | `--interconnect-concurrent-handshakes` and the other [transport capacities](#transport-resolver-and-database-capacities) | node capability | interconnect transport |
 | `--interconnect-relay-batch-bytes`, `--interconnect-relay-decoded-bytes`, `--interconnect-bulk-chunk-bytes`, `--interconnect-bulk-receive-window` | node capability | peer receive bounds |
-| `--listener-*`, `--http-body-bytes`, `--http-body-copy-bytes`, `--http-body-timeout`, `--http-refusal-drain-timeout`, `--websocket-message-bytes`, `--websocket-frame-bytes`, `--grpc-header-bytes`, `--grpc-concurrency`, `--grpc-request-timeout`, `--grpc-max-streams`, `--grpc-keepalive-interval`, `--grpc-keepalive-timeout` | node capability | [listener bounds](#listener-bounds) |
+| `--listener-*`, `--http-body-bytes`, `--http-body-copy-bytes`, `--http-body-timeout`, `--http-refusal-drain-timeout`, `--websocket-message-bytes`, `--websocket-frame-bytes`, `--client-session-grpc-server-max-header-list-bytes`, `--client-session-grpc-server-max-handlers-per-connection`, `--client-session-grpc-server-request-handler-timeout`, `--client-session-grpc-server-max-streams-per-connection`, `--client-session-grpc-server-keepalive-ping-interval`, `--client-session-grpc-server-keepalive-ping-timeout` | node capability | [listener bounds](#listener-bounds) |
 | `--vm-*`, `--wasm-stack-bytes`, `--wasm-memory-reservation-bytes`, `--udf-watchdog`, `--connector-retry-multiplier`, `--connector-retry-jitter-percent`, `--kafka-domain-assignment-retry`, `--partition-topology-poll-interval`, `--syslog-intake-queue-capacity`, `--syslog-read-chunk-bytes` | node capability | [engine and connector host](#engine-and-connector-host-capabilities) |
 | `--inspection-max-rows`, `--inspection-max-sections`, `--inspection-read-timeout` | node capability | [state inspection](#state-inspection-capabilities) |
 | `--entity-labels-max-count`, `--entity-labels-max-key-bytes`, `--entity-labels-max-value-bytes`, `--entity-labels-max-bytes` | cluster parameter | [entity label limits](#entity-label-limits) |

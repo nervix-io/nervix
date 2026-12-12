@@ -16,13 +16,18 @@ use crate::{
     },
 };
 
+/// `MAX BRANCHES <n>`, the parametrizer's total of live branches, shared by CREATE and ALTER.
+fn max_branches_count<'src>()
+-> impl Parser<'src, &'src [Token], NonZeroU64, extra::Err<ParseError<'src>>> + Clone {
+    kw_phrase2(Identifier::Max, Identifier::Branches).ignore_then(nonzero_u64_value(
+        "max_branches",
+        "MAX BRANCHES must be greater than 0",
+    ))
+}
+
 fn max_branches<'src>()
 -> impl Parser<'src, &'src [Token], NonZeroU64, extra::Err<ParseError<'src>>> + Clone {
-    kw_phrase2(Identifier::Max, Identifier::Branches)
-        .ignore_then(nonzero_u64_value(
-            "max_branches",
-            "MAX BRANCHES must be greater than 0",
-        ))
+    max_branches_count()
         .then_ignore(kw(Identifier::Evict))
         .then_ignore(kw(Identifier::Lru))
 }
@@ -77,8 +82,12 @@ pub fn create_parametrizer_parser<'src>()
 pub fn alter_parametrizer_parser<'src>()
 -> impl Parser<'src, &'src [Token], AlterParametrizer, extra::Err<ParseError<'src>>> + Clone {
     let operation = kw(Identifier::Set)
-        .ignore_then(parametrizer_partitions())
-        .map(|partitions| AlterParametrizerOperation::SetPartitions { partitions })
+        .ignore_then(choice((
+            parametrizer_partitions()
+                .map(|partitions| AlterParametrizerOperation::SetPartitions { partitions }),
+            max_branches_count()
+                .map(|max_branches| AlterParametrizerOperation::SetMaxBranches { max_branches }),
+        )))
         .boxed();
 
     kw(Identifier::Alter)
@@ -487,9 +496,82 @@ mod tests {
     }
 
     #[test]
+    fn parses_alter_parametrizer_set_max_branches() {
+        let input = "ALTER PARAMETRIZER by_tenant SET MAX BRANCHES 200;";
+
+        let parsed =
+            parse_alter_parametrizer_tokens(&to_tokens(input)).expect("parse should succeed");
+
+        assert_eq!(parsed.parametrizer.as_str(), "by_tenant");
+        assert_eq!(
+            parsed.operations,
+            vec![AlterParametrizerOperation::SetMaxBranches {
+                max_branches: nonzero!(200u64),
+            }]
+        );
+        assert_eq!(parsed.requested_partitions(), None);
+        assert_eq!(
+            parsed
+                .to_canonical_plexus()
+                .expect("an alteration renders its canonical text"),
+            "ALTER PARAMETRIZER by_tenant SET MAX BRANCHES 200;"
+        );
+    }
+
+    #[test]
+    fn parses_a_partition_count_and_a_maximum_in_one_alteration() {
+        let input = "alter parametrizer by_tenant set partitions 4, set max branches 8";
+
+        let parsed =
+            parse_alter_parametrizer_tokens(&to_tokens(input)).expect("parse should succeed");
+
+        assert_eq!(
+            parsed.operations,
+            vec![
+                AlterParametrizerOperation::SetPartitions {
+                    partitions: ParametrizerPartitions::Direct(nonzero!(4u16)),
+                },
+                AlterParametrizerOperation::SetMaxBranches {
+                    max_branches: nonzero!(8u64),
+                },
+            ]
+        );
+        assert_eq!(
+            parsed.requested_partitions(),
+            Some(ParametrizerPartitions::Direct(nonzero!(4u16)))
+        );
+        let canonical = parsed
+            .to_canonical_plexus()
+            .expect("an alteration renders its canonical text");
+        assert_eq!(
+            canonical,
+            "ALTER PARAMETRIZER by_tenant SET PARTITIONS 4, SET MAX BRANCHES 8;"
+        );
+        assert_eq!(
+            parse_alter_parametrizer(&canonical).expect("the canonical text parses"),
+            parsed
+        );
+    }
+
+    #[test]
+    fn rejects_alter_parametrizer_set_zero_max_branches() {
+        let error = parse_alter_parametrizer("ALTER PARAMETRIZER by_tenant SET MAX BRANCHES 0;")
+            .expect_err("a parametrizer holds at least one branch");
+
+        assert!(
+            format!("{error:#}").contains("MAX BRANCHES must be greater than 0"),
+            "the refusal names the bound: {error:#}"
+        );
+    }
+
+    #[test]
     fn rejects_alter_parametrizer_operations_it_does_not_offer() {
         parse_alter_parametrizer_tokens(&to_tokens("ALTER PARAMETRIZER by_tenant SET TTL 5m;"))
-            .expect_err("ALTER PARAMETRIZER changes only the partition count");
+            .expect_err("ALTER PARAMETRIZER changes only the partition count and the maximum");
+        parse_alter_parametrizer_tokens(&to_tokens(
+            "ALTER PARAMETRIZER by_tenant SET MAX BRANCHES 8 EVICT LRU;",
+        ))
+        .expect_err("the eviction policy is the declaration's and is not altered");
     }
 
     #[test]
@@ -500,10 +582,21 @@ mod tests {
     }
 
     #[test]
-    fn suggests_partitions_after_set() {
+    fn suggests_partitions_and_the_maximum_after_set() {
         let input = "ALTER PARAMETRIZER by_tenant SET ";
+        let mut suggestions = suggest_alter_parametrizer(input, input.len());
+        suggestions.sort();
+        assert_eq!(
+            suggestions,
+            vec!["MAX BRANCHES".to_string(), "PARTITIONS".to_string()]
+        );
+    }
+
+    #[test]
+    fn suggests_the_count_after_set_max_branches() {
+        let input = "ALTER PARAMETRIZER by_tenant SET MAX BRANCHES ";
         let suggestions = suggest_alter_parametrizer(input, input.len());
-        assert_eq!(suggestions, vec!["PARTITIONS".to_string()]);
+        assert_eq!(suggestions, vec!["max_branches".to_string()]);
     }
 
     #[test]
