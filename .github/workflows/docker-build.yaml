@@ -795,7 +795,7 @@ jobs:
     # `just book` recaptures the console screenshots and renders the nervix-cli
     # reference from the current binary, so this job compiles the workspace and
     # drives a real browser rather than only rendering Markdown.
-    timeout-minutes: 60
+    timeout-minutes: 90
     # The label's run and a push's run of one pull request are in different workflow groups, so the
     # newer book build replaces the older one here and only one of them publishes.
     concurrency:
