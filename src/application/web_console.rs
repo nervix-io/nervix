@@ -31,7 +31,6 @@ use hyper::{
         ACCESS_CONTROL_ALLOW_HEADERS, ACCESS_CONTROL_ALLOW_METHODS, ACCESS_CONTROL_ALLOW_ORIGIN,
         CONNECTION, LOCATION, SEC_WEBSOCKET_ACCEPT, SEC_WEBSOCKET_KEY, UPGRADE,
     },
-    service::service_fn,
     upgrade,
 };
 use hyper_util::rt::TokioIo;
@@ -63,6 +62,7 @@ use super::{
     },
     client_traffic::ClientCall,
     http_endpoint::{is_websocket_upgrade_request, response_with_bytes, text_response},
+    listener_io::http_service_fn,
     listener_settings::ListenerSettings,
     public_listener::PublicListener,
     session::{SessionTransport, websocket::console_websocket_config},
@@ -383,7 +383,7 @@ pub(in crate::application) async fn serve_web_console_http(
             if let Err(error) = super::listener_io::http_builder(settings)
                 .serve_connection(
                     io,
-                    service_fn(move |request| {
+                    http_service_fn(move |request| {
                         handle_web_console_request(service.clone(), peer, settings, request)
                     }),
                 )
@@ -445,7 +445,7 @@ pub(in crate::application) async fn serve_web_console_https(
             if let Err(error) = super::listener_io::http_builder(settings)
                 .serve_connection(
                     io,
-                    service_fn(move |request| {
+                    http_service_fn(move |request| {
                         handle_web_console_request(service.clone(), peer, settings, request)
                     }),
                 )

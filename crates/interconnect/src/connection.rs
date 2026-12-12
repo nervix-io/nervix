@@ -2760,6 +2760,13 @@ impl TransportState {
         }
     }
 
+    #[cfg(feature = "turmoil")]
+    pub(crate) fn release_host_registrations(&self) {
+        self.requests.release_handlers();
+        self.relay_owners
+            .store(StdArc::new(RelayOwnersPublication::default()));
+    }
+
     /// Stop admitting, retire every connection and wait for every task this transport runs to
     /// end. The streams in flight finish first. Only `ceiling`, the shutdown budget its caller
     /// passes, if any, forces the rest closed.

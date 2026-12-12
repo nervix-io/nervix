@@ -19,7 +19,7 @@
 
 use error_stack::ResultExt as _;
 use nervix_connector::{OfflineClientConfigError, client_config_value};
-use nervix_models::{ClientConfigEntry, ConnectorKind};
+use nervix_models::{ClientConfigEntry, ConnectorKind, NATS_MAX_MESSAGE_SIZE_KEY};
 
 /// Parse the current address without opening a connection or resolving its host.
 pub fn validate_client_configuration(
@@ -30,6 +30,8 @@ pub fn validate_client_configuration(
     address
         .parse::<async_nats::ServerAddr>()
         .change_context(OfflineClientConfigError::key("addr"))?;
+    crate::client::receive_size(config)
+        .change_context(OfflineClientConfigError::key(NATS_MAX_MESSAGE_SIZE_KEY))?;
     Ok(())
 }
 
@@ -40,10 +42,16 @@ mod tests {
     #[test]
     fn offline_address_check_uses_the_driver_without_a_server() {
         let config = |value: &str| {
-            [ClientConfigEntry {
-                key: "addr".to_string(),
-                value: value.to_string(),
-            }]
+            [
+                ClientConfigEntry {
+                    key: "addr".to_string(),
+                    value: value.to_string(),
+                },
+                ClientConfigEntry {
+                    key: "max_message_size".into(),
+                    value: "1048576".into(),
+                },
+            ]
         };
         validate_client_configuration(&config("nats://user:password@127.0.0.1:4222"))
             .expect("a driver-valid URL needs no running server");

@@ -46,7 +46,10 @@ use nervix_models::{
     OwnershipStateResetCause, OwnershipTransition, PlacedNode, ScheduledDomain, ScheduledNode,
     Unit,
 };
-use nervix_primitives::{sync::StdArc, time::sleep};
+use nervix_primitives::{
+    sync::StdArc,
+    time::{sleep, uuid_v7},
+};
 use tracing::{debug, info, warn};
 
 use super::{
@@ -438,7 +441,7 @@ impl AssignmentRelocation {
             Vec::new()
         };
         OwnershipTransition {
-            id: uuid::Uuid::now_v7().to_string(),
+            id: uuid_v7().to_string(),
             source,
             destination,
             state_recovery,
@@ -900,7 +903,7 @@ impl ForcedOwnershipRecoveryCoordinator<'_> {
         cause: OwnershipStateResetCause,
     ) {
         for moved in planned_ownership_moves(Some(current), Some(target)) {
-            Self::mark_reset(target, &moved, uuid::Uuid::now_v7().to_string(), cause);
+            Self::mark_reset(target, &moved, uuid_v7().to_string(), cause);
         }
     }
 
@@ -1101,7 +1104,7 @@ pub(in crate::application) fn mark_complete_ownership_transitions(
     current: Option<&ScheduledDomain>,
     planned: &mut ScheduledDomain,
 ) {
-    let transition_id = uuid::Uuid::now_v7().to_string();
+    let transition_id = uuid_v7().to_string();
     for moved in planned_ownership_moves(current, Some(planned)) {
         planned
             .placement

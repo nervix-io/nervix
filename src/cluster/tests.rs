@@ -1613,7 +1613,7 @@ async fn gossip_server(
         catchup_callback: None,
         extra_liveness_predicate: None,
     };
-    spawn_chitchat(config, Vec::new(), transport)
+    chitchat::spawn_chitchat(config, Vec::new(), transport)
         .await
         .assured("the in-process network opens each address once")
 }

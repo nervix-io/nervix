@@ -33,9 +33,15 @@ class TurmoilCoverageTests(unittest.TestCase):
         self.assertRegex(job, r"tool: [^\n]*\bcargo-llvm-cov\b")
         self.assertIn("pull-requests: write", job)
         self.assertIn("fetch-depth: 0", job)
+        self.assertRegex(step_section(job, "Install cargo tools"), r"tool: [^\n]*\btrunk\b")
+        build = step_section(job, "Build the Turmoil simulations")
+        self.assertIn("just build-web-console\n          just coverage-native-extras-build test-turmoil", build)
         run = step_section(job, "Turmoil simulations")
         self.assertIn("just coverage-native-extras test-turmoil --output target/turmoil.lcov", run)
-        self.assertIn("just test-turmoil-replay-check", step_section(job, "Turmoil failure replay"))
+        self.assertIn(
+            "just test-turmoil-replay-check target/native-coverage/test-turmoil",
+            step_section(job, "Turmoil failure replay"),
+        )
         report = step_section(job, "Report Turmoil patch line coverage")
         self.assertIn("if: success()", report)
         self.assertIn("continue-on-error: true", report)

@@ -613,8 +613,8 @@ admission is fenced.
 
 The current emitter Models carry explicit key expressions, source-partition routing and
 expression-only SQS FIFO groups. The dedicated database owns exactly four current keyspaces:
-`raft_f5600827419870d0_logs`, `raft_f5600827419870d0_meta`, `raft_f5600827419870d0_state` and
-`raft_f5600827419870d0_snapshots`, named by the stored-shape marker `f5600827419870d0` ([Keyspace
+`raft_4609a7c963482262_logs`, `raft_4609a7c963482262_meta`, `raft_4609a7c963482262_state` and
+`raft_4609a7c963482262_snapshots`, named by the stored-shape marker `4609a7c963482262` ([Keyspace
 Names And The Stored-Shape Marker](#keyspace-names-and-the-stored-shape-marker)). Opening it
 validates the complete keyspace namespace before reading any records. The committed
 cluster-parameter record stores ordered typed TLS cipher suites and key-exchange groups. Recovery
@@ -851,6 +851,13 @@ discovery reads that membership before Raft has published its live topology metr
 bootstrap leader can use surviving peers as authenticated gossip seeds. The stored endpoints are
 contact hints; current peer identity, incarnation, and endpoint still come from discovery. See
 [Cluster Interconnect](./interconnect.md#listener-and-peer-topology).
+
+The [whole-node Turmoil scenarios](./interconnect-simulation.md#whole-node-scenarios) start the
+normal Raft members with seeded election draws and simulated time. A member also supplies its
+seed when an inbound append stream starts a Raft worker. Each replacement host opens the files
+of the member it replaces. Replayed scenarios establish the observed election,
+replication and application progress under the named faults. The real-process recovery suites
+establish behavior across the durability boundaries and forced process endings above.
 
 ## Observability
 

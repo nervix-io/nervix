@@ -81,7 +81,13 @@ pub struct SyslogCollectorEmitter {
 }
 
 enum SyslogSender {
+    #[cfg(not(feature = "turmoil"))]
     Udp(UdpSocket),
+    #[cfg(feature = "turmoil")]
+    Udp {
+        socket: UdpSocket,
+        peer: SocketAddr,
+    },
     Tcp {
         stream: TcpStream,
         framing: SyslogFraming,
@@ -320,7 +326,15 @@ impl SyslogCollectorEmitter {
                     )
                     .await;
                     match connected {
+                        #[cfg(not(feature = "turmoil"))]
                         Ok(Ok(socket)) => return Ok(SyslogSender::Udp(socket)),
+                        #[cfg(feature = "turmoil")]
+                        Ok(Ok(socket)) => {
+                            return Ok(SyslogSender::Udp {
+                                socket,
+                                peer: attempt.address,
+                            });
+                        }
                         Ok(Err(error)) => failures.push(format!("{}: {error}", attempt.address)),
                         Err(_) => failures.push(format!(
                             "{}: no UDP setup within {:?}",
@@ -454,15 +468,12 @@ impl SyslogCollectorEmitter {
             });
         };
         let written = match &mut sender {
-            SyslogSender::Udp(socket) => {
-                let written = self.bounded(Self::send_datagram(socket, payload)).await;
-                match written {
-                    Ok(()) => Ok(()),
-                    Err(error) => Err(FrameWriteFailure {
-                        error,
-                        transfer: FrameTransfer::Separate,
-                    }),
-                }
+            #[cfg(not(feature = "turmoil"))]
+            SyslogSender::Udp(socket) => self.write_datagram(payload, socket.send(payload)).await,
+            #[cfg(feature = "turmoil")]
+            SyslogSender::Udp { socket, peer } => {
+                self.write_datagram(payload, socket.send_to(payload, *peer))
+                    .await
             }
             SyslogSender::Tcp { stream, framing } => {
                 self.write_stream(stream, StreamFrame::new(*framing, payload))
@@ -536,15 +547,26 @@ impl SyslogCollectorEmitter {
             .attach_printable(message)
     }
 
-    async fn send_datagram(socket: &UdpSocket, payload: &[u8]) -> EmitterWriteResult<()> {
-        let written = socket.send(payload).await.map_err(Self::publish_error)?;
-        if written != payload.len() {
-            return Err(Self::publish_error(format!(
-                "Syslog UDP socket accepted {written} of {} bytes",
-                payload.len()
-            )));
-        }
-        Ok(())
+    async fn write_datagram(
+        &self,
+        payload: &[u8],
+        send: impl std::future::Future<Output = std::io::Result<usize>>,
+    ) -> Result<(), FrameWriteFailure> {
+        self.bounded(async {
+            let written = send.await.map_err(Self::publish_error)?;
+            if written != payload.len() {
+                return Err(Self::publish_error(format!(
+                    "Syslog UDP socket accepted {written} of {} bytes",
+                    payload.len()
+                )));
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|error| FrameWriteFailure {
+            error,
+            transfer: FrameTransfer::Separate,
+        })
     }
 
     fn config_error(error: Report<crate::config::SyslogConfigError>) -> Report<EmitterOpenError> {
@@ -698,7 +720,7 @@ impl nervix_connector::EmitterConnector for SyslogCollectorEmitter {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "turmoil")))]
 #[cfg_attr(
     nervix_lint,
     nervix::layer(harness, reason = "test module remains outside product execution")

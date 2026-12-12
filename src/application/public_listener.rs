@@ -23,7 +23,7 @@
 
 use std::{convert::Infallible, io, net::SocketAddr, pin::Pin};
 
-use hyper::{Request, body::Incoming, service::service_fn};
+use hyper::{Request, body::Incoming};
 use hyper_util::rt::TokioIo;
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_interconnect::is_connection_accept_failure;
@@ -35,7 +35,10 @@ use nervix_primitives::{
 use nervix_recovery::Reported as _;
 use tracing::{debug, info, warn};
 
-use super::{listener_io::ListenerIo, listener_settings::ListenerSettings};
+use super::{
+    listener_io::{ListenerIo, http_service_fn},
+    listener_settings::ListenerSettings,
+};
 use crate::ConfiguredFaultInjection;
 #[cfg(feature = "testing")]
 use crate::fault_injection::ListenerAcceptFaults;
@@ -172,6 +175,7 @@ impl PublicListener {
                             continue;
                         }
                     };
+                    #[cfg(not(feature = "turmoil"))]
                     if let Err(error) = nervix_primitives::net::configure_tcp_keepalive(
                         &stream,
                         self.settings.tcp_keepalive_time(),
@@ -203,7 +207,7 @@ impl PublicListener {
             builder.keep_alive(false);
             let mut connection = builder.serve_connection(
                 TokioIo::new(stream),
-                service_fn(|_: Request<Incoming>| async {
+                http_service_fn(|_: Request<Incoming>| async {
                     let refusal = super::listener_capacity::InputRefusal::ConnectionCapacity;
                     let response = super::http_endpoint::text_response(
                         refusal.status(),

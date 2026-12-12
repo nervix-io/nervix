@@ -42,10 +42,11 @@ use rkyv::{Archive, Deserialize, Serialize};
 
 use super::{
     runner::{
-        ClockSkew, HostSupervisor, NetworkParameters, SemanticTrace, SimulatedEntropy,
-        SimulatedUtc, SimulationBounds, SimulationConfig, SimulationError, Topology,
+        HostSupervisor, NetworkParameters, SemanticTrace, SimulatedEntropy, SimulationBounds,
+        SimulationConfig, SimulationError, Topology,
     },
     scenario::{Scenario, ScenarioRun},
+    utc::{ClockSkew, SimulatedUtc},
 };
 
 mod backup;

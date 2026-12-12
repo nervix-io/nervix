@@ -21,6 +21,8 @@
     )
 )]
 
+use nervix_primitives::time::uuid_v7;
+
 use super::{
     relay_channel::{RelayAudience, RelayConsumerSelection, RelayPublication, RelayTryBroadcast},
     relay_held_messages::RelayHeldMessages,
@@ -321,7 +323,7 @@ impl RelayOutboundSequence {
     fn opened_at(now: Instant) -> Self {
         Self {
             idle_rotation: Duration::MAX,
-            channel_incarnation: uuid::Uuid::now_v7().into_bytes(),
+            channel_incarnation: uuid_v7().into_bytes(),
             next_sequence: 0,
             last_active_at: now,
         }

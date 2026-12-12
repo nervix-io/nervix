@@ -44,7 +44,7 @@ use nervix_models::{
 };
 use nervix_primitives::{
     sync::{Arc, CancellationToken},
-    time::Instant,
+    time::{Instant, uuid_v7},
 };
 use nervix_tls::OutwardTlsPolicy;
 use thiserror::Error;
@@ -513,7 +513,7 @@ impl UnavailableRowRequest {
         Self {
             id,
             error: RaisedMessageError {
-                reference: uuid::Uuid::now_v7(),
+                reference: uuid_v7(),
                 class: FailedErrorClass::Unavailable,
                 message,
                 operation: MessageErrorOperation::Publish,
@@ -744,7 +744,7 @@ impl<Id> RejectedEmitterMember<Id> {
         Self {
             id,
             error: RaisedMessageError {
-                reference: uuid::Uuid::now_v7(),
+                reference: uuid_v7(),
                 class,
                 message,
                 operation,
@@ -1597,6 +1597,9 @@ pub trait EmitterOutwardTls: Send + Sync + 'static {
 pub trait EmitterTaskEnd: Send + Sync + 'static {
     /// A token cancelled once the task has ended.
     fn cancellation(&self) -> CancellationToken;
+
+    /// Gives the driver a handle for the instance's terminal receive-limit failure.
+    fn client_receive_stop(&self) -> crate::ClientReceiveStop;
 }
 
 /// Every service exposed through one emitter host handle.
@@ -1911,6 +1914,18 @@ impl EmitterHost {
     )]
     pub fn cancellation(&self) -> CancellationToken {
         self.inner.services.cancellation()
+    }
+
+    /// Ends this instance on a terminal client failure and reports why its transport stopped.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::host_service(
+            cancellation,
+            reason = "a terminal client failure ends the instance at its host"
+        )
+    )]
+    pub fn client_receive_stop(&self) -> crate::ClientReceiveStop {
+        self.inner.services.client_receive_stop()
     }
 
     /// The pooled client the host leased for this emitter, as the pool type `K` of its connector.
