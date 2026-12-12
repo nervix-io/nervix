@@ -233,7 +233,7 @@ def run_owner_tests(record: dict, packages: Sequence[str], result_dir: Path) -> 
         "packages": list(packages), "outcome": outcome, "seconds": seconds, "log": relative(log_file),
     }
     if outcome != "passed":
-        raise RuntimeError(f"The proof packages' unit tests {outcome}; see {log_file}")
+        raise RuntimeError(f"The proof packages' unit tests {outcome}; see {relative(log_file)}")
 
 
 def discover(
@@ -247,9 +247,9 @@ def discover(
     status, entry["seconds"] = invoke(command, log_file, env)
     try:
         if status is None:
-            raise RuntimeError(f"Kani package discovery outlived {INVOCATION_TIMEOUT} s for {package}; see {log_file}")
+            raise RuntimeError(f"Kani package discovery outlived {INVOCATION_TIMEOUT} s for {package}; see {relative(log_file)}")
         if status:
-            raise RuntimeError(f"Kani package discovery failed for {package}; see {log_file}")
+            raise RuntimeError(f"Kani package discovery failed for {package}; see {relative(log_file)}")
         entry["compiled"] = check_compiled_discovery(discovery, target, package, all_proofs)
     except (RuntimeError, AssertionError) as error:
         entry["reason"] = str(error)
@@ -279,9 +279,9 @@ def verify_proof(
     try:
         if status is None:
             entry["outcome"] = "timeout"
-            raise RuntimeError(f"Kani outlived {INVOCATION_TIMEOUT} s for {proof['id']}; see {log_file}")
+            raise RuntimeError(f"Kani outlived {INVOCATION_TIMEOUT} s for {proof['id']}; see {relative(log_file)}")
         if not json_file.exists():
-            raise RuntimeError(f"Kani wrote no evidence for {proof['id']}; see {log_file}")
+            raise RuntimeError(f"Kani wrote no evidence for {proof['id']}; see {relative(log_file)}")
         evidence = subprocess.run(
             [
                 str(evidence_reader), str(json_file), str(data["kani_commit"]), str(data["cbmc_version"]),
@@ -291,9 +291,11 @@ def verify_proof(
             check=False,
         )
         if evidence.returncode:
-            raise RuntimeError(f"Incomplete or failed proof {proof['id']}; see {json_file} and {log_file}")
+            raise RuntimeError(
+                f"Incomplete or failed proof {proof['id']}; see {relative(json_file)} and {relative(log_file)}"
+            )
         if status:
-            raise RuntimeError(f"Kani failed with {status}; see {log_file}")
+            raise RuntimeError(f"Kani failed with {status}; see {relative(log_file)}")
         check_compiled_selection(verification, target, proof, previous_files)
     except (RuntimeError, AssertionError) as error:
         entry["reason"] = str(error)
@@ -307,6 +309,9 @@ def run(
     record_path: Path | None = None, owner_tests: bool = False,
 ) -> dict:
     started = time.monotonic()
+    if record_path:
+        # A run that fails before it records anything must not leave an earlier record behind.
+        record_path.unlink(missing_ok=True)
     source_dir = ROOT / "target/kani-src"
     driver = source_dir / "scripts/cargo-kani"
     if not driver.is_file():

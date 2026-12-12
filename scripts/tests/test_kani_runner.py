@@ -260,6 +260,19 @@ class RunRecordTest(unittest.TestCase):
         self.assertIn(f"## Kani proofs of revision `{REVISION}`: refused", text)
         self.assertIn(f"- the record is of revision {REVISION}, not of the tested revision {'b' * 40}", text)
 
+    def test_a_run_that_fails_before_recording_leaves_no_earlier_record(self):
+        stale = self.root / "target/kani/run.json"
+        kani_runner.write_record(self.record(), [stale])
+        self.assertEqual(self.judge(json.loads(stale.read_text())), [])
+        # This checkout has no pinned verifier, so the run fails before it records anything.
+        with self.assertRaisesRegex(RuntimeError, "Run just install-kani"):
+            kani_runner.run(PROOFS, PROOFS, DATA, record_path=stale)
+        self.assertFalse(stale.exists())
+        self.assertEqual(
+            kani_runner.judge(None, REVISION, DATA, PROOFS),
+            ["there is no run record: the proofs never finished a run"],
+        )
+
     def test_the_owner_tests_and_a_failed_run_appear_in_the_summary(self):
         record = self.record(outcomes={"third-proof": "not-run"})
         record["owner_tests"] = {"packages": ["first-package"], "outcome": "passed", "seconds": 3.25, "log": "x"}
