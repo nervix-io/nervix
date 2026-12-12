@@ -1597,6 +1597,9 @@ pub trait EmitterOutwardTls: Send + Sync + 'static {
 pub trait EmitterTaskEnd: Send + Sync + 'static {
     /// A token cancelled once the task has ended.
     fn cancellation(&self) -> CancellationToken;
+
+    /// Gives the driver a handle for the instance's terminal receive-limit failure.
+    fn client_receive_stop(&self) -> crate::ClientReceiveStop;
 }
 
 /// Every service exposed through one emitter host handle.
@@ -1911,6 +1914,18 @@ impl EmitterHost {
     )]
     pub fn cancellation(&self) -> CancellationToken {
         self.inner.services.cancellation()
+    }
+
+    /// Ends this instance on a terminal client failure and reports why its transport stopped.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::host_service(
+            cancellation,
+            reason = "a terminal client failure ends the instance at its host"
+        )
+    )]
+    pub fn client_receive_stop(&self) -> crate::ClientReceiveStop {
+        self.inner.services.client_receive_stop()
     }
 
     /// The pooled client the host leased for this emitter, as the pool type `K` of its connector.

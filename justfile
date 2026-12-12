@@ -3066,8 +3066,8 @@ test-relay-channel-mutants *args:
     #!/usr/bin/env bash
     set -euo pipefail
     selectors=(
-        'replace > with >= in Writer::try_reserve$'
-        'replace \|\| with && in Writer::try_reserve$'
+        'replace > with >= in State::direct_reserve$'
+        'replace \|\| with && in State::direct_reserve$'
         'replace match guard state.waiting != 0 with false in Writer::try_reserve$'
         'replace Granter::remove_cancelled with \(\)$'
         'replace == with != in Granter::finish$'
