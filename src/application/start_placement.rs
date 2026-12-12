@@ -193,7 +193,7 @@ impl SessionServiceImpl {
     /// resumes the START from its record, as it resumes every command in progress, so a START
     /// never answers that its node is stopping.
     async fn wait_for_start_placement(&self) {
-        sleep(self.inner.operational.control_plane.scheduling_interval()).await;
+        nervix_primitives::expect_lint!(nervix::undeclared_timer, "START waits \"for the cluster to change\" by sleeping one scheduling interval. https://app.clickup.com/t/86bd72dxj", sleep(self.inner.operational.control_plane.scheduling_interval())).await;
     }
 
     /// The answer a START gives when placing its units failed: a redirect to the current leader,

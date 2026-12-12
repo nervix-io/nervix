@@ -1711,6 +1711,11 @@ fn when_controlled_nats_endpoint_forwards_everything(world: &mut ScenarioWorld) 
     controlled_nats_endpoint(world).forward_everything();
 }
 
+#[when(expr = "the controlled NATS endpoint forwards with an advertised maximum of {int} bytes")]
+fn when_controlled_nats_endpoint_advertises_maximum(world: &mut ScenarioWorld, bytes: u32) {
+    controlled_nats_endpoint(world).forward_with_max_payload(bytes);
+}
+
 /// Each connection forwards `publishes` more publishes and then stops reading what its client
 /// sends, while what the server sends still reaches the client.
 #[when(expr = "the controlled NATS endpoint holds what each client sends after {int} publishes")]
@@ -5075,6 +5080,34 @@ async fn given_nervix_server_process_is_started_with_these_options(
     start_ready_server_process(world, &options).await;
 }
 
+/// Starts a real server with an environment value, an option, or both. The table order is the
+/// order in which launch inputs are supplied, so precedence remains the command line's decision.
+#[given("a nervix-server process is started with these launch inputs")]
+async fn given_nervix_server_process_is_started_with_these_launch_inputs(
+    world: &mut ScenarioWorld,
+    #[step] step: &Step,
+) {
+    let table = step.table.as_ref().expect("the step lists launch inputs");
+    let mut inputs = Vec::with_capacity(table.rows.len());
+    for row in table.rows.iter().skip(1) {
+        let [source, name, value] = row.as_slice() else {
+            panic!("each row names its source, name and value, got {row:?}");
+        };
+        inputs.push(match source.as_str() {
+            "option" => ServerProcessOption::Written {
+                option: name.clone(),
+                value: value.clone(),
+            },
+            "environment" => ServerProcessOption::Environment {
+                variable: name.clone(),
+                value: value.clone(),
+            },
+            _ => panic!("unknown launch input source {source}"),
+        });
+    }
+    start_ready_server_process(world, &inputs).await;
+}
+
 #[when(
     expr = "a nervix-server process is started with environment variable {string} set to {string}"
 )]
@@ -7474,7 +7507,7 @@ impl IngestorLogicTransportFixture {
                 r#"
       CREATE NATS CLIENT logic_nats
         CONFIG {
-          'addr' = '{{nats_addr}}'
+          'addr' = '{{nats_addr}}', 'max_message_size' = 1048576
         };
 "#
             }
@@ -14292,6 +14325,50 @@ async fn when_interconnect_certificates_are_rotated(world: &mut ScenarioWorld) {
         .rotate_interconnect_certificates()
         .await
         .expect("failed to rotate interconnect certificates");
+}
+
+#[when(
+    expr = "a {int} node Nervix cluster attempts to start with classical interconnect credentials"
+)]
+async fn when_cluster_starts_with_classical_interconnect_credentials(
+    world: &mut ScenarioWorld,
+    node_count: usize,
+) {
+    initialize_scenario_identity(world);
+    let mut config = world.cluster_config.clone();
+    config.interconnect_certificate_profile =
+        crate::common::cluster::InterconnectCertificateProfile::Classical;
+    let attempt = Cluster::start_with_config(
+        node_count,
+        world.fault_injection.clone(),
+        config,
+        world.scenario_identity(),
+    )
+    .await;
+    match attempt {
+        Ok(cluster) => world.cluster = Some(cluster),
+        Err(error) => world.last_interconnect_attempt_error = Some(error.to_string()),
+    }
+}
+
+#[then("the classical interconnect credentials are allowed only by the ordinary build")]
+fn then_classical_interconnect_credentials_follow_the_build_policy(world: &mut ScenarioWorld) {
+    if nervix_crypto::provider::module_mode() == nervix_crypto::provider::ModuleMode::Fips {
+        assert!(
+            world
+                .last_interconnect_attempt_error
+                .as_deref()
+                .is_some_and(|error| error.contains("ML-DSA-65")),
+            "the FIPS build must require ML-DSA-65 credentials: {:?}",
+            world.last_interconnect_attempt_error
+        );
+    } else {
+        assert!(
+            world.cluster.is_some(),
+            "the ordinary build must accept the classical credentials: {:?}",
+            world.last_interconnect_attempt_error
+        );
+    }
 }
 
 #[when(
@@ -25043,7 +25120,7 @@ impl UnacknowledgedSourceFixture {
             Self::Nats => {
                 r#"
       CREATE NATS CLIENT unacknowledged_client CONFIG {
-        'addr' = '{{nats_addr}}'
+        'addr' = '{{nats_addr}}', 'max_message_size' = 1048576
       };"#
             }
             Self::Pulsar => {
@@ -25062,7 +25139,7 @@ impl UnacknowledgedSourceFixture {
                 r#"
       CREATE REDIS CLIENT unacknowledged_client POOL SIZE MIN 1 MAX 4 CONFIG {
         'addr' = '{{redis_addr}}',
-        'subscription_buffer_messages' = '1024',
+        'max_message_size' = '1048576',
         'idle_timeout_ms' = '30000'
       };"#
             }

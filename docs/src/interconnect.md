@@ -53,13 +53,12 @@ one production behavior, which is what every node uses:
   primitive boundary, `nervix_primitives::net`, which are Tokio's operating-system sockets, and
   peer names resolve through the node's own resolver, described in
   [Peer Name Resolution](#peer-name-resolution). In the dedicated `turmoil` test build the boundary
-  selects Turmoil's simulated TCP, and the peer resolver answers from the simulated DNS table
-  through the lookup the boundary offers in that build alone, never constructing the node
-  resolver; TLS, HTTP/2, the envelope codec, and Arrow IPC above them are the same code in every
-  build.
+  selects Turmoil's simulated TCP and the node resolver answers from the simulated DNS table.
+  TLS, HTTP/2, the envelope codec and Arrow IPC run above those sockets through the same owners.
 - **Certificate time.** Each credential bundle carries the one UTC clock its certificates are judged
   by, as described in [Peer Identity And Authentication](#peer-identity-and-authentication).
-  Production bundles use the system clock.
+  A whole-node simulation uses the UTC clock of its simulated host. Production bundles use the
+  system clock.
 - **Identity entropy.** The process epoch and relay grant identifiers are drawn from the transport's
   configured entropy, which in production takes AWS-LC's secure random values through
   `nervix-crypto` ([Digests And Randomness](cryptography.md#digests-and-randomness)). A simulation
@@ -94,19 +93,18 @@ mutually authenticated TLS 1.3 and HTTP/2. The listener is independent of Raft l
 placement, so every live node can receive every class of interconnect operation. TLS provides
 confidentiality and integrity as well as peer authentication.
 
-The provider comes from `nervix-crypto`, independently of the outward TLS process default. Its
-fixed set is TLS 1.3 AES-256-GCM/SHA-384 and AES-128-GCM/SHA-256, with P-256, P-384 and
-X25519MLKEM768 key exchange, in the pinned AWS-LC provider's relative preference order. Each
-client/server bundle checks this membership at construction; a policy failure retains its typed
-cause beneath the TLS configuration error. A peer offering only ChaCha20 or standalone X25519
-fails the rustls handshake. [Cryptography](cryptography.md#interconnect-tls) owns the algorithm
-classification, explains why the set is a fixed contract rather than a setting, and distinguishes
-this preparation from a validated FIPS build.
+The provider comes from `nervix-crypto`, independently of the outward TLS process default. Both
+builds use TLS 1.3 with AES-256-GCM/SHA-384 and AES-128-GCM/SHA-256. The ordinary build offers
+P-256, P-384 and X25519MLKEM768 in the pinned provider's order. A FIPS build requires the
+X25519MLKEM768 hybrid exchange and requires ML-DSA-65 for the certificates and the signatures
+both peers make during the handshake. Each client/server bundle checks its policy at construction
+and retains the typed cause of any refusal. A peer offering only ChaCha20 or standalone X25519
+fails the TLS handshake in either build.
 
-This TLS restriction permits a rolling restart with the preceding full AWS-LC algorithm set:
-both sides offer AES-GCM and P-256. The independent interconnect wire fingerprint and cluster join
-requirements still apply. Outward session and connector TLS follow the committed [outward
-policy](cryptography.md#outward-tls-policy) instead, which never reaches the interconnect.
+The fixed policy applies before a node joins and the cluster can supply settings. Outward
+session and connector TLS follow the committed [outward policy](cryptography.md#outward-tls-policy).
+[Cryptography](cryptography.md#interconnect-tls) owns the algorithm classification. See [FIPS
+interconnect credentials](#fips-interconnect-credentials) for preparing an existing cluster.
 
 Cluster discovery supplies the current node identity, incarnation, and advertised endpoint for each
 peer. A bootstrap seed, configured or recovered, is the exception: the initiating node knows the
@@ -482,6 +480,32 @@ state preparation, and activation waits, leaving a window for later units and th
 drain. For a release it is the bound
 [Releasing The Drain Cordon](./shutdown.md#releasing-the-drain-cordon) states.
 [Topology Cases](./shutdown.md#topology-cases) owns when a node sends it.
+
+### FIPS Interconnect Credentials
+
+Use ML-DSA-65 for the trust anchor, every intermediate, and each node's key and certificate
+signature. Issue one leaf per node with the cluster and node identity URI and the endpoint DNS or
+IP name that node already uses. Give each leaf the TLS server and client purposes. Provision the
+trusted CA certificates in `--interconnect-tls-ca`, the leaf followed by its intermediates in
+`--interconnect-tls-cert`, and the matching PKCS #8 PEM key in `--interconnect-tls-key`.
+
+Prepare the new bundles before moving the cluster. For each node, record the public certificate
+fingerprints, issuer, validity dates and subject alternative names. Use a verifier with ML-DSA-65
+support, such as OpenSSL 3.5, to validate the chain for both `sslserver` and `sslclient`. Use
+`-verify_hostname` or `-verify_ip` with the advertised endpoint. Check the algorithm on every
+certificate, including the trust anchor, and verify that each leaf matches the corresponding key.
+Retain the audit record with the deployment and keep the private keys in their protected files.
+
+When the existing cluster uses a classical trust anchor, prepare a coordinated stop and restart.
+Every node must start with the same new trust anchors and its own new certificate and key. Keep
+the node names, cluster name and database directories. During a CA change, a node that starts
+using a different trust set from its peers will have its new connections refused. After the
+restart, check voters and connectivity from the cluster status before returning it to service.
+
+For a renewal under the same CA, stage the certificate and key together and let the existing
+[credential watcher](#connection-and-credential-lifecycle) load them. If a candidate fails
+validation, the watcher keeps the active bundle and reports the failure. Plan a trust-anchor
+change across all nodes, including any that are offline when the other nodes change.
 
 ## The Join Contract
 
@@ -2649,7 +2673,7 @@ largest batch a forwarded producer may submit never exceeds either bound less th
 - The serving node asks in `Open` for the largest batch its session's frame admits, or what its
   own relay encoded limit carries if that is less.
 - The owning node grants at most what its committed relay batch bound carries, and never more
-  than the producer's credit.
+  than the producer's window.
 - The serving node answers a batch above the grant at once as `NotAdmitted` with
   `InvalidBatch(TooLarge)`, the answer the owning node gives a batch above a grant it receives,
   and never forwards it. The producer stays open, and so does the link.
@@ -2657,7 +2681,7 @@ largest batch a forwarded producer may submit never exceeds either bound less th
   `NodeCapacityExhausted`.
 
 A producer on the node that executes its ingestor crosses no link, so neither bound limits its
-batches: its session's frame and its credit do, and decoding holds a batch to the node's relay
+batches: its session's frame and its window do, and decoding holds a batch to the node's relay
 decoded limit.
 
 Two registered properties hold the link's frames to the stream's codec.
@@ -2698,22 +2722,36 @@ batches continue through the graph with nobody left to answer them, and the batc
 was clearing are dropped unadmitted, releasing their slots of the window. A later producer opens a
 new link.
 
-Each end reserves the producer's granted bytes in its own resolved producer node budget: the serving node
-for the batches its session holds, and the owning node again for the batches it retains for another
-node. The link adds no reservation of its own beyond the transport's per-frame charge.
-[Client Session Protocol](./client-session-protocol.md#producers) describes what the client sees;
-[Execution Capabilities](node-settings.md#execution-capabilities) owns the local capacity derivation.
+Opening a forwarded producer reserves no memory on either node. Each batch's bytes are reserved on
+both before the client may send it. When the client asks the serving node for credit, the two
+nodes reserve the bytes in their own `intake` pools one after the other, the node with the lower
+name first: a serving node with the lower name reserves its own and then sends `Credit` naming the
+producer, the credit and its bytes; one with the higher name sends `Credit` first and reserves its
+own once the owning node answered. Taking the two pools in one order everywhere means that
+producers forwarded in both directions between two nodes never each hold one node's memory while
+waiting for the other's. The owning node reserves its share on a task of its own, so a wait for
+memory never holds up the link's other frames, and answers `CreditGranted`, or `CreditNotGranted`
+when the producer is no longer attached there and nothing is held. Only once both nodes hold the
+bytes does the serving node grant the client. `Submit` names the credit its batch uses; the owning
+node retains the batch under that credit's reservation until the batch's outcome, and drops an unused
+credit's reservation when the producer is released. The link adds no reservation of its own
+beyond the transport's per-frame charge.
+[Client Session Protocol](./client-session-protocol.md#producers) describes what the client sees.
 
 ## Client Consumer Streams
 
 When a session opens a consumer of a `TO CLIENT` emitter executing on another node, the serving
 node opens one `client_consumer_stream` duplex stream for that attachment on the relay pool and
 shared subquota. The opening request names the authenticated serving node, domain, emitter, exact
-schema fields, granted credit and the largest delivery chunk the serving node takes in one frame.
-The owner checks the peer identity, reserves the grant in its own resolved consumer node budget
-and attaches to its local emitter endpoint before replying `Opened` with the endpoint description
-or `Refused` with a typed cause. The serving node has already reserved the same grant against its
-session and node budgets.
+schema fields, granted window and the largest delivery chunk the serving node takes in one frame.
+The owner checks the peer identity and attaches to its local emitter endpoint before replying
+`Opened` with the endpoint description or `Refused` with a typed cause. The owner reserves nothing
+for the window: it charges each delivery to its `bulk` pool when its emitter prepares it, until the
+application settles it. The serving node has reserved the window in its own `bulk` pool before it
+opened the stream, waiting for room rather than refusing, and every delivery it relays is counted
+against that reservation, so relaying never waits for memory. A relay that waited could deadlock
+two nodes whose consumers read through each other: each pool full of deliveries that wait for the
+other node to relay them.
 
 The owner sends each attempt's identity, fresh ACK reference, source relay, opaque branch
 fingerprint, member count, execution snapshot and total byte count before its Arrow IPC bytes,
@@ -2724,7 +2762,7 @@ serving node announced, and never more than the owner's own relay encoded limit 
 announces 1 MiB, or less when its committed relay batch bound carries less beside that envelope.
 A serving node whose bound cannot carry the envelope and one byte refuses the consumer as
 `NodeCapacityExhausted` without opening a stream. An owner whose limit cannot answers `Refused`
-with `NodeBudgetFull`, which the client also sees as `NodeCapacityExhausted`.
+with `RelayBoundTooSmall`, which the client also sees as `NodeCapacityExhausted`.
 The serving node checks the announced length against the grant, refuses a chunk larger than it
 announced as a break of the stream contract, and reassembles one delivery before answering a
 client read. It sends `Settle` frames with a stream-local correlation key and receives

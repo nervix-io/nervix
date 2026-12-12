@@ -284,7 +284,7 @@ async fn entity_gate_hold_quiesces_an_ingestor_without_stopping_it() {
     runtime.inner.ingestors.insert(
         key.clone(),
         IngestorRuntime {
-            shutdown: shutdown_tx,
+            shutdown: StdArc::new(shutdown_tx),
             parametrized: Vec::new(),
             tasks: vec![task],
             domain_offsets: None,
@@ -655,7 +655,7 @@ async fn runtime_shutdown_ends_an_entity_gate_lease_held_past_its_stop() {
     runtime.inner.ingestors.insert(
         key.clone(),
         IngestorRuntime {
-            shutdown: shutdown_tx,
+            shutdown: StdArc::new(shutdown_tx),
             parametrized: Vec::new(),
             tasks: vec![task],
             domain_offsets: None,

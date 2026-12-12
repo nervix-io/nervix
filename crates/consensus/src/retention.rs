@@ -123,7 +123,7 @@ impl RetentionTask {
     }
 
     pub(crate) async fn run(mut self) {
-        let mut ticks = interval(self.policy.retention_interval);
+        let mut ticks = nervix_primitives::expect_lint!(nervix::undeclared_timer, "Retention pass re-reads the log's byte counters and the completed snapshot. https://app.clickup.com/t/86bd9grvy", interval(self.policy.retention_interval));
         ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
         loop {
             nervix_primitives::task::consume_budget().await;

@@ -5,9 +5,13 @@
 //! - **Depends on.** Public HTTP/WebSocket clients and the scenario cluster.
 //! - **Must not know.** Password derivation or stored credential representations.
 
+use nervix_client_core::ClientError;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
 
 use super::*;
+
+const BASIC_CHALLENGE: &str = "Basic realm=\"Nervix\"";
+const AUTHENTICATION_FAILURE: &str = "authentication failed";
 
 fn console_url(
     world: &ScenarioWorld,
@@ -35,12 +39,26 @@ async fn listeners_judge_credentials(
         "refused" => false,
         _ => panic!("expected accepted or refused"),
     };
-    let leader = current_leader_node(world).await;
-    let mut address = console_url(world, &leader, &user, &password)?;
+    let client = reqwest::Client::new();
+    for node in world.cluster().node_ids() {
+        judge_listener_credentials(world, &client, &node, &user, &password, accepted).await?;
+    }
+    Ok(())
+}
+
+async fn judge_listener_credentials(
+    world: &ScenarioWorld,
+    client: &reqwest::Client,
+    node: &str,
+    user: &str,
+    password: &str,
+    accepted: bool,
+) -> anyhow::Result<()> {
+    let mut address = console_url(world, node, user, password)?;
     address.set_path("/console/auth");
-    let response = reqwest::Client::new()
+    let response = client
         .get(address.clone())
-        .basic_auth(&user, Some(&password))
+        .basic_auth(user, Some(password))
         .send()
         .await?;
     let expected = if accepted {
@@ -48,7 +66,10 @@ async fn listeners_judge_credentials(
     } else {
         reqwest::StatusCode::UNAUTHORIZED
     };
-    assert_eq!(response.status(), expected);
+    assert_eq!(response.status(), expected, "HTTP on {node}");
+    if !accepted {
+        assert_eq!(response.text().await?, AUTHENTICATION_FAILURE);
+    }
     address.set_path("/console/ws");
     address
         .set_scheme("ws")
@@ -62,8 +83,57 @@ async fn listeners_judge_credentials(
         Err(tokio_tungstenite::tungstenite::Error::Http(response)) => {
             assert!(!accepted, "valid credentials must upgrade");
             assert_eq!(response.status(), http::StatusCode::UNAUTHORIZED);
+            assert_eq!(
+                response.headers().get(http::header::WWW_AUTHENTICATE),
+                Some(&http::HeaderValue::from_static(BASIC_CHALLENGE))
+            );
         }
         Err(error) => return Err(error.into()),
+    }
+    Ok(())
+}
+
+async fn expect_native_sign_in_refusal(
+    world: &ScenarioWorld,
+    node: &str,
+    user: &str,
+    password: &str,
+) -> anyhow::Result<()> {
+    let uri = world.cluster().grpc_uri(node)?;
+    let options = client_connect_options(&uri)?.with_basic_auth(user, password);
+    let Err(error) =
+        Client::connect_with_options(&uri, client_domain(&world.domain), options).await
+    else {
+        anyhow::bail!("sign-in must be refused on {node}");
+    };
+    let ClientError::StartSession(status) = error.current_context() else {
+        anyhow::bail!("expected a session sign-in refusal on {node}, received {error:#}");
+    };
+    assert_eq!(
+        status.code(),
+        tonic::Code::Unauthenticated,
+        "native on {node}"
+    );
+    assert_eq!(status.message(), AUTHENTICATION_FAILURE);
+    Ok(())
+}
+
+#[then(
+    expr = "user {string} and missing user {string} are refused alike with password {string} on \
+            every node"
+)]
+async fn every_node_refuses_accounts_alike(
+    world: &mut ScenarioWorld,
+    known: String,
+    missing: String,
+    password: String,
+) -> anyhow::Result<()> {
+    let client = reqwest::Client::new();
+    for node in world.cluster().node_ids() {
+        for user in [&known, &missing] {
+            expect_native_sign_in_refusal(world, &node, user, &password).await?;
+            judge_listener_credentials(world, &client, &node, user, &password, false).await?;
+        }
     }
     Ok(())
 }

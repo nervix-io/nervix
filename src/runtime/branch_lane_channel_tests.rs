@@ -21,10 +21,12 @@ use nonzero_ext::nonzero;
 
 use super::*;
 use crate::runtime::{
+    branch_key::RelayPartitioning,
     branch_runtime::{evict_branches_to_capacity, expire_branches},
     processor_unit_steps::{
         StepDone, UnitSteps, begin_eviction, begin_expiry, finish_branch_stops,
     },
+    route_branch_shares::{RouteBranchLimit, RouteBranchShares},
 };
 
 /// The time a branch's last input was accepted at.
@@ -328,12 +330,22 @@ async fn an_evicted_entrypoint_branch_ends_only_the_channels_it_publishes_throug
         retained_branch,
     );
 
+    // A route of one partition keeps one branch, so the older one leaves.
+    let mut shares = RouteBranchShares::new(Some(RouteBranchLimit::new(
+        nonzero!(1u64),
+        RelayPartitioning::Whole,
+    )));
+    shares.hold(&evicted);
+    let excess = shares
+        .hold(&retained)
+        .assured("two branches exceed a share of one");
     let evicted_keys = evict_branches_to_capacity(
         &lane.runtime,
         &lane.domain,
         &named::<IngestorName>("orders_source"),
         &lane.template,
-        nonzero!(1usize),
+        &mut shares,
+        excess,
         &mut instances,
     )
     .await;

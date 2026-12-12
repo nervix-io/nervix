@@ -288,13 +288,16 @@ Feature: Web console visual schema and branch creation
     Then selector ".create-validation" contains "Maximum branches must be a positive integer"
     When selector ".create-partitions" is filled with "4"
     And selector ".create-max-branches" is filled with "3"
-    Then selector ".create-preview" contains "TTL 5m PARTITIONS 4 MAX BRANCHES 3 EVICT LRU"
+    And selector ".create-submit" is clicked
+    Then selector ".create-validation" contains "Maximum branches must be at least the partition count, 4"
+    When selector ".create-max-branches" is filled with "6"
+    Then selector ".create-preview" contains "TTL 5m PARTITIONS 4 MAX BRANCHES 6 EVICT LRU"
     When selector ".create-submit" is clicked
     Then selector ".create-status" contains "Completed"
     When selector ".create-close" is clicked
     And selector ".prompt-row input" is filled with "SHOW CREATE PARAMETRIZER bounded_tenants;"
     And selector ".prompt-row input" is pressed with "Enter"
-    Then selector ".terminal" contains "CREATE PARAMETRIZER bounded_tenants SCHEMA tenant_key TTL 5m PARTITIONS 4 MAX BRANCHES 3 EVICT LRU;" exactly 2 times
+    Then selector ".terminal" contains "CREATE PARAMETRIZER bounded_tenants SCHEMA tenant_key TTL 5m PARTITIONS 4 MAX BRANCHES 6 EVICT LRU;" exactly 2 times
 
   Scenario: Changing a branch draft's domain retains and invalidates its selected schema
     Given a 1 node nervix cluster is started

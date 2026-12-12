@@ -167,17 +167,17 @@ fn pubsub_declares_payloads_without_headers_or_an_envelope() {
 }
 
 #[test]
-fn pubsub_declares_its_read_ahead_bound_connection_deadlines_and_server_limits() {
+fn pubsub_declares_its_reply_bound_connection_deadlines_and_server_limits() {
     let ingest = IngestorEntityKind::Redis(RedisIngestorEntity::PubSub).capabilities();
     let emit = EmitterEntityKind::Redis(RedisEmitterEntity::PubSub).capabilities();
 
-    assert_eq!(ingest.bounds.buffers.len(), 2);
-    assert_eq!(ingest.bounds.buffers[0].bound, BufferBound::Unbounded);
+    // The reply decoder is the ingestor's only buffer: nothing reads ahead of the host.
+    assert_eq!(ingest.bounds.buffers.len(), 1);
     assert_eq!(
-        ingest.bounds.buffers[1].bound,
+        ingest.bounds.buffers[0].bound,
         BufferBound::Bounded {
-            capacity: BufferCapacity::Setting("subscription_buffer_messages"),
-            overflow: BufferOverflow::Backpressure,
+            capacity: BufferCapacity::Setting("max_message_size"),
+            overflow: BufferOverflow::DropAndCount,
         }
     );
     assert_eq!(
@@ -260,7 +260,7 @@ fn client_schema_keeps_subscription_options_optional_and_typed() {
             address,
             config_entry("connect_timeout_ms", "1000"),
             config_entry("idle_timeout_ms", "30000"),
-            config_entry("subscription_buffer_messages", "16"),
+            config_entry("max_message_size", "1048576"),
         ])
         .assured("the shared schema admits the current Redis connection and intake settings");
 }
@@ -366,7 +366,8 @@ fn client_schema_lets_its_emitters_bound_how_long_redis_takes_to_answer() {
 #[case("pool_idle_timeout_ms", "1.5s")]
 #[case("pool_max_lifetime_ms", "-1")]
 #[case("pool_max_lifetime_ms", "18446744073709551616")]
-#[case("subscription_buffer_messages", "0")]
+#[case("max_message_size", "0")]
+#[case("max_message_size", "1.5")]
 fn client_schema_refuses_invalid_nervix_options(#[case] key: &str, #[case] value: &str) {
     let refusal = CreateClientRedis::<u64>::DECLARATION
         .config

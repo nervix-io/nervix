@@ -778,11 +778,11 @@ branch once its domain-clock TTL has elapsed.
 
 Physical monotonic time is measured with the timers and instants of the
 [primitive boundary](./execution-primitives.md),
-`nervix_primitives::time`, which selects them for the build's execution mode and grants no clock
-permission: it reads no actual UTC, arms no physical deadline on a caller's behalf, and a logical
-deadline armed on its timer stays logical, as described above. Its timers follow the clock of the
-runtime that polls them, so an ordinary test on a paused runtime checks a physical deadline's
-elapsed behavior exactly, and a simulated interconnect host waits in simulated time. Shuttle does
+`nervix_primitives::time`, which selects them for the build's execution mode. The domain clock
+retains ownership of its logical deadlines, and the declared UTC owners read the selected wall
+clock. Timers follow the clock of the runtime that polls them. An ordinary test on a paused runtime
+checks a physical deadline's elapsed behavior, and a simulated host waits in simulated time. Its
+physical UTC observation uses the configured epoch and the host's simulated elapsed time. Shuttle does
 not model time: under Shuttle a timeout never measures its deadline, and a check decides whether it
 wins. HTTP request deadlines and `Retry-After` therefore stay physical, flush cadence keeps the
 domain clock, and no check establishes progress by waiting.

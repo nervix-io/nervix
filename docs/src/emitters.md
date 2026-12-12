@@ -134,7 +134,8 @@ exact-branch compatible with every source. Consequently, an emitter whose inputs
 parametrizers cannot configure one branch-bound dependency or error relay across those inputs.
 
 Nervix applies each source's declared branch TTL and `MAX BRANCHES ... EVICT LRU` to the work
-this emitter still holds for that source, with the branch limit applied per source partition.
+this emitter still holds for that source, each source partition within its share of the branch
+limit.
 Equal keys from different source relays remain separate. An unparametrized source has no branches
 to expire. An upstream relay and another emitter keep their own branch lifetimes. See
 [TTL](relay.md#ttl).
@@ -2807,6 +2808,12 @@ answer, and a subscription receives what a `NATS STREAM` emitter publishes to it
 either [NATS ingestor](ingestors.md#nats) reads what either emitter publishes to a subject it
 reads.
 
+Both emitters use the client's required [`max_message_size` receive limit](ingestors.md#nats).
+It covers handshake frames, server notices and JetStream replies. If a server sends an incoming
+frame above that limit, the client closes its connection and the emitter stops with a client
+error that reports the two sizes. The JetStream stream's separate rules still govern a publish
+the broker refuses as a record.
+
 Both emitters use `ordered_repeats` with exact names. If `write_header` writes `Trace=one`,
 `Route=blue`, then `Trace=two`, those three headers travel in that order. A name such as `trace`
 is distinct from `Trace`. The stream emitter also writes its JetStream headers as described below.
@@ -2845,7 +2852,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | External code (`error.external_code`) | Not offered: Core NATS answers no publish with a code: the server's notice that it refused a publish carries text only, and a record the client refuses itself carries no code. |
 | ON LOST IN FLIGHT | Required in `MODE NO ACK`, refused elsewhere; the transfer unit is the records one Core NATS write handed to its client before its connection changed or its timeout_ms expired, with no completed flush; actions `RESEND`, `ASSUME DELIVERED`, `FAIL`. |
 | External outcomes | `Authorization Violation`: misconfigured<br>`text containing Permissions Violation for Publish to`: misconfigured<br>`max_payload exceeded`: record rejection |
-| Buffers | commands queued for the connection: driver default, 2048 commands; when full, holds back what fills it |
+| Buffers | one incoming NATS protocol frame, including its line, headers and terminators: set by max_message_size; when exceeded, closes only that peer's session<br>commands queued for the connection: driver default, 2048 commands; when full, holds back what fills it |
 | Network waits | name resolution: unbounded<br>connection: driver default, 5 s per address<br>a core publish and its flush to the client's socket, not a server round trip: `timeout_ms`; unbounded when omitted |
 | Driver limits | Messages above the server's max_payload are rejected. |
 | Stalled-peer checks | `STALLED PEER timeout_ms` |
@@ -2937,7 +2944,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | External code (`error.external_code`) | JetStream API error code: a decimal number, the err_code of the server's JetStream error; for example `10060` |
 | ON LOST IN FLIGHT | Not taken: its statements write no `ON LOST IN FLIGHT`. |
 | External outcomes | `Authorization Violation`: misconfigured<br>`text containing Permissions Violation for Publish to`: misconfigured<br>`text containing Permissions Violation for Subscription to`: misconfigured<br>`10059`: misconfigured<br>`no responders`: misconfigured<br>`10060`: misconfigured<br>`10054`: record rejection<br>`max_payload exceeded`: record rejection |
-| Buffers | commands queued for the connection: driver default, 2048 commands; when full, holds back what fills it<br>PubAck answers awaiting settlement: set by ACK PARALLEL MAX, 1 under ACK SEQUENTIAL; when full, holds back what fills it |
+| Buffers | one incoming NATS protocol frame, including its line, headers and terminators: set by max_message_size; when exceeded, closes only that peer's session<br>commands queued for the connection: driver default, 2048 commands; when full, holds back what fills it<br>PubAck answers awaiting settlement: set by ACK PARALLEL MAX, 1 under ACK SEQUENTIAL; when full, holds back what fills it |
 | Network waits | name resolution: unbounded<br>connection: driver default, 5 s per address<br>the stream lookup: `ACK TIMEOUT`<br>a JetStream acknowledgement: `ACK TIMEOUT` |
 | Driver limits | Messages above the server's max_payload are rejected. |
 | Stalled-peer checks | None: no client deadline key bounds a wait. |
@@ -4328,17 +4335,21 @@ a row whose packet the server still refuses as larger than `max_allowed_packet` 
 `destination_limit` with the code `1153 (08S01)`. Automatic sizing against that server setting is
 outside the current contract.
 
-Before it first writes, the emitter prepares its own insert for one row, with its `ON CONFLICT`
-clause, which MySQL answers as it would the insert itself while it stores nothing. A missing table
-or mapped column shows the emitter as misconfigured, naming it, such as
-`misconfigured: table 'orders' does not exist` or
-`misconfigured: column 'orders.action' does not exist`. A privilege the insert needs, `INSERT` on
+When it opens, before it sends any row, the emitter checks its table: it prepares its own insert
+for one row, with its `ON CONFLICT` clause, which MySQL answers as it would the insert itself while
+it stores nothing. A missing table or mapped column shows the emitter as misconfigured, naming it,
+such as `misconfigured: table 'orders' does not exist` or
+`misconfigured: column 'orders.action' does not exist`; to name a missing column, the emitter reads
+the table's columns from `information_schema.COLUMNS`. A privilege the insert needs, `INSERT` on
 the table or on its mapped columns and `UPDATE` under `ON CONFLICT`, shows as
 `misconfigured: access to table 'orders' was refused`, and a target that cannot take the insert,
 such as a view or a mapped generated column, as `misconfigured: table 'orders' cannot be used as
 configured`. The emitter, which creates nothing, checks again from `BACKOFF` up to its `RETRY POLICY` `MAX`
 until the setup is repaired, and again after any insert MySQL refuses because the setup is wrong,
-such as a table dropped while the emitter writes.
+such as a table dropped while the emitter writes. Any other failure of the check, such as a lost
+connection or a query that runs out of `timeout_ms`, leaves the emitter unready, and it retries on
+its normal transient schedule. A check that passed holds until an insert's answer says the setup
+is wrong, so a lost connection does not repeat it.
 
 MySQL emitters may include an insert conflict policy after `VALUES`:
 
@@ -4376,8 +4387,8 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | ON LOST IN FLIGHT | Not taken: its statements write no `ON LOST IN FLIGHT`. |
 | External outcomes | `1153`: record rejection<br>`1265`: record rejection<br>`1366`: record rejection<br>`3819`: record rejection<br>`1044`: misconfigured<br>`1045`: misconfigured<br>`1049`: misconfigured<br>`1054`: misconfigured<br>`1142`: misconfigured<br>`1143`: misconfigured<br>`1146`: misconfigured<br>`1364`: misconfigured<br>`1471`: misconfigured<br>`1862`: misconfigured<br>`3105`: misconfigured<br>`3118`: misconfigured<br>`1205`: transient<br>`1213`: transient<br>`class 22`: record rejection<br>`class 23`: record rejection<br>`class 08`: transient |
 | Buffers | connections the pool holds: set by POOL SIZE MAX; when full, holds back what fills it |
-| Network waits | room in the client pool: unbounded<br>opening or testing a connection after a pool place is granted, including authentication; timeout_ms also applies when shorter: `pool_acquire_timeout_ms`; when omitted, the client's declared pool_acquire_timeout_ms default<br>initial validation and each insert; also bounds opening or testing a connection when shorter: `timeout_ms`; unbounded when omitted |
-| Driver limits | Without timeout_ms, initial validation after checkout and inserts have no operation deadline.<br>Maximum connection age is checked on reuse, return and the driver's idle scan; active inserts are not interrupted.<br>TLS identity keys use the driver's RSA PKCS#1 private-key format.<br>A prepared insert binds at most 65,535 placeholders; mapped column count narrows its row limit. |
+| Network waits | room in the client pool: unbounded<br>opening or testing a connection after a pool place is granted, including authentication; timeout_ms also applies when shorter: `pool_acquire_timeout_ms`; when omitted, the client's declared pool_acquire_timeout_ms default<br>initial validation, preparing the insert and reading the table's columns in the table check, and each insert; also bounds opening or testing a connection when shorter: `timeout_ms`; unbounded when omitted |
+| Driver limits | Without timeout_ms, initial validation after checkout, the table check and inserts have no operation deadline.<br>Maximum connection age is checked on reuse, return and the driver's idle scan; active inserts are not interrupted.<br>TLS identity keys use the driver's RSA PKCS#1 private-key format.<br>A prepared insert binds at most 65,535 placeholders; mapped column count narrows its row limit. |
 | Stalled-peer checks | `STALLED PEER timeout_ms`<br>`STALLED PEER pool_acquire_timeout_ms` |
 | VALUES held at the top level | `BOOL`: integer 0 or 1; every value<br>`U8`, `I8`, `U16`, `I16`, `U32`, `I32`: signed 64-bit integer; every value<br>`U64`: signed integer through i64::MAX, unsigned integer above it; every value<br>`I64`: signed 64-bit integer; every value<br>`F32`: double, widened from F32; finite values; NaN and infinities are refused<br>`F64`: double; finite values; NaN and infinities are refused<br>`STRING`: UTF-8 bytes; every value<br>`BYTES`: original octets; every value<br>`DATETIME`: MySQL datetime in microseconds; whole microseconds; finer values are refused<br>`DURATION`: refused when the statement is created: no MySQL column holds a DURATION losslessly |
 | VALUES held in a list (recursive JSON text) | `BOOL`: JSON boolean; every value<br>`U8`, `I8`, `U16`, `I16`, `U32`, `I32`, `U64`, `I64`: JSON integer number, through the full U64 range; every value<br>`F32`: JSON number, widened to F64 first; finite values; NaN and infinities are refused<br>`F64`: JSON number; finite values; NaN and infinities are refused<br>`STRING`: JSON string; every value<br>`BYTES`: padded base64 JSON string; every value<br>`DATETIME`: RFC 3339 JSON string with every nanosecond digit; every value<br>`DURATION`: refused when the statement is created: no JSON value holds a DURATION losslessly |
@@ -4436,7 +4447,11 @@ as a read-only server (1290).
 The connector binds the following exact Plexus types through MySQL's binary protocol. Nullable
 values bind as SQL `NULL`. The target table must already exist and provide compatible columns.
 For a MySQL `DATETIME(6)` column, the native datetime parameter holds the UTC calendar fields of
-the Plexus instant; MySQL `DATETIME` itself has no time zone.
+the Plexus instant; MySQL `DATETIME` itself has no time zone. Map a Plexus `DATETIME` to a
+`DATETIME(6)` column to store it exactly. A column with fewer fractional digits keeps only as many
+as it has, and a `TIMESTAMP` column reads the calendar fields in the connection's time zone, which
+Nervix leaves at the server's default, so it stores the intended instant only when that time zone
+is UTC.
 
 | Plexus type | Bound representation |
 | --- | --- |
@@ -4486,10 +4501,11 @@ preserves authored configuration.
 
 `pool_acquire_timeout_ms` bounds each checkout after the pool grants a place, including connection establishment and
 authentication, and defaults to 30 seconds. `timeout_ms`, when configured, also bounds checkout,
-initial validation and each insert as separate operations. Checkout uses the shorter applicable
-bound, including in the minimum keeper. An insert's operation bound starts after checkout, and
-an isolated row's insert gets its own bound. Omitting `timeout_ms` leaves validation after checkout
-and inserts without an operation deadline; it never removes the acquire deadline.
+initial validation, preparing the insert and reading the table's columns in the table check, and
+each insert as separate operations. Checkout uses the shorter applicable bound, including in the
+minimum keeper. An insert's operation bound starts after checkout, and an isolated row's insert
+gets its own bound. Omitting `timeout_ms` leaves validation after checkout, the table check and
+inserts without an operation deadline; it never removes the acquire deadline.
 An elapsed bound is an infrastructure failure naming its key and duration, and the emitter
 retries pending rows on its declared policy. The driver discards a connection whose in-flight
 command was cancelled. A timeout does not establish whether the server committed an insert;

@@ -165,7 +165,13 @@ where
             Ok(IngestorResume::Waiting { retry_after }) => {
                 *ready = false;
                 host.mark_unready();
-                return if wait_for_paced_retry(host, shutdown, retry_after).await {
+                return if nervix_primitives::expect_lint!(
+                    nervix::undeclared_timer,
+                    "Rechecks whether a paced ingestor waiting to resume has its assignment. https://app.clickup.com/t/86bd9gv0y",
+                    wait_for_paced_retry(host, shutdown, retry_after)
+                )
+                .await
+                {
                     PacedIngestorAction::Restart
                 } else {
                     PacedIngestorAction::Stop
@@ -177,7 +183,13 @@ where
                 let delay = retry.take_wait().after(&error);
                 host.record_transport_failure(&error, delay);
                 host.report_error(format!("{error:#}"));
-                return if wait_for_paced_retry(host, shutdown, delay).await {
+                return if nervix_primitives::declare_timer!(
+                    retry,
+                    "Spaces resume attempts after a paced ingestor failure",
+                    setting = "RETRY POLICY BACKOFF, MAX or runtime-reconnect-initial, runtime-reconnect-max" => wait_for_paced_retry(host, shutdown, delay)
+                )
+                .await
+                {
                     PacedIngestorAction::Restart
                 } else {
                     PacedIngestorAction::Stop
@@ -325,7 +337,13 @@ pub(super) async fn run_paced_ingestor<C, H, D>(
                     let delay = retry.take_wait().after(&error);
                     host.record_transport_failure(&error, delay);
                     host.report_error(format!("{error:#}"));
-                    if !wait_for_paced_retry(&mut host, &mut shutdown, delay).await {
+                    if !nervix_primitives::declare_timer!(
+                        retry,
+                        "Spaces attempts after a paced ingestor reports a misconfiguration",
+                        setting = "RETRY POLICY BACKOFF, MAX or runtime-reconnect-initial, runtime-reconnect-max" => wait_for_paced_retry(&mut host, &mut shutdown, delay)
+                    )
+                    .await
+                    {
                         break;
                     }
                     continue;

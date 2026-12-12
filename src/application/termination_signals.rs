@@ -301,7 +301,11 @@ impl ForcedExit {
     }
 
     fn exit_after_report_budget<P: ProcessExit>(status: c_int, process: &P) {
-        thread::sleep(FORCED_EXIT_REPORT_BUDGET);
+        nervix_primitives::declare_timer!(
+            deadline,
+            "Watchdog thread that bounds a forced exit's log record",
+            thread::sleep(FORCED_EXIT_REPORT_BUDGET)
+        );
         process.exit(status);
     }
 }

@@ -1031,6 +1031,28 @@ func serverLines(frame []byte, fields, keys []field) ([]string, error) {
 					session.EnumNamesProducerRefusal[*refusal], text(outcome.Message()))}, nil
 			}
 			return nil, fmt.Errorf("undeclared open disposition %d", outcome.DispositionType())
+		case session.ReplyBodyProducerCreditOutcome:
+			outcome := new(session.ProducerCreditOutcome)
+			if err := union(value.Body, outcome); err != nil {
+				return nil, err
+			}
+			switch outcome.DispositionType() {
+			case session.ProducerCreditDispositionProducerCreditGranted:
+				return []string{fmt.Sprintf("REPLY %d PRODUCER_CREDIT granted message=%s", id,
+					text(outcome.Message()))}, nil
+			case session.ProducerCreditDispositionProducerCreditNotGranted:
+				notGranted := new(session.ProducerCreditNotGranted)
+				if err := union(outcome.Disposition, notGranted); err != nil {
+					return nil, err
+				}
+				refusal := notGranted.Refusal()
+				if refusal == nil {
+					return nil, errors.New("a credit not granted has no refusal")
+				}
+				return []string{fmt.Sprintf("REPLY %d PRODUCER_CREDIT not_granted refusal=%s message=%s", id,
+					session.EnumNamesProducerCreditRefusal[*refusal], text(outcome.Message()))}, nil
+			}
+			return nil, fmt.Errorf("undeclared credit disposition %d", outcome.DispositionType())
 		case session.ReplyBodySubmissionOutcome:
 			outcome := new(session.SubmissionOutcome)
 			if err := union(value.Body, outcome); err != nil {
@@ -1424,11 +1446,16 @@ func clientRequestLines(message *session.ClientMessage) ([]string, error) {
 			lines = append(lines, parsed.line("FIELD"))
 		}
 		return lines, nil
+	case session.ClientRequestProducerCreditRequest:
+		credit := new(session.ProducerCreditRequest)
+		credit.Init(table.Bytes, table.Pos)
+		return []string{fmt.Sprintf("REQUEST %d PRODUCER_CREDIT producer=%d bytes=%d", id, credit.Producer(),
+			credit.Bytes())}, nil
 	case session.ClientRequestSubmitBatchRequest:
 		submit := new(session.SubmitBatchRequest)
 		submit.Init(table.Bytes, table.Pos)
-		return []string{fmt.Sprintf("REQUEST %d SUBMIT_BATCH producer=%d batch=%s", id, submit.Producer(),
-			hex.EncodeToString(submit.BatchBytes()))}, nil
+		return []string{fmt.Sprintf("REQUEST %d SUBMIT_BATCH producer=%d credit=%d batch=%s", id,
+			submit.Producer(), submit.Credit(), hex.EncodeToString(submit.BatchBytes()))}, nil
 	case session.ClientRequestCloseIngestorRequest:
 		closing := new(session.CloseIngestorRequest)
 		closing.Init(table.Bytes, table.Pos)

@@ -87,7 +87,12 @@ mod enabled {
             self.heartbeat_response_delay
                 .received
                 .fetch_add(1, Ordering::Relaxed);
-            nervix_primitives::time::sleep(Duration::from_millis(milliseconds)).await;
+            nervix_primitives::declare_timer!(
+                pacing,
+                "Makes the injected delay last for the duration supplied by the test",
+                nervix_primitives::time::sleep(Duration::from_millis(milliseconds))
+            )
+            .await;
         }
     }
 }

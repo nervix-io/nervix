@@ -1022,7 +1022,7 @@ impl BrokerIngestorConnector for KafkaTopicIngestor {
         while messages.len() < request.max_messages.get() {
             nervix_primitives::task::consume_budget().await;
             nervix_primitives::select! {
-                _ = sleep_until(deadline) => {
+                _ = nervix_primitives::declare_timer!(cadence, "Gathers further records after the first until the batch window closes", sleep_until(deadline)) => {
                     ended_on_record = false;
                     break;
                 }
@@ -1691,7 +1691,12 @@ impl GroupCommits {
         request: GroupCommitRequest,
     ) -> Result<(), Report<KafkaTopicIngestorError>> {
         if let Some(unanswered) = self.unanswered.as_mut() {
-            let earlier = timeout(self.deadline, unanswered).await;
+            let earlier = nervix_primitives::declare_timer!(
+                deadline,
+                "Bounds the wait by the operation's deadline",
+                timeout(self.deadline, unanswered)
+            )
+            .await;
             let Ok(earlier) = earlier else {
                 return Err(self.unanswered_failure(group_id));
             };
@@ -1708,7 +1713,12 @@ impl GroupCommits {
             .unanswered
             .as_mut()
             .verified("the exact commit was installed above");
-        let answered = timeout(self.deadline, pending).await;
+        let answered = nervix_primitives::declare_timer!(
+            deadline,
+            "Bounds the wait by the operation's deadline",
+            timeout(self.deadline, pending)
+        )
+        .await;
         let Ok(joined) = answered else {
             return Err(self.unanswered_failure(group_id));
         };

@@ -17,8 +17,59 @@
 //! A duration is a value rather than a primitive, so it is the standard library's `Duration` in
 //! every mode. `pause`, `advance` and `resume` exist only with the `test-util` capability, which
 //! an ordinary test enables when it checks the elapsed-time behavior of a timer on a paused
-//! runtime. Reading the wall clock is not part of this family: actual UTC and physical deadlines
-//! keep the owners `scripts/check_clock_boundaries.py` declares.
+//! runtime. The wall clock reads the system clock in ordinary execution and the configured epoch
+//! plus elapsed time on the current host in Turmoil. Actual UTC and physical deadlines keep the
+//! owners `scripts/check_clock_boundaries.py` declares. Native time-ordered UUIDs use that same
+//! clock and the UUID library's sequence to order IDs issued at the same millisecond.
+
+use std::time::SystemTime;
+
+#[cfg(feature = "turmoil")]
+use meticulous::{OptionExt as _, ResultExt as _};
+use uuid::Uuid;
+
+#[cfg(feature = "turmoil")]
+std::thread_local! {
+    // Turmoil runs every host of a run on one scheduler thread. Keep the library's ordered
+    // sequence on that thread so issuing two IDs at the same virtual millisecond stays ordered.
+    static SIMULATION_UUID_SEQUENCE: uuid::ContextV7 = const { uuid::ContextV7::new() };
+}
+
+/// Observe wall time on the selected backend. In Turmoil this requires a running simulated host.
+#[cfg(feature = "turmoil")]
+pub fn system_time() -> SystemTime {
+    let elapsed = turmoil::since_epoch().assured("the wall clock is read on a simulated host");
+    std::time::UNIX_EPOCH
+        .checked_add(elapsed)
+        .assured("the simulated wall clock is within the system time range")
+}
+
+/// Observe the operating system's wall clock.
+#[cfg(not(feature = "turmoil"))]
+#[inline]
+pub fn system_time() -> SystemTime {
+    SystemTime::now()
+}
+
+/// Issue a time-ordered UUID using the current host's selected wall clock.
+#[cfg(feature = "turmoil")]
+pub fn uuid_v7() -> Uuid {
+    let elapsed = system_time()
+        .duration_since(std::time::UNIX_EPOCH)
+        .assured("the simulated epoch and its elapsed time are nonnegative");
+    SIMULATION_UUID_SEQUENCE.with(|sequence| {
+        let timestamp =
+            uuid::Timestamp::from_unix(sequence, elapsed.as_secs(), elapsed.subsec_nanos());
+        Uuid::new_v7(timestamp)
+    })
+}
+
+/// Issue a time-ordered UUID using the operating system's wall clock.
+#[cfg(not(feature = "turmoil"))]
+#[inline]
+pub fn uuid_v7() -> Uuid {
+    Uuid::now_v7()
+}
 
 #[cfg(feature = "shuttle")]
 pub use shuttle_tokio::time::{

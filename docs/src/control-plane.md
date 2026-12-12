@@ -15,6 +15,10 @@ It is responsible for:
 
 The most important property is that control-plane state is authoritative. A runtime node only exists because the control plane says it exists.
 
+Control-plane loops follow the [event-driven wait contract](data-plane-concurrency.md#event-driven-waits).
+They subscribe before reading committed state, activation progress, or the peer conditions
+they need. Explicit deadlines remain part of the wait when time affects the decision.
+
 Session admission consumes pure statement-routing decisions for request-domain, existing-domain,
 leader and persistence requirements. These decisions depend only on typed statements; the session
 edge performs registry reads and dispatch. `DESCRIBE CLIENT` requires an existing request domain

@@ -66,16 +66,27 @@ struct HostDetection;
 
 impl HostDetection {
     async fn run(executor: &Executor, timeout: Duration) -> NodeProperties {
-        let cpu_model = nervix_primitives::time::timeout(
-            timeout,
-            Self::probe(executor, "CPU model", crate::capacity::detect_cpu_model),
+        let cpu_model = nervix_primitives::declare_timer!(
+            deadline,
+            "Bounds the wait by the operation's deadline",
+            nervix_primitives::time::timeout(
+                timeout,
+                Self::probe(executor, "CPU model", crate::capacity::detect_cpu_model),
+            )
         );
-        let gpus = nervix_primitives::time::timeout(
-            timeout,
-            Self::probe(executor, "GPU", crate::capacity::detect_gpus),
+        let gpus = nervix_primitives::declare_timer!(
+            deadline,
+            "Bounds the wait by the operation's deadline",
+            nervix_primitives::time::timeout(
+                timeout,
+                Self::probe(executor, "GPU", crate::capacity::detect_gpus),
+            )
         );
-        let onnx =
-            nervix_primitives::time::timeout(timeout, crate::runtime::probe_onnx_runtime(executor));
+        let onnx = nervix_primitives::declare_timer!(
+            deadline,
+            "Bounds the wait by the operation's deadline",
+            nervix_primitives::time::timeout(timeout, crate::runtime::probe_onnx_runtime(executor))
+        );
         let (cpu_model, gpus, onnx) = futures_util::future::join3(cpu_model, gpus, onnx).await;
         let cpu_model = match cpu_model {
             Ok(Ok(cpu_model)) => cpu_model,

@@ -1052,8 +1052,11 @@ fn processor_instance_materialization_requires_an_input_relay() {
     };
     let error = materialize_processor_instance_template(
         &node,
-        Unit::SINGLE,
-        &ProcessorUnitRevision::Stateless,
+        ProcessorUnitBinding {
+            unit: Unit::SINGLE,
+            revision: &ProcessorUnitRevision::Stateless,
+            branch_share: None,
+        },
         &HashMap::default(),
         &HashMap::default(),
         None,

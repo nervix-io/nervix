@@ -516,19 +516,19 @@ Feature: Committed cluster parameters
       START;
       """
     And client "policy" is connected to the leader node
-    Then client "policy" cannot open a producer on ingestor "input_in" expecting fields "id I64" with 1 batch and "48MiB" of credit because "invalid limits"
+    Then client "policy" cannot open a producer on ingestor "input_in" expecting fields "id I64" with a window of 1 batch and "48MiB" because "invalid limits"
     When these Plexus statements are executed on the leader node
       """
       ALTER CLUSTER SET CLIENT_PRODUCER_SESSION_BYTES = 64MiB;
       """
-    And client "policy" opens producer "retained" on ingestor "input_in" expecting fields "id I64" with 1 batch and "48MiB" of credit
+    And client "policy" opens producer "retained" on ingestor "input_in" expecting fields "id I64" with a window of 1 batch and "48MiB"
     Then producer "retained" eventually reports admission "open"
     When these Plexus statements are executed on the leader node
       """
       ALTER CLUSTER SET CLIENT_PRODUCER_SESSION_BYTES = 32MiB;
       """
     Then producer "retained" eventually reports admission "open"
-    And client "policy" cannot open a producer on ingestor "input_in" expecting fields "id I64" with 1 batch and "33MiB" of credit because "invalid limits"
+    And client "policy" cannot open a producer on ingestor "input_in" expecting fields "id I64" with a window of 1 batch and "33MiB" because "invalid limits"
 
     Examples:
       | cluster_size |

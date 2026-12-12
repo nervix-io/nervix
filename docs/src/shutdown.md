@@ -1006,10 +1006,10 @@ both follow.
 
 ### Ingestors
 
-A Redis Pub/Sub ingestor stops its dedicated reader and joins it before close or suspend returns.
-Its bounded read-ahead queue is volatile, unadmitted input and is discarded when that subscription
-ends. Redis Pub/Sub provides no acknowledgement or replay for those messages; an idle probe does
-not change that delivery contract.
+A Redis Pub/Sub ingestor reads its subscription only while the host reads, so close and suspend
+have no reader to stop: they close the subscription's connection. Messages Redis had already sent
+that the ingestor had not read are lost with it. Redis Pub/Sub provides no acknowledgement or
+replay for those messages; an idle probe does not change that delivery contract.
 
 An MQTT execution stop or ownership move retains its persistent broker sessions for resume.
 Removing or changing the declared input retires its external state separately, after its exact
@@ -1519,6 +1519,12 @@ own branch. A route's flush bounds the hold from above only; see
 [Incremental Changes And Rebuilds](execution-plans.md#incremental-changes-and-rebuilds).
 
 ## Restart And Recovery
+
+In [whole-node Turmoil scenarios](./interconnect-simulation.md#whole-node-scenarios), a host's
+tasks end together and ordinary destructors run. Its replacement uses the same node identity and
+opens its own stores through the normal startup path. These scenarios exercise rejoining and
+runtime recovery under the recorded network faults. Real-process chaos covers SIGKILL and
+durability when destructors have no opportunity to run.
 
 ### Recovered Ownership Is Fenced
 

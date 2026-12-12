@@ -179,8 +179,8 @@ pub(crate) enum ServerProcessOption {
     /// An environment variable set exactly as the scenario gives it, whether or not the server
     /// can read it.
     Environment { variable: String, value: String },
-    /// `--grpc-mode https`, with the session listener on the port a plaintext one would use. The
-    /// explicitly provisioned development certificate is trusted by the suite's clients.
+    /// `--client-session-grpc-server-transport-mode https`, with the session listener on the port
+    /// a plaintext one would use. The development certificate is trusted by the suite's clients.
     GrpcTls,
 }
 
@@ -271,15 +271,15 @@ impl ServerProcessOption {
             Self::GrpcTls => {
                 let tls_directory = crate::workspace_root().join("tls/dev");
                 command
-                    .arg("--grpc-mode")
+                    .arg("--client-session-grpc-server-transport-mode")
                     .arg("https")
-                    .arg("--grpc-https-listen-addr")
+                    .arg("--client-session-grpc-server-https-listen-addr")
                     .arg(loopback(grpc_port))
-                    .arg("--grpc-https-advertise-addr")
+                    .arg("--client-session-grpc-server-https-advertise-addr")
                     .arg(loopback(grpc_port))
-                    .arg("--grpc-tls-cert")
+                    .arg("--client-session-grpc-server-tls-cert")
                     .arg(tls_directory.join("node.pem"))
-                    .arg("--grpc-tls-key")
+                    .arg("--client-session-grpc-server-tls-key")
                     .arg(tls_directory.join("node-key.pem"));
             }
         }
@@ -498,9 +498,9 @@ impl ServerProcessConfiguration {
 
         let mut command = self.launch.command();
         command
-            .arg("--addr")
+            .arg("--client-session-grpc-server-http-listen-addr")
             .arg(loopback(self.ports.grpc))
-            .arg("--grpc-advertise-addr")
+            .arg("--client-session-grpc-server-http-advertise-addr")
             .arg(loopback(self.ports.grpc))
             .arg("--http-listen-addr")
             .arg(loopback(self.ports.http))

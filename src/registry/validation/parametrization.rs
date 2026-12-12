@@ -53,7 +53,31 @@ pub(in crate::registry) fn validate_parametrizer_model(
     parametrizer: &CreateParametrizer,
 ) -> Result<(), Report<RegistryError>> {
     parse_branch_ttl(domain, identifier, &parametrizer.ttl)?;
+    ensure_every_partition_has_a_branch(domain, identifier, parametrizer)?;
     ensure_branch_schema_exists(domain, identifier, models, parametrizer)
+}
+
+/// `MAX BRANCHES` is the parametrizer's total, which its partitions divide into their shares, and
+/// every partition needs room for one branch. A count the declaration writes, direct or grouped
+/// inherited, is checked here, before the commit; an automatic inherited count is observed after
+/// it, so no statement can be refused for it.
+fn ensure_every_partition_has_a_branch(
+    domain: &DomainName,
+    identifier: &ModelName,
+    parametrizer: &CreateParametrizer,
+) -> Result<(), Report<RegistryError>> {
+    let Some(partitions) = parametrizer.partitions.declared_count() else {
+        return Ok(());
+    };
+    if parametrizer.max_branches.get() >= u64::from(partitions.get()) {
+        return Ok(());
+    }
+    Err(Report::new(RegistryError::BranchMaximumBelowPartitions {
+        domain: domain.clone(),
+        parametrizer: identifier.clone(),
+        max_branches: parametrizer.max_branches,
+        partitions,
+    }))
 }
 
 fn parse_branch_ttl(
@@ -1215,6 +1239,81 @@ mod tests {
             error.current_context(),
             RegistryError::BranchFieldContainsBytes { field, .. } if field.as_str() == "key"
         ));
+    }
+
+    #[test]
+    fn every_declared_partition_needs_room_for_one_branch() {
+        let domain = named::<DomainName>("payments");
+        let models = ModelIndex::from_iter([branch_schema_with_types(
+            "tenant_branch",
+            &[("tenant", ParseAsType::String)],
+        )]);
+        let four = nonzero_ext::nonzero!(4u16);
+        for (partitions, max_branches, refused) in [
+            (
+                nervix_models::ParametrizerPartitions::Direct(four),
+                nonzero_ext::nonzero!(3u64),
+                true,
+            ),
+            (
+                nervix_models::ParametrizerPartitions::InheritedGrouped(four),
+                nonzero_ext::nonzero!(3u64),
+                true,
+            ),
+            (
+                nervix_models::ParametrizerPartitions::Direct(four),
+                nonzero_ext::nonzero!(4u64),
+                false,
+            ),
+            (
+                nervix_models::ParametrizerPartitions::InheritedGrouped(four),
+                nonzero_ext::nonzero!(5u64),
+                false,
+            ),
+            // An automatic count is observed after the commit, so nothing refuses it here.
+            (
+                nervix_models::ParametrizerPartitions::Inherited,
+                nonzero_ext::nonzero!(1u64),
+                false,
+            ),
+        ] {
+            let parametrizer = CreateParametrizer {
+                labels: Default::default(),
+                name: named("by_tenant"),
+                schema: named("tenant_branch"),
+                ttl: "5m".to_string(),
+                partitions,
+                max_branches,
+            };
+            let result = validate_parametrizer_model(
+                &domain,
+                &ModelName::from(&parametrizer.name),
+                &models,
+                &parametrizer,
+            );
+            match result {
+                Err(error) if refused => {
+                    assert!(
+                        matches!(
+                            error.current_context(),
+                            RegistryError::BranchMaximumBelowPartitions {
+                                max_branches: refused_maximum,
+                                partitions: refused_partitions,
+                                ..
+                            } if *refused_maximum == max_branches && *refused_partitions == four
+                        ),
+                        "{error:?}"
+                    );
+                    assert_eq!(
+                        error.current_context().to_string(),
+                        "parametrizer 'by_tenant' in domain 'payments' declares MAX BRANCHES 3 \
+                         for 4 partitions; every partition needs room for at least one branch"
+                    );
+                }
+                Ok(()) if !refused => {}
+                other => panic!("{partitions} with MAX BRANCHES {max_branches}: {other:?}"),
+            }
+        }
     }
 
     #[test]

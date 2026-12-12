@@ -322,7 +322,7 @@ pub(super) async fn drain_stopping_domain(
                     domain: domain.clone(),
                 });
                 tracing::warn!(error = %format_args!("{error:#}"), "stop drain waits to begin");
-                sleep(service.cluster_parameters().domain_drain_poll_interval()).await;
+                nervix_primitives::expect_lint!(nervix::undeclared_timer, "Retries allocation of the stop coordination identity when its counter cannot advance. https://app.clickup.com/t/86bd9gqbz", sleep(service.cluster_parameters().domain_drain_poll_interval())).await;
             }
         }
     };
@@ -357,7 +357,7 @@ pub(super) async fn drain_stopping_domain(
                 }
             }
             if !withdrawn {
-                sleep(service.cluster_parameters().domain_drain_poll_interval()).await;
+                nervix_primitives::expect_lint!(nervix::undeclared_timer, "Recommits a stop request's CANCEL withdrawal. https://app.clickup.com/t/86bd9gqbz", sleep(service.cluster_parameters().domain_drain_poll_interval())).await;
             }
             continue;
         }
@@ -373,7 +373,12 @@ pub(super) async fn drain_stopping_domain(
                 Ok(()) => return,
                 Err(error) => {
                     report_unended_stop(&domain, &error);
-                    sleep(service.cluster_parameters().domain_drain_poll_interval()).await;
+                    nervix_primitives::expect_lint!(
+                        nervix::undeclared_timer,
+                        "Recommits an enforced stop ending. https://app.clickup.com/t/86bd9gqbz",
+                        sleep(service.cluster_parameters().domain_drain_poll_interval())
+                    )
+                    .await;
                     continue;
                 }
             }
@@ -386,7 +391,7 @@ pub(super) async fn drain_stopping_domain(
         let pass = match next_clause {
             Some(until) => nervix_primitives::select! {
                 pass = pass => Some(pass),
-                () = sleep(until) => None,
+                () = nervix_primitives::declare_timer!(deadline, "The next clause's instant, raced against a drain pass", sleep(until)) => None,
             },
             None => Some(pass.await),
         };
@@ -417,7 +422,7 @@ pub(super) async fn drain_stopping_domain(
         };
         nervix_primitives::select! {
             changed = applied.changed() => if changed.is_err() { return; },
-            () = sleep(wait) => {}
+            () = nervix_primitives::expect_lint!(nervix::undeclared_timer, "Paces the stop's drain rounds. https://app.clickup.com/t/86bd9gqbz", sleep(wait)) => {}
         }
     }
 }
@@ -470,7 +475,7 @@ pub(super) async fn collect_stop_report(
         nervix_primitives::task::consume_budget().await;
         match service.inner.interconnect.next_coordination_identity() {
             Ok(coordination) => break coordination,
-            Err(_) => sleep(service.cluster_parameters().domain_drain_poll_interval()).await,
+            Err(_) => nervix_primitives::expect_lint!(nervix::undeclared_timer, "Retries allocation of the report coordination identity when its counter cannot advance. https://app.clickup.com/t/86bd9gqbz", sleep(service.cluster_parameters().domain_drain_poll_interval())).await,
         }
     };
     let mut report = DomainStopReport::default();
@@ -529,7 +534,7 @@ pub(super) async fn collect_stop_report(
                 ),
             }
         }
-        sleep(service.cluster_parameters().domain_drain_poll_interval()).await;
+        nervix_primitives::expect_lint!(nervix::undeclared_timer, "Asks every node for its teardown report until none is Pending. https://app.clickup.com/t/86bd9gqbz", sleep(service.cluster_parameters().domain_drain_poll_interval())).await;
     }
 }
 

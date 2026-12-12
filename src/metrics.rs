@@ -27,7 +27,7 @@ use std::{
     cmp::Ordering,
     collections::{BTreeMap, BTreeSet, VecDeque},
     num::NonZeroU64,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, UNIX_EPOCH},
 };
 
 use arch_into::ArchInto as _;
@@ -116,8 +116,6 @@ const INGESTOR_TRANSPORT_REDELIVERIES_TOTAL: &str = "ingestor_transport_redelive
 const INGESTOR_DECODE_REJECTIONS_TOTAL: &str = "ingestor_decode_rejections_total";
 const INGESTOR_OVERSIZED_PAYLOADS_TOTAL: &str = "ingestor_oversized_payloads_total";
 const INGESTOR_HEADER_VALUES_DROPPED_TOTAL: &str = "ingestor_header_values_dropped_total";
-const INGESTOR_READ_AHEAD_DROPPED_PAYLOADS_TOTAL: &str =
-    "ingestor_read_ahead_dropped_payloads_total";
 const INGESTOR_RATE_LIMIT_HELD_TOTAL: &str = "ingestor_rate_limit_held_total";
 const INGESTOR_RATE_LIMIT_HOLD_SECONDS_TOTAL: &str = "ingestor_rate_limit_hold_seconds_total";
 const INGESTOR_RATE_LIMIT_REJECTED_TOTAL: &str = "ingestor_rate_limit_rejected_total";
@@ -1941,7 +1939,6 @@ struct PrometheusMetrics {
     ingestor_decode_rejections_total: IntCounterVec,
     ingestor_oversized_payloads_total: IntCounterVec,
     ingestor_header_values_dropped_total: IntCounterVec,
-    ingestor_read_ahead_dropped_payloads_total: IntCounterVec,
     ingestor_rate_limit_held_total: IntCounterVec,
     ingestor_rate_limit_hold_seconds_total: CounterVec,
     ingestor_rate_limit_rejected_total: IntCounterVec,
@@ -2372,20 +2369,6 @@ impl PrometheusMetrics {
             "the metric name, help text and label names are constants that satisfy Prometheus \
              naming rules",
         );
-        let ingestor_read_ahead_dropped_payloads_total = IntCounterVec::new(
-            Opts::new(
-                INGESTOR_READ_AHEAD_DROPPED_PAYLOADS_TOTAL,
-                "Total payloads a connector dropped because its bounded read-ahead had no \
-                 capacity for traffic without broker flow control.",
-            )
-            .namespace("nervix"),
-            INGESTOR_QUIESCE_PROMETHEUS_LABELS,
-        )
-        .assured(
-            "the metric name, help text and label names are constants that satisfy Prometheus \
-             naming rules",
-        );
-
         registry.register(Box::new(messages_total.clone())).assured(
             "this registry is built here and each metric is registered once under a distinct name",
         );
@@ -2515,12 +2498,6 @@ impl PrometheusMetrics {
             );
         registry
             .register(Box::new(ingestor_header_values_dropped_total.clone()))
-            .assured(
-                "this registry is built here and each metric is registered once under a distinct \
-                 name",
-            );
-        registry
-            .register(Box::new(ingestor_read_ahead_dropped_payloads_total.clone()))
             .assured(
                 "this registry is built here and each metric is registered once under a distinct \
                  name",
@@ -2675,7 +2652,8 @@ impl PrometheusMetrics {
         );
         let client_emitter_forwarded_credit_bytes = emitter_gauge(
             CLIENT_EMITTER_FORWARDED_CREDIT_BYTES,
-            "Reserved byte credit of client emitter consumers served on another node.",
+            "Window bytes of client emitter consumers served on another node, each reserved in \
+             its serving node's bulk pool.",
         );
         let client_emitter_forwarded_retained_batches = emitter_gauge(
             CLIENT_EMITTER_FORWARDED_RETAINED_BATCHES,
@@ -2776,7 +2754,6 @@ impl PrometheusMetrics {
             ingestor_decode_rejections_total,
             ingestor_oversized_payloads_total,
             ingestor_header_values_dropped_total,
-            ingestor_read_ahead_dropped_payloads_total,
             ingestor_rate_limit_held_total,
             ingestor_rate_limit_hold_seconds_total,
             ingestor_rate_limit_rejected_total,
@@ -4358,33 +4335,6 @@ impl RuntimeMetrics {
             ])
     }
 
-    /// The read-ahead overflow report of an ingestor unit on this physical node, which registers
-    /// its count at zero. Resolve once when composing a connector: the connector's driver retains
-    /// the report and records each drop through this child without reaching the registry,
-    /// including while the ingestor host waits on acknowledgement.
-    pub(crate) fn ingestor_read_ahead_dropped_payloads(
-        &self,
-        domain: &DomainName,
-        ingestor: &IngestorName,
-        unit: Unit,
-        physical_node_id: Option<&ClusterNodeName>,
-        kind: nervix_models::IngestorEntityKind,
-    ) -> nervix_connector::IngestorReadAheadOverflow {
-        let dropped = self
-            .series
-            .prometheus
-            .ingestor_read_ahead_dropped_payloads_total
-            .with_label_values(&[
-                domain.as_str(),
-                ingestor.as_str(),
-                physical_node_label(physical_node_id),
-                instance_label(unit).as_ref(),
-                kind.connector().as_ref(),
-                kind.entity_keyword(),
-            ]);
-        nervix_connector::IngestorReadAheadOverflow::new(move || dropped.inc())
-    }
-
     /// Counts one restore of `window` on `physical_node_id` in which branches continued from
     /// running copies.
     pub(crate) fn record_window_state_recovery(
@@ -4804,7 +4754,6 @@ impl RuntimeMetrics {
                 &prometheus.ingestor_decode_rejections_total,
                 &prometheus.ingestor_oversized_payloads_total,
                 &prometheus.ingestor_header_values_dropped_total,
-                &prometheus.ingestor_read_ahead_dropped_payloads_total,
                 &prometheus.ingestor_rate_limit_held_total,
                 &prometheus.ingestor_rate_limit_rejected_total,
                 &prometheus.ingestor_rate_limit_program_rejections_total,
@@ -5795,7 +5744,9 @@ fn current_wall_unix_seconds() -> Option<f64> {
 /// A host clock set before 1970, or past the year 2262, has no `i64` nanosecond reading. Rates and
 /// ages derived from it are simply not reported for as long as that holds.
 fn current_wall_unix_nanos() -> Option<i64> {
-    let duration = SystemTime::now().duration_since(UNIX_EPOCH).ok()?;
+    let duration = nervix_primitives::time::system_time()
+        .duration_since(UNIX_EPOCH)
+        .ok()?;
     i64::try_from(duration.as_nanos()).ok()
 }
 
@@ -6450,8 +6401,8 @@ impl ClientIngestorSeries {
         );
         self.outstanding_bytes
             .set(i64::try_from(gauges.outstanding_bytes).assured(
-                "outstanding bytes are held in memory within the node's producer budget, so they \
-                 fit in i64",
+                "outstanding bytes are held in memory, charged to the intake pool through their \
+                 batches' credit, so they fit in i64",
             ));
         self.admitted_batches
             .set(i64::try_from(gauges.admitted_batches).assured(
@@ -6493,10 +6444,11 @@ impl ClientEmitterSeries {
         self.consumers.inc();
         if forwarded {
             self.forwarded_consumers.inc();
-            self.forwarded_credit_bytes.add(
-                i64::try_from(credit)
-                    .assured("consumer credit is bounded by the 128 MiB node budget"),
-            );
+            self.forwarded_credit_bytes
+                .add(i64::try_from(credit).assured(
+                    "a forwarded consumer's serving node reserved its window in its bulk pool \
+                     before the stream opened, so a node's memory bounds it",
+                ));
         }
     }
 
@@ -6504,24 +6456,27 @@ impl ClientEmitterSeries {
         self.consumers.dec();
         if forwarded {
             self.forwarded_consumers.dec();
-            self.forwarded_credit_bytes.sub(
-                i64::try_from(credit)
-                    .assured("consumer credit is bounded by the 128 MiB node budget"),
-            );
+            self.forwarded_credit_bytes
+                .sub(i64::try_from(credit).assured(
+                    "a forwarded consumer's serving node reserved its window in its bulk pool \
+                     before the stream opened, so a node's memory bounds it",
+                ));
         }
     }
 
     pub(crate) fn retain(&self, bytes: usize) {
         self.retained_batches.inc();
         self.retained_bytes.add(
-            i64::try_from(bytes).assured("a retained IPC payload fits in the 128 MiB node budget"),
+            i64::try_from(bytes)
+                .assured("a retained IPC payload is held in memory, so its length fits in i64"),
         );
     }
 
     pub(crate) fn release(&self, bytes: usize) {
         self.retained_batches.dec();
         self.retained_bytes.sub(
-            i64::try_from(bytes).assured("a retained IPC payload fits in the 128 MiB node budget"),
+            i64::try_from(bytes)
+                .assured("a retained IPC payload is held in memory, so its length fits in i64"),
         );
     }
 
@@ -6530,8 +6485,9 @@ impl ClientEmitterSeries {
         if forwarded {
             self.forwarded_retained_batches.inc();
             self.forwarded_retained_bytes.add(
-                i64::try_from(bytes)
-                    .assured("a forwarded IPC payload fits in the 128 MiB node budget"),
+                i64::try_from(bytes).assured(
+                    "a forwarded IPC payload is held in memory, so its length fits in i64",
+                ),
             );
         }
     }
@@ -6541,8 +6497,9 @@ impl ClientEmitterSeries {
         if forwarded {
             self.forwarded_retained_batches.dec();
             self.forwarded_retained_bytes.sub(
-                i64::try_from(bytes)
-                    .assured("a forwarded IPC payload fits in the 128 MiB node budget"),
+                i64::try_from(bytes).assured(
+                    "a forwarded IPC payload is held in memory, so its length fits in i64",
+                ),
             );
         }
     }

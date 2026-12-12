@@ -13,8 +13,8 @@
 )]
 
 use std::{
-    future::pending,
-    num::{NonZeroU16, NonZeroU32, NonZeroUsize},
+    future::Future,
+    num::{NonZeroU32, NonZeroUsize},
     time::Duration,
 };
 
@@ -30,13 +30,12 @@ use nervix_primitives::{
 };
 use rumqttc::{
     AckMode, ClientError, ConnectionError, Event, Incoming, ManualAck, Outgoing, PubAck, Publish,
-    PublishProperties, QoS,
+    PublishPoll, PublishProperties, QoS,
 };
 
 use super::{AcknowledgementRequests, ConnectionEvents, IngestorPacket, MqttConnection};
 use crate::topic::ingestor::{
-    IngestorAcknowledgement, MqttReadAheadSettings, MqttTopicIngestor, MqttTopicIngestorError,
-    MqttTopicIngestorPosition, PublishRead as _, overflow_fixture::ReadAheadOverflowFixture,
+    MqttTopicIngestor, MqttTopicIngestorError, MqttTopicIngestorPosition,
 };
 
 /// The largest complete publish a client that leaves `max_packet_size` out admits.
@@ -50,18 +49,19 @@ fn default_admission() -> NonZeroU32 {
         .max_packet_size()
 }
 
-/// The read-ahead headroom a node runs with when it is not given one.
-fn default_headroom() -> NonZeroUsize {
-    MqttReadAheadSettings::default().headroom()
-}
-
 /// The event loop of a connection whose broker stopped reading it: it writes nothing and yields
 /// nothing.
 struct StalledEventLoop;
 
 impl ConnectionEvents for StalledEventLoop {
-    async fn next_event(&mut self) -> Result<Event, ConnectionError> {
-        pending().await
+    async fn next_event(
+        &mut self,
+        allow_publish: bool,
+        interest_changed: impl Future<Output = ()> + Send,
+    ) -> Result<PublishPoll, ConnectionError> {
+        let _ = allow_publish;
+        interest_changed.await;
+        Ok(PublishPoll::InterestChanged)
     }
 }
 
@@ -80,13 +80,9 @@ async fn an_acknowledgement_its_connection_cannot_write_fails_after_one_keep_ali
     let mut connection = MqttConnection::start(
         QueueingClient,
         StalledEventLoop,
-        IngestorAcknowledgement::Manual {
-            receive_maximum: NonZeroU16::MIN,
-            headroom: default_headroom(),
-        },
+        AckMode::Manual,
         Some(keep_alive),
         default_admission(),
-        ReadAheadOverflowFixture::new().report(),
         super::SubscriptionGrant::Held,
     );
     let mut publish = Publish::new("events", QoS::AtLeastOnce, vec![1], None);
@@ -215,11 +211,18 @@ fn an_admitted_publish_owns_its_topic_payload_and_correlation_bytes() {
 struct OnePublishEventLoop(Option<Publish>);
 
 impl ConnectionEvents for OnePublishEventLoop {
-    async fn next_event(&mut self) -> Result<Event, ConnectionError> {
-        match self.0.take() {
-            Some(publish) => Ok(Event::Incoming(Incoming::Publish(publish))),
-            None => pending().await,
+    async fn next_event(
+        &mut self,
+        allow_publish: bool,
+        interest_changed: impl Future<Output = ()> + Send,
+    ) -> Result<PublishPoll, ConnectionError> {
+        if allow_publish && let Some(publish) = self.0.take() {
+            return Ok(PublishPoll::Event(Event::Incoming(Incoming::Publish(
+                publish,
+            ))));
         }
+        interest_changed.await;
+        Ok(PublishPoll::InterestChanged)
     }
 }
 
@@ -251,13 +254,9 @@ async fn a_cancelled_discard_keeps_its_acknowledgement_progress_and_original_dea
         let mut connection = MqttConnection::start(
             RecordingClient(requests),
             OnePublishEventLoop(Some(publish)),
-            IngestorAcknowledgement::Manual {
-                receive_maximum: NonZeroU16::MIN,
-                headroom: default_headroom(),
-            },
+            AckMode::Manual,
             Some(keep_alive),
             default_admission(),
-            ReadAheadOverflowFixture::new().report(),
             super::SubscriptionGrant::Held,
         );
         let cancellation = IngestorReadCancellation::new();
@@ -312,9 +311,19 @@ async fn a_cancelled_discard_keeps_its_acknowledgement_progress_and_original_dea
 struct ClosingEventLoop(Option<Publish>);
 
 impl ConnectionEvents for ClosingEventLoop {
-    async fn next_event(&mut self) -> Result<Event, ConnectionError> {
+    async fn next_event(
+        &mut self,
+        allow_publish: bool,
+        interest_changed: impl Future<Output = ()> + Send,
+    ) -> Result<PublishPoll, ConnectionError> {
+        if !allow_publish && self.0.is_some() {
+            interest_changed.await;
+            return Ok(PublishPoll::InterestChanged);
+        }
         match self.0.take() {
-            Some(publish) => Ok(Event::Incoming(Incoming::Publish(publish))),
+            Some(publish) => Ok(PublishPoll::Event(Event::Incoming(Incoming::Publish(
+                publish,
+            )))),
             None => Err(ConnectionError::Io(std::io::Error::new(
                 std::io::ErrorKind::ConnectionReset,
                 "the scripted connection ended",
@@ -331,13 +340,9 @@ async fn a_discard_whose_connection_ends_preserves_the_acknowledgement_failure_c
     let mut connection = MqttConnection::start(
         RecordingClient(requests),
         ClosingEventLoop(Some(publish)),
-        IngestorAcknowledgement::Manual {
-            receive_maximum: NonZeroU16::MIN,
-            headroom: default_headroom(),
-        },
+        AckMode::Manual,
         None,
         default_admission(),
-        ReadAheadOverflowFixture::new().report(),
         super::SubscriptionGrant::Held,
     );
     let request = IngestorBatchRequest {
@@ -367,20 +372,28 @@ struct AcknowledgingEventLoop {
 }
 
 impl ConnectionEvents for AcknowledgingEventLoop {
-    async fn next_event(&mut self) -> Result<Event, ConnectionError> {
-        if let Some(publish) = self.publishes.pop_front() {
-            return Ok(Event::Incoming(Incoming::Publish(publish)));
+    async fn next_event(
+        &mut self,
+        allow_publish: bool,
+        interest_changed: impl Future<Output = ()> + Send,
+    ) -> Result<PublishPoll, ConnectionError> {
+        if allow_publish && let Some(publish) = self.publishes.pop_front() {
+            return Ok(PublishPoll::Event(Event::Incoming(Incoming::Publish(
+                publish,
+            ))));
         }
-        let acknowledgement = self
-            .requests
-            .recv()
-            .await
-            .assured("the connection keeps its client");
-        let outgoing = match acknowledgement {
-            ManualAck::PubAck(ack) => Outgoing::PubAck(ack.pkid),
-            ManualAck::PubRec(rec) => Outgoing::PubRec(rec.pkid),
-        };
-        Ok(Event::Outgoing(outgoing))
+        nervix_primitives::select! {
+            biased;
+            () = interest_changed => Ok(PublishPoll::InterestChanged),
+            acknowledgement = self.requests.recv() => {
+                let acknowledgement = acknowledgement.assured("the connection keeps its client");
+                let outgoing = match acknowledgement {
+                    ManualAck::PubAck(ack) => Outgoing::PubAck(ack.pkid),
+                    ManualAck::PubRec(rec) => Outgoing::PubRec(rec.pkid),
+                };
+                Ok(PublishPoll::Event(Event::Outgoing(outgoing)))
+            }
+        }
     }
 }
 
@@ -399,13 +412,9 @@ async fn a_discard_deadline_starts_after_the_host_settles_its_ordinary_prefix() 
     let mut connection = MqttConnection::start(
         RecordingClient(requests),
         events,
-        IngestorAcknowledgement::Manual {
-            receive_maximum: NonZeroU16::new(2).assured("two is nonzero"),
-            headroom: default_headroom(),
-        },
+        AckMode::Manual,
         Some(keep_alive),
         default_admission(),
-        ReadAheadOverflowFixture::new().report(),
         super::SubscriptionGrant::Held,
     );
     let request = IngestorBatchRequest {
@@ -431,223 +440,4 @@ async fn a_discard_deadline_starts_after_the_host_settles_its_ordinary_prefix() 
             .await
             .assured("the discard has its own acknowledgement deadline after prefix processing");
     assert!(matches!(size, IngestorBatch::Oversized { payloads } if payloads.get() == 1));
-}
-
-/// Scripted incoming packets and acknowledgement writes share the production driver's event loop.
-/// A ping event is a progress witness after the entire incoming prefix has been classified.
-struct OverflowEventLoop {
-    packets: mpsc::UnboundedReceiver<Event>,
-    requests: mpsc::Receiver<ManualAck>,
-    pinged: mpsc::Sender<()>,
-}
-
-impl ConnectionEvents for OverflowEventLoop {
-    async fn next_event(&mut self) -> Result<Event, ConnectionError> {
-        nervix_primitives::select! {
-            biased;
-            requested = self.requests.recv() => {
-                let acknowledgement = requested.assured("the connection keeps its request sender");
-                let outgoing = match acknowledgement {
-                    ManualAck::PubAck(ack) => Outgoing::PubAck(ack.pkid),
-                    ManualAck::PubRec(rec) => Outgoing::PubRec(rec.pkid),
-                };
-                Ok(Event::Outgoing(outgoing))
-            }
-            packet = self.packets.recv() => {
-                let packet = packet.assured("the check keeps its packet sender");
-                if let Event::Outgoing(Outgoing::PingReq) = packet {
-                    self.pinged.send(()).await.assured("the check waits for its ping witness");
-                }
-                Ok(packet)
-            }
-        }
-    }
-}
-
-#[nervix_primitives::test(start_paused = true)]
-async fn qos_zero_overflow_keeps_polling_and_preserves_acknowledged_publishes() {
-    let overflow = ReadAheadOverflowFixture::new();
-    let host = nervix_connector_fake::FakeIngestorHost::on(Default::default()).host();
-    let executor = host.executor();
-    let mut reports = overflow.report();
-    reports.memory = host.held_buffer_line();
-    let (packets, incoming) = mpsc::unbounded_channel();
-    let (requests, queued) = mpsc::channel(65);
-    let (pinged, mut pings) = mpsc::channel(1);
-    let events = OverflowEventLoop {
-        packets: incoming,
-        requests: queued,
-        pinged,
-    };
-    let mut connection = MqttConnection::start(
-        RecordingClient(requests),
-        events,
-        IngestorAcknowledgement::Manual {
-            receive_maximum: NonZeroU16::new(65).assured("the sequential window includes headroom"),
-            headroom: default_headroom(),
-        },
-        Some(Duration::from_secs(10)),
-        default_admission(),
-        reports,
-        super::SubscriptionGrant::Held,
-    );
-    let mut first = Publish::new("events", QoS::AtLeastOnce, vec![1], None);
-    first.pkid = 1;
-    packets
-        .send(Event::Incoming(Incoming::Publish(first.clone())))
-        .assured("the driver owns its packet receiver");
-    let first_read = connection
-        .next_publish()
-        .await
-        .assured("the first publish is delivered");
-    assert!(matches!(first_read, super::PublishReadOutcome::Message(publish) if *publish == first));
-
-    for value in 0..128_u8 {
-        packets
-            .send(Event::Incoming(Incoming::Publish(Publish::new(
-                "events",
-                QoS::AtMostOnce,
-                vec![value],
-                None,
-            ))))
-            .assured("the driver keeps polling the incoming flood");
-    }
-    let mut following = Publish::new("events", QoS::AtLeastOnce, vec![200], None);
-    following.pkid = 2;
-    packets
-        .send(Event::Incoming(Incoming::Publish(following.clone())))
-        .assured("the following acknowledged publish fits its broker window");
-    packets
-        .send(Event::Outgoing(Outgoing::PingReq))
-        .assured("the loop emits a ping after reading the flood");
-    nervix_primitives::time::timeout(Duration::from_secs(10), pings.recv())
-        .await
-        .assured("QoS 0 overflow must not stop the connection's keep-alive polling")
-        .assured("the driver sends its progress witness");
-    assert_eq!(
-        overflow.dropped(),
-        64,
-        "every overflow is counted while the host still waits"
-    );
-    assert_eq!(executor.held_memory().report().total_bytes, 65 * 7);
-    connection
-        .acknowledge(&[MqttTopicIngestorPosition { publish: first }])
-        .await
-        .assured("QoS 0 overflow leaves the first acknowledgement writable");
-
-    for value in 0..64_u8 {
-        let next = connection
-            .next_publish()
-            .await
-            .assured("the admitted prefix is retained");
-        let expected = Publish::new("events", QoS::AtMostOnce, vec![value], None);
-        assert!(
-            matches!(next, super::PublishReadOutcome::Message(publish) if *publish == expected)
-        );
-    }
-    let next = connection
-        .next_publish()
-        .await
-        .assured("the following acknowledged publish is retained");
-    assert!(matches!(next, super::PublishReadOutcome::Message(publish) if *publish == following));
-    connection
-        .acknowledge(&[MqttTopicIngestorPosition { publish: following }])
-        .await
-        .assured("the following acknowledgement is written");
-    let resumed = Publish::new("events", QoS::AtMostOnce, vec![201], None);
-    packets
-        .send(Event::Incoming(Incoming::Publish(resumed.clone())))
-        .assured("taking the queued prefix releases its QoS 0 capacity");
-    let next = connection
-        .next_publish()
-        .await
-        .assured("QoS 0 admission resumes after draining");
-    assert!(matches!(next, super::PublishReadOutcome::Message(publish) if *publish == resumed));
-    assert_eq!(overflow.dropped(), 64);
-    assert_eq!(executor.held_memory().report().total_bytes, 0);
-}
-
-#[nervix_primitives::test(start_paused = true)]
-async fn a_configured_headroom_is_the_qos_zero_quota_beside_the_receive_maximum() {
-    let overflow = ReadAheadOverflowFixture::new();
-    let (packets, incoming) = mpsc::unbounded_channel();
-    let (requests, queued) = mpsc::channel(4);
-    let (pinged, mut pings) = mpsc::channel(1);
-    let events = OverflowEventLoop {
-        packets: incoming,
-        requests: queued,
-        pinged,
-    };
-    let headroom = NonZeroUsize::new(3).assured("three is nonzero");
-    let mut connection = MqttConnection::start(
-        RecordingClient(requests),
-        events,
-        IngestorAcknowledgement::Manual {
-            receive_maximum: NonZeroU16::new(4)
-                .assured("the sequential window and the configured headroom are nonzero"),
-            headroom,
-        },
-        Some(Duration::from_secs(10)),
-        default_admission(),
-        overflow.report(),
-        super::SubscriptionGrant::Held,
-    );
-    assert_eq!(
-        connection.read_ahead_capacity.get(),
-        7,
-        "the read-ahead holds the advertised window and the configured QoS 0 quota"
-    );
-
-    for value in 0..8_u8 {
-        packets
-            .send(Event::Incoming(Incoming::Publish(Publish::new(
-                "events",
-                QoS::AtMostOnce,
-                vec![value],
-                None,
-            ))))
-            .assured("the driver keeps polling the incoming flood");
-    }
-    packets
-        .send(Event::Outgoing(Outgoing::PingReq))
-        .assured("the loop emits a ping after reading the flood");
-    nervix_primitives::time::timeout(Duration::from_secs(10), pings.recv())
-        .await
-        .assured("QoS 0 overflow beyond the configured quota must not stop polling")
-        .assured("the driver sends its progress witness");
-    assert_eq!(
-        overflow.dropped(),
-        5,
-        "every QoS 0 publish beyond the configured headroom is dropped and counted"
-    );
-    for value in 0..3_u8 {
-        let next = connection
-            .next_publish()
-            .await
-            .assured("the configured quota's prefix is retained");
-        let expected = Publish::new("events", QoS::AtMostOnce, vec![value], None);
-        assert!(
-            matches!(next, super::PublishReadOutcome::Message(publish) if *publish == expected)
-        );
-    }
-}
-
-#[nervix_primitives::test]
-async fn a_connection_that_acknowledges_on_receipt_reads_its_configured_headroom_ahead() {
-    let connection = MqttConnection::start(
-        QueueingClient,
-        StalledEventLoop,
-        IngestorAcknowledgement::OnReceipt {
-            headroom: NonZeroUsize::new(3).assured("three is nonzero"),
-        },
-        None,
-        default_admission(),
-        ReadAheadOverflowFixture::new().report(),
-        super::SubscriptionGrant::Held,
-    );
-    assert_eq!(
-        connection.read_ahead_capacity.get(),
-        3,
-        "NO ACK reads exactly the configured headroom ahead"
-    );
 }

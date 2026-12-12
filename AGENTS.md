@@ -623,6 +623,9 @@ own contract.
   pinned nightly's consumers, declarations and compiler flags.
   [Architecture Rules And The Debt Ratchet](docs/src/architecture-enforcement.md) This file
   summarizes the rules under [Architecture Rules and the Debt Ratchet](#architecture-rules-and-the-debt-ratchet).
+- Timer purposes, event delivery and reconciliation waits.
+  [Event-driven waits](docs/src/data-plane-concurrency.md#event-driven-waits)
+  [Declared timers](docs/src/architecture-enforcement.md#declared-timers)
 - Coverage producers and exports, source mapping and exclusions, ordinary report ownership, merge
   records and integrity verdicts, patch coverage, advisory CRAP, workspace union and mandatory
   complexity count. [Coverage Reports And The Complexity Gate](docs/src/coverage-reports.md)
@@ -1028,7 +1031,9 @@ in the same change.
   node sets no limit of its own on the largest delivery.
 - **First placement.** The scheduler applies the placement rules to choose a physical server,
   even before runtime measurements exist. Multiply each declared per-instance request by the
-  parametrizer's `MAX BRANCHES` for the partition being placed. Unparametrized work contributes
+  partition's share of the parametrizer's `MAX BRANCHES`, which is the parametrizer's total across
+  its partitions; the parametrizer's total request is the per-instance request times
+  `MAX BRANCHES`, whatever its partition count. Unparametrized work contributes
   one instance, and a shared allocation counts once on its physical target. An omitted optional
   request stays unspecified. The calculation is for placement only. Report the planning request
   with the branch maximum used, alongside the live branch count and measured memory. If the known
@@ -1205,6 +1210,27 @@ or owner shutdown or cancellation.
   [Bounds and deadlines](docs/src/connector-contract.md#bounds-and-deadlines)
 
 The interconnect chapter owns the contract. [Cluster Interconnect](docs/src/interconnect.md#liveness-and-deadlines)
+
+### Event-driven waits
+
+- Use a timer when time is an input to the decision. These purposes are silence detection, a
+  deadline or operation budget, a cadence declared in Plexus, periodic measurement, an outside
+  system that cannot notify, deliberate pacing, and retrying a failure whose recovery nothing
+  can announce. Give that retry its own declared setting and arm it only while a retry is owed.
+- Subscribe to every input before reading any of them. Use an event to trigger a fresh read.
+  Run one pass at a time and coalesce changes during it into one more pass. Wait until the
+  exact instant when a time-dependent state will change. Publish only when state changes so a
+  pass that wakes on its own publication converges.
+- Wait for an input that can clear a failed step, and include each child task's completion in
+  the wait. Periodic safety checks alongside these events are reserved for file reloads. Send live
+  events only through committed state or the interconnect, and preserve any announcement the
+  waiter depends on. Declare each channel's capacity and keep the cooperative
+  budget call in every loop.
+- Declare each timer's purpose at its source operation. Existing polls carry a narrow expectation
+  naming the ClickUp task that removes them. Use the event behind an existing poll when new code
+  needs the same fact. Each changed polling loop names the inputs that will wake it. The set of
+  polling expectations can only shrink.
+  [Event-driven waits](docs/src/data-plane-concurrency.md#event-driven-waits)
 
 ### Time limits belong to whole operations
 
@@ -1630,6 +1656,9 @@ catalog, count allowance or filename exception substitutes for one.
   function reference that reaches a service it does not list, or that no contract covers. Harness
   code, outside the product layer order, declares none. The finite list of services is Rust code
   in the rules.
+- `nervix::timer(<kind>, reason = "...")` classifies one resolved timer operation.
+  `nervix::timer(caller, ...)` gives each caller of a shared timer helper the obligation to classify
+  its call. `nervix::undeclared_timer` enforces the rule across the checked configurations.
 - `nervix::identity(node, ...)` marks the shared vocabulary identity types and every field,
   parameter, alias or return interface whose value is a node identity; a mixed aggregate is not one
   because one member is typed.
@@ -1685,6 +1714,8 @@ cast expressions, struct fields whose presence depends on `cfg(feature = "testin
 whose cyclomatic complexity exceeds 30 over tracked and newly authored Rust,
 [`non_aws_lc_crypto`](#cryptography) over the product dependency graph, and
 [`branch_inversions`](#a-branch-owns-its-runtime) over the complete checked compiler matrix.
+`timer_expectations` pins the resolved polling waits from that matrix. Removing an expectation
+updates its set and count together with `just ratchet --update`.
 Its stable source parser sees inactive branches and named or tuple fields; raw identifiers, import
 aliases, qualified paths and conditional documentation attributes are not those facts. CI fails
 when a structural count exceeds `debt-baseline.json`. A change may lower a count, never raise one;
