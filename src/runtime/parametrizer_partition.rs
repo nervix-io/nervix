@@ -264,7 +264,9 @@ impl ParametrizerPartition {
             .branches()
             .filter(|(key, _)| active(key))
             .count();
-        let excess = active_count.saturating_sub(self.limit.get());
+        let Some(excess) = active_count.checked_sub(self.limit.get()) else {
+            return None;
+        };
         if excess == 0 {
             return None;
         }
@@ -1043,6 +1045,37 @@ impl Runtime {
             Some(entry) if !entry.draining => Some(entry.incarnation),
             _ => None,
         })
+    }
+
+    /// Read the installed unit's one immutable branch view when a follower has only its unit and
+    /// a branch fingerprint. A committed operation can recover a key from this view after its own
+    /// local handle was lost; it must never infer a branch from that missing handle.
+    pub(super) fn branch_partition_view_for_unit(
+        &self,
+        domain: &DomainName,
+        parametrizer: &ParametrizerName,
+        unit: Unit,
+    ) -> error_stack::Result<StdArc<BranchTableView>, BranchOwnershipError> {
+        let key = DomainNodeUnitRef::new(
+            DomainNodeRef::node_in(
+                domain.clone(),
+                ModelKind::Parametrizer,
+                ModelName::from(parametrizer),
+            ),
+            unit,
+        );
+        let service = nervix_primitives::expect_lint!(
+            nervix::sync_acquisition,
+            "one short lookup finds the partition's published view and releases the map guard",
+            self.inner.parametrizer_partitions.get(&key),
+        )
+        .map(|service| service.value().clone())
+        .ok_or_else(|| Report::new(BranchOwnershipError::Unavailable))?;
+        let view = service.view.load_full();
+        if view.owner.as_ref() != Some(&service.scheduled_owner) {
+            return Err(Report::new(BranchOwnershipError::Unavailable));
+        }
+        Ok(view)
     }
 
     /// The schedule's exact owner and partition epoch for a computed branch key. Entry points

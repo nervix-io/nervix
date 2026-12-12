@@ -9999,7 +9999,7 @@ async fn when_wasm_processor_state_is_reset_for_branch(
     let branch = wasm_state_reset_branch(step);
     reset_wasm_processor_branch(world, processor, branch)
         .await
-        .unwrap_or_else(|error| panic!("WASM processor state reset failed: {error}"));
+        .unwrap_or_else(|error| panic!("WASM processor state reset failed: {error:#}"));
 }
 
 #[when(expr = "WASM processor {string} state reset for branch fails")]

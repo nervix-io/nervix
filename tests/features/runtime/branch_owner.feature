@@ -180,18 +180,16 @@ Feature: One decision for the branches of a parametrizer partition
       """
       "seq":1,"tenant":"beta"
       """
-    And node "node-1" observability metric "nervix_branch_evictions_total" with labels eventually equals 1
+    And cluster observability metric "nervix_branch_evictions_total" with labels eventually totals 1
       """
       domain="{{domain}}"
       parametrizer="tenants"
-      physical_node_id="node-1"
       reason="lru"
       """
-    And node "node-1" observability metric "nervix_branches" with labels eventually equals 1
+    And cluster observability metric "nervix_branches" with labels eventually totals 1
       """
       domain="{{domain}}"
       parametrizer="tenants"
-      physical_node_id="node-1"
       """
     Then the relay subscription does not receive a payload within "1s"
     When these Plexus commands are attempted on node "node-1"

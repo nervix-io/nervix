@@ -17,8 +17,9 @@ impl Runtime {
     #[cfg_attr(
         nervix_lint,
         nervix::context(
-            lifecycle,
-            reason = "one partition removal is persisted before its followers see it"
+            recurring,
+            reason = "each expiry or limit scan persists one partition removal before its \
+                      followers see it"
         )
     )]
     async fn publish_partition_removals(
