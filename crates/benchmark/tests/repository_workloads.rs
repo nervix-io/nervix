@@ -64,7 +64,7 @@ fn every_end_to_end_workload_renders_all_three_implementations() {
     let benchmarks = catalog
         .discover()
         .expect("repository benchmark catalog should load");
-    assert_eq!(benchmarks.len(), 6);
+    assert_eq!(benchmarks.len(), 7);
     let dependency_endpoints = BTreeMap::new();
     let inputs = KafkaRenderInputs {
         kafka_bootstrap_servers: "kafka-benchmark:9093",

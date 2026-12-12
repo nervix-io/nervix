@@ -46,8 +46,9 @@ CREATE RELAY orders_by_tenant SCHEMA order_record PARAMETRIZED BY by_tenant;
   the eligible sources and the grouping rules.
 - `MAX BRANCHES n EVICT LRU` is required and `n` must be positive. Each partition starts with
   zero branches and applies the configured limit independently. A count of 100 with four
-  partitions allows up to 100 live branches per partition. When a unit enforcing the limit needs
-  room for another key, it evicts the least recently used branch in that unit. The [relay](relay.md#ttl),
+  partitions allows up to 100 live branches per partition. The scheduled parametrizer partition
+  decides when a new key needs room and evicts its least recently used branch. Entry points,
+  processors and generators follow that decision. The [relay](relay.md#ttl),
   [processor](processors.md#partitioned-processing) and [emitter](emitters.md#branch-semantics)
   contracts describe their handling of held work.
 

@@ -1,0 +1,390 @@
+//! Typed branch decisions and follower reports exchanged between cluster nodes.
+//!
+//! Layer: engines and infrastructure.
+//! - **Owns.** The request and response shapes for one parametrizer partition.
+//! - **Depends on.** Typed partition, key, time and request vocabulary.
+//! - **Must not know.** Which branch to remove or how a follower runs its branch part.
+
+#![cfg_attr(
+    nervix_lint,
+    nervix::layer(engine, reason = "carries typed partition decisions over interconnect")
+)]
+
+use nervix_models::{
+    ClusterNodeName, DomainName, NodeUnitRef, ParametrizerName, PartitionEpochNumber,
+    RemoteBranchKey, Timestamp, Unit,
+};
+use rkyv::{Archive, Deserialize, Serialize};
+
+use crate::{InterconnectRequest, RemoteOperationFailure, RequestSubquota};
+
+/// The one scheduled unit whose registry decides a branch's lifetime.
+#[derive(Debug, Clone, PartialEq, Eq, Archive, Serialize, Deserialize)]
+pub struct BranchPartitionSubject {
+    pub domain: DomainName,
+    pub parametrizer: ParametrizerName,
+    pub unit: Unit,
+    pub epoch: PartitionEpochNumber,
+}
+
+/// The two ways a route may ask for a place. The draining wait is implemented by the later
+/// graceful-lifecycle task; carrying the distinction now keeps its request protocol stable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Archive, Serialize, Deserialize)]
+pub enum BranchPlaceMode {
+    EvictBusy,
+    DrainedOnly,
+}
+
+/// A generator's own output is identified separately because it does not refresh branch TTL.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Archive, Serialize, Deserialize)]
+pub enum BranchActivitySource {
+    EntrypointInput,
+    ProcessorInput,
+    GeneratorInput,
+    GeneratorOutput,
+}
+
+/// A typed transition the owner chose; a follower may apply it but never choose a replacement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Archive, Serialize, Deserialize)]
+pub enum BranchDecisionKind {
+    Create,
+    Keep,
+    Drain,
+    Remove,
+}
+
+#[derive(Debug, Clone, PartialEq, Archive, Serialize, Deserialize)]
+pub struct BranchDecisionChange {
+    pub key: RemoteBranchKey,
+    pub incarnation: u64,
+    pub kind: BranchDecisionKind,
+}
+
+/// One committed table revision. Removal and creation caused by one admission travel together.
+#[derive(Debug, Clone, PartialEq, Archive, Serialize, Deserialize)]
+pub struct BranchTablePublication {
+    pub subject: BranchPartitionSubject,
+    pub version: u64,
+    pub changes: Vec<BranchDecisionChange>,
+}
+
+#[derive(Debug, Clone, PartialEq, Archive, Serialize, Deserialize)]
+pub struct BranchTableEntryWire {
+    pub key: RemoteBranchKey,
+    pub incarnation: u64,
+    pub draining: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Archive, Serialize, Deserialize)]
+pub enum BranchOwnershipRequest {
+    /// The entry point retains its one source record and acknowledgement until this is answered.
+    Place {
+        subject: BranchPartitionSubject,
+        key: RemoteBranchKey,
+        source: ClusterNodeName,
+        request: u64,
+        mode: BranchPlaceMode,
+        accepted_at: Timestamp,
+    },
+    /// Cancels a place request that the entry point no longer needs.
+    Withdraw {
+        subject: BranchPartitionSubject,
+        source: ClusterNodeName,
+        request: u64,
+    },
+    /// Activity of an input or output, with generator output distinguished from input because
+    /// it cannot refresh TTL.
+    Report {
+        subject: BranchPartitionSubject,
+        key: RemoteBranchKey,
+        incarnation: u64,
+        source: BranchActivitySource,
+        accepted_at: Timestamp,
+    },
+    /// The work this follower's part still owns that must finish before a drain is complete.
+    /// Zero expresses that its part contributes nothing; subscriptions send no report at all.
+    Progress {
+        subject: BranchPartitionSubject,
+        key: RemoteBranchKey,
+        incarnation: u64,
+        part: NodeUnitRef,
+        pending_work: u64,
+    },
+    /// The owner sends its committed transition to a node's one view of this partition.
+    Publish(BranchTablePublication),
+    /// The owner asks a follower to fetch its complete table in bounded pages before another
+    /// place is answered. The follower installs the assembled view only after every page arrives.
+    ReplaceTable {
+        subject: BranchPartitionSubject,
+        version: u64,
+    },
+    /// A new follower or a view that missed a version reads one bounded page. Subsequent pages
+    /// name the first page's version, so a concurrent change cannot mix two table revisions.
+    Query {
+        subject: BranchPartitionSubject,
+        version: Option<u64>,
+        offset: u64,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Archive, Serialize, Deserialize)]
+pub enum BranchOwnershipAnswer {
+    Placed {
+        incarnation: u64,
+        version: u64,
+    },
+    Withdrawn,
+    Reported,
+    Published {
+        version: u64,
+    },
+    Table {
+        version: u64,
+        total: u64,
+        entries: Vec<BranchTableEntryWire>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Archive, Serialize, Deserialize)]
+pub struct BranchOwnershipResponse {
+    pub result: Result<BranchOwnershipAnswer, RemoteOperationFailure>,
+}
+
+impl InterconnectRequest for BranchOwnershipRequest {
+    type Response = BranchOwnershipResponse;
+
+    const NAME: &'static str = "branch_ownership";
+    const SUBQUOTA: RequestSubquota = RequestSubquota::Shared;
+}
+
+#[cfg(test)]
+mod properties {
+    use meticulous::{OptionExt as _, ResultExt as _};
+    use nervix_execution::Executor;
+    use nervix_models::{ModelKind, ModelName, NodeRef, RemoteRuntimeField, RemoteRuntimeValue};
+
+    use super::*;
+    use crate::{RemoteOperationSubject, RkyvMessage};
+
+    #[derive(Debug, bolero::TypeGenerator)]
+    struct OwnershipWireCase {
+        epoch: u64,
+        partition: u32,
+        value: i64,
+        incarnation: u64,
+        revision: u64,
+        request: u64,
+        time: i64,
+        pending: u64,
+        draining: bool,
+        change_count: u8,
+    }
+
+    impl OwnershipWireCase {
+        fn subject(&self) -> BranchPartitionSubject {
+            BranchPartitionSubject {
+                domain: DomainName::parse("orders").assured("valid domain"),
+                parametrizer: ParametrizerName::parse("tenants").assured("valid branch"),
+                unit: Unit::partition(self.partition),
+                epoch: PartitionEpochNumber::new(
+                    std::num::NonZeroU64::new(self.epoch.max(1)).assured("positive epoch"),
+                ),
+            }
+        }
+
+        fn key(&self) -> RemoteBranchKey {
+            RemoteBranchKey::parametrized(
+                vec![RemoteRuntimeField {
+                    name: "tenant".to_owned(),
+                    value: RemoteRuntimeValue::I64(self.value),
+                }]
+                .into_boxed_slice(),
+                None,
+            )
+        }
+
+        fn change(&self, kind: BranchDecisionKind) -> BranchDecisionChange {
+            BranchDecisionChange {
+                key: self.key(),
+                incarnation: self.incarnation,
+                kind,
+            }
+        }
+
+        fn publication(&self) -> BranchTablePublication {
+            let kinds = [
+                BranchDecisionKind::Create,
+                BranchDecisionKind::Keep,
+                BranchDecisionKind::Drain,
+                BranchDecisionKind::Remove,
+            ];
+            BranchTablePublication {
+                subject: self.subject(),
+                version: self.revision,
+                changes: kinds
+                    .into_iter()
+                    .take(usize::from(self.change_count % 5))
+                    .map(|kind| self.change(kind))
+                    .collect(),
+            }
+        }
+
+        fn entries(&self) -> Vec<BranchTableEntryWire> {
+            vec![BranchTableEntryWire {
+                key: self.key(),
+                incarnation: self.incarnation,
+                draining: self.draining,
+            }]
+        }
+
+        fn requests(&self) -> Vec<BranchOwnershipRequest> {
+            let source = ClusterNodeName::parse("node-1").assured("valid node");
+            let part = NodeUnitRef::new(
+                NodeRef::new(
+                    ModelKind::Deduplicator,
+                    ModelName::parse("distinct").assured("valid processor"),
+                ),
+                Unit::partition(self.partition),
+            );
+            let mut requests = Vec::new();
+            for mode in [BranchPlaceMode::EvictBusy, BranchPlaceMode::DrainedOnly] {
+                requests.push(BranchOwnershipRequest::Place {
+                    subject: self.subject(),
+                    key: self.key(),
+                    source: source.clone(),
+                    request: self.request,
+                    mode,
+                    accepted_at: Timestamp::from_unix_nanos(self.time),
+                });
+            }
+            requests.push(BranchOwnershipRequest::Withdraw {
+                subject: self.subject(),
+                source,
+                request: self.request,
+            });
+            for source in [
+                BranchActivitySource::EntrypointInput,
+                BranchActivitySource::ProcessorInput,
+                BranchActivitySource::GeneratorInput,
+                BranchActivitySource::GeneratorOutput,
+            ] {
+                requests.push(BranchOwnershipRequest::Report {
+                    subject: self.subject(),
+                    key: self.key(),
+                    incarnation: self.incarnation,
+                    source,
+                    accepted_at: Timestamp::from_unix_nanos(self.time),
+                });
+            }
+            requests.push(BranchOwnershipRequest::Progress {
+                subject: self.subject(),
+                key: self.key(),
+                incarnation: self.incarnation,
+                part,
+                pending_work: self.pending,
+            });
+            requests.push(BranchOwnershipRequest::Publish(self.publication()));
+            requests.push(BranchOwnershipRequest::ReplaceTable {
+                subject: self.subject(),
+                version: self.revision,
+            });
+            requests.push(BranchOwnershipRequest::Query {
+                subject: self.subject(),
+                version: Some(self.revision),
+                offset: 0,
+            });
+            requests
+        }
+
+        fn answers(&self) -> Vec<BranchOwnershipResponse> {
+            vec![
+                BranchOwnershipResponse {
+                    result: Ok(BranchOwnershipAnswer::Placed {
+                        incarnation: self.incarnation,
+                        version: self.revision,
+                    }),
+                },
+                BranchOwnershipResponse {
+                    result: Ok(BranchOwnershipAnswer::Withdrawn),
+                },
+                BranchOwnershipResponse {
+                    result: Ok(BranchOwnershipAnswer::Reported),
+                },
+                BranchOwnershipResponse {
+                    result: Ok(BranchOwnershipAnswer::Published {
+                        version: self.revision,
+                    }),
+                },
+                BranchOwnershipResponse {
+                    result: Ok(BranchOwnershipAnswer::Table {
+                        version: self.revision,
+                        total: self
+                            .entries()
+                            .len()
+                            .try_into()
+                            .assured("bounded property entries"),
+                        entries: self.entries(),
+                    }),
+                },
+                BranchOwnershipResponse {
+                    result: Err(RemoteOperationFailure::not_ready(
+                        RemoteOperationSubject::Entity {
+                            domain: self.subject().domain,
+                            entity: NodeRef::new(
+                                ModelKind::Parametrizer,
+                                ModelName::parse("tenants").assured("valid branch"),
+                            ),
+                        },
+                    )),
+                },
+            ]
+        }
+    }
+
+    async fn assert_round_trip<M>(executor: &Executor, message: M)
+    where
+        M: RkyvMessage + Clone + std::fmt::Debug + PartialEq,
+    {
+        let class = <BranchOwnershipRequest as InterconnectRequest>::CLASS;
+        let limit = class.payload_limit(executor);
+        let (bytes, charge) = message
+            .clone()
+            .encode_rkyv(executor.clone(), class, limit)
+            .await
+            .assured("a bounded branch ownership message fits its class");
+        let (decoded, decoded_charge) = M::decode_rkyv(executor.clone(), class, bytes)
+            .await
+            .assured("the production encoder's message decodes");
+        assert_eq!(decoded, message);
+        drop(decoded_charge);
+        drop(charge);
+    }
+
+    #[test]
+    fn bolero_branch_ownership_messages_round_trip() {
+        let runtime = nervix_primitives::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .assured("ordinary test runtime builds");
+        bolero::check!()
+            .with_iterations(256)
+            .with_max_len(256)
+            .with_type::<OwnershipWireCase>()
+            .for_each(|case| {
+                runtime.block_on(async {
+                    let executor = Executor::default();
+                    for request in case.requests() {
+                        nervix_primitives::task::consume_budget().await;
+                        assert_round_trip(&executor, request).await;
+                    }
+                    for answer in case.answers() {
+                        nervix_primitives::task::consume_budget().await;
+                        assert_round_trip(&executor, answer).await;
+                    }
+                    let snapshot = executor.snapshot();
+                    assert_eq!(snapshot.management_memory.reserved_bytes, 0);
+                    assert_eq!(snapshot.bulk_memory.reserved_bytes, 0);
+                })
+            });
+    }
+}

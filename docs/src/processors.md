@@ -109,9 +109,13 @@ confirmed its rows as it admitted them, so a dropped window reports nothing it d
 
 A processor or generator whose parametrizer declares `PARTITIONS n` runs as one independently
 owned unit per partition. A branch key selects the same partition index throughout the
-[parametrizer](parametrization.md). Each unit has its own supervisor, branch registry, collection
-and output buffers, retained state, and state replicas. Branch TTL and `MAX BRANCHES` apply
-inside each unit's registry. Account for all partitions when sizing a parametrized graph.
+[parametrizer](parametrization.md).
+Each unit has its own supervisor, branch handles, collection and output buffers, retained state,
+and state replicas. The scheduled parametrizer partition owns the branch registry and makes the
+TTL and `MAX BRANCHES` decisions for its partition. A processor follows its published table and
+removes its local branch part when that owner removes or replaces the branch. At this revision the
+numeric maximum applies independently to each partition. Account for all partitions when sizing
+a parametrized graph.
 
 The scheduler prefers the corresponding upstream partition's owner. A materialized dependency
 reads the branch from that relay partition's owner, locally when colocated and remotely

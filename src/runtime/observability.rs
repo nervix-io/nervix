@@ -223,19 +223,11 @@ impl Runtime {
     )]
     pub(super) fn observe_branch_created(
         &self,
-        domain: &DomainName,
-        parametrizer: Option<&ParametrizerName>,
-        key: &Option<BranchKey>,
+        _domain: &DomainName,
+        _parametrizer: Option<&ParametrizerName>,
+        _key: &Option<BranchKey>,
     ) {
-        if let Some(parametrizer) = parametrizer {
-            let dispatcher = self.inner.remote_dispatcher.load();
-            self.inner.metrics.observe_branch_created(
-                domain,
-                parametrizer,
-                dispatcher.as_deref().map(RemoteDispatcher::local_node_id),
-                key.as_ref().map(BranchKey::fingerprint),
-            );
-        }
+        // Branch parts keep their handles, but the parametrizer partition alone owns the count.
     }
 
     #[cfg_attr(
@@ -247,31 +239,65 @@ impl Runtime {
     )]
     pub(super) fn observe_branch_removed(
         &self,
+        _domain: &DomainName,
+        _parametrizer: Option<&ParametrizerName>,
+        _key: &Option<BranchKey>,
+        _reason: Option<BranchEvictionReason>,
+    ) {
+        // The partition's decision records the one removal, never a follower's local teardown.
+    }
+
+    pub(super) fn observe_owned_branch_created(
+        &self,
         domain: &DomainName,
-        parametrizer: Option<&ParametrizerName>,
-        key: &Option<BranchKey>,
+        parametrizer: &ParametrizerName,
+        key: &BranchKey,
+    ) {
+        let dispatcher = self.inner.remote_dispatcher.load();
+        nervix_primitives::expect_lint!(
+            nervix::lifecycle_call,
+            "the partition owner records one creation when a new branch enters its table",
+            self.inner.metrics.observe_branch_created(
+                domain,
+                parametrizer,
+                dispatcher.as_deref().map(RemoteDispatcher::local_node_id),
+                Some(key.fingerprint()),
+            ),
+        );
+    }
+
+    pub(super) fn observe_owned_branch_removed(
+        &self,
+        domain: &DomainName,
+        parametrizer: &ParametrizerName,
+        key: &BranchKey,
         reason: Option<BranchEvictionReason>,
     ) {
-        let Some(parametrizer) = parametrizer else {
-            return;
-        };
         let dispatcher = self.inner.remote_dispatcher.load();
         let physical_node_id = dispatcher.as_deref().map(RemoteDispatcher::local_node_id);
-        let fingerprint = key.as_ref().map(BranchKey::fingerprint);
+        let fingerprint = Some(key.fingerprint());
         if let Some(reason) = reason {
-            self.inner.metrics.observe_branch_removed(
-                domain,
-                parametrizer,
-                physical_node_id,
-                fingerprint,
-                reason,
+            nervix_primitives::expect_lint!(
+                nervix::lifecycle_call,
+                "the partition owner records one eviction when a branch leaves its table",
+                self.inner.metrics.observe_branch_removed(
+                    domain,
+                    parametrizer,
+                    physical_node_id,
+                    fingerprint,
+                    reason,
+                ),
             );
         } else {
-            self.inner.metrics.observe_branch_detached(
-                domain,
-                parametrizer,
-                physical_node_id,
-                fingerprint,
+            nervix_primitives::expect_lint!(
+                nervix::lifecycle_call,
+                "a stopped partition owner detaches one branch metric during service teardown",
+                self.inner.metrics.observe_branch_detached(
+                    domain,
+                    parametrizer,
+                    physical_node_id,
+                    fingerprint,
+                ),
             );
         }
     }

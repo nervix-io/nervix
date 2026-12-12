@@ -225,7 +225,8 @@ mod tests {
         let node = NodeSchedule::new(
             Model::Parametrizer(declaration),
             SchemaFingerprint::from_digest([0; 32]),
-        );
+        )
+        .with_units(&partitions(count).units());
         ScheduledDomain::new(
             DomainName::parse("payments").assured("test domain names are valid"),
             [node],

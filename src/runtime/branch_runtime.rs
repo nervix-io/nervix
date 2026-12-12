@@ -55,6 +55,34 @@ pub(in crate::runtime) enum RouteStop {
 pub(super) const ENFORCED_ROUTE_STOP: &str =
     "an enforced stop ended the parametrized route before it delivered this batch";
 
+async fn wait_for_enforced_route_stop(
+    receiver: &mut Option<&mut watch::Receiver<Option<RouteStop>>>,
+) {
+    let Some(receiver) = receiver.as_deref_mut() else {
+        std::future::pending::<()>().await;
+        return;
+    };
+    loop {
+        if *receiver.borrow_and_update() == Some(RouteStop::Now) {
+            return;
+        }
+        if receiver.changed().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+async fn wait_for_entrypoint_branch_table_change(receiver: &mut Option<watch::Receiver<u64>>) {
+    match receiver {
+        Some(receiver) => {
+            if receiver.changed().await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        }
+        None => std::future::pending::<()>().await,
+    }
+}
+
 /// Every way a parametrized entrypoint fails to take one input into the branch it belongs to,
 /// before the input's routes buffer it. The ingestor or reingestor names itself when it reports
 /// the failure, and the acknowledgements of the input fail with it.
@@ -262,6 +290,7 @@ pub(super) struct BranchExecutionDispatchContext<'a> {
     pub(super) ingestor: &'a IngestorName,
     pub(super) template: &'a BranchTemplate,
     pub(super) domain_clock: &'a DomainClock,
+    pub(super) enforced_stop: Option<&'a watch::Receiver<Option<RouteStop>>>,
 }
 
 struct BranchDispatchCompletion {
@@ -1164,485 +1193,111 @@ impl BranchRuntime {
     }
 }
 
-impl IngestorRouteTask {
-    /// Reports a failure of the route this task buffers, which names no row, and refuses `acks`.
-    pub(super) fn handle_batch_failure<C: error_stack::Context>(
-        &self,
-        acks: &[AckSet],
-        error: &Report<C>,
-    ) {
-        if self.template.branch.owner.node.kind == ModelKind::Ingestor {
-            self.runtime_handle.handle_batch_failure_for_acks(
-                &self.domain,
-                &NodeRef::new(self.template.branch.owner.node.kind, &self.ingestor),
-                acks.iter(),
-                // The entrypoint's own route machinery failed, as a processor's internal error.
-                MessageErrorClass::INTERNAL,
-                error,
-            );
-        } else {
-            self.runtime_handle
-                .handle_internal_processor_error_for_acks(
-                    &self.domain,
-                    self.template.branch.owner.node.kind,
-                    &self.ingestor,
-                    acks.iter(),
-                    error,
-                );
-        }
-    }
-
-    pub(super) async fn prepare_input(&self, input: EntrypointInput) -> Vec<RelayRecordBatch> {
-        let branches = match prepare_parametrized_entrypoint_input(
-            self.runtime_handle.executor(),
-            &self.remote_ack_timing,
-            input,
-            self.template.ack_boundary,
-        )
-        .await
-        {
-            Ok(branches) => branches,
-            Err(failure) => {
-                self.handle_batch_failure(
-                    &failure.preserved,
-                    &failure
-                        .error
-                        .change_context(BranchEntrypointError::PrepareRouteInput),
-                );
-                return Vec::new();
-            }
-        };
-        let mut prepared = Vec::with_capacity(branches.len());
-        for branch in branches {
-            nervix_primitives::task::consume_budget().await;
-            match branch {
-                Ok(batch) => prepared.push(batch),
-                Err(failure) => self.handle_batch_failure(
-                    &failure.preserved,
-                    &failure
-                        .error
-                        .change_context(BranchEntrypointError::PrepareBranchBatch),
-                ),
-            }
-        }
-        prepared
-    }
-
-    pub(super) async fn flush_key(&mut self, key: &Option<BranchKey>) {
-        let Some(pending) = self.pending.remove(key) else {
-            return;
-        };
-        self.quiesce.remove_batches(pending.batches.len());
-        let acks = pending
-            .batches
-            .iter()
-            .flat_map(|batch| batch.acks.iter().cloned())
-            .collect::<Vec<_>>();
-        let batch = match RelayRecordBatch::concat(pending.batches) {
-            Ok(batch) => batch,
-            Err(error) => {
-                self.handle_batch_failure(
-                    &acks,
-                    &error.change_context(RouteOutputError::Concatenate {
-                        relay: self.template.branch.root_relay.clone(),
-                    }),
-                );
-                return;
-            }
-        };
-        if let Err(error) = self.branch_sender.send(batch).await {
-            let batch = error.0;
-            self.handle_batch_failure(
-                &batch.acks,
-                &Report::new(RouteOutputError::Forward {
-                    relay: self.template.branch.root_relay.clone(),
-                }),
-            );
-        }
-    }
-
-    pub(super) async fn accept(&mut self, input: EntrypointInput, domain_clock: &DomainClock) {
-        for mut batch in self.prepare_input(input).await {
-            nervix_primitives::task::consume_budget().await;
-            let key = batch.key.clone();
-            let estimated_bytes = batch.estimated_bytes();
-            if !self.pending.contains_key(&key) {
-                #[cfg(feature = "testing")]
-                self.runtime_handle
-                    .fault_injection()
-                    .pause_ingestor_branch_buffer_if_armed(
-                        &self.domain,
-                        &self.template.branch.owner.node,
-                        key.as_ref().map(BranchKey::fingerprint),
-                    )
-                    .await;
-                let snapshot = match domain_clock.snapshot() {
-                    Ok(snapshot) => snapshot,
-                    Err(error) => {
-                        self.handle_batch_failure(
-                            &batch.acks,
-                            &error.change_context(RouteOutputError::BufferClock),
-                        );
-                        continue;
-                    }
-                };
-                let mut flush_timer = BranchBufferTimer::default();
-                if let Err(error) =
-                    flush_timer.arm_flush(self.template.flush_policy, domain_clock, &snapshot)
-                {
-                    self.handle_batch_failure(
-                        &batch.acks,
-                        &error.change_context(RouteOutputError::StartFlushDeadline {
-                            relay: self.template.branch.root_relay.clone(),
-                        }),
-                    );
-                    continue;
-                }
-                self.pending.insert(
-                    key.clone(),
-                    PendingIngestorRouteBatch {
-                        batches: Vec::new(),
-                        estimated_bytes: 0,
-                        flush_timer,
-                        held: self.held.buffer(),
-                    },
-                );
-            }
-            let pending = self
-                .pending
-                .get_mut(&key)
-                .verified("the branch buffer is inserted above when it is absent");
-            pending.estimated_bytes = pending
-                .estimated_bytes
-                .checked_add(estimated_bytes)
-                .assured("both counts estimate bytes of batches this node already holds");
-            pending.held.take(&mut batch);
-            pending.batches.push(batch);
-            let buffered_bytes = pending.estimated_bytes;
-            self.quiesce.add_batch();
-            if self
-                .template
-                .flush_policy
-                .size_boundary_reached(buffered_bytes)
-            {
-                self.flush_key(&key).await;
-            }
-        }
-    }
-
-    pub(super) async fn flush_due(
-        &mut self,
-        domain_clock: &DomainClock,
-    ) -> BranchBufferTimingResult<()> {
-        let snapshot = domain_clock
-            .snapshot()
-            .map_err(|error| error.change_context(BranchBufferTimingError::LogicalDeadline))?;
-        #[cfg_attr(
-            nervix_lint,
-            expect(
-                nervix::branch_inversion,
-                reason = "the entry point groups work by branch outside the parametrizer partition; move the work to its branch in https://app.clickup.com/t/86bd1z13v"
-            )
-        )]
-        let mut keys = Vec::new();
-        for (key, pending) in &self.pending {
-            if pending.flush_timer.is_due(domain_clock, &snapshot)? {
-                keys.push(key.clone());
-            }
-        }
-        for key in keys {
-            nervix_primitives::task::consume_budget().await;
-            self.flush_key(&key).await;
-        }
-        Ok(())
-    }
-
-    pub(super) async fn flush_all(&mut self) {
-        #[cfg_attr(
-            nervix_lint,
-            expect(
-                nervix::branch_inversion,
-                reason = "the entry point groups work by branch outside the parametrizer partition; move the work to its branch in https://app.clickup.com/t/86bd1z13v"
-            )
-        )]
-        let keys = self.pending.keys().cloned().collect::<Vec<_>>();
-        for key in keys {
-            nervix_primitives::task::consume_budget().await;
-            self.flush_key(&key).await;
-        }
-    }
-
-    /// Releases every branch buffer for one force-flush generation.
-    ///
-    /// A generation covers the route input this node already holds, so the messages that are
-    /// ready on the channel are accepted into their branch buffers before those buffers are
-    /// released. The cut is the count the channel holds when the generation arrives: input that
-    /// lands after it belongs to the next generation, so a producing source cannot extend one
-    /// flush indefinitely.
-    async fn force_flush(
-        &mut self,
-        input: &mut mpsc::Receiver<EntrypointInput>,
-        domain_clock: &DomainClock,
-    ) {
-        let ready = input.len();
-        for _ in 0..ready {
-            nervix_primitives::task::consume_budget().await;
-            let Ok(message) = input.try_recv() else {
-                break;
-            };
-            self.accept(message, domain_clock).await;
-        }
-        self.flush_all().await;
-    }
-
-    /// Accepts everything the owner already handed this route, then releases every buffer.
-    ///
-    /// Closing the channel first is what bounds the drain. A source that publishes afterwards
-    /// sees a closed route and reports the failure through its own error policy, rather than
-    /// adding to a buffer that nothing will publish.
-    async fn drain_and_flush(
-        &mut self,
-        input: &mut mpsc::Receiver<EntrypointInput>,
-        domain_clock: &DomainClock,
-    ) {
-        input.close();
-        while let Some(message) = input.recv().await {
-            nervix_primitives::task::consume_budget().await;
-            self.accept(message, domain_clock).await;
-        }
-        self.flush_all().await;
-    }
-
-    /// Refuses, for an enforced stop, every batch this route buffered and every one it has not
-    /// taken yet, so nothing it held reaches a branch.
-    async fn refuse_held(&mut self, input: &mut mpsc::Receiver<EntrypointInput>) {
-        input.close();
-        while let Some(message) = input.recv().await {
-            nervix_primitives::task::consume_budget().await;
-            for ack in message.acks.iter() {
-                ack.no_ack(ENFORCED_ROUTE_STOP.to_string());
-            }
-        }
-        for (_, pending) in self.pending.drain() {
-            self.quiesce.remove_batches(pending.batches.len());
-            for batch in pending.batches {
-                for ack in batch.acks.iter() {
-                    ack.no_ack(ENFORCED_ROUTE_STOP.to_string());
-                }
-            }
-        }
-    }
-
-    /// Ends this route as `stop` asks: a planned stop hands everything it holds and has not taken
-    /// yet to its branches, and an enforced stop refuses all of it.
-    async fn end(
-        &mut self,
-        stop: RouteStop,
-        input: &mut mpsc::Receiver<EntrypointInput>,
-        domain_clock: &DomainClock,
-    ) {
-        match stop {
-            RouteStop::Finish => self.drain_and_flush(input, domain_clock).await,
-            RouteStop::Now => self.refuse_held(input).await,
-        }
-    }
-
-    pub(super) fn flush_deadlines(&self) -> Vec<BranchBufferDeadline> {
-        self.pending
-            .values()
-            .filter_map(|pending| pending.flush_timer.deadline())
-            .collect()
-    }
-
-    fn pending_acks(&self) -> Vec<AckSet> {
-        self.pending
-            .values()
-            .flat_map(|pending| &pending.batches)
-            .flat_map(|batch| batch.acks.iter().cloned())
-            .collect()
-    }
-
-    pub(super) async fn run(
-        mut self,
-        mut input: mpsc::Receiver<EntrypointInput>,
-        mut stop_rx: watch::Receiver<Option<RouteStop>>,
-        mut force_flush: DomainForceFlushParticipant,
-    ) {
-        let domain_clock = match self.runtime_handle.bind_domain_clock(&self.domain) {
-            Ok(clock) => clock,
-            Err(error) => {
-                self.runtime_handle.events().report_error(format!(
-                    "{} '{}' in domain '{}' could not bind its route flush clock: {error:#}",
-                    self.template.branch.owner.node.kind.as_str(),
-                    self.ingestor.as_str(),
-                    self.domain.as_str(),
-                ));
-                return;
-            }
-        };
-        let ownership_entity = DomainNodeRef::node_in(
-            self.domain.clone(),
-            self.template.branch.owner.node.kind,
-            ModelName::from(&self.template.branch.owner.node.identifier),
-        );
-        let ownership_freeze = OwnershipHandoffFreezeWatch::for_unit(
-            &self.runtime_handle,
-            DomainNodeUnitRef::new(ownership_entity, self.template.branch.owner.unit),
-        );
-        loop {
-            nervix_primitives::task::consume_budget().await;
-            self.runtime_handle
-                .inner
-                .fault_injection
-                .pause_ingestor_route_poll_if_armed(
-                    &self.domain,
-                    self.template.branch.owner.node.kind,
-                    &RelayName::from(&self.template.branch.owner.node.identifier),
-                )
-                .await;
-            let freeze = ownership_freeze.observe();
-            let ownership_frozen = freeze.is_frozen();
-            let flush_deadlines = self.flush_deadlines();
-            let has_flush_deadlines = !flush_deadlines.is_empty();
-            nervix_primitives::select! {
-                biased;
-                changed = stop_rx.changed() => {
-                    let stop = match changed {
-                        // The runtime that owned this route is gone without asking for an ending,
-                        // so the route finishes what it holds.
-                        Err(_) => RouteStop::Finish,
-                        Ok(()) => match *stop_rx.borrow_and_update() {
-                            Some(stop) => stop,
-                            None => continue,
-                        },
-                    };
-                    self.end(stop, &mut input, &domain_clock).await;
-                    break;
-                }
-                completion = force_flush.changed(), if !ownership_frozen => {
-                    let Ok(completion) = completion else {
-                        // The domain's coordinator is gone, so this domain is being torn down and
-                        // no later generation can arrive. Release everything this route holds
-                        // rather than leaving it for a generation that cannot be requested.
-                        self.drain_and_flush(&mut input, &domain_clock).await;
-                        break;
-                    };
-                    self.force_flush(&mut input, &domain_clock).await;
-                    completion.complete();
-                }
-                // A frozen entity keeps its obligation outstanding rather than publishing into a
-                // branch runtime whose state is being captured. Waking on the freeze change is
-                // what re-enables the arm above.
-                _ = freeze.changed(), if ownership_frozen => {}
-                result = wait_for_branch_buffer_deadlines(&domain_clock, flush_deadlines),
-                    if has_flush_deadlines =>
-                {
-                    if let Err(error) = result {
-                        let acks = self.pending_acks();
-                        self.handle_batch_failure(
-                            &acks,
-                            &error.change_context(RouteOutputError::WaitFlushDeadline),
-                        );
-                        self.flush_all().await;
-                        break;
-                    }
-                    if let Err(error) = self.flush_due(&domain_clock).await {
-                        let acks = self.pending_acks();
-                        let relay = self.template.branch.root_relay.clone();
-                        self.handle_batch_failure(
-                            &acks,
-                            &error.change_context(RouteOutputError::InspectFlushDeadline { relay }),
-                        );
-                        self.flush_all().await;
-                        break;
-                    }
-                }
-                message = input.recv() => {
-                    let Some(message) = message else {
-                        self.flush_all().await;
-                        break;
-                    };
-                    self.accept(message, &domain_clock).await;
-                }
-            }
-        }
-    }
-}
-
-impl IngestorRouteRuntime {
-    pub(super) fn new(
-        runtime_handle: Runtime,
-        domain: DomainName,
-        ingestor: IngestorName,
-        template: IngestorRouteTemplate,
-        expiration_scan_interval: Duration,
-    ) -> Arc<Self> {
-        let branch_runtime = BranchExecutionRuntime::new(
-            runtime_handle.clone(),
-            domain.clone(),
-            ingestor.clone(),
-            template.branch.clone(),
-            expiration_scan_interval,
-        );
-        let (sender, input) = mpsc::channel(BRANCH_HANDOFF_CAPACITY);
-        let (stop, stop_rx) = watch::channel(None);
-        let runtime = Arc::new(Self {
-            sender,
-            stop,
-            task: nervix_primitives::sync::blocking::Mutex::new(None),
-            branch_runtime: branch_runtime.clone(),
-        });
-        // The obligation is registered before the task starts, so a generation requested between
-        // the spawn and the first poll is still owed by this route rather than missed.
-        let quiesce = OutputBufferQuiesceGauge::new(
-            runtime_handle.unit_quiesce_counters(&domain, template.branch.owner.clone()),
-        );
-        let force_flush = runtime_handle.force_flush_participant(&domain, quiesce.counters());
-        let task = nervix_primitives::task::spawn(
-            IngestorRouteTask {
-                remote_ack_timing: runtime_handle.remote_ack_timing().clone(),
-                held: super::held_batches::HeldBatchLine::of(
-                    runtime_handle.executor(),
-                    nervix_models::HeldMemoryHolder::Buffers,
-                ),
-                runtime_handle,
-                domain,
-                ingestor,
-                template,
-                branch_sender: branch_runtime.sender(),
-                pending: HashMap::default(),
-                quiesce,
-            }
-            .run(input, stop_rx, force_flush),
-        );
-        *runtime.task.lock() = Some(task);
-        runtime
-    }
-
-    pub(super) fn sender(&self) -> mpsc::Sender<EntrypointInput> {
-        self.sender.clone()
-    }
-
-    /// Stops this route as `stop` asks and waits until it and its branches have ended, with no
-    /// limit of its own.
-    ///
-    /// A planned stop hands what the route task buffered to the branches before they finish, so
-    /// the route task ends first. An enforced stop tells the branches first, so their deliveries
-    /// end while the route task refuses what it held.
-    pub(in crate::runtime) async fn stop(&self, stop: RouteStop) {
-        if stop == RouteStop::Now {
-            self.branch_runtime.request_stop(stop);
-        }
-        self.stop.send_replace(Some(stop));
-        let task = self.task.lock().take();
-        if let Some(task) = task {
-            task.join_after_shutdown("branch entrypoint").await;
-        }
-        self.branch_runtime.stop(stop).await;
-    }
-}
+mod entrypoint;
 
 impl BranchExecutionRuntime {
+    async fn remove_branches_absent_from_owner(
+        runtime: &Runtime,
+        domain: &DomainName,
+        template: &BranchTemplate,
+        instances: &mut EntrypointBranches,
+        lanes: &mut BranchDispatchLanes,
+    ) {
+        let Some(parametrizer) = template.parametrizer.as_ref() else {
+            return;
+        };
+        loop {
+            let stale = instances.branches().find_map(|(key, _)| {
+                let branch_key = key.as_ref()?;
+                let owner = runtime
+                    .entrypoint_branch_incarnation(domain, parametrizer, branch_key)
+                    .ok()?;
+                (owner != instances.incarnation_of(key)).then(|| key.clone())
+            });
+            let Some(key) = stale else { break };
+            let Some(state) = instances.remove(&key) else {
+                break;
+            };
+            lanes.reject_queued(&key, "the parametrizer partition removed this branch");
+            state.delivery_lifetime.cancel();
+            let mut branch = state.lock().await;
+            branch.evict().await;
+        }
+    }
+
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            bounded,
+            reason = "the branch lane serializes its own state while consuming admitted input",
+            key = "one branch",
+            bound = "one admitted batch, expiry, eviction or tick is processed by its retained \
+                     branch owner"
+        )
+    )]
+    async fn place_dispatch_branch(
+        runtime_handle: &Runtime,
+        domain: &DomainName,
+        ingestor: &IngestorName,
+        parametrizer: &ParametrizerName,
+        branch_key: &BranchKey,
+        accepted_at: Timestamp,
+        enforced_stop: Option<&watch::Receiver<Option<RouteStop>>>,
+    ) -> Option<u64> {
+        // A schedule can replace the owner after the route accepted this batch but before its
+        // branch lane dispatches it. Ask the current owner to place the key.
+        let request = runtime_handle.next_branch_place_request();
+        let mut stop_rx = enforced_stop.cloned();
+        let mut stop_ref = stop_rx.as_mut();
+        loop {
+            let result = nervix_primitives::select! {
+                result = runtime_handle.place_entrypoint_branch(
+                    domain, parametrizer, branch_key, accepted_at, request,
+                ) => Some(result),
+                () = wait_for_enforced_route_stop(&mut stop_ref) => None,
+            };
+            match result {
+                Some(Ok(incarnation))
+                    if !stop_ref
+                        .as_deref()
+                        .is_some_and(|rx| *rx.borrow() == Some(RouteStop::Now)) =>
+                {
+                    return Some(incarnation);
+                }
+                Some(Err(error)) => {
+                    runtime_handle.events().report_error(format!(
+                        "branch place for '{}' in domain '{}' will retry: {error:#}",
+                        ingestor.as_str(),
+                        domain.as_str(),
+                    ));
+                    nervix_primitives::select! {
+                        () = nervix_primitives::declare_timer!(
+                            retry,
+                            "Retry placing a branch after an owner or transport failure",
+                            setting = "ownership-handoff-poll-interval" => nervix_primitives::time::sleep(
+                                runtime_handle.branch_follow_retry_interval()
+                            )
+                        ) => {},
+                        () = wait_for_enforced_route_stop(&mut stop_ref) => {},
+                    }
+                }
+                Some(Ok(_)) | None => {
+                    if let Err(error) = runtime_handle
+                        .withdraw_entrypoint_branch(domain, parametrizer, branch_key, request)
+                        .await
+                    {
+                        runtime_handle.events().report_error(format!(
+                            "branch place withdrawal for '{}' in domain '{}' failed: {error:#}",
+                            ingestor.as_str(),
+                            domain.as_str(),
+                        ));
+                    }
+                    return None;
+                }
+            }
+        }
+    }
+
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -1665,6 +1320,7 @@ impl BranchExecutionRuntime {
             ingestor,
             template,
             domain_clock,
+            enforced_stop,
         } = context;
         if inputs.is_empty() {
             return;
@@ -1691,9 +1347,60 @@ impl BranchExecutionRuntime {
             }
         };
 
-        for message in inputs {
+        let mut inputs = inputs.into_iter();
+        while let Some(message) = inputs.next() {
             nervix_primitives::task::consume_budget().await;
             let key = message.batch.key.clone();
+            let owned_incarnation = match (template.parametrizer.as_ref(), key.as_ref()) {
+                (Some(parametrizer), Some(branch_key)) => {
+                    match runtime_handle.entrypoint_branch_incarnation(
+                        domain,
+                        parametrizer,
+                        branch_key,
+                    ) {
+                        Ok(Some(incarnation)) => Some(incarnation),
+                        Ok(None) | Err(_) => {
+                            let Some(incarnation) = Self::place_dispatch_branch(
+                                runtime_handle,
+                                domain,
+                                ingestor,
+                                parametrizer,
+                                branch_key,
+                                accepted_at,
+                                enforced_stop,
+                            )
+                            .await
+                            else {
+                                for ack in &message.batch.acks {
+                                    ack.no_ack(ENFORCED_ROUTE_STOP);
+                                }
+                                lanes.release(message.admission);
+                                for pending in inputs {
+                                    for ack in &pending.batch.acks {
+                                        ack.no_ack(ENFORCED_ROUTE_STOP);
+                                    }
+                                    lanes.release(pending.admission);
+                                }
+                                return;
+                            };
+                            Some(incarnation)
+                        }
+                    }
+                }
+                _ => None,
+            };
+            if let Some(incarnation) = owned_incarnation
+                && instances
+                    .incarnation_of(&key)
+                    .is_some_and(|stored| stored != incarnation)
+            {
+                if let Some(state) = instances.remove(&key) {
+                    state.delivery_lifetime.cancel();
+                    let mut branch = state.lock().await;
+                    branch.evict().await;
+                }
+                lanes.reject_queued(&key, "the partition owner replaced this branch lifetime");
+            }
             if (key
                 .as_ref()
                 .is_some_and(|key| key.external_partition().is_some())
@@ -1713,7 +1420,7 @@ impl BranchExecutionRuntime {
                     created: false,
                 }
             } else {
-                let incarnation = instances.next_incarnation();
+                let incarnation = owned_incarnation.unwrap_or_else(|| instances.next_incarnation());
                 let state = match nervix_primitives::expect_lint!(
                     nervix::lifecycle_call,
                     "the missing branch is installed once under its branch key and incarnation \
@@ -1744,13 +1451,21 @@ impl BranchExecutionRuntime {
                         continue;
                     }
                 };
-                let state = instances.insert_changed(key.clone(), accepted_at, state);
+                let state = match owned_incarnation {
+                    Some(incarnation) => instances.insert_external_changed(
+                        key.clone(),
+                        accepted_at,
+                        incarnation,
+                        state,
+                    ),
+                    None => instances.insert_changed(key.clone(), accepted_at, state),
+                };
                 GetOrCreateBranch {
                     state,
                     created: true,
                 }
             };
-            if instance.created {
+            if instance.created && template.parametrizer.is_none() {
                 nervix_primitives::expect_lint!(
                     nervix::lifecycle_call,
                     "the branch creation transition registers its one metric identity",
@@ -1767,7 +1482,9 @@ impl BranchExecutionRuntime {
                     "created branch runtime"
                 );
             }
-            if let Some(max_branches) = template.branch_max_branches {
+            if template.parametrizer.is_none()
+                && let Some(max_branches) = template.branch_max_branches
+            {
                 let evicted = evict_branches_to_capacity(
                     runtime_handle,
                     domain,
@@ -1829,6 +1546,7 @@ impl BranchExecutionRuntime {
             ingestor,
             template,
             domain_clock,
+            enforced_stop,
         } = context;
         let key = completion.key.clone();
         let admission = completion.admission;
@@ -1853,6 +1571,7 @@ impl BranchExecutionRuntime {
                 ingestor,
                 template,
                 domain_clock,
+                enforced_stop,
             },
             instances,
             vec![next],
@@ -1976,6 +1695,7 @@ impl BranchExecutionRuntime {
             ingestor,
             template,
             domain_clock,
+            enforced_stop,
         } = context;
         let mut lanes = BranchDispatchLanes::new(
             runtime_handle
@@ -1991,6 +1711,7 @@ impl BranchExecutionRuntime {
                 ingestor,
                 template,
                 domain_clock,
+                enforced_stop,
             },
             instances,
             admitted,
@@ -2007,6 +1728,7 @@ impl BranchExecutionRuntime {
                     ingestor,
                     template,
                     domain_clock,
+                    enforced_stop,
                 },
                 instances,
                 &mut lanes,
@@ -2016,6 +1738,44 @@ impl BranchExecutionRuntime {
             .await;
         }
         next_deadline
+    }
+
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            recurring,
+            reason = "the declared maintenance cadence checks each owned branch for expiry"
+        )
+    )]
+    async fn expire_due_entrypoint_branches(
+        runtime_handle: &Runtime,
+        domain: &DomainName,
+        ingestor: &IngestorName,
+        template: &BranchTemplate,
+        now: Timestamp,
+        instances: &mut EntrypointBranches,
+        lanes: &mut BranchDispatchLanes,
+    ) {
+        if template.parametrizer.is_none()
+            && let Some(branch_ttl) = template.branch_ttl
+        {
+            let expired = expire_branches(
+                runtime_handle,
+                domain,
+                ingestor,
+                template,
+                now,
+                branch_ttl,
+                instances,
+            )
+            .await;
+            for expired_key in expired {
+                lanes.reject_queued(
+                    &expired_key,
+                    "branch generation expired before queued dispatch",
+                );
+            }
+        }
     }
 
     #[cfg_attr(
@@ -2044,7 +1804,9 @@ impl BranchExecutionRuntime {
             stop,
             task: nervix_primitives::sync::blocking::Mutex::new(None),
         });
-        runtime_handle.register_branch_lifecycle_metrics(&domain, template.parametrizer.as_ref());
+        if template.parametrizer.is_none() {
+            runtime_handle.register_branch_lifecycle_metrics(&domain, None);
+        }
 
         #[cfg_attr(
             nervix_lint,
@@ -2055,6 +1817,7 @@ impl BranchExecutionRuntime {
             )
         )]
         let task = nervix_primitives::task::spawn(async move {
+            let stop_observer = stop_rx.clone();
             let domain_clock = match nervix_primitives::expect_lint!(
                 nervix::lifecycle_call,
                 "this task or branch transition attaches its retained domain clock before \
@@ -2080,6 +1843,9 @@ impl BranchExecutionRuntime {
                 )
             )]
             let mut instances = EntrypointBranches::new();
+            let mut branch_changes = template.parametrizer.as_ref().and_then(|parametrizer| {
+                runtime_handle.branch_partition_changes(&domain, parametrizer, template.owner.unit)
+            });
             let mut last_persisted_lru_lsm = match nervix_primitives::expect_lint!(
                 nervix::lifecycle_call,
                 "task startup restores one branch lifecycle generation before accepting batches",
@@ -2098,7 +1864,9 @@ impl BranchExecutionRuntime {
                     0
                 }
             };
-            if let Some(max_branches) = template.branch_max_branches {
+            if template.parametrizer.is_none()
+                && let Some(max_branches) = template.branch_max_branches
+            {
                 drop(
                     evict_branches_to_capacity(
                         &runtime_handle,
@@ -2186,28 +1954,20 @@ impl BranchExecutionRuntime {
                 let now = snapshot.now();
                 let mut did_scheduled_work = false;
                 if !ownership_frozen && Instant::now() >= next_expiration_scan {
-                    if let Some(branch_ttl) = template.branch_ttl {
-                        let expired = expire_branches(
-                            &runtime_handle,
-                            &domain,
-                            &ingestor,
-                            &template,
-                            now,
-                            branch_ttl,
-                            &mut instances,
-                        )
-                        .await;
-                        for expired_key in expired {
-                            lanes.reject_queued(
-                                &expired_key,
-                                "branch generation expired before queued dispatch",
-                            );
-                        }
-                    }
+                    Self::expire_due_entrypoint_branches(
+                        &runtime_handle,
+                        &domain,
+                        &ingestor,
+                        &template,
+                        now,
+                        &mut instances,
+                        &mut lanes,
+                    )
+                    .await;
                     next_expiration_scan = Instant::now() + expiration_scan_interval;
                     did_scheduled_work = true;
                 }
-                if Instant::now() >= next_lru_snapshot {
+                if template.parametrizer.is_none() && Instant::now() >= next_lru_snapshot {
                     if let Err(error) = nervix_primitives::expect_lint!(
                         nervix::lifecycle_call,
                         "explicit checkpoint cadence or terminal teardown captures one branch \
@@ -2248,11 +2008,13 @@ impl BranchExecutionRuntime {
                 let maintenance_sleep = next_expiration_scan
                     .checked_duration_since(Instant::now())
                     .unwrap_or(Duration::ZERO)
-                    .min(
+                    .min(if template.parametrizer.is_none() {
                         next_lru_snapshot
                             .checked_duration_since(Instant::now())
-                            .unwrap_or(Duration::ZERO),
-                    );
+                            .unwrap_or(Duration::ZERO)
+                    } else {
+                        Duration::MAX
+                    });
                 let awaited_branch_deadline = if ownership_frozen {
                     None
                 } else {
@@ -2260,6 +2022,11 @@ impl BranchExecutionRuntime {
                 };
                 nervix_primitives::select! {
                     biased;
+                    () = wait_for_entrypoint_branch_table_change(&mut branch_changes) => {
+                        Self::remove_branches_absent_from_owner(
+                            &runtime_handle, &domain, &template, &mut instances, &mut lanes,
+                        ).await;
+                    }
                     checkpoint = checkpoint_requests.recv(), if checkpoint_requests_open && !lanes.holds_checkpoint() => {
                         let Some(checkpoint) = checkpoint else {
                             checkpoint_requests_open = false;
@@ -2291,6 +2058,7 @@ impl BranchExecutionRuntime {
                                 ingestor: &ingestor,
                                 template: &template,
                                 domain_clock: &domain_clock,
+                                enforced_stop: Some(&stop_observer),
                             },
                             &mut instances,
                             &mut lanes,
@@ -2310,6 +2078,7 @@ impl BranchExecutionRuntime {
                                         ingestor: &ingestor,
                                         template: &template,
                                         domain_clock: &domain_clock,
+                                        enforced_stop: Some(&stop_observer),
                                     },
                                     &mut instances,
                                     &mut lanes,
@@ -2328,6 +2097,7 @@ impl BranchExecutionRuntime {
                                 ingestor: &ingestor,
                                 template: &template,
                                 domain_clock: &domain_clock,
+                                enforced_stop: Some(&stop_observer),
                             },
                             &mut instances,
                             vec![admitted],
@@ -2352,6 +2122,7 @@ impl BranchExecutionRuntime {
                                 ingestor: &ingestor,
                                 template: &template,
                                 domain_clock: &domain_clock,
+                                enforced_stop: Some(&stop_observer),
                             },
                             stop,
                             &mut input,
@@ -2381,18 +2152,20 @@ impl BranchExecutionRuntime {
                 }
             }
 
-            if let Err(error) = nervix_primitives::expect_lint!(
-                nervix::lifecycle_call,
-                "explicit checkpoint cadence or terminal teardown captures one branch lifecycle \
-                 generation; the record path does not invoke it",
-                persist_branch_lru_snapshot(
-                    &runtime_handle,
-                    &domain,
-                    &template,
-                    &instances,
-                    &mut last_persisted_lru_lsm,
+            if template.parametrizer.is_none()
+                && let Err(error) = nervix_primitives::expect_lint!(
+                    nervix::lifecycle_call,
+                    "explicit checkpoint cadence or terminal teardown captures one branch \
+                     lifecycle generation; the record path does not invoke it",
+                    persist_branch_lru_snapshot(
+                        &runtime_handle,
+                        &domain,
+                        &template,
+                        &instances,
+                        &mut last_persisted_lru_lsm,
+                    )
                 )
-            ) {
+            {
                 warn!(
                     domain = domain.as_str(),
                     ingestor = ingestor.as_str(),
@@ -2655,7 +2428,9 @@ pub(super) async fn shutdown_all_entrypoint_branches(
     instances: &mut EntrypointBranches,
 ) {
     for (key, state) in instances.drain() {
-        runtime.observe_branch_removed(domain, parametrizer, &key, None);
+        if parametrizer.is_none() {
+            runtime.observe_branch_removed(domain, None, &key, None);
+        }
         drop(state);
         debug!(
             domain = domain.as_str(),
@@ -2729,7 +2504,9 @@ pub(super) async fn restore_branch_lru_snapshot(
     }
     for branch in restored {
         let lifetime = branch.lifetime;
-        runtime.observe_branch_created(domain, template.parametrizer.as_ref(), &lifetime.key);
+        if template.parametrizer.is_none() {
+            runtime.observe_branch_created(domain, None, &lifetime.key);
+        }
         instances.insert_restored(
             lifetime.key,
             lifetime.last_ingestion,

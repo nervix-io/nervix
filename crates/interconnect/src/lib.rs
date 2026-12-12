@@ -36,6 +36,12 @@ use strum::IntoStaticStr;
 use thiserror::Error;
 
 mod authentication;
+mod branch_ownership;
+pub use branch_ownership::{
+    BranchActivitySource, BranchDecisionChange, BranchDecisionKind, BranchOwnershipAnswer,
+    BranchOwnershipRequest, BranchOwnershipResponse, BranchPartitionSubject, BranchPlaceMode,
+    BranchTableEntryWire, BranchTablePublication,
+};
 pub mod backup;
 mod capability_publication;
 pub mod domain_stop;

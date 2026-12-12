@@ -108,6 +108,9 @@ pub(crate) struct ExecutionNode {
     pub(crate) inferencer_model: Option<nervix_models::InferencerModelFingerprint>,
     pub(crate) units: IndexMap<Unit, ExecutionUnit>,
     pub(crate) materialized_relay: bool,
+    /// The declaration of a scheduled parametrizer; its runtime owner reads the validated TTL
+    /// and resolved limit once when its partition is installed.
+    pub(crate) parametrizer: Option<nervix_models::CreateParametrizer>,
     pub(crate) ownership_state_components: Vec<OwnershipStateComponent>,
     pub(crate) gate_relays: Vec<nervix_models::RelayName>,
     pub(crate) executes_on_every_cluster_node: bool,
@@ -181,6 +184,10 @@ impl ExecutionNode {
             nervix_models::Model::Relay(relay) => relay.materialized_state.is_some(),
             _ => false,
         };
+        let parametrizer = match node.config.as_ref() {
+            nervix_models::Model::Parametrizer(parametrizer) => Some(parametrizer.clone()),
+            _ => None,
+        };
         Self {
             identifier: node.identifier.clone(),
             identity,
@@ -204,6 +211,7 @@ impl ExecutionNode {
                 })
                 .collect(),
             materialized_relay,
+            parametrizer,
             ownership_state_components: node.ownership_state_components(),
             gate_relays: entity_pause_relays_for_schedule(
                 &scheduled.schedule,
@@ -1218,14 +1226,19 @@ mod tests {
                     key_schema,
                     partitions,
                 );
-                let parametrizer = ScheduledNode::new(
+                let parametrizer = NodeSchedule::new(
                     Model::Parametrizer(parametrizer),
                     SchemaFingerprint::from_digest([7; 32]),
-                );
+                )
+                .placed_on(Some(owner.clone()), vec![owner.clone()]);
+                let parametrizer_id = parametrizer.identity();
+                before
+                    .placement
+                    .place(parametrizer_id.clone(), parametrizer.placement);
                 before
                     .schedule
                     .nodes
-                    .insert(parametrizer.identity(), parametrizer);
+                    .insert(parametrizer_id, parametrizer.node);
                 let node = before
                     .take_node(&relay)
                     .assured("the fixture schedules its relay");

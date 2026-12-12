@@ -2120,6 +2120,10 @@ just chaos run stateful --image nervix:al2023 --fault cluster-restart
 just chaos run stateful --image nervix:al2023 --nodes 1 --fault cluster-restart
 ```
 
+For an owner crash or partition, `--fault-node node-1`, `node-2` or `node-3` moves the
+stateful work to that node before the fault. Run all three choices to check recovery when
+each cluster node owns the affected work. The default still chooses a non-leader owner.
+
 **The graph.** `fixtures/stateful.plexus` runs in the baseline domain beside the baseline path, which
 keeps its own traffic and exact ledger. A separate kcat container produces records to
 `chaos_state_input`, one a second and one kcat call per record. Two branches, `alpha` and `beta`,
@@ -2511,6 +2515,10 @@ just chaos run lifetimes --image nervix:al2023 --fault owner-partition
 just chaos run lifetimes --image nervix:al2023 --fault cluster-restart
 just chaos run lifetimes --image nervix:al2023 --nodes 1 --fault cluster-restart
 ```
+
+For an owner crash or partition, use `--fault-node node-1`, `node-2` and `node-3` in
+separate runs to check recovery from each possible owner. The default chooses a
+non-leader owner.
 
 **The graph.** `fixtures/lifetimes.plexus` runs in the baseline domain beside the baseline path,
 which keeps its own traffic and exact ledger. A separate kcat container produces records to

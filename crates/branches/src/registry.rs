@@ -129,6 +129,16 @@ where
         self.entries.get(key).map(|entry| entry.state.clone())
     }
 
+    /// The lifetime assigned when this key entered the registry, unchanged by activity touches.
+    pub fn incarnation_of(&self, key: &K) -> Option<u64> {
+        self.entries.get(key).map(|entry| entry.incarnation)
+    }
+
+    /// The latest accepted activity of this lifetime, without changing its LRU position.
+    pub fn last_activity_of(&self, key: &K) -> Option<Timestamp> {
+        self.entries.get(key).map(|entry| entry.last_ingestion)
+    }
+
     /// Replace the state of one existing branch, keeping its lifetime, its activity and its place
     /// in the eviction order. The branch's lifecycle is unchanged, so the version is too.
     pub fn replace_state(&mut self, key: &K, state: V) -> Option<Arc<V>> {
@@ -165,6 +175,22 @@ where
                 state: state.clone(),
             },
         );
+        state
+    }
+
+    /// Insert a branch whose lifetime another owner assigned. The follower's checkpoint changes
+    /// even though it did not choose the incarnation; its revision must also cover that lifetime
+    /// so a later handoff can restore it.
+    pub fn insert_external_changed(
+        &mut self,
+        key: K,
+        last_ingestion: Timestamp,
+        incarnation: u64,
+        state: V,
+    ) -> Arc<V> {
+        let state = self.insert_restored(key, last_ingestion, incarnation, state);
+        self.version = self.version.max(incarnation);
+        self.bump_version();
         state
     }
 
@@ -433,6 +459,20 @@ mod tests {
         fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
             std::hash::Hash::hash(&self.identity, state);
         }
+    }
+
+    #[test]
+    fn externally_assigned_lifetimes_advance_the_follower_checkpoint_past_their_incarnation() {
+        let mut registry = BranchRegistry::new();
+        registry.insert_external_changed(1, timestamp(1, 0), 7, ());
+        assert_eq!(registry.version(), 8);
+        assert_eq!(registry.snapshot_entries()[0].incarnation, 7);
+
+        // A later transfer can carry an older owner incarnation, but still changes this
+        // follower's checkpoint and must not reuse its previous revision.
+        registry.insert_external_changed(2, timestamp(2, 0), 3, ());
+        assert_eq!(registry.version(), 9);
+        assert_eq!(registry.snapshot_entries().len(), 2);
     }
 
     #[test]

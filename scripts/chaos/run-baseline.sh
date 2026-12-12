@@ -65,6 +65,8 @@ Options:
                          owner-partition or rolling-restart, and restore-fault one of
                          leader-crash, leader-partition, owner-crash or reclamation-owner-crash.
   --state-partitions N   Stateful fixture parametrizer partitions: 1 or 4 (default: 1).
+  --fault-node NODE      For a three-node stateful or lifetimes owner fault, place the affected
+                         work on node-1, node-2 or node-3 before the fault.
   --inspect-state        Read every state inspection family of the stateful graph, beside a
                          reorderer and a correlator, before, during and after a three-node
                          owner-crash, and judge the owner and origin each report names.
@@ -165,6 +167,7 @@ partition_option_set=false
 isolation_seconds=45
 isolation_option_set=false
 fault=none
+fault_node=""
 stateful_partitions=1
 stateful_partitions_set=false
 inspect_state=false
@@ -347,6 +350,11 @@ while [[ "$#" -gt 0 ]]; do
             [[ "$#" -ge 2 ]] || setup_error '--fault requires a value'
             fault="$2"
             fault_option_set=true
+            shift 2
+            ;;
+        --fault-node)
+            [[ "$#" -ge 2 ]] || setup_error '--fault-node requires a node name'
+            fault_node="$2"
             shift 2
             ;;
         --state-partitions)
@@ -648,6 +656,16 @@ case "${scenario}" in
 esac
 if [[ "${node_count}" == 1 && "${fault}" != none && "${fault}" != cluster-restart ]]; then
     setup_error "${fault} requires --nodes 3; one node supports none and cluster-restart"
+fi
+if [[ -n "${fault_node}" ]]; then
+    case "${fault_node}" in
+        node-1 | node-2 | node-3) ;;
+        *) setup_error '--fault-node must be node-1, node-2 or node-3' ;;
+    esac
+    [[ "${node_count}" == 3 && ( "${scenario}" == stateful || "${scenario}" == lifetimes ) ]] \
+        || setup_error '--fault-node requires a three-node stateful or lifetimes run'
+    [[ "${fault}" == owner-crash || "${fault}" == owner-partition ]] \
+        || setup_error '--fault-node requires an owner-crash or owner-partition fault'
 fi
 # Inspection reads the stateful graph through a survivor while its owner is down, so it needs the
 # three-node owner crash.
@@ -1730,6 +1748,9 @@ finish() {
             fi
             if [[ "${stateful_partitions_set}" == true ]]; then
                 reproducer+="$(printf ' --state-partitions %q' "${stateful_partitions}")"
+            fi
+            if [[ -n "${fault_node}" ]]; then
+                reproducer+="$(printf ' --fault-node %q' "${fault_node}")"
             fi
             if [[ "${inspect_state}" == true ]]; then
                 reproducer+=' --inspect-state'

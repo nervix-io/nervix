@@ -384,6 +384,71 @@ fn parametrized_input(tenant: &str, value: i64) -> RelayRecordBatch {
     .expect("parametrized input fixture must match its compiled schema")
 }
 
+#[test]
+fn routed_interleaved_keys_keep_the_two_a_records_in_one_branch_batch() {
+    let mut collector = IngestRouteCollector::new(
+        IngestMetadataProjection::none(),
+        8,
+        grouped_event_ingestor_metrics(),
+        nervix_models::DataPlaneSettings::default().ingest_group_idle_flush(),
+    );
+    let relay = named("events");
+    for (tenant, value) in [("A", 1), ("B", 2), ("A", 3)] {
+        collector.push(
+            &relay,
+            RelayMessage {
+                key: string_branch_key("tenant", tenant),
+                record: test_runtime_row([
+                    (
+                        "tenant".to_string(),
+                        RuntimeValue::String(tenant.to_string()),
+                    ),
+                    ("value".to_string(), RuntimeValue::I64(value)),
+                ]),
+                acks: AckSet::empty(),
+            },
+        );
+    }
+    let runs = collector.drain_groups();
+    assert_eq!(runs.len(), 2);
+    assert!(runs.iter().all(|run| run.relay == relay));
+    assert_eq!(runs[0].messages.len(), 2);
+    assert_eq!(runs[0].messages[0].key, string_branch_key("tenant", "A"));
+    assert_eq!(runs[0].messages[1].key, string_branch_key("tenant", "A"));
+    assert_eq!(runs[1].messages.len(), 1);
+    assert_eq!(runs[1].messages[0].key, string_branch_key("tenant", "B"));
+}
+
+#[test]
+fn interleaved_output_relays_keep_a_consecutive_run_for_each_relay() {
+    let mut collector = IngestRouteCollector::new(
+        IngestMetadataProjection::none(),
+        8,
+        grouped_event_ingestor_metrics(),
+        nervix_models::DataPlaneSettings::default().ingest_group_idle_flush(),
+    );
+    for value in [1, 2] {
+        for relay in ["first_events", "second_events"] {
+            collector.push(
+                &named(relay),
+                RelayMessage {
+                    key: string_branch_key("tenant", "A"),
+                    record: test_runtime_row([
+                        ("tenant".to_string(), RuntimeValue::String("A".to_string())),
+                        ("value".to_string(), RuntimeValue::I64(value)),
+                    ]),
+                    acks: AckSet::empty(),
+                },
+            );
+        }
+    }
+    let runs = collector.drain_groups();
+    assert_eq!(runs.len(), 2);
+    assert_eq!(runs[0].relay, named("first_events"));
+    assert_eq!(runs[1].relay, named("second_events"));
+    assert!(runs.iter().all(|run| run.messages.len() == 2));
+}
+
 fn expect_failure<T, E>(result: Result<T, E>, reason: &str) -> E {
     match result {
         Ok(_) => panic!("{reason}"),
@@ -1431,6 +1496,41 @@ async fn parametrized_entrypoint_batch_groups_and_filters_each_branch() {
     let snapshot = executor.snapshot();
     assert_eq!(snapshot.semaphore(CpuSemaphore::DataPath).admitted, 0);
     assert_eq!(snapshot.relay_memory.reserved_bytes, 0);
+}
+
+#[nervix_primitives::test]
+async fn interleaved_source_records_keep_each_branch_batch_in_source_order() {
+    let batch = EntrypointDispatchBatch::from_inputs(vec![
+        parametrized_input("acme", 1),
+        parametrized_input("beta", 2),
+        parametrized_input("acme", 3),
+    ])
+    .expect("compatible branch inputs must concatenate");
+    let runs = batch
+        .branch_selections()
+        .expect("aligned input has branches");
+    assert_eq!(
+        runs.iter()
+            .map(|run| run.rows.as_slice())
+            .collect::<Vec<_>>(),
+        [&[0, 2][..], &[1][..]]
+    );
+    for (run, expected) in runs.into_iter().zip([&[1, 3][..], &[2][..]]) {
+        let branch = batch
+            .filter_branch(run, BranchAckBoundary::Preserve)
+            .expect("one branch selection is valid");
+        assert_eq!(
+            branch.message_count(),
+            u64::try_from(expected.len()).assured("two expected rows fit u64")
+        );
+        assert_eq!(branch.acks.len(), expected.len());
+        for (index, value) in expected.iter().enumerate() {
+            assert_eq!(
+                branch.batch.value(index, "value").expect("readable value"),
+                Some(RuntimeValue::I64(*value)),
+            );
+        }
+    }
 }
 
 #[nervix_primitives::test]

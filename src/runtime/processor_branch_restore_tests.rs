@@ -134,7 +134,10 @@ impl OpenWindowFixture {
                 Unit::SINGLE,
             ),
             root_relay: input_relay.clone(),
-            parametrizer: Some(named::<ParametrizerName>("by_tenant")),
+            // These isolated processor tests feed keyed batches directly, without the
+            // ingestor entry point that would place them with a scheduled parametrizer.
+            // Owner-following is covered by the cluster branch-owner scenarios.
+            parametrizer: None,
             branch_ttl: None,
             branch_max_branches: None,
             relays: [(

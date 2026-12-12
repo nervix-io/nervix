@@ -53,11 +53,11 @@
     "nervix_server::runtime::branch_runtime::BranchDispatchLanes::active",
     "nervix_server::runtime::branch_runtime::BranchDispatchLanes::queued",
     "nervix_server::runtime::branch_runtime::IngestorRouteTask::pending",
+    "nervix_server::runtime::branch_runtime::entrypoint::{impl#0}::flush_all::keys",
+    "nervix_server::runtime::branch_runtime::entrypoint::{impl#0}::flush_due::keys",
     "nervix_server::runtime::branch_runtime::evict_branches_to_capacity::evicted_keys",
     "nervix_server::runtime::branch_runtime::expire_branches::expired_keys",
-    "nervix_server::runtime::branch_runtime::{impl#4}::flush_all::keys",
-    "nervix_server::runtime::branch_runtime::{impl#4}::flush_due::keys",
-    "nervix_server::runtime::branch_runtime::{impl#6}::new::instances",
+    "nervix_server::runtime::branch_runtime::{impl#4}::new::instances",
     "nervix_server::runtime::emitter_task::branch_retention::EmitterBranchRetirements::branches",
     "nervix_server::runtime::emitter_task::branch_retention::EmitterSourceBranches::units",
     "nervix_server::runtime::emitter_task::branch_retention::{impl#1}::expire_at::keys",
@@ -102,7 +102,7 @@
     "nervix_server::runtime::partition_holdings::HoldingsTracker::misplaced",
     "nervix_server::runtime::partition_holdings::UnitHoldings::misplaced",
     "nervix_server::runtime::partition_holdings::{impl#5}::retain::gone",
-    "nervix_server::runtime::processor_branch_task::run_processor_node_runtime::instances",
+    "nervix_server::runtime::processor_branch_task::node_runtime::run_processor_node_runtime::instances",
     "nervix_server::runtime::processor_output::pending_output_batches_by_key::groups",
     "nervix_server::runtime::processor_output::pending_output_batches_by_key::positions",
     "nervix_server::runtime::processor_state_inspection::ProcessorStateSelection::partition_exclusions",
@@ -262,7 +262,7 @@
     "src/runtime/local_save.rs | nervix_server::runtime::local_save::{impl}::save_local_node | async::sleep | Node save. poll until every domain rests. https://app.clickup.com/t/86bd9gqbz",
     "src/runtime/materialized_read.rs | nervix_server::runtime::materialized_read::{impl}::resolve_materialized_dependencies_for_batch | async::sleep | REQUIRED WAIT recheck for a held batch (hybrid). https://app.clickup.com/t/86bd9guq8",
     "src/runtime/processor_branch_task.rs | nervix_server::runtime::processor_branch_task::run_processor_branch_task | async::sleep | REQUIRED WAIT recheck in a branch task (hybrid). https://app.clickup.com/t/86bd9guq8",
-    "src/runtime/processor_branch_task.rs | nervix_server::runtime::processor_branch_task::run_processor_node_runtime | runtime_wake::after | Rechecks a failed branch restore or partition claim alongside branch maintenance. https://app.clickup.com/t/86bd9guq8",
+    "src/runtime/processor_branch_task/node_runtime.rs | nervix_server::runtime::processor_branch_task::node_runtime::run_processor_node_runtime | runtime_wake::after | Rechecks a failed branch restore or partition claim alongside branch maintenance. https://app.clickup.com/t/86bd9guq8",
     "src/runtime/relay_memory_hold.rs | nervix_server::runtime::relay_memory_hold::{impl}::charge | async::sleep_until | Poll the relay memory class for room. https://app.clickup.com/t/86bd821rz",
     "src/runtime/relay_state_task.rs | nervix_server::runtime::relay_state_task::{impl}::spawn_relay_state_task | runtime_wake::after | Rechecks partition claims and persisted revisions alongside the branch expiry scan. https://app.clickup.com/t/86bd9guq8",
     "src/runtime/remote_ack_owner.rs | nervix_server::runtime::remote_ack_owner::{impl}::run | async::sleep_until | Registrar sweep. membership poll and admission bound. https://app.clickup.com/t/86bd5uj3h",
@@ -285,8 +285,14 @@
     "nervix_server::metrics::MetricSeries::branch_instance_references": "nervix_server::metrics::MetricSeries::branch_references",
     "nervix_server::runtime::branch_runtime::evict_branch_instance_instances_to_capacity::evicted_keys": "nervix_server::runtime::branch_runtime::evict_branches_to_capacity::evicted_keys",
     "nervix_server::runtime::branch_runtime::expire_branch_instance_instances::expired_keys": "nervix_server::runtime::branch_runtime::expire_branches::expired_keys",
+    "nervix_server::runtime::branch_runtime::{impl#4}::flush_all::keys": "nervix_server::runtime::branch_runtime::entrypoint::{impl#0}::flush_all::keys",
+    "nervix_server::runtime::branch_runtime::{impl#4}::flush_due::keys": "nervix_server::runtime::branch_runtime::entrypoint::{impl#0}::flush_due::keys",
     "nervix_server::runtime::materialized_state::ReplicatedMaterializedRelayState::entries": "nervix_server::runtime::materialized_state::MaterializedPublications::entries",
     "nervix_server::runtime::materialized_state::{impl#2}::restored::entries": "nervix_server::runtime::materialized_state::{impl#3}::install_restored::entries",
-    "nervix_server::runtime::materialized_state::{impl#3}::restored_branch_instances::instances": "nervix_server::runtime::materialized_state::{impl#4}::restored_branches::instances"
+    "nervix_server::runtime::materialized_state::{impl#3}::restored_branch_instances::instances": "nervix_server::runtime::materialized_state::{impl#4}::restored_branches::instances",
+    "nervix_server::runtime::processor_branch_task::run_processor_node_runtime::instances": "nervix_server::runtime::processor_branch_task::node_runtime::run_processor_node_runtime::instances"
+  },
+  "timer_expectation_renames": {
+    "src/runtime/processor_branch_task.rs | nervix_server::runtime::processor_branch_task::run_processor_node_runtime | runtime_wake::after | Rechecks a failed branch restore or partition claim alongside branch maintenance. https://app.clickup.com/t/86bd9guq8": "src/runtime/processor_branch_task/node_runtime.rs | nervix_server::runtime::processor_branch_task::node_runtime::run_processor_node_runtime | runtime_wake::after | Rechecks a failed branch restore or partition claim alongside branch maintenance. https://app.clickup.com/t/86bd9guq8"
   }
 }

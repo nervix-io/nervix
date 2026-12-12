@@ -89,8 +89,9 @@ jobs:
   checks:
     name: checks (${{ matrix.shard }} of ${{ strategy.job-total }})
     runs-on: boat-xlarge
-    # Cold validation includes Clippy and the complete compiler matrix.
-    timeout-minutes: 120
+    # Shard 1's cold Clippy matrix exceeded two hours twice, while shard 2 finished
+    # with only two minutes left. Give both complete validations room to finish.
+    timeout-minutes: 240
     # `just validate-ci` divides the checks into two parts, each on a runner of its own: formatting,
     # the ordinary, Turmoil and Deloxide lints and the validations, and the Shuttle, Loom and compiler
     # tooling lints with the ratchet. Each part's verdict stands on its own.

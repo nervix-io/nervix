@@ -327,6 +327,9 @@ impl Runtime {
             Box::pin(self.stop_domain_execution(domain, existing, self.emitter_finish_deadline()))
                 .await;
         }
+        self.clear_parametrizer_partitions(domain).await;
+        self.retire_previous_parametrizer_partitions(Some(domain))
+            .await;
 
         let Some(revision) = revision else {
             self.withdraw_undeclared_relay_subscriptions(domain, |_| false);
@@ -377,6 +380,9 @@ impl Runtime {
             self.install_domain_execution(domain, execution);
             return Ok(());
         }
+        self.install_parametrizer_partitions(domain, &revision, local_node_id)
+            .await
+            .change_context_lazy(build)?;
         let domain_clock = self
             .bind_domain_clock(domain)
             .change_context(ExecutionBuildError::BindDomainClock)

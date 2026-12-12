@@ -1087,11 +1087,11 @@ planned ending or a quiesced backup cut leaves, counts nothing.
 Prometheus exposes branch lifecycle state without a branch-key label:
 
 - `nervix_branches{domain,parametrizer,physical_node_id}` is a gauge of live branch
-  keys on that physical node. A key is counted once even when multiple local graph nodes hold
-  runtime state for it.
+  keys owned by parametrizer partitions on that physical node. Entry points, processors and
+  generators do not add another count for the same key.
 - `nervix_branch_evictions_total{domain,parametrizer,physical_node_id,reason}` counts each concrete key
-  once when branch eviction begins on that physical node, even if multiple local graph nodes hold
-  the key. `reason="lru"` is a `MAX BRANCHES ... EVICT LRU` capacity eviction; `reason="ttl"` is
+  once when its parametrizer partition decides to evict it. `reason="lru"` is a
+  `MAX BRANCHES ... EVICT LRU` capacity eviction; `reason="ttl"` is
   idle expiration.
 - `nervix_parametrizer_partition_epoch{domain,parametrizer,physical_node_id}` is the partition epoch
   the parametrizer executes in on that physical node: `1` until its first partition count change,
@@ -1108,8 +1108,8 @@ Prometheus exposes branch lifecycle state without a branch-key label:
   the summed value across the cluster is what `DESCRIBE PARAMETRIZER` reports as `keys claimed`.
 
 Normal shutdown, schedule replacement, and runtime detachment reduce the live gauge but do not
-increment the eviction counter. Relay branch presence and its TTL or LRU decisions exist only on
-the relay owner, so a relay-owner failure loses those live values. A schedule replacement reduces
+increment the eviction counter. A parametrizer partition's lifecycle checkpoint restores its
+branch identities and activity order on failover. A schedule replacement reduces
 state only for runtime nodes whose assignment changed; a drain, failover, or colocation
 consolidation leaves unaffected owners continuous. Lifecycle metrics are live process-local
 Prometheus state and are not persisted or replicated.

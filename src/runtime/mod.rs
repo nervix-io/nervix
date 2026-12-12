@@ -331,6 +331,7 @@ mod node;
 mod node_settings;
 mod observability;
 mod ownership_handoff_error;
+mod parametrizer_partition;
 mod partition_claims;
 mod partition_holdings;
 mod partition_retirement;
