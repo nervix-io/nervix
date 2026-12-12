@@ -84,7 +84,12 @@ id = "licensing-client-tls"
 indicator_unavailable = "Use executed licensing service handshakes and the applicable module-level operation evidence."
 outcome = "approved"
 owner = "Nervix licensing client"
-parameters = ["protocol", "signature_scheme", "negotiated_group", "cipher_suite"]
+parameters = [
+  "protocol",
+  "signature_scheme",
+  "negotiated_group",
+  "cipher_suite",
+]
 reason = "Nervix protects requests to its licensing service and verifies the service's identity."
 scope = "Licensing requests and notification streams over TLS, including new connections and reconnects."
 service = "TLS authentication, key establishment and record protection"
