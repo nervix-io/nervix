@@ -7652,9 +7652,9 @@ coverage = "The cluster policy commit, committed node capability reads, and tear
 examples = 2
 feature = "tests/features/cluster/runtime_settings.feature"
 id = "scenario.runtime-settings-independent-cadences"
-invariant = "Changing the delivery deadline and replication poll leaves the independent relay and replica cadences at their defaults."
+invariant = "Changing the delivery deadline and replication poll leaves the independent replica cadences at their defaults."
 invocation = "scenarios"
-scenario = "Relay and replica rechecks have independent defaults on <cluster_size> nodes"
+scenario = "Replica rechecks have independent defaults on <cluster_size> nodes"
 selections = ["deloxide", "deloxide-order"]
 
 [[workload]]
@@ -7662,9 +7662,9 @@ coverage = "Under scheduling stress: The policy commit, capability reads, and te
 examples = 2
 feature = "tests/features/cluster/runtime_settings.feature"
 id = "stress.runtime-settings-independent-cadences"
-invariant = "Changing the delivery deadline and replication poll leaves the independent relay and replica cadences at their defaults."
+invariant = "Changing the delivery deadline and replication poll leaves the independent replica cadences at their defaults."
 invocation = "stress-scenarios"
-scenario = "Relay and replica rechecks have independent defaults on <cluster_size> nodes"
+scenario = "Replica rechecks have independent defaults on <cluster_size> nodes"
 selections = ["deloxide-stress"]
 
 [[workload]]
@@ -7672,9 +7672,9 @@ coverage = "Node capability publication and teardown reach tracked control-plane
 examples = 2
 feature = "tests/features/cluster/runtime_settings.feature"
 id = "scenario.runtime-settings-cadence-overrides"
-invariant = "A node commits and describes all three explicit relay and replica cadences."
+invariant = "A node commits and describes both explicit replica cadences."
 invocation = "scenarios"
-scenario = "A node publishes its relay and replica cadence overrides on <cluster_size> nodes"
+scenario = "A node publishes its replica cadence overrides on <cluster_size> nodes"
 selections = ["deloxide", "deloxide-order"]
 
 [[workload]]
@@ -7682,9 +7682,9 @@ coverage = "Under scheduling stress: Capability publication and teardown reach t
 examples = 2
 feature = "tests/features/cluster/runtime_settings.feature"
 id = "stress.runtime-settings-cadence-overrides"
-invariant = "A node commits and describes all three explicit relay and replica cadences."
+invariant = "A node commits and describes both explicit replica cadences."
 invocation = "stress-scenarios"
-scenario = "A node publishes its relay and replica cadence overrides on <cluster_size> nodes"
+scenario = "A node publishes its replica cadence overrides on <cluster_size> nodes"
 selections = ["deloxide-stress"]
 
 [[workload]]
