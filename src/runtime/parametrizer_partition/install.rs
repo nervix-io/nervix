@@ -18,6 +18,14 @@ use error_stack::ResultExt as _;
 use super::*;
 use crate::registry::ExecutionNode;
 
+fn retain_scheduled_peers(owner: &mut ParametrizerPartition, peers: &[ClusterNodeName]) {
+    for peer in peers {
+        if !owner.peers.contains(peer) {
+            owner.peers.push(peer.clone());
+        }
+    }
+}
+
 impl Runtime {
     #[cfg_attr(
         nervix_lint,
@@ -202,11 +210,7 @@ impl Runtime {
                         // An ingress node can keep using an existing branch without another
                         // place request. Keep its publication subscription across a revision
                         // that leaves this owner in place.
-                        for peer in &peers {
-                            if !current.peers.contains(peer) {
-                                current.peers.push(peer.clone());
-                            }
-                        }
+                        retain_scheduled_peers(current, &peers);
                         current.needs_resync = true;
                         continue;
                     }
