@@ -1329,7 +1329,9 @@ mod tests {
             .expect("parse should succeed");
 
         assert_eq!(parsed.name.as_str(), "nats_main");
-        assert_eq!(parsed.config.global.len(), 2);
+        assert_eq!(parsed.config.global.len(), 3);
         assert_eq!(parsed.config.global[0].value, "nats://127.0.0.1:4222");
+        assert_eq!(parsed.config.global[1].value, "1048576");
+        assert_eq!(parsed.config.global[2].value, "nervix-nats");
     }
 }
