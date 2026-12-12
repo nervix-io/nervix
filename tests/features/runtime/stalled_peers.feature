@@ -21,7 +21,7 @@ Feature: Stalled peers
       CREATE REDIS CLIENT redis_main POOL SIZE MIN 1 MAX 1 CONFIG {
         'addr' = 'redis://{{redis_peer}}',
         'connect_timeout_ms' = '1000',
-        'subscription_buffer_messages' = '1024',
+        'max_message_size' = '1048576',
         'idle_timeout_ms' = '30000'
       };
       CREATE REDIS PUBSUB INGESTOR redis_in
@@ -67,7 +67,7 @@ Feature: Stalled peers
       CREATE REDIS CLIENT redis_main POOL SIZE MIN 0 MAX 1 CONFIG {
         'addr' = 'redis://{{redis_peer}}',
         'connect_timeout_ms' = '1000',
-        'subscription_buffer_messages' = '1024',
+        'max_message_size' = '1048576',
         'idle_timeout_ms' = '30000'
       };
       CREATE REDIS PUBSUB EMITTER redis_out FROM notifications

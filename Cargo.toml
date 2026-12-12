@@ -794,7 +794,7 @@ rcgen = { version = "0.13", default-features = false, features = [
 # OAUTHBEARER OIDC token request a message, which librdkafka needs to report the failure and ask
 # again; without one a client stayed without a token, silently.
 rdkafka = { git = "https://github.com/nervix-io/rust-rdkafka.git", branch = "nervix-aws-lc-fetch-stop-error-names", default-features = false }
-redis = { version = "1.1.0", default-features = false, features = [
+redis = { version = "1.8.4", default-features = false, features = [
   "aio",
   "bb8",
   "tokio-comp",
@@ -976,6 +976,10 @@ chitchat = { git = "https://github.com/nervix-io/chitchat.git", rev = "381e6888e
 # lengths, and whose PULL socket drops a peer that sends a command after its handshake: each drops
 # only that peer, until a release does the same.
 zeromq = { git = "https://github.com/nervix-io/zmq.rs.git", rev = "ba134a1df44410f6feebffe346aabfec570baf94" }
+# redis 1.8.4 reads a reply whole, however long it is. A Redis Pub/Sub subscription reads through
+# the fork's BoundedReplyReader, which reads past a reply longer than the client's
+# max_message_size without holding it and reports it, so the next reply still arrives.
+redis = { git = "https://github.com/nervix-io/redis-rs.git", rev = "a7c08f9884278111288775a8d23f901bad1876ab" }
 # rkyv 0.8.18 leaks partial allocations when semantic deserialization refuses
 # an element. Pin its 0.8.18 ownership fix until https://github.com/rkyv/rkyv/pull/710 ships.
 rkyv = { git = "https://github.com/glebpom/rkyv.git", rev = "868fa9c3c268560ad3459ddb95e271c7167bc097" }

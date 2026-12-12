@@ -76,6 +76,7 @@ use std::{fmt, num::NonZeroU32, time::Duration};
 
 use async_trait::async_trait;
 use error_stack::{FrameKind, Report, ResultExt as _};
+pub(crate) use ingestor::MAX_MESSAGE_SIZE;
 pub use ingestor::{
     RedisPubSubIngestor, RedisPubSubIngestorError, RedisPubSubIngestorMessage,
     RedisPubSubIngestorPlan,

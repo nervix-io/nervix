@@ -933,13 +933,18 @@ according to its existing policy. A Pub/Sub connection broken by the broker or n
 and reopened with a new lookup, while an established connection is not interrupted solely because
 its answer expires.
 
-One subscription reader owns that socket and a bounded handoff to intake. The client key
-`subscription_buffer_messages` is required for an ingestor and declares a positive whole message
-capacity that fits the bounded channel. The reader
-reserves a handoff slot before decoding another frame; a full handoff stops transport reads and
-TCP applies backpressure. The message bound is separate from the host's byte-bounded quiesce
-buffer and from wire-parser and kernel byte buffers. `BUFFER` and `DROP` retain their host-owned
-retention and drop counters. Redis Pub/Sub supplies no replay after a disconnect.
+The subscription reads that socket only while the host asks it for a batch, one reply at a time,
+so no message waits in the ingestor between reads: what Redis sends meanwhile stays in the
+connection, and TCP holds Redis back. A read the host cancels keeps its progress for the next one.
+The client key `max_message_size` is required for an ingestor. It is the longest message, in bytes
+as Redis sends it with its channel, pattern and framing, that the driver's reply reader holds, a
+positive whole number that one allocation can hold. The reader holds at most that many bytes of a
+reply and one 8 KiB read. A longer message is read past and discarded as it arrives, never held
+whole, and the ingestor returns `IngestorBatch::Oversized`: the host counts it and the next message
+still arrives on the same connection; see [Oversized payloads](#oversized-payloads). This bound is
+separate from the host's byte-bounded quiesce buffer and from kernel byte buffers. `BUFFER` and
+`DROP` retain their host-owned retention and drop counters. Redis Pub/Sub supplies no replay after a
+disconnect.
 
 The ingestor client's required `idle_timeout_ms` bounds a silent active read. After half the
 interval the reader sends `PING` on the subscription connection; activity must arrive within the
@@ -1471,9 +1476,9 @@ class or a closed executor still fails inspection, and no uncharged config copy 
 Rendered values also pass the WebSockets configuration owner, which holds a schema-valid
 WebSockets client to an endpoint without a fragment or user information, counts within their ranges
 and a derivable idle deadline, and the Prometheus API-root owner;
-an optional Redis subscription capacity passes the same range rule a Redis ingestor reads it by. The
-two keys only that ingestor requires, `subscription_buffer_messages` and `idle_timeout_ms`, are
-required when it opens, because a client used only by emitters needs neither.
+an optional Redis `max_message_size` passes the same range rule a Redis ingestor reads it by. The
+two keys only that ingestor requires, `max_message_size` and `idle_timeout_ms`, are required when it
+opens, because a client used only by emitters needs neither.
 MQTT's representative first instance uses the same instance-template renderer as execution.
 Connector-owned offline parsers check librdkafka property names and values, sqlx and mysql_async
 options, Redis connection information, lapin AMQP URIs, NATS server addresses, ZeroMQ endpoints,
@@ -2356,7 +2361,7 @@ does meanwhile:
 | Pulsar | The connection task answers the broker's pings, and the broker stops sending once the receiver queue's flow permits are spent. |
 | RabbitMQ | Heartbeats run on the client's own task. An acknowledged mode's prefetch bounds what the broker sends; under `NO ACK` Lapin's delivery queue keeps growing, without a bound. |
 | MQTT | The connection's driver task keeps the event loop, and with it the keep-alive, running while it reads up to `--mqtt-read-ahead-headroom` publishes, 64 by default, ahead under `NO ACK`. Once those fill, the driver stops reading, and the broker closes the connection once one and a half keep-alive intervals pass without a packet from the client. |
-| Redis Pub/Sub | The dedicated reader keeps reading and sending idle probes until `subscription_buffer_messages` messages wait, then applies TCP backpressure; Redis closes the subscriber at its `client-output-buffer-limit`. |
+| Redis Pub/Sub | Nothing is read and no idle probe is sent: unread messages wait in the connection, where TCP holds Redis back. Redis closes the subscriber once its unsent messages pass its `client-output-buffer-limit`, and the ingestor subscribes again after its next read finds the connection closed. |
 | WebSocket client | The hold hook keeps reading, answering the server's pings and writing the client's own, and parks one data frame in a declared read-ahead that the next read hands over first. Once a frame is parked nothing further is read: unread frames stay with the transport, and a server that pings with a deadline can close the connection. The idle window restarts when reading resumes, so the held time is not counted as the peer's silence. |
 
 A waiting payload races the ingestor's stop and every new quiesce decision. The stop ends the
@@ -2787,7 +2792,9 @@ with how many it dropped. The host counts them in `nervix_ingestor_oversized_pay
 `DESCRIBE INGESTOR` renders, and reads again at once; the drop is neither a read failure nor a
 decode rejection, because the payload never reached the codec. A `SYSLOG LISTENER` does this for a
 UDP datagram larger than `max_message_size`; an `MQTT TOPIC` does it for a complete publish above
-its client's `max_packet_size`, after acknowledging it when required. A stream ingestor that cannot
+its client's `max_packet_size`, after acknowledging it when required; a `REDIS PUBSUB` ingestor does
+it for a message above its client's `max_message_size`, which the driver reads past without holding
+it, since Redis announces every length. A stream ingestor that cannot
 identify the next frame closes that connection instead and counts nothing.
 
 ### MQTT session retirement

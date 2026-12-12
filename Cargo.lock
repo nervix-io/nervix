@@ -10967,9 +10967,8 @@ dependencies = [
 
 [[package]]
 name = "redis"
-version = "1.8.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "db7f3d75b5a3301746bff39a767bf4c5c42506b08513527308b3875bfb64a031"
+version = "1.8.4"
+source = "git+https://github.com/nervix-io/redis-rs.git?rev=a7c08f9884278111288775a8d23f901bad1876ab#a7c08f9884278111288775a8d23f901bad1876ab"
 dependencies = [
  "arcstr",
  "async-lock",

@@ -284,7 +284,7 @@ Client CONFIG keys below come from the same declaration used by validation, comp
 | Position class | none |  |
 | Acknowledgement confirmation | none |  |
 | External outcomes | `NOAUTH`: misconfigured<br>`WRONGPASS`: misconfigured<br>`NOPERM`: misconfigured<br>`text containing called without any password configured for the default user`: misconfigured<br>`text containing client sent auth, but no password is set`: misconfigured |  |
-| Buffers | the message the reply decoder is reading, held whole; only the server's proto-max-bulk-len bounds it: unbounded<br>messages read ahead of intake, each held whole: set by subscription_buffer_messages; when full, holds back what fills it |  |
+| Buffers | the message the reply decoder is reading, counted in bytes as Redis sends it with its channel, pattern and framing, plus one 8 KiB read; nothing is read while the host asks for no batch, and a longer message is discarded as it arrives: set by max_message_size; when full, drops and counts what does not fit |  |
 | Network waits | subscription: name resolution, address attempts, TLS, Redis setup and SUBSCRIBE or PSUBSCRIBE: `connect_timeout_ms`; 30s when omitted<br>idle subscription activity, including its PING probe: `idle_timeout_ms`; required |  |
 | Driver limits | Redis closes a subscription whose unsent messages pass the server's client-output-buffer-limit for Pub/Sub clients, by default 32 MiB at once or 8 MiB held for 60 seconds; the messages it held are lost. |  |
 | Stalled-peer checks | `STALLED PEER connect_timeout_ms`<br>`STALLED PEER idle_timeout_ms` |  |
@@ -1219,9 +1219,9 @@ Delegated property namespaces: none; only declared keys are accepted. Reserved k
 | `addr` | `CONFIG` | every use of this block | required | driver address, including its delegated query options | Nervix; strict | no | none |
 | `connect_timeout_ms` | `CONFIG` | every use of this block | optional | positive, schedulable whole milliseconds | Nervix; strict | no | none |
 | `idle_timeout_ms` | `CONFIG` | every use of this block | optional | positive, schedulable whole milliseconds | Nervix; strict | no | none |
+| `max_message_size` | `CONFIG` | every use of this block | optional | positive integer | Nervix; strict | no | none |
 | `pool_idle_timeout_ms` | `CONFIG` | every use of this block | optional; default `600000` | positive, schedulable whole milliseconds | Nervix; strict | no | none |
 | `pool_max_lifetime_ms` | `CONFIG` | every use of this block | optional; default `1800000` | positive, schedulable whole milliseconds | Nervix; strict | no | none |
-| `subscription_buffer_messages` | `CONFIG` | every use of this block | optional | positive integer | Nervix; strict | no | none |
 | `timeout_ms` | `EMITTER` | `REDIS PUBSUB` emitter | optional | positive, schedulable whole milliseconds | Nervix; strict | no | none |
 | `tls_ca_file` | `CONFIG` | every use of this block | optional | file path, with resource mount templates resolved before use | Nervix; strict | no | TLS trust; follows the connector's documented root policy |
 | `tls_cert_file` | `CONFIG` | every use of this block | optional | file path, with resource mount templates resolved before use | Nervix; strict | no | TLS certificate; requires tls_key_file |

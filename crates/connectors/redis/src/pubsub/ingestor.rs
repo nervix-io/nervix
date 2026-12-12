@@ -6,12 +6,12 @@
 //!   channels of a pattern through: reading its client and the bounds of its reader once, when the
 //!   instance opens, trying the server's addresses in turn, and keeping Redis's setup of the
 //!   subscription within the same `connect_timeout_ms` as its opening. The rule for
-//!   `subscription_buffer_messages`, and the channel and pattern each delivered message carries as
-//!   metadata.
+//!   `max_message_size`, reading the subscription only when its host asks for a batch, and the
+//!   channel and pattern each delivered message carries as metadata.
 //! - **Depends on.** The connector contract's broker ingestor and its host handle, this crate's
 //!   connections of a client and its subscription, the node's DNS resolver, typed client
 //!   configuration entries, the vocabulary's subscription target, `error-stack`, and the primitives
-//!   boundary's timers and its limit on a channel's capacity.
+//!   boundary's timers.
 //! - **Must not know.** How a name is looked up, an address dialled or a connection secured, how
 //!   Redis's protocol is spoken, the command pool, runtime collectors, relays, branches, schedules,
 //!   registry state, or Plexus.
@@ -35,7 +35,7 @@
         tls_policy,
         reason = "the Redis Pub/Sub ingestor dials its subscription through its node's resolver \
                   under the node's outward TLS policy, and reads TLS files on the node's bounded \
-                  executor, which also tracks the subscription's message allocations"
+                  executor"
     )
 )]
 
@@ -52,7 +52,7 @@ use std::num::NonZeroUsize;
 use async_trait::async_trait;
 use error_stack::{Report, ResultExt as _};
 use nervix_connector::{
-    BrokerIngestorConnector, ConfiguredDeadline, HeldLine, HostTrustReading, IngestMessageHeaders,
+    BrokerIngestorConnector, ConfiguredDeadline, HostTrustReading, IngestMessageHeaders,
     IngestMessageMetadata, IngestMetadataRow, IngestMetadataValues, IngestRowHeaders,
     IngestorBatch, IngestorBatchRequest, IngestorConnector, IngestorError, IngestorHost,
     IngestorMessage, IngestorReadCancellation, IngestorResult, IngestorResume, NoIngestHeaders,
@@ -60,8 +60,8 @@ use nervix_connector::{
 };
 use nervix_dns::{DnsResolver, LookupShare};
 use nervix_models::{ClientConfigEntry, ConnectorKind, RedisSubscriptionTarget};
-use nervix_primitives::{sync::Semaphore, time::timeout};
-use subscription::{DeliveredMessage, RedisSubscription};
+use nervix_primitives::time::timeout;
+use subscription::{DeliveredMessage, Delivery, RedisSubscription};
 use thiserror::Error;
 
 use super::outcomes;
@@ -77,8 +77,8 @@ pub enum RedisPubSubIngestorError {
     InvalidIdleTimeout,
     #[error("{connector} subscription requires client config key '{key}'", connector = ConnectorKind::Redis)]
     MissingConfiguration { key: &'static str },
-    #[error("{connector} subscription_buffer_messages must be between 1 and {maximum}", connector = ConnectorKind::Redis)]
-    InvalidBufferCapacity { maximum: usize },
+    #[error("{connector} max_message_size must be a whole number of bytes between 1 and {maximum}", connector = ConnectorKind::Redis)]
+    InvalidMaxMessageSize { maximum: usize },
     /// The subscription's connection could not be opened, or Redis's setup of it ran out of the
     /// client's `connect_timeout_ms`, as the client's cause beneath says.
     #[error("failed to connect the {connector} subscription", connector = ConnectorKind::Redis)]
@@ -93,10 +93,15 @@ pub enum RedisPubSubIngestorError {
     SubscriptionRead,
     #[error("{connector} subscription idle probe failed", connector = ConnectorKind::Redis)]
     IdleProbe,
-    #[error("{connector} subscription reader task failed", connector = ConnectorKind::Redis)]
-    SubscriptionTask,
     #[error("unexpected {connector} subscription response during {operation}", connector = ConnectorKind::Redis)]
     UnexpectedResponse { operation: &'static str },
+    /// Redis answered a command of the subscription's setup with a reply longer than the client's
+    /// `max_message_size`, which the reader discarded.
+    #[error("the {connector} reply to {operation} is longer than the client's max_message_size of {max_message_size} bytes", connector = ConnectorKind::Redis)]
+    OversizedReply {
+        operation: &'static str,
+        max_message_size: NonZeroUsize,
+    },
     #[error("{connector} subscription closed", connector = ConnectorKind::Redis)]
     SubscriptionClosed,
 }
@@ -122,36 +127,41 @@ impl RedisPubSubIngestorPlan {
         }
     }
 
-    pub(crate) fn buffer_messages(
+    /// The client's `max_message_size`: the longest reply, in bytes as Redis sends it, the
+    /// subscription reads. A subscription requires it.
+    pub(crate) fn max_message_size(
         config: &[ClientConfigEntry],
     ) -> RedisPubSubIngestorResult<NonZeroUsize> {
-        let Some(value) = optional_client_config_value(config, "subscription_buffer_messages")
-        else {
+        let Some(value) = optional_client_config_value(config, MAX_MESSAGE_SIZE) else {
             return Err(Report::new(
                 RedisPubSubIngestorError::MissingConfiguration {
-                    key: "subscription_buffer_messages",
+                    key: MAX_MESSAGE_SIZE,
                 },
             ));
         };
-        let invalid = || RedisPubSubIngestorError::InvalidBufferCapacity {
-            maximum: Semaphore::MAX_PERMITS,
-        };
+        // Rust allocates at most isize::MAX bytes at once, so the reader could not hold a larger
+        // reply.
+        let maximum = isize::MAX.cast_unsigned();
+        let invalid = || RedisPubSubIngestorError::InvalidMaxMessageSize { maximum };
         if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
             return Err(Report::new(invalid()));
         }
-        let capacity = value.parse::<NonZeroUsize>().change_context(invalid())?;
-        if capacity.get() > Semaphore::MAX_PERMITS {
+        let size = value.parse::<NonZeroUsize>().change_context(invalid())?;
+        if size.get() > maximum {
             return Err(Report::new(invalid()));
         }
-        Ok(capacity)
+        Ok(size)
     }
 }
+
+/// The client key that limits the longest reply a subscription reads.
+pub(crate) const MAX_MESSAGE_SIZE: &str = "max_message_size";
 
 /// The bounds a plan's client entries set on the subscription's reader.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct SubscriptionBounds {
     idle_timeout: ConfiguredDeadline,
-    buffer_messages: NonZeroUsize,
+    max_message_size: NonZeroUsize,
 }
 
 impl SubscriptionBounds {
@@ -165,10 +175,10 @@ impl SubscriptionBounds {
                 },
             ));
         };
-        let buffer_messages = RedisPubSubIngestorPlan::buffer_messages(config)?;
+        let max_message_size = RedisPubSubIngestorPlan::max_message_size(config)?;
         Ok(Self {
             idle_timeout,
-            buffer_messages,
+            max_message_size,
         })
     }
 }
@@ -179,7 +189,6 @@ struct Subscriber {
     server: RedisServer,
     subscription: RedisSubscriptionTarget,
     bounds: SubscriptionBounds,
-    buffer_memory: Option<HeldLine>,
 }
 
 impl Subscriber {
@@ -204,7 +213,6 @@ impl Subscriber {
             server,
             subscription: plan.subscription.clone(),
             bounds,
-            buffer_memory: host.held_buffer_line(),
         })
     }
 
@@ -224,9 +232,8 @@ impl Subscriber {
                 stream,
                 self.server.settings(),
                 &self.subscription,
-                self.bounds.buffer_messages,
+                self.bounds.max_message_size,
                 self.bounds.idle_timeout,
-                self.buffer_memory.clone(),
             ),
         )
         .await;
@@ -354,14 +361,9 @@ impl IngestorConnector for RedisPubSubIngestor {
     }
 
     async fn suspend(&mut self) -> IngestorResult<()> {
-        if let Some(stream) = self.stream.take() {
-            stream
-                .close()
-                .await
-                .change_context(IngestorError::Suspend {
-                    connector: Self::KIND.connector().keyword(),
-                })?;
-        }
+        // Nothing reads ahead of the host, so closing the connection discards no message the
+        // ingestor holds.
+        self.stream = None;
         Ok(())
     }
 
@@ -382,11 +384,7 @@ impl IngestorConnector for RedisPubSubIngestor {
     }
 
     async fn close(&mut self) -> IngestorResult<()> {
-        if let Some(stream) = self.stream.take() {
-            stream.close().await.change_context(IngestorError::Close {
-                connector: Self::KIND.connector().keyword(),
-            })?;
-        }
+        self.stream = None;
         Ok(())
     }
 }
@@ -405,13 +403,20 @@ impl BrokerIngestorConnector for RedisPubSubIngestor {
         let Some(stream) = self.stream.as_mut() else {
             return Ok(IngestorBatch::ResumeRequired);
         };
-        let Some(received) = cancellation.unless_cancelled(stream.next_message()).await else {
+        // The subscription reads the socket only here, one reply at a time, and keeps a cancelled
+        // read's progress for the next one.
+        let Some(received) = cancellation.unless_cancelled(stream.next_delivery()).await else {
             return Ok(IngestorBatch::Interrupted {
                 gathered: Vec::new(),
             });
         };
         let message = match received {
-            Ok(message) => message,
+            Ok(Delivery::Message(message)) => message,
+            Ok(Delivery::Oversized) => {
+                return Ok(IngestorBatch::Oversized {
+                    payloads: NonZeroUsize::MIN,
+                });
+            }
             Err(error) => {
                 self.stream = None;
                 return Err(Self::transport_failure(
@@ -462,19 +467,18 @@ mod tests {
     };
 
     #[test]
-    fn subscription_capacity_is_positive_and_fits_the_bounded_channel() {
-        for capacity in [1, 2, Semaphore::MAX_PERMITS] {
-            let value = capacity.to_string();
-            let parsed = RedisPubSubIngestorPlan::buffer_messages(&[entry(
-                "subscription_buffer_messages",
-                &value,
-            )])
-            .assured("the table contains admitted message capacities");
-            assert_eq!(parsed.get(), capacity);
+    fn max_message_size_is_a_positive_whole_number_of_bytes_one_allocation_holds() {
+        let largest = isize::MAX.cast_unsigned();
+        for size in [1, 64, 1 << 20, largest] {
+            let value = size.to_string();
+            let parsed =
+                RedisPubSubIngestorPlan::max_message_size(&[entry(MAX_MESSAGE_SIZE, &value)])
+                    .assured("the table contains admitted message sizes");
+            assert_eq!(parsed.get(), size);
         }
-        let above_channel_limit = Semaphore::MAX_PERMITS
+        let above_one_allocation = largest
             .checked_add(1)
-            .assured("the channel's permit ceiling is below usize::MAX")
+            .assured("isize::MAX is below usize::MAX")
             .to_string();
         for value in [
             "0",
@@ -482,19 +486,28 @@ mod tests {
             "+2",
             "1.5",
             "",
-            above_channel_limit.as_str(),
+            "1 MiB",
+            above_one_allocation.as_str(),
             "18446744073709551616",
         ] {
-            let error = RedisPubSubIngestorPlan::buffer_messages(&[entry(
-                "subscription_buffer_messages",
-                value,
-            )])
-            .expect_err("the capacity is not an admitted positive message count");
-            assert!(matches!(
-                error.current_context(),
-                RedisPubSubIngestorError::InvalidBufferCapacity { .. }
-            ));
+            let error = RedisPubSubIngestorPlan::max_message_size(&[entry(MAX_MESSAGE_SIZE, value)])
+                .expect_err("the value is not an admitted positive message size");
+            assert!(
+                matches!(
+                    error.current_context(),
+                    RedisPubSubIngestorError::InvalidMaxMessageSize { maximum } if *maximum == largest
+                ),
+                "{value}: {error:?}"
+            );
         }
+        let missing = RedisPubSubIngestorPlan::max_message_size(&[])
+            .expect_err("a subscription requires max_message_size");
+        assert!(matches!(
+            missing.current_context(),
+            RedisPubSubIngestorError::MissingConfiguration {
+                key: MAX_MESSAGE_SIZE
+            }
+        ));
     }
 
     fn plan(addr: &str) -> RedisPubSubIngestorPlan {
@@ -509,7 +522,7 @@ mod tests {
         RedisPubSubIngestorPlan::new(
             vec![
                 entry("addr", addr),
-                entry("subscription_buffer_messages", "1024"),
+                entry(MAX_MESSAGE_SIZE, "1048576"),
                 entry("idle_timeout_ms", "30000"),
             ],
             subscription,
@@ -571,15 +584,9 @@ mod tests {
     }
 
     impl Delivery {
-        /// The reply Redis sends for this delivery and the capacity of the fields it hands over.
-        fn reply(&self) -> (redis::Value, usize) {
-            let mut capacity = 0_usize;
-            let mut bulk = |bytes: &[u8]| {
-                let mut stored = Vec::with_capacity(bytes.len() + 1);
-                stored.extend_from_slice(bytes);
-                capacity += stored.capacity();
-                redis::Value::BulkString(stored)
-            };
+        /// The reply Redis sends for this delivery.
+        fn reply(&self) -> redis::Value {
+            let bulk = |bytes: &[u8]| redis::Value::BulkString(bytes.to_vec());
             let mut parts = Vec::new();
             if let Some(pattern) = &self.pattern {
                 parts.push(bulk(pattern));
@@ -590,13 +597,12 @@ mod tests {
                 Some(_) => (redis::PushKind::PMessage, b"pmessage"),
                 None => (redis::PushKind::Message, b"message"),
             };
-            let reply = if self.pushed {
+            if self.pushed {
                 redis::Value::Push { kind, data: parts }
             } else {
                 parts.insert(0, redis::Value::BulkString(name.to_vec()));
                 redis::Value::Array(parts)
-            };
-            (reply, capacity)
+            }
         }
 
         /// What the metadata visit hands over for `bytes`: their text, or null where they are not
@@ -611,9 +617,8 @@ mod tests {
         /// The ingestor hands over exactly the delivered bytes, and the channel and pattern as the
         /// declaration orders them.
         fn check(&self) {
-            let (reply, capacity) = self.reply();
             let message = RedisPubSubIngestorMessage {
-                message: DeliveredMessage::from_value(reply)
+                message: DeliveredMessage::from_value(self.reply())
                     .assured("every framed channel or pattern delivery is a delivered message"),
                 position: (),
                 headers: NoIngestHeaders,
@@ -621,10 +626,6 @@ mod tests {
             assert_eq!(message.payload(), self.payload);
             assert_eq!(message.message.channel(), self.channel);
             assert_eq!(message.message.pattern(), self.pattern.as_deref());
-            assert_eq!(
-                message.message.allocated_bytes(),
-                u64::try_from(capacity).assured("a generated size fits u64")
-            );
             let pattern = match &self.pattern {
                 Some(pattern) => Self::text_or_null(pattern),
                 None => nervix_connector::RetainedIngestMetadataValue::Absent,
@@ -697,7 +698,7 @@ mod tests {
                 vec![
                     entry("addr", "redis://127.0.0.1:6379"),
                     entry("connect_timeout_ms", value),
-                    entry("subscription_buffer_messages", "1024"),
+                    entry(MAX_MESSAGE_SIZE, "1048576"),
                     entry("idle_timeout_ms", "30000"),
                 ],
                 events(),
@@ -711,10 +712,10 @@ mod tests {
                 "{value}: {invalid:?}"
             );
         }
-        for key in ["idle_timeout_ms", "subscription_buffer_messages"] {
+        for key in ["idle_timeout_ms", MAX_MESSAGE_SIZE] {
             let mut entries = vec![
                 entry("addr", "redis://127.0.0.1:6379"),
-                entry("subscription_buffer_messages", "1024"),
+                entry(MAX_MESSAGE_SIZE, "1048576"),
                 entry("idle_timeout_ms", "30000"),
             ];
             entries.retain(|entry| entry.key != key);
@@ -739,7 +740,7 @@ mod tests {
                 vec![
                     entry("addr", addr),
                     entry("tls_ca_file", &missing.to_string_lossy()),
-                    entry("subscription_buffer_messages", "1024"),
+                    entry(MAX_MESSAGE_SIZE, "1048576"),
                     entry("idle_timeout_ms", "30000"),
                 ],
                 events(),
@@ -816,7 +817,7 @@ mod tests {
             vec![
                 entry("addr", &format!("redis://127.0.0.1:{port}")),
                 entry("connect_timeout_ms", "200"),
-                entry("subscription_buffer_messages", "1024"),
+                entry(MAX_MESSAGE_SIZE, "1048576"),
                 entry("idle_timeout_ms", "30000"),
             ],
             events(),
@@ -961,6 +962,88 @@ mod tests {
         assert_eq!(message.payload(), b"\xffa\0");
         let metadata = nervix_connector::RetainedIngestMetadata::capture(message);
         assert_eq!(metadata.values(), [Text("events".to_string()), Absent]);
+        server.await.assured("the loopback server finishes");
+    }
+
+    #[nervix_primitives::test]
+    async fn an_open_ingestor_reports_a_message_above_max_message_size_and_reads_the_next() {
+        use nervix_primitives::task::{AbortOnDropHandle, spawn};
+
+        let fixture = Fixture::start().await;
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .assured("a loopback listener can bind an ephemeral port");
+        let address = listener
+            .local_addr()
+            .assured("a bound listener has an address");
+        let server = AbortOnDropHandle::new(spawn(async move {
+            let (mut stream, _) = listener
+                .accept()
+                .await
+                .assured("the ingestor connects to its Redis server");
+            const COMMAND: &[u8] = b"*2\r\n$9\r\nSUBSCRIBE\r\n$6\r\nevents\r\n";
+            let mut received = [0; COMMAND.len()];
+            stream
+                .read_exact(&mut received)
+                .await
+                .assured("the ingestor asks for its channel subscription");
+            assert_eq!(&received, COMMAND);
+            let mut replies = b"*3\r\n$9\r\nsubscribe\r\n$6\r\nevents\r\n:1\r\n".to_vec();
+            replies.extend_from_slice(b"*3\r\n$7\r\nmessage\r\n$6\r\nevents\r\n$65536\r\n");
+            replies.extend_from_slice(&[b'x'; 65536]);
+            replies.extend_from_slice(b"\r\n*3\r\n$7\r\nmessage\r\n$6\r\nevents\r\n$2\r\nok\r\n");
+            stream
+                .write_all(&replies)
+                .await
+                .assured("the confirmation and both messages reach the ingestor");
+        }));
+        let host = fixture.ingestor_host();
+        let plan = RedisPubSubIngestorPlan::new(
+            vec![
+                entry("addr", &format!("redis://{address}")),
+                entry(MAX_MESSAGE_SIZE, "64"),
+                entry("idle_timeout_ms", "30000"),
+            ],
+            events(),
+        );
+        let mut ingestor = RedisPubSubIngestor::open(plan, &host, 0)
+            .await
+            .assured("opening the ingestor does not yet subscribe");
+        ingestor
+            .resume(&host)
+            .await
+            .assured("the peer confirms the subscription");
+        let request = IngestorBatchRequest {
+            max_messages: NonZeroUsize::MIN,
+            batch_timeout: None,
+        };
+        let cancellation = IngestorReadCancellation::new();
+        let oversized = timeout(
+            Duration::from_secs(10),
+            ingestor.next_batch(&host, request, &cancellation),
+        )
+        .await
+        .assured("the loopback peer sent the oversized message")
+        .assured("reading past an oversized message succeeds");
+        let IngestorBatch::Oversized { payloads } = oversized else {
+            panic!("the read reports the message above max_message_size");
+        };
+        assert_eq!(payloads.get(), 1);
+        assert!(!ingestor.needs_resume(), "the subscription stays open");
+        let next = timeout(
+            Duration::from_secs(10),
+            ingestor.next_batch(&host, request, &cancellation),
+        )
+        .await
+        .assured("the loopback peer sent a message after the oversized one")
+        .assured("reading the subscription succeeds");
+        let IngestorBatch::Messages(messages) = next else {
+            panic!("the read after the oversized message returns the next message");
+        };
+        let [message] = messages.as_slice() else {
+            panic!("the read returns precisely one message");
+        };
+        assert_eq!(message.payload(), b"ok");
         server.await.assured("the loopback server finishes");
     }
 

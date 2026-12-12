@@ -28,7 +28,7 @@ Feature: Redis name resolution
       CREATE REDIS CLIENT redis_main POOL SIZE MIN 1 MAX 1 MOUNT dev_tls VERSION 1 CONFIG {
         'addr' = '{{<address>}}',
         'tls_ca_file' = '{{dev_tls}}/ca.pem',
-        'subscription_buffer_messages' = '1024',
+        'max_message_size' = '1048576',
         'idle_timeout_ms' = '30000'
       };
       CREATE REDIS PUBSUB INGESTOR redis_in
@@ -89,7 +89,7 @@ Feature: Redis name resolution
       CREATE REDIS CLIENT redis_main POOL SIZE MIN 0 MAX 1 MOUNT dev_tls VERSION 1 CONFIG {
         'addr' = '{{redis_tls_dns_addr}}',
         'tls_ca_file' = '{{dev_tls}}/ca.pem',
-        'subscription_buffer_messages' = '1024',
+        'max_message_size' = '1048576',
         'idle_timeout_ms' = '30000'
       };
       CREATE REDIS PUBSUB INGESTOR redis_in
@@ -138,7 +138,7 @@ Feature: Redis name resolution
       CREATE REDIS CLIENT redis_main POOL SIZE MIN 1 MAX 1 MOUNT dev_tls VERSION 1 CONFIG {
         'addr' = '{{redis_tls_dns_addr}}',
         'tls_ca_file' = '{{dev_tls}}/ca.pem',
-        'subscription_buffer_messages' = '1024',
+        'max_message_size' = '1048576',
         'idle_timeout_ms' = '30000'
       };
       CREATE REDIS PUBSUB INGESTOR redis_in
@@ -188,7 +188,7 @@ Feature: Redis name resolution
       CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE REDIS CLIENT redis_main POOL SIZE MIN 1 MAX 1 CONFIG {
         'addr' = '{{redis_forwarded_addr}}',
-        'subscription_buffer_messages' = '1024',
+        'max_message_size' = '1048576',
         'idle_timeout_ms' = '30000'
       };
       CREATE REDIS PUBSUB INGESTOR redis_in

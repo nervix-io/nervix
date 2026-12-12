@@ -181,7 +181,7 @@ Feature: JAQ transformation
         POOL SIZE MIN 1 MAX 4
         CONFIG {
           'addr' = '{{redis_addr}}',
-          'subscription_buffer_messages' = '1024',
+          'max_message_size' = '1048576',
           'idle_timeout_ms' = '30000'
         };
         CREATE REDIS PUBSUB INGESTOR redis_notifications

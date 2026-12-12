@@ -1830,6 +1830,11 @@ test-nkeys-signing checkout *args:
 test-pulsar-driver checkout *args:
     CARGO_TARGET_DIR={{ quote(cargo_target_dir + "/pulsar-driver") }} cargo test --manifest-path {{ quote(checkout + "/Cargo.toml") }} --no-default-features --features compression,tokio-rustls-runtime --lib -- {{ args }}
 
+# Qualify the pinned Redis driver's bounded reply reader with the product's async runtime: its unit
+# tests and its partial-read, cancellation and oversized-reply properties.
+test-redis-driver checkout *args:
+    CARGO_TARGET_DIR={{ quote(cargo_target_dir + "/redis-driver") }} cargo test --manifest-path {{ quote(checkout + "/Cargo.toml") }} --package redis --features tokio-comp --lib --test parser -- {{ args }}
+
 # Qualify the pinned Kafka driver through its own tests with the product's enabled features: its
 # AWS-LC backend, which is librdkafka built against aws-lc-sys, an AWS-LC TLS context and an SSL
 # client, and its library, which holds the flush a producer's polling thread makes.

@@ -4618,10 +4618,10 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/connectors/redis/src/pubsub/__fuzz__/pubsub__ingestor__tests__bolero_delivered_messages_keep_their_exact_bytes_and_metadata/corpus"
-domain_version = 2
+domain_version = 3
 features = []
 id = "redis-delivered-messages"
-invariant = "Every RESP2 or RESP3 channel or pattern delivery of arbitrary channel, pattern and payload bytes becomes one delivered message holding exactly those bytes, and its metadata hands over the channel and then the pattern, each as text where it is UTF-8 and as null where it is not or where a channel subscription matched no pattern. Its read-ahead size is the capacity of the allocations it owns for those three fields."
+invariant = "Every RESP2 or RESP3 channel or pattern delivery of arbitrary channel, pattern and payload bytes becomes one delivered message holding exactly those bytes, and its metadata hands over the channel and then the pattern, each as text where it is UTF-8 and as null where it is not or where a channel subscription matched no pattern."
 manifest = "Cargo.toml"
 max_input_bytes = 512
 package = "nervix-connector-redis"
@@ -4633,10 +4633,10 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/connectors/redis/src/pubsub/ingestor/__fuzz__/pubsub__ingestor__plan_tests__bolero_a_client_and_its_subscription_convert_to_exactly_what_they_declare/corpus"
-domain_version = 1
+domain_version = 2
 features = []
 id = "redis-client-plan"
-invariant = "Every generated redis, valkey, rediss or valkeys client, with a name, IPv4 or IPv6 host, optional port, credentials, database, protocol and CA file, its deadlines, bounds and pool lifetimes, and a channel or pattern subscription, passes the network-free check, becomes an ingestor plan holding exactly its entries and subscription, and converts to exactly the declared address, settings, connect deadline, subscription bounds and pool lifetimes, each omitted key taking its declared default."
+invariant = "Every generated redis, valkey, rediss or valkeys client, with a name, IPv4 or IPv6 host, optional port, credentials, database, protocol and CA file, its deadlines, max_message_size and pool lifetimes, and a channel or pattern subscription, passes the network-free check, becomes an ingestor plan holding exactly its entries and subscription, and converts to exactly the declared address, settings, connect deadline, idle deadline and max_message_size, and pool lifetimes, each omitted key taking its declared default."
 manifest = "Cargo.toml"
 max_input_bytes = 256
 package = "nervix-connector-redis"

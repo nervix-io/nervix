@@ -256,6 +256,42 @@ async fn node_reports_held_memory(
     metric_within(world, vec![node], &figure, low, high).await;
 }
 
+/// Reads the metric of `figure` on `node` until `period` has passed, and fails on the first reading
+/// outside its range: what a holder must not take while something else is paused.
+#[then(
+    expr = "node {string} keeps reporting held memory {string} between {int} and {int} bytes for \
+            {string}"
+)]
+async fn node_keeps_reporting_held_memory(
+    world: &mut ScenarioWorld,
+    node: String,
+    figure: String,
+    low: u32,
+    high: u32,
+    period: String,
+) {
+    let node = expand_placeholders(world, &node);
+    let figure = figure_name(world, &figure);
+    let period = nervix_models::parse_duration_text(&period)
+        .assured("the step names a valid observation period");
+    let deadline = Instant::now() + period;
+    loop {
+        nervix_primitives::task::consume_budget().await;
+        match metric_figure(world, &node, &figure, low..=high).await {
+            Ok(None) => {}
+            Ok(Some(reading)) => panic!(
+                "the held memory metric '{figure}' left {low} to {high} bytes within {period:?}: \
+                 {reading}"
+            ),
+            Err(error) => panic!("{error}"),
+        }
+        if Instant::now() >= deadline {
+            return;
+        }
+        sleep(POLL).await;
+    }
+}
+
 #[then(
     expr = "node {string} counts both owned copies of the request held by HTTP receiver {string}"
 )]
