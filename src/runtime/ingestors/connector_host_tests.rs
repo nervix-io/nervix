@@ -175,34 +175,6 @@ async fn a_connector_reaches_its_nodes_own_services_through_its_handle() {
     fixture.finish().await;
 }
 
-/// The payloads a connection drops for lack of read-ahead room count in the series of the
-/// connector's own unit, which the connector resolves through its handle when it opens.
-#[nervix_primitives::test]
-async fn a_connector_records_read_ahead_drops_in_its_units_series_through_its_handle() {
-    let fixture = UnfoldingDomain::start().await;
-    let connector_host = fixture.connector_host(IngestorEntityServices::default());
-
-    let overflow = connector_host.handle().read_ahead_overflow();
-    overflow.record_dropped_payload();
-    overflow.clone().record_dropped_payload();
-
-    let exposed = fixture.runtime.metrics().prometheus_text();
-    let dropped = exposed
-        .lines()
-        .find(|line| {
-            line.starts_with("nervix_ingestor_read_ahead_dropped_payloads_total{")
-                && line.contains(r#"ingestor="event_source""#)
-        })
-        .assured("the unit's read-ahead series is registered once its connector asks for it");
-    assert!(
-        dropped.ends_with(" 2"),
-        "both drops count in the unit's series: {dropped}"
-    );
-
-    drop(connector_host);
-    fixture.finish().await;
-}
-
 /// Domain-owned offsets that answer one scripted generation.
 struct ScriptedOffsets;
 

@@ -6,8 +6,8 @@
 //!   acknowledgement policies, lifecycle operations, typed ingestor failures, the cancellation
 //!   through which the host ends a broker read in flight, the host handle through which an
 //!   ingestor connector reaches the services of its node, the opaque loop host through which the
-//!   host's own loop delivers messages and reports lifecycle state, and the retained report
-//!   through which an ingestor's connection records the payloads its read-ahead had no room for.
+//!   host's own loop delivers messages and reports lifecycle state.
+//!
 //! - **Depends on.** Typed ingest metadata, the vocabulary's positions and timestamps,
 //!   `error-stack`, the node's resolver, bounded executor and outward TLS policy a host hands
 //!   over, and the primitive boundary's monotonic clock, cancellation token and shared
@@ -39,7 +39,7 @@ use nervix_dns::DnsResolver;
 use nervix_execution::{Executor, HeldLine};
 use nervix_models::{ConnectorOutcome, PositionClass, Timestamp};
 use nervix_primitives::{
-    sync::{Arc, CancellationToken, StdArc},
+    sync::{Arc, CancellationToken},
     time::Instant,
 };
 use nervix_tls::OutwardTlsPolicy;
@@ -1033,16 +1033,6 @@ pub trait IngestorHostServices: crate::ConnectorEventProvider + Send + Sync + 's
     fn tls_policy(&self) -> OutwardTlsPolicy;
     /// The end of the host task that drives this exact instance.
     fn cancellation(&self) -> CancellationToken;
-    /// The record of payloads this unit's connections drop for lack of read-ahead room.
-    #[cfg_attr(
-        nervix_lint,
-        nervix::context(
-            lifecycle,
-            reason = "a connector resolves its unit's overflow recorder once when it opens and \
-                      records through the one it kept"
-        )
-    )]
-    fn read_ahead_overflow(&self) -> IngestorReadAheadOverflow;
     /// The domain-owned offsets of this ingestor, for an entity that keeps its positions there.
     fn domain_offsets(&self) -> Option<DomainOffsets>;
     /// The retirement this instance owes the broker session it resumes, if it owes one.
@@ -1120,27 +1110,6 @@ impl IngestorHost {
         event: nervix_models::ConnectorEvent,
     ) -> error_stack::Result<crate::ConnectorEventCounter, crate::UndeclaredConnectorEvent> {
         self.inner.services.event_counter(event)
-    }
-
-    /// The record of payloads this unit's connections drop because their bounded read-ahead had no
-    /// room. A task that polls its transport apart from the host's loop keeps it and records every
-    /// drop at once.
-    #[cfg_attr(
-        nervix_lint,
-        nervix::context(
-            lifecycle,
-            reason = "a connector takes its unit's overflow recorder once when it opens"
-        )
-    )]
-    #[cfg_attr(
-        nervix_lint,
-        nervix::host_service(
-            metrics,
-            reason = "hands over the recorder of payloads dropped for lack of read-ahead room"
-        )
-    )]
-    pub fn read_ahead_overflow(&self) -> IngestorReadAheadOverflow {
-        self.inner.services.read_ahead_overflow()
     }
 
     /// Publishes `reason` as this instance's transient status, and that the connector tries again
@@ -1324,68 +1293,6 @@ impl IngestorHost {
     }
 }
 
-/// The host's record of payloads an ingestor's connection dropped because its bounded read-ahead
-/// had no room for traffic its transport does not hold back, such as MQTT publishes at QoS 0.
-///
-/// The task that drops such a payload polls the connection apart from the host's loop, so the
-/// connector takes one report for its execution unit from [`IngestorHost::read_ahead_overflow`]
-/// when it opens. Each connection keeps a clone
-/// and records every drop through it at once, also while the host waits on a batch's
-/// acknowledgement trees, without naming a metrics type, resolving labels or reaching a registry.
-/// Clones record into the same count.
-#[derive(Clone)]
-pub struct IngestorReadAheadOverflow {
-    /// Shared by every connection the plan starts. A trait object takes the standard reference
-    /// count, because the boundary's `Arc` cannot be coerced to one.
-    record: StdArc<dyn Fn() + Send + Sync>,
-}
-
-impl Debug for IngestorReadAheadOverflow {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("IngestorReadAheadOverflow")
-            .finish_non_exhaustive()
-    }
-}
-
-impl IngestorReadAheadOverflow {
-    /// Retains the host's `record`, which counts one dropped payload: one nonblocking counter
-    /// increment on a child resolved beforehand, without registry access, allocation, waits or
-    /// rate calculation. Construction records nothing.
-    #[cfg_attr(
-        nervix_lint,
-        nervix::context(
-            lifecycle,
-            reason = "the host resolves one overflow recorder when it composes an ingestor's \
-                      connector"
-        )
-    )]
-    pub fn new(record: impl Fn() + Send + Sync + 'static) -> Self {
-        Self {
-            record: StdArc::new(record),
-        }
-    }
-
-    /// Counts one payload dropped for lack of read-ahead room, without changing what the
-    /// connection does with the next one.
-    #[cfg_attr(
-        nervix_lint,
-        nervix::context(
-            recurring,
-            reason = "records each read-ahead overflow through one retained counter child"
-        )
-    )]
-    #[cfg_attr(
-        nervix_lint,
-        nervix::dispatch(
-            reason = "the host-resolved callback performs one nonblocking counter increment"
-        )
-    )]
-    pub fn record_dropped_payload(&self) {
-        (self.record)();
-    }
-}
-
 #[cfg(test)]
 #[cfg_attr(
     nervix_lint,
@@ -1398,42 +1305,7 @@ mod tests {
         task::Poll,
     };
 
-    use nervix_primitives::sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    };
-
     use super::*;
-
-    #[test]
-    fn a_read_ahead_overflow_report_records_each_drop_through_the_one_recorder_its_clones_share() {
-        let recorded = Arc::new(AtomicU64::new(0));
-        let observation = recorded.clone();
-        let overflow = IngestorReadAheadOverflow::new(move || {
-            observation.fetch_add(1, Ordering::Relaxed);
-        });
-        assert_eq!(
-            recorded.load(Ordering::Relaxed),
-            0,
-            "constructing the report records nothing"
-        );
-
-        let connection = overflow.clone();
-        overflow.record_dropped_payload();
-        connection.record_dropped_payload();
-        connection.record_dropped_payload();
-
-        assert_eq!(
-            recorded.load(Ordering::Relaxed),
-            3,
-            "every clone records into the host's one count, once per drop"
-        );
-        assert_eq!(
-            format!("{overflow:?}"),
-            "IngestorReadAheadOverflow { .. }",
-            "the debug form names the report without exposing the host's recorder"
-        );
-    }
 
     #[nervix_primitives::test]
     async fn a_read_that_is_ready_completes_after_the_host_cancelled() {

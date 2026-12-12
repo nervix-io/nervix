@@ -2391,7 +2391,7 @@ does meanwhile:
 | Kafka | A consumer group's member pauses fetching and services its group through the hold hook, so it stays in its group; a domain-offset reader keeps its explicit assignment. |
 | Pulsar | The connection task answers the broker's pings, and the broker stops sending once the receiver queue's flow permits are spent. |
 | RabbitMQ | Heartbeats run on the client's own task. An acknowledged mode's prefetch bounds what the broker sends; under `NO ACK` Lapin's delivery queue keeps growing, without a bound. |
-| MQTT | The connection's driver task keeps the event loop, and with it the keep-alive, running while it reads up to `--mqtt-read-ahead-headroom` publishes, 64 by default, ahead under `NO ACK`. Once those fill, the driver stops reading, and the broker closes the connection once one and a half keep-alive intervals pass without a packet from the client. |
+| MQTT | The driver leaves the next publish unread until the host asks for it. It continues to write keep-alive pings and requested acknowledgements. The broker and TCP govern unread publishes. |
 | Redis Pub/Sub | The dedicated reader keeps reading and sending idle probes until `subscription_buffer_messages` messages wait, then applies TCP backpressure; Redis closes the subscriber at its `client-output-buffer-limit`. |
 | WebSocket client | The hold hook keeps reading, answering the server's pings and writing the client's own, and parks one data frame in a declared read-ahead that the next read hands over first. Once a frame is parked nothing further is read: unread frames stay with the transport, and a server that pings with a deadline can close the connection. The idle window restarts when reading resumes, so the held time is not counted as the peer's silence. |
 
@@ -2669,61 +2669,44 @@ in one of these ways:
 | Entities | A cancelled read |
 | --- | --- |
 | `KAFKA TOPIC`, `PULSAR TOPIC` | Ends at once, while it waits for a batch's first record or between the records of an `ACK PARALLEL` batch, with every record it gathered. |
-| `MQTT TOPIC` | Ends at once, while it waits for a batch's first publish or between the publishes of an `ACK PARALLEL` batch, with every publish it gathered. A publish the connection had already read when the read stopped waiting stays in the connection's read-ahead, which hands it to the next read first. |
+| `MQTT TOPIC` | Returns the publishes already gathered. Cancellation or batch timeout withdraws the request for the next publish, and if the driver has already read its reply, the next read takes that reply first. |
 | `RABBITMQ QUEUE` | Ends at once while waiting for the first delivery or between deliveries of a parallel batch, returning every gathered delivery. A transport failure found after gathering is retained and reported on the next read, after the gathered deliveries reach the host. |
 | `NATS STREAM` | Ends at once while waiting for the first delivery or between deliveries of a parallel batch, returning every gathered delivery. Its pull request stays outstanding, so a delivery that reaches the instance's inbox afterwards waits there for the next read, which sends no new pull request until that one has brought what it asked for or ended. A transport failure found after gathering is retained and reported on the next read. |
 | `NATS SUBJECT`, `REDIS PUBSUB`, `ZEROMQ PULL`, `WEBSOCKETS CONNECTION`, `SYSLOG LISTENER` | Reads one message at a time and takes nothing until that read returns, so it ends at once while it waits. |
 | `SQS QUEUE` | Sends no further `ReceiveMessage`. SQS hides the messages it returns from other receives until their visibility timeout ends, so the ingestor waits for the receive already in flight and returns its messages with every message the `ACK PARALLEL` batch had already gathered. The receive asks for a long poll of at most one second. If SQS does not answer within 10 seconds of cancellation, or within the receive's `timeout_ms` after its long poll when that ends sooner, the read ends with a typed failure and a message SQS was returning stays invisible until its visibility timeout. A failure found after gathering, such as a failed receive or a message without a receipt handle, is reported on the next read, after the gathered messages reach the host. |
 
-An MQTT read takes its publishes from its connection's read-ahead, which the connection's driver
-task fills while it polls the client's event loop; see
-[MQTT ingestor connections](#mqtt-ingestor-connections). A read that stops waiting, because the host
-cancelled it or its batch timeout passed, drops only its wait on the read-ahead, so it loses no
-publish, and the driver's poll never stops for it.
-
 ### MQTT ingestor connections
 
-An ingestor instance subscribes at startup, even when its broker kept a persistent session. It
-reports ready after the broker grants the declared QoS. When that instance later reconnects to the
-same session, it reuses its confirmed subscription. The subscription sets Retain As Published so
-that a delivered publish keeps the retain flag its publisher wrote.
+An ingestor instance subscribes at startup, even when its broker kept a persistent session. A
+connection with a confirmed subscription reuses it on reconnect. Retain As Published preserves the
+flag its publisher wrote.
 
-Once an MQTT ingestor instance has established its subscription, a task the connector owns drives
-its connection until the connection ends or the ingestor drops it. The task is the only owner of the
-client's event loop and polls it without pause, so the client writes the acknowledgements the
-ingestor requests and the keep-alive pings its broker expects whatever the host does meanwhile,
-including waiting on a batch's acknowledgement trees for as long as a downstream emitter holds
-them. The task classifies each decoded publish before decoding another, then hands admitted
-publishes or compact discard acknowledgements to the ingestor through a bounded read-ahead, in
-packet order. Admitted topic, payload and correlation bytes are copied out of the raw framing
-allocation, so a small admitted slice cannot retain an oversized neighbouring frame.
+The connector's event loop services MQTT traffic while the host dispatches a batch or waits for
+downstream acknowledgement. The host asks for one publish at a time while collecting the batch.
+The driver decodes at most one packet at a time, and handles the next publish only when a read
+requests it. A read that loses interest after decoding leaves its one reply available to the next
+read. A read cannot request another reply before collecting the previous one. The driver copies
+admitted topic, payload and correlation bytes from the raw frame, so a small publish cannot hold
+the allocation of an oversized neighbour. The driver's framing buffer can take bytes from several
+packets in one socket read. Those bytes stay in the framing buffer until each packet is needed.
+The Maximum Packet Size limits how much the decoder requests to finish an incomplete packet.
+Incoming topic aliases are disabled so they cannot retain topic bytes after delivery.
 
-In an `ACK` mode every `CONNECT` advertises the mode's acknowledgement window plus the node's
-`--mqtt-read-ahead-headroom`, 64 by default, as its Receive Maximum, up to MQTT's largest Receive
-Maximum, 65,535: at the default, 65 under `ACK SEQUENTIAL` and `ACK PARALLEL MAX` plus 64 under
-`ACK PARALLEL`. The headroom is a node capability of the connector host, so nodes may run different
-values during a roll, and it changes nothing a statement declares. The broker then sends no further
-publish at QoS 1 or 2 while that many wait on their acknowledgements, so a batch holds at most that
-many, and an `ACK PARALLEL MAX` above 65,535 gathers at most 65,535 of them before its
-`BATCH TIMEOUT` ends it. The extra capacity lets the connection keep reading while the host holds a
-batch. The broker holds back no publish at QoS 0, which a subscription at QoS 1 or 2 receives from a
-publisher that sends at QoS 0. In an `ACK` mode the read-ahead reserves the full Receive Maximum for
-QoS 1/2 packet outcomes and admits up to the headroom's count of QoS 0 outcomes alongside them, in
-the same packet-ordered queue. Each queued QoS 0 outcome owns one capacity permit until the ingestor
-takes it. Excess QoS 0 publishes are dropped and counted, so they cannot stop event-loop polling,
-consume a QoS 1/2 slot, delay a `PUBACK` or `PUBREC`, or stop keep-alive pings. An oversized QoS 0
-publish that cannot enter read-ahead is counted as overflow rather than as an oversized outcome; no
-payload is counted twice.
+Every CONNECT sets a Maximum Packet Size and a Receive Maximum. In an ACK mode the Receive
+Maximum is the acknowledgement window, 1 for sequential and MAX for parallel, capped at 65,535.
+A host window bigger than the protocol can hold gathers at most that many unacknowledged QoS
+1/2 publishes before its batch timeout. NO ACK advertises 65,535 and acknowledges on receipt.
+The driver tracks packet identifiers for these exchanges using MQTT's 16-bit identifier range.
+The Receive Maximum does not limit QoS 0. When TCP buffers fill, the broker handles further
+publishes by its own queue, expiry and session rules. QoS 0 is best effort and can be discarded by
+the broker when its queue is full. The connector does not drop an admitted publish because a graph
+is slow.
 
-The host resolves `nervix_ingestor_read_ahead_dropped_payloads_total` for each ingestor unit,
-registered at zero, and hands the connector an `IngestorReadAheadOverflow` report in the unit's
-plan; the connector names no metrics type. Each connection's driver keeps a clone of the report and
-records overflow through it as it happens, including while the host waits for downstream
-acknowledgement: one call to the host's recorder, which increments the unit's child without a
-registry lookup, allocation or wait. Prometheus keeps the same local series across reconnects.
-[Ingestor intake and payload
-handling](metrics-and-observability.md#ingestor-intake-and-payload-handling) lists this counter and
-the other intake observations.
+Requests to write an acknowledgement and scheduled keep-alive pings continue when a publish is
+waiting for a host read. A broker packet before the waiting publish can still be read. Later
+packets, including ping replies, stay in wire order behind that publish. The driver continues
+pinging and does not use a missing reply to end the connection until it can read again. A
+detected transport error still ends the connection.
 
 Both MQTT topic entities classify the driver's typed `CONNACK` refusal through the connection
 outcomes in the vocabulary. Refused credentials or an unsupported protocol are misconfigurations.
@@ -2733,8 +2716,9 @@ broker explicitly advertises that shared subscriptions are unavailable, the inge
 connection before sending `SUBSCRIBE`. A `SUBACK` that refuses permission or shared subscriptions
 also reports a misconfiguration. Each misconfiguration retries from `BACKOFF`, increasing to the applicable `MAX`.
 
-Every MQTT subscription checks the successful `SUBACK` grant against its declared QoS before
-publishing readiness, including under `NO ACK`. A lower grant is
+Every MQTT subscription checks the `SUBACK` grant against its declared QoS, including under
+`NO ACK`. It waits for the grant unless an earlier publish needs a host read to let the driver
+reach the answer. A lower grant is
 `MqttTopicIngestorError::SubscriptionDowngraded`, carrying the requested and granted levels, beneath
 the host's resume context. An explicit refused `SUBACK` reports `SubscriptionRefused`, even if the
 broker keeps an empty persistent session. On a fresh session, a refusal or downgrade leaves the
@@ -2763,23 +2747,14 @@ Real scripted wire checks cover refused and granted pending subscriptions, early
 cancellation, retirement debt and terminal close. The registered Shuttle check covers the
 production subscription owner's lifetime with controlled completion and no modeled network.
 
-Under `NO ACK`, the client acknowledges every publish on receipt and the broker holds back none.
-Its read-ahead holds the headroom's count of outcomes, 64 by default. Once it is full, the task
-holds the next outcome and polls nothing until the ingestor reads one, so the connection's flow
-control holds the broker back and the client sends no keep-alive until the host reads again.
-
 Acknowledging a batch requests a `PUBACK` for each of its publishes at QoS 1, and a `PUBREC` for
 each at QoS 2, and returns once the event loop has written all of them to the connection and
 flushed them. The broker answers a `PUBACK` with nothing, and a `PUBREC` with a `PUBREL` that the
 client completes with `PUBCOMP` on its own, so the written acknowledgement is everything the ingestor
 can confirm. A rejected publish asks for no acknowledgement: the ingestor replays it ahead of the
-connection and asks for its one acknowledgement once the host accepts it. A batch never asks for more acknowledgements than the
-client's request queue holds, so no request waits for room. The acknowledgement never waits on a
-task that stopped polling. While the task holds a publish for room in a full read-ahead, only the
-host's next read, which follows the acknowledgement, could let it write, so the acknowledgement
-fails with `MqttTopicIngestorError::ReadAheadFull`. In an ACK mode, QoS 0 cannot cause this state:
-the broker would have to exceed the advertised Receive Maximum for acknowledged publishes.
-When the connection ended first, it fails with the
+connection and asks for its one acknowledgement once the host accepts it. A batch requests no
+more acknowledgements than the client's request queue holds. A publish waiting to be read cannot
+prevent an acknowledgement from being written. When the connection ends first, failure keeps the
 lost connection beneath `MqttTopicIngestorError::Acknowledge`. A connection whose broker stopped reading
 it holds the writes, and the client's flush has no deadline of its own, so the acknowledgement
 waits at most one keep-alive interval, the client's `keep_alive_ms` unless the broker's `CONNACK`
@@ -2794,7 +2769,7 @@ Every `CONNECT` advertises MQTT's full framing limit, 268,435,460 bytes: the max
 Length plus its fixed header. This transport bound is separate from the admission bound for each
 complete publish, including its topic and properties: the client's `max_packet_size`, 10,240 bytes
 when omitted, which the ingestor's plan carries to the task. Local admission drops an oversized
-publish's bytes before read-ahead and retains only its prepared acknowledgement, if required.
+publish's bytes and retains only its prepared acknowledgement, if required.
 At QoS 1 or 2 under manual acknowledgement the ingestor queues its `PUBACK` or `PUBREC` through the
 same request owner as ordinary acknowledgements and waits for its write before returning
 `IngestorBatch::Oversized`. Automatic acknowledgement remains the client's responsibility; QoS 0
@@ -5619,14 +5594,6 @@ returns a typed refusal. Keep metric types, registration, labels, wall rates and
 host. [Connector Interaction Metrics](metrics-and-observability.md#connector-interaction-metrics)
 owns the family inventory and inspection format. The generated capability reference owns each
 entity's declared events.
-
-A connector task that polls its transport apart from the host's loop never reaches
-`IngestorLoopHost`, so a fact only that task sees arrives through a report the connector takes from
-its handle when it opens. An ingestor connection's read-ahead overflow is the one such fact:
-`IngestorHost::read_ahead_overflow` hands over an `IngestorReadAheadOverflow` around the unit's
-counter child, and the task records each drop through its retained clone, with the same rules as an
-event counter. The host keeps the family, its
-labels and its registration; see [MQTT ingestor connections](#mqtt-ingestor-connections).
 
 The ingestor host resolves its interaction counter children once at startup for its exact execution
 unit. The retained group preserves each instance's counters, including decode rejections, without

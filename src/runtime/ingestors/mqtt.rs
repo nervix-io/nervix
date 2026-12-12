@@ -235,7 +235,6 @@ impl MqttTopicIngestorStartPlan {
             session: self.session,
             qos: self.qos,
             acknowledgement_window,
-            read_ahead: runtime.inner.connector_host.mqtt,
         });
         let rendered = Arc::new(RenderedMqttClient {
             connector,

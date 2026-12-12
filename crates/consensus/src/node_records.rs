@@ -525,11 +525,6 @@ mod tests {
         changed
             .claim
             .capabilities
-            .connector_host
-            .mqtt_read_ahead_headroom = NonZeroU64::new(7).expect("positive headroom");
-        changed
-            .claim
-            .capabilities
             .membership
             .gossip_receive_queue_capacity = NonZeroU64::new(9).expect("positive queue");
         announce(&mut state, &changed);
