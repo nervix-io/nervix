@@ -185,8 +185,10 @@ has an independent fixed provider. [Cryptography](cryptography.md#outward-tls-po
 membership and the governed-path inventory; connectors still own trust roots, identities and
 protocol negotiation. A new connector TLS path takes the committed policy, or joins that
 inventory's driver-owned gaps in the same change. Driver cryptography outside AWS-LC is listed in
-the [inventory](cryptography.md#inventory-outside-aws-lc) with what the later FIPS mode refuses,
-and a connector change adds none.
+the [inventory](cryptography.md#inventory-outside-aws-lc), and a connector change adds none.
+The FIPS image review accounts for the shipped libraries. Customers assess their connector
+authentication, TLS, credentials and storage settings with the peers and services they use.
+See [Customer connector uses](cryptography.md#customer-connector-uses).
 An integration crate may depend on the contract, vocabulary, Arrow, and its own driver stack. It
 must not depend on the server, another integration crate, or runtime collectors. Driver libraries
 belong in that integration's manifest, with test-harness dependencies kept separately. A

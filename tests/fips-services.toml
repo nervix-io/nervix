@@ -1,5 +1,5 @@
-# The dispositions a claimed image must prove. They do not describe which modes an
-# ordinary image currently accepts. Keep the separate ordinary-release checks.
+# Evidence required for the image claim, plus disclosures of customer connector uses.
+# The separate ordinary-release checks cover ordinary image behavior.
 
 [[operation]]
 id = "node-and-cluster-randomness"
@@ -70,7 +70,7 @@ parameters = [
   "endpoint_coverage",
 ]
 reason = "Both peers must protect credentials and traffic on a new connection."
-scope = "The native CLI and sessions, HTTPS web console and HTTPS virtual hosts, including reconnects."
+scope = "The native CLI and sessions, and the HTTPS web console and administrative services, including reconnects."
 service = "TLS authentication, key establishment and record protection"
 sources = [
   "crates/nervix-cli",
@@ -80,33 +80,31 @@ sources = [
 ]
 
 [[operation]]
-id = "configured-driver-tls"
-indicator_unavailable = "Use real driver handshakes and linkage to the selected AWS-LC module; a Rust-only provider test cannot cover a native caller."
+id = "licensing-client-tls"
+indicator_unavailable = "Use executed licensing service handshakes and the applicable module-level operation evidence."
 outcome = "approved"
-owner = "Nervix connector TLS"
-parameters = [
-  "driver_matrix",
-  "protocol",
-  "signature_scheme",
-  "negotiated_group",
-  "cipher_suite",
-]
-reason = "A library creating its own connection can otherwise escape the committed policy."
-scope = "Each enabled shared-provider and driver-owned TLS connector, credential-provider TLS, and licensing client TLS on initial connection and reconnect."
+owner = "Nervix licensing client"
+parameters = ["protocol", "signature_scheme", "negotiated_group", "cipher_suite"]
+reason = "Nervix protects requests to its licensing service and verifies the service's identity."
+scope = "Licensing requests and notification streams over TLS, including new connections and reconnects."
 service = "TLS authentication, key establishment and record protection"
-sources = ["crates/connector/src/tls.rs", "crates/connectors", "crates/tls/src"]
+sources = [
+  "src/application/licensing/client.rs",
+  "crates/connector/src/http_client.rs",
+  "crates/tls/src",
+]
 
 [[operation]]
 id = "unsupported-tls-mode"
 outcome = "refused"
 owner = "Nervix TLS policy"
-reason = "Reject the policy before it takes effect or reject a connection before it sends protected traffic."
-scope = "Unqualified TLS policy at startup or commit, and attempts to connect or reconnect with an unqualified TLS mode through a shared or driver-owned path."
+reason = "Nervix-owned services refuse an unqualified policy before it takes effect and an unsupported connection before protected traffic flows."
+scope = "Nervix-owned TLS at startup, policy commit and connection or reconnection for the interconnect, native sessions, administration, the web console and licensing."
 sources = [
   "crates/crypto/src/tls",
   "crates/tls/src",
   "src/application/tls.rs",
-  "crates/connectors",
+  "src/application/licensing/client.rs",
 ]
 
 [[operation]]
@@ -163,11 +161,19 @@ sources = [
 ]
 
 [[operation]]
+id = "configured-connector-tls"
+outcome = "customer-managed"
+owner = "Customer connector deployment"
+reason = "The deployment chooses the connector configuration, peer, and trust material. A shared TLS provider can implement the handshake without determining whether that use meets the deployment's requirements."
+scope = "Shared-provider and driver-owned connector TLS, graph-defined TLS endpoints and SDK credential-provider TLS, including connection and reconnect."
+sources = ["crates/connector/src/tls.rs", "crates/connectors", "crates/tls/src"]
+
+[[operation]]
 id = "database-password-mechanisms"
-outcome = "refused"
-owner = "Nervix database connectors"
-reason = "A database client has to decline an unsupported mechanism before it sends a credential or proof."
-scope = "Driver-owned PostgreSQL, MySQL, MariaDB and MongoDB authentication mechanisms that do not use an approved service."
+outcome = "customer-managed"
+owner = "Customer database deployment"
+reason = "The selected driver and database perform the configured password exchange, which can invoke cryptography outside AWS-LC."
+scope = "Driver-owned PostgreSQL, MySQL, MariaDB and MongoDB password authentication."
 sources = [
   "crates/connectors/postgres",
   "crates/connectors/mysql",
@@ -176,10 +182,10 @@ sources = [
 
 [[operation]]
 id = "kafka-native-credentials"
-outcome = "refused"
-owner = "Nervix Kafka connector"
-reason = "The native driver owns SCRAM nonce generation and some token-fetch behavior; the Rust TLS configuration alone cannot qualify either."
-scope = "Native Kafka authentication with any unqualified nonce, hash, signature, token-fetch or credential-provider mode."
+outcome = "customer-managed"
+owner = "Customer Kafka deployment"
+reason = "The native driver supplies SCRAM nonces and performs credential and token operations according to the configured authentication method. The image review still traces librdkafka and its linked backend."
+scope = "Native Kafka authentication, including SCRAM nonces, hashes, signatures, token fetches and credential providers."
 sources = [
   "crates/connectors/kafka",
   "crates/models/src/connector/kafka.rs",
@@ -187,11 +193,11 @@ sources = [
 ]
 
 [[operation]]
-id = "nats-unqualified-signing"
-outcome = "refused"
-owner = "Nervix NATS connector"
-reason = "Using a signing function from the AWS-LC boundary does not by itself establish an approved service."
-scope = "NATS credentials-file and nkey signing through an unapproved module service."
+id = "nats-nonce-signing"
+outcome = "customer-managed"
+owner = "Customer NATS deployment"
+reason = "NKey and credentials-file logins sign a broker nonce with AWS-LC Ed25519. The image's module linkage alone provides no service approval for this use."
+scope = "NATS credentials-file and NKey authentication."
 sources = [
   "crates/connectors/nats/src/client/authentication.rs",
   "crates/crypto/src/ed25519.rs",
@@ -199,26 +205,26 @@ sources = [
 
 [[operation]]
 id = "rabbitmq-pkcs12"
-outcome = "refused"
-owner = "Nervix RabbitMQ connector"
-reason = "Reject an unsupported bundle before parsing or decrypting its private key."
-scope = "Driver-owned PKCS#12 client identity parsing through unqualified password derivation and decryption."
+outcome = "customer-managed"
+owner = "Customer RabbitMQ deployment"
+reason = "The driver's identity loader can derive a password key and decrypt a customer-provided bundle."
+scope = "Driver-owned PKCS#12 client identity parsing, password derivation and decryption."
 sources = ["crates/connectors/rabbitmq", "Cargo.lock"]
 
 [[operation]]
 id = "cloud-request-signing"
-outcome = "refused"
-owner = "Nervix cloud connectors"
-reason = "These SDK operations can run behind an approved TLS connection and still be unapproved."
-scope = "Unqualified AWS, Azure and Google credential-provider, request signing, and encrypted private-key modes."
+outcome = "customer-managed"
+owner = "Customer cloud deployment"
+reason = "The selected SDK, credentials and storage configuration determine which signing and private-key operations run, including when a catalog supplies storage credentials."
+scope = "AWS, Azure and Google SDK credential-provider modes, local request signing and encrypted private-key handling."
 sources = ["crates/connectors/sqs", "crates/connectors/iceberg", "Cargo.lock"]
 
 [[operation]]
 id = "iceberg-parquet-encryption"
-outcome = "refused"
-owner = "Nervix Iceberg connector"
-reason = "Checking data transport does not qualify the engine that encrypts an object."
-scope = "Driver-owned Parquet encryption and decryption using unqualified Rust or native backends."
+outcome = "customer-managed"
+owner = "Customer Iceberg deployment"
+reason = "The Iceberg and Parquet dependencies include encryption implementations. The emitter's existing file-format rules apply to every build."
+scope = "Encryption and decryption in the installed Iceberg and Parquet dependencies, and storage encryption settings selected for the connector."
 sources = ["crates/connectors/iceberg", "Cargo.lock"]
 
 [[operation]]
@@ -293,15 +299,15 @@ id = "connector-non-security-hashes"
 outcome = "non-security"
 owner = "Nervix connector checksum classification register"
 reason = "The checksum names local state or checks accidental damage; authentication or authorization uses a separate service."
-scope = "WebSocket handshake accept keys, SQL migration checksums and advisory-lock names, SSO cache file names and transport content checks."
+scope = "Source and build review of WebSocket handshake accept keys, SQL migration checksums and advisory-lock names, SSO cache file names and transport content checks."
 sources = ["docs/src/cryptography.md", "crates/connectors", "Cargo.lock"]
 
 [[operation]]
-id = "unused-native-curl-cryptography"
-outcome = "unreachable"
-owner = "Nervix Kafka token transport"
-reason = "These facilities are present in the native library but are outside the fixed token client mode. The actual options and runtime library loads have to show that they stay unreachable."
-scope = "Native libcurl HTTP Digest authentication and SigV4 support in the Kafka OAUTHBEARER token fetch."
+id = "kafka-native-curl-cryptography"
+outcome = "customer-managed"
+owner = "Customer Kafka deployment"
+reason = "Libcurl includes these implementations. The Kafka token client does not request these modes. The image review still accounts for the shipped native library and its backend."
+scope = "Native libcurl HTTP Digest authentication and SigV4 code present in the library used by Kafka OAUTHBEARER token fetches."
 sources = ["crates/connectors/kafka", "Cargo.lock"]
 
 [[operation]]
