@@ -19,6 +19,7 @@ use bytes::Bytes;
 use futures_util::StreamExt as _;
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_client_wire::EmitterOpenRefusal;
+use nervix_execution::{AdmissionError, MemoryClass, Reservation};
 use nervix_interconnect::{
     ChargedItem, DuplexItems, DuplexResponses, HandlerRegistrationError, InterconnectDuplexRequest,
     PoolClass, RequestSubquota, StreamHandlerError, Transport,
@@ -163,6 +164,16 @@ pub(in crate::application) struct OpenedConsumerRoute {
     pub(in crate::application) deliveries: mpsc::UnboundedReceiver<ConsumerDelivery>,
 }
 
+/// Why [`ClientConsumerRouter::open`] attached no consumer.
+pub(in crate::application) enum ConsumerOpenFailure {
+    /// The consumer was refused, for the reason its client receives.
+    Refused(EmitterOpenRefusal),
+    /// The session that asked ended while the open waited for room for the consumer's window in
+    /// this node's bulk pool. The open was put down at that point of rest, holding nothing, and no
+    /// one is left to answer it.
+    SessionEnded,
+}
+
 pub(in crate::application) enum ConsumerResponder {
     Local(ClientEmitterResponder),
     Forwarded(ForwardedResponder),
@@ -240,6 +251,10 @@ impl ClientConsumerRouter {
         )
     }
 
+    /// Attaches a consumer to `emitter` on `owner`, the node that executes it. A consumer this node
+    /// serves for another one first holds its window in this node's bulk pool, waiting for room;
+    /// `session_ended` resolves once the session that asked has ended, which withdraws the open
+    /// from that wait.
     pub(in crate::application) async fn open(
         &self,
         owner: &ClusterNodeName,
@@ -247,7 +262,8 @@ impl ClientConsumerRouter {
         emitter: EmitterName,
         expected_fields: Vec<SchemaField>,
         limits: ClientConsumerLimits,
-    ) -> Result<OpenedConsumerRoute, EmitterOpenRefusal> {
+        session_ended: impl Future<Output = ()>,
+    ) -> Result<OpenedConsumerRoute, ConsumerOpenFailure> {
         if *owner == self.local_node {
             let (description, consumer) = self
                 .runtime
@@ -260,7 +276,7 @@ impl ClientConsumerRouter {
                     false,
                 )
                 .await
-                .map_err(refusal_for)?;
+                .map_err(|refusal| ConsumerOpenFailure::Refused(refusal_for(refusal)))?;
             let (responder, mut local) = consumer.split();
             let (deliveries, received) = mpsc::unbounded_channel();
             nervix_primitives::task::spawn(async move {
@@ -298,7 +314,44 @@ impl ClientConsumerRouter {
             .get();
         let Some(largest_chunk) = ConsumerEvent::largest_chunk_within(committed_bound) else {
             debug!(%owner, "this node's relay batch bound cannot carry a delivery chunk");
-            return Err(EmitterOpenRefusal::NodeCapacityExhausted);
+            return Err(ConsumerOpenFailure::Refused(
+                EmitterOpenRefusal::NodeCapacityExhausted,
+            ));
+        };
+        // Taken before the stream opens, while this open holds nothing else, and waiting for room
+        // rather than refusing the consumer. The wait is a point of rest: when the session that
+        // asked ends, the open is put down there, leaves the pool's line and holds nothing, so the
+        // session's end waits for no consumer to close.
+        let reserving = self
+            .runtime
+            .executor()
+            .reserve(MemoryClass::Bulk, limits.bytes.get());
+        let reserved = nervix_primitives::select! {
+            biased;
+            () = session_ended => {
+                debug!(
+                    %owner,
+                    "the session ended while its forwarded consumer's open waited for room in this \
+                     node's bulk pool"
+                );
+                return Err(ConsumerOpenFailure::SessionEnded);
+            }
+            reserved = reserving => reserved,
+        };
+        let window = match reserved {
+            Ok(window) => window,
+            Err(error) => {
+                debug!(
+                    %owner,
+                    error = %format_args!("{error:#}"),
+                    "a forwarded consumer's window could not be held in this node's bulk pool"
+                );
+                let refusal = match error.current_context() {
+                    AdmissionError::ExceedsBudget { .. } => EmitterOpenRefusal::InvalidLimits,
+                    _ => EmitterOpenRefusal::EndpointUnavailable,
+                };
+                return Err(ConsumerOpenFailure::Refused(refusal));
+            }
         };
         let opening = OpenConsumerStream {
             serving_node: self.local_node.clone(),
@@ -329,11 +382,15 @@ impl ClientConsumerRouter {
                     error = %format_args!("{error:#}"),
                     "a forwarded consumer stream did not open"
                 );
-                return Err(EmitterOpenRefusal::EndpointUnavailable);
+                return Err(ConsumerOpenFailure::Refused(
+                    EmitterOpenRefusal::EndpointUnavailable,
+                ));
             }
             Err(_) => {
                 debug!(%owner, "opening a forwarded consumer stream outlived its deadline");
-                return Err(EmitterOpenRefusal::EndpointUnavailable);
+                return Err(ConsumerOpenFailure::Refused(
+                    EmitterOpenRefusal::EndpointUnavailable,
+                ));
             }
         };
         let (sender, mut receiver) = stream;
@@ -347,7 +404,9 @@ impl ClientConsumerRouter {
             Ok(Ok(Some(first))) => first,
             Ok(Ok(None)) => {
                 debug!(%owner, "a forwarded consumer stream ended before its open was answered");
-                return Err(EmitterOpenRefusal::EndpointUnavailable);
+                return Err(ConsumerOpenFailure::Refused(
+                    EmitterOpenRefusal::EndpointUnavailable,
+                ));
             }
             Ok(Err(error)) => {
                 debug!(
@@ -355,11 +414,15 @@ impl ClientConsumerRouter {
                     error = %format_args!("{error:#}"),
                     "a forwarded consumer stream failed before its open was answered"
                 );
-                return Err(EmitterOpenRefusal::EndpointUnavailable);
+                return Err(ConsumerOpenFailure::Refused(
+                    EmitterOpenRefusal::EndpointUnavailable,
+                ));
             }
             Err(_) => {
                 debug!(%owner, "a forwarded consumer open outlived its deadline");
-                return Err(EmitterOpenRefusal::EndpointUnavailable);
+                return Err(ConsumerOpenFailure::Refused(
+                    EmitterOpenRefusal::EndpointUnavailable,
+                ));
             }
         };
         let (description, peer_heartbeat) = match first {
@@ -374,9 +437,13 @@ impl ClientConsumerRouter {
                     elapsed = ?started.elapsed(),
                     "the executing node refused a forwarded consumer"
                 );
-                return Err(refusal_for(refusal));
+                return Err(ConsumerOpenFailure::Refused(refusal_for(refusal)));
             }
-            _ => return Err(EmitterOpenRefusal::EndpointUnavailable),
+            _ => {
+                return Err(ConsumerOpenFailure::Refused(
+                    EmitterOpenRefusal::EndpointUnavailable,
+                ));
+            }
         };
         debug!(
             %owner,
@@ -402,6 +469,7 @@ impl ClientConsumerRouter {
             inner: Arc::new(ForwardedInner {
                 commands,
                 closed: AtomicBool::new(false),
+                _window: window,
             }),
         });
         Ok(OpenedConsumerRoute {
@@ -416,7 +484,7 @@ fn refusal_for(refusal: ClientEmitterRefusal) -> EmitterOpenRefusal {
     match refusal {
         ClientEmitterRefusal::SchemaMismatch => EmitterOpenRefusal::SchemaMismatch,
         ClientEmitterRefusal::InvalidWindow => EmitterOpenRefusal::InvalidLimits,
-        ClientEmitterRefusal::NodeBudgetFull => EmitterOpenRefusal::NodeCapacityExhausted,
+        ClientEmitterRefusal::RelayBoundTooSmall => EmitterOpenRefusal::NodeCapacityExhausted,
         _ => EmitterOpenRefusal::EndpointUnavailable,
     }
 }
@@ -437,6 +505,11 @@ pub(in crate::application) struct ForwardedResponder {
 struct ForwardedInner {
     commands: mpsc::UnboundedSender<ForwardedCommand>,
     closed: AtomicBool,
+    /// The consumer's window, held in this node's bulk pool for as long as the consumer is open.
+    /// Every delivery this node relays for it is counted against the window, so relaying never
+    /// waits for memory: a relay that waited could deadlock two nodes whose consumers read through
+    /// each other, each pool full of deliveries waiting for the other node to relay them.
+    _window: Reservation,
 }
 
 impl Drop for ForwardedInner {
@@ -499,31 +572,27 @@ async fn serve_owner(
              carry a delivery chunk"
         );
         answers
-            .send(ConsumerEvent::Refused(ClientEmitterRefusal::NodeBudgetFull))
+            .send(ConsumerEvent::Refused(
+                ClientEmitterRefusal::RelayBoundTooSmall,
+            ))
             .await
             .means_peer_left("consumer stream opener");
         return;
     };
     let largest_chunk = request.largest_chunk.min(largest_sent);
-    let opened = async {
-        let grant = runtime
-            .client_emitter_budget()
-            .try_grant(request.limits.bytes)
-            .ok_or(ClientEmitterRefusal::NodeBudgetFull)?;
-        let (description, consumer) = runtime
-            .open_client_consumer(
-                &request.domain,
-                &request.emitter,
-                &request.expected_fields,
-                request.limits.batches.get(),
-                request.limits.bytes,
-                true,
-            )
-            .await?;
-        Ok::<_, ClientEmitterRefusal>((description, consumer, grant))
-    }
-    .await;
-    let (description, consumer, _grant) = match opened {
+    // The window reserves nothing here: each delivery is charged to this node's bulk pool when the
+    // emitter prepares it, until the application settles it.
+    let opened = runtime
+        .open_client_consumer(
+            &request.domain,
+            &request.emitter,
+            &request.expected_fields,
+            request.limits.batches.get(),
+            request.limits.bytes,
+            true,
+        )
+        .await;
+    let (description, consumer) = match opened {
         Ok(opened) => opened,
         Err(refusal) => {
             debug!(

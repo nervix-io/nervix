@@ -120,8 +120,8 @@ and `spec.resources.memoryRequest`, `250m` and `512Mi` by default, and the memor
 `spec.resources.memoryLimit`, `3Gi` by default. It sets no CPU limit. A node sizes itself from the
 limits of its container, as [Sizing A Node](sizing.md#the-two-inputs) describes:
 
-- Its memory limit is `memoryLimit`. Every memory budget, its client credit and its
-  memory-pressure watermarks derive from it; the memory request, which Kubernetes schedules the
+- Its memory limit is `memoryLimit`. Every memory budget and its memory-pressure watermarks
+  derive from it; the memory request, which Kubernetes schedules the
   pod by, does not change them.
 - Its CPU count is every CPU the pod may run on, normally all of the Kubernetes node's CPUs, because
   a request sets no CPU quota. A CPU limit, from a LimitRange for example, becomes the node's CPU

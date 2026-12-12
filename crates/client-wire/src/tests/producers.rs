@@ -19,14 +19,15 @@ use super::{
         decode_error, decode_event, finish_raw, finish_reply, limits, name, non_zero, raw_client,
         raw_server, request, round_trip_client, round_trip_reply,
     },
-    samples::{producer, producer_description, producer_fields},
+    samples::{credit, producer, producer_description, producer_fields},
 };
 use crate::{
     ClientMessage, ClientRequest, CloseIngestorDisposition, CloseIngestorOutcome,
     CloseIngestorRequest, OpenIngestorDisposition, OpenIngestorOutcome, OpenIngestorRequest,
-    ProducerAdmissionChanged, ProducerEnded, ProducerId, ProducerOpened, Reply, ReplyBody,
-    ServerEvent, ServerFrame, ServerMessage, SubmissionOutcome, SubmitBatchRequest, VerifiedFrame,
-    WireDecodeError, WireEncodeError, producer::all_submission_refusals, wire,
+    ProducerAdmissionChanged, ProducerCreditDisposition, ProducerCreditId, ProducerCreditOutcome,
+    ProducerCreditRefusal, ProducerCreditRequest, ProducerEnded, ProducerId, ProducerOpened, Reply,
+    ReplyBody, ServerEvent, ServerFrame, ServerMessage, SubmissionOutcome, SubmitBatchRequest,
+    VerifiedFrame, WireDecodeError, WireEncodeError, producer::all_submission_refusals, wire,
 };
 
 fn reply(body: ReplyBody) -> Reply {
@@ -135,6 +136,81 @@ fn every_close_disposition_round_trips() {
 }
 
 #[test]
+fn a_credit_request_and_every_credit_disposition_round_trip() {
+    let asked = ClientMessage {
+        request_id: request(23),
+        request: ClientRequest::ProducerCredit(ProducerCreditRequest {
+            producer: producer(),
+            bytes: non_zero(4096),
+        }),
+        progress: None,
+    };
+    assert_eq!(round_trip_client(&asked), asked);
+    for (disposition, message) in [
+        (ProducerCreditDisposition::Granted, ""),
+        (
+            ProducerCreditDisposition::NotGranted(ProducerCreditRefusal::ProducerEnded),
+            "producer 19 takes no more batches",
+        ),
+        (
+            ProducerCreditDisposition::NotGranted(ProducerCreditRefusal::BatchTooLarge),
+            "a batch of producer 19 carries at most 4096 bytes",
+        ),
+    ] {
+        let original = reply(ReplyBody::ProducerCredit(ProducerCreditOutcome {
+            disposition,
+            message: message.to_string(),
+        }));
+        assert_eq!(round_trip_reply(&original), original);
+    }
+}
+
+#[test]
+fn a_credit_request_for_no_bytes_and_a_batch_naming_no_credit_are_refused() {
+    let mut builder = FlatBufferBuilder::new();
+    let asked = wire::ProducerCreditRequest::create(
+        &mut builder,
+        &wire::ProducerCreditRequestArgs {
+            producer: 3,
+            bytes: 0,
+        },
+    );
+    let frame = raw_client(client_frame(
+        builder,
+        wire::ClientRequest::ProducerCreditRequest,
+        asked.as_union_value(),
+    ));
+    assert_eq!(
+        decode_error(ClientMessage::decode(&frame)),
+        WireDecodeError::ZeroValue {
+            field: "ProducerCreditRequest.bytes",
+        }
+    );
+
+    let mut builder = FlatBufferBuilder::new();
+    let batch = builder.create_vector::<u8>(b"ARROW-IPC-BODY");
+    let submit = wire::SubmitBatchRequest::create(
+        &mut builder,
+        &wire::SubmitBatchRequestArgs {
+            producer: 3,
+            credit: 0,
+            batch: Some(batch),
+        },
+    );
+    let frame = raw_client(client_frame(
+        builder,
+        wire::ClientRequest::SubmitBatchRequest,
+        submit.as_union_value(),
+    ));
+    assert_eq!(
+        decode_error(ClientMessage::decode(&frame)),
+        WireDecodeError::ZeroValue {
+            field: "SubmitBatchRequest.credit",
+        }
+    );
+}
+
+#[test]
 fn producer_events_round_trip_and_name_no_request() {
     for admission in ClientProducerAdmission::iter() {
         let changed = ProducerAdmissionChanged {
@@ -177,6 +253,7 @@ fn a_submitted_batch_is_read_as_a_window_onto_its_frame() {
         request_id: request(20),
         request: ClientRequest::SubmitBatch(SubmitBatchRequest {
             producer: producer(),
+            credit: credit(),
             batch: batch.clone(),
         }),
         progress: None,
@@ -207,6 +284,7 @@ fn the_largest_submitted_batch_fits_a_frame_and_one_byte_more_does_not() {
         request_id: request(u64::MAX),
         request: ClientRequest::SubmitBatch(SubmitBatchRequest {
             producer: ProducerId::opened_by(request(u64::MAX)),
+            credit: ProducerCreditId::requested_by(request(u64::MAX)),
             batch: Bytes::from(vec![0x5A; bytes]),
         }),
         progress: None,
@@ -230,6 +308,7 @@ fn empty_batches_and_empty_expected_schemas_are_refused_both_ways() {
         request_id: request(1),
         request: ClientRequest::SubmitBatch(SubmitBatchRequest {
             producer: producer(),
+            credit: credit(),
             batch: Bytes::new(),
         }),
         progress: None,
@@ -272,6 +351,7 @@ fn empty_batches_and_empty_expected_schemas_are_refused_both_ways() {
         &mut builder,
         &wire::SubmitBatchRequestArgs {
             producer: 3,
+            credit: 4,
             batch: Some(batch),
         },
     );
