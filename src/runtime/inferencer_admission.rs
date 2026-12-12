@@ -457,26 +457,31 @@ impl<'a> InferencerAdmission<'a> {
                 return;
             }
         };
-        self.branch
-            .runtime
-            .handle_structured_message_error(MessageErrorHandling {
-                routing: self.branch.routing_snapshot.as_deref(),
-                domain: &self.branch.domain,
-                node_kind: ModelKind::Inferencer,
-                node: self.processor,
-                arms: Some(ErrorArmsSite::Node),
-                message: RelayMessage {
-                    key: batch.key.clone(),
-                    record,
-                    acks,
-                },
-                error,
-                partial_output: None,
-                materialized_state: self.materialized_values.clone(),
-                ingest_metadata: None,
-                execution_now: self.execution_now,
-            })
-            .await;
+        let handling = MessageErrorHandling {
+            routing: self.branch.routing_snapshot.as_deref(),
+            domain: &self.branch.domain,
+            node_kind: ModelKind::Inferencer,
+            node: self.processor,
+            arms: Some(ErrorArmsSite::Node),
+            message: RelayMessage {
+                key: batch.key.clone(),
+                record,
+                acks,
+            },
+            error,
+            partial_output: None,
+            materialized_state: self.materialized_values.clone(),
+            ingest_metadata: None,
+            execution_now: self.execution_now,
+        };
+        // Keep the rule interpreter's future out of the batch's stack frame. The
+        // allocation happens only when an input fails.
+        Box::pin(
+            self.branch
+                .runtime
+                .handle_structured_message_error(handling),
+        )
+        .await;
     }
 
     /// Give each input affected by one batch failure its own error and settlement.
