@@ -715,12 +715,10 @@ impl NodeTotal {
             admission,
             waiter,
         };
-        let granted = place.granted();
-        let above = match waits {
-            Some(waits) => waits.report(granted).await,
-            None => granted.await,
-        };
-        Ok(above)
+        // Only a request that waits builds its wait, and on the heap: every reservation of the
+        // node's total is a future of this function, so a wait kept inline would grow each of them,
+        // and every future that awaits one, by its size.
+        Ok(Box::pin(place.waited(waits)).await)
     }
 
     /// Give back a reservation of `bytes` of `kind`, whose part above Data is `above`, and serve
@@ -765,6 +763,15 @@ struct Place<'a> {
 }
 
 impl Place<'_> {
+    /// Wait for the grant, telling `waits`, when the request has one, for as long as it lasts.
+    async fn waited(self, waits: Option<&CapacityWaits>) -> DataAbove {
+        let granted = self.granted();
+        match waits {
+            Some(waits) => waits.report(granted).await,
+            None => granted.await,
+        }
+    }
+
     /// Wait until the admission grants the request, and take the grant.
     async fn granted(self) -> DataAbove {
         loop {
