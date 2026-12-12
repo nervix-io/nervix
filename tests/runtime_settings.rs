@@ -5,10 +5,11 @@
 //! - **Depends on.** The public endpoint publisher and scenario-owned cluster.
 //! - **Must not know.** Runtime state handles, snapshot encoding or private materialization APIs.
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use cucumber::when;
 use meticulous::{OptionExt as _, ResultExt as _};
+use nervix_primitives::time::Instant;
 
 use crate::{ScenarioWorld, expand_placeholders};
 
