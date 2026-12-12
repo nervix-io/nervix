@@ -55,6 +55,42 @@ timeout_seconds = 45
 witnesses = 1
 
 [[proof]]
+assumptions = "three distinct replica identities; the map contract gives each identity its own optional revision slot"
+bound = "zero to four reports for arbitrary identities and full-width u64 revisions, checked after each report"
+harness = "progress::kani_proofs::a_report_preserves_the_per_replica_maxima"
+id = "replica-progress-report"
+invariant = "record reports a change exactly when the maximum rises or first appears, and held observes each exact maximum"
+package = "nervix-checkpoint-replication"
+solver = "cadical"
+source = "crates/checkpoint-replication/src/progress/kani_proofs.rs"
+timeout_seconds = 45
+witnesses = 5
+
+[[proof]]
+assumptions = "three distinct replica identities; the map has one optional revision per identity, and the selected set yields each member once"
+bound = "every membership subset and arbitrary u64 requested revision, for every set of optional u64 maxima reachable in up to four reports"
+harness = "progress::kani_proofs::holding_counts_each_selected_replica_with_the_requested_revision"
+id = "replica-progress-holding"
+invariant = "holding counts each selected replica with a report at or above the requested revision exactly once"
+package = "nervix-checkpoint-replication"
+solver = "cadical"
+source = "crates/checkpoint-replication/src/progress/kani_proofs.rs"
+timeout_seconds = 45
+witnesses = 5
+
+[[proof]]
+assumptions = "three distinct replica identities; the map has one optional revision per identity, the selected set yields each member once, and insertion marks result membership"
+bound = "every membership subset and arbitrary u64 requested revision, for every set of optional u64 maxima reachable in up to four reports"
+harness = "progress::kani_proofs::awaiting_is_exactly_the_selected_replicas_without_the_revision"
+id = "replica-progress-awaiting"
+invariant = "holds tests the reported maximum, and awaiting contains exactly the selected replicas that lack the requested revision"
+package = "nervix-checkpoint-replication"
+solver = "cadical"
+source = "crates/checkpoint-replication/src/progress/kani_proofs.rs"
+timeout_seconds = 45
+witnesses = 4
+
+[[proof]]
 assumptions = "live relay, readers present, no queued writers, nonzero weight equal to the remaining room"
 bound = "all positive u64 limits and all used counts below the limit"
 harness = "budget::kani_proofs::a_live_relay_grants_every_exact_fit"
