@@ -3,7 +3,8 @@
 //! Layer: engines and infrastructure.
 //! - **Owns.** The request bytes and their charge during transport, wire encoding and compression,
 //!   reading the collector's answer within the Export response bound, and its classification.
-//! - **Depends on.** The prepared export, the connector's memory handle, reqwest and tonic.
+//! - **Depends on.** The prepared export, the connector's memory handle, the contract's bounded
+//!   body, reqwest and tonic.
 //! - **Must not know.** How rows become exports, when to retry them, or graph state.
 
 #![cfg_attr(
@@ -15,9 +16,10 @@ use std::io::Write;
 
 use error_stack::Report;
 use flate2::{Compression as GzipLevel, write::GzEncoder};
-use meticulous::{OptionExt as _, ResultExt as _};
+use meticulous::ResultExt as _;
 use nervix_connector::{
-    BackoffHint, BackoffHintSource, EmitterWriteError, EmitterWriteResult, HeldBytes, HeldLine,
+    BackoffHint, BackoffHintSource, BodyChunk, BoundedBody, EmitterWriteError, EmitterWriteResult,
+    HeldBytes, HeldLine,
 };
 use nervix_models::OTEL_EXPORT_RESPONSE_BYTES;
 use otel_prost::bytes::{BufMut as _, Bytes};
@@ -56,72 +58,6 @@ pub(super) enum HttpAnswerError {
     /// The connection failed, or the body could not be decompressed, before the body ended.
     #[error("the OTLP/HTTP Export response could not be read")]
     Read,
-}
-
-/// The body of an OTLP/HTTP Export answer with a success status, which the emitter holds only
-/// until it decodes it.
-pub(super) struct HttpAnswer {
-    body: Vec<u8>,
-    /// What the body holds, on the emitter's held-memory line.
-    held: Option<HeldBytes>,
-}
-
-impl HttpAnswer {
-    /// An answer that holds nothing yet, counted on `line` as it grows.
-    pub(super) fn empty(line: Option<&HeldLine>) -> Self {
-        Self {
-            body: Vec::new(),
-            held: line.map(|line| line.hold(0)),
-        }
-    }
-
-    pub(super) fn body(&self) -> &[u8] {
-        &self.body
-    }
-
-    /// Appends `chunk`, when the body stays within `limit` bytes with it.
-    ///
-    /// The body's allocation never grows past `limit` either: it doubles as chunks arrive, as a
-    /// vector does, but stops at `limit`, so what the answer holds never passes the bound however
-    /// its chunks arrive.
-    pub(super) fn take(
-        &mut self,
-        chunk: &[u8],
-        limit: u64,
-    ) -> error_stack::Result<(), HttpAnswerError> {
-        let read = u64::try_from(self.body.len())
-            .assured("a length held in memory fits u64 on every supported target");
-        let remaining = limit
-            .checked_sub(read)
-            .verified("every chunk taken so far kept the body within the limit");
-        let chunk_bytes = u64::try_from(chunk.len())
-            .assured("a length held in memory fits u64 on every supported target");
-        if chunk_bytes > remaining {
-            return Err(Report::new(HttpAnswerError::Oversized { limit }));
-        }
-        let needed = self
-            .body
-            .len()
-            .checked_add(chunk.len())
-            .verified("the body and the chunk together stay within the limit checked above");
-        if needed > self.body.capacity() {
-            let ceiling =
-                usize::try_from(limit).assured("the 4 MiB Export response bound fits usize");
-            let doubled = self.body.capacity().checked_mul(2).verified(
-                "the body's capacity never passes the 4 MiB bound, so twice it fits usize",
-            );
-            let grown = doubled.max(needed).min(ceiling);
-            let additional = grown
-                .checked_sub(self.body.len())
-                .verified("the grown capacity holds at least the body and the chunk");
-            self.body.reserve_exact(additional);
-        }
-        self.body.extend_from_slice(chunk);
-        if let Some(held) = self.held.as_mut() {
-            held.resize(u64::try_from(self.body.capacity()).assured("a body allocation fits u64"));
-        }
-        Ok(())
-    }
 }
 
 /// Shared transport views keep the original request allocation and its charge alive together.
@@ -312,7 +248,7 @@ impl OtelTransport {
             Ok(answer) => answer,
             Err(error) => return Self::unread_http_answer(error),
         };
-        match service.decode_response(answer.body()) {
+        match service.decode_response(answer.bytes()) {
             Ok(partial) => OtelTransportOutcome::Accepted(partial),
             Err(error) => OtelTransportOutcome::Failed(publish_failure(format!(
                 "failed to decode OTEL HTTP protobuf response: {error}"
@@ -326,19 +262,20 @@ impl OtelTransport {
     ///
     /// An answer that declares a longer body fails before any of it is read. One that declares
     /// none, or whose body grows once decompressed, fails at the first chunk that takes it past
-    /// the bound, so the emitter never holds more of an answer than the bound. The OTLP
-    /// specification requires both. The client's `timeout_ms` still bounds the whole read.
+    /// the bound, so the emitter never holds more of an answer than the bound, and the body's
+    /// allocation never passes the bound either. The OTLP specification requires both refusals.
+    /// The client's `timeout_ms` still bounds the whole read.
     async fn http_answer(
         mut response: HttpResponse,
         buffer_memory: Option<&HeldLine>,
-    ) -> error_stack::Result<HttpAnswer, HttpAnswerError> {
+    ) -> error_stack::Result<BoundedBody, HttpAnswerError> {
         let limit = OTEL_EXPORT_RESPONSE_BYTES;
         if let Some(declared) = response.content_length()
             && declared > limit
         {
             return Err(Report::new(HttpAnswerError::Oversized { limit }));
         }
-        let mut answer = HttpAnswer::empty(buffer_memory);
+        let mut answer = BoundedBody::empty(limit, buffer_memory);
         loop {
             nervix_primitives::task::consume_budget().await;
             let chunk = match response.chunk().await {
@@ -350,7 +287,12 @@ impl OtelTransport {
                     );
                 }
             };
-            answer.take(&chunk, limit)?;
+            match answer.take(&chunk) {
+                BodyChunk::Taken => {}
+                BodyChunk::PastBound => {
+                    return Err(Report::new(HttpAnswerError::Oversized { limit }));
+                }
+            }
         }
     }
 

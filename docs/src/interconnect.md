@@ -93,19 +93,18 @@ mutually authenticated TLS 1.3 and HTTP/2. The listener is independent of Raft l
 placement, so every live node can receive every class of interconnect operation. TLS provides
 confidentiality and integrity as well as peer authentication.
 
-The provider comes from `nervix-crypto`, independently of the outward TLS process default. Its
-fixed set is TLS 1.3 AES-256-GCM/SHA-384 and AES-128-GCM/SHA-256, with P-256, P-384 and
-X25519MLKEM768 key exchange, in the pinned AWS-LC provider's relative preference order. Each
-client/server bundle checks this membership at construction; a policy failure retains its typed
-cause beneath the TLS configuration error. A peer offering only ChaCha20 or standalone X25519
-fails the rustls handshake. [Cryptography](cryptography.md#interconnect-tls) owns the algorithm
-classification, explains why the set is a fixed contract rather than a setting, and distinguishes
-this preparation from a validated FIPS build.
+The provider comes from `nervix-crypto`, independently of the outward TLS process default. Both
+builds use TLS 1.3 with AES-256-GCM/SHA-384 and AES-128-GCM/SHA-256. The ordinary build offers
+P-256, P-384 and X25519MLKEM768 in the pinned provider's order. A FIPS build requires the
+X25519MLKEM768 hybrid exchange and requires ML-DSA-65 for the certificates and the signatures
+both peers make during the handshake. Each client/server bundle checks its policy at construction
+and retains the typed cause of any refusal. A peer offering only ChaCha20 or standalone X25519
+fails the TLS handshake in either build.
 
-This TLS restriction permits a rolling restart with the preceding full AWS-LC algorithm set:
-both sides offer AES-GCM and P-256. The independent interconnect wire fingerprint and cluster join
-requirements still apply. Outward session and connector TLS follow the committed [outward
-policy](cryptography.md#outward-tls-policy) instead, which never reaches the interconnect.
+The fixed policy applies before a node joins and the cluster can supply settings. Outward
+session and connector TLS follow the committed [outward policy](cryptography.md#outward-tls-policy).
+[Cryptography](cryptography.md#interconnect-tls) owns the algorithm classification. See [FIPS
+interconnect credentials](#fips-interconnect-credentials) for preparing an existing cluster.
 
 Cluster discovery supplies the current node identity, incarnation, and advertised endpoint for each
 peer. A bootstrap seed, configured or recovered, is the exception: the initiating node knows the
@@ -481,6 +480,32 @@ state preparation, and activation waits, leaving a window for later units and th
 drain. For a release it is the bound
 [Releasing The Drain Cordon](./shutdown.md#releasing-the-drain-cordon) states.
 [Topology Cases](./shutdown.md#topology-cases) owns when a node sends it.
+
+### FIPS Interconnect Credentials
+
+Use ML-DSA-65 for the trust anchor, every intermediate, and each node's key and certificate
+signature. Issue one leaf per node with the cluster and node identity URI and the endpoint DNS or
+IP name that node already uses. Give each leaf the TLS server and client purposes. Provision the
+trusted CA certificates in `--interconnect-tls-ca`, the leaf followed by its intermediates in
+`--interconnect-tls-cert`, and the matching PKCS #8 PEM key in `--interconnect-tls-key`.
+
+Prepare the new bundles before moving the cluster. For each node, record the public certificate
+fingerprints, issuer, validity dates and subject alternative names. Use a verifier with ML-DSA-65
+support, such as OpenSSL 3.5, to validate the chain for both `sslserver` and `sslclient`. Use
+`-verify_hostname` or `-verify_ip` with the advertised endpoint. Check the algorithm on every
+certificate, including the trust anchor, and verify that each leaf matches the corresponding key.
+Retain the audit record with the deployment and keep the private keys in their protected files.
+
+When the existing cluster uses a classical trust anchor, prepare a coordinated stop and restart.
+Every node must start with the same new trust anchors and its own new certificate and key. Keep
+the node names, cluster name and database directories. During a CA change, a node that starts
+using a different trust set from its peers will have its new connections refused. After the
+restart, check voters and connectivity from the cluster status before returning it to service.
+
+For a renewal under the same CA, stage the certificate and key together and let the existing
+[credential watcher](#connection-and-credential-lifecycle) load them. If a candidate fails
+validation, the watcher keeps the active bundle and reports the failure. Plan a trust-anchor
+change across all nodes, including any that are offline when the other nodes change.
 
 ## The Join Contract
 
