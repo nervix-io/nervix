@@ -2721,18 +2721,15 @@ impl Runtime {
         // The owner of one partition keeps its partition's share of the parametrizer's total.
         let branch_capacity = match retention {
             None => None,
-            Some(policy) => match services
-                .partitioning
-                .branch_share(policy.max_branches, unit)
-            {
-                Some(share) => Some(share),
-                None => {
-                    return Err(Report::new(ExecutionBuildError::RelayUnitNotScheduled {
-                        relay: relay.clone(),
-                        unit,
-                    }));
-                }
-            },
+            Some(policy) => {
+                let share = services
+                    .partitioning
+                    .branch_share(policy.max_branches, unit);
+                Some(share.ok_or_else(|| {
+                    let relay = relay.clone();
+                    Report::new(ExecutionBuildError::RelayUnitNotScheduled { relay, unit })
+                })?)
+            }
         };
         let expiration_scan_interval = self.inner.branch_expiration_scan_interval;
         // Claiming before the task starts makes this owner the presence's only publisher from here
