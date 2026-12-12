@@ -42492,7 +42492,7 @@ fn run_scenario_process(helper_scope: Option<OsString>) {
 /// The environment variable naming the directory a diagnostic scenario binary records its deadlock
 /// evidence in, the same one a diagnostic server reads.
 #[cfg(feature = "deloxide")]
-const DEADLOCK_EVIDENCE_ENV: &str = "NERVIX_DEADLOCK_EVIDENCE";
+const DEADLOCK_EVIDENCE_ENV: &str = "NERVIX_DEADLOCK_EVIDENCE_DIRECTORY";
 
 /// Start this process's deadlock diagnostics, or end the process: its tracked locks refuse to run
 /// without them.

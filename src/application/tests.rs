@@ -55,7 +55,7 @@ fn args_parse_shutdown_timeout() {
 
 #[test]
 fn args_parse_task_grace_period() {
-    let args = test_args(&["--task-grace-period", "4s"]);
+    let args = test_args(&["--shutdown-task-grace-period", "4s"]);
 
     assert_eq!(
         args.settings.shutdown.task_grace_period.0,
@@ -93,7 +93,7 @@ fn runtime_retry_keeps_its_cadence_when_raft_heartbeat_changes() {
 
 #[test]
 fn args_parse_temp_dir() {
-    let args = test_args(&["--temp-dir", "/tmp/nervix-temp"]);
+    let args = test_args(&["--node-temp-directory", "/tmp/nervix-temp"]);
     let app = Application::try_from(args).expect("args should parse");
     assert_eq!(app.identity.temp_dir, PathBuf::from("/tmp/nervix-temp"));
 }
@@ -354,7 +354,7 @@ const DURATION_OPTIONS: [&str; 11] = [
     "--transaction-idle-timeout",
     "--transaction-tombstone-retention",
     "--command-retry-validity",
-    "--state-snapshot-interval",
+    "--runtime-state-snapshot-interval",
     "--memory-pressure-check-interval",
     "--memory-pressure-resume-jitter",
     "--shutdown-timeout",
@@ -419,7 +419,7 @@ fn a_refused_command_line_value_names_its_reason_once() {
         format!("invalid trace sample ratio: {float_cause}")
     );
 
-    let refused = try_test_args(&["--otel-trace-sample-ratio", "often"])
+    let refused = try_test_args(&["--node-trace-export-sample-ratio", "often"])
         .expect_err("the value is not a number");
     assert_eq!(refused.kind(), clap::error::ErrorKind::ValueValidation);
     let rendered = refused.to_string();
@@ -491,11 +491,11 @@ fn server_args_reject_a_low_watermark_at_or_above_the_high_one() {
 #[test]
 fn server_args_parse_opentelemetry_options() {
     let args = test_args(&[
-        "--otel-otlp-endpoint",
+        "--node-trace-export-otlp-endpoint",
         "http://collector:4317",
-        "--otel-service-name",
+        "--node-trace-export-service-name",
         "nervix-test",
-        "--otel-trace-sample-ratio",
+        "--node-trace-export-sample-ratio",
         "0.5",
     ]);
     let app = Application::try_from(args).expect("args should parse");
@@ -528,7 +528,7 @@ fn server_args_do_not_require_opentelemetry_options() {
 #[cfg(not(feature = "shuttle"))]
 fn a_collector_endpoint_alone_provisions_trace_export() {
     let app = Application::try_from(test_args(&[
-        "--otel-otlp-endpoint",
+        "--node-trace-export-otlp-endpoint",
         "http://collector:4317",
     ]))
     .expect("args should parse");
@@ -549,7 +549,7 @@ fn a_collector_endpoint_alone_provisions_trace_export() {
 
 #[test]
 fn server_args_refuse_an_empty_trace_collector_endpoint() {
-    let refused = Application::try_from(test_args(&["--otel-otlp-endpoint", ""]))
+    let refused = Application::try_from(test_args(&["--node-trace-export-otlp-endpoint", ""]))
         .expect_err("an empty endpoint names no collector");
 
     assert!(matches!(
@@ -560,7 +560,7 @@ fn server_args_refuse_an_empty_trace_collector_endpoint() {
 
 #[test]
 fn server_args_reject_invalid_opentelemetry_sample_ratio() {
-    let result = try_test_args(&["--otel-trace-sample-ratio", "2.0"]);
+    let result = try_test_args(&["--node-trace-export-sample-ratio", "2.0"]);
 
     assert!(result.is_err());
 }

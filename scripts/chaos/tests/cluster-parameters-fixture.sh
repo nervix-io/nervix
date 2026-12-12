@@ -12,21 +12,21 @@ entity-gate-deadline 1m
 transaction-idle-timeout 15m
 transaction-tombstone-retention 15m
 command-retry-validity 15m
-state-snapshot-interval 30s
+runtime-state-snapshot-interval 30s
 transaction-max-statements 256
 transaction-max-source-bytes 1048576B
 transaction-max-open 1024
-command-execution-capacity 65536
-replica-count 0
+command-outcome-retention-capacity 65536
+runtime-state-replica-count 0
 resource-max-archive-bytes 4294967296B
 resource-max-extracted-bytes 17179869184B
 resource-max-file-count 1000000
-max-batch-messages 65536
+emitter-batch-max-messages 65536
 client-producer-session-bytes 33554432B
 client-consumer-session-bytes 33554432B
 udf-code-bytes 65536B
-http-header-bytes 32768B
-http-header-fields 128
+connector-http-request-max-header-bytes 32768B
+connector-http-request-max-header-fields 128
 client-batch-rows 65536
 VALUES
 )"

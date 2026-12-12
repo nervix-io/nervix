@@ -222,7 +222,7 @@ async fn committed_capabilities(world: &mut ScenarioWorld, reader: String, node:
                 .iter()
                 .any(|line| {
                     line.starts_with("  capabilities: committed ")
-                        && line.contains(" cpu-count=")
+                        && line.contains(" node-cpu-count=")
                         && line.contains(" memory-bytes=")
                         && line.contains(" relay-batch-bytes=")
                         && line.contains(" bulk-chunk-bytes=")
@@ -277,7 +277,7 @@ async fn configured_capabilities(
     let memory = memory
         .parse::<ubyte::ByteUnit>()
         .expect("valid memory quantity");
-    let expected = format!(" cpu-count={cpu_count} memory-bytes={}", memory.as_u64());
+    let expected = format!(" node-cpu-count={cpu_count} memory-bytes={}", memory.as_u64());
     world
         .wait_for_cluster_description(&reader, |description| {
             cluster_description_block(description, &node)

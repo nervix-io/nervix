@@ -309,9 +309,9 @@ Feature: HTTP client ingestion
       respond 200; body {"user_id":42}
       """
     And HTTP receiver "api" answers unscripted requests with "respond 204"
-    And node-1 starts with runtime-reconnect-max = 1s
-    And node-2 starts with runtime-reconnect-max = 1s
-    And node-3 starts with runtime-reconnect-max = 1s
+    And node-1 starts with connector-reconnect-max-delay = 1s
+    And node-2 starts with connector-reconnect-max-delay = 1s
+    And node-3 starts with connector-reconnect-max-delay = 1s
     And a <cluster_size> node nervix cluster is started
     When ingestor "polled" has its credentials refused by the test peer
     And these Plexus commands are executed on the leader node

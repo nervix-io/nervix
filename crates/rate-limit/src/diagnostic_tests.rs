@@ -21,7 +21,7 @@ use crate::{
 #[test]
 fn deloxide_keyed_transactions_expire_evict_refund_and_restore() {
     let directory =
-        std::env::var_os("NERVIX_DEADLOCK_EVIDENCE").map(nervix_deadlock::EvidenceDirectory::new);
+        std::env::var_os("NERVIX_DEADLOCK_EVIDENCE_DIRECTORY").map(nervix_deadlock::EvidenceDirectory::new);
     nervix_deadlock::DiagnosticRun::start(directory)
         .assured("this process installs its detector before constructing a tracked lock");
     let options = KeyedOptions::new(

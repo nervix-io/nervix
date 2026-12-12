@@ -226,8 +226,8 @@ it, whatever failed: connecting or subscribing, reading, confirming a message or
 or keeping a connection alive while the ingestor holds a payload back.
 
 - The cadence is the mode's declared `RETRY POLICY`. `MODE NO ACK` declares none, so an ingestor in
-  that mode follows its node's reconnect policy, `--runtime-reconnect-initial` (250 ms) and
-  `--runtime-reconnect-max` (30 s); see
+  that mode follows its node's reconnect policy, `--connector-reconnect-initial-delay` (250 ms) and
+  `--connector-reconnect-max-delay` (30 s); see
   [Node Settings](node-settings.md#data-plane-runtime-policy-and-capacity).
 - The first failure waits `BACKOFF`. Each further one waits longer, twice as long by default, until
   the wait reaches `MAX`; a node's `--connector-retry-multiplier` and
@@ -2751,8 +2751,8 @@ only receives records, so these failures describe its connection to Redis.
 
 `DESCRIBE INGESTOR` shows `misconfigured: <failure>` or `transient error: <failure>`. After a
 transient failure the ingestor waits the next wait of its [retry cadence](#retry-cadence). After a
-misconfigured one it starts at the node's `--runtime-reconnect-initial` and grows toward
-`--runtime-reconnect-max` until an operator repairs the setup. The user it logs in as needs permission for `SUBSCRIBE` or
+misconfigured one it starts at the node's `--connector-reconnect-initial-delay` and grows toward
+`--connector-reconnect-max-delay` until an operator repairs the setup. The user it logs in as needs permission for `SUBSCRIBE` or
 `PSUBSCRIBE` and its channel or pattern, for `PING`, and for `SELECT` when `addr` names a database
 other than 0.
 
@@ -3826,8 +3826,8 @@ the poll met decides how `DESCRIBE INGESTOR` shows it and when the next query ru
   next due instant.
 - A failure only a change of the setup repairs is shown as `misconfigured: <failure>`. The server
   answers every query the same way until then, so the next one waits the initial delay of the
-  ingestor's [retry cadence](#retry-cadence), the node's `--runtime-reconnect-initial`, and later
-  waits grow to `--runtime-reconnect-max`. `DESCRIBE INGESTOR` shows the current wait as `reconnect
+  ingestor's [retry cadence](#retry-cadence), the node's `--connector-reconnect-initial-delay`, and later
+  waits grow to `--connector-reconnect-max-delay`. `DESCRIBE INGESTOR` shows the current wait as `reconnect
   backoff:`, and Nervix coalesces the query occurrences it missed meanwhile.
 
 A `429 Too Many Requests` or `503 Service Unavailable` with one valid `Retry-After` defers the query
@@ -4273,7 +4273,7 @@ binary frames. Its optional `HEADERS { 'authorization' = 'Bearer token' }` claus
 <client>` and takes literal string names and values. Names are case-insensitive; repeated names,
 protocol-owned fields (`Host`, hop-by-hop framing fields and every `Sec-WebSocket-*` field except
 `Sec-WebSocket-Protocol`) and malformed values are refused before activation. The committed
-`http-header-fields` and `http-header-bytes` parameters bound the field count and the total field
+`connector-http-request-max-header-fields` and `connector-http-request-max-header-bytes` parameters bound the field count and the total field
 name/value bytes; their defaults are 128 fields and 32 KiB. Admission and parameter changes check
 these requirements, so lowering a cap cannot invalidate an existing ingestor. Raising a cap
 permits new declarations above those defaults, within the HTTP representation's bounds. Each
@@ -4564,8 +4564,8 @@ the permission, the client's certificates or what the client sends first. `DESCR
 | A message a `FAIL JAQ` guard of the signaling protocol rejects, or a handshake that outlasts its `TIMEOUT` | transient error | `signaling rejected by FAIL JAQ matcher '.error': subscription refused` |
 
 After a transient failure the ingestor waits the next wait of its [retry cadence](#retry-cadence).
-After a misconfigured one it starts at the node's `--runtime-reconnect-initial` and grows toward
-`--runtime-reconnect-max` until an operator repairs the setup. A setup refused by the upgrade's answer, by TLS or by a
+After a misconfigured one it starts at the node's `--connector-reconnect-initial-delay` and grows toward
+`--connector-reconnect-max-delay` until an operator repairs the setup. A setup refused by the upgrade's answer, by TLS or by a
 Close during signaling clears once a connection is ready. A server that closes a ready connection with
 `1008` lets each new one in first, so that failure stays shown until the ingestor takes in a batch.
 

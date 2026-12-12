@@ -1286,8 +1286,8 @@ async fn start_nervix(
                 let mut command = Command::new(&server_binary);
                 command
                     .current_dir(repository_root)
-                    .env("NERVIX_INIT_DEFAULT_USER_PASSWORD", &password)
-                    .env("NERVIX_DB_PATH", state_directory.join("db"))
+                    .env("NERVIX_INITIAL_USER_PASSWORD", &password)
+                    .env("NERVIX_NODE_DATA_DIRECTORY", state_directory.join("db"))
                     .env("RUST_LOG", "info")
                     .args(ports[index].server_arguments(
                         node_id,
@@ -1396,7 +1396,7 @@ async fn start_nervix(
                                     private_key.clone(),
                                 )
                                 .with_env_var(
-                                    "NERVIX_INIT_DEFAULT_USER_PASSWORD",
+                                    "NERVIX_INITIAL_USER_PASSWORD",
                                     password_for_container.clone(),
                                 )
                                 .with_env_var("RUST_LOG", "info")

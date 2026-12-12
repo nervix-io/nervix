@@ -664,7 +664,7 @@ async fn a_replaced_described_generation_is_refetched_without_losing_its_rows() 
 #[test]
 fn diagnostic_replaced_materialized_snapshot() {
     let directory =
-        std::env::var_os("NERVIX_DEADLOCK_EVIDENCE").map(nervix_deadlock::EvidenceDirectory::new);
+        std::env::var_os("NERVIX_DEADLOCK_EVIDENCE_DIRECTORY").map(nervix_deadlock::EvidenceDirectory::new);
     nervix_deadlock::DiagnosticRun::start(directory)
         .assured("the snapshot diagnostic process starts its detector before its runtime");
     a_replaced_described_generation_is_refetched_without_losing_its_rows();
@@ -674,7 +674,7 @@ fn diagnostic_replaced_materialized_snapshot() {
 #[test]
 fn diagnostic_replaced_materialized_snapshot_cache() {
     let directory =
-        std::env::var_os("NERVIX_DEADLOCK_EVIDENCE").map(nervix_deadlock::EvidenceDirectory::new);
+        std::env::var_os("NERVIX_DEADLOCK_EVIDENCE_DIRECTORY").map(nervix_deadlock::EvidenceDirectory::new);
     nervix_deadlock::DiagnosticRun::start(directory)
         .assured("the snapshot cache diagnostic process starts its detector before its runtime");
     a_replaced_generation_is_cached_under_the_identity_actually_fetched();

@@ -613,7 +613,7 @@ fn bolero_materialized_sequences_preserve_selection_lifetimes_and_complete_snaps
 #[test]
 fn deloxide_materialized_publications() {
     let directory =
-        std::env::var_os("NERVIX_DEADLOCK_EVIDENCE").map(nervix_deadlock::EvidenceDirectory::new);
+        std::env::var_os("NERVIX_DEADLOCK_EVIDENCE_DIRECTORY").map(nervix_deadlock::EvidenceDirectory::new);
     nervix_deadlock::DiagnosticRun::start(directory)
         .assured("the materialized diagnostic process starts its detector once");
     established_updates_retain_membership_and_arrow_payloads_and_keep_timestamp_ties();

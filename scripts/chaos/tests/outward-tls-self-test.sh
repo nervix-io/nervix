@@ -49,9 +49,9 @@ description() {
     local groups="$4"
     shift 4
     {
-        printf 'replica-count committed=1 revision=%s\n' "${revision}"
-        printf 'tls-cipher-suites committed=%s revision=%s\n' "${suites}" "${revision}"
-        printf 'tls-key-exchange-groups committed=%s revision=%s\n' "${groups}" "${revision}"
+        printf 'runtime-state-replica-count committed=1 revision=%s\n' "${revision}"
+        printf 'outward-tls-cipher-suites committed=%s revision=%s\n' "${suites}" "${revision}"
+        printf 'outward-tls-key-exchange-groups committed=%s revision=%s\n' "${groups}" "${revision}"
         local node override node_revision node_suites node_groups
         for node in node-1 node-2 node-3; do
             node_revision="${revision}"
@@ -62,9 +62,9 @@ description() {
                     IFS=':' read -r node_revision node_suites node_groups <<<"${override#*=}"
                 fi
             done
-            printf 'node=%s replica-count running=1 revision=%s\n' "${node}" "${node_revision}"
-            printf 'node=%s tls-cipher-suites running=%s revision=%s\n' "${node}" "${node_suites}" "${node_revision}"
-            printf 'node=%s tls-key-exchange-groups running=%s revision=%s\n' "${node}" "${node_groups}" "${node_revision}"
+            printf 'node=%s runtime-state-replica-count running=1 revision=%s\n' "${node}" "${node_revision}"
+            printf 'node=%s outward-tls-cipher-suites running=%s revision=%s\n' "${node}" "${node_suites}" "${node_revision}"
+            printf 'node=%s outward-tls-key-exchange-groups running=%s revision=%s\n' "${node}" "${node_groups}" "${node_revision}"
         done
     } >"${file}"
 }
@@ -182,17 +182,17 @@ expect_contradiction interconnect-unrestricted-client 'the probe did not record 
     --policy excludes --description "${tmp_dir}/fips.txt" --probe "${tmp_dir}/refused.json" --result "${result}"
 interconnect_probe="${tmp_dir}/interconnect-refused.json"
 
-{ cat "${tmp_dir}/fips.txt"; printf "tls-cipher-suites committed=%s revision=8\n" "${fips_suites}"; } \
+{ cat "${tmp_dir}/fips.txt"; printf "outward-tls-cipher-suites committed=%s revision=8\n" "${fips_suites}"; } \
     >"${tmp_dir}/two-committed.txt"
 expect_contradiction two-committed-lines 'exactly one committed line for each TLS list' \
     --policy excludes --description "${tmp_dir}/two-committed.txt" --probe "${tmp_dir}/refused.json" --result "${result}"
 
-sed 's/^tls-key-exchange-groups committed=\(.*\) revision=7$/tls-key-exchange-groups committed=\1 revision=8/' \
+sed 's/^outward-tls-key-exchange-groups committed=\(.*\) revision=7$/outward-tls-key-exchange-groups committed=\1 revision=8/' \
     "${tmp_dir}/fips.txt" >"${tmp_dir}/split-revision.txt"
 expect_contradiction split-revision 'the committed TLS lists name different revisions' \
     --policy excludes --description "${tmp_dir}/split-revision.txt" --probe "${tmp_dir}/refused.json" --result "${result}"
 
-sed "s/^tls-cipher-suites committed=.*/tls-cipher-suites committed=fips revision=7/" \
+sed "s/^outward-tls-cipher-suites committed=.*/outward-tls-cipher-suites committed=fips revision=7/" \
     "${tmp_dir}/fips.txt" >"${tmp_dir}/alias.txt"
 expect_contradiction alias-instead-of-names 'malformed' \
     --policy excludes --description "${tmp_dir}/alias.txt" --probe "${tmp_dir}/refused.json" --result "${result}"

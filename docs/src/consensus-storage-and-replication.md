@@ -571,8 +571,8 @@ the replacement and current-shape validation succeed.
 
 | Path | Contents and ownership |
 | --- | --- |
-| `<db-path>` | Registry records and runtime-state checkpoints in the node database. |
-| `<db-path>/consensus` | The dedicated consensus database and journal: log entries, votes and log metadata, applied state-machine records, snapshot manifests, installation markers, and snapshot sections. |
+| `<node-data-directory>` | Registry records and runtime-state checkpoints in the node database. |
+| `<node-data-directory>/consensus` | The dedicated consensus database and journal: log entries, votes and log metadata, applied state-machine records, snapshot manifests, installation markers, and snapshot sections. |
 
 The databases have independent journals, memtables, rotation, and synchronization. A consensus
 `SyncAll` neither flushes runtime journal bytes nor waits behind a runtime journal write. Both

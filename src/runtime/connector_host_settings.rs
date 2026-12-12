@@ -26,7 +26,7 @@ pub enum ConnectorHostSettingsError {
     #[error("invalid {connector} intake capability", connector = ConnectorKind::Syslog)]
     Syslog,
     #[error(
-        "partition-topology-poll-interval must be positive and no longer than u32::MAX seconds"
+        "connector-partition-topology-poll-interval must be positive and no longer than u32::MAX seconds"
     )]
     TopologyPoll,
 }
@@ -37,7 +37,7 @@ impl SettingDefinition for PartitionTopologyPollInterval {
     type Value = Duration;
     type Context = ();
     type Error = ConnectorHostSettingsError;
-    const NAME: &'static str = "partition-topology-poll-interval";
+    const NAME: &'static str = "connector-partition-topology-poll-interval";
     const DERIVATION: Option<&'static str> = None;
     fn default_value(_: &()) -> Duration {
         Duration::from_secs(1)

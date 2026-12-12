@@ -4345,7 +4345,7 @@ An archive reader or a worker that stops before the protocol projects its fixed 
 or download refusal keeps a diagnostic witness: read and feeder failures are reported before the
 stream ends, and the backup-file worker's join error stays inside the I/O carrier. Completion
 probes report request failures before retaining their pending state. Formatter UTF-8 failures
-render the decoding cause at stderr, and throttled default-user warnings render their whole chain.
+render the decoding cause at stderr, and throttled initial-user warnings render their whole chain.
 
 ### Tooling And Diagnostic Runs
 

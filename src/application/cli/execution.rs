@@ -29,9 +29,9 @@ use crate::application::{
 #[derive(clap::Args, Debug, Clone, Default, PartialEq)]
 #[command(next_help_heading = "Execution")]
 pub struct ExecutionArgs {
-    #[arg(id = RuntimeWorkerThreads::NAME, long = RuntimeWorkerThreads::NAME, env = "NERVIX_RUNTIME_WORKER_THREADS", help = "Native runtime worker threads; defaults to resolved CPU count")]
+    #[arg(id = RuntimeWorkerThreads::NAME, long = RuntimeWorkerThreads::NAME, env = "NERVIX_EXECUTION_ASYNC_WORKER_THREADS", help = "Native runtime worker threads; defaults to resolved CPU count")]
     pub runtime_worker_threads: Option<NonZeroUsize>,
-    #[arg(id = RuntimeThreadStackSize::NAME, long = RuntimeThreadStackSize::NAME, env = "NERVIX_RUNTIME_THREAD_STACK_SIZE", help = format!("Stack capacity per native runtime worker; defaults to {}", RuntimeThreadStackSize::default_bytes()))]
+    #[arg(id = RuntimeThreadStackSize::NAME, long = RuntimeThreadStackSize::NAME, env = "NERVIX_EXECUTION_THREAD_STACK_BYTES", help = format!("Stack capacity per native runtime worker; defaults to {}", RuntimeThreadStackSize::default_bytes()))]
     pub runtime_thread_stack_size: Option<HumanBytes>,
     #[arg(id = DataPathPermits::NAME, long = DataPathPermits::NAME, env = "NERVIX_EXECUTION_DATA_PATH_PERMITS", help = "Simultaneous data-path jobs that consume CPU and cannot yield, such as user-defined functions, JAQ transformations and model runs; defaults to one for each resolved CPU")]
     pub data_path_permits: Option<NonZeroUsize>,

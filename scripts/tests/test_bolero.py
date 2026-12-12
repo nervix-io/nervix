@@ -732,7 +732,7 @@ class InventoryTests(unittest.TestCase):
             "client-config-schema": 33,
             "console-client-drafts": 34,
             "cluster-identity-record-rkyv": 6,
-            "node-settings-command-line": 43,
+            "node-settings-command-line": 44,
             "node-losses": 5,
             "node-records": 39,
             "runtime-state-replication-wire": 39,

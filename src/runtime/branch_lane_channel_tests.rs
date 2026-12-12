@@ -363,7 +363,7 @@ fn deloxide_branch_lane_channel_retirement() {
     use meticulous::ResultExt as _;
 
     let directory =
-        std::env::var_os("NERVIX_DEADLOCK_EVIDENCE").map(nervix_deadlock::EvidenceDirectory::new);
+        std::env::var_os("NERVIX_DEADLOCK_EVIDENCE_DIRECTORY").map(nervix_deadlock::EvidenceDirectory::new);
     nervix_deadlock::DiagnosticRun::start(directory)
         .assured("the branch lane diagnostic process starts its detector once");
     an_expiring_processor_branch_ends_only_the_channels_it_publishes_through();

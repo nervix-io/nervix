@@ -86,8 +86,8 @@ command from a partial state-machine update.
 accumulate context and become client diagnostics. This chapter owns the command's durability and
 transaction outcome.
 
-Consensus uses a dedicated database and journal under `<db-path>/consensus`. Registry and runtime
-state remain in the node database at `<db-path>`, so consensus synchronization does not flush or
+Consensus uses a dedicated database and journal under `<node-data-directory>/consensus`. Registry and runtime
+state remain in the node database at `<node-data-directory>`, so consensus synchronization does not flush or
 wait behind data-plane journal writes. The full durability boundary, append-stream pacing, log
 reader bounds, retention policy, snapshot lifecycle, storage layout, and operator settings are
 defined in [Consensus Storage And Replication](./consensus-storage-and-replication.md).
@@ -1201,7 +1201,7 @@ and recovery; [Node Settings](node-settings.md#permanent-cluster-identity) owns 
 
 ## Cluster Policy Administration
 
-`ALTER CLUSTER SET NODE_UNAVAILABILITY_TIMEOUT = 15s, STATE_SNAPSHOT_INTERVAL = 250ms;`
+`ALTER CLUSTER SET NODE_UNAVAILABILITY_TIMEOUT = 15s, RUNTIME_STATE_SNAPSHOT_INTERVAL = 250ms;`
 changes Nervix cluster policy without a selected domain. It runs outside domain transactions.
 Assignments are structured Plexus Models, validated together against the current parameter record,
 every committed model and completed resource metadata. Publication compares those captured inputs

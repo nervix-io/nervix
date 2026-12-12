@@ -812,7 +812,7 @@ impl WaitingTransport<'_> {
             let transport = reborrow_maintenance(&mut self.maintenance);
             let servicing = async move {
                 if let Some(delay) = retry_after {
-                    nervix_primitives::declare_timer!(retry, "Re-service a held transport after a failure", setting = "RETRY POLICY BACKOFF, MAX or runtime-reconnect-initial, runtime-reconnect-max" => sleep(delay)).await;
+                    nervix_primitives::declare_timer!(retry, "Re-service a held transport after a failure", setting = "RETRY POLICY BACKOFF, MAX or connector-reconnect-initial-delay, connector-reconnect-max-delay" => sleep(delay)).await;
                 }
                 maintain_held_transport(transport, None).await
             };
@@ -2429,7 +2429,7 @@ pub(super) async fn run_ingestor_instance_with_retry<C>(
                     if !nervix_primitives::declare_timer!(
                         retry,
                         "Spaces resume attempts after a broker ingestor failure",
-                        setting = "RETRY POLICY BACKOFF, MAX or runtime-reconnect-initial, runtime-reconnect-max" => wait_for_retry(&mut host, &mut shutdown, delay)
+                        setting = "RETRY POLICY BACKOFF, MAX or connector-reconnect-initial-delay, connector-reconnect-max-delay" => wait_for_retry(&mut host, &mut shutdown, delay)
                     )
                     .await
                     {
@@ -2469,7 +2469,7 @@ pub(super) async fn run_ingestor_instance_with_retry<C>(
                 if !nervix_primitives::declare_timer!(
                     retry,
                     "Spaces retries after failing to rewind the broker cursor",
-                    setting = "RETRY POLICY BACKOFF, MAX or runtime-reconnect-initial, runtime-reconnect-max" => wait_for_retry(&mut host, &mut shutdown, delay)
+                    setting = "RETRY POLICY BACKOFF, MAX or connector-reconnect-initial-delay, connector-reconnect-max-delay" => wait_for_retry(&mut host, &mut shutdown, delay)
                 )
                 .await
                 {
@@ -2500,7 +2500,7 @@ pub(super) async fn run_ingestor_instance_with_retry<C>(
                         if !nervix_primitives::declare_timer!(
                             retry,
                             "Spaces retries after the held broker transport fails",
-                            setting = "RETRY POLICY BACKOFF, MAX or runtime-reconnect-initial, runtime-reconnect-max" => wait_for_retry(&mut host, &mut shutdown, delay)
+                            setting = "RETRY POLICY BACKOFF, MAX or connector-reconnect-initial-delay, connector-reconnect-max-delay" => wait_for_retry(&mut host, &mut shutdown, delay)
                         )
                         .await
                         {

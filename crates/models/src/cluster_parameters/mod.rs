@@ -150,12 +150,12 @@ pub enum ClusterParameterError {
     Duplicate { parameter: ClusterParameterKey },
     #[error("invalid {parameter}")]
     TlsSelection { parameter: ClusterParameterKey },
-    #[error("tls-cipher-suites ({suites}) must include a TLS 1.3 cipher suite")]
+    #[error("outward-tls-cipher-suites ({suites}) must include a TLS 1.3 cipher suite")]
     NoTls13CipherSuite {
         suites: nervix_crypto_policy::TlsCipherSuites,
     },
     #[error(
-        "tls-key-exchange-groups ({groups}) must include a TLS 1.2 group for tls-cipher-suites \
+        "outward-tls-key-exchange-groups ({groups}) must include a TLS 1.2 group for outward-tls-cipher-suites \
          ({suites})"
     )]
     NoTls12KeyExchangeGroup {

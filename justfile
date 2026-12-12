@@ -1283,8 +1283,8 @@ test-diagnostic-scenarios selection feature *args: tests-deps
     diagnostic_attempts={{ quote(cargo_target_dir + "/deloxide/focused/" + selection) }}
     mkdir -p "$diagnostic_attempts"
     diagnostic_attempt="$(mktemp -d "$diagnostic_attempts/run.XXXXXX")"
-    export NERVIX_DEADLOCK_EVIDENCE="${NERVIX_DEADLOCK_EVIDENCE:-$diagnostic_attempt/evidence}"
-    mkdir -p "$NERVIX_DEADLOCK_EVIDENCE"
+    export NERVIX_DEADLOCK_EVIDENCE_DIRECTORY="${NERVIX_DEADLOCK_EVIDENCE_DIRECTORY:-$diagnostic_attempt/evidence}"
+    mkdir -p "$NERVIX_DEADLOCK_EVIDENCE_DIRECTORY"
     echo "diagnostic scenario attempt: $diagnostic_attempt"
     export ORT_DYLIB_PATH="$(bash scripts/download_onnxruntime.sh --print-path)"
     export NERVIX_TEST_CLI_PATH={{ quote(cargo_target_dir + "/debug/nervix-cli") }}
@@ -1324,12 +1324,12 @@ test-diagnostic-lib selection test *args: tests-deps
     library_attempts={{ quote(cargo_target_dir + "/deloxide/focused/" + selection) }}
     mkdir -p "$library_attempts"
     library_attempt="$(mktemp -d "$library_attempts/library.XXXXXX")"
-    export NERVIX_DEADLOCK_EVIDENCE="${NERVIX_DEADLOCK_EVIDENCE:-$library_attempt/evidence}"
-    if [[ -e "$NERVIX_DEADLOCK_EVIDENCE" ]] && { [[ ! -d "$NERVIX_DEADLOCK_EVIDENCE" ]] || [[ -n "$(ls -A -- "$NERVIX_DEADLOCK_EVIDENCE")" ]]; }; then
+    export NERVIX_DEADLOCK_EVIDENCE_DIRECTORY="${NERVIX_DEADLOCK_EVIDENCE_DIRECTORY:-$library_attempt/evidence}"
+    if [[ -e "$NERVIX_DEADLOCK_EVIDENCE_DIRECTORY" ]] && { [[ ! -d "$NERVIX_DEADLOCK_EVIDENCE_DIRECTORY" ]] || [[ -n "$(ls -A -- "$NERVIX_DEADLOCK_EVIDENCE_DIRECTORY")" ]]; }; then
         echo "diagnostic library evidence directory must be empty" >&2
         exit 2
     fi
-    mkdir -p "$NERVIX_DEADLOCK_EVIDENCE"
+    mkdir -p "$NERVIX_DEADLOCK_EVIDENCE_DIRECTORY"
     export ORT_DYLIB_PATH="$(bash scripts/download_onnxruntime.sh --print-path)"
     echo "diagnostic library attempt: $library_attempt"
     CARGO_TARGET_DIR={{ quote(cargo_target_dir + "/deloxide") }} cargo test --package nervix-server --features {{ quote("testing," + selection) }} --lib -- --exact {{ quote(test) }} {{ quote(args) }} 2>&1 | tee "$library_attempt/library.log"
@@ -1338,7 +1338,7 @@ test-diagnostic-lib selection test *args: tests-deps
         exit 1
     fi
     shopt -s nullglob
-    library_evidence=("$NERVIX_DEADLOCK_EVIDENCE"/deadlock-*.rkyv)
+    library_evidence=("$NERVIX_DEADLOCK_EVIDENCE_DIRECTORY"/deadlock-*.rkyv)
     if [[ ${#library_evidence[@]} -eq 0 ]]; then
         echo "diagnostic library selection retained no process evidence" >&2
         exit 1
@@ -6337,9 +6337,9 @@ cluster-dashboard: build-all
     #!/usr/bin/env bash
     set -euo pipefail
     mkdir -p .nervix-db/node1 .nervix-db/node2 .nervix-db/node3
-    dashboard_password="${NERVIX_PASSWORD:-${NERVIX_INIT_DEFAULT_USER_PASSWORD:-nervix}}"
+    dashboard_password="${NERVIX_PASSWORD:-${NERVIX_INITIAL_USER_PASSWORD:-nervix}}"
     export NERVIX_PASSWORD="${dashboard_password}"
-    export NERVIX_INIT_DEFAULT_USER_PASSWORD="${NERVIX_INIT_DEFAULT_USER_PASSWORD:-${dashboard_password}}"
+    export NERVIX_INITIAL_USER_PASSWORD="${NERVIX_INITIAL_USER_PASSWORD:-${dashboard_password}}"
     target_dir="${CARGO_TARGET_DIR:-target}"
     case "${target_dir}" in
         /*) ;;
