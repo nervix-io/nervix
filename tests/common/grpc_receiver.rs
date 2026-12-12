@@ -42,8 +42,8 @@ use nervix_primitives::{
     time::Instant,
 };
 use nervix_recovery::Discarded as _;
-use otel_tonic_types::{ErrorDetails, StatusExt as _};
 use thiserror::Error;
+use tonic_types::{ErrorDetails, StatusExt as _};
 
 use super::http_receiver::{
     AcceptLoopEnding, ConnectionSummary, MAX_CAPTURED_REQUESTS, MAX_RECORDED_FAULTS,
@@ -836,8 +836,8 @@ impl GrpcCall {
         code: tonic::Code,
         wait: Duration,
     ) {
-        let status = otel_tonic::Status::with_error_details(
-            otel_tonic::Code::from(i32::from(code)),
+        let status = tonic::Status::with_error_details(
+            tonic::Code::from(i32::from(code)),
             "scripted by the test receiver",
             ErrorDetails::with_retry_info(Some(wait)),
         );

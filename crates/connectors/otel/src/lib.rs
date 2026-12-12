@@ -8,8 +8,8 @@
 //!   (`nervix-models`), the node resolver (`nervix-dns`) and `nervix-primitives`. It uses
 //!   `ahash`, `arrow-array`, `arrow-schema`, `async-trait`, `error-stack`, `faster-hex`,
 //!   `flate2`, `meticulous`, `nervix-approx-into`, `thiserror`, `tokio` and `tracing`.
-//!   The protocol and transport stack is `opentelemetry-proto`, `otel-prost`, `otel-tonic`,
-//!   `otel-tonic-types`, `hyper-util`, `reqwest` and `url`.
+//!   The protocol and transport stack is `opentelemetry-proto`, `otel-prost`, `tonic`,
+//!   `tonic-types`, `hyper-util`, `reqwest` and `url`.
 //! - **Must not know.** Models or Plexus, graph routing, registry state, placement, host buffering,
 //!   flush or retry cadence, or another connector implementation.
 //!

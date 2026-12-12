@@ -514,6 +514,20 @@ impl<'bytes> GeneratedSettings<'bytes> {
             grpc_max_error_reset_streams: Some(
                 u32::try_from(self.entropy.between(1..=65536)).verified("bounded reset count"),
             ),
+            grpc_remembered_reset_streams: Some(
+                u32::try_from(self.entropy.between(1..=65536)).verified("bounded reset count"),
+            ),
+            grpc_reset_stream_duration: Some(Duration::from_millis(
+                self.entropy.between(1..=120_000),
+            )),
+            // Every positive share, below as above the whole connection window.
+            grpc_data_frame_budget_permille: Some(
+                u32::try_from(self.entropy.boundary_biased(1..=u64::from(u32::MAX)))
+                    .verified("bounded permille"),
+            ),
+            grpc_max_empty_data_frames: Some(
+                u32::try_from(self.entropy.between(1..=65536)).verified("bounded frame count"),
+            ),
             grpc_keepalive_interval: Some(Duration::from_secs(self.entropy.between(1..=120))),
             grpc_keepalive_timeout: Some(Duration::from_secs(self.entropy.between(1..=120))),
             tcp_keepalive_time: Some(Duration::from_secs(self.entropy.between(1..=120))),

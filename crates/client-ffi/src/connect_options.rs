@@ -192,8 +192,9 @@ pub unsafe extern "C" fn nx_connect_options_window(
 }
 
 /// Sets one of the connection's limits: the call queue capacity (`1`), the header list bytes
-/// (`2`), the send buffer bytes (`3`), the error-reset streams (`4`) or the remembered reset
-/// streams (`5`). Zero, and a byte bound or stream count above `u32::MAX`, are refused here; a call
+/// (`2`), the send buffer bytes (`3`), the error-reset streams (`4`), the remembered reset streams
+/// (`5`), the data frame budget in thousandths of the connection window (`6`) or the empty DATA
+/// frames (`7`). Zero, and a byte bound, count or share above `u32::MAX`, are refused here; a call
 /// queue beyond the native channel limit is refused when the session connects, as every other
 /// option is.
 ///
@@ -215,6 +216,8 @@ pub unsafe extern "C" fn nx_connect_options_limit(
             3 => options.send_buffer_bytes = Session::byte_bound("value", value)?,
             4 => options.max_error_reset_streams = Session::stream_count("value", value)?,
             5 => options.remembered_reset_streams = Session::stream_count("value", value)?,
+            6 => options.data_frame_budget_permille = Session::permille("value", value)?,
+            7 => options.max_empty_data_frames = Session::frame_count("value", value)?,
             _ => {
                 return Err(Failure::invalid_argument("kind", "is not an nx_limit_kind"));
             }

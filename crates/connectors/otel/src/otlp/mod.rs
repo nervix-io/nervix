@@ -78,16 +78,16 @@ use opentelemetry_proto::tonic::{
     trace::v1::{ResourceSpans, ScopeSpans, Span, Status, span, status},
 };
 use otel_prost::{Message as OtelMessage, bytes::Buf};
-use otel_tonic::{
-    metadata::{Ascii, MetadataKey, MetadataMap, MetadataValue},
-    transport::{Certificate, Channel, ClientTlsConfig, Endpoint, Identity},
-};
 use refusal::{OtlpAnswer, RefusedExport, SettledExport};
 use reqwest::{
     Client as HttpClient,
     header::{HeaderMap, HeaderName, HeaderValue},
 };
 use thiserror::Error;
+use tonic::{
+    metadata::{Ascii, MetadataKey, MetadataMap, MetadataValue},
+    transport::{Certificate, Channel, ClientTlsConfig, Endpoint, Identity},
+};
 use tracing::{debug, warn};
 
 mod grpc_response;
@@ -2240,8 +2240,8 @@ mod tests {
     use nervix_models::{ConnectorOutcome, ExternalErrorCode};
     use nervix_test_environment::dns_authority::{DnsAnswer, DnsAuthority};
     use otel_prost::bytes::Bytes;
-    use otel_tonic::{Code as GrpcCode, Status as GrpcStatus};
-    use otel_tonic_types::StatusExt;
+    use tonic::{Code as GrpcCode, Status as GrpcStatus};
+    use tonic_types::StatusExt;
 
     use super::{grpc_response::CollectorStatus, *};
 
@@ -2755,7 +2755,7 @@ mod tests {
         let collector_status = GrpcStatus::with_error_details(
             GrpcCode::ResourceExhausted,
             "slow down",
-            otel_tonic_types::ErrorDetails::with_retry_info(Some(Duration::from_secs(2))),
+            tonic_types::ErrorDetails::with_retry_info(Some(Duration::from_secs(2))),
         );
         let OtelTransportOutcome::Answered(hinted) =
             OtelTransport::grpc_failure(CollectorStatus::marked(collector_status))

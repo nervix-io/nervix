@@ -42,6 +42,8 @@ pub(crate) struct ConnectionOptions {
     pub(crate) max_error_reset_streams: NonZeroU32,
     pub(crate) remembered_reset_streams: NonZeroU32,
     pub(crate) reset_stream_duration: Duration,
+    pub(crate) data_frame_budget_permille: NonZeroU32,
+    pub(crate) max_empty_data_frames: NonZeroU32,
     pub(crate) connection_attempt_delay: Duration,
 }
 
@@ -69,6 +71,8 @@ impl Default for ConnectionOptions {
             max_error_reset_streams: options.max_error_reset_streams,
             remembered_reset_streams: options.remembered_reset_streams,
             reset_stream_duration: options.reset_stream_duration,
+            data_frame_budget_permille: options.data_frame_budget_permille,
+            max_empty_data_frames: options.max_empty_data_frames,
             connection_attempt_delay: options.connection_attempt_delay,
         }
     }
@@ -112,6 +116,8 @@ impl ConnectionOptions {
             max_error_reset_streams: self.max_error_reset_streams,
             remembered_reset_streams: self.remembered_reset_streams,
             reset_stream_duration: self.reset_stream_duration,
+            data_frame_budget_permille: self.data_frame_budget_permille,
+            max_empty_data_frames: self.max_empty_data_frames,
             connection_attempt_delay: self.connection_attempt_delay,
         }
     }
@@ -145,6 +151,8 @@ mod tests {
             max_error_reset_streams: NonZeroU32::new(7).assured("a positive count"),
             remembered_reset_streams: NonZeroU32::new(9).assured("a positive count"),
             reset_stream_duration: Duration::from_millis(7_875),
+            data_frame_budget_permille: NonZeroU32::new(250).assured("a positive share"),
+            max_empty_data_frames: NonZeroU32::new(11).assured("a positive count"),
             connection_attempt_delay: Duration::from_millis(250),
             ..ConnectionOptions::default()
         };
@@ -177,6 +185,11 @@ mod tests {
             draft.remembered_reset_streams
         );
         assert_eq!(native.reset_stream_duration, draft.reset_stream_duration);
+        assert_eq!(
+            native.data_frame_budget_permille,
+            draft.data_frame_budget_permille
+        );
+        assert_eq!(native.max_empty_data_frames, draft.max_empty_data_frames);
         assert_eq!(
             native.connection_attempt_delay,
             draft.connection_attempt_delay

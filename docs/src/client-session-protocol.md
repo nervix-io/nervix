@@ -3052,5 +3052,8 @@ turn: it refuses a call whose header list reaches its `header_list_bytes`, queue
 `send_buffer_bytes` of one call's request for a node that stops reading, ignores frames for the
 `remembered_reset_streams` calls it most recently cancelled within `reset_stream_duration`, and ends
 the connection with `ENHANCE_YOUR_CALM` once it has reset `max_error_reset_streams` calls for the
-node's protocol errors. It lets the node open no stream towards it. These transport bounds introduce
-no session wire message and do not change command admission or recovery identity.
+node's protocol errors, once the framing overhead of small DATA frames it has not read exceeds
+`data_frame_budget_permille` thousandths of its connection window, or once the node has sent more
+than `max_empty_data_frames` empty DATA frames beyond each call's allowance. It lets the node open
+no stream towards it. These transport bounds introduce no session wire message and do not change
+command admission or recovery identity.

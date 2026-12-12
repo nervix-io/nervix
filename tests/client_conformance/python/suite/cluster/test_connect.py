@@ -119,6 +119,8 @@ def test_a_seed_reaches_the_cluster_when_the_server_does_not(cluster: Cluster) -
         max_error_reset_streams=512,
         remembered_reset_streams=100,
         reset_stream_duration=2.0,
+        data_frame_budget_permille=250,
+        max_empty_data_frames=50,
         connection_attempt_delay=0.25,
         cancel=deadline(),
     ) as session:

@@ -205,7 +205,7 @@ differently.
 
 HTTP/2 also uses the paused clock to record and expire locally reset streams.
 `nervix-interconnect/turmoil` selects `h2/tokio-time` from the
-[h2 fork based on 0.4.20](https://github.com/nervix-io/h2/pull/2). The ordinary build measures
+[h2 fork based on 0.4.21](https://github.com/nervix-io/h2/pull/3). The ordinary build measures
 the same retention period and expiry boundary with the system's monotonic clock.
 
 Outside a simulated host the simulated UTC clock has no reading, and a certificate check fails

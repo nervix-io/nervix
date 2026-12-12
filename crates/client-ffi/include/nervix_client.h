@@ -146,7 +146,15 @@ typedef enum nx_limit_kind {
     NX_LIMIT_MAX_ERROR_RESET_STREAMS = 4,
     /* Cancelled calls remembered at once, so that frames the node sent for them are ignored: 50
        by default. */
-    NX_LIMIT_REMEMBERED_RESET_STREAMS = 5
+    NX_LIMIT_REMEMBERED_RESET_STREAMS = 5,
+    /* The DATA framing overhead one connection may hold unread before it is ended, in thousandths
+       of the connection window: every nonempty DATA frame shorter than 256 bytes counts its
+       shortfall from 256 until it is read. 500, half the window, by default. */
+    NX_LIMIT_DATA_FRAME_BUDGET_PERMILLE = 6,
+    /* Empty DATA frames that end no call the node may send over the life of one connection, beyond
+       the one each call may receive when it opens and after each nonempty DATA frame, before the
+       connection is ended: 100 by default. */
+    NX_LIMIT_MAX_EMPTY_DATA_FRAMES = 7
 } nx_limit_kind;
 
 /* What kind of failure an `nx_error` reports. */
@@ -639,9 +647,10 @@ nx_error *nx_connect_options_timeout(nx_connect_options *options, int32_t kind, 
 /* Bytes; zero and a value above UINT32_MAX are rejected at once, and a window outside its
    nx_window_kind bounds when the session connects. */
 nx_error *nx_connect_options_window(nx_connect_options *options, int32_t kind, uint64_t bytes);
-/* A count or bytes, by nx_limit_kind; zero, and a byte bound or stream count above UINT32_MAX,
-   are rejected at once, and a call queue beyond the native channel limit when the session
-   connects. */
+/* A count, bytes or thousandths, by nx_limit_kind; zero, and a byte bound, count or share above
+   UINT32_MAX, are rejected at once, and a call queue beyond the native channel limit or a data
+   frame budget whose share of the connection window this platform cannot address when the
+   session connects. */
 nx_error *nx_connect_options_limit(nx_connect_options *options, int32_t kind, uint64_t value);
 
 /* Opens a session on `server`, an http or https URI of a node's session endpoint. `domain` may

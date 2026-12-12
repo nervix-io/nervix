@@ -371,6 +371,8 @@ Feature: Local engine and client capabilities
       | --call-queue-capacity 0                                 | invalid value '0' for '--call-queue-capacity                                |
       | --header-list-bytes 0                                   | invalid value '0' for '--header-list-bytes                                  |
       | --reset-stream-duration 0s                              | reset_stream_duration must be between one millisecond and one day           |
+      | --data-frame-budget-permille 0                          | invalid value '0' for '--data-frame-budget-permille                         |
+      | --max-empty-data-frames 0                               | invalid value '0' for '--max-empty-data-frames                              |
       | --connection-attempt-delay 5ms                          | connection-attempt-delay 5ms must be between 10ms and 2s, RFC 8305's bounds |
 
   # The node's answer to a session opening carries its status, content type and session-limit

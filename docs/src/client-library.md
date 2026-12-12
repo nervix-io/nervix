@@ -182,14 +182,25 @@ beneath the client used before it declared them:
 - `remembered_reset_streams` (50) and `reset_stream_duration` (1 second): how many calls the client
   cancelled it remembers at once, and for how long, so that frames the node sent before it learned of
   a cancellation are ignored rather than counted as protocol errors.
+- `data_frame_budget_permille` (500): the framing overhead of small DATA frames one connection may
+  hold unread, in thousandths of `connection_window_bytes`. HTTP/2 flow control counts the bytes
+  DATA frames carry, not the frames, so every nonempty frame shorter than 256 bytes counts its
+  shortfall from 256 until the client reads it, larger frames give budget back, and a node that
+  exceeds the budget is disconnected with `ENHANCE_YOUR_CALM`. As a share of the window, it lets
+  the node fill any window with frames of the same average size, 256 / (1 + permille / 1000) bytes,
+  about 171 bytes at the default: half the window, 2.5 MiB at the default window.
+- `max_empty_data_frames` (100): how many empty DATA frames that end no call the node may send over
+  the life of one connection, beyond the one each call may receive when it opens and after each
+  nonempty DATA frame, before the client ends the connection with `ENHANCE_YOUR_CALM`.
 - `connection_attempt_delay` (300 milliseconds): when a node's host name has both IPv4 and IPv6
   addresses, how long the attempt to the family the resolver answered first runs before the other
   family is tried too, RFC 8305's Connection Attempt Delay. It takes 10 milliseconds, the shortest
   RFC 8305 permits, through 2 seconds, its maximum.
 
-The header list, send buffer and both reset counts each take every positive 32-bit value, and the
-reset duration the deadline bounds above; a host binding refuses zero, or a value beyond 32 bits,
-before it connects.
+The header list, send buffer, both reset counts, the data frame budget share and the empty frame
+count each take every positive 32-bit value, and the reset duration the deadline bounds above; a
+host binding refuses zero, or a value beyond 32 bits, before it connects. A share whose bytes of
+the connection window do not fit the platform's address space is refused before connecting.
 
 The other transport choices are fixed rather than options, each for the reason given:
 

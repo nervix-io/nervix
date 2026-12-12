@@ -49,6 +49,7 @@ module RubySuite
                                   call_queue_capacity: 512, header_list_bytes: 32 * 1024,
                                   send_buffer_bytes: 512 * 1024, max_error_reset_streams: 512,
                                   remembered_reset_streams: 100, reset_stream_duration: 2,
+                                  data_frame_budget_permille: 250, max_empty_data_frames: 50,
                                   connection_attempt_delay: 0.25)
       begin
         completed('LIST DOMAINS;', candidate)

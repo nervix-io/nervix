@@ -165,8 +165,6 @@ ort = { workspace = true, features = [
 otel-prost = { workspace = true }
 # The scripted gRPC receiver writes a status with a RetryInfo detail through the crates the OTEL
 # connector reads one with.
-otel-tonic = { workspace = true }
-otel-tonic-types = { workspace = true }
 playwright-rs = { workspace = true }
 prost = { workspace = true }
 pulsar = { workspace = true }
@@ -201,6 +199,7 @@ tokio-tungstenite = { workspace = true, features = ["__rustls-tls", "connect"] }
 tokio-util = { workspace = true, features = ["codec"] }
 toml = { workspace = true }
 tonic = { workspace = true }
+tonic-types = { workspace = true }
 tower-service = { workspace = true }
 tracing = { workspace = true }
 ubyte = { workspace = true }

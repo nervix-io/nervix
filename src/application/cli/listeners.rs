@@ -72,6 +72,14 @@ pub struct ListenerArgs {
     pub grpc_max_pending_reset_streams: Option<u32>,
     #[arg(id = GrpcMaxErrorResetStreams::NAME, long = GrpcMaxErrorResetStreams::NAME, env = "NERVIX_GRPC_MAX_ERROR_RESET_STREAMS", help = super::settings::capability_help::<GrpcMaxErrorResetStreams>("gRPC streams reset for a client's protocol errors before the connection ends", <GrpcMaxErrorResetStreams as SettingDefinition>::default_value(&())))]
     pub grpc_max_error_reset_streams: Option<u32>,
+    #[arg(id = GrpcRememberedResetStreams::NAME, long = GrpcRememberedResetStreams::NAME, env = "NERVIX_GRPC_REMEMBERED_RESET_STREAMS", help = super::settings::capability_help::<GrpcRememberedResetStreams>("gRPC streams the listener reset that it remembers at once, ignoring frames a client sent before it learned of the reset", <GrpcRememberedResetStreams as SettingDefinition>::default_value(&())))]
+    pub grpc_remembered_reset_streams: Option<u32>,
+    #[arg(id = GrpcResetStreamDuration::NAME, long = GrpcResetStreamDuration::NAME, env = "NERVIX_GRPC_RESET_STREAM_DURATION", help = super::settings::capability_help::<GrpcResetStreamDuration>("How long the listener remembers each gRPC stream it reset", HumanDuration(<GrpcResetStreamDuration as SettingDefinition>::default_value(&()))))]
+    pub grpc_reset_stream_duration: Option<HumanDuration>,
+    #[arg(id = GrpcDataFrameBudgetPermille::NAME, long = GrpcDataFrameBudgetPermille::NAME, env = "NERVIX_GRPC_DATA_FRAME_BUDGET_PERMILLE", help = super::settings::capability_help::<GrpcDataFrameBudgetPermille>("Framing overhead of small unread DATA frames one gRPC connection may hold, in thousandths of its connection window, before the connection ends", <GrpcDataFrameBudgetPermille as SettingDefinition>::default_value(&())))]
+    pub grpc_data_frame_budget_permille: Option<u32>,
+    #[arg(id = GrpcMaxEmptyDataFrames::NAME, long = GrpcMaxEmptyDataFrames::NAME, env = "NERVIX_GRPC_MAX_EMPTY_DATA_FRAMES", help = super::settings::capability_help::<GrpcMaxEmptyDataFrames>("Empty DATA frames without END_STREAM beyond each stream's allowance one gRPC connection may receive before it ends", <GrpcMaxEmptyDataFrames as SettingDefinition>::default_value(&())))]
+    pub grpc_max_empty_data_frames: Option<u32>,
     #[arg(id = GrpcKeepaliveInterval::NAME, long = GrpcKeepaliveInterval::NAME, env = "NERVIX_GRPC_KEEPALIVE_INTERVAL", help = super::settings::capability_help::<GrpcKeepaliveInterval>("HTTP/2 server ping interval", HumanDuration(<GrpcKeepaliveInterval as SettingDefinition>::default_value(&()))))]
     pub grpc_keepalive_interval: Option<HumanDuration>,
     #[arg(id = GrpcKeepaliveTimeout::NAME, long = GrpcKeepaliveTimeout::NAME, env = "NERVIX_GRPC_KEEPALIVE_TIMEOUT", help = super::settings::capability_help::<GrpcKeepaliveTimeout>("HTTP/2 ping acknowledgement budget", HumanDuration(<GrpcKeepaliveTimeout as SettingDefinition>::default_value(&()))))]
@@ -111,6 +119,10 @@ impl ListenerArgs {
             grpc_send_buffer_bytes: self.grpc_send_buffer_bytes.map(|v| v.0),
             grpc_max_pending_reset_streams: self.grpc_max_pending_reset_streams,
             grpc_max_error_reset_streams: self.grpc_max_error_reset_streams,
+            grpc_remembered_reset_streams: self.grpc_remembered_reset_streams,
+            grpc_reset_stream_duration: self.grpc_reset_stream_duration.map(|v| v.0),
+            grpc_data_frame_budget_permille: self.grpc_data_frame_budget_permille,
+            grpc_max_empty_data_frames: self.grpc_max_empty_data_frames,
             grpc_keepalive_interval: self.grpc_keepalive_interval.map(|v| v.0),
             grpc_keepalive_timeout: self.grpc_keepalive_timeout.map(|v| v.0),
             tcp_keepalive_time: self.tcp_keepalive_time.map(|v| v.0),
@@ -145,6 +157,10 @@ impl ListenerArgs {
             grpc_send_buffer_bytes: Some(HumanBytes(settings.grpc_send_buffer_bytes())),
             grpc_max_pending_reset_streams: Some(settings.grpc_max_pending_reset_streams()),
             grpc_max_error_reset_streams: Some(settings.grpc_max_error_reset_streams()),
+            grpc_remembered_reset_streams: Some(settings.grpc_remembered_reset_streams()),
+            grpc_reset_stream_duration: Some(HumanDuration(settings.grpc_reset_stream_duration())),
+            grpc_data_frame_budget_permille: Some(settings.grpc_data_frame_budget_permille()),
+            grpc_max_empty_data_frames: Some(settings.grpc_max_empty_data_frames()),
             grpc_keepalive_interval: Some(HumanDuration(settings.grpc_keepalive_interval())),
             grpc_keepalive_timeout: Some(HumanDuration(settings.grpc_keepalive_timeout())),
             tcp_keepalive_time: Some(HumanDuration(settings.tcp_keepalive_time())),
@@ -192,6 +208,22 @@ impl ListenerArgs {
         command_line.optional(
             GrpcMaxErrorResetStreams::NAME,
             self.grpc_max_error_reset_streams,
+        );
+        command_line.optional(
+            GrpcRememberedResetStreams::NAME,
+            self.grpc_remembered_reset_streams,
+        );
+        command_line.optional(
+            GrpcResetStreamDuration::NAME,
+            self.grpc_reset_stream_duration,
+        );
+        command_line.optional(
+            GrpcDataFrameBudgetPermille::NAME,
+            self.grpc_data_frame_budget_permille,
+        );
+        command_line.optional(
+            GrpcMaxEmptyDataFrames::NAME,
+            self.grpc_max_empty_data_frames,
         );
         command_line.optional(GrpcKeepaliveInterval::NAME, self.grpc_keepalive_interval);
         command_line.optional(GrpcKeepaliveTimeout::NAME, self.grpc_keepalive_timeout);

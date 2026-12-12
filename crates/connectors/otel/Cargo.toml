@@ -40,8 +40,6 @@ opentelemetry-proto = { workspace = true, features = [
   "trace",
 ] }
 otel-prost = { workspace = true }
-otel-tonic = { workspace = true }
-otel-tonic-types = { workspace = true }
 reqwest = { workspace = true, features = [
   "brotli",
   "deflate",
@@ -52,6 +50,8 @@ reqwest = { workspace = true, features = [
 ] }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
+tonic = { workspace = true }
+tonic-types = { workspace = true }
 tracing = { workspace = true }
 url = { workspace = true }
 

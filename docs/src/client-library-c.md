@@ -62,10 +62,13 @@ limits: the calls that queue while a connection is opened (`NX_LIMIT_CALL_QUEUE_
 the largest header list the session accepts from the node on one call
 (`NX_LIMIT_HEADER_LIST_BYTES`, 16 KiB), the request bytes one call queues before it waits for the
 node to read (`NX_LIMIT_SEND_BUFFER_BYTES`, 1 MiB), the calls reset for the node's protocol errors
-before the session ends the connection (`NX_LIMIT_MAX_ERROR_RESET_STREAMS`, 1,024), and the
-cancelled calls remembered at once (`NX_LIMIT_REMEMBERED_RESET_STREAMS`, 50). Zero, and a byte bound
-or stream count above `UINT32_MAX`, are refused at once. Add further session URLs with
-`nx_connect_options_add_seed`. The suite supplies its fixture credentials, certificate path and
+before the session ends the connection (`NX_LIMIT_MAX_ERROR_RESET_STREAMS`, 1,024), the
+cancelled calls remembered at once (`NX_LIMIT_REMEMBERED_RESET_STREAMS`, 50), the framing overhead
+of small unread DATA frames a connection may hold, in thousandths of its connection window
+(`NX_LIMIT_DATA_FRAME_BUDGET_PERMILLE`, 500), and the empty DATA frames beyond each call's
+allowance the node may send over a connection's life (`NX_LIMIT_MAX_EMPTY_DATA_FRAMES`, 100). Zero,
+and a byte bound, count or share above `UINT32_MAX`, are refused at once. Add further session URLs
+with `nx_connect_options_add_seed`. The suite supplies its fixture credentials, certificate path and
 server URLs through environment variables.
 
 ```c

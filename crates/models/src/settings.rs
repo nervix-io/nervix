@@ -59,6 +59,26 @@ impl SettingClass for NodeCapabilities {
 )]
 pub const SHORTEST_POSITIVE_DURATION: Duration = Duration::from_nanos(1);
 
+/// A share of a whole in thousandths, as a permille setting declares it: 500 is half, 1,000 the
+/// whole and 2,000 twice it.
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub struct Permille(pub u32);
+
+impl Permille {
+    /// The thousandths a whole is divided into.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::constant(fixed, reason = "a permille counts thousandths of its whole")
+    )]
+    const DENOMINATOR: u64 = 1000;
+
+    /// This share of `whole`, rounded down, or none when it does not fit `u64`.
+    pub fn of(self, whole: u64) -> Option<u64> {
+        let thousandths = whole.checked_mul(u64::from(self.0))?;
+        thousandths.checked_div(Self::DENOMINATOR)
+    }
+}
+
 /// One setting's class, name, single default, derivation and validation owner.
 ///
 /// `Context` carries typed inputs to a derivation or relationship check. The edge keeps a
@@ -223,6 +243,20 @@ mod tests {
             }
             Ok(())
         }
+    }
+
+    #[test]
+    fn a_permille_takes_its_thousandths_of_the_whole_rounded_down() {
+        assert_eq!(Permille(500).of(1024 * 1024), Some(512 * 1024));
+        assert_eq!(Permille(500).of(65_535), Some(32_767));
+        assert_eq!(Permille(1000).of(7), Some(7));
+        assert_eq!(Permille(2500).of(4), Some(10));
+        assert_eq!(Permille(1).of(999), Some(0));
+        assert_eq!(
+            Permille(u32::MAX).of(u64::from(u32::MAX)),
+            Some(18_446_744_065_119_617)
+        );
+        assert_eq!(Permille(2).of(u64::MAX), None);
     }
 
     #[test]

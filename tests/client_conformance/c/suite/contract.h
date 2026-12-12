@@ -129,6 +129,8 @@ static nx_connect_options *suite_options(void) {
     suite_check(nx_connect_options_limit(options, NX_LIMIT_SEND_BUFFER_BYTES, 1048576));
     suite_check(nx_connect_options_limit(options, NX_LIMIT_MAX_ERROR_RESET_STREAMS, 1024));
     suite_check(nx_connect_options_limit(options, NX_LIMIT_REMEMBERED_RESET_STREAMS, 50));
+    suite_check(nx_connect_options_limit(options, NX_LIMIT_DATA_FRAME_BUDGET_PERMILLE, 500));
+    suite_check(nx_connect_options_limit(options, NX_LIMIT_MAX_EMPTY_DATA_FRAMES, 100));
     memset(certificate, 0, length); /* B-4: the setter copied the caller's bytes. */
     return options;
 }
@@ -695,6 +697,11 @@ static void test_boundary_fields_and_arguments(void) {
                NX_ERROR_INVALID_ARGUMENT);
     suite_kind(nx_connect_options_limit(options, NX_LIMIT_REMEMBERED_RESET_STREAMS, 0),
                NX_ERROR_INVALID_ARGUMENT);
+    suite_kind(nx_connect_options_limit(options, NX_LIMIT_DATA_FRAME_BUDGET_PERMILLE, 0),
+               NX_ERROR_INVALID_ARGUMENT);
+    suite_kind(nx_connect_options_limit(options, NX_LIMIT_MAX_EMPTY_DATA_FRAMES,
+                                        (uint64_t)UINT32_MAX + 1),
+               NX_ERROR_INVALID_ARGUMENT);
     suite_check(nx_connect_options_timeout(options, NX_TIMEOUT_CONNECT, 0));
     nx_session *session = NULL;
     suite_kind(nx_session_connect(suite_bytes("http://127.0.0.1:1"), 18, NULL, 0, options,
@@ -746,7 +753,8 @@ static void test_boundary_public_enumeration_domains(void) {
         NX_TIMEOUT_CONNECTION_ATTEMPT_DELAY);
     DOMAIN(nx_window_kind, NX_WINDOW_STREAM, NX_WINDOW_CONNECTION);
     DOMAIN(nx_limit_kind, NX_LIMIT_CALL_QUEUE_CAPACITY, NX_LIMIT_HEADER_LIST_BYTES,
-        NX_LIMIT_SEND_BUFFER_BYTES, NX_LIMIT_MAX_ERROR_RESET_STREAMS, NX_LIMIT_REMEMBERED_RESET_STREAMS);
+        NX_LIMIT_SEND_BUFFER_BYTES, NX_LIMIT_MAX_ERROR_RESET_STREAMS, NX_LIMIT_REMEMBERED_RESET_STREAMS,
+        NX_LIMIT_DATA_FRAME_BUDGET_PERMILLE, NX_LIMIT_MAX_EMPTY_DATA_FRAMES);
     DOMAIN(nx_error_kind, NX_ERROR_INVALID_ARGUMENT, NX_ERROR_CONNECT, NX_ERROR_TRANSPORT,
         NX_ERROR_UNCERTAIN, NX_ERROR_REJECTED, NX_ERROR_DEADLINE, NX_ERROR_CANCELLED,
         NX_ERROR_OVERFLOW, NX_ERROR_PROTOCOL, NX_ERROR_TYPE, NX_ERROR_CLOSED,

@@ -371,12 +371,12 @@ impl Service<http::Uri> for NodeTraceConnector {
 /// it sends no request metadata, compresses nothing and reads no environment variable, which
 /// the OTLP exporter library's builder always does.
 struct NodeSpanExporter {
-    client: Option<TraceServiceClient<otel_tonic::transport::Channel>>,
+    client: Option<TraceServiceClient<tonic::transport::Channel>>,
     resource: ResourceAttributesWithSchema,
 }
 
 impl NodeSpanExporter {
-    fn new(channel: otel_tonic::transport::Channel) -> Self {
+    fn new(channel: tonic::transport::Channel) -> Self {
         Self {
             client: Some(TraceServiceClient::new(channel)),
             resource: ResourceAttributesWithSchema::default(),
@@ -428,7 +428,7 @@ impl TraceExporter {
     /// A lazy channel to the collector: creating it performs no lookup or dial. The export
     /// timeout bounds reaching the collector and each export request.
     fn new(endpoint: http::Uri, timeout: Duration) -> Self {
-        let endpoint = otel_tonic::transport::Endpoint::from(endpoint).timeout(timeout);
+        let endpoint = tonic::transport::Endpoint::from(endpoint).timeout(timeout);
         let (dns, receiver) = watch::channel(None);
         let channel =
             endpoint.connect_with_connector_lazy(NodeTraceConnector { receiver, timeout });

@@ -14,7 +14,8 @@ use std::{
 use futures_util::{FutureExt as _, future::Map};
 use http_body::{Body as HttpBody, Frame, SizeHint};
 use otel_prost::bytes::Bytes;
-use otel_tonic::{
+use thiserror::Error;
+use tonic::{
     Code as GrpcCode, Status as GrpcStatus,
     body::Body as GrpcBody,
     codegen::{
@@ -23,7 +24,6 @@ use otel_tonic::{
     },
     transport::{Channel, Error as TransportError},
 };
-use thiserror::Error;
 
 /// A status actually sent by the collector. Tonic otherwise gives a local receive-size refusal
 /// and an equally coded collector answer the same source-free `Status`.

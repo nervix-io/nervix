@@ -489,7 +489,7 @@ pub use schema::{
 };
 pub use schema_fingerprint::SchemaFingerprint;
 pub use settings::{
-    ClusterParameters, Prerequisites, SHORTEST_POSITIVE_DURATION, Setting, SettingClass,
+    ClusterParameters, Permille, Prerequisites, SHORTEST_POSITIVE_DURATION, Setting, SettingClass,
     SettingDefinition,
 };
 pub use show_wasm_state::{ShowWasmProcessorState, WasmStateInspectionFormat};

@@ -1734,7 +1734,7 @@ dependencies = [
  "tokio",
  "tokio-stream",
  "tokio-util",
- "tonic 0.14.9",
+ "tonic",
  "tower-service",
  "url",
  "winapi",
@@ -1748,7 +1748,7 @@ checksum = "85a885520bf6249ab931a764ffdb87b0ceef48e6e7d807cfdb21b751e086e1ad"
 dependencies = [
  "prost 0.14.6",
  "prost-types 0.14.6",
- "tonic 0.14.9",
+ "tonic",
  "tonic-prost",
  "ureq",
 ]
@@ -4474,8 +4474,8 @@ checksum = "17e2ac29387b1aa07a1e448f7bb4f35b500787971e965b02842b900afa5c8f6f"
 
 [[package]]
 name = "h2"
-version = "0.4.20"
-source = "git+https://github.com/nervix-io/h2.git?rev=f81b35a091efff45439e4785b3c53c85949a7b7f#f81b35a091efff45439e4785b3c53c85949a7b7f"
+version = "0.4.21"
+source = "git+https://github.com/nervix-io/h2.git?rev=1799e262b00fdaa5c74ba1a5e49d3812f5c70f5e#1799e262b00fdaa5c74ba1a5e49d3812f5c70f5e"
 dependencies = [
  "atomic-waker",
  "bytes",
@@ -4753,7 +4753,7 @@ dependencies = [
  "rand 0.10.3",
  "resolv-conf",
  "smallvec",
- "system-configuration",
+ "system-configuration 0.7.0",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
@@ -4884,9 +4884,8 @@ dependencies = [
 
 [[package]]
 name = "hyper"
-version = "1.12.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2c3e324da4c95177d6291d4c8730197c0d1822f8a9766814a4a44fa5ab797c9c"
+version = "1.13.1"
+source = "git+https://github.com/nervix-io/hyper.git?rev=961ed5ac5157371b00cc9925791b0a5cf4f833c3#961ed5ac5157371b00cc9925791b0a5cf4f833c3"
 dependencies = [
  "atomic-waker",
  "bytes",
@@ -4951,9 +4950,8 @@ dependencies = [
 
 [[package]]
 name = "hyper-util"
-version = "0.1.21"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ddc03d96684f9226b8a787cdb71488417b53ab5ea8fdb1dac946cb9431cc8bff"
+version = "0.1.22"
+source = "git+https://github.com/nervix-io/hyper-util.git?rev=f9360849ca6519acd2592caabf7711d46eab210c#f9360849ca6519acd2592caabf7711d46eab210c"
 dependencies = [
  "base64 0.23.1",
  "bytes",
@@ -4968,7 +4966,8 @@ dependencies = [
  "percent-encoding",
  "pin-project-lite",
  "socket2 0.6.5",
- "system-configuration",
+ "sync_wrapper",
+ "system-configuration 0.8.0",
  "tokio",
  "tower-service",
  "tracing",
@@ -6950,6 +6949,7 @@ dependencies = [
  "nervix-primitives",
  "nervix-recovery",
  "nervix-test-environment",
+ "pin-project-lite",
  "serde",
  "serde_json",
  "shuttle",
@@ -6960,7 +6960,7 @@ dependencies = [
  "tikv-jemalloc-ctl",
  "tikv-jemallocator",
  "tokio",
- "tonic 0.13.1",
+ "tonic",
  "tower-service",
  "tracing",
  "url",
@@ -6985,7 +6985,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
- "tonic 0.13.1",
+ "tonic",
  "url",
  "uuid",
 ]
@@ -7045,7 +7045,7 @@ dependencies = [
  "nervix-primitives",
  "pyo3",
  "pyo3-build-config",
- "tonic 0.13.1",
+ "tonic",
  "url",
  "uuid",
 ]
@@ -7069,7 +7069,7 @@ dependencies = [
  "rb-sys-env",
  "tempfile",
  "tokio",
- "tonic 0.13.1",
+ "tonic",
  "url",
 ]
 
@@ -7093,7 +7093,7 @@ dependencies = [
  "strum 0.26.3",
  "thiserror 2.0.21",
  "tokio-tungstenite 0.24.0",
- "tonic 0.13.1",
+ "tonic",
  "url",
  "uuid",
 ]
@@ -7456,7 +7456,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
- "tonic 0.14.9",
+ "tonic",
  "tonic-types",
  "tracing",
  "url",
@@ -8380,8 +8380,7 @@ dependencies = [
  "tokio-tungstenite 0.24.0",
  "tokio-util",
  "toml 0.8.2",
- "tonic 0.13.1",
- "tonic 0.14.9",
+ "tonic",
  "tonic-types",
  "tower-service",
  "tracing",
@@ -8543,8 +8542,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tokio-tungstenite 0.24.0",
- "tonic 0.13.1",
- "tonic 0.14.9",
+ "tonic",
  "tower",
  "tower-service",
  "tracing",
@@ -9464,7 +9462,7 @@ dependencies = [
  "opentelemetry",
  "opentelemetry_sdk",
  "prost 0.14.6",
- "tonic 0.14.9",
+ "tonic",
  "tonic-prost",
 ]
 
@@ -13232,6 +13230,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "system-configuration"
+version = "0.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "501336eb7ba9e417300a6a0fa985721065467aa83a6dcf0422a8e43e4c0328fa"
+dependencies = [
+ "bitflags 2.13.2",
+ "core-foundation 0.10.1",
+ "system-configuration-sys",
+]
+
+[[package]]
 name = "system-configuration-sys"
 version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -13810,39 +13819,8 @@ checksum = "009dbb7700f11c55ef83aebbe4c0e9cf1f1ac0844bd8d6f00dc38f302026e13a"
 
 [[package]]
 name = "tonic"
-version = "0.13.1"
-source = "git+https://github.com/nervix-io/grpc-rust.git?rev=dba49c9fc39bfbecf6ed42e9a42e797527150b68#dba49c9fc39bfbecf6ed42e9a42e797527150b68"
-dependencies = [
- "async-trait",
- "axum",
- "base64 0.22.1",
- "bytes",
- "h2",
- "http",
- "http-body",
- "http-body-util",
- "hyper",
- "hyper-timeout",
- "hyper-util",
- "percent-encoding",
- "pin-project",
- "prost 0.13.5",
- "socket2 0.5.10",
- "tokio",
- "tokio-rustls",
- "tokio-stream",
- "tower",
- "tower-layer",
- "tower-service",
- "tracing",
- "webpki-roots 0.26.11",
-]
-
-[[package]]
-name = "tonic"
-version = "0.14.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e2cdfc673aabd30fe8fee92e65837b644c37c5d47f0f97ae6d5e0f1237d15e1b"
+version = "0.14.10"
+source = "git+https://github.com/nervix-io/grpc-rust.git?rev=7a64787a71bb42e495a28c5153c4cfd1c660f219#7a64787a71bb42e495a28c5153c4cfd1c660f219"
 dependencies = [
  "async-trait",
  "axum",
@@ -13873,13 +13851,13 @@ dependencies = [
 
 [[package]]
 name = "tonic-prost"
-version = "0.14.9"
+version = "0.14.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "eba464054e2226f182a34489b8b079bf4c6e3e7ab5fd7fc30e024f24aa92a484"
+checksum = "661635665bad9a3fe07d971e82b445144a7821a2e30658a8ba42ac16a7018179"
 dependencies = [
  "bytes",
  "prost 0.14.6",
- "tonic 0.14.9",
+ "tonic",
 ]
 
 [[package]]
@@ -13890,7 +13868,7 @@ checksum = "ccbb6c31deb8e99dcdf87df19c5289b7838a600da74a8224baa671e52fe7c5ad"
 dependencies = [
  "prost 0.14.6",
  "prost-types 0.14.6",
- "tonic 0.14.9",
+ "tonic",
 ]
 
 [[package]]

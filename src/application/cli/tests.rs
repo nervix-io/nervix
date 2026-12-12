@@ -46,7 +46,7 @@ const SETTINGS_HEADINGS: [&str; 22] = [
 ];
 
 /// Every setting the settings groups declare, by the name its definition gives it.
-const SETTING_NAMES: [&str; 252] = [
+const SETTING_NAMES: [&str; 256] = [
     "runtime-delivery-capacity",
     "runtime-ingest-group-max-rows",
     "runtime-ingest-group-idle-flush",
@@ -214,6 +214,10 @@ const SETTING_NAMES: [&str; 252] = [
     "grpc-send-buffer-bytes",
     "grpc-max-pending-reset-streams",
     "grpc-max-error-reset-streams",
+    "grpc-remembered-reset-streams",
+    "grpc-reset-stream-duration",
+    "grpc-data-frame-budget-permille",
+    "grpc-max-empty-data-frames",
     "grpc-keepalive-interval",
     "grpc-keepalive-timeout",
     "listener-tcp-keepalive-time",
