@@ -1,0 +1,115 @@
+cbmc_version = "6.11.0"
+kani_commit = "87c87010eda7797d7fa14033ca68bcbe17184a63"
+kani_version = "0.68.0"
+rust_toolchain = "nightly-2026-11-21"
+rustc_commit = "c7d5ba59d8e11ee2e2204b173458eec4cb41c973"
+target = "x86_64-unknown-linux-gnu"
+version = 1
+
+[[proof]]
+assumptions = "live relay, readers present, no queued writers, nonzero weight equal to the remaining room"
+bound = "all positive u64 limits and all used counts below the limit"
+harness = "budget::kani_proofs::a_live_relay_grants_every_exact_fit"
+id = "relay-exact-fit"
+invariant = "the real charge grants, fills the limit exactly, and preserves every other State field"
+package = "nervix-relay-channel"
+solver = "cadical"
+source = "crates/relay-channel/src/budget/kani_proofs.rs"
+timeout_seconds = 45
+witnesses = 3
+
+[[proof]]
+assumptions = "nanoseconds as whole units and each write rounding policy"
+bound = "all i64 nanosecond inputs and the reachable ranges of signed quotient and remainder"
+harness = "count::kani_proofs::write_nanoseconds"
+id = "duration-write-nanoseconds"
+invariant = "writes select the prescribed whole count or refuse a fraction without a rounding rule"
+package = "nervix-duration-interchange"
+solver = "cadical"
+source = "crates/duration-interchange/src/count/kani_proofs.rs"
+timeout_seconds = 45
+witnesses = 4
+
+[[proof]]
+assumptions = "microseconds as whole units and each write rounding policy"
+bound = "all i64 nanosecond inputs and the reachable ranges of signed quotient and remainder"
+harness = "count::kani_proofs::write_microseconds"
+id = "duration-write-microseconds"
+invariant = "writes select the prescribed whole count or refuse a fraction without a rounding rule"
+package = "nervix-duration-interchange"
+solver = "cadical"
+source = "crates/duration-interchange/src/count/kani_proofs.rs"
+timeout_seconds = 45
+witnesses = 8
+
+[[proof]]
+assumptions = "milliseconds as whole units and each write rounding policy"
+bound = "all i64 nanosecond inputs and the reachable ranges of signed quotient and remainder"
+harness = "count::kani_proofs::write_milliseconds"
+id = "duration-write-milliseconds"
+invariant = "writes select the prescribed whole count or refuse a fraction without a rounding rule"
+package = "nervix-duration-interchange"
+solver = "cadical"
+source = "crates/duration-interchange/src/count/kani_proofs.rs"
+timeout_seconds = 45
+witnesses = 8
+
+[[proof]]
+assumptions = "seconds as whole units and each write rounding policy"
+bound = "all i64 nanosecond inputs and the reachable ranges of signed quotient and remainder"
+harness = "count::kani_proofs::write_seconds"
+id = "duration-write-seconds"
+invariant = "writes select the prescribed whole count or refuse a fraction without a rounding rule"
+package = "nervix-duration-interchange"
+solver = "cadical"
+source = "crates/duration-interchange/src/count/kani_proofs.rs"
+timeout_seconds = 45
+witnesses = 8
+
+[[proof]]
+assumptions = "nanoseconds as whole units"
+bound = "all i128 whole counts"
+harness = "count::kani_proofs::read_nanoseconds"
+id = "duration-read-nanoseconds"
+invariant = "reads return exact representable nanoseconds or refuse the count with its unit"
+package = "nervix-duration-interchange"
+solver = "cadical"
+source = "crates/duration-interchange/src/count/kani_proofs.rs"
+timeout_seconds = 45
+witnesses = 6
+
+[[proof]]
+assumptions = "microseconds as whole units"
+bound = "all i128 whole counts"
+harness = "count::kani_proofs::read_microseconds"
+id = "duration-read-microseconds"
+invariant = "reads return exact representable nanoseconds or refuse the count with its unit"
+package = "nervix-duration-interchange"
+solver = "cadical"
+source = "crates/duration-interchange/src/count/kani_proofs.rs"
+timeout_seconds = 45
+witnesses = 6
+
+[[proof]]
+assumptions = "milliseconds as whole units"
+bound = "all i128 whole counts"
+harness = "count::kani_proofs::read_milliseconds"
+id = "duration-read-milliseconds"
+invariant = "reads return exact representable nanoseconds or refuse the count with its unit"
+package = "nervix-duration-interchange"
+solver = "cadical"
+source = "crates/duration-interchange/src/count/kani_proofs.rs"
+timeout_seconds = 45
+witnesses = 6
+
+[[proof]]
+assumptions = "seconds as whole units"
+bound = "all i128 whole counts"
+harness = "count::kani_proofs::read_seconds"
+id = "duration-read-seconds"
+invariant = "reads return exact representable nanoseconds or refuse the count with its unit"
+package = "nervix-duration-interchange"
+solver = "cadical"
+source = "crates/duration-interchange/src/count/kani_proofs.rs"
+timeout_seconds = 45
+witnesses = 6

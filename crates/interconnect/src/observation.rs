@@ -150,6 +150,7 @@ impl ConnectionFailureReason {
             | TransportError::Closed(_) => Self::Setup,
             TransportError::RelayAckTiming
             | TransportError::Settings
+            | TransportError::InvalidConnectionSlot { .. }
             | TransportError::InvalidHandshake(_)
             | TransportError::StaleRoute { .. }
             | TransportError::InvalidServerName(_)
@@ -163,10 +164,10 @@ impl ConnectionFailureReason {
             | TransportError::RelayGrantRefused(_)
             | TransportError::RelayCancelled
             | TransportError::RelayIndeterminate
-            | TransportError::RelayRejected(_) => Self::Handshake,
+            | TransportError::RelayRejected(_)
+            | TransportError::RelayBodyInterrupted => Self::Handshake,
             TransportError::Http2StreamCapacity { .. }
             | TransportError::PoolExhausted
-            | TransportError::IncomingQueueFull
             | TransportError::RelayBoundsRefused(_)
             | TransportError::BulkReceiveWindowRefused { .. } => Self::Capacity,
             TransportError::ShuttingDown => Self::Closed,
@@ -195,7 +196,6 @@ impl StreamResetReason {
             | TransportError::ConnectionSetupTimeout { .. } => Self::Deadline,
             TransportError::Http2StreamCapacity { .. }
             | TransportError::PoolExhausted
-            | TransportError::IncomingQueueFull
             | TransportError::PayloadTooLarge { .. }
             | TransportError::BulkReceiveWindowRefused { .. }
             | TransportError::RelayBoundsRefused(_)
@@ -216,6 +216,7 @@ impl StreamResetReason {
             | TransportError::BulkReceiveWindowUnbacked { .. }
             | TransportError::InvalidServerName(_)
             | TransportError::Settings
+            | TransportError::InvalidConnectionSlot { .. }
             | TransportError::InvalidHandshake(_) => Self::Malformed,
             TransportError::Io(_)
             | TransportError::Tls(_)
@@ -227,6 +228,7 @@ impl StreamResetReason {
             | TransportError::RelayCancelled
             | TransportError::RelayIndeterminate
             | TransportError::RelayRejected(_)
+            | TransportError::RelayBodyInterrupted
             | TransportError::RefusedByPeer { .. }
             | TransportError::IncompatiblePeer { .. }
             | TransportError::StaleRoute { .. } => Self::Peer,
@@ -257,7 +259,6 @@ pub(crate) struct TransportObservations {
     connections_established: ClassCounters,
     connection_failures: ClassReasonCounters<{ ConnectionFailureReason::COUNT }>,
     stream_resets: ClassReasonCounters<{ StreamResetReason::COUNT }>,
-    quota_failures: DirectionSubquotaCounters,
     requests: [[AtomicU64; RequestSubquota::COUNT]; RequestOutcome::COUNT],
     request_nanos: [AtomicU64; RequestSubquota::COUNT],
     relay_outcomes: [AtomicU64; RelayAdmissionOutcome::COUNT],
@@ -273,10 +274,6 @@ struct ClassCounters([AtomicU64; PoolClass::COUNT]);
 /// One counter per traffic class and reason.
 #[derive(Debug)]
 struct ClassReasonCounters<const REASONS: usize>([[AtomicU64; REASONS]; PoolClass::COUNT]);
-
-/// One counter per direction and reserved request subquota.
-#[derive(Debug, Default)]
-struct DirectionSubquotaCounters([[AtomicU64; RequestSubquota::COUNT]; ConnectionDirection::COUNT]);
 
 impl<const REASONS: usize> Default for ClassReasonCounters<REASONS> {
     fn default() -> Self {
@@ -297,10 +294,6 @@ impl TransportObservations {
 
     pub(crate) fn stream_reset(&self, class: PoolClass, reason: StreamResetReason) {
         self.stream_resets.0[class.index()][reason.index()].fetch_add(1, Ordering::AcqRel);
-    }
-
-    pub(crate) fn quota_failure(&self, direction: ConnectionDirection, subquota: RequestSubquota) {
-        self.quota_failures.0[direction.index()][subquota.index()].fetch_add(1, Ordering::AcqRel);
     }
 
     /// Count one finished typed request and the round trip it took. The liveness subquota is the
@@ -348,11 +341,6 @@ impl TransportObservations {
             }),
             connection_failures: read_class_reasons(&self.connection_failures),
             stream_resets: read_class_reasons(&self.stream_resets),
-            quota_failures: std::array::from_fn(|direction| {
-                std::array::from_fn(|subquota| {
-                    self.quota_failures.0[direction][subquota].load(Ordering::Acquire)
-                })
-            }),
             requests: std::array::from_fn(|outcome| {
                 std::array::from_fn(|subquota| {
                     self.requests[outcome][subquota].load(Ordering::Acquire)
@@ -395,7 +383,6 @@ pub struct TransportCounters {
     pub connections_established: [u64; PoolClass::COUNT],
     pub connection_failures: [[u64; ConnectionFailureReason::COUNT]; PoolClass::COUNT],
     pub stream_resets: [[u64; StreamResetReason::COUNT]; PoolClass::COUNT],
-    pub quota_failures: [[u64; RequestSubquota::COUNT]; ConnectionDirection::COUNT],
     pub requests: [[u64; RequestSubquota::COUNT]; RequestOutcome::COUNT],
     /// Time typed requests spent between submission and their result, by reserved subquota.
     pub request_time: [Duration; RequestSubquota::COUNT],

@@ -28,7 +28,7 @@ Feature: NATS TLS resource mounts
         FROM WIRE SCHEMA notification_wire
         TO SCHEMA notification;
         CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
-        CREATE IF NOT EXISTS PARAMETRIZER by_nats_notifications SCHEMA user_id_branch TTL 5m;
+        CREATE IF NOT EXISTS PARAMETRIZER by_nats_notifications SCHEMA user_id_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
         CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_nats_notifications;
         CREATE RELAY delivered SCHEMA notification PARAMETRIZED BY by_nats_notifications;
         CREATE NATS CLIENT nats_tls
@@ -44,16 +44,15 @@ Feature: NATS TLS resource mounts
         INHERIT ALL
         PARAMETRIZED BY by_nats_notifications
         SET user_id = message.user_id
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE NATS SUBJECT EMITTER forwarded FROM notifications
         TO nats_tls SUBJECT 'tls_forwarded_{{test_id}}' MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 1s
-        ENCODE USING notification_codec INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        ON LOST IN FLIGHT RESEND ENCODE USING notification_codec INHERIT ALL FLUSH IMMEDIATE;
         CREATE NATS SUBJECT INGESTOR returning
         FROM nats_tls SUBJECT 'tls_forwarded_{{test_id}}' QUEUE GROUP 'tls_return_{{test_id}}' INSTANCES 1 MODE NO ACK
         ON QUIESCE DROP DECODE USING notification_codec
         TO delivered INHERIT ALL PARAMETRIZED BY by_nats_notifications SET user_id = message.user_id
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
         CREATE SUBSCRIPTION notifications_subscription TO delivered;
         START;
       """

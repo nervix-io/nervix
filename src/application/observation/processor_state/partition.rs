@@ -14,10 +14,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use nervix_execution::{
-    ADMISSION_TOKEN_BYTES, Cancellation, CpuClass, Executor, GrowingCharge, MemoryClass,
-    Reservation,
-};
+use nervix_execution::{ADMISSION_TOKEN_BYTES, Executor, GrowingCharge, Reservation};
 use nervix_models::{ClusterNodeIncarnation, ClusterNodeName, ResolvedParametrizerPartitions};
 
 use super::*;
@@ -107,19 +104,19 @@ impl PartitionInspection {
 
     /// Record one unit's catalog. A class without room for it records nothing and reports the
     /// charge the census needs, which the whole read starts again under.
-    pub(in crate::application::observation) fn record(
+    pub(in crate::application::observation) async fn record(
         &mut self,
         unit: Unit,
         catalog: nervix_models::StateInspectionKeyCatalog,
-        cancellation: &Cancellation,
     ) -> Result<InspectionGrowth, StateInspectionRejection> {
         if let InspectionGrowth::Short { needed } = self.reserve(catalog.len())? {
             return Ok(InspectionGrowth::Short { needed });
         }
+        // The catalog is recorded on the caller's task in cooperative units of keys, yielding
+        // between them; the read's deadline ends it between two units.
+        let mut cooperative = nervix_execution::CooperativeUnits::new();
         for key in catalog.fingerprints() {
-            cancellation
-                .check()
-                .map_err(|error| inspection_refusal(error, StateInspectionRejection::Deadline))?;
+            cooperative.item().await;
             let origin = catalog.origin(key);
             let current = if self.partitions.is_inherited() {
                 origin.map(|origin| self.partitions.unit_of(origin.partition.seed()))
@@ -248,6 +245,7 @@ impl SessionServiceImpl {
                         max_rows: 0,
                         max_bytes: 0,
                         preferred_body_bytes: 0,
+                        remaining: None,
                         target: ClusterNodeIdentity::new(owner, incarnation),
                     },
                     plan,
@@ -261,7 +259,7 @@ impl SessionServiceImpl {
             if count != page.descriptor.counts.branches {
                 return Err(StateInspectionRejection::NotReady);
             }
-            match inspection.recorded(pages, *unit, catalog).await? {
+            match inspection.recorded(*unit, catalog).await? {
                 RecordedCensus::Grown(grown) => inspection = grown,
                 RecordedCensus::Short { needed } => return Ok(CensusCapture::Short { needed }),
             }
@@ -296,24 +294,16 @@ pub(in crate::application::observation) enum RecordedCensus {
 }
 
 impl PartitionInspection {
-    /// Record one unit's catalog on the bulk workers.
+    /// Record one unit's catalog, cooperatively on the caller's task.
     pub(in crate::application::observation) async fn recorded(
         mut self,
-        executor: &Executor,
         unit: Unit,
         catalog: nervix_models::StateInspectionKeyCatalog,
     ) -> Result<RecordedCensus, StateInspectionRejection> {
-        executor
-            .run_cpu(
-                CpuClass::Bulk,
-                executor.charge_nothing(MemoryClass::Bulk),
-                move |_charge, cancellation| match self.record(unit, catalog, cancellation)? {
-                    InspectionGrowth::Grown => Ok(RecordedCensus::Grown(self)),
-                    InspectionGrowth::Short { needed } => Ok(RecordedCensus::Short { needed }),
-                },
-            )
-            .await
-            .map_err(|error| inspection_refusal(error, StateInspectionRejection::NotReady))?
+        match self.record(unit, catalog).await? {
+            InspectionGrowth::Grown => Ok(RecordedCensus::Grown(self)),
+            InspectionGrowth::Short { needed } => Ok(RecordedCensus::Short { needed }),
+        }
     }
 }
 
@@ -321,7 +311,7 @@ impl PartitionInspection {
 mod tests {
     use std::num::NonZeroU16;
 
-    use nervix_execution::{ADMISSION_TOKEN_BYTES, Executor};
+    use nervix_execution::{ADMISSION_TOKEN_BYTES, Executor, MemoryClass};
 
     use super::*;
 
@@ -385,25 +375,20 @@ mod tests {
                         nervix_models::StateInspectionKeyCatalog::Direct(BTreeSet::new())
                     };
                     let mut inspection = fixture(&executor, case.count, 1_048_576);
-                    let admission = executor
-                        .try_reserve(MemoryClass::Bulk, ADMISSION_TOKEN_BYTES)
-                        .assured("bounded job admission");
                     let holder = case.holder;
                     let claimant = case.claimant;
-                    inspection = executor
-                        .run_cpu(CpuClass::Bulk, admission, move |_charge, cancellation| {
-                            if claimant_first {
-                                inspection.record(claimant, claimed, cancellation)?;
-                                inspection.record(holder, held, cancellation)?;
-                            } else {
-                                inspection.record(holder, held, cancellation)?;
-                                inspection.record(claimant, claimed, cancellation)?;
-                            }
-                            Ok::<_, StateInspectionRejection>(inspection)
-                        })
-                        .await
-                        .assured("the bounded job completes")
-                        .assured("one holder and its claimant are consistent");
+                    let recorded = if claimant_first {
+                        match inspection.record(claimant, claimed).await {
+                            Ok(_) => inspection.record(holder, held).await,
+                            Err(rejection) => Err(rejection),
+                        }
+                    } else {
+                        match inspection.record(holder, held).await {
+                            Ok(_) => inspection.record(claimant, claimed).await,
+                            Err(rejection) => Err(rejection),
+                        }
+                    };
+                    recorded.assured("one holder and its claimant are consistent");
                     let excluded = inspection
                         .exclusions(holder)
                         .assured("the holder was sampled");
@@ -482,22 +467,15 @@ mod tests {
                     unit: Unit::partition(unit),
                 }
             });
-            let charge = executor
-                .try_reserve(MemoryClass::Bulk, ADMISSION_TOKEN_BYTES)
-                .assured("bounded job admission");
-            let inspection = executor
-                .run_cpu(CpuClass::Bulk, charge, move |_charge, cancellation| {
-                    for index in order {
-                        let origin = origins[index];
-                        let mut catalog = nervix_models::StateInspectionKeyCatalog::requested();
-                        catalog.insert(key, Some(origin));
-                        inspection.record(origin.unit, catalog, cancellation)?;
-                    }
-                    Ok::<_, StateInspectionRejection>(inspection)
-                })
-                .await
-                .assured("the bounded census job runs")
-                .assured("the catalogs are coherent");
+            for index in order {
+                let origin = origins[index];
+                let mut catalog = nervix_models::StateInspectionKeyCatalog::requested();
+                catalog.insert(key, Some(origin));
+                inspection
+                    .record(origin.unit, catalog)
+                    .await
+                    .assured("the catalogs are coherent");
+            }
             for (unit, excluded) in [(3, true), (1, true), (2, false)] {
                 assert_eq!(
                     inspection
@@ -534,21 +512,14 @@ mod tests {
     async fn a_census_is_refused_before_retaining_a_catalog_beyond_its_byte_budget() {
         let executor = Executor::default();
         let mut inspection = fixture(&executor, 8, 1);
-        let admission = executor
-            .try_reserve(MemoryClass::Bulk, ADMISSION_TOKEN_BYTES)
-            .assured("bounded job admission");
-        executor
-            .run_cpu(CpuClass::Bulk, admission, move |_charge, cancellation| {
-                let result = inspection.record(
-                    Unit::partition(1),
-                    nervix_models::StateInspectionKeyCatalog::Direct(BTreeSet::from([key(5)])),
-                    cancellation,
-                );
-                assert_eq!(result, Err(StateInspectionRejection::ReplyTooLarge));
-                assert!(inspection.catalogs.is_empty());
-                assert!(inspection.owners.is_empty());
-            })
-            .await
-            .assured("the bounded job completes");
+        let result = inspection
+            .record(
+                Unit::partition(1),
+                nervix_models::StateInspectionKeyCatalog::Direct(BTreeSet::from([key(5)])),
+            )
+            .await;
+        assert_eq!(result, Err(StateInspectionRejection::ReplyTooLarge));
+        assert!(inspection.catalogs.is_empty());
+        assert!(inspection.owners.is_empty());
     }
 }

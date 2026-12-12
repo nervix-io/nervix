@@ -24,6 +24,7 @@ use std::fmt;
 
 use base64::Engine as _;
 use error_stack::{Report, ResultExt as _};
+use meticulous::OptionExt as _;
 use nervix_dns::DnsResolver;
 use percent_encoding::percent_decode_str;
 use reqwest::{Client as HttpClient, Proxy, redirect};
@@ -38,6 +39,49 @@ use crate::{
 /// The configuration key that names a client's proxy.
 const PROXY: &str = "proxy";
 
+/// The HTTP/2 receive windows of an HTTP client: how many bytes of one response, and of all the
+/// responses on one connection, the server may send before the client reads them. The client's
+/// `http2_stream_window_bytes` and `http2_connection_window_bytes` set them, or the defaults their
+/// declarations give, so they are always written into the driver explicitly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Http2Windows {
+    pub stream: u32,
+    pub connection: u32,
+}
+
+impl Http2Windows {
+    /// The windows `entries` set, or their declared defaults.
+    pub fn read(
+        entries: &[nervix_models::ClientConfigEntry],
+        label: &'static str,
+    ) -> Result<Self, Report<HttpClientConfigError>> {
+        use nervix_models::ClientConfigKey as K;
+        Ok(Self {
+            stream: Self::window(entries, label, K::HTTP2_STREAM_WINDOW)?,
+            connection: Self::window(entries, label, K::HTTP2_CONNECTION_WINDOW)?,
+        })
+    }
+
+    fn window(
+        entries: &[nervix_models::ClientConfigEntry],
+        label: &'static str,
+        key: nervix_models::ClientConfigKey,
+    ) -> Result<u32, Report<HttpClientConfigError>> {
+        let default = match key.presence {
+            nervix_models::ClientConfigPresence::Defaulted(default) => Some(default),
+            _ => None,
+        }
+        .verified("an HTTP/2 window key declares its default");
+        let value = optional_client_config_value(entries, key.name).unwrap_or(default);
+        let invalid = || HttpClientConfigError::InvalidHttp2Window {
+            label,
+            key: key.name,
+        };
+        key.validate(value).change_context_lazy(invalid)?;
+        value.parse::<u32>().change_context_lazy(invalid)
+    }
+}
+
 #[derive(Debug, Error)]
 pub enum HttpClientConfigError {
     #[error("invalid {label} timeout_ms")]
@@ -48,8 +92,22 @@ pub enum HttpClientConfigError {
     /// quoted, because its user information is a credential.
     #[error("invalid {label} proxy")]
     InvalidProxy { label: &'static str },
+    #[error("invalid {label} {key}")]
+    InvalidHttp2Window {
+        label: &'static str,
+        key: &'static str,
+    },
     #[error("failed to build {label} HTTP client")]
     Build { label: &'static str },
+}
+
+/// What a built client bounds of each request it sends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RequestDeadline {
+    /// The client's `timeout_ms` bounds the whole exchange, the response body included.
+    WholeExchange,
+    /// The connector bounds each wait of the exchange itself.
+    CallerBound,
 }
 
 pub struct HttpClientConfig<'a> {
@@ -160,8 +218,23 @@ impl<'a> HttpClientConfig<'a> {
     /// connection it chose closed before any of the request was written; that request never
     /// reached the server, and Reqwest offers no way to turn the pool's choice off.
     pub fn build(&self) -> Result<HttpClient, Report<HttpClientConfigError>> {
+        self.build_bounded_by(RequestDeadline::WholeExchange)
+    }
+
+    /// The client [`Self::build`] builds, except that no request has a deadline for its whole
+    /// exchange: a connector that reads a response body as it arrives, which may go on for as long
+    /// as its peer keeps sending, bounds the wait for each final response head by the client's
+    /// `timeout_ms` itself, and each wait for the body's next bytes by its `idle_timeout_ms`.
+    pub fn build_for_arriving_bodies(&self) -> Result<HttpClient, Report<HttpClientConfigError>> {
+        self.build_bounded_by(RequestDeadline::CallerBound)
+    }
+
+    fn build_bounded_by(
+        &self,
+        deadline: RequestDeadline,
+    ) -> Result<HttpClient, Report<HttpClientConfigError>> {
         let mut builder = self
-            .builder()?
+            .builder(deadline)?
             .no_proxy()
             .redirect(redirect::Policy::none());
         if let Some(proxy) = self.proxy()? {
@@ -186,17 +259,26 @@ impl<'a> HttpClientConfig<'a> {
         Ok(Some(proxy))
     }
 
-    fn builder(&self) -> Result<reqwest::ClientBuilder, Report<HttpClientConfigError>> {
+    fn builder(
+        &self,
+        deadline: RequestDeadline,
+    ) -> Result<reqwest::ClientBuilder, Report<HttpClientConfigError>> {
         // Reqwest's default policy sends a request again after an HTTP/2 refusal, `REFUSED_STREAM`
         // or a graceful `GOAWAY`, on a schedule the connector never sees. The refusal is the
         // attempt's failure instead, which the connector's own retry policy paces.
+        let windows = Http2Windows::read(self.entries, self.label)?;
         let mut builder = HttpClient::builder()
             .dns_resolver(self.dns.clone())
-            .retry(reqwest::retry::never());
+            .retry(reqwest::retry::never())
+            .http2_initial_stream_window_size(windows.stream)
+            .http2_initial_connection_window_size(windows.connection);
         let timeout = ConfiguredDeadline::timeout(self.entries)
             .change_context(HttpClientConfigError::InvalidTimeout { label: self.label })?;
-        if let Some(timeout) = timeout {
-            builder = builder.timeout(timeout.bound());
+        match (deadline, timeout) {
+            (RequestDeadline::WholeExchange, Some(timeout)) => {
+                builder = builder.timeout(timeout.bound());
+            }
+            (RequestDeadline::WholeExchange, None) | (RequestDeadline::CallerBound, _) => {}
         }
 
         let tls = RustlsClientConfigProvider::new(self.entries, self.policy)
@@ -215,7 +297,7 @@ impl<'a> HttpClientConfig<'a> {
     nervix::layer(harness, reason = "test module remains outside product execution")
 )]
 mod tests {
-    use meticulous::{OptionExt as _, ResultExt as _};
+    use meticulous::ResultExt as _;
     use nervix_dns::{DnsConfiguration, DnsConfigurationError};
     use nervix_models::ClientConfigEntry;
     use nervix_primitives::{net::TcpListener, sync::StdArc};
@@ -254,6 +336,41 @@ mod tests {
             .await
             .expect("the answer is writable");
         lines
+    }
+
+    /// A client's HTTP/2 windows are its own keys where it writes them and hyper 1.12's windows
+    /// otherwise, and a window the protocol cannot carry refuses the client by its key.
+    #[test]
+    fn a_clients_http2_windows_are_its_keys_or_their_declared_defaults() {
+        assert_eq!(
+            Http2Windows::read(&[], "http").expect("the declared defaults"),
+            Http2Windows {
+                stream: 2 * 1024 * 1024,
+                connection: 5 * 1024 * 1024,
+            }
+        );
+        let written = [
+            entry("http2_stream_window_bytes", "65535"),
+            entry("http2_connection_window_bytes", "1048576"),
+        ];
+        assert_eq!(
+            Http2Windows::read(&written, "http").expect("written windows"),
+            Http2Windows {
+                stream: 65_535,
+                connection: 1_048_576,
+            }
+        );
+        for (key, value) in [
+            ("http2_stream_window_bytes", "0"),
+            ("http2_connection_window_bytes", "2147483648"),
+        ] {
+            let refused = Http2Windows::read(&[entry(key, value)], "http")
+                .expect_err("a window outside the protocol's range");
+            assert!(matches!(
+                refused.current_context(),
+                HttpClientConfigError::InvalidHttp2Window { key: named, .. } if *named == key
+            ));
+        }
     }
 
     #[nervix_primitives::test]

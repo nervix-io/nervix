@@ -308,7 +308,7 @@ Feature: Node rules
         FROM WIRE SCHEMA transaction_wire
         TO SCHEMA transaction;
       CREATE SCHEMA tenant_branch ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY inbound SCHEMA transaction PARAMETRIZED BY by_tenant;
       CREATE RELAY scored SCHEMA transaction PARAMETRIZED BY by_tenant;
       CREATE VHOST edge rules-{{test_id}}.example.com;
@@ -318,7 +318,7 @@ Feature: Node rules
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING transaction_codec
         TO inbound INHERIT ALL PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE JUNCTION scorer FROM inbound PARAMETRIZED BY by_tenant
         TO scored INHERIT ALL FLUSH IMMEDIATE;
       CREATE PLACEMENT eu_only FOR scorer REQUIRE NODES WHERE tag('zone') = 'eu';
@@ -421,7 +421,7 @@ Feature: Node rules
         FROM WIRE SCHEMA transaction_wire
         TO SCHEMA transaction;
       CREATE SCHEMA tenant_branch ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY inbound SCHEMA transaction PARAMETRIZED BY by_tenant;
       CREATE RELAY deduped SCHEMA transaction PARAMETRIZED BY by_tenant;
       CREATE VHOST edge stopped-rules-{{test_id}}.example.com;
@@ -431,7 +431,7 @@ Feature: Node rules
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING transaction_codec
         TO inbound INHERIT ALL PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE DEDUPLICATOR dedup_txns FROM inbound
         DEDUPLICATE ON input.transaction_id MAX TIME 10m
         PARAMETRIZED BY by_tenant

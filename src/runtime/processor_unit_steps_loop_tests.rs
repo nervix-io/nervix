@@ -4,9 +4,10 @@
 //!
 //! - **Owns.** Tests of the unit's supervisor loop with a checkpoint, a claimant's release, an
 //!   eviction to the branch limit or an expiry held by a branch whose batch waits for a place on a
-//!   full data class.
+//!   full data class, and with a WASM reset's preparation held for longer than the unit's
+//!   lifecycle snapshot interval.
 //! - **Depends on.** The window fixture of the processor restore tests, the production supervisor
-//!   loop and the runtime's executor fixtures.
+//!   loop, the runtime's executor fixtures and the reset preparation's scenario barrier.
 //! - **Must not know.** Production control-plane orchestration or external connector behavior.
 
 #![cfg_attr(
@@ -22,16 +23,16 @@ use nervix_models::StateInspectionBranchSelection as Selection;
 use super::*;
 use crate::runtime::processor_partition_moves::HolderKeyRequest;
 
-/// Waits until a job waits for a place on the executor's data class, as a branch whose batch found
-/// the class full does.
+/// Waits until a job waits for a data-path permit of the executor, as a branch whose batch found
+/// every permit held does.
 async fn until_a_batch_waits_for_the_data_class(executor: &Executor) {
     timeout(WAIT, async {
-        while executor.snapshot().data_cpu.waiting == 0 {
+        while executor.snapshot().data_path.waiting == 0 {
             sleep(Duration::from_millis(10)).await;
         }
     })
     .await
-    .expect("the branch's batch waits for a place on the full data class");
+    .expect("the branch's batch waits for a held data-path permit");
 }
 
 /// Waits until the processor's inspection names exactly `branches`, reading it again while it
@@ -68,7 +69,7 @@ async fn begin_branch(
     until_inspected(processor, expected).await;
 }
 
-/// A checkpoint visits a branch whose batch waits for a place on the full data class. The
+/// A checkpoint visits a branch whose batch waits for a held data-path permit. The
 /// checkpoint waits for that branch while its unit keeps answering reads, and is answered once the
 /// branch took its batch.
 #[nervix_primitives::test]
@@ -90,7 +91,7 @@ async fn a_checkpoint_waiting_for_a_busy_branch_leaves_its_unit_answering_reads(
     )
     .await;
 
-    let filled = FilledCpuPlace::fill(&executor, nervix_execution::CpuClass::Data).await;
+    let filled = FilledCpuPlace::fill(&executor, nervix_execution::CpuSemaphore::DataPath).await;
     input
         .broadcast(fixture.input_batch(&alpha, 20, AckSet::empty()))
         .await
@@ -127,7 +128,7 @@ async fn a_checkpoint_waiting_for_a_busy_branch_leaves_its_unit_answering_reads(
         "the unit answers its read while its checkpoint waits"
     );
     assert!(
-        executor.snapshot().data_cpu.waiting >= 1,
+        executor.snapshot().data_path.waiting >= 1,
         "alpha's batch still waits for the data class while its unit answers"
     );
 
@@ -150,8 +151,8 @@ async fn a_checkpoint_waiting_for_a_busy_branch_leaves_its_unit_answering_reads(
     processor.stop().await;
 }
 
-/// A claimant asks a unit to release a key whose branch's batch waits for a place on the full
-/// data class. The release waits for that branch, while the unit keeps answering reads, which no
+/// A claimant asks a unit to release a key whose branch's batch waits for a held data-path
+/// permit. The release waits for that branch, while the unit keeps answering reads, which no
 /// longer name the key the release changes, and the claimant is answered once the branch has
 /// stopped.
 #[nervix_primitives::test]
@@ -218,7 +219,7 @@ async fn a_release_waiting_for_its_busy_branch_leaves_its_unit_answering_reads()
     let processor = fixture.start_in_transition(&runtime, &domain, &input);
     until_inspected(&processor, &[alpha.clone(), beta.clone()]).await;
 
-    let filled = FilledCpuPlace::fill(&executor, nervix_execution::CpuClass::Data).await;
+    let filled = FilledCpuPlace::fill(&executor, nervix_execution::CpuSemaphore::DataPath).await;
     input
         .broadcast(fixture.input_batch(&alpha, 20, AckSet::empty()))
         .await
@@ -239,7 +240,7 @@ async fn a_release_waiting_for_its_busy_branch_leaves_its_unit_answering_reads()
     // while the release waits for it.
     until_inspected(&processor, std::slice::from_ref(&beta)).await;
     assert!(
-        executor.snapshot().data_cpu.waiting >= 1,
+        executor.snapshot().data_path.waiting >= 1,
         "alpha's batch still waits for the data class while its unit answers"
     );
 
@@ -264,7 +265,7 @@ async fn a_release_waiting_for_its_busy_branch_leaves_its_unit_answering_reads()
 }
 
 /// A unit over its branch limit evicts its least recently active branch, whose batch waits for a
-/// place on the full data class. The eviction waits for that branch while the unit keeps
+/// held data-path permit. The eviction waits for that branch while the unit keeps
 /// answering reads, which no longer name it, and the branch leaves once it has stopped.
 #[nervix_primitives::test]
 async fn an_eviction_waiting_for_its_busy_branch_leaves_its_unit_answering_reads() {
@@ -287,7 +288,7 @@ async fn an_eviction_waiting_for_its_busy_branch_leaves_its_unit_answering_reads
     )
     .await;
 
-    let filled = FilledCpuPlace::fill(&executor, nervix_execution::CpuClass::Data).await;
+    let filled = FilledCpuPlace::fill(&executor, nervix_execution::CpuSemaphore::DataPath).await;
     input
         .broadcast(fixture.input_batch(&alpha, 20, AckSet::empty()))
         .await
@@ -301,7 +302,7 @@ async fn an_eviction_waiting_for_its_busy_branch_leaves_its_unit_answering_reads
         .expect("the input queues");
     until_inspected(&processor, std::slice::from_ref(&beta)).await;
     assert!(
-        executor.snapshot().data_cpu.waiting >= 1,
+        executor.snapshot().data_path.waiting >= 1,
         "alpha's batch still waits for the data class while its unit answers"
     );
 
@@ -327,7 +328,7 @@ async fn an_eviction_waiting_for_its_busy_branch_leaves_its_unit_answering_reads
     processor.stop().await;
 }
 
-/// An expiry scan finds a branch idle whose batch waits for a place on the full data class. The
+/// An expiry scan finds a branch idle whose batch waits for a held data-path permit. The
 /// expiry waits for that branch while the unit keeps answering reads, which no longer name it,
 /// and the branch leaves once it has stopped.
 #[nervix_primitives::test]
@@ -339,7 +340,7 @@ async fn an_expiry_waiting_for_its_busy_branch_leaves_its_unit_answering_reads()
     let (runtime, domain) = fixture.runtime(executor.clone(), &directory);
     let alpha = string_branch_key("tenant", "alpha");
     let input = RelayBroadcast::with_capacity(nonzero_capacity(4));
-    let filled = FilledCpuPlace::fill(&executor, nervix_execution::CpuClass::Data).await;
+    let filled = FilledCpuPlace::fill(&executor, nervix_execution::CpuSemaphore::DataPath).await;
     let processor =
         fixture.start_scanning_every(&runtime, &domain, &input, Duration::from_millis(50));
     processor.restored_lifecycle().await;
@@ -352,7 +353,7 @@ async fn an_expiry_waiting_for_its_busy_branch_leaves_its_unit_answering_reads()
     until_a_batch_waits_for_the_data_class(&executor).await;
     until_inspected(&processor, &[]).await;
     assert!(
-        executor.snapshot().data_cpu.waiting >= 1,
+        executor.snapshot().data_path.waiting >= 1,
         "alpha's batch still waits for the data class while its unit answers"
     );
 
@@ -371,5 +372,152 @@ async fn an_expiry_waiting_for_its_busy_branch_leaves_its_unit_answering_reads()
     })
     .await
     .expect("the expired branch leaves the unit's lifecycle once it has stopped");
+    processor.stop().await;
+}
+
+/// A runtime over a fresh state database whose processor units take their lifecycle snapshot every
+/// `snapshot_interval`, with the fixture's domain installed and a WASM processor's state identity
+/// published under the fixture's processor name.
+#[cfg(feature = "testing")]
+fn wasm_unit_runtime(
+    fixture: &OpenWindowFixture,
+    snapshot_interval: Duration,
+    directory: &tempfile::TempDir,
+) -> (Runtime, DomainName) {
+    let database = fjall::Database::builder(directory.path())
+        .open()
+        .expect("the state database opens");
+    let environment = RuntimeEnvironment {
+        db: Some(database),
+        ..RuntimeEnvironment::transient(single_worker_executor())
+    };
+    let settings = RuntimeSettings::resolve(Some(snapshot_interval), None)
+        .expect("the runtime settings declare no validation");
+    let runtime = Runtime::with_environment(environment, settings)
+        .expect("the runtime opens its state store");
+    let domain = domain("restarted");
+    install_unpaced_test_domain(&runtime, &domain);
+    publish_state_identity(
+        &runtime,
+        &domain,
+        ModelKind::WasmProcessor,
+        fixture.processor.clone(),
+    );
+    (runtime, domain)
+}
+
+/// Hands the unit one batch of `key` and returns how its acknowledgement ended.
+#[cfg(feature = "testing")]
+async fn settle_batch(
+    fixture: &OpenWindowFixture,
+    input: &RelayBroadcast<RelayRecordBatch>,
+    key: &Option<BranchKey>,
+    latency: i64,
+) -> AckOutcome {
+    let (acks, completion) = AckSet::root();
+    input
+        .broadcast(fixture.input_batch(key, latency, acks))
+        .await
+        .expect("the input queues");
+    ack_outcome(completion).await
+}
+
+/// A WASM reset's preparation stays held for longer than the unit's lifecycle snapshot interval,
+/// and a sibling branch's batch arrives meanwhile. The unit takes no lifecycle snapshot of its own
+/// while a reset holds it, so that snapshot sets no wake: a due wake comes before the unit's input,
+/// and one the unit could not act on kept it from taking any input until the reset ended. The unit
+/// takes the sibling's batch while the preparation is still held.
+#[cfg(feature = "testing")]
+#[nervix_primitives::test]
+async fn a_reset_held_past_the_lifecycle_snapshot_interval_leaves_its_unit_taking_sibling_input() {
+    let mut fixture = OpenWindowFixture::new();
+    // A WASM processor unit whose branches hold no guest: its reset's preparation stops the branch
+    // it selects and then waits at the scenario barrier, and each batch a branch takes is refused
+    // as work for a processor the branch does not hold, which settles the batch.
+    fixture.template.owner = NodeUnitRef::new(
+        NodeRef::new(
+            ModelKind::WasmProcessor,
+            RelayName::from(&fixture.processor),
+        ),
+        Unit::SINGLE,
+    );
+    fixture.template.processors = HashMap::default();
+    fixture.template.relays = HashMap::default();
+    let snapshot_interval = Duration::from_millis(20);
+    let directory = tempfile::tempdir().expect("the state directory opens");
+    let (runtime, domain) = wasm_unit_runtime(&fixture, snapshot_interval, &directory);
+    let alpha = string_branch_key("tenant", "alpha");
+    let beta = string_branch_key("tenant", "beta");
+    let input = RelayBroadcast::with_capacity(nonzero_capacity(4));
+    let processor = fixture.start(&runtime, &domain, &input, Vec::new());
+    processor.restored_lifecycle().await;
+    for key in [&alpha, &beta] {
+        assert!(
+            matches!(
+                settle_batch(&fixture, &input, key, 10).await,
+                AckOutcome::NoAck(_)
+            ),
+            "a branch without a guest refuses its first batch"
+        );
+    }
+
+    let held = fixture.template.owner.node.in_domain(&domain);
+    runtime
+        .inner
+        .fault_injection
+        .pause_wasm_state_reset_preparation(held.clone());
+    let alpha_fingerprint = alpha
+        .as_ref()
+        .map(BranchKey::fingerprint)
+        .expect("alpha's branch has a key");
+    let (response, mut prepared) = oneshot::channel();
+    processor
+        .commands
+        .send(ProcessorNodeCommand::PrepareWasmStateReset {
+            preparation: WasmStateResetPreparation {
+                request: CommandExecutionReference::parse("reset-alpha")
+                    .expect("the reference is valid"),
+                scope: WasmStateResetScope::Branch(alpha_fingerprint),
+                branch_key: alpha.clone(),
+                published: false,
+                reason: WasmStateResetReason::Operator,
+            },
+            response,
+        })
+        .await
+        .expect("the processor takes the reset's preparation");
+    timeout(
+        WAIT,
+        runtime
+            .inner
+            .fault_injection
+            .wait_for_wasm_state_reset_preparation(&held),
+    )
+    .await
+    .expect("the reset's preparation reaches its barrier once it stopped alpha");
+    // The unit's lifecycle snapshot falls due several times over while the reset holds it.
+    sleep(snapshot_interval * 5).await;
+
+    assert!(
+        matches!(
+            settle_batch(&fixture, &input, &beta, 20).await,
+            AckOutcome::NoAck(_)
+        ),
+        "the unit takes beta's batch while alpha's reset is still preparing"
+    );
+    assert!(
+        prepared.try_recv().is_err(),
+        "the reset's preparation is still held when the unit takes beta's batch"
+    );
+
+    runtime
+        .inner
+        .fault_injection
+        .release_wasm_state_reset_preparation(&held);
+    let _refusal = timeout(WAIT, prepared)
+        .await
+        .expect("the processor answers the reset once its preparation goes on")
+        .expect("the processor keeps the reset's response")
+        .expect_err("a unit whose branches hold no guest cannot build alpha's fresh guest");
     processor.stop().await;
 }

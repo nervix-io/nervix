@@ -41,8 +41,8 @@ Feature: Connector names head client definitions
       | 3            | RABBITMQ     |                       | 'addr' = 'amqp://127.0.0.1:5672/%2f'                                                                                                    |
       | 1            | REDIS        | POOL SIZE MIN 0 MAX 1 | 'addr' = 'redis://127.0.0.1:6379'                                                                                                       |
       | 3            | REDIS        | POOL SIZE MIN 0 MAX 1 | 'addr' = 'redis://127.0.0.1:6379'                                                                                                       |
-      | 1            | ZEROMQ       |                       | 'addr' = 'tcp://127.0.0.1:5555'                                                                                                         |
-      | 3            | ZEROMQ       |                       | 'addr' = 'tcp://127.0.0.1:5555'                                                                                                         |
+      | 1            | ZEROMQ       |                       | 'addr' = 'tcp://127.0.0.1:5555', 'max_message_size' = '16777216'                                                                        |
+      | 3            | ZEROMQ       |                       | 'addr' = 'tcp://127.0.0.1:5555', 'max_message_size' = '16777216'                                                                        |
       | 1            | SQS          |                       | 'endpoint' = 'http://127.0.0.1:4566', 'region' = 'us-east-1', 'access_key_id' = 'scenario-key', 'secret_access_key' = 'scenario-secret' |
       | 3            | SQS          |                       | 'endpoint' = 'http://127.0.0.1:4566', 'region' = 'us-east-1', 'access_key_id' = 'scenario-key', 'secret_access_key' = 'scenario-secret' |
       | 1            | WEBSOCKETS   |                       | 'endpoint' = 'ws://127.0.0.1:19080/events'                                                                                              |
@@ -84,11 +84,10 @@ Feature: Connector names head client definitions
       };
       CREATE HTTP REQUEST INGESTOR polling FROM api METHOD 'GET' EVERY 1s
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING event_codec
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP REQUEST EMITTER publishing FROM events TO api METHOD 'POST' PATH '/events'
         MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s
-        ENCODE USING event_codec INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        ENCODE USING event_codec INHERIT ALL FLUSH IMMEDIATE;
       SHOW CREATE INGESTOR polling;
       """
     Then the last command output contains
@@ -111,7 +110,7 @@ Feature: Connector names head client definitions
       """
       CREATE HTTP REQUEST EMITTER wrong_kind FROM events TO wrong_client METHOD 'POST' PATH '/events'
         MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s
-        ENCODE USING event_codec INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        ENCODE USING event_codec INHERIT ALL FLUSH IMMEDIATE;
       """
 
     Examples:

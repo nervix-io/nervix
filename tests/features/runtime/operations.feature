@@ -22,8 +22,10 @@ Feature: An operator ends a waiting operation by its id, from any session
       CREATE SCHEMA event ( tenant STRING, id STRING );
       CREATE JAQ JSON CODEC ingest_codec TO SCHEMA event
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
+      CREATE JAQ JSON CODEC sent_codec TO SCHEMA event
+        WITH JAQ TRANSFORMATIONS ON EMITTING '.';
       CREATE SCHEMA tenant_key ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 1h;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 1h MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY outgoing SCHEMA event PARAMETRIZED BY by_tenant;
       CREATE KAFKA CLIENT kafka_main CONFIG { 'bootstrap.servers' = '{{kafka_addr}}' };
       CREATE KAFKA TOPIC INGESTOR ingestor
@@ -32,15 +34,16 @@ Feature: An operator ends a waiting operation by its id, from any session
           MODE ACK SEQUENTIAL ACK TIMEOUT 5m RETRY POLICY BACKOFF 100ms MAX 1s
         ON QUIESCE SUSPEND DECODE USING ingest_codec
         TO outgoing INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE HTTP CLIENT held_api CONFIG {
         'endpoint' = '{{http_receiver.held}}', 'timeout_ms' = 600000
       };
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         ATTACHED
-        TO held_api METHOD 'POST' PATH concat('/events/', input.tenant, '/', input.id)
-          MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s WITHOUT BODY
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO held_api METHOD 'POST' PATH '/events'
+          MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s ENCODE USING sent_codec
+        INHERIT ALL
+        FLUSH IMMEDIATE;
       START;
       """
     Then Kafka consumer group "operation_cancel_group_{{test_id}}" eventually has 1 consumers
@@ -150,15 +153,21 @@ Feature: An operator ends a waiting operation by its id, from any session
       """
     Then HTTP receiver "held" eventually captures one request that is
       """
-      POST /events/acme/3
+      POST /events
+
+      {"tenant": "acme", "id": "3"}
       """
     And HTTP receiver "held" captured one request that is
       """
-      POST /events/acme/1
+      POST /events
+
+      {"tenant": "acme", "id": "1"}
       """
     And HTTP receiver "held" captured one request that is
       """
-      POST /events/globex/2
+      POST /events
+
+      {"tenant": "globex", "id": "2"}
       """
     And HTTP receiver "held" has captured exactly 3 requests
 
@@ -185,7 +194,7 @@ Feature: An operator ends a waiting operation by its id, from any session
       CREATE JAQ JSON CODEC ingest_codec TO SCHEMA event
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
       CREATE SCHEMA tenant_key ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 1h;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 1h MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY outgoing SCHEMA event PARAMETRIZED BY by_tenant;
       CREATE KAFKA CLIENT kafka_main CONFIG { 'bootstrap.servers' = '{{kafka_addr}}' };
       CREATE KAFKA TOPIC INGESTOR ingestor
@@ -194,15 +203,15 @@ Feature: An operator ends a waiting operation by its id, from any session
           MODE ACK SEQUENTIAL ACK TIMEOUT 5m RETRY POLICY BACKOFF 100ms MAX 1s
         ON QUIESCE SUSPEND DECODE USING ingest_codec
         TO outgoing INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE HTTP CLIENT held_api CONFIG {
         'endpoint' = '{{http_receiver.held}}', 'timeout_ms' = 600000
       };
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         ATTACHED
-        TO held_api METHOD 'POST' PATH concat('/events/', input.tenant, '/', input.id)
+        TO held_api METHOD 'POST' PATH '/events'
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s WITHOUT BODY
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     Then Kafka consumer group "operation_enforce_group_{{test_id}}" eventually has 1 consumers
@@ -298,7 +307,7 @@ Feature: An operator ends a waiting operation by its id, from any session
       CREATE JAQ JSON CODEC ingest_codec TO SCHEMA event
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
       CREATE SCHEMA tenant_key ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 1h;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 1h MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY outgoing SCHEMA event PARAMETRIZED BY by_tenant;
       CREATE KAFKA CLIENT kafka_main CONFIG { 'bootstrap.servers' = '{{kafka_addr}}' };
       CREATE KAFKA TOPIC INGESTOR ingestor
@@ -307,15 +316,15 @@ Feature: An operator ends a waiting operation by its id, from any session
           MODE ACK SEQUENTIAL ACK TIMEOUT 5m RETRY POLICY BACKOFF 100ms MAX 1s
         ON QUIESCE SUSPEND DECODE USING ingest_codec
         TO outgoing INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE HTTP CLIENT held_api CONFIG {
         'endpoint' = '{{http_receiver.held}}', 'timeout_ms' = 600000
       };
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         ATTACHED
-        TO held_api METHOD 'POST' PATH concat('/events/', input.tenant, '/', input.id)
+        TO held_api METHOD 'POST' PATH '/events'
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s WITHOUT BODY
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     Then Kafka consumer group "operation_withdraw_group_{{test_id}}" eventually has 1 consumers
@@ -424,7 +433,7 @@ Feature: An operator ends a waiting operation by its id, from any session
       CREATE JAQ JSON CODEC ingest_codec TO SCHEMA event
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
       CREATE SCHEMA tenant_key ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 1h;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 1h MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY outgoing SCHEMA event PARAMETRIZED BY by_tenant;
       CREATE KAFKA CLIENT kafka_main CONFIG { 'bootstrap.servers' = '{{kafka_addr}}' };
       CREATE KAFKA TOPIC INGESTOR ingestor
@@ -433,15 +442,15 @@ Feature: An operator ends a waiting operation by its id, from any session
           MODE ACK SEQUENTIAL ACK TIMEOUT 5m RETRY POLICY BACKOFF 100ms MAX 1s
         ON QUIESCE SUSPEND DECODE USING ingest_codec
         TO outgoing INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE HTTP CLIENT held_api CONFIG {
         'endpoint' = '{{http_receiver.held}}', 'timeout_ms' = 600000
       };
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         ATTACHED
-        TO held_api METHOD 'POST' PATH concat('/events/', input.tenant, '/', input.id)
+        TO held_api METHOD 'POST' PATH '/events'
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s WITHOUT BODY
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     Then Kafka consumer group "operation_leader_group_{{test_id}}" eventually has 1 consumers
@@ -506,7 +515,7 @@ Feature: An operator ends a waiting operation by its id, from any session
       CREATE JAQ JSON CODEC ingest_codec TO SCHEMA event
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
       CREATE SCHEMA tenant_key ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 1h;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 1h MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY outgoing SCHEMA event PARAMETRIZED BY by_tenant;
       CREATE KAFKA CLIENT kafka_main CONFIG { 'bootstrap.servers' = '{{kafka_addr}}' };
       CREATE KAFKA TOPIC INGESTOR ingestor
@@ -515,15 +524,15 @@ Feature: An operator ends a waiting operation by its id, from any session
           MODE ACK SEQUENTIAL ACK TIMEOUT 5m RETRY POLICY BACKOFF 100ms MAX 1s
         ON QUIESCE SUSPEND DECODE USING ingest_codec
         TO outgoing INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE HTTP CLIENT held_api CONFIG {
         'endpoint' = '{{http_receiver.held}}', 'timeout_ms' = 600000
       };
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         ATTACHED
-        TO held_api METHOD 'POST' PATH concat('/events/', input.tenant, '/', input.id)
+        TO held_api METHOD 'POST' PATH '/events'
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s WITHOUT BODY
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     Then Kafka consumer group "operation_repl_group_{{test_id}}" eventually has 1 consumers

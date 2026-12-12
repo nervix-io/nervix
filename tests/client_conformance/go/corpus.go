@@ -172,11 +172,11 @@ func rowSchemaLines(schema *session.RowSchema) ([]field, []field, []string, erro
 		fields = append(fields, parsed)
 		lines = append(lines, parsed.line("FIELD"))
 	}
-	if branch := schema.Branch(nil); branch != nil {
-		lines = append(lines, "PARAMETRIZER "+string(branch.Parametrizer()))
-		for index := 0; index < branch.FieldsLength(); index++ {
+	if parametrization := schema.Parametrization(nil); parametrization != nil {
+		lines = append(lines, "PARAMETRIZER "+string(parametrization.Parametrizer()))
+		for index := 0; index < parametrization.FieldsLength(); index++ {
 			row := new(session.RowField)
-			branch.Fields(row, index)
+			parametrization.Fields(row, index)
 			parsed, err := readField(row)
 			if err != nil {
 				return nil, nil, nil, err
@@ -2013,6 +2013,33 @@ func nodeInspectionLines(value *session.NodeInspection) ([]string, error) {
 				return nil, errors.New("node loss lacks its run, time or term")
 			}
 			lines = append(lines, fmt.Sprintf("NODE_LOSS incarnation=%d since=%d term=%d", *incarnation, *since, *term))
+		}
+		switch row.HeldMemoryType() {
+		case session.NodeHeldMemoryNONE:
+		case session.NodeHeldMemoryNodeHeldMemoryReport:
+			report := new(session.NodeHeldMemoryReport)
+			if err := union(row.HeldMemory, report); err != nil {
+				return nil, err
+			}
+			if report.Total() == nil {
+				return nil, errors.New("held memory lacks its total")
+			}
+			lines = append(lines, fmt.Sprintf("NODE_HELD_MEMORY total=%d", *report.Total()))
+			for position := 0; position < report.LinesLength(); position++ {
+				line := new(session.NodeHeldMemoryLine)
+				if !report.Lines(line, position) || line.Holder() == nil || line.Bytes() == nil {
+					return nil, errors.New("a held memory line lacks its holder or bytes")
+				}
+				lines = append(lines, fmt.Sprintf("NODE_HELD_LINE holder=%d bytes=%d", *line.Holder(), *line.Bytes()))
+			}
+		case session.NodeHeldMemoryNodeHeldMemoryUnavailable:
+			unavailable := new(session.NodeHeldMemoryUnavailable)
+			if err := union(row.HeldMemory, unavailable); err != nil {
+				return nil, err
+			}
+			lines = append(lines, fmt.Sprintf("NODE_HELD_MEMORY unavailable=%s", text(unavailable.Reason())))
+		default:
+			return nil, fmt.Errorf("undeclared held memory %d", row.HeldMemoryType())
 		}
 		record := row.Record(nil)
 		if record == nil {

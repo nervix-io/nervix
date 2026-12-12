@@ -117,8 +117,14 @@ impl SessionServiceImpl {
             let shutdown = &inner.drain_support_shutdown;
             let consensus = &inner.consensus;
             let local_node_id = consensus.local_node_id();
+            let barrier_retry = nervix_primitives::expect_lint!(
+                nervix::hidden_tunable,
+                "the barrier retries every half admission retry interval until its repair task \
+                 declares that cadence https://app.clickup.com/t/86bd8j4cy",
+                inner.runtime_admission.retry_interval() / 2
+            );
             let barrier_node = BarrierNode {
-                retry_interval: inner.runtime_admission.retry_interval() / 2,
+                retry_interval: barrier_retry,
                 cluster: &inner.cluster,
                 consensus,
                 interconnect: &inner.interconnect,

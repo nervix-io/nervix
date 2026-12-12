@@ -20,9 +20,9 @@ Feature: Parametrized branch expiration
         FROM WIRE SCHEMA notification_wire
         TO SCHEMA notification;
         CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
-        CREATE IF NOT EXISTS PARAMETRIZER by_http_notifications SCHEMA user_id_branch TTL 500ms;
+        CREATE IF NOT EXISTS PARAMETRIZER by_http_notifications SCHEMA user_id_branch TTL 500ms MAX BRANCHES 1024 EVICT LRU;
         CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_http_notifications;
-        CREATE IF NOT EXISTS PARAMETRIZER by_reproject_notifications SCHEMA user_id_branch TTL 500ms;
+        CREATE IF NOT EXISTS PARAMETRIZER by_reproject_notifications SCHEMA user_id_branch TTL 500ms MAX BRANCHES 1024 EVICT LRU;
         CREATE RELAY reingested_notifications SCHEMA notification PARAMETRIZED BY by_reproject_notifications;
         CREATE RELAY projected_notifications SCHEMA notification PARAMETRIZED BY by_reproject_notifications;
         CREATE VHOST edge http-{{test_id}}.example.com;
@@ -37,8 +37,7 @@ Feature: Parametrized branch expiration
         INHERIT ALL
         PARAMETRIZED BY by_http_notifications
         SET user_id = message.user_id
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE REINGESTOR reproject_notifications FROM notifications
         TO reingested_notifications
         INHERIT ALL
@@ -112,7 +111,7 @@ Feature: Parametrized branch expiration
 
       CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
 
-      CREATE IF NOT EXISTS PARAMETRIZER by_http_notifications SCHEMA user_id_branch TTL 200ms;
+      CREATE IF NOT EXISTS PARAMETRIZER by_http_notifications SCHEMA user_id_branch TTL 200ms MAX BRANCHES 1024 EVICT LRU;
 
       CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_http_notifications;
 
@@ -132,8 +131,7 @@ Feature: Parametrized branch expiration
         INHERIT ALL
         PARAMETRIZED BY by_http_notifications
         SET user_id = message.user_id
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
 
       CREATE DEDUPLICATOR passthrough FROM notifications
         DEDUPLICATE ON input.user_id
@@ -187,7 +185,7 @@ Feature: Parametrized branch expiration
 
       CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
 
-      CREATE IF NOT EXISTS PARAMETRIZER by_correlated_users SCHEMA user_id_branch TTL 5s;
+      CREATE IF NOT EXISTS PARAMETRIZER by_correlated_users SCHEMA user_id_branch TTL 5s MAX BRANCHES 1024 EVICT LRU;
 
       CREATE RELAY left_events SCHEMA notification PARAMETRIZED BY by_correlated_users;
 
@@ -212,8 +210,7 @@ Feature: Parametrized branch expiration
         INHERIT ALL
         PARAMETRIZED BY by_correlated_users
         SET user_id = message.user_id
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
 
       CREATE HTTP ENDPOINT INGESTOR right_ingestor
         FROM right_endpoint MODE NO ACK
@@ -222,8 +219,7 @@ Feature: Parametrized branch expiration
         INHERIT ALL
         PARAMETRIZED BY by_correlated_users
         SET user_id = message.user_id
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
 
       CREATE CORRELATOR match_users
         LEFT FROM left_events
@@ -318,7 +314,7 @@ Feature: Parametrized branch expiration
 
       CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
 
-      CREATE IF NOT EXISTS PARAMETRIZER by_suppressed_users SCHEMA user_id_branch TTL 500ms;
+      CREATE IF NOT EXISTS PARAMETRIZER by_suppressed_users SCHEMA user_id_branch TTL 500ms MAX BRANCHES 1024 EVICT LRU;
 
       CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_suppressed_users;
 
@@ -337,8 +333,7 @@ Feature: Parametrized branch expiration
         INHERIT ALL
         PARAMETRIZED BY by_suppressed_users
         SET user_id = message.user_id
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
 
       CREATE DEDUPLICATOR suppress_users FROM notifications
         DEDUPLICATE ON input.user_id
@@ -429,8 +424,7 @@ Feature: Parametrized branch expiration
         INHERIT ALL
         PARAMETRIZED BY by_limited_users
         SET user_id = message.user_id
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
 
       CREATE REORDERER order_users
         FROM notifications

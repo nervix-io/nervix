@@ -1,5 +1,5 @@
 Feature: Generator node
-  Scenario Outline: Generators cannot cross named branch boundaries
+  Scenario Outline: Generators cannot cross parametrizer boundaries
     Given a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus commands
       """
@@ -18,11 +18,11 @@ Feature: Generator node
 
       CREATE PARAMETRIZER input_branch
         SCHEMA tenant_branch
-        TTL 5m;
+        TTL 5m MAX BRANCHES 1024 EVICT LRU;
 
       CREATE PARAMETRIZER output_branch
         SCHEMA tenant_branch
-        TTL 5m;
+        TTL 5m MAX BRANCHES 1024 EVICT LRU;
 
       CREATE RELAY notifications
         SCHEMA notification
@@ -83,7 +83,7 @@ Feature: Generator node
 
       CREATE PARAMETRIZER tenant_branch
         SCHEMA tenant_branch_schema
-        TTL 5m;
+        TTL 5m MAX BRANCHES 1024 EVICT LRU;
 
       CREATE RELAY left_notifications
         SCHEMA notification
@@ -108,8 +108,7 @@ Feature: Generator node
           INHERIT ALL
           PARAMETRIZED BY tenant_branch
           SET tenant = message.tenant
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
 
       CREATE GENERATOR synth_notifications
         USING MATERIALIZED STATE left_notifications
@@ -143,6 +142,97 @@ Feature: Generator node
       | 3            | 0             |
       | 3            | 1             |
 
+  Scenario Outline: A domain stop waits for generated rows on a <cluster_size> node cluster
+    Given HTTP receiver "generated" is running
+    And HTTP receiver "generated" answers unscripted requests with "hold response until released"
+    And the production sticky scheduler is configured
+    And runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA reading (amount I64, tenant STRING);
+      CREATE WIRE JSON SCHEMA reading_wire MODE STRICT (amount integer, tenant string);
+      CREATE WIRE JSON CODEC reading_codec FROM WIRE SCHEMA reading_wire TO SCHEMA reading;
+      CREATE SCHEMA tenant_key (tenant STRING);
+      CREATE PARAMETRIZER tenants SCHEMA tenant_key TTL 5m MAX BRANCHES 1024 EVICT LRU;
+      CREATE RELAY readings SCHEMA reading PARAMETRIZED BY tenants
+        WITH MATERIALIZED STATE LAST BY TIMESTAMP;
+      CREATE RELAY generated_readings SCHEMA reading PARAMETRIZED BY tenants;
+      CREATE VHOST edge generator-stop-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT ingress ON edge PATH '/events';
+      CREATE HTTP ENDPOINT INGESTOR readings_ingestor FROM ingress MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING reading_codec
+        TIMESTAMP NOW
+        TO readings INHERIT ALL PARAMETRIZED BY tenants
+          SET tenant = message.tenant FLUSH IMMEDIATE;
+      CREATE GENERATOR synth USING MATERIALIZED STATE readings EACH 250ms
+        PARAMETRIZED BY tenants TO generated_readings
+          SET tenant = branch.tenant, amount = relay_state.readings.amount FLUSH IMMEDIATE;
+      CREATE HTTP CLIENT api CONFIG {
+        'endpoint' = '{{http_receiver.generated}}', 'timeout_ms' = 60000
+      };
+      CREATE HTTP REQUEST EMITTER published FROM generated_readings ATTACHED
+        TO api METHOD 'POST' PATH '/generated'
+          MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s ENCODE USING reading_codec
+        INHERIT ALL FLUSH IMMEDIATE;
+      CREATE SUBSCRIPTION generated TO generated_readings;
+      START;
+      RELOCATE GENERATOR synth ONTO NODE node-1 IGNORE PREFERENCES;
+      RELOCATE RELAY generated_readings ONTO NODE <relay_node> IGNORE PREFERENCES;
+      """
+    When http payload is posted to host "generator-stop-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"acme","amount":1}
+      """
+    And http payload is posted to host "generator-stop-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"beta","amount":2}
+      """
+    And http payload is posted to host "generator-stop-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"acme","amount":10}
+      """
+    And http payload is posted to host "generator-stop-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"beta","amount":20}
+      """
+    Then within "15s" the relay subscription receives payloads
+      """
+      key={"tenant":"acme"} payload={"amount":10,"tenant":"acme"}
+      key={"tenant":"beta"} payload={"amount":20,"tenant":"beta"}
+      """
+    And HTTP receiver "generated" eventually receives at least 1 request
+    When these Plexus commands begin executing in the background as "stop"
+      """
+      STOP;
+      """
+    Then the only waiting operation id is eventually saved as placeholder "stop_id"
+    And background Plexus execution "stop" is still running after "200ms"
+    When HTTP receiver "generated" releases its held responses with "respond 204"
+    Then within "30s" background Plexus execution "stop" reaches a successful outcome
+    And the last command output contains
+      """
+      stopped domain '{{domain}}'
+      """
+    And HTTP receiver "generated" eventually captures requests that are
+      """
+      POST /generated
+
+      {"amount":10,"tenant":"acme"}
+      """
+    And HTTP receiver "generated" eventually captures requests that are
+      """
+      POST /generated
+
+      {"amount":20,"tenant":"beta"}
+      """
+
+    Examples:
+      | cluster_size | relay_node |
+      | 1            | node-1     |
+      | 3            | node-2     |
+
   @execution_resource_plan
   Scenario Outline: Generator recreates only the evicted branch after restart
     Given branch expiration scan interval is configured as "100ms"
@@ -168,8 +258,7 @@ Feature: Generator node
       CREATE HTTP ENDPOINT INGESTOR notification_ingestor FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec TIMESTAMP NOW
         TO notifications INHERIT ALL PARAMETRIZED BY tenant_branch
-          SET tenant = message.tenant FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          SET tenant = message.tenant FLUSH IMMEDIATE;
       CREATE GENERATOR synth USING MATERIALIZED STATE notifications EACH 100ms
         PARAMETRIZED BY tenant_branch
         TO generated_notifications
@@ -250,7 +339,7 @@ Feature: Generator node
 
       CREATE PARAMETRIZER generator_tenant_branch
         SCHEMA generator_tenant_branch_schema
-        TTL 5m;
+        TTL 5m MAX BRANCHES 1024 EVICT LRU;
 
       CREATE RELAY generator_metrics
         SCHEMA generator_metric
@@ -275,8 +364,7 @@ Feature: Generator node
           INHERIT ALL
           PARAMETRIZED BY generator_tenant_branch
           SET tenant = message.tenant
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
 
       CREATE GENERATOR project_generator_metrics
         USING MATERIALIZED STATE generator_metrics
@@ -353,8 +441,7 @@ Feature: Generator node
         TO notifications
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+          FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
 
       CREATE GENERATOR synth_notifications
         USING MATERIALIZED STATE notifications
@@ -426,8 +513,7 @@ Feature: Generator node
         TO notifications
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+          FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
 
       CREATE GENERATOR synth_notifications
         USING MATERIALIZED STATE notifications
@@ -497,7 +583,7 @@ Feature: Generator node
 
       CREATE PARAMETRIZER tenant_branch
         SCHEMA tenant_branch_schema
-        TTL 2d;
+        TTL 2d MAX BRANCHES 1024 EVICT LRU;
 
       CREATE RELAY notifications
         SCHEMA notification PARAMETRIZED BY tenant_branch
@@ -520,8 +606,7 @@ Feature: Generator node
           INHERIT ALL
           PARAMETRIZED BY tenant_branch
           SET tenant = message.tenant
-          FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+          FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
 
       CREATE GENERATOR synth_notifications
         USING MATERIALIZED STATE notifications
@@ -603,8 +688,7 @@ Feature: Generator node
         TO generator_source_values
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE GENERATOR project_generator_state
         USING MATERIALIZED STATE generator_source_values
         EACH 100ms
@@ -681,8 +765,7 @@ Feature: Generator node
         TO generator_error_sources
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE GENERATOR failing_generator
         USING MATERIALIZED STATE generator_error_sources
         EACH 100ms

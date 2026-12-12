@@ -17,9 +17,12 @@ shuttle = [
 ]
 
 [dependencies]
+arrow-array = { workspace = true }
+arrow-schema = { workspace = true }
 async-trait = { workspace = true }
 bytes = { workspace = true }
 clickhouse = { workspace = true, features = ["inserter", "chrono"] }
+clickhouse_rowbinary = { workspace = true }
 error-stack = { workspace = true }
 hyper-rustls = { workspace = true, features = ["http1"] }
 hyper-util = { workspace = true, features = [
@@ -28,18 +31,18 @@ hyper-util = { workspace = true, features = [
   "tokio",
 ] }
 meticulous = { workspace = true }
-nervix-columnar-json = { workspace = true }
+nervix-approx-into = { workspace = true }
 nervix-connector = { workspace = true }
 nervix-dns = { workspace = true }
 nervix-models = { workspace = true }
 nervix-primitives = { workspace = true, features = ["native"] }
+serde = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
 tracing = { workspace = true }
 
 [dev-dependencies]
-arrow-array = { workspace = true }
-arrow-schema = { workspace = true }
+bolero = { workspace = true }
 futures-util = { workspace = true }
 lz4_flex = { workspace = true }
 nervix-connector-fake = { workspace = true }

@@ -200,7 +200,7 @@ impl EmitterConnector for EncodedRecordEmitter {
             .fault_injection
             .received_emitter_record_outcome(&context.emitter, record_count, outcome);
         prepared
-            .answers(batches, payloads, outcome)?
+            .answers(batches, payloads, outcome, context.lost_in_flight)?
             .apply(context, batches, DeliveredAcknowledgements::Host)
             .await
     }
@@ -211,8 +211,8 @@ impl EmitterConnectorContext {
     /// input.
     ///
     /// A codec whose transformations run a JAQ program can take any time per row, so its encoding
-    /// never runs on the emitter's own task, and runs beside other operator-supplied code rather
-    /// than on the data workers. The charge is bounded by what one relay body may encode into. An
+    /// never runs on the emitter's own task; it runs behind the data-path semaphore beside other
+    /// operator-supplied code. The charge is bounded by what one relay body may encode into. An
     /// encoding that finds every data-path permit held waits for one; only a node that admits no
     /// more work as it stops refuses it with a retryable failure, so the emitter keeps its rows and
     /// retries them. A panic is the batch's own defect and is not retried.
@@ -828,7 +828,7 @@ mod tests {
                         payloads: &mut prepared,
                         client_payloads: &mut PreparedPayloads::default(),
                         requests: &mut PreparedPayloads::default(),
-                        row_requests: &mut PreparedPayloads::default(),
+                        row_requests: &mut RowRequestStore::default(),
                     },
                 )
                 .await
@@ -858,7 +858,7 @@ mod tests {
                         payloads: &mut prepared,
                         client_payloads: &mut PreparedPayloads::default(),
                         requests: &mut PreparedPayloads::default(),
-                        row_requests: &mut PreparedPayloads::default(),
+                        row_requests: &mut RowRequestStore::default(),
                     },
                 )
                 .await
@@ -961,7 +961,7 @@ mod tests {
                         payloads: &mut prepared,
                         client_payloads: &mut PreparedPayloads::default(),
                         requests: &mut PreparedPayloads::default(),
-                        row_requests: &mut PreparedPayloads::default(),
+                        row_requests: &mut RowRequestStore::default(),
                     },
                 )
                 .await
@@ -986,7 +986,7 @@ mod tests {
                         payloads: &mut prepared,
                         client_payloads: &mut PreparedPayloads::default(),
                         requests: &mut PreparedPayloads::default(),
-                        row_requests: &mut PreparedPayloads::default(),
+                        row_requests: &mut RowRequestStore::default(),
                     },
                 )
                 .await
@@ -1028,7 +1028,7 @@ mod tests {
                     payloads: &mut prepared,
                     client_payloads: &mut PreparedPayloads::default(),
                     requests: &mut PreparedPayloads::default(),
-                    row_requests: &mut PreparedPayloads::default(),
+                    row_requests: &mut RowRequestStore::default(),
                 },
             )
             .await
@@ -1051,7 +1051,7 @@ mod tests {
                     payloads: &mut prepared,
                     client_payloads: &mut PreparedPayloads::default(),
                     requests: &mut PreparedPayloads::default(),
-                    row_requests: &mut PreparedPayloads::default(),
+                    row_requests: &mut RowRequestStore::default(),
                 },
             )
             .await
@@ -1100,7 +1100,7 @@ mod tests {
                     payloads: &mut prepared,
                     client_payloads: &mut PreparedPayloads::default(),
                     requests: &mut PreparedPayloads::default(),
-                    row_requests: &mut PreparedPayloads::default(),
+                    row_requests: &mut RowRequestStore::default(),
                 },
             )
             .await
@@ -1116,7 +1116,7 @@ mod tests {
                     payloads: &mut prepared,
                     client_payloads: &mut PreparedPayloads::default(),
                     requests: &mut PreparedPayloads::default(),
-                    row_requests: &mut PreparedPayloads::default(),
+                    row_requests: &mut RowRequestStore::default(),
                 },
             )
             .await
@@ -1200,7 +1200,6 @@ mod tests {
         let data_path = snapshot.semaphore(CpuSemaphore::DataPath);
         assert_eq!(data_path.admitted, 1);
         assert_eq!(data_path.completed, 1);
-        assert_eq!(snapshot.data_cpu.admitted, 0);
         assert_eq!(snapshot.relay_memory.reserved_bytes, 0);
     }
 
@@ -1274,7 +1273,7 @@ mod tests {
                     payloads: &mut prepared,
                     client_payloads: &mut PreparedPayloads::default(),
                     requests: &mut PreparedPayloads::default(),
-                    row_requests: &mut PreparedPayloads::default(),
+                    row_requests: &mut RowRequestStore::default(),
                 },
             )
             .await
@@ -1285,7 +1284,6 @@ mod tests {
         let data_path = snapshot.semaphore(CpuSemaphore::DataPath);
         assert!(data_path.admitted >= 1);
         assert_eq!(data_path.admitted, data_path.completed);
-        assert_eq!(snapshot.data_cpu.admitted, 0);
         assert_eq!(snapshot.relay_memory.reserved_bytes, 0);
     }
 }

@@ -51,7 +51,7 @@ use arrow_schema::{ArrowError, DataType, FieldRef, Fields, SchemaRef};
 use error_stack::{Report, ResultExt as _};
 use meticulous::OptionExt as _;
 use nervix_connector::EmitterWriteError;
-use nervix_models::ExternalResponseCode;
+use nervix_models::ConnectorOutcome;
 use nervix_primitives::sync::StdArc;
 
 use super::{IcebergTableEmitter, outcomes};
@@ -110,12 +110,13 @@ pub(crate) enum IcebergColumnError {
 
 impl IcebergColumnError {
     /// A table schema that cannot accept the mapped rows when measuring or writing their files.
-    /// The host keeps staged rows and acknowledgements while it retries the setup failure.
+    /// The table must change before a commit can succeed, so it is a misconfiguration; it is the
+    /// emitter's own finding, not an answer of the catalog, and carries no external code. The
+    /// host keeps staged rows and acknowledgements while it retries the setup failure.
     pub(crate) fn write_failure(refusal: Report<Self>) -> Report<EmitterWriteError> {
         let description = format!("{refusal:#}");
-        let outcome = outcomes::outcome(ExternalResponseCode::Code("IncompatibleSchema"));
         refusal
-            .change_context(outcomes::commit_error(outcome))
+            .change_context(outcomes::commit_error(ConnectorOutcome::Misconfiguration))
             .attach_printable(description)
     }
 }

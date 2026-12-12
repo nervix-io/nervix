@@ -22,6 +22,12 @@ and reads its committed declaration without leader or persistent-command admissi
 
 Execution graph configuration is part of this control-plane state. Plexus models, domain schedules, and lifecycle transitions are persisted with strong consistency guarantees before runtime nodes execute them. The committed schedule becomes an in-memory typed execution revision at the application boundary; [Execution Plans](./execution-plans.md) describes its installation and recovery.
 
+The control plane commits each parametrizer's declaration and the partition layout used in its
+domain's schedule. The registry validates that relays and processors use compatible parametrizers
+and that entry routes can build the declared keys. The schedule assigns the units that will serve
+those partitions. The data plane applies that layout as keyed records arrive. See
+[Parametrization](./parametrization.md#from-the-statement-to-the-running-graph).
+
 Schedule planning counts on the members whose recorded run is not lost, and captures the voters among
 them, each under its current run, separately from destination candidates. A run's loss is the
 committed verdict [Judging A Run Lost](./interconnect.md#judging-a-run-lost) describes; gossip
@@ -538,7 +544,7 @@ operator `PAUSE` or `RESUME` statement.
   old ordering buffers before swapping. Relay materialized-state changes update membership in
   place. Emitter source-predicate, emitter, publishing-mode (including any confirmation window,
   timeout, or retry-policy variable), client, codec, envelope, construction, input-collection,
-  attachment, error arm and general error policy changes drain and replace only the affected emitter
+  attachment and error arm changes drain and replace only the affected emitter
   task, whether `SET TO` restates the destination or an operation changes one part of it in place.
   Every ingestor alteration quiesces and drains only the affected ingestor instances under their
   declared ingestor mode, then starts their desired ingestor configuration from the published
@@ -570,9 +576,9 @@ operator `PAUSE` or `RESUME` statement.
   changes use this level. Changing the membership of an emitter's `FROM` relay list also uses this
   level because it changes graph topology. Configuration entities use this level too: codec,
   client, endpoint, signaling-protocol, hash-map, and UDF definitions, vhost hostnames, adding or
-  removing a vhost's TLS, binding a vhost to another TLS resource, and branch schema, TTL, and
-  eviction settings. Their consumers read that configuration when they are built, so the domain
-  rebuilds around the new models rather than reconfiguring in place.
+  removing a vhost's TLS, binding a vhost to another TLS resource, and changing a parametrizer's
+  key schema, TTL or eviction settings. Their consumers read that configuration when they are
+  built, so the domain rebuilds around the new models.
 
 For an HTTP emitter, the method and path expressions are part of its emitter definition. Replacing
 them, the client reference, body selection, or retry mode takes `ENTITY_PAUSE`; a `FLUSH`-only
@@ -589,9 +595,9 @@ dependent node cannot observe a half-applied change through its input relay.
 ## Coordinated WASM Guest-State Reset
 
 The control plane owns one reset operation for a WASM processor. Its target is always one of three
-typed scopes: the explicit unparametrized instance, one branch, or every branch. A
-request for an unparametrized instance is rejected for a parametrized processor, and a concrete or
-all-branches request is rejected for an unparametrized processor. The operation takes the domain's
+typed scopes: unparametrized work, one branch, or every branch. For a parametrized processor, the
+request selects either one branch by key or all branches. For an unparametrized processor, it
+selects unparametrized work. The operation takes the domain's
 exclusive alteration lock, so reset, lifecycle, model, placement, ownership-handoff, and resource
 rebinding decisions cannot publish competing schedules.
 
@@ -729,8 +735,9 @@ Quiesced Cut](./backup-and-restore-architecture.md#the-quiesced-cut) describes t
 The backup drain reads admitted work on every live node and every node the schedule assigns the
 domain's work to, and uses a separate confirming force-flush
 round after the cluster first appears quiet. A parked materialized-state wait is reported but does
-not keep the cut open, and neither do the rows a window retains, which the cut captures as window
-state. If work reappears, the leader drains and confirms again. Each drain request
+not keep the cut open. The rows a window retains hold no acknowledgement, and the cut captures
+them as window state, a final copy of each window. If work reappears, the leader drains and
+confirms again. Each drain request
 is bound to the authenticated coordinator process; a successor cannot reuse its cut identity.
 The cut captures each materialized relay's fresh Arrow views and scalar identities under its
 assignment barrier. Paused generators release their admitted-work guard after flushing, so the
@@ -742,8 +749,8 @@ Before admission, restore verification measures the manifest and obtains a separ
 `restore_metadata` reservation for archive descriptions, parsing, planning copies and native
 conversion scratch. The default per-node ceiling is 2 GiB; raw resources and guest saves stay on
 disk. The verified description, parsed Models and reservation share one owner that encoding jobs
-retain until they finish, including cancellation. Parsing and the pure restore planner run on
-admitted bulk CPU workers. Native checkpoints stream into quota-owned files and use the same
+retain until they finish, including cancellation. Parsing and the pure restore planner run behind
+the node's control semaphore. Native checkpoints stream into quota-owned files and use the same
 bounded installation path as guest saves. The ordinary bulk budget stays at 32 MiB, with fixed
 2 MiB conversion I/O and installation jobs. [Restore Intake And
 Preparation](backup-and-restore-architecture.md#restore-intake-and-preparation) owns the preparation
@@ -809,11 +816,11 @@ recorded stay applied.
 Node drain, the ownership move of a graceful-shutdown drain, placement consolidation, and `RELOCATE`
 are planned ownership handoffs.
 The schedule names each moved execution by its logical node and `Unit`: one `Partition` unit per
-partition for a relay of a partitioned branch, each moving on its own, and one `Single` unit for
-every other node. Capture, preparation, activation, freeze and forced-recovery records carry that
-unit, so a sibling unit's checkpoint or prepared transition cannot satisfy the move. A gate freezes
-every unit of the entities it holds, and a handoff that checks its gate reads the freeze of the unit
-it moves.
+partition for a relay of a partitioned parametrizer, each moving on its own, and one `Single` unit
+for every other node. Capture, preparation, activation, freeze and forced-recovery records carry
+that unit, so a sibling unit's checkpoint or prepared transition cannot satisfy the move. A gate
+freezes every unit of the entities it holds, and a handoff that checks its gate reads the freeze of
+the unit it moves.
 Nervix computes the complete target schedule before it engages a hold. It then fences dispatch at
 the affected subgraph boundary on every live node that runs part of it, stops new intake for each
 moved ingestor, and drains work already admitted to the moved unit. Ownership-handoff intake does
@@ -829,7 +836,11 @@ runs on every node counts on each node it is assigned to. Only those nodes can a
 moved unit, hold work it must drain, or run the unit once the handoff activates. The coordinator
 asks no other node to hold anything and waits for none of them, so a live node that runs none of
 the unit cannot spend the preparation deadline, however slowly the coordinator reaches it. A
-participant the coordinator cannot reach still fails the unit when that deadline passes.
+participant that leaves the cluster while the hold drains, as when every node stops at once, is no
+longer one: it admits nothing more and has nothing in motion for the hold to wait for, so once the
+cluster's membership finds that it left, the coordinator stops asking whether it drained, as it
+never asks a node that had left before the hold engaged. A participant the coordinator cannot reach
+while it stays a member still fails the unit when that deadline passes.
 
 Before publishing the ownership freeze, each participant requests a force flush and drains its
 local affected work with the intake and boundary gates already closed. Routes and processors can
@@ -970,7 +981,7 @@ emitters, whatever their `FLUSH EACH` cadence, until no work in motion remains, 
 flush confirms that nothing is still moving, so work an upstream flush publishes after a downstream
 node finished its own flush is not left behind. Held work, which only a timer or further input
 could move, never holds the save open: a pending `REQUIRED WAIT` record, the records an emitter
-holds for a retry, and the rows a reorderer, correlator or window holds. The save cuts the held work
+holds for a retry, and the rows a reorderer or correlator holds. The save cuts the held work
 whose kind has no saved form yet, reports each cut by domain, entity and kind, and then stops every
 domain's execution, which writes its final checkpoints. What it cut is negatively acknowledged: an
 ingestor with external acknowledgements redelivers it after restart, and a `MODE NO ACK` ingestor
@@ -1009,9 +1020,9 @@ promotes a live replica or chooses a fresh owner. Failover does not wait for the
 If a former owner disappears while a planned hold is active, that hold aborts without publishing its
 candidate; ordinary failover then relocates from the last committed schedule.
 
-Every survivor applies the failover revision on its own, and a partitioned branch promotes each
-unit's replica separately, so a relay unit and an attached consumer it routes to can continue on
-different survivors. A survivor can then route a batch to a survivor that has not yet started the
+Every survivor applies the failover revision on its own, and a partitioned parametrizer promotes
+each unit's replica separately, so a relay unit and an attached consumer it routes to can continue
+on different survivors. A survivor can then route a batch to a survivor that has not yet started the
 consumer the revision gives it. A routed batch that finds no attached consumer of its relay on the
 node it reaches is refused: its record acknowledgements fail, and an ingestor with acknowledgements
 redelivers the records. Failover is therefore at least once, not exactly once. A stateful processor

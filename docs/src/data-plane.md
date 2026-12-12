@@ -16,7 +16,7 @@ It is responsible for:
 - receiving records from ingestors
 - decoding payloads through codecs
 - evaluating structured filters, construction expressions, and side-effect invocations
-- grouping records into isolated execution branches
+- computing branch keys at entry and carrying each key through its part of the graph
 - batching rows into Arrow record batches at node boundaries
 - moving Arrow batches across processors and relays
 - materializing selected state
@@ -32,6 +32,11 @@ remain volatile here.
 [Errors And Diagnostics](./errors-and-diagnostics.md) defines how branch-local failures,
 materialized-state outcomes, message errors, and recovery classes reach their reporting boundary.
 
+An entry route applies the compiled parametrization once to select a key and partition.
+The relay unit for that partition delivers batches with their key, and processors use that key's
+state. An unparametrized route carries records without a branch key. See
+[Parametrization](./parametrization.md) for the lifecycle and scope of a branch.
+
 Decoded messages are processed in memory as Apache Arrow batches, including batches with one row.
 That gives the runtime a columnar format suitable for vectorized processing and batch transfer.
 
@@ -46,22 +51,22 @@ Nervix has three separate persistence boundaries:
 - Execution node state is runtime state. Selected state such as domain offsets, deduplicator history, materialized relay entries, window accumulators, and metric summaries is persisted through periodic snapshot/replication mechanisms, and WASM guest state through a durable checkpoint at the end of every guest callback. Each persisted state is keyed by the identity the committed schedule publishes for its node. Domain offsets and metric summaries depend on no schema and are keyed by their node alone, so they survive schema changes. Every other state is also keyed by the fingerprint of the schemas it is laid out by, so a schema change starts it anew, and a node without a published fingerprint for an entity cannot place that entity's schema-bound state at all.
   A materialized relay's snapshot is columnar: it carries the relay's records as Arrow sections under the relay's exact schema, with each record's branch key, watermarks, and the state revision, ownership assignment, and branch lifecycle it was captured at described beside them. A snapshot holds exactly the branches of the branch lifecycle it names and at least the committed revision it names: an update to an existing branch's record that lands while the records are read may already be present, and the next revision carries it again. Updates to existing records continue while a snapshot is captured and written out; a branch that arrives or is evicted waits only while the records are read, and a snapshot taken before a branch was evicted never restores that branch.
   A snapshot larger than the transfer budget crosses the bulk pool in bounded chunks and lands on the receiving node's staging disk, where its length and digest are checked before anything reads it. A cancelled, truncated, or corrupted transfer leaves the state it would have replaced untouched.
-  A deduplicator's keys and a window processor's window belong to the branch task that processes the branch, which changes them without waiting on snapshots or replicas. While that state keeps changing, the task publishes an immutable copy of it at least once per replication poll interval, and it publishes again before an ownership handoff checkpoint and when the branch stops. Snapshots, replica synchronization, and the next task for the same branch read only the published copy, so a replica holds a branch's state as of its latest publication. A branch task that is aborted after exceeding its shutdown grace period still has its latest publication persisted, but loses the changes it made after that publication. A published window carries the rows it retains together with each row's aggregate arguments; restoring it re-admits those rows in order, which rebuilds every aggregate structure, and only a histogram percentile's removals that are still waiting out their delay are carried beside the rows. A row's acknowledgement completes when the window steps past it; until then its shares are parked, so neither a drain, an ownership handoff nor a backup cut waits for them. A quiesced backup's lifecycle checkpoint also makes every deduplicator and window branch task publish, and the backup archives that publication as public Arrow sections: the deduplicator's keys with the time each was first seen, and the window's retained rows with their aggregate arguments and delayed removals; a restore rebuilds the native state from them, see [Backup And Restore Architecture](backup-and-restore-architecture.md#capture-on-the-owners). A WASM processor checkpoints its guest state at the end of every guest callback and keeps the bytes the guest returned instead of copying them. The periodic snapshots above are written without forcing a synchronization on every update, except a segmented checkpoint, a materialized relay's or a window's whose retained rows exceed one snapshot section, which synchronizes its chunks and then its header; see [Shutdown And Recovery](shutdown.md#what-survives). Unlike them, a guest-state checkpoint is written to the node's stable storage and synchronized, and when the schedule assigns the processor replicas, each of them writes and synchronizes it too before acknowledging it. The inputs a callback decided are acknowledged only after its checkpoint completes, and a checkpoint that fails leaves the previous one committed, negatively acknowledges those inputs, and recreates the branch's guest from the committed checkpoint; see [WASM Processor Guests](wasm-processor-guests.md#checkpoints-and-acknowledgements) and [WASM State And Recovery](wasm-state.md). A guest saves only its computation state there, never the input it buffers or that input's ACK tokens. Each branch's guest state is keyed by its state generation, the lifetime the committed schedule names for it, so a checkpoint, a replica installation, or a recovered checkpoint of an earlier generation can never address the current state; the node's state store writes guest state on its storage workers rather than on the async worker that runs the branch.
+  A deduplicator's keys and a window processor's window belong to the branch task that processes the branch, which changes them without waiting on snapshots or replicas. While that state keeps changing, the task publishes an immutable copy of it at least once per replication poll interval, and it publishes again before an ownership handoff checkpoint and when the branch stops. Snapshots, replica synchronization, and the next task for the same branch read only the published copy, so a replica holds a branch's state as of its latest publication. A branch task that is aborted after exceeding its shutdown grace period still has its latest publication persisted, but loses the changes it made after that publication. A published window carries the rows it retains together with each row's aggregate arguments; restoring it re-admits those rows in order, which rebuilds every aggregate structure, and only a histogram percentile's removals that are still waiting out their delay are carried beside the rows. A window completes a row's acknowledgement as soon as it admits the row, so its retained rows hold no acknowledgement for a drain, an ownership handoff or a backup cut to wait for, and each window result is a new row with an acknowledgement of its own. Every window publication records whether it is the branch's final copy, published as the branch stops or hands over, or a running copy with the domain time it was published at; a branch that continues from a running copy after a crash or a forced recovery has lost the rows it confirmed after that copy and reports it, see [Window Acknowledgements And Recovery](processors.md#window-acknowledgements-and-recovery). A quiesced backup's lifecycle checkpoint also makes every deduplicator and window branch task publish, and the backup archives that publication as public Arrow sections: the deduplicator's keys with the time each was first seen, and the window's retained rows with their aggregate arguments and delayed removals; a restore rebuilds the native state from them, see [Backup And Restore Architecture](backup-and-restore-architecture.md#capture-on-the-owners). A WASM processor checkpoints its guest state at the end of every guest callback and keeps the bytes the guest returned instead of copying them. The periodic snapshots above are written without forcing a synchronization on every update, except a segmented checkpoint, a materialized relay's or a window's whose retained rows exceed one snapshot section, which synchronizes its chunks and then its header; see [Shutdown And Recovery](shutdown.md#what-survives). Unlike them, a guest-state checkpoint is written to the node's stable storage and synchronized, and when the schedule assigns the processor replicas, each of them writes and synchronizes it too before acknowledging it. The inputs a callback decided are acknowledged only after its checkpoint completes, and a checkpoint that fails leaves the previous one committed, negatively acknowledges those inputs, and recreates the branch's guest from the committed checkpoint; see [WASM Processor Guests](wasm-processor-guests.md#checkpoints-and-acknowledgements) and [WASM State And Recovery](wasm-state.md). A guest saves only its computation state there, never the input it buffers or that input's ACK tokens. Each branch's guest state is keyed by its state generation, the lifetime the committed schedule names for it, so a checkpoint, a replica installation, or a recovered checkpoint of an earlier generation can never address the current state; the node's state store writes guest state in ordinary blocking calls rather than on the async worker that runs the branch.
 - Message streaming is the hot path. In-flight records, relay batches, processor handoff, outbound emitter attempts, ACK guards, ACK tokens, and ACK maps stay in memory and are never persisted as runtime state.
 
 The [Data-Plane Concurrency](./data-plane-concurrency.md) chapter defines how this hot path avoids
 shared lock acquisition, publishes reconfigurable state, owns per-row mutation, and retains only
 the ordering fences required by delivery and ownership contracts.
 
-Every relay has one scheduled owner, and a relay whose branch declares several partitions has one
-owner per partition, each placed on its own; see [Relay Partitions](./relay.md#relay-partitions).
-Producers on other cluster nodes use one fixed dispatch slot per relay, and per partition of a
-partitioned relay, and serialize each batch once for the owner of its key. An owner alone maintains
-the bounded relay buffer, branch presence, metrics, subscriptions, and fan-out for the keys
-it owns. It sends at most one
-serialized copy to each remote consuming cluster node, where all runtime consumers and any local
-subscription share that delivery. Only a relay's optional materialized records have
-scheduler-selected state replicas; the relay's hot-path runtime is never replicated.
+Every relay has one scheduled owner, and a relay whose parametrizer declares several partitions has
+one owner per partition, each placed on its own; see [Relay
+Partitions](./relay.md#relay-partitions). Producers on other cluster nodes use one fixed dispatch
+slot per relay, and per partition of a partitioned relay, and serialize each batch once for the
+owner of its key. An owner alone maintains the bounded relay buffer, branch presence, metrics,
+subscriptions, and fan-out for the keys it owns. It sends at most one serialized copy to each remote
+consuming cluster node, where all runtime consumers and any local subscription share that delivery.
+Only a relay's optional materialized records have scheduler-selected state replicas; the relay's
+hot-path runtime is never replicated.
 
 Subscription delivery observes relay fan-out, independently of the materialized state task that
 consumes its own queued batches. Receiving a row through a subscription does not establish that
@@ -71,16 +76,16 @@ inspection before relying on its changed cut.
 
 Nervix is not a durable event log for every in-flight row. If hot-path message or ACK state is lost, external systems and ingestors react according to their delivery mode, offsets, and retry policy.
 
-Branch grouping is native runtime isolation based on explicit `CREATE PARAMETRIZER` declarations. A
+Parametrization is native runtime isolation based on explicit `CREATE PARAMETRIZER` declarations. A
 parametrizer declares the branch-key schema shape with `SCHEMA <schema>`, TTL, its partition count,
 and optional eviction policy. The parametrizer's name is part of the branch identity: branches of
 differently named parametrizers remain incompatible even when they reference the same schema. Ingestor and reingestor routes construct keys with
 `PARAMETRIZED BY <parametrizer> SET ...` or send records unparametrized. A reingestor's named destination must
-differ from the parametrizations of all its inputs. Relays and branch-preserving processors use
-their exact parametrizer or declare `UNPARAMETRIZED`. Relay presence, processor buffers, deduplicator
-state, window state, and materialized
-entries remain scoped to one branch; batches for those branches share the declared
-relay's owner buffer, or the buffer of the owner of their partition.
+differ from the parametrizations of all its inputs. Relays and parametrization-preserving processors
+use their exact parametrizer or declare `UNPARAMETRIZED`. Relay presence, processor buffers,
+deduplicator state, window state, and materialized entries remain scoped to one branch; batches for
+those branches share the declared relay's owner buffer, or the buffer of the owner of their
+partition.
 
 A parametrized processor or generator has one supervisor per partition index, placed independently.
 Each supervisor owns its branch registry, buffers, state and lifecycle metrics; prepared programs
@@ -103,6 +108,12 @@ Relay fan-out gives each attached runtime consumer a descendant of the incoming 
 Detached consumers receive the batch without an upstream ACK dependency. The ingestor ACK succeeds
 only when all attached descendants succeed. Any attached failure fails the shared ingestor attempt,
 even when another descendant has already completed an external side effect.
+
+A descendant follows its rows through every pass-through node, which gives each output row shares
+of the input rows it came from. A terminal node ends it: a node that cannot say which input rows a
+result came from, such as a window, answers each input row at its own completion point, and each of
+its results starts an acknowledgement of its own. [Pass-through and terminal
+nodes](data-plane-concurrency.md#pass-through-and-terminal-nodes) classifies every node kind.
 
 The relay owner holds a dispatch permit while it selects and fans out to attached consumers. If a
 schedule swap has already closed that gate before a buffered batch begins fan-out, the batch waits
@@ -160,7 +171,7 @@ while the attached ACK chain reports downstream processing after admission. A bo
 does not mean the runtime admitted the batch. Control traffic such as lookups and state-sync RPCs
 still uses separate control-envelope formats.
 
-Runtime graph metrics are maintained alongside the data plane. Prometheus export uses branch-aggregated series to keep label cardinality bounded, while `DESCRIBE` can report branch-local metrics where a concrete relay branch is being inspected. See [Metrics And Observability](metrics-and-observability.md).
+Runtime graph metrics are maintained alongside the data plane. Prometheus export uses branch-aggregated series to keep label cardinality bounded, while `DESCRIBE` can report branch-local metrics where one branch's part on a relay is being inspected. See [Metrics And Observability](metrics-and-observability.md).
 
 The runtime ownership above produces a per-branch resource cost. See
 [Capacity Planning For Parametrized Graphs](capacity-planning.md) for the operator-facing cost

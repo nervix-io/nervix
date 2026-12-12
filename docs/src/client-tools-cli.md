@@ -180,6 +180,16 @@ id, which calls the operation off, and the CLI then prints the statement's own o
 Ctrl-C stops waiting for that outcome. Both commands can also be typed in another session; see
 [Ending A Waiting Operation By Hand](./domains-and-time.md#ending-a-waiting-operation-by-hand).
 
+A `DESCRIBE` of a deduplicator, window processor, reorderer, correlator, inferencer or materialized
+relay waits for every unit's owner with no time limit and prints the description at once, then each
+unit's lines as soon as its owner answers, in the order the answers arrive. Ctrl-C stops it at once:
+the lines already printed stay, the server stops asking the owners, and the CLI reports
+`cancelled: the command was not admitted, so it changed nothing`.
+
+`DESCRIBE PARAMETRIZER` shows repartition progress as each node reports. It prints the description
+first and the total keys pending and claimed once every node has answered. Ctrl-C cancels the read
+and leaves the progress already printed on screen.
+
 For any other command the server runs, the CLI asks the server to cancel
 it and reports what the server decided:
 
@@ -297,8 +307,8 @@ Connector completion follows the selected entity's declaration: delivery modes, 
 envelope clauses, property keys and client configuration keys stay specific to that entity.
 Expression positions offer ordinary functions, ingestor expressions also offer the header reads
 their entity supports, and emitter `INVOKE` offers header writes only for an entity that supports
-them. This includes ingestor `FILTER WHERE`, emitter input `WHERE`, HTTP `METHOD` and `PATH`,
-and constructions inside `ALTER`. After `metadata.`, an ingestor offers its declared metadata
+them. This includes ingestor `FILTER WHERE`, emitter input `WHERE`, and constructions inside
+`ALTER`. After `metadata.`, an ingestor offers its declared metadata
 fields. Suggestions come from the grammar at the cursor, so a duration or mode position does
 not offer expression functions.
 
@@ -315,11 +325,11 @@ Codec and relay names follow what the statement can accept, by the same rules th
 forms apply to their choices. After `DECODE USING` only codecs that decode are offered, and after
 `ENCODE USING` only codecs that encode. A relay is offered where it agrees with the relays the
 statement has already named: after `CREATE JUNCTION copy FROM readings,` only relays with the
-schema and branch of `readings` are suggested, and a junction's `TO` and the `SEND TO` of its error
-arms offer only relays on that branch. A correlator's first `RIGHT FROM` relay keeps the branch of
-its `LEFT FROM` relays, and `CREATE GENERATOR synth USING MATERIALIZED STATE` offers only relays
-with materialized state. The first relay of a statement's first `FROM` list offers every relay,
-since the clauses that would narrow it come after it.
+schema and parametrization of `readings` are suggested, and a junction's `TO` and the `SEND TO` of
+its error arms offer only relays with that parametrization. A correlator's first `RIGHT FROM` relay
+keeps the parametrization of its `LEFT FROM` relays, and `CREATE GENERATOR synth USING MATERIALIZED
+STATE` offers only relays with materialized state. The first relay of a statement's first `FROM`
+list offers every relay, since the clauses that would narrow it come after it.
 
 Scripts can request the same candidates with `--suggest 'DROP SCHEMA ord' --cursor 15`.
 The cursor is a UTF-8 byte offset; omitting it selects the end of the input. The CLI prints JSON

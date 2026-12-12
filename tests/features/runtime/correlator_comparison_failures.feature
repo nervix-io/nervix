@@ -18,7 +18,7 @@ Feature: Correlator comparison failures
       CREATE SCHEMA settle_payment (tenant STRING, order_id STRING, amount I64, units I64);
       CREATE SCHEMA settled_order (tenant STRING, order_id STRING, item STRING, amount I64);
       CREATE SCHEMA settle_tenant (tenant STRING);
-      CREATE PARAMETRIZER settle_by_tenant SCHEMA settle_tenant TTL 5m;
+      CREATE PARAMETRIZER settle_by_tenant SCHEMA settle_tenant TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE JAQ JSON CODEC settle_order_codec TO SCHEMA settle_order
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
       CREATE WIRE JSON SCHEMA settle_payment_wire MODE STRICT (
@@ -35,14 +35,12 @@ Feature: Correlator comparison failures
       CREATE HTTP ENDPOINT INGESTOR settle_orders_ingestor FROM settle_orders_endpoint MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING settle_order_codec
         TO settle_orders INHERIT ALL PARAMETRIZED BY settle_by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE HTTP ENDPOINT INGESTOR settle_payments_ingestor
         FROM settle_payments_endpoint MODE ACK MAX 32 ACK TIMEOUT 30s
         ON QUIESCE REJECT RETRY AFTER 1s DECODE USING settle_payment_codec
         TO settle_payments INHERIT ALL PARAMETRIZED BY settle_by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE CORRELATOR settle_payments_to_orders
         LEFT FROM settle_orders
         RIGHT FROM settle_payments
@@ -61,6 +59,7 @@ Feature: Correlator comparison failures
       CREATE SUBSCRIPTION settled_orders_subscription TO settled_orders;
       START;
       """
+    And client "reader" connects to node "node-1"
     # Both tenants order o1 and o2, and the orders wait for their payments.
     And http payload is posted to host "settle-{{test_id}}.example.com" path "/orders"
       """
@@ -71,21 +70,16 @@ Feature: Correlator comparison failures
         {"tenant":"b","order_id":"o2","item":"chair"}
       ]
       """
-    Then cluster observability metric "nervix_messages_total" with labels eventually totals 4 across the nodes that count it
-      """
-      domain="{{domain}}"
-      target_kind="CORRELATOR"
-      target="settle_payments_to_orders"
-      direction="received"
-      relay="settle_orders"
-      """
+    Then within "30s" client "reader" sees correlator "settle_payments_to_orders" hold 4 rows
     # A payment of zero units divides by zero against every order of its tenant, so its comparison
     # cannot be computed.
     When endpoint request "unpayable a o1" is posted on node "node-1" host "settle-{{test_id}}.example.com" path "/payments"
       """
       {"tenant":"a","order_id":"o1","amount":999,"units":0}
       """
-    And endpoint request "paid b o1" is posted on node "node-1" host "settle-{{test_id}}.example.com" path "/payments"
+    # The valid payments can consume the waiting orders as soon as they are posted.
+    Then endpoint request "unpayable a o1" answers HTTP 503 with "processing_failed" cause "rejected"
+    When endpoint request "paid b o1" is posted on node "node-1" host "settle-{{test_id}}.example.com" path "/payments"
       """
       {"tenant":"b","order_id":"o1","amount":200,"units":2}
       """
@@ -113,7 +107,6 @@ Feature: Correlator comparison failures
     And endpoint request "paid b o1" answers HTTP 200 with "completed" cause "none"
     And endpoint request "paid a o2" answers HTTP 200 with "completed" cause "none"
     And endpoint request "paid b o2" answers HTTP 200 with "completed" cause "none"
-    And endpoint request "unpayable a o1" answers HTTP 503 with "processing_failed" cause "rejected"
     And within "10s" the active session observes a server error containing
       """
       correlator 'settle_payments_to_orders' message error in domain '{{domain}}'
@@ -144,7 +137,7 @@ Feature: Correlator comparison failures
       CREATE SCHEMA settle_payment (tenant STRING, order_id STRING, amount I64);
       CREATE SCHEMA settled_order (tenant STRING, order_id STRING, item STRING, amount I64);
       CREATE SCHEMA settle_tenant (tenant STRING);
-      CREATE PARAMETRIZER settle_by_tenant SCHEMA settle_tenant TTL 5m;
+      CREATE PARAMETRIZER settle_by_tenant SCHEMA settle_tenant TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE JAQ JSON CODEC settle_order_codec TO SCHEMA settle_order
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
       CREATE WIRE JSON SCHEMA settle_payment_wire MODE STRICT (
@@ -162,14 +155,12 @@ Feature: Correlator comparison failures
       CREATE HTTP ENDPOINT INGESTOR settle_orders_ingestor FROM settle_orders_endpoint MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING settle_order_codec
         TO settle_orders INHERIT ALL PARAMETRIZED BY settle_by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE HTTP ENDPOINT INGESTOR settle_payments_ingestor
         FROM settle_payments_endpoint MODE ACK MAX 32 ACK TIMEOUT 30s
         ON QUIESCE REJECT RETRY AFTER 1s DECODE USING settle_payment_codec
         TO settle_payments INHERIT ALL PARAMETRIZED BY settle_by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE CORRELATOR settle_payments_to_orders
         LEFT FROM settle_orders
         RIGHT FROM settle_payments

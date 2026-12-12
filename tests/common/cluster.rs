@@ -47,7 +47,9 @@ use nervix_connector_kafka::testing_rdkafka::{
     config::ClientConfig,
     consumer::{BaseConsumer, Consumer, StreamConsumer},
     error::{KafkaError, RDKafkaErrorCode},
-    message::{Header as KafkaHeader, Headers, Message, OwnedHeaders, Timestamp as KafkaTimestamp},
+    message::{
+        Headers, Message, OwnedHeaders, RawHeader as KafkaRawHeader, Timestamp as KafkaTimestamp,
+    },
     producer::{FutureProducer, FutureRecord},
     topic_partition_list::{Offset, TopicPartitionList},
 };
@@ -88,20 +90,21 @@ use nervix_server::{
     application::{
         Application, CommandExecutionPolicy, GrpcTransport, InternalTransportMode, NodeDetection,
         NodeIdentity, NodeSettings, SchedulingSettings, SettingOverride, ShutdownCoordinator,
-        ShutdownOutcome, ShutdownSettings, TransactionBounds, TransactionLimits,
+        ShutdownOutcome, ShutdownSettings, StorageKeySource, TransactionBounds, TransactionLimits,
         init_tracing_to_file,
     },
     cluster::{MembershipSettings, MembershipValues},
     memory_pressure::{MemoryPressureConfig, MemoryPressureSettings},
-    runtime::{DEFAULT_TEMP_DIR, RuntimeSettings, branch_task_stop_timeout},
+    runtime::{DEFAULT_TEMP_DIR, RuntimeSettings},
 };
 use pulsar::{
     Authentication, ConsumerOptions as PulsarConsumerOptions, Pulsar, SubType as PulsarSubType,
     TokioExecutor, consumer::InitialPosition as PulsarInitialPosition,
 };
-use rcgen::{
-    BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, KeyPair, KeyUsagePurpose,
-    SanType, date_time_ymd,
+use rcgen_pq::{
+    BasicConstraints, CertificateParams, CertifiedIssuer, ExtendedKeyUsagePurpose, IsCa, KeyPair,
+    KeyUsagePurpose, PKCS_ECDSA_P256_SHA256, PKCS_ML_DSA_65, SanType, SignatureAlgorithm,
+    date_time_ymd,
 };
 use redis::{AsyncCommands, acl::Rule as AclRule};
 use rumqttc::{
@@ -177,15 +180,14 @@ pub(crate) const DOMAIN_CLOCK_AUTHORITY_OBSERVATION_TIMEOUT: Duration =
 /// How long provisioning a Pulsar subscription repeats a request the broker refuses as a
 /// conflict while an ingestor's check holds a non-durable cursor of the same name.
 const PULSAR_PROVISION_TIMEOUT: Duration = Duration::from_secs(30);
-const DEFAULT_RUNTIME_BRANCH_STOP_TIMEOUT: Duration =
-    branch_task_stop_timeout(nervix_models::DomainDrainTimeout::DEFAULT);
 /// How long a node's moves may take unless a scenario configures its own shutdown timeout. Only a
 /// scenario about the shutdown timeout reaches it.
 const DEFAULT_TEST_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(4 * 60);
 /// The bounded phases of a graceful shutdown with the default timeouts: the node's moves, then the
-/// stop of the branch tasks its terminal teardown waits for.
+/// emitters its terminal teardown lets finish within the domain drain timeout. The teardown's
+/// other tasks have no limit of their own, which the liveness watchdog covers.
 const DEFAULT_GRACEFUL_SHUTDOWN_PHASE_FLOOR: Duration =
-    match DEFAULT_TEST_SHUTDOWN_TIMEOUT.checked_add(DEFAULT_RUNTIME_BRANCH_STOP_TIMEOUT) {
+    match DEFAULT_TEST_SHUTDOWN_TIMEOUT.checked_add(nervix_models::DomainDrainTimeout::DEFAULT) {
         Some(timeout) => timeout,
         None => panic!("the default node shutdown phase budgets must fit in Duration"),
     };
@@ -193,11 +195,6 @@ const DEFAULT_GRACEFUL_SHUTDOWN_PHASE_FLOOR: Duration =
 /// consensus and database finalization are event-driven. This is therefore an outer liveness
 /// policy, not an upper bound on valid shutdown. Configured bounded phases may raise its floor.
 const NODE_SHUTDOWN_LIVENESS_WATCHDOG: Duration = Duration::from_secs(5 * 60);
-const _: () = assert!(
-    DEFAULT_RUNTIME_BRANCH_STOP_TIMEOUT.as_nanos()
-        > nervix_models::DomainDrainTimeout::DEFAULT.as_nanos(),
-    "the runtime branch stop budget must include its post-drain grace"
-);
 const _: () = assert!(
     NODE_SHUTDOWN_LIVENESS_WATCHDOG.as_nanos() >= DEFAULT_GRACEFUL_SHUTDOWN_PHASE_FLOOR.as_nanos(),
     "the node shutdown watchdog must cover the default bounded shutdown phases"
@@ -637,9 +634,33 @@ fn uploads_resource(commands: &str) -> bool {
 }
 
 pub(crate) struct InterconnectTestCa {
-    certificate: rcgen::Certificate,
-    key: KeyPair,
+    issuer: CertifiedIssuer<'static, KeyPair>,
     pub(crate) path: PathBuf,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum InterconnectCertificateProfile {
+    Classical,
+    PostQuantum,
+}
+
+impl Default for InterconnectCertificateProfile {
+    fn default() -> Self {
+        if nervix_crypto::provider::module_mode() == nervix_crypto::provider::ModuleMode::Fips {
+            Self::PostQuantum
+        } else {
+            Self::Classical
+        }
+    }
+}
+
+impl InterconnectCertificateProfile {
+    fn algorithm(self) -> &'static SignatureAlgorithm {
+        match self {
+            Self::Classical => &PKCS_ECDSA_P256_SHA256,
+            Self::PostQuantum => &PKCS_ML_DSA_65,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -659,11 +680,14 @@ impl std::fmt::Debug for InterconnectTestCa {
 
 impl InterconnectTestCa {
     pub(crate) fn new(root: &TempDir) -> io::Result<Self> {
-        Self::new_in(root.path())
+        Self::new_in(root.path(), InterconnectCertificateProfile::default())
     }
 
     /// A fresh authority whose certificate is written into `directory`.
-    fn new_in(directory: &std::path::Path) -> io::Result<Self> {
+    fn new_in(
+        directory: &std::path::Path,
+        profile: InterconnectCertificateProfile,
+    ) -> io::Result<Self> {
         let mut params = CertificateParams::default();
         params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
         params.key_usages = vec![
@@ -671,15 +695,11 @@ impl InterconnectTestCa {
             KeyUsagePurpose::KeyCertSign,
             KeyUsagePurpose::CrlSign,
         ];
-        let key = KeyPair::generate().map_err(io::Error::other)?;
-        let certificate = params.self_signed(&key).map_err(io::Error::other)?;
+        let key = KeyPair::generate_for(profile.algorithm()).map_err(io::Error::other)?;
+        let issuer = CertifiedIssuer::self_signed(params, key).map_err(io::Error::other)?;
         let path = directory.join("interconnect-ca.pem");
-        std::fs::write(&path, certificate.pem())?;
-        Ok(Self {
-            certificate,
-            key,
-            path,
-        })
+        std::fs::write(&path, issuer.pem())?;
+        Ok(Self { issuer, path })
     }
 
     fn issue_node(
@@ -725,9 +745,9 @@ impl InterconnectTestCa {
             ExtendedKeyUsagePurpose::ServerAuth,
             ExtendedKeyUsagePurpose::ClientAuth,
         ];
-        let key = KeyPair::generate().map_err(io::Error::other)?;
+        let key = KeyPair::generate_for(self.issuer.key().algorithm()).map_err(io::Error::other)?;
         let certificate = params
-            .signed_by(&key, &self.certificate, &self.key)
+            .signed_by(&key, &self.issuer)
             .map_err(io::Error::other)?;
         let certificate_path = directory.join("interconnect.pem");
         let key_path = directory.join("interconnect-key.pem");
@@ -1146,6 +1166,7 @@ pub(crate) struct TestClusterConfig {
     pub transaction_max_source_bytes: u64,
     pub transaction_max_open: usize,
     pub grpc_mode: InternalTransportMode,
+    pub interconnect_certificate_profile: InterconnectCertificateProfile,
     /// The loopback family used by HTTP and WebSocket intake in this scenario.
     pub http_intake_ip: IpAddr,
     /// Whether the console's reserved port serves HTTP or HTTPS in this scenario.
@@ -1171,6 +1192,8 @@ pub(crate) struct TestClusterConfig {
     /// second cluster names its nodes apart from the first one's.
     pub node_name_prefix: String,
     pub default_user_password: DefaultUserPasswordSeed,
+    /// The key document every node reads its storage keys from, if the scenario wrote one.
+    pub storage_keys_file: Option<PathBuf>,
 }
 
 impl Default for TestClusterConfig {
@@ -1191,6 +1214,7 @@ impl Default for TestClusterConfig {
             transaction_max_source_bytes: 1024 * 1024,
             transaction_max_open: 1024,
             grpc_mode: InternalTransportMode::Http,
+            interconnect_certificate_profile: InterconnectCertificateProfile::default(),
             http_intake_ip: HOST,
             web_console_mode: InternalTransportMode::Http,
             graceful_shutdown_drain: false,
@@ -1202,6 +1226,7 @@ impl Default for TestClusterConfig {
             node_setting_overrides: BTreeMap::new(),
             node_tags: BTreeMap::new(),
             node_reports: BTreeMap::new(),
+            storage_keys_file: None,
             dependencies: DependencyEndpoints::default(),
             peer_addressing: PeerAddressing::default(),
             node_name_prefix: "node".to_string(),
@@ -1311,7 +1336,8 @@ impl Cluster {
         truncate_test_log_once()?;
         init_tracing_to_file(std::path::Path::new(TEST_LOG_FILE))?;
         let storage = tempdir()?;
-        let interconnect_ca = InterconnectTestCa::new(&storage)?;
+        let interconnect_ca =
+            InterconnectTestCa::new_in(storage.path(), config.interconnect_certificate_profile)?;
         let roots = Arc::new(ClusterRoots {
             storage,
             live: LiveClusterRegistration::start(scenario),
@@ -3096,6 +3122,11 @@ impl Cluster {
         )))
     }
 
+    /// The complete text a node's observability endpoint serves.
+    pub(crate) async fn observability_metrics_text(&self, node_id: &str) -> io::Result<String> {
+        self.observability_metric_text(node_id).await
+    }
+
     async fn observability_metric_text(&self, node_id: &str) -> io::Result<String> {
         let url = self.observability_metrics_url(node_id)?;
         let client = reqwest::Client::new();
@@ -3370,12 +3401,14 @@ impl Cluster {
         publish_kafka_with_headers(&self.dependencies, topic, payload, headers).await
     }
 
+    /// Publishes one record with `headers`, each a name, as bytes that need not be UTF-8, and its
+    /// value, in the order written.
     pub(crate) async fn publish_kafka_partition_with_headers(
         &self,
         topic: &str,
         partition: i32,
         payload: &str,
-        headers: &[(&str, &str)],
+        headers: &[(&[u8], &str)],
     ) -> io::Result<()> {
         publish_kafka_record(&self.dependencies, topic, Some(partition), payload, headers).await
     }
@@ -3647,6 +3680,63 @@ impl Cluster {
         consumer: &str,
     ) -> io::Result<()> {
         provision_nats_pull_consumer(&self.dependencies, stream, consumer).await
+    }
+
+    /// Provisions a durable pull consumer whose server limits the bytes a pull may request.
+    pub(crate) async fn provision_nats_pull_consumer_capped(
+        &self,
+        stream: &str,
+        consumer: &str,
+        max_bytes: i64,
+    ) -> io::Result<()> {
+        create_nats_pull_consumer(
+            &self.dependencies,
+            stream,
+            async_nats::jetstream::consumer::pull::Config {
+                durable_name: Some(consumer.to_string()),
+                ack_policy: async_nats::jetstream::consumer::AckPolicy::Explicit,
+                max_bytes,
+                ..Default::default()
+            },
+        )
+        .await
+    }
+
+    /// Provisions the durable pull consumer `consumer` on JetStream `stream` as an operator who
+    /// sizes it for a large window does: it lets up to `acknowledgement` deliveries await
+    /// acknowledgement at once.
+    pub(crate) async fn provision_nats_pull_consumer_awaiting(
+        &self,
+        stream: &str,
+        consumer: &str,
+        acknowledgement: NatsAcknowledgementAllowance,
+    ) -> io::Result<()> {
+        provision_nats_pull_consumer_awaiting(&self.dependencies, stream, consumer, acknowledgement)
+            .await
+    }
+
+    /// Publishes `payload` to `subject` `count` times through JetStream, and returns once the
+    /// stream that captures the subject stored every message.
+    pub(crate) async fn publish_nats_jetstream_repeatedly(
+        &self,
+        subject: &str,
+        payload: &str,
+        count: u64,
+    ) -> io::Result<()> {
+        publish_nats_jetstream_repeatedly(&self.dependencies, subject, payload, count).await
+    }
+
+    /// Waits up to `duration` for JetStream consumer `consumer` of `stream` to have delivered as
+    /// `expected` states.
+    pub(crate) async fn wait_for_nats_consumer_deliveries(
+        &self,
+        stream: &str,
+        consumer: &str,
+        expected: NatsConsumerDeliveries,
+        duration: Duration,
+    ) -> io::Result<()> {
+        wait_for_nats_consumer_deliveries(&self.dependencies, stream, consumer, expected, duration)
+            .await
     }
 
     /// Publishes `payload` to `subject` once, through JetStream, and returns once the stream that
@@ -5277,6 +5367,10 @@ impl NodeHandle {
                     .unwrap_or_else(DnsConfiguration::system),
             )
             .db_path(db_path)
+            .storage_keys(match &self.config.storage_keys_file {
+                Some(path) => StorageKeySource::File(path.clone()),
+                None => StorageKeySource::None,
+            })
             .temp_dir(
                 self.config
                     .temp_dir
@@ -5342,14 +5436,12 @@ impl NodeHandle {
             .runtime_parameters
             .domain_drain_timeout
             .unwrap_or(nervix_models::DomainDrainTimeout::DEFAULT);
-        let configured_phase_floor = moves
-            .checked_add(branch_task_stop_timeout(domain_drain_timeout))
-            .ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "configured bounded node shutdown phases exceed Duration::MAX",
-                )
-            })?;
+        let configured_phase_floor = moves.checked_add(domain_drain_timeout).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "configured bounded node shutdown phases exceed Duration::MAX",
+            )
+        })?;
         Ok(NODE_SHUTDOWN_LIVENESS_WATCHDOG.max(configured_phase_floor))
     }
 
@@ -5838,7 +5930,8 @@ impl NodeSpec {
     ) -> io::Result<()> {
         let directory = self.base_dir.join("additional-authority");
         std::fs::create_dir_all(&directory)?;
-        let additional = InterconnectTestCa::new_in(&directory)?;
+        let additional =
+            InterconnectTestCa::new_in(&directory, InterconnectCertificateProfile::default())?;
         let mut bundle = std::fs::read_to_string(&interconnect_ca.path)?;
         bundle.push_str(&std::fs::read_to_string(&additional.path)?);
         let bundle_path = self.base_dir.join("interconnect-ca-bundle.pem");
@@ -7536,7 +7629,11 @@ async fn publish_kafka_with_headers(
     payload: &str,
     headers: &[(&str, &str)],
 ) -> io::Result<()> {
-    publish_kafka_record(dependencies, topic, None, payload, headers).await
+    let headers: Vec<(&[u8], &str)> = headers
+        .iter()
+        .map(|(name, value)| (name.as_bytes(), *value))
+        .collect();
+    publish_kafka_record(dependencies, topic, None, payload, &headers).await
 }
 
 /// Publishes every payload through one producer, so the ingestor polls them as one group.
@@ -7590,7 +7687,7 @@ async fn publish_kafka_record(
     topic: &str,
     partition: Option<i32>,
     payload: &str,
-    headers: &[(&str, &str)],
+    headers: &[(&[u8], &str)],
 ) -> io::Result<()> {
     publish_kafka_record_through(
         kafka_client_config(dependencies)?,
@@ -7603,13 +7700,14 @@ async fn publish_kafka_record(
 }
 
 /// Publishes one record to `topic` through a producer that `client_config` connects to its broker,
-/// such as the mock broker a scenario owns.
+/// such as the mock broker a scenario owns. Each header is a name, as bytes that need not be UTF-8,
+/// and its value.
 pub(crate) async fn publish_kafka_record_through(
     mut client_config: ClientConfig,
     topic: &str,
     partition: Option<i32>,
     payload: &str,
-    headers: &[(&str, &str)],
+    headers: &[(&[u8], &str)],
 ) -> io::Result<()> {
     let producer: FutureProducer = client_config
         .set("delivery.timeout.ms", "5000")
@@ -7628,9 +7726,9 @@ pub(crate) async fn publish_kafka_record_through(
                         let owned_headers = headers.iter().fold(
                             OwnedHeaders::new_with_capacity(headers.len()),
                             |owned_headers, (key, value)| {
-                                owned_headers.insert(KafkaHeader {
+                                owned_headers.insert_raw(KafkaRawHeader {
                                     key,
-                                    value: Some(*value),
+                                    value: Some(value.as_bytes()),
                                 })
                             },
                         );
@@ -9071,10 +9169,66 @@ pub(crate) struct NatsConsumerPosition {
     pub(crate) acknowledged_through: u64,
 }
 
+/// How many deliveries a JetStream consumer lets await acknowledgement at once, and how long each
+/// may await it before the consumer delivers it again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct NatsAcknowledgementAllowance {
+    pub(crate) pending: i64,
+    pub(crate) wait: Duration,
+}
+
+/// How a JetStream consumer delivered its stream: where it stands, the consumer sequence of its
+/// last delivery, which every delivery advances, a redelivery included, the stream sequence of that
+/// delivery, and how many of the deliveries it awaits an acknowledgement for are redeliveries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct NatsConsumerDeliveries {
+    pub(crate) position: NatsConsumerPosition,
+    pub(crate) last_consumer_sequence: u64,
+    pub(crate) last_stream_sequence: u64,
+    pub(crate) redelivered: usize,
+}
+
 async fn provision_nats_pull_consumer(
     dependencies: &DependencyEndpoints,
     stream: &str,
     consumer: &str,
+) -> io::Result<()> {
+    create_nats_pull_consumer(
+        dependencies,
+        stream,
+        async_nats::jetstream::consumer::pull::Config {
+            durable_name: Some(consumer.to_string()),
+            ack_policy: async_nats::jetstream::consumer::AckPolicy::Explicit,
+            ..Default::default()
+        },
+    )
+    .await
+}
+
+async fn provision_nats_pull_consumer_awaiting(
+    dependencies: &DependencyEndpoints,
+    stream: &str,
+    consumer: &str,
+    acknowledgement: NatsAcknowledgementAllowance,
+) -> io::Result<()> {
+    create_nats_pull_consumer(
+        dependencies,
+        stream,
+        async_nats::jetstream::consumer::pull::Config {
+            durable_name: Some(consumer.to_string()),
+            ack_policy: async_nats::jetstream::consumer::AckPolicy::Explicit,
+            max_ack_pending: acknowledgement.pending,
+            ack_wait: acknowledgement.wait,
+            ..Default::default()
+        },
+    )
+    .await
+}
+
+async fn create_nats_pull_consumer(
+    dependencies: &DependencyEndpoints,
+    stream: &str,
+    config: async_nats::jetstream::consumer::pull::Config,
 ) -> io::Result<()> {
     let client = nats_client(dependencies).await?;
     let stream_handle = async_nats::jetstream::new(client)
@@ -9082,14 +9236,99 @@ async fn provision_nats_pull_consumer(
         .await
         .map_err(io::Error::other)?;
     stream_handle
-        .create_consumer(async_nats::jetstream::consumer::pull::Config {
-            durable_name: Some(consumer.to_string()),
-            ack_policy: async_nats::jetstream::consumer::AckPolicy::Explicit,
-            ..Default::default()
-        })
+        .create_consumer(config)
         .await
         .map_err(io::Error::other)?;
     Ok(())
+}
+
+/// How many messages a repeated publication sends before it waits for the stream to store them,
+/// so the publisher never holds more unanswered publications than that.
+const JETSTREAM_PUBLICATION_ROUND: u64 = 1_000;
+
+async fn publish_nats_jetstream_repeatedly(
+    dependencies: &DependencyEndpoints,
+    subject: &str,
+    payload: &str,
+    count: u64,
+) -> io::Result<()> {
+    let client = nats_client(dependencies).await?;
+    // The context holds the step's only client, whose connection carries the stream's answers, so
+    // it lives until the last answer arrives.
+    let context = async_nats::jetstream::new(client);
+    let mut remaining = count;
+    while remaining > 0 {
+        nervix_primitives::task::consume_budget().await;
+        let round = remaining.min(JETSTREAM_PUBLICATION_ROUND);
+        let mut answers = Vec::new();
+        for _ in 0..round {
+            nervix_primitives::task::consume_budget().await;
+            let answer = context
+                .publish(subject.to_string(), payload.as_bytes().to_vec().into())
+                .await
+                .map_err(io::Error::other)?;
+            answers.push(answer);
+        }
+        for answer in answers {
+            nervix_primitives::task::consume_budget().await;
+            answer.await.map_err(io::Error::other)?;
+        }
+        remaining = remaining
+            .checked_sub(round)
+            .assured("a round never publishes more than remains");
+    }
+    Ok(())
+}
+
+async fn nats_consumer_deliveries(
+    dependencies: &DependencyEndpoints,
+    stream: &str,
+    consumer: &str,
+) -> io::Result<NatsConsumerDeliveries> {
+    let client = nats_client(dependencies).await?;
+    let info = async_nats::jetstream::new(client)
+        .get_stream_no_info(stream)
+        .await
+        .map_err(io::Error::other)?
+        .consumer_info(consumer)
+        .await
+        .map_err(io::Error::other)?;
+    Ok(NatsConsumerDeliveries {
+        position: NatsConsumerPosition {
+            pending: info.num_pending,
+            awaiting_acknowledgement: info.num_ack_pending,
+            acknowledged_through: info.ack_floor.stream_sequence,
+        },
+        last_consumer_sequence: info.delivered.consumer_sequence,
+        last_stream_sequence: info.delivered.stream_sequence,
+        redelivered: info.num_redelivered,
+    })
+}
+
+async fn wait_for_nats_consumer_deliveries(
+    dependencies: &DependencyEndpoints,
+    stream: &str,
+    consumer: &str,
+    expected: NatsConsumerDeliveries,
+    duration: Duration,
+) -> io::Result<()> {
+    let deadline = Instant::now() + duration;
+    loop {
+        nervix_primitives::task::consume_budget().await;
+        let last_observation = match nats_consumer_deliveries(dependencies, stream, consumer).await
+        {
+            Ok(deliveries) if deliveries == expected => return Ok(()),
+            Ok(deliveries) => format!("{deliveries:?}"),
+            Err(error) => format!("error {error}"),
+        };
+        if Instant::now() >= deadline {
+            return Err(io::Error::other(format!(
+                "timed out waiting for NATS JetStream consumer '{consumer}' of stream '{stream}' \
+                 to have delivered as {expected:?}; last observation: {last_observation}"
+            )));
+        }
+        sleep(POLL_INTERVAL).await;
+    }
 }
 
 async fn publish_nats_jetstream(

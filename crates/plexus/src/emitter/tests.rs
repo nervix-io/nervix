@@ -13,9 +13,9 @@
 use meticulous::ResultExt as _;
 use nervix_models::{
     ClickHouseEmitter, ClickHouseTableEmitter, FlushPolicy, HttpEmitter, HttpRequestEmitter,
-    IcebergEmitter, IcebergTableEmitter, KafkaEmitter, MongoDbCollectionEmitter, MongoDbEmitter,
-    MqttEmitter, MySqlEmitter, MySqlTableEmitter, NatsEmitter, OtelEmitter, OtelLogsEmitter,
-    OtelMetricsEmitter, PostgresEmitter, PostgresTableEmitter, PulsarEmitter, RabbitMqEmitter,
+    HttpRequestHeader, HttpRequestHeaderValue, IcebergEmitter, IcebergTableEmitter, KafkaEmitter,
+    MongoDbCollectionEmitter, MongoDbEmitter, MqttEmitter, MySqlEmitter, MySqlTableEmitter,
+    NatsEmitter, PostgresEmitter, PostgresTableEmitter, PulsarEmitter, RabbitMqEmitter,
     RedisEmitter, SqsEmitter, SqsQueueEmitter, SyslogEmitter, ZeroMqEmitter,
 };
 
@@ -35,7 +35,7 @@ fn explicit_key_and_partition_clauses_round_trip(#[case] connector: &str) {
         let text = format!(
             "CREATE {connector} TOPIC EMITTER keyed FROM events TO broker TOPIC 'events' MODE NO \
              ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING event_codec {clauses} INHERIT \
-             ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;"
+             ALL FLUSH IMMEDIATE;"
         );
         let statement = crate::statement::parse_statement(&text)
             .assured("the entity declares the explicit key and partition clauses");
@@ -94,12 +94,12 @@ fn explicit_key_clauses_keep_their_entity_and_order() {
     let base = "CREATE KAFKA TOPIC EMITTER keyed FROM events TO broker TOPIC 'events' MODE NO ACK \
                 RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING event_codec";
     for clauses in ["KEY 'a' KEY 'b'", "PARTITION FROM BRANCH KEY 'a'", "KEY"] {
-        let text = format!("{base} {clauses} INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;");
+        let text = format!("{base} {clauses} INHERIT ALL FLUSH IMMEDIATE;");
         assert!(crate::statement::parse_statement(&text).is_err(), "{text}");
     }
     let text = "CREATE MQTT TOPIC EMITTER keyed FROM events TO broker TOPIC 'events' QOS 0 MODE \
                 NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING event_codec KEY 'a' \
-                INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;";
+                INHERIT ALL FLUSH IMMEDIATE;";
     assert!(crate::statement::parse_statement(text).is_err());
 }
 
@@ -108,7 +108,7 @@ fn input_acknowledgement_clause() {
     crate::conformance_support::assert_input_acknowledgement_clause(
         "CREATE CLIENT CONSUMER EMITTER tested FROM incoming",
         "TO SCHEMA event MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s \
-         INHERIT ALL BATCH MAX MESSAGES 16 MAX SIZE 1MiB FLUSH IMMEDIATE ON GENERAL ERROR LOG",
+         INHERIT ALL BATCH MAX MESSAGES 16 MAX SIZE 1MiB FLUSH IMMEDIATE",
     );
     crate::conformance_support::assert_offers_exactly(
         "CREATE CLIENT CONSUMER EMITTER tested FROM incoming DETACHED ",
@@ -117,54 +117,64 @@ fn input_acknowledgement_clause() {
 }
 
 #[test]
-fn http_emitter_body_modes_roundtrip_with_qualified_request_fields() {
-    for body in [
-        "ENCODE USING body_codec INHERIT ALL",
-        "WITHOUT BODY INVOKE write_header('X-Request', input.method)",
-    ] {
+fn http_emitter_body_modes_roundtrip_with_the_fixed_request_head() {
+    for body in ["ENCODE USING body_codec INHERIT ALL", "WITHOUT BODY"] {
         let source = format!(
-            "CREATE HTTP REQUEST EMITTER send FROM source TO api METHOD input.method PATH \
-             input.path MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s {body} FLUSH IMMEDIATE ON \
-             GENERAL ERROR LOG;"
+            "CREATE HTTP REQUEST EMITTER send FROM source TO api METHOD 'POST' PATH \
+             '/v1/events?tag=a' HEADERS {{ 'content-type' = 'application/json', 'authorization' = \
+             CLIENT SECRET 'secret.api_token' }} MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s \
+             {body} FLUSH IMMEDIATE;"
         );
         let parsed = parse_create_emitter(&source).expect("HTTP emitter should parse");
         let canonical = parsed
             .to_canonical_plexus()
             .expect("HTTP emitter should format");
+        assert!(
+            canonical.contains(
+                "METHOD 'POST' PATH '/v1/events?tag=a' HEADERS { 'content-type' = \
+                 'application/json', 'authorization' = CLIENT SECRET 'secret.api_token' }"
+            ),
+            "{canonical}"
+        );
         let reparsed = parse_create_emitter(&canonical).expect("canonical HTTP should parse");
         assert_eq!(parsed, reparsed);
     }
 }
 
 #[test]
-fn fields_named_like_the_request_clauses_stay_in_the_http_request() {
+fn the_request_head_is_the_written_method_path_and_headers_in_written_order() {
     let parsed = parse_create_emitter(
-        "CREATE HTTP REQUEST EMITTER send FROM source TO api METHOD method PATH path MODE ACK \
-         RETRY POLICY BACKOFF 250ms MAX 30s WITHOUT BODY INVOKE write_header('X-Mode', mode) \
-         FLUSH IMMEDIATE ON GENERAL ERROR LOG;",
+        "CREATE HTTP REQUEST EMITTER send FROM source TO api METHOD 'patch' PATH '/a/../events' \
+         HEADERS { 'X-Tenant' = 'north', 'accept' = 'application/json' } MODE ACK RETRY POLICY \
+         BACKOFF 250ms MAX 30s WITHOUT BODY FLUSH IMMEDIATE;",
     )
-    .expect("bare method and path fields complete their expressions");
+    .expect("a fixed request head parses");
 
-    let EmitterEntity::Http(HttpEmitter::Request(HttpRequestEmitter { method, path, .. })) =
-        parsed.connector.as_ref()
+    let EmitterEntity::Http(HttpEmitter::Request(HttpRequestEmitter {
+        method,
+        path,
+        headers,
+        ..
+    })) = parsed.connector.as_ref()
     else {
         panic!("the emitter must be HTTP, got {:?}", parsed.connector);
     };
+    // The statement keeps what it wrote; the registry checks the method and normalizes the path.
+    assert_eq!(method, "patch");
+    assert_eq!(path, "/a/../events");
     assert_eq!(
-        method,
-        &crate::parse_expression("method").expect("valid expression")
+        headers,
+        &[
+            HttpRequestHeader {
+                name: "X-Tenant".to_string(),
+                value: HttpRequestHeaderValue::Literal("north".to_string()),
+            },
+            HttpRequestHeader {
+                name: "accept".to_string(),
+                value: HttpRequestHeaderValue::Literal("application/json".to_string()),
+            },
+        ]
     );
-    assert_eq!(
-        path,
-        &crate::parse_expression("path").expect("valid expression")
-    );
-
-    let input = "CREATE HTTP REQUEST EMITTER send FROM source TO api METHOD method ";
-    let suggestions = suggest_create_emitter(input, input.len());
-    assert!(suggestions.contains(&"PATH".to_string()), "{suggestions:?}");
-    let input = "CREATE HTTP REQUEST EMITTER send FROM source TO api METHOD method PATH path ";
-    let suggestions = suggest_create_emitter(input, input.len());
-    assert!(suggestions.contains(&"MODE".to_string()), "{suggestions:?}");
 }
 
 #[test]
@@ -191,8 +201,8 @@ fn fields_named_like_keywords_stay_in_a_fifo_group_and_values() {
 
     let parsed = parse_create_emitter(
         "CREATE CLICKHOUSE TABLE EMITTER emit FROM p99 TO db TABLE 'events' MODE ACK RETRY POLICY \
-         BACKOFF 250ms MAX 30s VALUES { 'to' = to, 'end' = input.end, 'from' = `from` } BATCH MAX \
-         MESSAGES 100 MAX SIZE 1MiB FLUSH IMMEDIATE ON GENERAL ERROR LOG;",
+         BACKOFF 250ms MAX 30s ON LOST IN FLIGHT RESEND VALUES { 'to' = to, 'end' = input.end, \
+         'from' = `from` } BATCH MAX MESSAGES 100 MAX SIZE 1MiB FLUSH IMMEDIATE;",
     )
     .expect("values named like keywords stay in their entries");
     let EmitterEntity::ClickHouse(ClickHouseEmitter::Table(ClickHouseTableEmitter {
@@ -208,31 +218,6 @@ fn fields_named_like_keywords_stay_in_a_fifo_group_and_values() {
     assert_eq!(
         expressions,
         crate::parse_expression_list("to, input.end, `from`").expect("valid expressions")
-    );
-}
-
-#[test]
-fn a_path_opening_with_a_parenthesis_still_begins_after_the_method() {
-    let parsed = parse_create_emitter(
-        "CREATE HTTP REQUEST EMITTER send FROM source TO api METHOD input.method PATH \
-         (input.prefix + input.tenant) + input.path MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s \
-         WITHOUT BODY FLUSH IMMEDIATE ON GENERAL ERROR LOG;",
-    )
-    .expect("PATH takes an expression, so the parenthesis after it opens that expression");
-
-    let EmitterEntity::Http(HttpEmitter::Request(HttpRequestEmitter { method, path, .. })) =
-        parsed.connector.as_ref()
-    else {
-        panic!("the emitter must be HTTP, got {:?}", parsed.connector);
-    };
-    assert_eq!(
-        method,
-        &crate::parse_expression("input.method").expect("valid expression")
-    );
-    assert_eq!(
-        path,
-        &crate::parse_expression("(input.prefix + input.tenant) + input.path")
-            .expect("valid expression")
     );
 }
 
@@ -259,8 +244,14 @@ fn http_emitter_requires_ordered_request_and_body_clauses() {
          BACKOFF 250ms MAX 30s ENCODE USING body_codec WITHOUT BODY",
         "HTTP REQUEST EMITTER emit FROM p99 TO api METHOD 'GET' PATH '/' MODE ACK RETRY POLICY \
          BACKOFF 250ms MAX 30s WITHOUT BODY BATCH MAX MESSAGES 2 MAX SIZE 1MiB",
+        "HTTP REQUEST EMITTER emit FROM p99 TO api HEADERS { 'accept' = 'text/plain' } METHOD \
+         'GET' PATH '/' MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s WITHOUT BODY",
+        "HTTP REQUEST EMITTER emit FROM p99 TO api METHOD 'GET' HEADERS { 'accept' = 'text/plain' \
+         } PATH '/' MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s WITHOUT BODY",
+        "HTTP REQUEST EMITTER emit FROM p99 TO api METHOD 'GET' PATH '/' MODE ACK RETRY POLICY \
+         BACKOFF 250ms MAX 30s HEADERS { 'accept' = 'text/plain' } WITHOUT BODY",
     ] {
-        let source = format!("CREATE {connector} FLUSH IMMEDIATE ON GENERAL ERROR LOG;");
+        let source = format!("CREATE {connector} FLUSH IMMEDIATE;");
         assert!(parse_create_emitter(&source).is_err(), "{source}");
     }
 }
@@ -269,7 +260,12 @@ fn http_emitter_requires_ordered_request_and_body_clauses() {
 fn http_emitter_completion_follows_clause_order() {
     let prefix = "CREATE HTTP REQUEST EMITTER send FROM source TO api ";
     assert_eq!(suggest_create_emitter(prefix, prefix.len()), vec!["METHOD"]);
-    let mode = format!("{prefix}METHOD 'POST' PATH input.path MODE ");
+    let head = format!("{prefix}METHOD 'POST' PATH '/events' ");
+    assert_eq!(
+        suggest_create_emitter(&head, head.len()),
+        vec!["HEADERS", "MODE"]
+    );
+    let mode = format!("{head}MODE ");
     assert_eq!(suggest_create_emitter(&mode, mode.len()), vec!["ACK"]);
     let body = format!("{mode}ACK RETRY POLICY BACKOFF 250ms MAX 30s ");
     let suggestions = suggest_create_emitter(&body, body.len());
@@ -282,8 +278,8 @@ fn http_emitter_completion_follows_clause_order() {
 fn http_alter_emitter_roundtrips_both_explicit_body_selections() {
     for body in ["ENCODE USING body_codec", "WITHOUT BODY"] {
         let source = format!(
-            "ALTER HTTP REQUEST EMITTER send SET TO api METHOD input.method PATH input.path MODE \
-             ACK RETRY POLICY BACKOFF 250ms MAX 30s {body};"
+            "ALTER HTTP REQUEST EMITTER send SET TO api METHOD 'PUT' PATH '/events' HEADERS {{ \
+             'x-tenant' = 'north' }} MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s {body};"
         );
         let parsed = parse_alter_emitter(&source).expect("HTTP replacement should parse");
         let canonical = parsed
@@ -299,7 +295,7 @@ fn an_http_emitter_moves_to_without_body_and_drops_its_inheritance_in_one_alter(
     let mut emitter = parse_create_emitter(
         "CREATE HTTP REQUEST EMITTER send FROM source TO api METHOD 'POST' PATH '/events' MODE \
          ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING body_codec INHERIT ALL FLUSH \
-         IMMEDIATE ON GENERAL ERROR LOG;",
+         IMMEDIATE;",
     )
     .expect("an encoded HTTP request emitter parses")
     .body;
@@ -318,16 +314,52 @@ fn an_http_emitter_moves_to_without_body_and_drops_its_inheritance_in_one_alter(
 }
 
 #[test]
-fn http_request_expressions_keep_clause_words_inside_qualified_fields_and_groups() {
-    let source = "CREATE HTTP REQUEST EMITTER send FROM source TO api METHOD input.path PATH \
-                  coalesce(input.mode, 'MODE ACK') MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s \
-                  WITHOUT BODY WHERE input.path = '/ready' INVOKE write_header('X-Method', \
-                  input.method) FLUSH IMMEDIATE ON GENERAL ERROR LOG;";
-    let parsed = parse_create_emitter(source).expect("qualified clause words should parse");
-    let canonical = parsed
-        .to_canonical_plexus()
-        .expect("request expressions should format");
-    assert_eq!(parse_create_emitter(&canonical).expect("roundtrip"), parsed);
+fn an_http_emitter_changes_its_request_head_part_by_part() {
+    let mut emitter = parse_create_emitter(
+        "CREATE HTTP REQUEST EMITTER send FROM source TO api METHOD 'POST' PATH '/events' MODE \
+         ACK RETRY POLICY BACKOFF 250ms MAX 30s WITHOUT BODY FLUSH IMMEDIATE;",
+    )
+    .expect("a bodyless HTTP request emitter parses");
+    let alter = parse_alter_emitter(
+        "ALTER HTTP REQUEST EMITTER send SET METHOD 'PUT', SET PATH '/v2/events', SET HEADERS { \
+         'accept' = 'application/json', 'authorization' = CLIENT SECRET 'secret.api_token' };",
+    )
+    .expect("the request head changes part by part");
+    let canonical = alter.to_canonical_plexus().expect("the alteration formats");
+    assert_eq!(
+        parse_alter_emitter(&canonical).expect("the canonical alteration parses"),
+        alter
+    );
+
+    emitter
+        .apply_alter(&alter)
+        .expect("every change applies to the stored emitter");
+    let EmitterEntity::Http(HttpEmitter::Request(request)) = emitter.connector.as_ref() else {
+        panic!("the emitter stays HTTP, got {:?}", emitter.connector);
+    };
+    assert_eq!(request.method, "PUT");
+    assert_eq!(request.path, "/v2/events");
+    assert_eq!(request.headers.len(), 2);
+
+    let drop = parse_alter_emitter("ALTER HTTP REQUEST EMITTER send DROP HEADERS;")
+        .expect("DROP HEADERS parses");
+    emitter
+        .apply_alter(&drop)
+        .expect("the written headers are dropped");
+    let EmitterEntity::Http(HttpEmitter::Request(request)) = emitter.connector.as_ref() else {
+        panic!("the emitter stays HTTP, got {:?}", emitter.connector);
+    };
+    assert!(request.headers.is_empty());
+    let error = emitter
+        .apply_alter(&drop)
+        .expect_err("an emitter that writes no HEADERS has none to drop");
+    assert!(matches!(
+        error.current_context(),
+        nervix_models::AlterEmitterError::OptionNotWritten {
+            option: "HEADERS",
+            ..
+        }
+    ));
 }
 
 fn to_tokens(input: &str) -> Vec<Token> {
@@ -336,144 +368,6 @@ fn to_tokens(input: &str) -> Vec<Token> {
         .into_iter()
         .map(|t| t.token)
         .collect()
-}
-
-fn otel_emitter(signal: &str, values: &str, tail: &str) -> String {
-    let (entity, option) = match signal {
-        "LOGS" | "TRACES" => (signal, ""),
-        _ => ("METRICS", signal),
-    };
-    format!(
-        "CREATE OTEL {entity} EMITTER telemetry FROM telemetry_relay TO otel_main {option} MODE \
-         ACK RETRY POLICY BACKOFF 250ms MAX 30s VALUES {{{values}}} {tail} FLUSH IMMEDIATE ON \
-         GENERAL ERROR LOG;"
-    )
-}
-
-#[test]
-fn parses_otel_logs_traces_and_metric_shapes() {
-    let logs = parse_create_emitter(&otel_emitter(
-        "LOGS",
-        "'time' = input.event_ts, 'body' = input.message",
-        "ATTRIBUTES {'service.instance.id' = input.instance_id} RESOURCE {'service.name' = \
-         'checkout'} SCOPE 'nervix/audit' VERSION '1.0'",
-    ))
-    .expect("OTEL logs emitter should parse");
-    let EmitterEntity::Otel(OtelEmitter::Logs(OtelLogsEmitter { mappings, .. })) =
-        logs.connector.as_ref()
-    else {
-        panic!("expected OTEL logs emitter");
-    };
-    assert_eq!(mappings.attributes.len(), 1);
-    assert_eq!(mappings.resource.len(), 1);
-    assert_eq!(
-        mappings.scope.as_ref().map(|scope| scope.name.as_str()),
-        Some("nervix/audit")
-    );
-
-    let traces = parse_create_emitter(&otel_emitter(
-        "TRACES",
-        "'trace_id' = input.trace_id, 'span_id' = input.span_id, 'name' = input.name, \
-         'start_time' = input.started_at, 'end_time' = input.finished_at",
-        "",
-    ))
-    .expect("OTEL traces emitter should parse");
-    assert!(matches!(
-        traces.connector.as_ref(),
-        EmitterEntity::Otel(OtelEmitter::Traces(_))
-    ));
-
-    let gauge = parse_create_emitter(&otel_emitter(
-        "METRIC 'queue.depth' UNIT '1' DESCRIPTION 'Pending work' GAUGE",
-        "'time' = input.observed_at, 'value' = input.depth",
-        "",
-    ))
-    .expect("OTEL gauge emitter should parse");
-    assert!(matches!(
-        gauge.connector.as_ref(),
-        EmitterEntity::Otel(OtelEmitter::Metrics(OtelMetricsEmitter {
-            metric: OtelMetric {
-                kind: OtelMetricKind::Gauge,
-                ..
-            },
-            ..
-        }))
-    ));
-
-    let sum = parse_create_emitter(&otel_emitter(
-        "METRIC 'http.requests' UNIT '1' SUM MONOTONIC DELTA",
-        "'time' = input.finished_at, 'start_time' = input.started_at, 'value' = input.count",
-        "",
-    ))
-    .expect("OTEL sum emitter should parse");
-    assert!(matches!(
-        sum.connector.as_ref(),
-        EmitterEntity::Otel(OtelEmitter::Metrics(OtelMetricsEmitter {
-            metric: OtelMetric {
-                kind: OtelMetricKind::Sum {
-                    monotonic: true,
-                    temporality: OtelAggregationTemporality::Delta,
-                },
-                ..
-            },
-            ..
-        }))
-    ));
-
-    let histogram = parse_create_emitter(&otel_emitter(
-        "METRIC 'http.duration' UNIT 'ms' HISTOGRAM CUMULATIVE",
-        "'time' = input.observed_at, 'count' = input.count, 'bucket_counts' = \
-         input.bucket_counts, 'explicit_bounds' = input.bounds",
-        "",
-    ))
-    .expect("OTEL histogram emitter should parse");
-    assert!(matches!(
-        histogram.connector.as_ref(),
-        EmitterEntity::Otel(OtelEmitter::Metrics(OtelMetricsEmitter {
-            metric: OtelMetric {
-                kind: OtelMetricKind::Histogram {
-                    temporality: OtelAggregationTemporality::Cumulative,
-                },
-                ..
-            },
-            ..
-        }))
-    ));
-}
-
-#[test]
-fn rejects_invalid_otel_emitter_clause_surfaces() {
-    assert!(
-        parse_create_emitter(
-            "CREATE OTEL LOGS EMITTER telemetry FROM telemetry_relay TO otel_main  MODE ACK RETRY \
-             POLICY BACKOFF 250ms MAX 30s FLUSH IMMEDIATE ON GENERAL ERROR LOG;"
-        )
-        .is_err()
-    );
-    assert!(
-        parse_create_emitter(&otel_emitter(
-            "LOGS",
-            "'time' = input.event_ts, 'body' = input.message",
-            "RESOURCE {'service.name' = input.service_name}",
-        ))
-        .is_err()
-    );
-    assert!(
-        parse_create_emitter(
-            "CREATE OTEL LOGS EMITTER telemetry FROM telemetry_relay TO otel_main  MODE NO ACK \
-             RETRY POLICY BACKOFF 250ms MAX 30s VALUES {'time' = input.event_ts, 'body' = \
-             input.message} FLUSH IMMEDIATE ON GENERAL ERROR LOG;"
-        )
-        .is_err()
-    );
-    assert!(
-        parse_create_emitter(
-            "CREATE OTEL LOGS EMITTER telemetry FROM telemetry_relay TO otel_main  MODE ACK RETRY \
-             POLICY BACKOFF 250ms MAX 30s VALUES {'time' = input.event_ts, 'body' = \
-             input.message} ENCODE USING telemetry_codec FLUSH IMMEDIATE ON GENERAL ERROR LOG;"
-        )
-        .is_err()
-    );
 }
 
 #[test]
@@ -637,7 +531,7 @@ fn batch_policy(max_messages: u64, max_size: &str) -> EmitterBatchPolicy {
 }
 
 fn complete_codec_emitter(connector: &str) -> String {
-    format!("CREATE {connector} ENCODE USING my_codec FLUSH IMMEDIATE ON GENERAL ERROR LOG;")
+    format!("CREATE {connector} ENCODE USING my_codec FLUSH IMMEDIATE;")
 }
 
 fn assert_canonical_emitter_roundtrip(source: &str, mode: &str) {
@@ -657,7 +551,7 @@ fn native_client_emitter_constructs_output_and_round_trips() {
     let source = "CREATE CLIENT CONSUMER EMITTER app_output FROM orders TO SCHEMA outgoing MODE \
                   ACK PARALLEL MAX 4 ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s INHERIT id \
                   SET cents = input.amount * 100 WHERE output.cents > 0 BATCH MAX MESSAGES 16 MAX \
-                  SIZE 1MiB FLUSH IMMEDIATE ON GENERAL ERROR LOG;";
+                  SIZE 1MiB FLUSH IMMEDIATE;";
     assert_canonical_emitter_roundtrip(source, "CLIENT ACK");
     let parsed = parse_create_emitter(source).expect("native client output parses");
     assert!(matches!(
@@ -671,7 +565,7 @@ fn native_client_emitter_constructs_output_and_round_trips() {
 #[test]
 fn native_client_emitter_requires_ack_mode_and_batch_limits() {
     let prefix = "CREATE CLIENT CONSUMER EMITTER app_output FROM orders TO SCHEMA outgoing ";
-    let tail = " FLUSH IMMEDIATE ON GENERAL ERROR LOG;";
+    let tail = " FLUSH IMMEDIATE;";
     for body in [
         "MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 1s BATCH MAX MESSAGES 16 MAX SIZE 1MiB",
         "MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s",
@@ -719,7 +613,7 @@ fn every_publishing_mode_body_parses_and_canonical_round_trips() {
         "MQTT TOPIC EMITTER emit FROM p99 TO broker TOPIC 'events' QOS 2 MODE ACK PARALLEL MAX 8 \
          ACK TIMEOUT 30s RETRY POLICY BACKOFF 250ms MAX 30s",
         "NATS SUBJECT EMITTER emit FROM p99 TO broker SUBJECT 'events' MODE NO ACK RETRY POLICY \
-         BACKOFF 250ms MAX 30s",
+         BACKOFF 250ms MAX 30s ON LOST IN FLIGHT RESEND",
         "NATS STREAM EMITTER emit FROM p99 TO broker STREAM 'orders' SUBJECT 'events' MODE ACK \
          SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 250ms MAX 30s",
         "REDIS PUBSUB EMITTER emit FROM p99 TO broker CHANNEL 'events' MODE NO ACK RETRY POLICY \
@@ -752,16 +646,18 @@ fn every_publishing_mode_body_parses_and_canonical_round_trips() {
         "OTEL LOGS EMITTER emit FROM p99 TO otel_main  MODE ACK RETRY POLICY BACKOFF 250ms MAX \
          30s VALUES { 'time' = input.time, 'body' = input.body } ATTRIBUTES { \
          'service.instance.id' = input.instance_id } RESOURCE { 'service.name' = 'checkout' } \
-         SCOPE 'nervix/logs' VERSION '1.0' ",
+         SCOPE 'nervix/logs' VERSION '1.0' BATCH MAX MESSAGES 100 MAX SIZE 1MiB ",
         "OTEL TRACES EMITTER emit FROM p99 TO otel_main  MODE ACK RETRY POLICY BACKOFF 250ms MAX \
          30s VALUES { 'trace_id' = input.trace_id, 'span_id' = input.span_id, 'name' = \
-         input.name, 'start_time' = input.start_time, 'end_time' = input.end_time } ",
+         input.name, 'start_time' = input.start_time, 'end_time' = input.end_time } BATCH MAX \
+         MESSAGES 100 MAX SIZE 1MiB ",
         "OTEL METRICS EMITTER emit FROM p99 TO otel_main METRIC 'request.duration' UNIT 'ms' \
          DESCRIPTION 'Request duration' HISTOGRAM CUMULATIVE MODE ACK RETRY POLICY BACKOFF 250ms \
          MAX 30s VALUES { 'time' = input.time, 'count' = input.count, 'bucket_counts' = \
-         input.bucket_counts, 'explicit_bounds' = input.explicit_bounds } ",
+         input.bucket_counts, 'explicit_bounds' = input.explicit_bounds } BATCH MAX MESSAGES 100 \
+         MAX SIZE 1MiB ",
     ] {
-        let source = format!("CREATE {connector} FLUSH IMMEDIATE ON GENERAL ERROR LOG;");
+        let source = format!("CREATE {connector} FLUSH IMMEDIATE;");
         assert_canonical_emitter_roundtrip(&source, connector);
     }
 }
@@ -786,7 +682,8 @@ fn rejects_missing_incomplete_or_foreign_publishing_modes() {
              ACK TIMEOUT 30s RETRY POLICY BACKOFF 250ms MAX 30s",
         ),
         "CREATE CLICKHOUSE TABLE EMITTER emit FROM p99 TO db TABLE 'events' MODE ACK RETRY POLICY \
-         BACKOFF 250ms MAX 30s VALUES { 'id' = input.id } FLUSH IMMEDIATE ON GENERAL ERROR LOG;"
+         BACKOFF 250ms MAX 30s ON LOST IN FLIGHT RESEND VALUES { 'id' = input.id } FLUSH \
+         IMMEDIATE;"
             .to_string(),
     ] {
         assert!(
@@ -853,14 +750,13 @@ fn give_up_after_follows_the_pacing_of_every_publishing_mode(#[case] connector: 
 fn a_direct_emitter_and_a_client_consumer_declare_give_up_after_in_their_mode() {
     let direct = "CREATE POSTGRES TABLE EMITTER emit FROM p99 TO db TABLE 'events' MODE ACK RETRY \
                   POLICY BACKOFF 250ms MAX 30s GIVE UP AFTER 0s VALUES { 'id' = input.id } BATCH \
-                  MAX MESSAGES 100 MAX SIZE 1MiB FLUSH IMMEDIATE ON GENERAL ERROR LOG;";
+                  MAX MESSAGES 100 MAX SIZE 1MiB FLUSH IMMEDIATE;";
     assert_eq!(declared_give_up_after(direct).as_deref(), Some("0s"));
     assert_canonical_emitter_roundtrip(direct, "POSTGRES TABLE");
 
     let client = "CREATE CLIENT CONSUMER EMITTER app_output FROM orders TO SCHEMA outgoing MODE \
                   ACK PARALLEL MAX 4 ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s GIVE UP \
-                  AFTER 1h 30m INHERIT ALL BATCH MAX MESSAGES 16 MAX SIZE 1MiB FLUSH IMMEDIATE ON \
-                  GENERAL ERROR LOG;";
+                  AFTER 1h 30m INHERIT ALL BATCH MAX MESSAGES 16 MAX SIZE 1MiB FLUSH IMMEDIATE;";
     assert_eq!(declared_give_up_after(client).as_deref(), Some("1h 30m"));
     assert_canonical_emitter_roundtrip(client, "CLIENT CONSUMER");
 }
@@ -996,7 +892,8 @@ fn sqs_quoted_fifo_queue_completes_its_group_and_policy() {
 #[test]
 fn direct_emitter_completion_only_offers_where_construction() {
     let input = "CREATE CLICKHOUSE TABLE EMITTER emit FROM p99 TO db TABLE 'events' MODE ACK \
-                 RETRY POLICY BACKOFF 250ms MAX 30s VALUES { 'id' = input.id } ";
+                 RETRY POLICY BACKOFF 250ms MAX 30s ON LOST IN FLIGHT RESEND VALUES { 'id' = \
+                 input.id } ";
     let suggestions = suggest_create_emitter(input, input.len());
 
     assert!(suggestions.contains(&"WHERE".to_string()));
@@ -1096,7 +993,7 @@ fn parses_create_emitter_kafka() {
         CREATE KAFKA TOPIC EMITTER emit
             FROM p99
             TO broker1 TOPIC 'topic' MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s
-            ENCODE USING my_codec FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON GENERAL ERROR LOG;
+            ENCODE USING my_codec FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
     "#;
 
     let tokens = to_tokens(input);
@@ -1134,7 +1031,7 @@ fn parses_emitter_input_collection() {
     let parsed = parse_create_emitter(
         "CREATE KAFKA TOPIC EMITTER emit FROM p99 COLLECT FOR 1s MAX BATCH SIZE 10MiB TO broker1 \
          TOPIC 'topic' MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING my_codec FLUSH \
-         IMMEDIATE ON GENERAL ERROR LOG;",
+         IMMEDIATE;",
     )
     .expect("emitter input collection must parse");
     let policy = parsed
@@ -1158,7 +1055,7 @@ fn parses_multiple_emitter_inputs_with_source_where() {
     let parsed = parse_create_emitter(
         "CREATE ZEROMQ PUSH EMITTER emit FROM source_a WHERE input.kind = 'a', source_b WHERE \
          input.kind = 'b' COLLECT FOR 10ms MAX BATCH SIZE 1MiB TO emitter MODE NO ACK RETRY \
-         POLICY BACKOFF 250ms MAX 30s ENCODE USING my_codec FLUSH IMMEDIATE ON GENERAL ERROR LOG;",
+         POLICY BACKOFF 250ms MAX 30s ENCODE USING my_codec FLUSH IMMEDIATE;",
     )
     .expect("multiple emitter inputs should parse");
 
@@ -1180,14 +1077,14 @@ fn rejects_incomplete_multiple_emitter_inputs() {
     assert!(
         parse_create_emitter(
             "CREATE ZEROMQ PUSH EMITTER emit FROM source_a, TO emitter ENCODE USING my_codec \
-             FLUSH IMMEDIATE ON GENERAL ERROR LOG;"
+             FLUSH IMMEDIATE;"
         )
         .is_err()
     );
     assert!(
         parse_create_emitter(
             "CREATE ZEROMQ PUSH EMITTER emit FROM source_a WHERE, source_b TO emitter ENCODE \
-             USING my_codec FLUSH IMMEDIATE ON GENERAL ERROR LOG;"
+             USING my_codec FLUSH IMMEDIATE;"
         )
         .is_err()
     );
@@ -1209,8 +1106,7 @@ fn parses_create_emitter_sentry() {
             TO sentry_main MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s
             ENCODE USING error_event_codec
             INHERIT ALL
-            FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-            ON GENERAL ERROR LOG;
+            FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
     "#;
 
     let parsed = parse_create_emitter(input).expect("parse should succeed");
@@ -1229,8 +1125,7 @@ fn rejects_sentry_emitter_without_codec() {
             FROM errors
             TO sentry_main MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s
             INHERIT ALL
-            FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-            ON GENERAL ERROR LOG;
+            FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
     "#;
 
     let error = parse_create_emitter(input).expect_err("parse must fail");
@@ -1251,12 +1146,12 @@ fn parses_create_emitter_clickhouse() {
         CREATE CLICKHOUSE TABLE EMITTER to_ch
             FROM notifications
             TO clickhouse_client TABLE 'sales.Orders'
-            MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s VALUES {
+            MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s ON LOST IN FLIGHT RESEND VALUES {
                 "clickhouse_user_id" = input.user_id,
                 "clickhouse_now" = NOW(),
                 "clickhouse_action" = LOWER(input.action)
             } BATCH MAX MESSAGES 100 MAX SIZE 1MiB
-            FLUSH EACH 10s MAX BATCH SIZE 1MiB ON GENERAL ERROR LOG;
+            FLUSH EACH 10s MAX BATCH SIZE 1MiB;
     "#;
 
     let tokens = to_tokens(input);
@@ -1312,7 +1207,7 @@ fn rejects_clickhouse_emitter_without_flush_policy() {
         r#"
         CREATE CLICKHOUSE TABLE EMITTER to_ch FROM notifications
         TO clickhouse_client TABLE 'my_table'
-        MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s VALUES { "user_id" = input.user_id } BATCH MAX MESSAGES 100 MAX SIZE 1MiB ON GENERAL ERROR LOG;
+        MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s ON LOST IN FLIGHT RESEND VALUES { "user_id" = input.user_id } BATCH MAX MESSAGES 100 MAX SIZE 1MiB;
         "#,
     );
 
@@ -1329,8 +1224,8 @@ fn clickhouse_values_keep_an_array_value_whole() {
         r#"
         CREATE CLICKHOUSE TABLE EMITTER to_ch FROM notifications
         TO clickhouse_client TABLE 'my_table'
-        MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s VALUES { "tags" = [input.first_tag, input.second_tag], "id" = input.id } BATCH MAX MESSAGES 100 MAX SIZE 1MiB
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s ON LOST IN FLIGHT RESEND VALUES { "tags" = [input.first_tag, input.second_tag], "id" = input.id } BATCH MAX MESSAGES 100 MAX SIZE 1MiB
+        FLUSH IMMEDIATE;
         "#,
     );
 
@@ -1363,8 +1258,8 @@ fn rejects_clickhouse_values_with_an_unclosed_array() {
         r#"
         CREATE CLICKHOUSE TABLE EMITTER to_ch FROM notifications
         TO clickhouse_client TABLE 'my_table'
-        MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s VALUES { "tags" = [input.first_tag, input.second_tag } BATCH MAX MESSAGES 100 MAX SIZE 1MiB
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s ON LOST IN FLIGHT RESEND VALUES { "tags" = [input.first_tag, input.second_tag } BATCH MAX MESSAGES 100 MAX SIZE 1MiB
+        FLUSH IMMEDIATE;
         "#,
     );
 
@@ -1397,7 +1292,7 @@ fn parses_create_emitter_iceberg() {
             CATALOG iceberg_catalog COMMIT EACH 1m MAX SIZE 512MiB MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s VALUES {
                 "user_id" = input.user_id,
                 "action" = input.action
-            } FLUSH EACH 10s MAX BATCH SIZE 64MiB ON GENERAL ERROR LOG;
+            } FLUSH EACH 10s MAX BATCH SIZE 64MiB;
     "#;
 
     let tokens = to_tokens(input);
@@ -1458,7 +1353,7 @@ fn parses_create_emitter_iceberg_gcs() {
             CATALOG iceberg_catalog COMMIT EACH 1m MAX SIZE 512MiB MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s VALUES {
                 "user_id" = input.user_id,
                 "action" = input.action
-            } FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+            } FLUSH IMMEDIATE;
     "#;
 
     let tokens = to_tokens(input);
@@ -1517,7 +1412,7 @@ fn parses_create_emitter_iceberg_azure_blob() {
             CATALOG iceberg_catalog COMMIT EACH 1m MAX SIZE 512MiB MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s VALUES {
                 "user_id" = input.user_id,
                 "action" = input.action
-            } FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+            } FLUSH IMMEDIATE;
     "#;
 
     let tokens = to_tokens(input);
@@ -1576,7 +1471,7 @@ fn rejects_iceberg_emitter_without_flush_policy() {
         LOCATION 's3://nervix-iceberg/tables/notifications'
         CATALOG iceberg_catalog
         COMMIT EACH 1m MAX SIZE 64MiB MODE ACK RETRY POLICY BACKOFF 1s MAX 2s
-        VALUES { "user_id" = input.user_id } ON GENERAL ERROR LOG;
+        VALUES { "user_id" = input.user_id };
         "#,
     );
 
@@ -1596,7 +1491,7 @@ fn rejects_iceberg_emitter_with_encode_using() {
         VALUES { "user_id" = input.user_id }
         LOCATION 's3://nervix-iceberg/tables/notifications'
         CATALOG iceberg_catalog
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
         "#,
     );
 
@@ -1617,7 +1512,7 @@ fn rejects_iceberg_emitter_without_values_mapping() {
         LOCATION 's3://nervix-iceberg/tables/notifications'
         CATALOG iceberg_catalog
         COMMIT EACH 1m MAX SIZE 64MiB MODE ACK RETRY POLICY BACKOFF 1s MAX 2s
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
         "#,
     );
 
@@ -1636,7 +1531,7 @@ fn rejects_iceberg_emitter_without_commit_policy() {
         TO s3_client TABLE 'notifications' NAMESPACE 'Analytics.Events'
         LOCATION 's3://nervix-iceberg/tables/notifications'
         CATALOG iceberg_catalog
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         "#,
     );
 
@@ -1654,8 +1549,8 @@ fn rejects_non_iceberg_emitter_with_commit_policy() {
         r#"
         CREATE CLICKHOUSE TABLE EMITTER to_ch FROM notifications
         TO clickhouse_client TABLE 'my_table'
-        MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s VALUES { "user_id" = input.user_id } BATCH MAX MESSAGES 100 MAX SIZE 1MiB
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB COMMIT EACH 1m MAX SIZE 512MiB ON GENERAL ERROR LOG;
+        MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s ON LOST IN FLIGHT RESEND VALUES { "user_id" = input.user_id } BATCH MAX MESSAGES 100 MAX SIZE 1MiB
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB COMMIT EACH 1m MAX SIZE 512MiB;
         "#,
     );
 
@@ -1694,7 +1589,7 @@ fn parses_create_emitter_postgres() {
                 "postgres_now" = NOW() AS STRING,
                 "postgres_action" = LOWER(input.action)
             } BATCH MAX MESSAGES 25 MAX SIZE 1MiB
-            FLUSH EACH 10s MAX BATCH SIZE 1MiB ON GENERAL ERROR LOG;
+            FLUSH EACH 10s MAX BATCH SIZE 1MiB;
     "#;
 
     let tokens = to_tokens(input);
@@ -1745,7 +1640,7 @@ fn parses_postgres_emitter_on_conflict_do_update() {
                 "postgres_action" = LOWER(input.action)
             }
             ON CONFLICT ("postgres_user_id") DO UPDATE BATCH MAX MESSAGES 25 MAX SIZE 1MiB
-            FLUSH EACH 10s MAX BATCH SIZE 1MiB ON GENERAL ERROR LOG;
+            FLUSH EACH 10s MAX BATCH SIZE 1MiB;
     "#;
 
     let parsed = parse_create_emitter(input).expect("parse should succeed");
@@ -1775,7 +1670,7 @@ fn parses_postgres_emitter_on_conflict_do_nothing_without_target() {
                 "postgres_action" = LOWER(input.action)
             }
             ON CONFLICT DO NOTHING BATCH MAX MESSAGES 25 MAX SIZE 1MiB
-            FLUSH EACH 10s MAX BATCH SIZE 1MiB ON GENERAL ERROR LOG;
+            FLUSH EACH 10s MAX BATCH SIZE 1MiB;
     "#;
 
     let parsed = parse_create_emitter(input).expect("parse should succeed");
@@ -1804,7 +1699,7 @@ fn rejects_postgres_emitter_on_conflict_do_update_without_target() {
             }
             ON CONFLICT DO UPDATE
             BATCH MAX MESSAGES 25 MAX SIZE 1MiB
-            FLUSH EACH 10s MAX BATCH SIZE 1MiB ON GENERAL ERROR LOG;
+            FLUSH EACH 10s MAX BATCH SIZE 1MiB;
     "#;
 
     let error = parse_create_emitter(input).expect_err("parse must fail");
@@ -1852,7 +1747,7 @@ fn rejects_postgres_emitter_without_batch_clause() {
         r#"
         CREATE POSTGRES TABLE EMITTER to_pg FROM notifications
         TO postgres_client TABLE 'my_table'
-        MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s VALUES { "user_id" = input.user_id } FLUSH EACH 10s MAX BATCH SIZE 1MiB ON GENERAL ERROR LOG;
+        MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s VALUES { "user_id" = input.user_id } FLUSH EACH 10s MAX BATCH SIZE 1MiB;
         "#,
     );
 
@@ -1870,7 +1765,7 @@ fn rejects_postgres_emitter_without_flush_policy() {
         r#"
         CREATE POSTGRES TABLE EMITTER to_pg FROM notifications
         TO postgres_client TABLE 'my_table'
-        MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s VALUES { "user_id" = input.user_id } BATCH MAX MESSAGES 25 MAX SIZE 1MiB ON GENERAL ERROR LOG;
+        MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s VALUES { "user_id" = input.user_id } BATCH MAX MESSAGES 25 MAX SIZE 1MiB;
         "#,
     );
 
@@ -1904,7 +1799,7 @@ fn rejects_batch_limits_outside_their_range() {
         let source = format!(
             "CREATE POSTGRES TABLE EMITTER to_pg FROM notifications TO postgres_client TABLE \
              'my_table' MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s VALUES {{ 'user_id' = \
-             input.user_id }} {clause} FLUSH EACH 10s MAX BATCH SIZE 1MiB ON GENERAL ERROR LOG;"
+             input.user_id }} {clause} FLUSH EACH 10s MAX BATCH SIZE 1MiB;"
         );
         let error = parse_create_emitter(&source).expect_err("the limit must be rejected");
 
@@ -1926,7 +1821,7 @@ fn parses_create_emitter_mysql() {
                 "mysql_now" = NOW() AS STRING,
                 "mysql_action" = LOWER(input.action)
             } BATCH MAX MESSAGES 25 MAX SIZE 1MiB
-            FLUSH EACH 10s MAX BATCH SIZE 1MiB ON GENERAL ERROR LOG;
+            FLUSH EACH 10s MAX BATCH SIZE 1MiB;
     "#;
 
     let tokens = to_tokens(input);
@@ -1976,7 +1871,7 @@ fn parses_mysql_emitter_on_conflict_do_update() {
                 "mysql_action" = LOWER(input.action)
             }
             ON CONFLICT DO UPDATE BATCH MAX MESSAGES 25 MAX SIZE 1MiB
-            FLUSH EACH 10s MAX BATCH SIZE 1MiB ON GENERAL ERROR LOG;
+            FLUSH EACH 10s MAX BATCH SIZE 1MiB;
     "#;
 
     let parsed = parse_create_emitter(input).expect("parse should succeed");
@@ -2000,7 +1895,7 @@ fn parses_mysql_emitter_on_conflict_do_nothing() {
                 "mysql_action" = LOWER(input.action)
             }
             ON CONFLICT DO NOTHING BATCH MAX MESSAGES 25 MAX SIZE 1MiB
-            FLUSH EACH 10s MAX BATCH SIZE 1MiB ON GENERAL ERROR LOG;
+            FLUSH EACH 10s MAX BATCH SIZE 1MiB;
     "#;
 
     let parsed = parse_create_emitter(input).expect("parse should succeed");
@@ -2022,7 +1917,7 @@ fn rejects_mysql_emitter_on_conflict_target() {
             MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s VALUES { "mysql_user_id" = input.user_id }
             ON CONFLICT ("mysql_user_id") DO UPDATE
             BATCH MAX MESSAGES 25 MAX SIZE 1MiB
-            FLUSH EACH 10s MAX BATCH SIZE 1MiB ON GENERAL ERROR LOG;
+            FLUSH EACH 10s MAX BATCH SIZE 1MiB;
     "#;
 
     assert!(
@@ -2061,7 +1956,7 @@ fn rejects_mysql_emitter_without_batch_clause() {
         r#"
         CREATE MYSQL TABLE EMITTER to_mysql FROM notifications
         TO mysql_client TABLE 'my_table'
-        MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s VALUES { "user_id" = input.user_id } FLUSH EACH 10s MAX BATCH SIZE 1MiB ON GENERAL ERROR LOG;
+        MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s VALUES { "user_id" = input.user_id } FLUSH EACH 10s MAX BATCH SIZE 1MiB;
         "#,
     );
 
@@ -2079,7 +1974,7 @@ fn rejects_mysql_emitter_without_flush_policy() {
         r#"
         CREATE MYSQL TABLE EMITTER to_mysql FROM notifications
         TO mysql_client TABLE 'my_table'
-        MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s VALUES { "user_id" = input.user_id } BATCH MAX MESSAGES 25 MAX SIZE 1MiB ON GENERAL ERROR LOG;
+        MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s VALUES { "user_id" = input.user_id } BATCH MAX MESSAGES 25 MAX SIZE 1MiB;
         "#,
     );
 
@@ -2101,7 +1996,7 @@ fn parses_create_emitter_mongodb() {
                 "mongodb_now" = NOW() AS STRING,
                 "mongodb_action" = LOWER(input.action)
             } BATCH MAX MESSAGES 25 MAX SIZE 1MiB
-            FLUSH EACH 10s MAX BATCH SIZE 1MiB ON GENERAL ERROR LOG;
+            FLUSH EACH 10s MAX BATCH SIZE 1MiB;
     "#;
 
     let tokens = to_tokens(input);
@@ -2153,7 +2048,7 @@ fn parses_mongodb_emitter_on_conflict_do_update() {
                 "mongodb_action" = LOWER(input.action)
             }
             ON CONFLICT ("mongodb_user_id") DO UPDATE BATCH MAX MESSAGES 25 MAX SIZE 1MiB
-            FLUSH EACH 10s MAX BATCH SIZE 1MiB ON GENERAL ERROR LOG;
+            FLUSH EACH 10s MAX BATCH SIZE 1MiB;
     "#;
 
     let parsed = parse_create_emitter(input).expect("parse should succeed");
@@ -2183,7 +2078,7 @@ fn parses_mongodb_emitter_on_conflict_do_nothing() {
                 "mongodb_action" = LOWER(input.action)
             }
             ON CONFLICT ("mongodb_user_id") DO NOTHING BATCH MAX MESSAGES 25 MAX SIZE 1MiB
-            FLUSH EACH 10s MAX BATCH SIZE 1MiB ON GENERAL ERROR LOG;
+            FLUSH EACH 10s MAX BATCH SIZE 1MiB;
     "#;
 
     let parsed = parse_create_emitter(input).expect("parse should succeed");
@@ -2214,7 +2109,7 @@ fn rejects_mongodb_emitter_on_conflict_do_update_without_target() {
             }
             ON CONFLICT DO UPDATE
             BATCH MAX MESSAGES 25 MAX SIZE 1MiB
-            FLUSH EACH 10s MAX BATCH SIZE 1MiB ON GENERAL ERROR LOG;
+            FLUSH EACH 10s MAX BATCH SIZE 1MiB;
     "#;
 
     assert!(
@@ -2234,7 +2129,7 @@ fn rejects_mongodb_emitter_on_conflict_target_not_mapped() {
             }
             ON CONFLICT ("mongodb_user_id") DO UPDATE
             BATCH MAX MESSAGES 25 MAX SIZE 1MiB
-            FLUSH EACH 10s MAX BATCH SIZE 1MiB ON GENERAL ERROR LOG;
+            FLUSH EACH 10s MAX BATCH SIZE 1MiB;
     "#;
 
     let error = parse_create_emitter(input).expect_err("parse must fail");
@@ -2282,7 +2177,7 @@ fn rejects_mongodb_emitter_without_flush_policy() {
         r#"
         CREATE MONGODB COLLECTION EMITTER to_mongodb FROM notifications
         TO mongodb_client COLLECTION 'my_collection'
-        MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s VALUES { "user_id" = input.user_id } BATCH MAX MESSAGES 25 MAX SIZE 1MiB ON GENERAL ERROR LOG;
+        MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s VALUES { "user_id" = input.user_id } BATCH MAX MESSAGES 25 MAX SIZE 1MiB;
         "#,
     );
 
@@ -2299,7 +2194,7 @@ fn rejects_mongodb_emitter_without_batch_clause() {
         r#"
         CREATE MONGODB COLLECTION EMITTER to_mongodb FROM notifications
         TO mongodb_client COLLECTION 'my_collection'
-        MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s VALUES { "user_id" = input.user_id } FLUSH EACH 10s MAX BATCH SIZE 1MiB ON GENERAL ERROR LOG;
+        MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s VALUES { "user_id" = input.user_id } FLUSH EACH 10s MAX BATCH SIZE 1MiB;
         "#,
     );
 
@@ -2335,7 +2230,7 @@ fn parses_create_emitter_pulsar() {
         CREATE PULSAR TOPIC EMITTER emit
             FROM p99
             TO pulsar1 TOPIC 'topic' MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s
-            ENCODE USING my_codec FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON GENERAL ERROR LOG;
+            ENCODE USING my_codec FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
     "#;
 
     let tokens = to_tokens(input);
@@ -2361,7 +2256,7 @@ fn parses_create_emitter_detached() {
             FROM p99
             DETACHED
             TO broker1 TOPIC 'topic' MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s
-            ENCODE USING my_codec FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON GENERAL ERROR LOG;
+            ENCODE USING my_codec FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
     "#;
 
     let tokens = to_tokens(input);
@@ -2393,7 +2288,7 @@ fn rejects_encoded_emitter_without_codec() {
             FROM p99
             TO broker1 TOPIC 'topic'
             MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s
-            FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON GENERAL ERROR LOG;
+            FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         "#,
     );
     let errs = parse_create_emitter_tokens(&tokens).expect_err("parse must fail");
@@ -2447,8 +2342,7 @@ fn sentry_emitter_completion_context_does_not_leak_transport_qualifiers() {
 #[test]
 fn suggests_flush_after_emitter_error_policies() {
     let input = "CREATE KAFKA TOPIC EMITTER emit FROM p99 ATTACHED TO broker1 TOPIC 'topic' MODE \
-                 NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING my_codec ON GENERAL ERROR \
-                 LOG ";
+                 NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING my_codec ";
     let suggestions = suggest_create_emitter(input, input.len());
 
     assert!(suggestions.contains(&"FLUSH EACH".to_string()));
@@ -2463,7 +2357,7 @@ fn parses_create_emitter_mqtt() {
             FROM p99
             ATTACHED
             TO broker1 TOPIC 'topic' QOS 0 MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s
-            ENCODE USING my_codec FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON GENERAL ERROR LOG;
+            ENCODE USING my_codec FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
     "#;
 
     let tokens = to_tokens(input);
@@ -2490,7 +2384,8 @@ fn parses_create_emitter_nats() {
             FROM p99
             ATTACHED
             TO nats_main SUBJECT 'notifications' MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s
-            ENCODE USING my_codec FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON GENERAL ERROR LOG;
+            ON LOST IN FLIGHT RESEND ENCODE USING my_codec
+            FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
     "#;
 
     let tokens = to_tokens(input);
@@ -2517,7 +2412,8 @@ fn parses_create_emitter_rabbitmq() {
             FROM p99
             ATTACHED
             TO broker1 QUEUE 'queue1' MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s
-            ENCODE USING my_codec FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON GENERAL ERROR LOG;
+            ON LOST IN FLIGHT RESEND
+            ENCODE USING my_codec FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
     "#;
 
     let tokens = to_tokens(input);
@@ -2544,7 +2440,7 @@ fn parses_create_emitter_redis() {
             FROM p99
             ATTACHED
             TO broker1 CHANNEL 'out' MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s
-            ENCODE USING my_codec FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON GENERAL ERROR LOG;
+            ENCODE USING my_codec FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
     "#;
 
     let tokens = to_tokens(input);
@@ -2570,7 +2466,7 @@ fn parses_create_emitter_zeromq() {
             FROM p99
             ATTACHED
             TO zmq_out MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s
-            ENCODE USING my_codec FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON GENERAL ERROR LOG;
+            ENCODE USING my_codec FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
     "#;
 
     let tokens = to_tokens(input);
@@ -2592,7 +2488,7 @@ fn parses_create_emitter_syslog_with_only_no_ack() {
             FROM events
             TO syslog_out MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s
             ENCODE USING syslog_codec INHERIT ALL
-            FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+            FLUSH IMMEDIATE;
     "#;
 
     let parsed = parse_create_emitter(input).expect("parse should succeed");
@@ -2615,8 +2511,7 @@ fn rejects_syslog_ack_mode_and_header_invocations() {
     assert!(
         parse_create_emitter(
             "CREATE SYSLOG COLLECTOR EMITTER e FROM events TO c MODE ACK SEQUENTIAL ACK TIMEOUT \
-             1s RETRY POLICY BACKOFF 1s MAX 30s ENCODE USING codec INHERIT ALL FLUSH IMMEDIATE ON \
-             GENERAL ERROR LOG;",
+             1s RETRY POLICY BACKOFF 1s MAX 30s ENCODE USING codec INHERIT ALL FLUSH IMMEDIATE;",
         )
         .is_err()
     );
@@ -2625,8 +2520,7 @@ fn rejects_syslog_ack_mode_and_header_invocations() {
     // encoded emitters; the parser still preserves the structured invocation for validation.
     let parsed = parse_create_emitter(
         "CREATE SYSLOG COLLECTOR EMITTER e FROM events TO c MODE NO ACK RETRY POLICY BACKOFF 1s \
-         MAX 30s ENCODE USING codec INHERIT ALL INVOKE write_header('x', 'y') FLUSH IMMEDIATE ON \
-         GENERAL ERROR LOG;",
+         MAX 30s ENCODE USING codec INHERIT ALL INVOKE write_header('x', 'y') FLUSH IMMEDIATE;",
     )
     .expect("shared route syntax should parse for semantic capability validation");
     assert_eq!(parsed.construction.invocations.len(), 1);
@@ -2648,7 +2542,7 @@ fn parses_create_emitter_sqs() {
             FROM p99
             ATTACHED
             TO sqs_main QUEUE 'queue1' SEND SINGLE MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s
-            ENCODE USING my_codec FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON GENERAL ERROR LOG;
+            ENCODE USING my_codec FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
     "#;
 
     let tokens = to_tokens(input);
@@ -2677,7 +2571,7 @@ fn parses_codec_emitter_route_construction() {
             SET normalized = lower(input.name), score = input.score AS FLOAT64
             WHERE output.active
             INVOKE write_header(lower("TENANT"), input.tenant), write_header("route", output.normalized)
-            FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON GENERAL ERROR LOG;
+            FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
     "#;
 
     let parsed = parse_create_emitter(input).expect("parse should succeed");
@@ -2698,7 +2592,7 @@ fn parses_emitter_with_invoke_only_route() {
             TO broker1 TOPIC 'topic' MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s
             ENCODE USING my_codec
             INVOKE write_header("route", input.route)
-            FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON GENERAL ERROR LOG;
+            FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
     "#;
 
     let parsed = parse_create_emitter(input).expect("parse should succeed");
@@ -2712,7 +2606,7 @@ fn rejects_invalid_emitter_route_construction() {
             FROM p99
             TO broker1 TOPIC 'topic' MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s
             ENCODE USING my_codec
-            SET normalized = FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON GENERAL ERROR LOG;
+            SET normalized = FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
     "#;
 
     let error = parse_create_emitter(input).expect_err("parse should fail");
@@ -2768,7 +2662,7 @@ fn every_emitter_family_accepts_an_optional_batch_clause_and_round_trips_it() {
         "MQTT TOPIC EMITTER emit FROM p99 TO broker TOPIC 'events' QOS 1 MODE ACK SEQUENTIAL ACK \
          TIMEOUT 30s RETRY POLICY BACKOFF 250ms MAX 30s",
         "NATS SUBJECT EMITTER emit FROM p99 TO broker SUBJECT 'events' MODE NO ACK RETRY POLICY \
-         BACKOFF 250ms MAX 30s",
+         BACKOFF 250ms MAX 30s ON LOST IN FLIGHT RESEND",
         "ZEROMQ PUSH EMITTER emit FROM p99 TO broker MODE NO ACK RETRY POLICY BACKOFF 250ms MAX \
          30s",
         "SYSLOG COLLECTOR EMITTER emit FROM p99 TO broker MODE NO ACK RETRY POLICY BACKOFF 250ms \
@@ -2785,7 +2679,7 @@ fn every_emitter_family_accepts_an_optional_batch_clause_and_round_trips_it() {
 
         let batched = format!(
             "CREATE {connector} ENCODE USING my_codec BATCH MAX MESSAGES 500 MAX SIZE 1MiB FLUSH \
-             IMMEDIATE ON GENERAL ERROR LOG;"
+             IMMEDIATE;"
         );
         let parsed = parse_create_emitter(&batched).expect("an emitter with BATCH parses");
         assert_eq!(
@@ -2796,16 +2690,16 @@ fn every_emitter_family_accepts_an_optional_batch_clause_and_round_trips_it() {
         assert_canonical_emitter_roundtrip(&batched, connector);
     }
 
+    // An OTEL emitter requires BATCH, so only ICEBERG is checked with and without it here;
+    // `otel_emitters_require_a_batch_clause` covers OTEL.
     let direct_emitters = [
-        "OTEL LOGS EMITTER emit FROM p99 TO otel_main  MODE ACK RETRY POLICY BACKOFF 250ms MAX \
-         30s VALUES { 'time' = input.time, 'body' = input.body } ",
         "ICEBERG TABLE EMITTER emit FROM p99 TO store TABLE 'events' NAMESPACE 'Analytics.Events' \
          LOCATION 's3://bucket/events' CATALOG catalog COMMIT EACH 1m MAX SIZE 64MiB MODE ACK \
          RETRY POLICY BACKOFF 250ms MAX 30s VALUES { 'id' = input.id } ",
     ];
     for connector in direct_emitters {
         for batch in ["", " BATCH MAX MESSAGES 1000 MAX SIZE 3MiB"] {
-            let source = format!("CREATE {connector}{batch} FLUSH IMMEDIATE ON GENERAL ERROR LOG;");
+            let source = format!("CREATE {connector}{batch} FLUSH IMMEDIATE;");
             let parsed = parse_create_emitter(&source).expect("the direct emitter parses");
             assert_eq!(parsed.batch.is_some(), !batch.is_empty(), "`{source}`");
             assert_canonical_emitter_roundtrip(&source, connector);
@@ -2818,7 +2712,7 @@ fn batch_clause_follows_route_construction() {
     let encoded = parse_create_emitter(
         "CREATE KAFKA TOPIC EMITTER emit FROM p99 TO broker TOPIC 'events' MODE NO ACK RETRY \
          POLICY BACKOFF 250ms MAX 30s ENCODE USING my_codec INHERIT ALL WHERE input.id > 0 BATCH \
-         MAX MESSAGES 10 MAX SIZE 64KiB FLUSH EACH 1s MAX BATCH SIZE 1MiB ON GENERAL ERROR LOG;",
+         MAX MESSAGES 10 MAX SIZE 64KiB FLUSH EACH 1s MAX BATCH SIZE 1MiB;",
     )
     .expect("BATCH follows the route construction of an encoded emitter");
     assert_eq!(encoded.batch, Some(batch_policy(10, "64KiB")));
@@ -2827,7 +2721,7 @@ fn batch_clause_follows_route_construction() {
     let direct = parse_create_emitter(
         "CREATE POSTGRES TABLE EMITTER emit FROM p99 TO db TABLE 'events' MODE ACK RETRY POLICY \
          BACKOFF 250ms MAX 30s VALUES { 'id' = input.id } WHERE input.id > 0 BATCH MAX MESSAGES \
-         500 MAX SIZE 8MiB FLUSH EACH 1s MAX BATCH SIZE 1MiB ON GENERAL ERROR LOG;",
+         500 MAX SIZE 8MiB FLUSH EACH 1s MAX BATCH SIZE 1MiB;",
     )
     .expect("BATCH follows the WHERE clause of a direct emitter");
     assert_eq!(direct.batch, Some(batch_policy(500, "8MiB")));
@@ -2839,7 +2733,7 @@ fn batch_clause_is_written_before_the_flush_policy() {
     let error = parse_create_emitter(
         "CREATE KAFKA TOPIC EMITTER emit FROM p99 TO broker TOPIC 'events' MODE NO ACK RETRY \
          POLICY BACKOFF 250ms MAX 30s ENCODE USING my_codec FLUSH IMMEDIATE BATCH MAX MESSAGES 10 \
-         MAX SIZE 1MiB ON GENERAL ERROR LOG;",
+         MAX SIZE 1MiB;",
     );
 
     assert!(error.is_err(), "BATCH after FLUSH must not parse");
@@ -2854,8 +2748,7 @@ fn batch_clause_requires_both_limits() {
     ] {
         let source = format!(
             "CREATE KAFKA TOPIC EMITTER emit FROM p99 TO broker TOPIC 'events' MODE NO ACK RETRY \
-             POLICY BACKOFF 250ms MAX 30s ENCODE USING my_codec {clause} FLUSH IMMEDIATE ON \
-             GENERAL ERROR LOG;"
+             POLICY BACKOFF 250ms MAX 30s ENCODE USING my_codec {clause} FLUSH IMMEDIATE;"
         );
 
         assert!(

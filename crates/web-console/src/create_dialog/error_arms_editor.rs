@@ -1,8 +1,8 @@
-//! Ordered error arms shared by ingestor routes, processor routes and emitters.
+//! Ordered error arms shared by ingestors, processors, their routes and emitters.
 //!
 //! Layer: edges.
 //!
-//! - **Owns.** Browser controls for the order of the arms, the class, `WHERE`, actions and
+//! - **Owns.** Browser controls for the list being edited, the order of its arms, the class, `WHERE`, actions and
 //!   `RETHROW` of the arm being edited, and the relay and assignments of its `SEND TO`.
 //! - **Depends on.** Error arm drafts, typed choices and Leptos signals.
 //! - **Must not know.** Error execution, relay delivery or registry state.
@@ -19,15 +19,17 @@ use super::{
     ChoiceControl, CreateSignals, RequestSender,
     choice_group::ChoiceGroup,
     emitter_rows::move_item,
-    error_arms_draft::{ErrorActionDraft, ErrorArmDraft, ErrorArmsDraft, ErrorRecordDraft},
+    error_arms_draft::{
+        ErrorActionDraft, ErrorArmDraft, ErrorArmsDraft, ErrorArmsList, ErrorRecordDraft,
+    },
     event_target_checked, event_target_textarea_value, event_target_value,
     ingestor_route_draft::AssignmentDraft,
     processor_draft::ProcessorFamily,
     processor_editor::indices,
 };
 
-/// The form whose error arms are edited. An ingestor and a processor write theirs on the route
-/// being edited, and an emitter writes one list.
+/// The form whose error arms are edited. An ingestor and a processor write theirs on the node
+/// itself or on the route being edited, as the form chooses, and an emitter writes one list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ErrorArmsOwner {
     Ingestor,
@@ -36,18 +38,20 @@ pub(super) enum ErrorArmsOwner {
 }
 
 impl ErrorArmsOwner {
-    /// Reads the owner's arms, which are none when the form has no route to write them on.
+    /// Reads the arms the form edits, which are none when it has no route to write them on.
     fn read<T>(self, signals: CreateSignals, read: impl FnOnce(&ErrorArmsDraft) -> T) -> T {
         match self {
-            Self::Ingestor => signals.ingestor.with(|draft| match draft.active_route() {
-                Some(route) => read(&route.error_arms),
-                None => read(&ErrorArmsDraft::default()),
-            }),
+            Self::Ingestor => signals
+                .ingestor
+                .with(|draft| match draft.edited_error_arms() {
+                    Some(arms) => read(arms),
+                    None => read(&ErrorArmsDraft::default()),
+                }),
             Self::Processor(family) => {
                 signals
                     .processor(family)
-                    .with(|draft| match draft.active_route() {
-                        Some(route) => read(&route.error_arms),
+                    .with(|draft| match draft.edited_error_arms() {
+                        Some(arms) => read(arms),
                         None => read(&ErrorArmsDraft::default()),
                     })
             }
@@ -58,16 +62,42 @@ impl ErrorArmsOwner {
     fn edit(self, signals: CreateSignals, edit: impl FnOnce(&mut ErrorArmsDraft)) {
         match self {
             Self::Ingestor => signals.ingestor.update(|draft| {
-                if let Some(route) = draft.active_route_mut() {
-                    edit(&mut route.error_arms);
+                if let Some(arms) = draft.edited_error_arms_mut() {
+                    edit(arms);
                 }
             }),
             Self::Processor(family) => signals.processor(family).update(|draft| {
-                if let Some(route) = draft.active_route_mut() {
-                    edit(&mut route.error_arms);
+                if let Some(arms) = draft.edited_error_arms_mut() {
+                    edit(arms);
                 }
             }),
             Self::Emitter => signals.emitter.update(|draft| edit(&mut draft.error_arms)),
+        }
+        signals.edit();
+    }
+
+    /// The list of a node with routes the form edits, or none for an emitter's one list or a
+    /// generator, which writes arms on its routes only.
+    fn list(self, signals: CreateSignals) -> Option<ErrorArmsList> {
+        match self {
+            Self::Ingestor => Some(signals.ingestor.with(|draft| draft.arms_list)),
+            Self::Processor(family) if family.has_node_error_arms() => {
+                Some(signals.processor(family).with(|draft| draft.arms_list))
+            }
+            Self::Processor(_) | Self::Emitter => None,
+        }
+    }
+
+    /// Chooses which list of a node with routes the form edits.
+    fn choose_list(self, signals: CreateSignals, list: ErrorArmsList) {
+        match self {
+            Self::Ingestor => signals.ingestor.update(|draft| draft.arms_list = list),
+            Self::Processor(family) => {
+                signals
+                    .processor(family)
+                    .update(|draft| draft.arms_list = list);
+            }
+            Self::Emitter => {}
         }
         signals.edit();
     }
@@ -148,6 +178,22 @@ pub(super) fn ErrorArmsEditor(
     let section = view! {
         <section class="create-error-arms">
             <h3>"Error arms"</h3>
+            <Show when=move || owner.list(signals).is_some() fallback=|| ()>
+                <div class="create-error-arms-list" role="group">
+                    <button type="button" data-arms-list="node"
+                        class:active=move || owner.list(signals) == Some(ErrorArmsList::Node)
+                        disabled=pending
+                        on:click=move |_| owner.choose_list(signals, ErrorArmsList::Node)>"Before the routes"</button>
+                    <button type="button" data-arms-list="route"
+                        class:active=move || owner.list(signals) == Some(ErrorArmsList::Route)
+                        disabled=pending
+                        on:click=move |_| owner.choose_list(signals, ErrorArmsList::Route)>"This route"</button>
+                </div>
+                <p class="create-error-arms-scope">{move || match owner.list(signals) {
+                    Some(ErrorArmsList::Node) => "These arms handle what fails before the routes. They never receive an error of a route.",
+                    Some(ErrorArmsList::Route) | None => "These arms handle what fails inside this route. They never receive an error from before the routes.",
+                }}</p>
+            </Show>
             <p class="create-error-arms-note">"The first arm whose class and WHERE fit a failed row handles it. A row no arm handles is reported and refused."</p>
             <div class="create-error-arm-list">
                 <For each=move || indices(owner.read(signals, |arms| arms.arms.len())) key=|index| *index

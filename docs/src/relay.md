@@ -14,25 +14,19 @@ CREATE IF NOT EXISTS RELAY notifications
 
 ## Streams, Branch Keys, And Branches
 
-External feeds commonly contain records for many tenants, users, devices, or accounts.
-Parametrization lets one Nervix graph process those groups independently. A parametrizer names the
-schema for the key that identifies a group. Each distinct key gets its own branch of the graph.
-
-- `CREATE PARAMETRIZER by_user SCHEMA user_branch TTL 5m` isolates each user
-- `CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m` isolates each tenant
-- `CREATE PARAMETRIZER by_tenant_user SCHEMA tenant_user_branch TTL 5m` isolates each tenant/user pair
-- `PARTITIONS <n>` divides the parametrizer's concrete keys into partitions that each have their own
-  relay owners; see [Relay Partitions](#relay-partitions)
-- `PARTITIONS INHERITED` and `PARTITIONS <n> INHERITED` follow enumerable external partitions;
-  see [Inherited Partitions](partitioning.md)
-- `MAX BRANCHES <n> EVICT LRU` can cap active branches for that parametrizer
+A relay carries records along the path formed by the graph nodes that share a parametrizer.
+A branch of that path has one key, such as a tenant and user pair. A parametrized relay's owner
+holds the part of each branch on that relay. The owner can buffer batches for several branches,
+and each batch carries its branch key. See [Parametrization](parametrization.md) for the
+declaration, the key and how a branch spans the graph.
 
 The web console's **Create** menu also has a parametrizer form. Its schema picker searches internal
 schemas in the captured domain, including schemas staged earlier in the attached transaction; the
-form requires a TTL, starts its partition count at 1, and accepts the optional positive LRU
-branch limit. Registry validation remains authoritative for whether the selected schema can
-serve as a branch key. `SHOW CREATE PARAMETRIZER <name>` returns the stored parametrizer's
-canonical declaration.
+form requires a TTL and a positive branch limit, and starts its partition count at 1. Registry
+validation checks whether the selected schema can serve as a branch key. `SHOW CREATE PARAMETRIZER
+<name>` returns the canonical declaration and `DESCRIBE PARAMETRIZER <name>` reports its
+configured maximum. The [branch lifecycle metrics](metrics-and-observability.md#branch-lifecycle-signals)
+report how many branches are live.
 
 The same menu has a relay form. It selects the relay's schema and parametrizer from server-backed lists
 of the captured domain, including models staged earlier in the attached transaction, and requires
@@ -51,21 +45,19 @@ CREATE RELAY global_notifications SCHEMA notification UNPARAMETRIZED;
 
 ## Relay Partitions
 
-A parametrizer declares how many partitions its concrete keys are divided into:
+A parametrizer declares how its keys are divided into partitions.
 
 ```plexus
-CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m PARTITIONS 4;
+CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m PARTITIONS 4 MAX BRANCHES 100 EVICT LRU;
 ```
 
 The count is a whole number from 1 through 65535. A declaration that writes no count has one
 partition, and `SHOW CREATE PARAMETRIZER` omits `PARTITIONS 1`. `PARTITIONS` follows `TTL` and precedes
 `MAX BRANCHES`.
 
-A concrete key of a parametrizer with direct partitions lands in partition `seed mod n`. Its seed is the first eight bytes, read
-little-endian, of the key's fingerprint, the same fingerprint that names the branch in metrics and
-diagnostics. The seed depends on the key's fields alone, never on the parametrizer, relay or domain the key
-appears in, so every node places a key in the same partition of every relay of its parametrizer, and
-it stays there for as long as the count stays the same.
+Direct partitioning uses the key's fingerprint as [Parametrization](parametrization.md#declaring-a-parametrizer)
+describes. Every relay that uses a given parametrizer places a key in the same partition index.
+That index stays fixed while the partition count stays the same.
 
 A parametrizer with inherited partitions takes its external coordinate from a Kafka or Pulsar record's native position.
 It follows the observed count or folds coordinates into a declared number of groups. Discovery,
@@ -144,8 +136,13 @@ If installation or forget changes the selected branch catalogs during a read, th
 as `not_ready`; retry it with a fresh inspection. Continuations keep their usual generation and
 control-revision fences.
 
-While keys may still lie in partitions of the previous count, `DESCRIBE PARAMETRIZER` names that count and
-how far moving them has come:
+While keys may still lie in partitions of the previous count, `DESCRIBE PARAMETRIZER` shows the
+parametrizer's description first and then the progress of each node's units as the node answers.
+A large answer can arrive in consecutive updates. The totals appear once every node has answered.
+The command waits without a time limit. Ctrl-C stops the read, leaves the lines already shown in
+place, and frees the session for another command.
+
+The complete reply puts totals before the unit lines and lists units in entity and partition order:
 
 ```text
 parametrizer: by_tenant
@@ -156,14 +153,31 @@ partition epoch: 2
 previous partitions: 4
 keys pending: 3
 keys claimed: 12
+deduplicator seen_orders partition 0: owner=node-1 held=0 claiming=0 waiting=0 claimed=2
+deduplicator seen_orders partition 1: owner=node-2 held=2 claiming=0 waiting=0 claimed=1
+deduplicator seen_orders partition 5: owner=node-3 held=0 claiming=1 waiting=1 claimed=4
+relay profiles partition 2: owner=node-1 held=0 claiming=0 waiting=0 claimed=5
 labels: {}
 ```
 
-The last line holds the parametrizer's [labels](entity-labels.md).
+The last line of the complete reply holds the parametrizer's [labels](entity-labels.md). Every unit
+of every entity that moves keys has a line, including units omitted from the example.
 
 `keys pending` counts the keys partitions still hold outside the partition the current count places
 them in, together with the claims in flight; `keys claimed` counts the keys the partitions' current
-owners claimed in this epoch. A partition the new count drops stays scheduled as a holding unit
+owners claimed in this epoch. Each unit line names the unit's owner and counts:
+
+- `held`: the keys the unit holds that the current count places in another partition, a released
+  key included until the partition that claimed it tells the unit to forget it;
+- `claiming`: the keys whose claim from another partition the unit has in flight;
+- `waiting`: the keys whose records wait in the unit for their key to be found or claimed;
+- `claimed`: the keys the unit claimed from another partition in this epoch.
+
+`keys pending` is the sum of every unit's `held` and `claiming`, and `keys claimed` the sum of its
+`claimed`. The report counts keys and never names one: reading the keys, claims and waiting records
+themselves is outside state inspection by decision. A unit whose owner cannot answer reports
+`unavailable (owner_unavailable)` in place of its counts, a unit that has not published them yet
+`unavailable (not_ready)`, and the totals then report the same in place of their counts. A partition the new count drops stays scheduled as a holding unit
 until it holds no key, and takes no new records. Once no partition holds a key outside its
 partition, the leader retires the transition, which pauses nothing: `previous partitions`
 disappears from `DESCRIBE PARAMETRIZER`, every partition stops claiming keys and the holding units are
@@ -174,11 +188,11 @@ every key has one partition that may hold it outside its own:
 parametrizer 'by_tenant' in domain 'payments' is still moving keys placed under its previous partition count 4 to its current count 8; change its partition count again once DESCRIBE PARAMETRIZER reports no previous partitions
 ```
 
-Each node also reports its own part: `nervix_branch_partition_epoch`,
-`nervix_branch_partition_keys_pending` and `nervix_branch_partition_keys_claimed_total`, described
-in [Metrics And Observability](metrics-and-observability.md). A backup cut while keys move restores
-every key into the partition the restored count places it in, and the restored parametrizer begins
-its first partition epoch with no keys pending.
+Each node also reports its own part: `nervix_parametrizer_partition_epoch`,
+`nervix_parametrizer_partition_keys_pending` and `nervix_parametrizer_partition_keys_claimed_total`,
+described in [Metrics And Observability](metrics-and-observability.md). A backup cut while keys move
+restores every key into the partition the restored count places it in, and the restored parametrizer
+begins its first partition epoch with no keys pending.
 
 A parametrizer none of whose entities keeps state per key, no deduplicator, window or WASM processor, no
 inferencer that declares state and no materialized relay, has nothing to move: its new count applies at once and its epoch has no
@@ -206,41 +220,20 @@ change needed to make the candidate graph valid.
 
 Capacity changes are dynamically applied to a running domain without replacing the owner buffer
 or its buffered batches. Schema and parametrization changes use domain pause because Arrow schemas and
-branch identity are compiled into producers and consumers. Materialized-state add/drop uses entity
+parametrizations are compiled into producers and consumers. Materialized-state add/drop uses entity
 pause: Nervix gates and drains the relay, changes the relay's state-replica membership without
 replacing its owner buffer, advances the state epoch observed by readers, and releases the gate.
 Adding state therefore has no interval in which post-commit records can bypass materialization.
 Dropping state purges the relay's in-memory and persisted materialized records before flow resumes.
 
-An ingestor or reingestor uses `PARAMETRIZED BY <parametrizer>` to compute the branch key for each
-record. A branch is the runtime execution path for one key. Nervix sends records with the same
-key through that branch.
+Within a branch, the relay owner delivers batches with their key to consumers of that partition.
+Each relay unit owns its buffer and can interleave batches from several keys. A subscription to
+the relay can receive them all. The actions that add, preserve and remove a record's key are
+described in [Following a record through the graph](parametrization.md#following-a-record-through-the-graph).
 
-Inside a branch, records retain their key while moving through the relay owner. Each concrete relay
-branch has:
-
-- the declared `RELAY` name it belongs to
-- a branch identity
-- a schema
-- buffering behavior
-
-Processing node state also belongs to the branch. That gives each group independent deduplicator
-history, reorder buffers, window accumulators, and materialized entries. Relay buffering is owned
-once per declared relay and may contain interleaved batches from several branches.
-
-Runtime branch rules:
-
-- an `INGESTOR` starts a branch for one branch key through `PARAMETRIZED BY <parametrizer>`
-- normal downstream processors keep the same parametrizer and branch key
-- output routes and forwarders send records to downstream relay names inside the same branch
-- stateful processors keep branch-local state for that group
-- a `REINGESTOR` may consume across a branch boundary and start new downstream branches through `PARAMETRIZED BY <parametrizer>`
-- an `EMITTER` consumes records across the whole input relay and terminates the branch at an external emitter
-
-`branch` is a reserved namespace, so a relay cannot be named `branch`. Expressions inside a
-branch may read its immutable key with `branch.<key>`. Bare fields never resolve to branch
-fields. Unparametrized execution has no `branch.<key>` values, and successful emitter expressions do
-not expose the branch scope.
+Plexus reserves `branch` for expressions and refuses it as a relay name. Expressions with this
+scope read immutable key fields through `branch.<field>`. Bare field names resolve in the node's
+record scopes. See [Emitters](emitters.md#branch-semantics) for the scopes available during publication.
 
 ## Internal Payload Model
 
@@ -342,14 +335,14 @@ across every branch. If omitted, Nervix uses the default relay buffer.
 
 ## TTL
 
-TTL is a branch contract, not a relay-local setting. `CREATE PARAMETRIZER` declares `TTL <duration>` after `SCHEMA <schema>`. `UNPARAMETRIZED` branch roots do not declare TTL because there are no branches to expire.
+The parametrizer declares the branch TTL. An unparametrized relay has no branch keys to expire.
 
 TTL controls:
 
-- concrete relay-branch presence on the owner
+- the presence of the branch's key on the relay owner
 - materialized-state cleanup when the relay is materialized
 - downstream processor state cleanup for the same branch
-- cleanup of an emitter's held work for each concrete source branch
+- cleanup of an emitter's held work for each source branch
 
 Expiration semantics:
 
@@ -364,9 +357,9 @@ Expiration semantics:
   rows it retained for that branch
 - every relay owner, processor, ingestor, reingestor and emitter using the branch applies its TTL
   to its own branch-local runtime state. Releasing the branch ends only that entity's branch-local
-  state and the relay delivery channels it owns or publishes through for the branch. Other
-  entities and an emitter's other sources keep their own branches and deliveries in flight, even
-  when their branch keys and schemas are equal
+  state and the relay delivery channels it owns or publishes through for the branch. The parts
+  of the branch on other nodes and an emitter's other sources keep their deliveries in flight,
+  even when their keys and schemas are equal
 - an emitter never retires a source branch while it holds rows of that branch no attempt has
   resolved, or a batch of it in processing: the branch stays, and its TTL counts again from that
   scan, so a slow or unavailable destination costs latency rather than rows (see
@@ -394,9 +387,9 @@ CREATE IF NOT EXISTS RELAY notifications
 
 Current semantics:
 
-- materialized state is keyed by the branch key
-- a branch grouped by nothing has one root entry
-- Nervix keeps the latest full record per branch group according to record metadata watermarks
+- a parametrized relay holds one materialized entry per branch key
+- an unparametrized relay holds one entry for the relay
+- each entry holds the latest full record according to record metadata watermarks
 - materialized state is persisted to Fjall
 - persisted snapshots are replicated to scheduler-selected state replicas
 - when a branch-local relay expires, Nervix deletes the matching materialized entry and replicates that deletion

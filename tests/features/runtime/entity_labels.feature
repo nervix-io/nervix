@@ -113,7 +113,7 @@ Feature: Domain entity labels
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA incoming (id STRING, amount I64, tenant STRING);
       CREATE SCHEMA tenant_key (tenant STRING);
-      CREATE PARAMETRIZER tenants SCHEMA tenant_key TTL 5m;
+      CREATE PARAMETRIZER tenants SCHEMA tenant_key TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY orders SCHEMA incoming PARAMETRIZED BY tenants;
       CREATE CLIENT PRODUCER INGESTOR orders_in
         FROM SCHEMA incoming
@@ -121,15 +121,14 @@ Feature: Domain entity labels
           ON QUIESCE SUSPEND
         TIMESTAMP NOW
         TO orders INHERIT ALL PARAMETRIZED BY tenants SET tenant = message.tenant
-          FLUSH EACH 1h MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+          FLUSH EACH 1h MAX BATCH SIZE 1MiB;
       CREATE HTTP CLIENT publication_api CONFIG {
         'endpoint' = '{{http_receiver.emitter}}', 'timeout_ms' = 60000
       };
       CREATE HTTP REQUEST EMITTER published FROM orders
-        TO publication_api METHOD 'POST' PATH concat('/orders/', input.tenant, '/', input.id)
+        TO publication_api METHOD 'POST' PATH '/orders'
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s WITHOUT BODY
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     And client "app" is connected to the leader node
@@ -190,7 +189,7 @@ Feature: Domain entity labels
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA event ( id STRING, tenant STRING );
       CREATE SCHEMA tenant_branch ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m PARTITIONS 4;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m PARTITIONS 4 MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY received SCHEMA event PARAMETRIZED BY by_tenant;
       CREATE RELAY deduped SCHEMA event PARAMETRIZED BY by_tenant;
       CREATE DEDUPLICATOR dedup FROM received
@@ -313,17 +312,18 @@ Feature: Domain entity labels
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA incoming (id STRING, amount I64, tenant STRING);
       CREATE SCHEMA tenant_key (tenant STRING);
-      CREATE PARAMETRIZER tenants SCHEMA tenant_key TTL 5m;
+      CREATE PARAMETRIZER tenants SCHEMA tenant_key TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY orders SCHEMA incoming PARAMETRIZED BY tenants;
       CREATE RELAY distinct_orders SCHEMA incoming PARAMETRIZED BY tenants;
+      CREATE JAQ JSON CODEC order_body TO SCHEMA incoming
+        WITH JAQ TRANSFORMATIONS ON EMITTING '{tenant: .tenant, id: .id}';
       CREATE CLIENT PRODUCER INGESTOR orders_in
         FROM SCHEMA incoming
           MODE ACK PARALLEL MAX 4 ACK TIMEOUT 60s RETRY POLICY BACKOFF 100ms MAX 1s
           ON QUIESCE SUSPEND
         TIMESTAMP NOW
         TO orders INHERIT ALL PARAMETRIZED BY tenants SET tenant = message.tenant
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE DEDUPLICATOR distinct_ids FROM orders
         DEDUPLICATE ON input.id MAX TIME 5m PARAMETRIZED BY tenants
         TO distinct_orders INHERIT ALL FLUSH IMMEDIATE;
@@ -332,9 +332,10 @@ Feature: Domain entity labels
       };
       CREATE HTTP REQUEST EMITTER published FROM distinct_orders
         INSTANCES 3
-        TO publication_api METHOD 'POST' PATH concat('/orders/', input.tenant, '/', input.id)
-          MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s WITHOUT BODY
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO publication_api METHOD 'POST' PATH '/orders'
+          MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s ENCODE USING order_body
+        INHERIT ALL
+        FLUSH IMMEDIATE;
       START;
       """
     And client "app" is connected to the leader node
@@ -372,19 +373,27 @@ Feature: Domain entity labels
     And HTTP receiver "emitter" has captured exactly 4 requests
     And HTTP receiver "emitter" captured one request that is
       """
-      POST /orders/acme/o-1
+      POST /orders
+
+      {"tenant": "acme", "id": "o-1"}
       """
     And HTTP receiver "emitter" captured one request that is
       """
-      POST /orders/globex/o-1
+      POST /orders
+
+      {"tenant": "globex", "id": "o-1"}
       """
     And HTTP receiver "emitter" captured one request that is
       """
-      POST /orders/acme/o-2
+      POST /orders
+
+      {"tenant": "acme", "id": "o-2"}
       """
     And HTTP receiver "emitter" captured one request that is
       """
-      POST /orders/globex/o-2
+      POST /orders
+
+      {"tenant": "globex", "id": "o-2"}
       """
     And producer "orders" holds no batches
 
@@ -1198,7 +1207,7 @@ Feature: Domain entity labels
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( region string, sequence integer );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE SCHEMA region_key ( region STRING );
-      CREATE PARAMETRIZER by_region SCHEMA region_key TTL 5m
+      CREATE PARAMETRIZER by_region SCHEMA region_key TTL 5m MAX BRANCHES 1024 EVICT LRU
         LABELS { 'kind' = 'parametrizer' };
       CREATE RELAY incoming SCHEMA event PARAMETRIZED BY by_region
         LABELS { 'kind' = 'relay' };
@@ -1216,7 +1225,7 @@ Feature: Domain entity labels
       CREATE HTTP ENDPOINT INGESTOR intake FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO incoming INHERIT ALL PARAMETRIZED BY by_region SET region = message.region
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG
+        FLUSH IMMEDIATE
         LABELS { 'kind' = 'ingestor' };
       CREATE REORDERER reorder FROM incoming BY input.sequence MAX TIME 10m
         PARAMETRIZED BY by_region
@@ -1256,9 +1265,9 @@ Feature: Domain entity labels
         LABELS { 'kind' = 'client' };
       CREATE HTTP REQUEST EMITTER publish FROM routed
         ATTACHED
-        TO api METHOD 'POST' PATH concat('/events/', input.region)
+        TO api METHOD 'POST' PATH '/events'
           MODE ACK RETRY POLICY BACKOFF 1s MAX 1m WITHOUT BODY
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG
+        FLUSH IMMEDIATE
         LABELS { 'kind' = 'emitter' };
       CREATE UDF add_one WITH ROTO_0_13 ARGS (value I64) RETURNS I64
         CODE $roto$ fn add_one(value: I64Column) -> I64Column { value.add_s(1) } $roto$
@@ -1298,7 +1307,6 @@ Feature: Domain entity labels
         MAX TABLE ELEMENTS 4096
         UNPARAMETRIZED
         TO filtered_metrics SET value = value
-        ON GLOBAL ERROR LOG
         LABELS { 'kind' = 'wasm processor' };
       """
     Then every one of these descriptions shows its entity's labels

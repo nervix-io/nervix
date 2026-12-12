@@ -32,7 +32,8 @@ use crate::{
     EmitterClientReference, EmitterDeclaration, EmitterEntityBody, EmitterEntityCapabilities,
     EmitterReference, EmitterReferenceKind, EmitterValueMapping, EmitterValueMappings,
     ExternalCodeDeclaration, ExternalOutcomeDeclaration, ExternalResponseCode, LocatorDeclaration,
-    LocatorName, OptionChoice, OptionDeclaration, OptionForm, OptionPresence,
+    LocatorName, OptionChoice, OptionDeclaration, OptionForm, OptionPresence, ScalarEncoding,
+    StoreEncoding, StoreEncodings, StorePrecision, StoreScalar,
 };
 
 configured_client!(MongoDb: pooled, config CLIENT_CONFIG, CreateClientMongoDb => MongoDbConfigEntry);
@@ -96,23 +97,56 @@ pub const MONGODB_NAMESPACE_MAX_BYTES: usize = 120;
 const MAX_COLLECTION_BYTES: usize = MONGODB_NAMESPACE_MAX_BYTES - 2;
 const _: () = assert!(MAX_COLLECTION_BYTES > 0);
 
+/// How a MongoDB write holds each mapped value as a native BSON value, at the top level and as the
+/// element of an array alike. A `U64` above the signed 64-bit range has no BSON integer and a BSON
+/// Date holds whole milliseconds, so values beyond those are refused; no BSON type holds a
+/// `DURATION` losslessly.
+pub const MONGODB_STORE_ENCODINGS: StoreEncodings = {
+    use StoreEncoding as E;
+    use StoreScalar as S;
+    const INT32: StoreEncoding = E::exact("Int32");
+    const INT64: StoreEncoding = E::exact("Int64");
+    const VALUES: [ScalarEncoding; StoreScalar::COUNT] = [
+        ScalarEncoding::new(S::Bool, E::exact("Boolean")),
+        ScalarEncoding::new(S::U8, INT32),
+        ScalarEncoding::new(S::I8, INT32),
+        ScalarEncoding::new(S::U16, INT32),
+        ScalarEncoding::new(S::I16, INT32),
+        ScalarEncoding::new(S::U32, INT64),
+        ScalarEncoding::new(S::I32, INT32),
+        ScalarEncoding::new(
+            S::U64,
+            E::narrowed("Int64", StorePrecision::SignedSixtyFourBit),
+        ),
+        ScalarEncoding::new(S::I64, INT64),
+        ScalarEncoding::new(
+            S::F32,
+            E::exact("Double, widened from F32, including NaN and infinities"),
+        ),
+        ScalarEncoding::new(S::F64, E::exact("Double, including NaN and infinities")),
+        ScalarEncoding::new(S::String, E::exact("String")),
+        ScalarEncoding::new(S::Bytes, E::exact("Binary with the Generic subtype")),
+        ScalarEncoding::new(
+            S::Datetime,
+            E::narrowed(
+                "Date, in Unix milliseconds",
+                StorePrecision::WholeMilliseconds,
+            ),
+        ),
+        ScalarEncoding::new(
+            S::Duration,
+            E::Rejected {
+                reason: "no BSON type holds a DURATION losslessly",
+            },
+        ),
+    ];
+    StoreEncodings::new(VALUES, "Array", VALUES)
+};
+
 /// One collection a MongoDB client writes documents into.
 ///
-/// Its direct-value contract is the native BSON mapping below. Nulls retain their type's null
-/// position, including within sequences. Other mapped types are refused by the column contract.
-///
-/// | Plexus type | BSON representation |
-/// | --- | --- |
-/// | BOOL | Boolean |
-/// | I8, I16, I32, U8, U16 | Int32 |
-/// | I64, U32 | Int64 |
-/// | U64 | Int64 up to i64::MAX; otherwise a permanent row rejection |
-/// | F32, F64 | Double, including non-finite values |
-/// | STRING | String |
-/// | BYTES | Generic Binary |
-/// | DATETIME | Date, rounded down to whole Unix milliseconds |
-/// | DURATION | Rejected: no BSON type holds a DURATION losslessly |
-/// | ARRAY, VEC | Array, recursively following this table |
+/// Its direct-value contract is [`MONGODB_STORE_ENCODINGS`]. Nulls retain their type's null
+/// position, including within sequences, and field order follows `VALUES`.
 #[derive(
     Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
 )]
@@ -152,19 +186,18 @@ const MONGODB_BOUNDS: DeclaredBounds = DeclaredBounds {
             bound: WaitBound::Driver("30 s"),
         },
         DeclaredWait {
-            wait: "the handshake, a pool wait, verification at open or after a missing namespace \
-                   answer, and a write",
+            wait: "the handshake, a pool wait, and a write",
             bound: WaitBound::Unbounded,
         },
     ],
     driver_limits: &[
         "A document above the declared BSON document limit is rejected.",
-        "The driver sends a write, or the collection lookup at open, again by itself: once after \
-         a network error or a retryable server error, a write only on a replica set or sharded \
-         cluster, and up to twice with its own backoff after an error the server labels as \
-         overload. A resent write carries the same transaction number, so the server applies each \
-         document once. The connection string's retryWrites, retryReads and maxAdaptiveRetries \
-         change this, and RETRY POLICY retries what the driver leaves unresolved.",
+        "The driver sends a write again by itself: once after a network error or a retryable \
+         server error on a replica set or sharded cluster, and up to twice with its own backoff \
+         after an error the server labels as overload. A resent write carries the same \
+         transaction number, so the server applies each document once. The connection string's \
+         retryWrites, retryReads and maxAdaptiveRetries change this, and RETRY POLICY retries \
+         what the driver leaves unresolved.",
     ],
 };
 
@@ -212,6 +245,8 @@ const fn mongo_code(code: u32, outcome: ConnectorOutcome) -> ExternalOutcomeDecl
 }
 
 impl EmitterDeclaration for MongoDbCollectionEmitter {
+    const STORE_ENCODINGS: Option<&'static StoreEncodings> = Some(&MONGODB_STORE_ENCODINGS);
+
     const CAPABILITIES: EmitterEntityCapabilities = EmitterEntityCapabilities {
         events: crate::DeclaredEvents::NONE,
         instancing: crate::EmitterInstancingCapability::Instances,
@@ -222,6 +257,7 @@ impl EmitterDeclaration for MongoDbCollectionEmitter {
         batch: EmitterBatchLegality::Required { maximum: None },
         requires_batch_transformation: false,
         publishing_modes: MongoDbCollectionPublishingMode::KINDS,
+        lost_in_flight: crate::LostInFlightDeclaration::Refused,
         locator: Some(LocatorDeclaration {
             keywords: "COLLECTION",
             name: LocatorName::External(MongoDbCollectionName::DECLARATION),
@@ -262,7 +298,7 @@ impl EmitterEntityBody for MongoDbCollectionEmitter {
     }
 
     fn mapped_value_types(&self) -> Option<crate::MappedValueTypes> {
-        Some(crate::MappedValueTypes::Columns)
+        Self::STORE_ENCODINGS.map(crate::MappedValueTypes::Columns)
     }
 
     fn value_mappings(&self) -> EmitterValueMappings<'_> {

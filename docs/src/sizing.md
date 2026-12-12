@@ -3,8 +3,8 @@
 A Nervix node sizes itself from two inputs: how many CPUs it has and how much memory it may use.
 It detects both when it starts, and either can be overridden. Every CPU-class and database worker
 count, thread count, memory budget, operation limit and memory-pressure watermark the node is not
-given explicitly derives from them, while the three storage worker pools keep fixed
-sizes, and the node refuses to start when its memory cannot hold what it derived. Its other node settings have fixed defaults, while cluster parameters hold one value for
+given explicitly derives from them, and the node refuses to start when its memory cannot hold what
+it derived. Its other node settings have fixed defaults, while cluster parameters hold one value for
 the whole cluster and prerequisites must agree between the nodes that run together.
 
 This chapter is the operator's view of those settings. [Node Settings](node-settings.md) owns their
@@ -48,42 +48,40 @@ total the node checks against it and the capabilities it resolved.
 
 | Capacity | Option | Default |
 | --- | --- | --- |
-| Control CPU workers | `--execution-control-cpu-workers` | 1 |
-| Data and bulk CPU workers | `--execution-data-cpu-workers`, `--execution-bulk-cpu-workers` | The CPUs left after the control worker, divided between the two |
 | Data-path permits | `--execution-data-path-permits` | One for each CPU |
 | Password permits | `--execution-password-permits` | 1 |
+| Control permits | `--execution-control-permits` | 1 |
 | Node and consensus database workers | `--database-workers`, `--raft-database-workers` | The CPU count, at most 4 |
 | Runtime worker threads | `--runtime-worker-threads` | The CPU count |
 | Connector blocking calls | `--execution-connector-blocking-permits` | Half of the derived blocking-thread ceiling |
-| Blocking-thread ceiling | Derived | Twice the largest of 256, all CPU admission and every semaphore permit plus three, and any explicit connector limit |
+| Blocking-thread ceiling | Derived | Twice the largest of 256, every semaphore permit plus three, and any explicit connector limit |
 
-The data and bulk classes divide what the control worker leaves as evenly as possible, a remainder
-going to data, and each keeps at least one worker. Explicit counts are kept as given, and a class
-left out takes what remains. The three CPU classes together hold at most the larger of the CPU count
-and three: on a small node each still has its own place. A total above that bound refuses the
-start, naming both numbers, such as `the 11 CPU admission places exceed CPU count 8; each of the
-three independent classes needs at least one place`. These counts bound admission; they do not
-promise an idle core.
+Work that can yield runs cooperatively on the runtime worker threads, and small bounded work runs
+inline there. CPU work that cannot yield waits for a permit of one of three semaphores, holding no
+thread, and runs on a protected blocking thread once granted one. The data-path semaphore admits
+data-plane and interconnect work too large to run inline, such as encoding a large relay body, and
+operator code the node cannot bound (UDF calls, JAQ transformations, model runs and the render of a
+WASM guest's state), so a graph of such work can keep every CPU busy. The control semaphore admits
+heavy control-plane work, such as compiling a UDF, a WASM module, a protobuf descriptor or an ONNX
+model for a statement; its one permit keeps compiles from piling up on the CPUs. The password
+semaphore admits password hashing and verification. Nothing has CPU priority: under full load,
+control work shares the CPUs with everything else. Consensus traffic and every interconnect
+exchange other than a state inspection's page, which answers a statement, never take a control
+permit, so they never queue behind a compile. An explicit permit count is kept as given and
+refused only above what the semaphore can count. Permits bound admission; they do not promise an
+idle core.
 
-The data-path semaphore admits operator code the node cannot bound (UDF calls, JAQ transformations,
-model runs and the render of a WASM guest's state), and the password semaphore admits password
-hashing and verification. Their permits come on top of the classes: a job waits for a permit
-holding no thread and runs on a protected blocking thread once granted one, so a graph of such work
-can keep every CPU busy, and under full load it shares the CPUs with the classes' work, the control
-plane included. An explicit permit count is kept as given and refused only above what the
-semaphore can count.
+An explicit `--runtime-worker-threads` cannot exceed the CPU count. With an unknown CPU count, the
+data-path semaphore has one permit, and the database workers and runtime worker threads are one
+each. The three the ceiling adds to the semaphore permits are a protected thread for the ordered
+consensus operation and two places for ordinary file and database calls; every semaphore permit has
+a protected thread of its own. An explicit connector limit changes the ceiling when needed, leaving room for
+ordinary file and database calls alongside the connector calls.
 
-An explicit `--runtime-worker-threads` cannot exceed the CPU count. With an unknown CPU count,
-every CPU class has one worker, the data-path semaphore one permit, and the database workers and
-runtime worker threads are one each. The blocking ceiling sets aside room for the CPU classes,
-every semaphore permit and one ordered consensus operation.
-An explicit connector limit changes the ceiling when needed, leaving room for ordinary file
-and database calls alongside the connector calls.
-
-An 8-CPU node therefore runs one control, four data and three bulk workers, eight data-path permits
-and one password permit; four workers for each database; eight runtime worker threads, a
-blocking-thread ceiling of 512 and 256 connector permits by default. A 16-CPU node runs eight data
-and seven bulk workers and has sixteen data-path permits.
+An 8-CPU node therefore has eight data-path permits, one password permit and one control permit;
+four workers for each database; eight runtime worker threads, a blocking-thread ceiling of 512 and
+256 connector permits by default. A 300-CPU node has 300 data-path permits, a blocking-thread
+ceiling of 610 and 305 connector permits.
 
 ## What Memory Sizes
 
@@ -96,7 +94,7 @@ that fills one cannot take what another class needs.
 | `management` | `--execution-management-memory-bytes` | 1/128 | 272 KiB | 8 MiB | Management messages, licensing exchanges and small storage jobs |
 | `commands` | `--execution-commands-memory-bytes` | 1/32 | 24 MiB | 24 MiB | Consensus commands and replication batches |
 | `relay` | `--execution-relay-memory-bytes` | 1/16 | | 192 MiB | Relay batches being encoded, decoded and delivered |
-| `state_read` | `--execution-state-read-memory-bytes` | The relay pool | | The relay pool | Decoded materialized snapshots, windows that reopen, and what a state read keeps between pages |
+| `state_read` | `--execution-state-read-memory-bytes` | The relay pool | | The relay pool | Decoded materialized snapshots, windows that reopen, what a state read keeps between pages, and the linear memory and table of every live WASM guest |
 | `state_read_cache` | `--execution-state-read-cache-memory-bytes` | The relay pool | | The relay pool | Retained materialized source views |
 | `bulk` | `--execution-bulk-memory-bytes` | 1/32 | 32 MiB | 32 MiB | Whole transfers and large reads, such as resource archives and snapshots |
 | `bulk_window` | `--execution-bulk-window-memory-bytes` | 1/64 | 16 MiB | 16 MiB | The receive window of every open bulk stream |
@@ -113,6 +111,11 @@ its aggregates read. Windows and partitions that reopen together take turns, so 
 more than one of them at a time.
 [Bounded Execution And Transient Memory](capacity-planning.md#bounded-execution-and-transient-memory)
 explains what each class admits.
+
+On a node that runs WASM processors, the `state_read` pool also holds the linear memory and table of
+every guest the node's branches keep live at once, for as long as each lives. Size it for them beside
+the reads: a guest that finds no room waits and holds its branch's input back, and a guest larger
+than the whole pool fails. See [Guest Memory On A Node](wasm-processor-guests.md#guest-memory-on-a-node).
 
 The limits of single operations, the bounds a node accepts from its peers and the memory-pressure
 watermarks follow from the same memory:
@@ -189,7 +192,7 @@ smallest memory limit that holds the total is a little over 416 MiB. An explicit
 reduced to fit: lower it, or give the node more memory.
 
 The node also measures the volumes of its database directory, `--db-path`, and its temporary
-directory, `--temp-dir`. The restore-staging quota and the snapshot staging quotas follow those
+directory, `--temp-dir`. The restore-staging quota and the snapshot staging quota follow those
 volumes unless given, and the committed resource quotas must fit the database volume. The measured
 database volume is part of the node's capability claim, so `ALTER CLUSTER SET` refuses a
 `RESOURCE_MAX_ARCHIVE_BYTES` or `RESOURCE_MAX_EXTRACTED_BYTES` above the database volume any
@@ -315,7 +318,6 @@ without a restart.
 
 | Parameter | Default | Bounds | What the cluster accepts |
 | --- | --- | --- | --- |
-| `PAYLOAD_UNFOLD_LIMIT` | `65536` | 1 to 4,294,967,295 | The most records a codec unfolds from one ingested payload |
 | `MAX_BATCH_MESSAGES` | `65536` | 1 to 4,294,967,295 | The most records one declared emitter batch may contain |
 | `CLIENT_BATCH_ROWS` | `65536` | 1 to 4,294,967,295 | The most rows one client payload batch may contain |
 | `CLIENT_PRODUCER_SESSION_BYTES` | `32MiB` | At least 1 byte | The outstanding producer payload bytes one session may reserve |
@@ -457,6 +459,7 @@ leader: node-1
 timing drift: node-3
 node: node-3
   incarnation: 1763747012882043911
+  held memory: total=0 ingest=0 buffers=0 relays=0 waiting_for_room=0 deliveries=0 emitters=0 generators=0
   capabilities: awaiting this incarnation; retained node-3#1763746870315562047
   raft-heartbeat-interval: 400ms, the leader's 250ms
   record: revision 41 (incarnation 1763746870315562047)
@@ -470,7 +473,8 @@ node=node-3 cluster parameters running=not installed
 | Line | What it tells you |
 | --- | --- |
 | `timing drift: node-3` | The nodes whose Raft heartbeat, gossip interval or clock-skew tolerance differs from the leader's; `none` when none does, or `unknown, no leader record is published` |
-| `capabilities: committed node-3#1763747012882043911 cpu-count=8 memory-bytes=8589934592 database-volume-bytes=107374182400` | The claim committed for the node's current run: its CPU count, memory and database volume, followed on the same line by its receive bounds, engine, connector host and runtime capabilities, its shutdown timeout and task grace period, listener bounds and operational capabilities. The lines after it give its interconnect, membership, DNS, database and consensus capacities |
+| `held memory: total=0 ingest=0 buffers=0 relays=0 waiting_for_room=0 deliveries=0 emitters=0 generators=0` | What the node's graphs hold, in bytes, read from the node when the command asked it: the total, with every buffer that batches share counted once, and what the holders of each kind hold now. A batch that two kinds hold counts in both lines, so the lines need not add up to the total. `held memory: not available: <reason>` when the node did not answer. The same figures are `nervix_held_memory_bytes` and `nervix_held_memory_by_holder_bytes` |
+| `capabilities: committed node-3#1763747012882043911 cpu-count=8 memory-bytes=8589934592 database-volume-bytes=107374182400 execution-data-path-permits=8 execution-password-permits=1 execution-control-permits=1` | The claim committed for the node's current run: its CPU count, memory, database volume and CPU semaphore permits, followed on the same line by its receive bounds, engine, connector host and runtime capabilities, its shutdown timeout and task grace period, listener bounds and operational capabilities. The lines after it give its interconnect, membership, DNS, database and consensus capacities |
 | `capabilities: awaiting this incarnation; retained node-3#1763746870315562047` | The node has restarted and its new claim has not committed yet; the retained claim is its previous run's |
 | `capabilities: awaiting committed claim` | The node has no committed claim at all, as when it joins for the first time |
 | `raft-heartbeat-interval: 400ms, the leader's 250ms` | One prerequisite line per prerequisite, a timing that differs from the leader's marked with both values; `prerequisites: not published` when the node publishes none |
@@ -481,7 +485,7 @@ node=node-3 cluster parameters running=not installed
 | `adopted peer receive bounds: node=node-2 incarnation=1763745911204836625` | The receive bounds the answering node's connections use for each peer. A peer's newly committed claim is adopted on the cadence of `--control-plane-runtime-state-retry-interval`, `500ms` by default |
 | `replica-count committed=2 revision=4` | The committed value of each parameter and the revision that committed it |
 | `node=node-3 replica-count running=2 revision=4` | The value each live node has installed and its revision; `node=node-3 cluster parameters running=not installed` while a node has installed none |
-| `local execution capacity:` | The answering node's own workers per class, memory pools and operation limits, such as `execution workers: class=data_cpu workers=2` |
+| `local execution capacity:` | The answering node's own blocking threads and semaphore permits, memory pools and operation limits, such as `blocking execution: threads=512 connector_permits=256 data_path_permits=8 password_permits=1 control_permits=1` |
 
 Byte values print as byte counts: `memory-bytes=8589934592` is 8 GiB, and a byte parameter reads
 like `udf-code-bytes committed=65536B revision=4`. The consensus-floor prerequisite lines print in

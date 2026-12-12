@@ -71,7 +71,7 @@ mod control_plane;
 mod interconnection;
 mod restore_staging;
 mod session;
-
+mod storage_keys;
 use command_execution::CommandExecutionMetrics;
 use connector::ConnectorInteractionMetrics;
 pub(crate) use connector::{
@@ -85,6 +85,7 @@ use interconnection::{InterconnectionCollector, InterconnectionCollectorHandle};
 use restore_staging::RestoreStagingMetrics;
 pub(crate) use restore_staging::RestoreStagingObservation;
 pub(crate) use session::ClientTrafficMetrics;
+pub(crate) use storage_keys::StorageKeyObservations;
 
 /// Why withdrawing a label set discards its outcome. See [`PrometheusMetrics::remove`].
 const WITHDRAWN_SERIES_MAY_NOT_EXIST: &str =
@@ -102,9 +103,10 @@ const PLACEMENT_WAITING_UNITS: &str = "placement_waiting_units";
 /// A domain's placement gauges carry only the domain: no label names a node, a rule or a tag.
 const PLACEMENT_UNIT_LABELS: &[&str] = &["domain"];
 const BRANCH_EVICTIONS_TOTAL: &str = "branch_evictions_total";
-const BRANCH_PARTITION_EPOCH: &str = "branch_partition_epoch";
-const BRANCH_PARTITION_KEYS_PENDING: &str = "branch_partition_keys_pending";
-const BRANCH_PARTITION_KEYS_CLAIMED_TOTAL: &str = "branch_partition_keys_claimed_total";
+const WINDOW_STATE_RECOVERIES_TOTAL: &str = "window_state_recoveries_total";
+const PARAMETRIZER_PARTITION_EPOCH: &str = "parametrizer_partition_epoch";
+const PARAMETRIZER_PARTITION_KEYS_PENDING: &str = "parametrizer_partition_keys_pending";
+const PARAMETRIZER_PARTITION_KEYS_CLAIMED_TOTAL: &str = "parametrizer_partition_keys_claimed_total";
 const INGESTOR_QUIESCE_BUFFERED_RECORDS: &str = "ingestor_quiesce_buffered_records";
 const INGESTOR_QUIESCE_BUFFERED_BYTES: &str = "ingestor_quiesce_buffered_bytes";
 const INGESTOR_QUIESCE_DROPPED_TOTAL: &str = "ingestor_quiesce_dropped_total";
@@ -197,6 +199,7 @@ const PROMETHEUS_LABELS: &[&str] = &[
     "instance",
 ];
 const BRANCH_PROMETHEUS_LABELS: &[&str] = &["domain", "parametrizer", "physical_node_id"];
+const WINDOW_STATE_RECOVERY_PROMETHEUS_LABELS: &[&str] = &["domain", "window", "physical_node_id"];
 const BRANCH_EVICTION_PROMETHEUS_LABELS: &[&str] =
     &["domain", "parametrizer", "physical_node_id", "reason"];
 const INGESTOR_QUIESCE_PROMETHEUS_LABELS: &[&str] = &[
@@ -1818,6 +1821,21 @@ impl RuntimeMetrics {
         }
     }
 
+    /// Install the families projecting the node's storage keys and its key-source checks.
+    pub(crate) fn install_storage_keys(
+        &self,
+        keys: nervix_storage_keys::StorageKeys,
+        observations: StorageKeyObservations,
+    ) {
+        self.series
+            .prometheus
+            .registry
+            .register(storage_keys::collector(keys, observations))
+            .assured(
+                "a node installs its storage key families once, before publishing its listeners",
+            );
+    }
+
     pub(crate) fn install_control_plane_cadences(
         &self,
         capabilities: &nervix_models::ControlPlaneCapabilities,
@@ -1866,7 +1884,7 @@ struct MetricSeries {
             reason = "relay and follower bookkeeping keeps its own branch entries; read the parametrizer partition in https://app.clickup.com/t/86bd1z0ty"
         )
     )]
-    branch_instance_references: DashMap<LiveBranchMetricKey, BranchReferences>,
+    branch_references: DashMap<LiveBranchMetricKey, BranchReferences>,
     prometheus: PrometheusMetrics,
 }
 
@@ -1910,9 +1928,10 @@ struct PrometheusMetrics {
     placement_violating_units: IntGaugeVec,
     placement_waiting_units: IntGaugeVec,
     branch_evictions_total: IntCounterVec,
-    branch_partition_epoch: IntGaugeVec,
-    branch_partition_keys_pending: IntGaugeVec,
-    branch_partition_keys_claimed_total: IntCounterVec,
+    window_state_recoveries_total: IntCounterVec,
+    parametrizer_partition_epoch: IntGaugeVec,
+    parametrizer_partition_keys_pending: IntGaugeVec,
+    parametrizer_partition_keys_claimed_total: IntCounterVec,
     ingestor_quiesce_buffered_records: IntGaugeVec,
     ingestor_quiesce_buffered_bytes: IntGaugeVec,
     ingestor_quiesce_dropped_total: IntCounterVec,
@@ -1994,7 +2013,7 @@ impl Default for RuntimeMetrics {
                 histograms: DashMap::new(),
                 branch_counters: DashMap::new(),
                 branch_histograms: DashMap::new(),
-                branch_instance_references: DashMap::new(),
+                branch_references: DashMap::new(),
                 prometheus,
             }),
         }
@@ -2121,10 +2140,10 @@ impl PrometheusMetrics {
             "the metric name, help text and label names are constants that satisfy Prometheus \
              naming rules",
         );
-        let branch_partition_epoch = IntGaugeVec::new(
+        let parametrizer_partition_epoch = IntGaugeVec::new(
             Opts::new(
-                BRANCH_PARTITION_EPOCH,
-                "The partition epoch a branch executes in on this Nervix node.",
+                PARAMETRIZER_PARTITION_EPOCH,
+                "The partition epoch a parametrizer executes in on this Nervix node.",
             )
             .namespace("nervix"),
             BRANCH_PROMETHEUS_LABELS,
@@ -2133,9 +2152,9 @@ impl PrometheusMetrics {
             "the metric name, help text and label names are constants that satisfy Prometheus \
              naming rules",
         );
-        let branch_partition_keys_pending = IntGaugeVec::new(
+        let parametrizer_partition_keys_pending = IntGaugeVec::new(
             Opts::new(
-                BRANCH_PARTITION_KEYS_PENDING,
+                PARAMETRIZER_PARTITION_KEYS_PENDING,
                 "Branch keys this Nervix node's units still have to move while their parametrizer \
                  changes its partition count: keys held outside their partition and keys being \
                  claimed.",
@@ -2147,14 +2166,28 @@ impl PrometheusMetrics {
             "the metric name, help text and label names are constants that satisfy Prometheus \
              naming rules",
         );
-        let branch_partition_keys_claimed_total = IntCounterVec::new(
+        let parametrizer_partition_keys_claimed_total = IntCounterVec::new(
             Opts::new(
-                BRANCH_PARTITION_KEYS_CLAIMED_TOTAL,
+                PARAMETRIZER_PARTITION_KEYS_CLAIMED_TOTAL,
                 "Total branch keys this Nervix node's units claimed from the partition a previous \
                  partition count placed them in.",
             )
             .namespace("nervix"),
             BRANCH_PROMETHEUS_LABELS,
+        )
+        .assured(
+            "the metric name, help text and label names are constants that satisfy Prometheus \
+             naming rules",
+        );
+        let window_state_recoveries_total = IntCounterVec::new(
+            Opts::new(
+                WINDOW_STATE_RECOVERIES_TOTAL,
+                "Total restores of a window processor on this node in which branches continued \
+                 from a copy published while they ran, losing the rows the window confirmed after \
+                 it.",
+            )
+            .namespace("nervix"),
+            WINDOW_STATE_RECOVERY_PROMETHEUS_LABELS,
         )
         .assured(
             "the metric name, help text and label names are constants that satisfy Prometheus \
@@ -2251,8 +2284,8 @@ impl PrometheusMetrics {
         let ingestor_decode_rejections_total = IntCounterVec::new(
             Opts::new(
                 INGESTOR_DECODE_REJECTIONS_TOTAL,
-                "Total payloads an ingestor consumed because its codec refused them, each \
-                 reported as a decode rejection under its general error policy.",
+                "Total payloads an ingestor consumed because its codec refused them, each offered \
+                 as a decode rejection to the ingestor's own error arms.",
             )
             .namespace("nervix"),
             INGESTOR_QUIESCE_PROMETHEUS_LABELS,
@@ -2389,20 +2422,29 @@ impl PrometheusMetrics {
                  name",
             );
         }
-        for collector in [&branch_partition_epoch, &branch_partition_keys_pending] {
+        for collector in [
+            &parametrizer_partition_epoch,
+            &parametrizer_partition_keys_pending,
+        ] {
             registry.register(Box::new(collector.clone())).assured(
                 "this registry is built here and each metric is registered once under a distinct \
                  name",
             );
         }
         registry
-            .register(Box::new(branch_partition_keys_claimed_total.clone()))
+            .register(Box::new(parametrizer_partition_keys_claimed_total.clone()))
             .assured(
                 "this registry is built here and each metric is registered once under a distinct \
                  name",
             );
         registry
             .register(Box::new(branch_evictions_total.clone()))
+            .assured(
+                "this registry is built here and each metric is registered once under a distinct \
+                 name",
+            );
+        registry
+            .register(Box::new(window_state_recoveries_total.clone()))
             .assured(
                 "this registry is built here and each metric is registered once under a distinct \
                  name",
@@ -2633,8 +2675,8 @@ impl PrometheusMetrics {
         );
         let client_emitter_forwarded_credit_bytes = emitter_gauge(
             CLIENT_EMITTER_FORWARDED_CREDIT_BYTES,
-            "Window bytes of client emitter consumers served on another node, each reserved in its \
-             serving node's bulk pool.",
+            "Window bytes of client emitter consumers served on another node, each reserved in \
+             its serving node's bulk pool.",
         );
         let client_emitter_forwarded_retained_batches = emitter_gauge(
             CLIENT_EMITTER_FORWARDED_RETAINED_BATCHES,
@@ -2722,9 +2764,10 @@ impl PrometheusMetrics {
             placement_violating_units,
             placement_waiting_units,
             branch_evictions_total,
-            branch_partition_epoch,
-            branch_partition_keys_pending,
-            branch_partition_keys_claimed_total,
+            window_state_recoveries_total,
+            parametrizer_partition_epoch,
+            parametrizer_partition_keys_pending,
+            parametrizer_partition_keys_claimed_total,
             ingestor_quiesce_buffered_records,
             ingestor_quiesce_buffered_bytes,
             ingestor_quiesce_dropped_total,
@@ -4343,7 +4386,26 @@ impl RuntimeMetrics {
         nervix_connector::IngestorReadAheadOverflow::new(move || dropped.inc())
     }
 
-    pub(crate) fn register_branch(
+    /// Counts one restore of `window` on `physical_node_id` in which branches continued from
+    /// running copies.
+    pub(crate) fn record_window_state_recovery(
+        &self,
+        domain: &DomainName,
+        window: &ModelName,
+        physical_node_id: Option<&ClusterNodeName>,
+    ) {
+        self.series
+            .prometheus
+            .window_state_recoveries_total
+            .with_label_values(&[
+                domain.as_str(),
+                window.as_str(),
+                physical_node_label(physical_node_id),
+            ])
+            .inc();
+    }
+
+    pub(crate) fn register_parametrizer(
         &self,
         domain: &DomainName,
         parametrizer: &ParametrizerName,
@@ -4368,8 +4430,8 @@ impl RuntimeMetrics {
         }
     }
 
-    /// Records the partition epoch `branch` executes in on this node.
-    pub(crate) fn set_branch_partition_epoch(
+    /// Records the partition epoch `parametrizer` executes in on this node.
+    pub(crate) fn set_parametrizer_partition_epoch(
         &self,
         domain: &DomainName,
         parametrizer: &ParametrizerName,
@@ -4380,7 +4442,7 @@ impl RuntimeMetrics {
             .assured("an epoch advances once per committed partition count change, below 2^63");
         self.series
             .prometheus
-            .branch_partition_epoch
+            .parametrizer_partition_epoch
             .with_label_values(&[
                 domain.as_str(),
                 parametrizer.as_str(),
@@ -4389,8 +4451,8 @@ impl RuntimeMetrics {
             .set(number);
     }
 
-    /// Changes the keys this node's units of `branch` still have to move by `delta`.
-    pub(crate) fn add_branch_partition_keys_pending(
+    /// Changes the keys this node's units of `parametrizer` still have to move by `delta`.
+    pub(crate) fn add_parametrizer_partition_keys_pending(
         &self,
         domain: &DomainName,
         parametrizer: &ParametrizerName,
@@ -4399,7 +4461,7 @@ impl RuntimeMetrics {
     ) {
         self.series
             .prometheus
-            .branch_partition_keys_pending
+            .parametrizer_partition_keys_pending
             .with_label_values(&[
                 domain.as_str(),
                 parametrizer.as_str(),
@@ -4408,8 +4470,8 @@ impl RuntimeMetrics {
             .add(delta);
     }
 
-    /// Counts one key of `branch` a unit on this node claimed.
-    pub(crate) fn observe_branch_partition_key_claimed(
+    /// Counts one key of `parametrizer` a unit on this node claimed.
+    pub(crate) fn observe_parametrizer_partition_key_claimed(
         &self,
         domain: &DomainName,
         parametrizer: &ParametrizerName,
@@ -4417,7 +4479,7 @@ impl RuntimeMetrics {
     ) {
         self.series
             .prometheus
-            .branch_partition_keys_claimed_total
+            .parametrizer_partition_keys_claimed_total
             .with_label_values(&[
                 domain.as_str(),
                 parametrizer.as_str(),
@@ -4448,7 +4510,7 @@ impl RuntimeMetrics {
             physical_node_id: physical_node_id.cloned(),
             fingerprint,
         };
-        match self.series.branch_instance_references.entry(metric_key) {
+        match self.series.branch_references.entry(metric_key) {
             Entry::Occupied(mut entry) => {
                 let references = entry.get_mut();
                 references.count = references
@@ -4494,23 +4556,22 @@ impl RuntimeMetrics {
             physical_node_id: physical_node_id.cloned(),
             fingerprint,
         };
-        let (removed_key, record_eviction) =
-            match self.series.branch_instance_references.entry(metric_key) {
-                Entry::Occupied(mut entry) if entry.get().count > 1 => {
-                    let references = entry.get_mut();
-                    references.count -= 1;
-                    let record_eviction = references.eviction_reason.is_none();
-                    if record_eviction {
-                        references.eviction_reason = Some(reason);
-                    }
-                    (false, record_eviction)
+        let (removed_key, record_eviction) = match self.series.branch_references.entry(metric_key) {
+            Entry::Occupied(mut entry) if entry.get().count > 1 => {
+                let references = entry.get_mut();
+                references.count -= 1;
+                let record_eviction = references.eviction_reason.is_none();
+                if record_eviction {
+                    references.eviction_reason = Some(reason);
                 }
-                Entry::Occupied(entry) => {
-                    let references = entry.remove();
-                    (true, references.eviction_reason.is_none())
-                }
-                Entry::Vacant(_) => return,
-            };
+                (false, record_eviction)
+            }
+            Entry::Occupied(entry) => {
+                let references = entry.remove();
+                (true, references.eviction_reason.is_none())
+            }
+            Entry::Vacant(_) => return,
+        };
         if removed_key {
             self.series
                 .prometheus
@@ -4554,7 +4615,7 @@ impl RuntimeMetrics {
             physical_node_id: physical_node_id.cloned(),
             fingerprint,
         };
-        let removed_key = match self.series.branch_instance_references.entry(metric_key) {
+        let removed_key = match self.series.branch_references.entry(metric_key) {
             Entry::Occupied(mut entry) if entry.get().count > 1 => {
                 entry.get_mut().count -= 1;
                 false
@@ -5027,6 +5088,28 @@ impl RuntimeMetrics {
                 && key.relay != "-"
                 && entry.value().was_observed()
         })
+    }
+
+    /// Recovers stored series while keeping the recorders resolved by the current execution.
+    pub(crate) fn restore_missing_global_series(&self, snapshot: RuntimeMetricsSnapshot) {
+        for counter in snapshot.counters {
+            let Ok(key) = MetricKey::try_from(counter.key.clone()) else {
+                continue;
+            };
+            let series = Arc::new(CounterSeries::from_snapshot(&counter));
+            if let Entry::Vacant(entry) = self.series.counters.entry(key) {
+                entry.insert(series);
+            }
+        }
+        for histogram in snapshot.histograms {
+            let Ok(key) = MetricKey::try_from(histogram.key.clone()) else {
+                continue;
+            };
+            let series = Arc::new(HistogramSeries::from_snapshot(&histogram));
+            if let Entry::Vacant(entry) = self.series.histograms.entry(key) {
+                entry.insert(series);
+            }
+        }
     }
 
     pub fn apply_global_snapshot(&self, snapshot: RuntimeMetricsSnapshot) {
@@ -5700,6 +5783,12 @@ fn instant_from_series_elapsed(series_started_at: Instant, elapsed_seconds: f64)
     series_started_at
         .checked_add(std::time::Duration::from_secs_f64(elapsed_seconds))
         .unwrap_or(series_started_at)
+}
+
+/// The wall clock as Unix seconds, or `None` when it cannot be expressed as Unix nanoseconds.
+fn current_wall_unix_seconds() -> Option<f64> {
+    let nanos: f64 = current_wall_unix_nanos()?.approx_into();
+    Some(nanos / 1_000_000_000.0)
 }
 
 /// The wall clock as Unix nanoseconds, or `None` when it cannot be expressed as one.
@@ -7490,7 +7579,7 @@ mod tests {
             })
         };
 
-        metrics.register_branch(
+        metrics.register_parametrizer(
             &domain,
             &parametrizer,
             Some(&ClusterNodeName::parse("node-1").expect("valid name")),

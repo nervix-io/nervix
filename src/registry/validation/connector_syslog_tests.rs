@@ -2,9 +2,9 @@
 //!
 //! Layer: test harness.
 //!
-//! - **Owns.** Assertions that a listener accepts a client whose keys its side reads, refuses a key
-//!   only collectors read and a host name in its bind address, naming the key and the side, and
-//!   leaves a templated address to the check it runs once the client is rendered.
+//! - **Owns.** Assertions that a listener requires a SYSLOG client, accepts keys its side reads,
+//!   refuses a key only collectors read and a host name in its bind address, naming the key and
+//!   the side, and leaves a templated address to the check it runs once the client is rendered.
 //! - **Depends on.** The connector validation, the registry and its test fixtures.
 //! - **Must not know.** How a listener binds or reads its socket.
 
@@ -15,30 +15,37 @@
 
 use std::fs;
 
-use nervix_models::{
-    ClientConfigSchemaError, GeneralErrorPolicy, IngestorEntity, SyslogListenerIngestor,
-};
+use nervix_models::{ClientConfigSchemaError, IngestorEntity, SyslogListenerIngestor};
 
 use super::*;
 use crate::registry::{
     storage::Registry,
     test_fixtures::{
-        codec, named, relay, schema, temp_db_path, unparametrized_transforming_outputs, wire_schema,
+        client_model, codec, named, relay, schema, temp_db_path,
+        unparametrized_transforming_outputs, wire_schema,
     },
 };
 
 fn syslog_client(name: &str, config: &[(&str, &str)]) -> Model {
+    let mut settings = nervix_models::ClientConfig::default();
+    let schema = nervix_models::CreateClientSyslog::<u64>::DECLARATION.config;
+    for (key, value) in config {
+        let block = schema
+            .key(key)
+            .map(|declared| declared.block)
+            .unwrap_or_default();
+        settings
+            .block_mut(block)
+            .push(nervix_models::ClientConfigEntry {
+                key: (*key).to_string(),
+                value: (*value).to_string(),
+            });
+    }
     Model::ClientSyslog(nervix_models::CreateClientSyslog {
         labels: Default::default(),
         name: named(name),
         mount: None,
-        config: config
-            .iter()
-            .map(|(key, value)| nervix_models::ClientConfigEntry {
-                key: (*key).to_string(),
-                value: (*value).to_string(),
-            })
-            .collect(),
+        config: settings,
     })
 }
 
@@ -57,7 +64,7 @@ fn syslog_listener(name: &str, client: &str) -> Model {
             codec: named("event_codec"),
         }),
         timestamp_source: None,
-        general_error_policy: GeneralErrorPolicy::Log,
+        error_arms: nervix_models::ErrorArms::NONE,
         filter_where: None,
     })
 }
@@ -83,48 +90,69 @@ fn apply_syslog_listener(config: &[(&str, &str)]) -> Result<(), Report<RegistryE
 }
 
 #[test]
+fn a_syslog_ingestor_rejects_a_client_of_another_connector() {
+    let path = temp_db_path();
+    let registry = Registry::open(&path).expect("registry should open");
+    let domain = DomainName::parse("default").expect("valid domain");
+
+    let error = registry
+        .apply_batch(
+            &domain,
+            vec![
+                schema("event_schema"),
+                wire_schema("event_wire"),
+                codec("event_codec", "event_schema"),
+                client_model("collector"),
+                relay("notifications", "event_schema"),
+                syslog_listener("syslog_ing", "collector"),
+            ],
+        )
+        .expect_err("a SYSLOG LISTENER ingestor must reject a KAFKA client");
+
+    assert_eq!(
+        error.current_context(),
+        &RegistryError::IngestorClientConnectorMismatch {
+            domain: domain.clone(),
+            ingestor: named("syslog_ing"),
+            kind: nervix_models::IngestorEntityKind::Syslog(
+                nervix_models::SyslogIngestorEntity::Listener
+            ),
+            client: named("collector"),
+            required: nervix_models::ConnectorKind::Syslog,
+            found: nervix_models::ConnectorKind::Kafka,
+        }
+    );
+    assert_eq!(
+        error.current_context().to_string(),
+        "SYSLOG LISTENER ingestor 'syslog_ing' in domain 'default' requires a SYSLOG client, but \
+         client 'collector' is a KAFKA client"
+    );
+
+    let _ = fs::remove_dir_all(path);
+}
+
+#[test]
 fn a_syslog_listener_accepts_the_keys_its_side_reads() {
     apply_syslog_listener(&[
         ("protocol", "tcp"),
         ("addr", "127.0.0.1:5514"),
         ("framing", "non-transparent"),
         ("max_message_size", "4096"),
+        ("max_connections", "16"),
         ("idle_timeout_ms", "1000"),
     ])
     .expect("a listener reads every key of this client");
 }
 
 #[test]
-fn a_syslog_listener_refuses_a_key_only_collectors_read_naming_the_key_and_side() {
-    let error = apply_syslog_listener(&[
+fn a_syslog_listener_can_bind_to_a_client_with_collector_settings() {
+    apply_syslog_listener(&[
         ("protocol", "tcp"),
         ("addr", "127.0.0.1:5514"),
+        ("max_connections", "16"),
         ("timeout_ms", "1000"),
     ])
-    .expect_err("a listener writes nothing for timeout_ms to bound");
-    assert_eq!(
-        error.current_context(),
-        &RegistryError::IngestorClientConfig {
-            domain: DomainName::parse("default").expect("valid domain"),
-            ingestor: named("syslog_ing"),
-            kind: nervix_models::IngestorEntityKind::Syslog(
-                nervix_models::SyslogIngestorEntity::Listener
-            ),
-            client: named("syslog_main"),
-        }
-    );
-    assert_eq!(
-        error.downcast_ref::<ClientConfigSchemaError>(),
-        Some(&ClientConfigSchemaError::ReadByOtherSide {
-            key: "timeout_ms",
-            readers: nervix_models::ClientConfigReaders::Emitters,
-        })
-    );
-    assert_eq!(
-        format!("{error:#}"),
-        "SYSLOG LISTENER ingestor 'syslog_ing' in domain 'default' cannot use client \
-         'syslog_main': client config key 'timeout_ms' is read only by emitters"
-    );
+    .expect("a listener reads CONFIG and INGESTOR, so EMITTER settings do not affect it");
 }
 
 #[test]

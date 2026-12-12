@@ -27,7 +27,7 @@ Feature: A START that waits for a node keeps its domain running
       CREATE JAQ JSON CODEC ingest_codec TO SCHEMA event
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
       CREATE SCHEMA tenant_key ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 1h;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 1h MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY outgoing SCHEMA event PARAMETRIZED BY by_tenant;
       CREATE KAFKA CLIENT kafka_main CONFIG { 'bootstrap.servers' = '{{kafka_addr}}' };
       CREATE KAFKA TOPIC INGESTOR acked
@@ -36,21 +36,21 @@ Feature: A START that waits for a node keeps its domain running
           MODE ACK SEQUENTIAL ACK TIMEOUT 5m RETRY POLICY BACKOFF 100ms MAX 1s
         ON QUIESCE SUSPEND DECODE USING ingest_codec
         TO outgoing INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE KAFKA TOPIC INGESTOR unacked
         FROM kafka_main TOPIC 'start_ready_unacked_{{test_id}}'
           OFFSET BY CONSUMER GROUP 'start_ready_unacked_group_{{test_id}}' START AT EARLIEST
           MODE NO ACK
         ON QUIESCE SUSPEND DECODE USING ingest_codec
         TO outgoing INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE KAFKA TOPIC EMITTER published FROM outgoing
         ATTACHED
         TO kafka_main TOPIC 'start_ready_out_{{test_id}}'
           MODE ACK PARALLEL MAX 16 ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
           ENCODE USING event_codec
         INHERIT ALL
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       """
     And runtime readiness for domain "{{domain}}" on node "<held_node>" is paused
     And these Plexus commands begin executing in the background

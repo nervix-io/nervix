@@ -48,7 +48,7 @@ use crate::registry::ExecutionNode;
 mod shuttle_tests;
 
 /// The partition transition one unit of a branch-keyed processor executes in, as its plan carries
-/// it: present only while keys placed under the branch's previous count may lie outside their
+/// it: present only while keys placed under the parametrizer's previous count may lie outside their
 /// partition.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct UnitPartitionTransition {
@@ -63,7 +63,7 @@ pub(super) struct UnitPartitionTransition {
 }
 
 impl UnitPartitionTransition {
-    /// The transition `unit` of `node` executes in, while its branch is in one.
+    /// The transition `unit` of `node` executes in, while its parametrizer is in one.
     pub(super) fn of(node: &ExecutionNode, unit: Unit) -> Option<Self> {
         let transition = node.partition_transition.as_ref()?;
         Some(Self {
@@ -317,6 +317,13 @@ impl<I> PartitionClaimant<I> {
     /// How many claims this claimant has in flight.
     pub(super) fn claiming(&self) -> usize {
         self.claiming.len()
+    }
+
+    /// How many keys have input parked here, waiting for the key to be found or claimed. It changes
+    /// when a key's first input parks and when its input is released, never for a further input of
+    /// a key that already waits.
+    pub(super) fn waiting(&self) -> usize {
+        self.parked.len()
     }
 
     /// Whether the claimant parks input for `key`, so a further input for it must wait behind it.
@@ -934,6 +941,31 @@ mod tests {
     }
 
     #[test]
+    fn a_claimant_counts_the_keys_whose_input_waits_and_not_their_inputs() {
+        let mut claimant = PartitionClaimant::new(8);
+        let beta = tenant("beta");
+        let xi = tenant("xi");
+        assert_eq!(claimant.waiting(), 0);
+        claimant.admit(beta.clone(), 1);
+        claimant.admit(beta.clone(), 2);
+        assert_eq!(
+            claimant.waiting(),
+            1,
+            "a further input of a waiting key adds no key"
+        );
+        claimant.admit(xi.clone(), 3);
+        assert_eq!(claimant.waiting(), 2);
+        // The catalog names beta's holder: beta's input keeps waiting for its claim, while xi,
+        // which no peer holds, begins with its input and waits no longer.
+        claimant.catalog_read(BTreeMap::from([(beta.fingerprint(), Unit::partition(1))]));
+        assert_eq!(claimant.waiting(), 1);
+        assert_eq!(claimant.claiming(), 1);
+        claimant.claim_settled(&beta);
+        assert_eq!(claimant.waiting(), 0);
+        assert_eq!(claimant.claiming(), 0);
+    }
+
+    #[test]
     fn a_key_a_peer_holds_is_claimed_once_and_its_input_runs_after_the_claim_in_arrival_order() {
         let mut claimant = PartitionClaimant::new(8);
         let beta = tenant("beta");
@@ -1080,7 +1112,7 @@ mod tests {
         };
         let shrinking = |unit| UnitPartitionTransition {
             parametrizer: ParametrizerName::parse("by_tenant")
-                .assured("the test branch name is valid"),
+                .assured("the test parametrizer name is valid"),
             epoch: PartitionEpochNumber::FIRST.next(),
             current: RelayPartitioning::of_partitions(partitions(4)),
             previous: RelayPartitioning::of_partitions(partitions(8)),
@@ -1099,7 +1131,7 @@ mod tests {
         };
         let transition = UnitPartitionTransition {
             parametrizer: ParametrizerName::parse("by_tenant")
-                .assured("the test branch name is valid"),
+                .assured("the test parametrizer name is valid"),
             epoch: PartitionEpochNumber::FIRST.next(),
             current: RelayPartitioning::of_partitions(partitions(8)),
             previous: RelayPartitioning::of_partitions(partitions(4)),

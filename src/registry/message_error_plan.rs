@@ -1,7 +1,7 @@
 //! Error arm decisions for one installed domain revision.
 //!
 //! Layer: decisions.
-//! - **Owns.** The arms of every route and emitter in the order an error is offered to them, the
+//! - **Owns.** The arms of every route and node in the order an error is offered to them, the
 //!   scopes their programs read, the destination, branch and flush contracts of what they send, and
 //!   the lowering of their `WHERE` conditions and ordered `SET` assignments from validated
 //!   scheduled Models.
@@ -17,8 +17,9 @@ use error_stack::{Report, ResultExt as _};
 use meticulous::OptionExt as _;
 use nervix_models::{
     Assignment, CodecName, DomainName, ErrorArm, ErrorArmAction, ErrorArmPosition, ErrorArms,
-    ErrorClassSelector, Expression, FlushPolicy, IngestorInput, Model, NodeRef, ProcessorOutputs,
-    RelayName, ResolvedParametrization, RouteConstruction, ScheduledNodes, SchemaName,
+    ErrorClassSelector, Expression, FieldScope, FlushPolicy, IngestorInput,
+    IngestorMetadataDeclaration, Model, NodeRef, ProcessorOutputs, RelayName,
+    ResolvedParametrization, RouteConstruction, ScheduledNodes, SchemaName, message_error_scope,
 };
 use nervix_primitives::sync::Arc;
 use nervix_vm::{
@@ -30,13 +31,16 @@ use thiserror::Error;
 use super::DomainActivationPlan;
 use crate::runtime_schema::CompiledSchema;
 
-/// The list of error arms an error is offered to.
+/// The list of error arms an error is offered to. The two lists of a node are independent: an
+/// error one list does not finish is never offered to the other.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum ErrorArmsSite {
-    /// The arms of one of the node's routes, by its index among those the node declares.
+    /// The arms of one of the node's routes, by its index among those the node declares, which
+    /// handle the errors of its rows inside that route.
     Route(usize),
-    /// The arms an emitter writes, which has no routes.
-    Emitter,
+    /// The arms the node writes for itself, which handle the errors that happen before a row
+    /// reaches a route. An emitter, which has no routes, writes only these.
+    Node,
 }
 
 /// One `SEND TO` an error arm writes: the list the arm stands in, its position there, and where
@@ -59,6 +63,12 @@ pub(crate) struct MessageErrorCompileSchemas {
     pub(crate) partial_output: Option<Arc<CompiledSchema>>,
     pub(crate) current_parametrization: ResolvedParametrization,
     pub(crate) allow_header_reads: bool,
+    /// Whether `left` and `right` are read with every field optional, as a correlator's own arms
+    /// read them: the failed record arrived on one side, and the other side holds nothing.
+    pub(crate) sides_optional: bool,
+    /// The metadata an ingestor's transport declares, which the ingestor's arms read as
+    /// `metadata`, or none where the arms belong to another kind of node.
+    pub(crate) ingest_metadata: Option<IngestorMetadataDeclaration>,
 }
 
 impl Default for MessageErrorCompileSchemas {
@@ -70,6 +80,8 @@ impl Default for MessageErrorCompileSchemas {
             partial_output: None,
             current_parametrization: ResolvedParametrization::unparametrized(),
             allow_header_reads: false,
+            sides_optional: false,
+            ingest_metadata: None,
         }
     }
 }
@@ -100,15 +112,22 @@ pub(crate) struct ErrorArmSpec {
     pub(crate) actions: Vec<ErrorArmActionSpec>,
     /// Whether the row counts as failed after the arm ran.
     pub(crate) rethrows: bool,
+    /// Whether the arm's condition or a record it sends reads `input`. An arm that reads none
+    /// compiles without the scope, so it also handles an error that arrives without a row, such as
+    /// a payload refused before it became rows.
+    pub(crate) reads_input: bool,
 }
 
-/// The arms of one route or emitter, in the order an error is offered to them.
+/// The arms of one route or node, in the order an error is offered to them.
 #[derive(Debug, Clone)]
 pub(crate) struct ErrorArmsSpec {
     pub(crate) node: NodeRef,
     pub(crate) site: ErrorArmsSite,
     /// The scopes every program of the list reads.
     pub(crate) scopes: MessageErrorCompileSchemas,
+    /// Whether an arm of the list reads `error.payload`, so the bytes of a payload that failed
+    /// before it became rows are kept until the list has handled its error.
+    pub(crate) reads_payload: bool,
     pub(crate) arms: Vec<ErrorArmSpec>,
 }
 
@@ -242,7 +261,7 @@ impl MessageErrorPlanContext<'_> {
         Ok(self.relay(node, relay)?.schema.clone())
     }
 
-    fn branch_from(
+    fn parametrization_from(
         &self,
         node: &NodeRef,
         relay: Option<&RelayName>,
@@ -324,11 +343,16 @@ impl MessageErrorPlanContext<'_> {
                 ErrorArmAction::Drop => ErrorArmActionSpec::Drop,
             });
         }
+        let mut reads_input = false;
+        arm.visit_fields(&mut |reference| {
+            reads_input |= reference.scope == FieldScope::Input;
+        });
         Ok(ErrorArmSpec {
             class: arm.class,
             condition,
             actions,
             rethrows: arm.body.rethrows(),
+            reads_input,
         })
     }
 
@@ -349,6 +373,7 @@ impl MessageErrorPlanContext<'_> {
             node: list.node.clone(),
             site: list.site,
             scopes,
+            reads_payload: arms.reads_error_field(message_error_scope::PAYLOAD),
             arms: planned,
         });
         Ok(())
@@ -374,6 +399,27 @@ impl MessageErrorPlanContext<'_> {
             )?;
         }
         Ok(())
+    }
+}
+
+impl MessageErrorPlanContext<'_> {
+    /// Plans the arms `node` writes for itself, which read `schemas` and send what they send at
+    /// once: a node's own list belongs to no route and so to no route's flush.
+    fn add_node_arms(
+        &mut self,
+        node: &NodeRef,
+        arms: &ErrorArms,
+        schemas: MessageErrorCompileSchemas,
+    ) -> Result<(), Report<MessageErrorPlanError>> {
+        self.add_arms(
+            PlannedArms {
+                node,
+                site: ErrorArmsSite::Node,
+                flush_policy: None,
+            },
+            arms,
+            schemas,
+        )
     }
 }
 
@@ -408,70 +454,88 @@ impl ErrorArmsSpecs {
                 Model::Ingestor(model) => {
                     schemas.input = Some(context.ingestor_input_schema(node, &model.input)?);
                     schemas.allow_header_reads = model.input.reads_headers();
+                    schemas.ingest_metadata =
+                        Some(model.input.entity_kind().capabilities().metadata);
+                    context.add_node_arms(node, &model.error_arms, schemas.clone())?;
                     context.add_outputs(node, &model.output_routes, schemas)?;
                 }
                 Model::Reingestor(model) => {
                     schemas.input = Some(context.input(node, model.from.first(), "input")?);
                     schemas.current_parametrization =
-                        context.branch_from(node, model.from.first())?;
+                        context.parametrization_from(node, model.from.first())?;
+                    context.add_node_arms(node, &model.error_arms, schemas.clone())?;
                     context.add_outputs(node, &model.output_routes, schemas)?;
                 }
                 Model::Junction(model) => {
                     schemas.input = Some(context.input(node, model.from.first(), "input")?);
                     schemas.current_parametrization =
-                        context.branch_from(node, model.from.first())?;
+                        context.parametrization_from(node, model.from.first())?;
+                    context.add_node_arms(node, &model.error_arms, schemas.clone())?;
                     context.add_outputs(node, &model.output_routes, schemas)?;
                 }
                 Model::Deduplicator(model) => {
                     schemas.input = Some(context.input(node, model.from.first(), "input")?);
                     schemas.current_parametrization =
-                        context.branch_from(node, model.from.first())?;
+                        context.parametrization_from(node, model.from.first())?;
+                    context.add_node_arms(node, &model.error_arms, schemas.clone())?;
                     context.add_outputs(node, &model.output_routes, schemas)?;
                 }
                 Model::Reorderer(model) => {
                     schemas.input = Some(context.input(node, model.from.first(), "input")?);
                     schemas.current_parametrization =
-                        context.branch_from(node, model.from.first())?;
+                        context.parametrization_from(node, model.from.first())?;
+                    context.add_node_arms(node, &model.error_arms, schemas.clone())?;
                     context.add_outputs(node, &model.output_routes, schemas)?;
                 }
                 Model::WindowProcessor(model) => {
                     schemas.current_parametrization =
-                        context.branch_from(node, model.from.first())?;
+                        context.parametrization_from(node, model.from.first())?;
+                    // A window's result is built from the rows it holds, so its routes read no
+                    // input; a row the window refused before admitting it is its own arms' input.
+                    let mut node_schemas = schemas.clone();
+                    node_schemas.input = Some(context.input(node, model.from.first(), "input")?);
+                    context.add_node_arms(node, &model.error_arms, node_schemas)?;
                     context.add_outputs(node, &model.output_routes, schemas)?;
                 }
                 Model::Generator(model) => {
                     schemas.current_parametrization =
-                        context.branch_from(node, Some(&model.materialized_relay))?;
+                        context.parametrization_from(node, Some(&model.materialized_relay))?;
                     context.add_outputs(node, &model.output_routes, schemas)?;
                 }
                 Model::Inferencer(model) => {
                     schemas.input = Some(context.input(node, model.from.first(), "input")?);
                     schemas.current_parametrization =
-                        context.branch_from(node, model.from.first())?;
+                        context.parametrization_from(node, model.from.first())?;
+                    context.add_node_arms(node, &model.error_arms, schemas.clone())?;
                     context.add_outputs(node, &model.output_routes, schemas)?;
                 }
                 Model::WasmProcessor(model) => {
                     schemas.input = Some(context.input(node, model.from.first(), "input")?);
                     schemas.current_parametrization =
-                        context.branch_from(node, model.from.first())?;
+                        context.parametrization_from(node, model.from.first())?;
+                    context.add_node_arms(node, &model.error_arms, schemas.clone())?;
                     context.add_outputs(node, &model.output_routes, schemas)?;
                 }
                 Model::Correlator(model) => {
                     schemas.left = Some(context.input(node, model.left.first(), "left")?);
                     schemas.right = Some(context.input(node, model.right.first(), "right")?);
                     schemas.current_parametrization =
-                        context.branch_from(node, model.left.first())?;
+                        context.parametrization_from(node, model.left.first())?;
+                    // A record fails before it is paired, on the one side it arrived on.
+                    let mut node_schemas = schemas.clone();
+                    node_schemas.sides_optional = true;
+                    context.add_node_arms(node, &model.error_arms, node_schemas)?;
                     context.add_outputs(node, &model.output_routes, schemas)?;
                 }
                 Model::Emitter(model) => {
                     schemas.input = Some(context.input(node, model.from.first(), "input")?);
                     schemas.current_parametrization =
-                        context.branch_from(node, model.from.first())?;
+                        context.parametrization_from(node, model.from.first())?;
                     schemas.partial_output = context.emitter_partial_output_schema(node, model)?;
                     context.add_arms(
                         PlannedArms {
                             node,
-                            site: ErrorArmsSite::Emitter,
+                            site: ErrorArmsSite::Node,
                             flush_policy: Some(&model.flush_policy),
                         },
                         &model.error_arms,
@@ -594,7 +658,7 @@ mod tests {
             with_error_arms(parsed_model(
                 "CREATE CLIENT CONSUMER EMITTER app_output FROM events TO SCHEMA payload MODE ACK \
                  SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s INHERIT ALL BATCH \
-                 MAX MESSAGES 16 MAX SIZE 1MiB FLUSH IMMEDIATE ON GENERAL ERROR LOG;",
+                 MAX MESSAGES 16 MAX SIZE 1MiB FLUSH IMMEDIATE;",
             )),
             with_error_arms(parsed_model(
                 "CREATE REORDERER order_events FROM events BY input.value MAX TIME 10s \
@@ -628,6 +692,42 @@ mod tests {
             panic!("the second arm drops and then sends");
         };
         route
+    }
+
+    /// A list binds the scopes its node reads, and each arm records whether it reads `input`, so
+    /// an arm that reads none compiles without the scope and handles an error that has no row.
+    #[test]
+    fn each_arm_records_whether_it_reads_input() {
+        let domain = named("sales");
+        let mut handling = junction("join", &["events"], "out");
+        let Model::Junction(node) = &mut handling else {
+            panic!("the fixture builds a junction");
+        };
+        node.error_arms = error_arms(
+            "ON EVALUATION ERROR SEND TO errors SET value = input.value ON ANY ERROR LOG",
+        );
+        let models = vec![
+            schema("payload"),
+            relay("events", "payload"),
+            relay("out", "payload"),
+            relay("errors", "payload"),
+            handling,
+        ];
+        let nodes = unplaced_schedule(models).schedule.nodes;
+        let activation = DomainActivationPlan::from_scheduled_nodes(&domain, &nodes)
+            .expect("the fixture surfaces resolve");
+        let plans = ErrorArmsSpecs::from_scheduled_nodes(&domain, &nodes, &activation)
+            .expect("the junction's own arms should be planned");
+        let [list] = plans.lists.as_slice() else {
+            panic!("the junction writes one list, its own");
+        };
+        assert_eq!(list.site, ErrorArmsSite::Node);
+        assert!(list.scopes.input.is_some());
+        let [reads, logs] = list.arms.as_slice() else {
+            panic!("both arms should be planned");
+        };
+        assert!(reads.reads_input);
+        assert!(!logs.reads_input);
     }
 
     #[test]
@@ -679,7 +779,7 @@ mod tests {
                 }
                 ModelKind::Emitter => {
                     assert!(list.scopes.input.is_some());
-                    assert_eq!(list.site, ErrorArmsSite::Emitter);
+                    assert_eq!(list.site, ErrorArmsSite::Node);
                 }
                 ModelKind::WindowProcessor | ModelKind::Generator => {
                     assert!(list.scopes.input.is_none());

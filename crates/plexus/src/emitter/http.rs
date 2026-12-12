@@ -15,24 +15,28 @@ use super::*;
 pub(super) fn mode<'src>()
 -> impl Parser<'src, &'src [Token], HttpRequestPublishingMode, extra::Err<ParseError<'src>>> + Clone
 {
-    request_mode!(HttpRequestPublishingMode)
+    request_mode!(HttpRequestPublishingMode, HttpRequestEmitter)
 }
 
 fn definition<'src>()
 -> impl Parser<'src, &'src [Token], HttpRequestEmitter, extra::Err<ParseError<'src>>> + Clone {
     client_ref()
         .then_ignore(kw(Identifier::Method))
-        .then(embedded_expression("string_expression"))
+        .then(string_lit())
         .then_ignore(kw(Identifier::Path))
-        .then(embedded_expression("string_expression"))
+        .then(string_lit())
+        .then(request_headers().or_not())
         .then_ignore(kw(Identifier::Mode))
         .then(mode())
-        .map(|(((client, method), path), mode)| HttpRequestEmitter {
-            client,
-            method,
-            path,
-            mode,
-        })
+        .map(
+            |((((client, method), path), headers), mode)| HttpRequestEmitter {
+                client,
+                method,
+                path,
+                headers: headers.unwrap_or_default(),
+                mode,
+            },
+        )
         .boxed()
 }
 pub(super) fn request_body<'src>(
@@ -60,21 +64,24 @@ pub(super) fn request_body<'src>(
     choice((encoded, absent)).boxed()
 }
 
-/// `SET METHOD <expression>`, `SET PATH <expression>` or `SET MODE <mode>`: one part of an
-/// `HTTP REQUEST` body.
+/// `SET METHOD '<method>'`, `SET PATH '<path>'`, `SET HEADERS { … }`, `DROP HEADERS` or
+/// `SET MODE <mode>`: one part of an `HTTP REQUEST` body.
 pub(super) fn change<'src>()
 -> impl Parser<'src, &'src [Token], HttpRequestEmitterChange, extra::Err<ParseError<'src>>> + Clone
 {
     let method = kw(Identifier::Method)
-        .ignore_then(embedded_expression("string_expression"))
+        .ignore_then(string_lit())
         .map(HttpRequestEmitterChange::Method);
     let path = kw(Identifier::Path)
-        .ignore_then(embedded_expression("string_expression"))
+        .ignore_then(string_lit())
         .map(HttpRequestEmitterChange::Path);
+    let headers = request_headers().map(HttpRequestEmitterChange::Headers);
     let publishing = kw(Identifier::Mode)
         .ignore_then(mode())
         .map(HttpRequestEmitterChange::Mode);
-    kw(Identifier::Set)
-        .ignore_then(choice((method, path, publishing)))
-        .boxed()
+    let set = kw(Identifier::Set).ignore_then(choice((method, path, headers, publishing)));
+    let drop = kw(Identifier::Drop)
+        .ignore_then(kw(Identifier::Headers))
+        .to(HttpRequestEmitterChange::DropHeaders);
+    choice((set, drop)).boxed()
 }

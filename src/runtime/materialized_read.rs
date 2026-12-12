@@ -71,6 +71,7 @@ impl Iterator for MaterializedGenerationRead {
                 let record = snapshot.records.get(*next)?;
                 *next += 1;
                 Some(MaterializedGenerationRecord {
+                    _identity: None,
                     branch: record.branch.clone(),
                     row: record.row.clone(),
                 })
@@ -448,6 +449,7 @@ impl Runtime {
                 .find(|record| record.branch == *branch_key)
             {
                 return Ok(Some(MaterializedGenerationRecord {
+                    _identity: None,
                     branch: record.branch,
                     row: record.row,
                 }));
@@ -753,10 +755,10 @@ impl Runtime {
         if found.is_some() {
             return Ok(found);
         }
-        // While the relay's branch moves keys placed under its previous partition count, a key's
-        // row may still lie in the unit that count placed it in, until the key's own unit claims
-        // it. That row is the value the key had before the claim's first write, so reading it
-        // after the key's unit missed orders this read before that write; reading the key's unit
+        // While the relay's parametrizer moves keys placed under its previous partition count, a
+        // key's row may still lie in the unit that count placed it in, until the key's own unit
+        // claims it. That row is the value the key had before the claim's first write, so reading
+        // it after the key's unit missed orders this read before that write; reading the key's unit
         // again after the holder missed sees a row the claim installed in between.
         let Some(previous) = routing.relay_previous_partitioning(relay) else {
             return Ok(None);
@@ -1068,6 +1070,7 @@ impl Runtime {
             .into_iter()
             .find(|record| record.branch == *branch_key)
             .map(|record| MaterializedGenerationRecord {
+                _identity: None,
                 branch: record.branch,
                 row: record.row,
             }))
@@ -1529,6 +1532,7 @@ mod tests {
                 .expect("persistent runtime opens");
         let rows = (0..80)
             .map(|index| MaterializedGenerationRecord {
+                _identity: None,
                 branch: string_branch_key("tenant", &format!("tenant-{index:02}")),
                 row: test_runtime_row([(
                     "payload".to_string(),
@@ -1538,11 +1542,29 @@ mod tests {
             .collect::<Vec<_>>();
         let schema = rows[0].row.arrow_schema();
         let generation = MaterializedGeneration::new(80, 0, 80, schema.clone(), rows);
+        // Sealing a full section takes several times the section in bulk memory, which a node
+        // whose bulk class is this read's default does not have: the container is sealed by a
+        // node of a larger class, and read back here.
+        let sealing = nervix_execution::Executor::new(nervix_execution::ExecutionConfig {
+            budgets: nervix_execution::MemoryBudgets {
+                bulk: ubyte::ByteUnit::Mebibyte(128),
+                ..nervix_execution::MemoryBudgets::default()
+            },
+            ..nervix_execution::ExecutionConfig::default()
+        })
+        .assured("a larger bulk class is a valid configuration");
         let sealed = generation
-            .seal(runtime.executor(), &runtime.inner.snapshot_staging)
+            .seal(&sealing, &runtime.inner.snapshot_staging)
             .await
             .assured("bounded groups seal");
-        assert!(sealed.descriptor.length > 32 * 1024 * 1024);
+        let bulk = runtime
+            .executor()
+            .memory(nervix_execution::MemoryClass::Bulk)
+            .capacity_bytes;
+        assert!(
+            sealed.descriptor.length > bulk,
+            "the container is larger than the reading node's bulk class"
+        );
         let placement = RuntimeStatePlacement {
             domain: domain("default"),
             state: RuntimeState::MaterializedRelay {

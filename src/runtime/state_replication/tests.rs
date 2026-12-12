@@ -188,6 +188,17 @@ impl EmptyRelayHandoffFixture {
     }
 }
 
+/// `prepared`, written to `store` as the held copy of `placement` a stored preparation references.
+fn held(
+    store: &RuntimeStateStore,
+    placement: &RuntimeStatePlacement,
+    prepared: &PersistedRuntimeStateEntry,
+) -> HeldCopy {
+    store
+        .held_copy_of(placement, prepared)
+        .expect("the prepared copy should be written")
+}
+
 #[nervix_primitives::test]
 async fn restarted_destination_reclaims_an_uncommitted_handoff_preparation() {
     let dir = tempdir().expect("temporary runtime state directory should open");
@@ -598,8 +609,12 @@ async fn stopped_wasm_ownership_recovery_preserves_the_complete_checkpoint_inven
             .iter()
             .find(|(retained, _)| retained == &placement)
             .expect("every state component should be retained");
-        assert_eq!(retained.lsm, checkpoint.lsm);
-        assert_eq!(retained.payload, checkpoint.payload);
+        assert_eq!(retained.lsm(), checkpoint.lsm);
+        assert_eq!(
+            retained.metadata().digest,
+            *blake3::hash(&checkpoint.payload).as_bytes(),
+            "the retained copy holds the checkpoint's exact bytes"
+        );
     }
     assert!(matches!(
         runtime
@@ -705,7 +720,10 @@ async fn forced_recovery_completion_survives_runtime_restart_and_schedule_rebuil
             .as_ref()
             .expect("runtime should own a state store");
         store
-            .persist_forced_recovery_preparation(&recovery, &[(placement.clone(), prepared)])
+            .persist_forced_recovery_preparation(
+                &recovery,
+                &[(placement.clone(), held(store, &placement, &prepared))],
+            )
             .expect("forced recovery preparation should persist");
         runtime
             .rebuild_domain_from_schedule(
@@ -1072,7 +1090,10 @@ fn forced_recovery_replay_preserves_source_offsets_and_branch_processor_state() 
         store
             .persist_forced_recovery_preparation(
                 &kafka_recovery,
-                &[(kafka_placement.clone(), kafka_prepared.clone())],
+                &[(
+                    kafka_placement.clone(),
+                    held(&store, &kafka_placement, &kafka_prepared),
+                )],
             )
             .expect("Kafka recovery preparation should persist");
         store
@@ -1081,11 +1102,11 @@ fn forced_recovery_replay_preserves_source_offsets_and_branch_processor_state() 
                 &[
                     (
                         deduplicator_placement.clone(),
-                        deduplicator_prepared.clone(),
+                        held(&store, &deduplicator_placement, &deduplicator_prepared),
                     ),
                     (
                         sibling_branch_placement.clone(),
-                        deduplicator_prepared.clone(),
+                        held(&store, &sibling_branch_placement, &deduplicator_prepared),
                     ),
                 ],
             )
@@ -1147,13 +1168,19 @@ fn forced_recovery_replay_preserves_source_offsets_and_branch_processor_state() 
         store
             .persist_forced_recovery_preparation(
                 &replayed_kafka_recovery,
-                &[(kafka_placement.clone(), kafka_prepared)],
+                &[(
+                    kafka_placement.clone(),
+                    held(&store, &kafka_placement, &kafka_prepared),
+                )],
             )
             .expect("completed Kafka recovery should accept a repeated preparation request");
         store
             .persist_forced_recovery_preparation(
                 &replayed_deduplicator_recovery,
-                &[(deduplicator_placement.clone(), deduplicator_prepared)],
+                &[(
+                    deduplicator_placement.clone(),
+                    held(&store, &deduplicator_placement, &deduplicator_prepared),
+                )],
             )
             .expect("completed branch recovery should accept a repeated preparation request");
         assert!(
@@ -1328,7 +1355,7 @@ async fn deduplicator_snapshot_task_persists_published_keys_on_interval() {
     task.await.expect("snapshot task should stop cleanly");
 }
 
-/// A branch task that is gone, such as one aborted past its shutdown grace, can no longer publish.
+/// A branch task that is gone, such as one an enforced stop ended, can no longer publish.
 /// What it published before is then the newest state anyone can restore, so the snapshot task still
 /// persists it.
 #[nervix_primitives::test]
@@ -1545,159 +1572,6 @@ async fn kafka_offset_snapshot_task_owns_persistence() {
         ReplicatedKafkaOffsetState::read(&restored).next_offset("orders", 3),
         Some(43)
     );
-}
-
-#[nervix_primitives::test]
-async fn window_processor_snapshot_task_persists_published_state_on_interval() {
-    let dir = tempdir().expect("temp dir should open");
-    let db = Database::builder(dir.path())
-        .open()
-        .expect("db should open");
-    let runtime = Runtime::with_persistence(Some(db), Duration::from_millis(10))
-        .expect("runtime should open persisted state");
-    let placement = RuntimeStatePlacement {
-        domain: domain("default"),
-        state: RuntimeState::WindowProcessor {
-            schema: unchanged_schema_fingerprint(),
-        },
-        kind: ModelKind::WindowProcessor,
-        identifier: named("latency_window"),
-        unit: nervix_models::Unit::SINGLE,
-        branch_key: string_branch_key("tenant", "acme"),
-    };
-    let state = runtime
-        .replicated_window_processor_state(placement.clone())
-        .expect("window processor state should initialize");
-    let (shutdown_tx, _) = watch::channel(false);
-    let (snapshot_request_tx, mut snapshot_requests) = mpsc::channel(1);
-    let task = runtime
-        .spawn_published_branch_state_snapshot_task(
-            &shutdown_tx,
-            PublishedBranchState::WindowProcessor(state.clone()),
-            snapshot_request_tx,
-            (),
-        )
-        .expect("persisted runtime should spawn a snapshot task");
-    let live_state = WindowProcessorState::new(
-        &window_plan(
-            "SET count = COUNT(input.latency)",
-            ParseAsType::I64,
-            &[("count", ParseAsType::I64)],
-        ),
-        1,
-    );
-    let snapshot_state = state.clone();
-    let snapshot_branch = placement.branch_key.clone();
-    let snapshot_owner = nervix_primitives::task::spawn(async move {
-        let response = timeout(Duration::from_secs(1), snapshot_requests.recv())
-            .await
-            .expect("snapshot task should ask the branch task to publish")
-            .expect("snapshot request channel should remain open");
-        let published =
-            snapshot_state
-                .replace_state(&live_state)
-                .change_context(ProcessorLiveStateError {
-                    branch: BranchScope::from(&snapshot_branch),
-                });
-        response
-            .send(published)
-            .expect("the snapshot task waits for the publication it asked for");
-    });
-
-    state.generations.mark_live_dirty();
-    let expected_lsm = 1;
-
-    wait_for_persisted_runtime_state_lsm(&runtime, &placement, expected_lsm).await;
-    snapshot_owner
-        .await
-        .expect("snapshot owner should stop cleanly");
-    assert_eq!(state.generations.last_persisted_lsm(), expected_lsm);
-    assert!(!state.generations.is_live_dirty());
-
-    shutdown_tx.send_replace(true);
-    task.await.expect("snapshot task should stop cleanly");
-}
-
-/// The snapshot task, replicas and ownership handoff read the window a branch published for as
-/// long as encoding it takes. The branch keeps publishing meanwhile, and the window they read stays
-/// the generation they loaded.
-#[test]
-fn a_window_state_publication_proceeds_while_a_snapshot_reads_the_previous_one() {
-    let placement = RuntimeStatePlacement {
-        domain: domain("default"),
-        state: RuntimeState::WindowProcessor {
-            schema: unchanged_schema_fingerprint(),
-        },
-        kind: ModelKind::WindowProcessor,
-        identifier: named("latency_window"),
-        unit: nervix_models::Unit::SINGLE,
-        branch_key: string_branch_key("tenant", "acme"),
-    };
-    let state = ReplicatedWindowProcessorState::new(placement, None);
-    let live_state = WindowProcessorState::new(
-        &window_plan(
-            "SET count = COUNT(input.latency)",
-            ParseAsType::I64,
-            &[("count", ParseAsType::I64)],
-        ),
-        1,
-    );
-    state
-        .replace_state(&live_state)
-        .expect("the first window state should publish");
-    let snapshot_read = state.generations.load();
-
-    state
-        .replace_state(&live_state)
-        .expect("a later window state should publish while the first one is read");
-
-    let latest = state.generations.load();
-    assert_eq!(snapshot_read.revision, 1);
-    assert!(snapshot_read.value.is_some());
-    assert_eq!(latest.revision, 2);
-    assert!(
-        !nervix_primitives::sync::StdArc::ptr_eq(&snapshot_read, &latest),
-        "publishing replaced the window a snapshot was reading in place"
-    );
-}
-
-#[nervix_primitives::test]
-async fn a_recreated_window_branch_refuses_the_previous_lifetime_checkpoint() {
-    let placement = RuntimeStatePlacement {
-        domain: domain("default"),
-        state: RuntimeState::WindowProcessor {
-            schema: unchanged_schema_fingerprint(),
-        },
-        kind: ModelKind::WindowProcessor,
-        identifier: named("latency_window"),
-        unit: nervix_models::Unit::SINGLE,
-        branch_key: string_branch_key("tenant", "acme"),
-    };
-    let plan = window_plan(
-        "SET count = COUNT(input.latency)",
-        ParseAsType::I64,
-        &[("count", ParseAsType::I64)],
-    );
-    let input_schema = test_schema(&[("latency", ParseAsType::I64)]);
-    let state = ReplicatedWindowProcessorState::new(placement, None);
-    state
-        .replace_state(&WindowProcessorState::new(&plan, 7))
-        .expect("the first lifetime should publish");
-
-    let resumed = state
-        .restore_state(&plan, &input_schema, 7, &Executor::default())
-        .await
-        .expect("the matching lifetime should restore");
-    assert_eq!(resumed.incarnation, 7);
-    assert!(!state.generations.is_live_dirty());
-
-    let recreated = state
-        .restore_state(&plan, &input_schema, 8, &Executor::default())
-        .await
-        .expect("a new lifetime should start empty");
-    assert_eq!(recreated.incarnation, 8);
-    assert!(recreated.entries.is_empty());
-    assert!(state.generations.is_live_dirty());
 }
 
 #[test]
@@ -2005,7 +1879,12 @@ fn a_metrics_update_after_a_flush_took_its_snapshot_is_persisted_by_the_next_flu
 
 #[nervix_primitives::test]
 async fn state_sync_request_returns_latest_snapshot_only_when_lsm_advances() {
-    let runtime = Runtime::default();
+    let dir = tempdir().expect("temporary runtime state directory should open");
+    let db = Database::builder(dir.path())
+        .open()
+        .expect("database should open");
+    let runtime = Runtime::with_persistence(Some(db), Duration::from_secs(3_600))
+        .expect("runtime with persistence should open");
     let placement = RuntimeStatePlacement {
         domain: domain("default"),
         state: RuntimeState::Deduplicator {
@@ -2024,7 +1903,7 @@ async fn state_sync_request_returns_latest_snapshot_only_when_lsm_advances() {
         .await
         .expect("initial state sync request should succeed")
         .expect("an explicit empty checkpoint should be returned");
-    assert_eq!(initial.lsm, 0);
+    assert_eq!(initial.lsm(), 0);
     let unchanged_initial = runtime
         .capture_state_checkpoint(&placement, Some(0))
         .await
@@ -2052,7 +1931,7 @@ async fn state_sync_request_returns_latest_snapshot_only_when_lsm_advances() {
         .await
         .expect("state sync request should succeed")
         .expect("snapshot should be returned");
-    assert_eq!(first.lsm, lsm);
+    assert_eq!(first.lsm(), lsm);
 
     let none = runtime
         .capture_state_checkpoint(&placement, Some(lsm))
@@ -2124,8 +2003,8 @@ async fn an_owner_reads_storage_only_for_a_placement_it_holds_no_state_for() {
         .capture_state_checkpoint(&held, Some(0))
         .await
         .expect("a held window answers");
-    assert_eq!(
-        answered, None,
+    assert!(
+        answered.is_none(),
         "a placement with state is answered from that state, not from storage"
     );
     let stored = runtime
@@ -2133,12 +2012,12 @@ async fn an_owner_reads_storage_only_for_a_placement_it_holds_no_state_for() {
         .await
         .expect("a stored checkpoint answers")
         .expect("storage holds a newer checkpoint of a placement without state");
-    assert_eq!(stored.lsm, 3);
+    assert_eq!(stored.lsm(), 3);
     let nothing_newer = runtime
         .capture_state_checkpoint(&unheld, Some(3))
         .await
         .expect("a stored checkpoint answers");
-    assert_eq!(nothing_newer, None);
+    assert!(nothing_newer.is_none());
 
     let lifecycle = owned_placement(
         RuntimeState::BranchLru {
@@ -2161,9 +2040,9 @@ async fn an_owner_reads_storage_only_for_a_placement_it_holds_no_state_for() {
         .capture_state_checkpoint(&lifecycle, Some(2))
         .await
         .expect("a held lifecycle answers");
-    assert_eq!(
-        held_lifecycle, None,
-        "a held lifecycle is answered from memory, not from storage"
+    assert!(
+        held_lifecycle.is_none(),
+        "a held lifecycle is answered from its own revision, not from storage"
     );
 }
 
@@ -2246,7 +2125,9 @@ fn an_owner_lists_the_branch_checkpoints_of_the_states_it_owns(#[case] kind: Mod
                 &[("count", ParseAsType::I64)],
             );
             let window = WindowProcessorState::new(&plan, 1);
-            state.replace_state(&window).expect("the window publishes");
+            state
+                .replace_state(&window, WindowCopy::Final, WindowSavePace::Interval)
+                .expect("the window publishes");
             state.generations.load().revision
         }
     };
@@ -2754,6 +2635,7 @@ fn deduplicator_node(identifier: &ModelName, fingerprint: SchemaFingerprint) -> 
             mode: nervix_models::AckMode::Attached,
             filter_where: None,
             materialized_state: Vec::new(),
+            error_arms: nervix_models::ErrorArms::NONE,
         }),
         fingerprint,
     )
@@ -2784,7 +2666,7 @@ fn wasm_processor_node() -> NodeSchedule {
                 max_memory_bytes: nonzero!(67_108_864u64),
                 max_table_elements: 4_096,
             },
-            global_error_policy: nervix_models::GeneralErrorPolicy::Log,
+            error_arms: nervix_models::ErrorArms::NONE,
             rejected_state_policy: Default::default(),
             mode: nervix_models::AckMode::Attached,
             filter_where: None,

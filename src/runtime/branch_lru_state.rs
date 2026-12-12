@@ -1,4 +1,4 @@
-//! The persisted lifecycle checkpoint for concrete processor branches.
+//! The persisted lifecycle checkpoint for processor branches.
 //!
 //! Layer: data plane.
 //! - **Owns.** Encoding and validating branch keys, last activity, and incarnations in the
@@ -481,8 +481,8 @@ mod tests {
             .await
             .assured("the job is admitted");
         let walked = executor
-            .run_cpu(
-                nervix_execution::CpuClass::Bulk,
+            .run(
+                nervix_execution::CpuForm::Behind(nervix_execution::CpuSemaphore::DataPath),
                 reservation,
                 move |_charge, cancellation| {
                     let lifecycle =
@@ -556,8 +556,8 @@ mod tests {
             .await
             .assured("the job is admitted");
         executor
-            .run_cpu(
-                nervix_execution::CpuClass::Bulk,
+            .run(
+                nervix_execution::CpuForm::Behind(nervix_execution::CpuSemaphore::DataPath),
                 reservation,
                 move |_charge, cancellation| {
                     for (payload, expected) in [

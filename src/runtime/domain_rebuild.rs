@@ -51,7 +51,7 @@ pub(super) fn branch_relays_from_plans(
         }
     }
     for node_spec in &specs.processors {
-        if node_spec.branch_ttl.is_some() {
+        if node_spec.branch_policy.is_some() {
             relays.extend(node_spec.spec.relay_ids());
         }
     }
@@ -169,10 +169,11 @@ impl Runtime {
             fanout.subscriptions().withdraw();
         }
 
+        let held = self.executor().held_memory();
         let fanout = if use_branch_collapse {
-            RelayBoundaryFanout::branch_collapse_with_capacity(capacity)
+            RelayBoundaryFanout::branch_collapse(capacity, held)
         } else {
-            RelayBoundaryFanout::direct_with_capacity(capacity)
+            RelayBoundaryFanout::direct(capacity, held)
         };
         fanout.subscriptions().declare(definition);
         self.inner
@@ -297,7 +298,12 @@ impl Runtime {
         let retiring =
             self.retiring_ingestor_inputs(domain, revision.as_deref(), Some(local_node_id));
         Box::pin(self.stop_replaced_ingestor_layouts(domain, revision.as_deref())).await?;
-        Box::pin(self.stop_domain_ingestors(domain, self.domain_route_stop(domain))).await;
+        Box::pin(self.stop_domain_ingestors(
+            domain,
+            self.domain_route_stop(domain),
+            self.graceful_task_stop(),
+        ))
+        .await;
         // What the replaced inputs leave at their brokers is retired here, best-effort: what an
         // MQTT instance owes its session the cluster committed with the change, and the instance
         // that starts next pays it wherever it runs. Nothing here fails the rebuild. The inputs retire at once, because the previous

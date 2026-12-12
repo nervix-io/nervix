@@ -12,6 +12,7 @@
 )]
 
 use leptos::prelude::*;
+use nervix_models::ClientConfigBlock;
 
 use super::{
     ChoiceControl, ChoiceGroup, CreateSignals, RequestSender,
@@ -86,6 +87,16 @@ fn ClientTransportEditor(signals: CreateSignals) -> impl IntoView {
                 </label>
             </div>
         </Show>
+        <Show when=move || signals.client.get().transport.is_some_and(ClientTransport::supports_request_limit) fallback=|| ()>
+            <label class="create-field"><span>"Maximum requests per node · optional"</span>
+                <input class="create-client-max-requests" type="number" min="1" step="1"
+                    prop:value=move || signals.client.get().max_requests disabled=pending
+                    on:input=move |event| {
+                        signals.client.update(|draft| draft.max_requests = event_target_value(&event));
+                        signals.edit();
+                    } />
+            </label>
+        </Show>
     }
     .into_any()
 }
@@ -142,32 +153,62 @@ fn ClientSignalingEditor(
     .into_any()
 }
 
-/// The client's connector CONFIG entries and which of them are secret.
+/// The client's shared and use-specific settings.
 #[component]
 fn ClientConfigEditor(signals: CreateSignals) -> impl IntoView {
     let pending = move || signals.progress.get().is_pending();
     view! {
         <div class="create-client-config">
-            <p>"Connector CONFIG · key/value pairs; external services and objects must already exist"</p>
-            <datalist id="client-config-keys">
-                {move || {
-                    let draft = signals.client.get();
-                    let keys = match draft.transport {
-                        Some(transport) => match transport.connector().client() {
-                            Some(declaration) => declaration.config.keys(),
+            {ClientConfigBlock::ALL.into_iter().map(|block| view! {
+                <datalist id=client_config_keys_list(block)>
+                    {move || {
+                        let draft = signals.client.get();
+                        let keys = match draft.config_schema() {
+                            Some(schema) => schema.keys(),
                             None => &[],
-                        },
-                        None => &[],
-                    };
-                    keys.iter().map(|key| view! { <option value=key.name /> }).collect_view()
-                }}
-            </datalist>
+                        };
+                        keys.iter().filter(|key| key.block == block)
+                            .map(|key| view! { <option value=key.name /> }).collect_view()
+                    }}
+                </datalist>
+            }).collect_view()}
             <For each=move || { (0..signals.client.get().config.len()).collect::<Vec<_>>() }
                 key=|index| *index
                 children=move |index| view! {
                     <div class="create-client-config-entry create-field-row">
+                        <label class="create-field"><span>"Block"</span>
+                            <select class="create-client-config-block" disabled=pending
+                                on:change=move |event| {
+                                    let value = event_target_value(&event);
+                                    let block = ClientConfigBlock::ALL.into_iter()
+                                        .find(|block| block.keyword() == value);
+                                    signals.client.update(|draft| {
+                                        if let Some(entry) = draft.config.get_mut(index) && let Some(block) = block {
+                                            entry.block = block;
+                                        }
+                                    });
+                                    signals.edit();
+                                }>
+                                {move || {
+                                    let draft = signals.client.get();
+                                    let active = draft.config_block(index);
+                                    ClientConfigBlock::ALL.into_iter()
+                                        .filter(|block| draft.config_schema().is_some_and(|schema| schema.supports_block(*block))
+                                            || *block == ClientConfigBlock::Global)
+                                        .map(|block| {
+                                            let selected = block == active;
+                                            view! { <option value=block.keyword() selected=selected>{block.keyword()}</option> }
+                                        })
+                                        .collect_view()
+                                }}
+                            </select>
+                        </label>
                         <label class="create-field"><span>"Key"</span>
-                            <input class="create-client-config-key" type="text" autocomplete="off" list="client-config-keys"
+                            <input class="create-client-config-key" type="text" autocomplete="off"
+                                list=move || {
+                                    let block = signals.client.get().config_block(index);
+                                    client_config_keys_list(block)
+                                }
                                 prop:value=move || match signals.client.get().config.get(index) {
                                     Some(entry) => entry.key.clone(), None => String::new(),
                                 }
@@ -175,7 +216,13 @@ fn ClientConfigEditor(signals: CreateSignals) -> impl IntoView {
                                 on:input=move |event| {
                                     let value = event_target_value(&event);
                                     signals.client.update(|draft| {
-                                        if let Some(entry) = draft.config.get_mut(index) { entry.key = value; }
+                                        let declared = draft.config_schema().and_then(|schema| schema.key(&value));
+                                        if let Some(entry) = draft.config.get_mut(index) {
+                                            if let Some(declared) = declared {
+                                                entry.block = declared.block;
+                                            }
+                                            entry.key = value;
+                                        }
                                     });
                                     signals.edit();
                                 } />
@@ -225,4 +272,12 @@ fn ClientConfigEditor(signals: CreateSignals) -> impl IntoView {
         </div>
     }
     .into_any()
+}
+
+fn client_config_keys_list(block: ClientConfigBlock) -> String {
+    if block == ClientConfigBlock::Global {
+        "client-config-keys".to_string()
+    } else {
+        format!("client-config-keys-{block}")
+    }
 }

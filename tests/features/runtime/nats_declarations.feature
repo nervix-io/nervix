@@ -4,6 +4,107 @@ Feature: NATS declarations
   stream and a literal subject and can write a message ID. Declaration rules apply at CREATE
   without connecting to NATS.
 
+  Scenario Outline: A NATS STREAM ingestor requires a pull byte limit in its client
+    Given a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA event (value STRING);
+      CREATE WIRE JSON SCHEMA event_wire MODE STRICT (value string);
+      CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
+      CREATE NATS CLIENT without_limit CONFIG { 'addr' = 'nats://127.0.0.1:1' };
+      """
+    When these Plexus commands fail
+      """
+      CREATE NATS STREAM INGESTOR intake
+        FROM without_limit STREAM 'orders' CONSUMER 'reader' MODE ACK SEQUENTIAL ACK TIMEOUT 5s
+          RETRY POLICY BACKOFF 100ms MAX 1s
+        ON QUIESCE SUSPEND DECODE USING event_codec
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
+      """
+    Then the last command error contains
+      """
+      missing client config key 'max_pull_bytes' in INGESTOR, required by NATS STREAM ingestor
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE NATS CLIENT with_limit CONFIG { 'addr' = 'nats://127.0.0.1:1' }
+        INGESTOR { 'max_pull_bytes' = 256 };
+      """
+    When these Plexus commands fail
+      """
+      CREATE NATS SUBJECT INGESTOR intake
+        FROM with_limit SUBJECT 'orders' QUEUE GROUP 'reader' INSTANCES 1 MODE NO ACK
+        ON QUIESCE DROP DECODE USING event_codec
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
+      """
+    Then the last command error contains
+      """
+      NATS SUBJECT ingestor does not read client config key 'max_pull_bytes' in INGESTOR
+      """
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
+  Scenario Outline: A NATS SUBJECT emitter must choose what happens to a broken write
+    Given a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA event (value STRING);
+      CREATE WIRE JSON SCHEMA event_wire MODE STRICT (value string);
+      CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
+      CREATE NATS CLIENT nats_main CONFIG { 'addr' = 'nats://127.0.0.1:1' };
+      """
+    When these Plexus commands fail
+      """
+      CREATE NATS SUBJECT EMITTER unsaid FROM events TO nats_main SUBJECT 'events.out'
+        MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s
+        ENCODE USING event_codec INHERIT ALL FLUSH IMMEDIATE;
+      """
+    Then the last command error contains
+      """
+      NATS SUBJECT emitters in MODE NO ACK send transfers that can break after part of one was written, so they must write ON LOST IN FLIGHT RESEND, ASSUME DELIVERED or FAIL
+      """
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
+  Scenario Outline: A NATS STREAM emitter refuses a lost-in-flight clause because its writes have broker acknowledgements
+    Given a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA event (value STRING);
+      CREATE WIRE JSON SCHEMA event_wire MODE STRICT (value string);
+      CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
+      CREATE NATS CLIENT nats_main CONFIG { 'addr' = 'nats://127.0.0.1:1' };
+      """
+    When these Plexus commands fail
+      """
+      CREATE NATS STREAM EMITTER refused FROM events
+        TO nats_main STREAM 'orders' SUBJECT 'orders.created'
+        MODE ACK SEQUENTIAL ACK TIMEOUT 5s RETRY POLICY BACKOFF 250ms MAX 30s
+          ON LOST IN FLIGHT RESEND
+        ENCODE USING event_codec INHERIT ALL FLUSH IMMEDIATE;
+      """
+    Then the last command error contains
+      """
+      NATS STREAM emitters take no ON LOST IN FLIGHT
+      """
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
   @nats_stream_declaration
   Scenario Outline: NATS STREAM emitter preserves its destination, acknowledgement mode, and message ID
     Given a <cluster_size> node nervix cluster is started
@@ -22,7 +123,7 @@ Feature: NATS declarations
         TO nats_main STREAM 'orders' SUBJECT 'orders.created'
         MODE ACK PARALLEL MAX 8 ACK TIMEOUT 5s RETRY POLICY BACKOFF 250ms MAX 30s
         ENCODE USING event_codec MESSAGE ID input.value
-        INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        INHERIT ALL FLUSH IMMEDIATE;
       SHOW CREATE EMITTER publishing;
       """
     Then the last command output contains
@@ -62,8 +163,7 @@ Feature: NATS declarations
       CREATE NATS SUBJECT INGESTOR intake
         FROM nats_main SUBJECT '<subscription>' QUEUE GROUP 'Readers-EU' INSTANCES 2
         MODE NO ACK ON QUIESCE <quiesce> DECODE USING event_codec
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       SHOW CREATE INGESTOR intake;
       """
     Then the last command output contains
@@ -74,10 +174,10 @@ Feature: NATS declarations
       """
       CREATE NATS SUBJECT EMITTER publishing FROM events
         TO nats_main SUBJECT 'Orders.Created.EU'
-        MODE <mode>
+        MODE <mode> ON LOST IN FLIGHT RESEND
         ENCODE USING event_codec INHERIT ALL
         <batch>
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       SHOW CREATE EMITTER publishing;
       """
     Then the last command output contains
@@ -112,8 +212,7 @@ Feature: NATS declarations
       CREATE NATS SUBJECT INGESTOR refused
         FROM nats_main SUBJECT 'orders.*' QUEUE GROUP 'Readers' INSTANCES 1
         MODE <mode> ON QUIESCE <quiesce> DECODE USING event_codec
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       """
     Then the last command error contains
       """
@@ -145,8 +244,7 @@ Feature: NATS declarations
       CREATE NATS SUBJECT INGESTOR refused
         FROM nats_main SUBJECT 'orders.*' <options>
         MODE NO ACK ON QUIESCE DROP DECODE USING event_codec
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       """
     Then the last command error contains
       """
@@ -176,8 +274,7 @@ Feature: NATS declarations
       CREATE NATS SUBJECT INGESTOR refused
         FROM nats_main SUBJECT '<subject>' QUEUE GROUP 'Readers' INSTANCES 1
         MODE NO ACK ON QUIESCE DROP DECODE USING event_codec
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       """
     Then the last command error contains
       """
@@ -209,8 +306,8 @@ Feature: NATS declarations
       CREATE NATS SUBJECT EMITTER refused FROM events
         TO nats_main SUBJECT '<subject>'
         MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s
-        ENCODE USING event_codec INHERIT ALL
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        ON LOST IN FLIGHT RESEND ENCODE USING event_codec INHERIT ALL
+        FLUSH IMMEDIATE;
       """
     Then the last command error contains
       """
@@ -241,7 +338,7 @@ Feature: NATS declarations
       """
       CREATE NATS SUBJECT EMITTER refused FROM events TO nats_main SUBJECT 'Orders.Created'
         MODE <mode> ENCODE USING event_codec INHERIT ALL
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       """
     Then the last command error contains
       """

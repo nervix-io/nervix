@@ -145,7 +145,7 @@ Feature: Client wire failure regressions
         FROM held_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING held_codec
         TO held_records INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     Then the current leader node is saved as placeholder "held_leader"
@@ -1003,7 +1003,7 @@ Feature: Client wire failure regressions
         FROM WIRE SCHEMA relocation_wire
         TO SCHEMA relocation_record;
       CREATE SCHEMA relocation_tenant ( tenant STRING );
-      CREATE PARAMETRIZER relocation_by_tenant SCHEMA relocation_tenant TTL 5m;
+      CREATE PARAMETRIZER relocation_by_tenant SCHEMA relocation_tenant TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY relocation_input SCHEMA relocation_record UNPARAMETRIZED;
       CREATE RELAY relocation_output SCHEMA relocation_record UNPARAMETRIZED;
       CREATE RELAY relocation_offsets SCHEMA relocation_record PARAMETRIZED BY relocation_by_tenant;
@@ -1019,13 +1019,12 @@ Feature: Client wire failure regressions
         TO relocation_offsets INHERIT ALL
         PARAMETRIZED BY relocation_by_tenant
         SET tenant = 'tenant'
-      FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-      ON GENERAL ERROR LOG;
+      FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       START;
       """
     Then within "5s" DESCRIBE INGESTOR "relocation_offset_ingestor" on the leader node contains
       """
-      kafka observed partitions: 0
+      KAFKA observed partitions: 0
       """
     When these Plexus commands are executed on the leader node
       """
@@ -1045,7 +1044,7 @@ Feature: Client wire failure regressions
     When Kafka topic "relocation_offsets_{{test_id}}" partition count is changed to 2
     Then within "5s" DESCRIBE INGESTOR "relocation_offset_ingestor" on the leader node contains
       """
-      kafka observed partitions: 0,1
+      KAFKA observed partitions: 0,1
       """
     When the relocation publication pause for domain "{{domain}}" is released
     Then the background Plexus execution fails with "schedule changed"
@@ -1055,7 +1054,7 @@ Feature: Client wire failure regressions
       """
     Then the last command output contains
       """
-      kafka observed partitions: 0,1
+      KAFKA observed partitions: 0,1
       """
 
   @client_wire_subscription_restore
@@ -1078,7 +1077,7 @@ Feature: Client wire failure regressions
         FROM WIRE SCHEMA wire_record_json
         TO SCHEMA wire_record;
       CREATE SCHEMA tenant_key ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY wire_records SCHEMA wire_record PARAMETRIZED BY by_tenant;
       CREATE VHOST edge client-wire-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT wire_ingress ON edge PATH '/records';
@@ -1087,7 +1086,7 @@ Feature: Client wire failure regressions
         ON QUIESCE REJECT RETRY AFTER 1s DECODE USING wire_record_codec
         TO wire_records INHERIT ALL
         PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     Then the current leader node is saved as placeholder "old_leader"
@@ -1148,7 +1147,7 @@ Feature: Client wire failure regressions
         FROM WIRE SCHEMA wire_record_json
         TO SCHEMA wire_record;
       CREATE SCHEMA tenant_key ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY wire_records SCHEMA wire_record PARAMETRIZED BY by_tenant;
       CREATE VHOST edge client-wire-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT wire_ingress ON edge PATH '/records';
@@ -1157,7 +1156,7 @@ Feature: Client wire failure regressions
         ON QUIESCE REJECT RETRY AFTER 1s DECODE USING wire_record_codec
         TO wire_records INHERIT ALL
         PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     Then the current leader node is saved as placeholder "leader"
@@ -1219,7 +1218,7 @@ Feature: Client wire failure regressions
         FROM WIRE SCHEMA wire_record_json
         TO SCHEMA wire_record;
       CREATE SCHEMA tenant_key ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY wire_records SCHEMA wire_record PARAMETRIZED BY by_tenant;
       CREATE VHOST edge client-wire-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT wire_ingress ON edge PATH '/records';
@@ -1228,7 +1227,7 @@ Feature: Client wire failure regressions
         ON QUIESCE REJECT RETRY AFTER 1s DECODE USING wire_record_codec
         TO wire_records INHERIT ALL
         PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     Then the current leader node is saved as placeholder "leader"
@@ -1289,7 +1288,7 @@ Feature: Client wire failure regressions
         FROM wire_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING wire_record_codec
         TO wire_records INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     Then the current leader node is saved as placeholder "leader"
@@ -1407,7 +1406,7 @@ Feature: Client wire failure regressions
         FROM wire_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING wire_record_codec
         TO wire_records INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     Then the current leader node is saved as placeholder "leader"
@@ -1471,7 +1470,7 @@ Feature: Client wire failure regressions
         TO wire_records
         SET tenant = message.tenant, sequence = message.sequence
         UNPARAMETRIZED
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     Then the current leader node is saved as placeholder "leader"
@@ -1557,7 +1556,7 @@ Feature: Client wire failure regressions
         TO wide_records
         SET sequence = message.sequence, note = message.note
         UNPARAMETRIZED
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     And client "subscriber" is connected to node "node-1"

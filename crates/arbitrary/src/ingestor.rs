@@ -24,7 +24,7 @@ use nervix_models::{
 
 use crate::{
     Arbitrary,
-    route::{RouteBranch, RouteFlush, RouteShape},
+    route::{ParametrizationScope, RouteFlush, RouteShape},
 };
 
 impl Arbitrary<'_> {
@@ -52,16 +52,16 @@ impl Arbitrary<'_> {
             _ => Some(IngestTimestampSource::AtMetadata(self.name())),
         };
         CreateIngestor {
+            error_arms: self.error_arms(),
             labels: Default::default(),
             name: self.name(),
             output_routes: self.processor_outputs(
                 RouteShape::Transforming,
                 RouteFlush::Required,
-                RouteBranch::PerRoute,
+                ParametrizationScope::PerRoute,
             ),
             input,
             timestamp_source,
-            general_error_policy: self.general_error_policy(),
             filter_where: self.optional_expression(),
         }
     }
@@ -154,10 +154,8 @@ impl Arbitrary<'_> {
         Some(source)
     }
 
-    /// An HTTP request polled on a cadence of domain time.
-    pub fn http_request_source(&mut self) -> HttpRequestIngestor {
-        let method =
-            ["GET", "HEAD", "POST", "PATCH"][usize::from(self.entropy().byte() % 4)].to_owned();
+    /// The `HEADERS` of an HTTP request: up to two, each a literal or a client secret.
+    pub fn http_request_headers(&mut self) -> Vec<nervix_models::HttpRequestHeader> {
         let mut headers = Vec::new();
         for index in 0..(self.entropy().byte() % 3) {
             let value = if self.entropy.flag() {
@@ -177,6 +175,14 @@ impl Arbitrary<'_> {
                 value,
             });
         }
+        headers
+    }
+
+    /// An HTTP request polled on a cadence of domain time.
+    pub fn http_request_source(&mut self) -> HttpRequestIngestor {
+        let method =
+            ["GET", "HEAD", "POST", "PATCH"][usize::from(self.entropy().byte() % 4)].to_owned();
+        let headers = self.http_request_headers();
         let max_body_size = if self.entropy.flag() {
             Some(self.payload_size_limit())
         } else {

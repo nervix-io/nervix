@@ -1,6 +1,6 @@
 Feature: Emitter payload assembly across Arrow carriers
   A batching emitter packs compatible rows from successive carriers of one source relay and
-  branch. Metadata boundaries, another named branch and the two payload limits divide
+  branch. Metadata boundaries, a branch of another parametrization and the two payload limits divide
   the stream without changing its source order.
 
   @emitter_batch_assembly
@@ -22,8 +22,8 @@ Feature: Emitter payload assembly across Arrow carriers
       );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE SCHEMA tenant_branch ( tenant STRING );
-      CREATE PARAMETRIZER by_source_a SCHEMA tenant_branch TTL 5m;
-      CREATE PARAMETRIZER by_source_b SCHEMA tenant_branch TTL 5m;
+      CREATE PARAMETRIZER by_source_a SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
+      CREATE PARAMETRIZER by_source_b SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY source_a_events SCHEMA event PARAMETRIZED BY by_source_a;
       CREATE RELAY source_b_events SCHEMA event PARAMETRIZED BY by_source_b;
       CREATE VHOST edge assembled-{{test_id}}.example.com;
@@ -34,15 +34,13 @@ Feature: Emitter payload assembly across Arrow carriers
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO source_a_events
           INHERIT ALL PARAMETRIZED BY by_source_a SET tenant = message.tenant
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE HTTP ENDPOINT INGESTOR ingestor_b
         FROM source_b_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO source_b_events
           INHERIT ALL PARAMETRIZED BY by_source_b SET tenant = message.tenant
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE KAFKA CLIENT kafka_main CONFIG { 'bootstrap.servers' = '{{kafka_addr}}' };
       CREATE KAFKA TOPIC EMITTER assembled
         FROM source_a_events, source_b_events
@@ -52,7 +50,7 @@ Feature: Emitter payload assembly across Arrow carriers
         INHERIT ALL
         INVOKE write_header('source', output.source)
         BATCH MAX MESSAGES <max_messages> MAX SIZE <max_size>
-        FLUSH EACH 20s MAX BATCH SIZE 1MiB ON GENERAL ERROR LOG;
+        FLUSH EACH 20s MAX BATCH SIZE 1MiB;
       START;
       """
     And http payload is posted to host "assembled-{{test_id}}.example.com" path "/a"

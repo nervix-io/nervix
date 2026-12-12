@@ -20,8 +20,7 @@ Feature: RabbitMQ queue declarations
         FROM broker QUEUE 'Orders.Éurope-01' <instances>
         MODE <mode>
         ON QUIESCE SUSPEND DECODE USING event_codec
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       SHOW CREATE INGESTOR incoming;
       """
     Then the last command output contains
@@ -64,11 +63,11 @@ Feature: RabbitMQ queue declarations
       """
       CREATE RABBITMQ QUEUE EMITTER outgoing FROM events
         TO broker QUEUE 'Orders.Éurope-01'
-        MODE <mode> RETRY POLICY BACKOFF 200ms MAX 3s
+        MODE <mode> RETRY POLICY BACKOFF 200ms MAX 3s <lost_in_flight>
         ENCODE USING event_codec
         INHERIT ALL
         <batch>
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       SHOW CREATE EMITTER outgoing;
       """
     Then the last command output contains
@@ -89,13 +88,13 @@ Feature: RabbitMQ queue declarations
       """
 
     Examples:
-      | cluster_size | mode                              | batch                                | batch_evidence                       |
-      | 1            | NO ACK                            |                                      | FLUSH IMMEDIATE                      |
-      | 3            | NO ACK                            |                                      | FLUSH IMMEDIATE                      |
-      | 1            | ACK SEQUENTIAL ACK TIMEOUT 7s     |                                      | FLUSH IMMEDIATE                      |
-      | 3            | ACK SEQUENTIAL ACK TIMEOUT 7s     |                                      | FLUSH IMMEDIATE                      |
-      | 1            | ACK PARALLEL MAX 2 ACK TIMEOUT 7s | BATCH MAX MESSAGES 10 MAX SIZE 64KiB | BATCH MAX MESSAGES 10 MAX SIZE 64KiB |
-      | 3            | ACK PARALLEL MAX 2 ACK TIMEOUT 7s | BATCH MAX MESSAGES 10 MAX SIZE 64KiB | BATCH MAX MESSAGES 10 MAX SIZE 64KiB |
+      | cluster_size | mode                              | batch                                | batch_evidence                       | lost_in_flight           |
+      | 1            | NO ACK                            |                                      | FLUSH IMMEDIATE                      | ON LOST IN FLIGHT RESEND |
+      | 3            | NO ACK                            |                                      | FLUSH IMMEDIATE                      | ON LOST IN FLIGHT RESEND |
+      | 1            | ACK SEQUENTIAL ACK TIMEOUT 7s     |                                      | FLUSH IMMEDIATE                      |                          |
+      | 3            | ACK SEQUENTIAL ACK TIMEOUT 7s     |                                      | FLUSH IMMEDIATE                      |                          |
+      | 1            | ACK PARALLEL MAX 2 ACK TIMEOUT 7s | BATCH MAX MESSAGES 10 MAX SIZE 64KiB | BATCH MAX MESSAGES 10 MAX SIZE 64KiB |                          |
+      | 3            | ACK PARALLEL MAX 2 ACK TIMEOUT 7s | BATCH MAX MESSAGES 10 MAX SIZE 64KiB | BATCH MAX MESSAGES 10 MAX SIZE 64KiB |                          |
 
 
   Scenario Outline: RabbitMQ queue ingestion refuses a locator outside the protocol byte contract
@@ -109,8 +108,7 @@ Feature: RabbitMQ queue declarations
       CREATE RABBITMQ QUEUE INGESTOR incoming FROM broker QUEUE '<queue>'
         MODE ACK SEQUENTIAL ACK TIMEOUT 7s RETRY POLICY BACKOFF 200ms MAX 3s
         ON QUIESCE SUSPEND DECODE USING event_codec
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       """
 
     Examples:
@@ -131,8 +129,8 @@ Feature: RabbitMQ queue declarations
     When these Plexus statements fail with "<diagnostic>"
       """
       CREATE RABBITMQ QUEUE EMITTER outgoing FROM events TO broker QUEUE '<queue>'
-        MODE NO ACK RETRY POLICY BACKOFF 200ms MAX 3s ENCODE USING event_codec
-        INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        MODE NO ACK RETRY POLICY BACKOFF 200ms MAX 3s ON LOST IN FLIGHT RESEND ENCODE USING event_codec
+        INHERIT ALL FLUSH IMMEDIATE;
       """
 
     Examples:

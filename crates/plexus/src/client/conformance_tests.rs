@@ -13,9 +13,12 @@
     nervix::layer(harness, reason = "owns the test harness boundary declared above")
 )]
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, num::NonZeroU32};
 
-use nervix_models::{ClientDeclaration, ClientPooling, ConnectorKind, Statement};
+use nervix_models::{
+    AlterClientOperation, ClientConfigBlock, ClientDeclaration, ClientPooling, ConnectorKind,
+    Statement,
+};
 use strum::IntoEnumIterator as _;
 
 use crate::conformance_support::{assert_offers_exactly, created_model, refused};
@@ -64,6 +67,74 @@ fn every_client_parses_into_the_connector_it_configures() {
 }
 
 #[test]
+fn client_usage_blocks_round_trip_as_sibling_clauses() {
+    for (connector, declaration) in every_client() {
+        let base = statement(connector, &pool_bounds(declaration.pooling));
+        let base = base.trim_end_matches(';');
+        let text = format!(
+            "{base} INGESTOR {{'receive' = 'one'}} EMITTER {{'send' = 'two'}} QUERY {{'read' = \
+             'three'}};"
+        );
+        let model = created_model(&text).expect("sibling client blocks parse");
+        let canonical = model.to_canonical_plexus().expect("client blocks render");
+        assert_eq!(created_model(&canonical), Some(model), "{canonical}");
+        assert!(canonical.contains("INGESTOR {"));
+        assert!(canonical.contains("'receive' = 'one'"));
+        assert!(canonical.contains("EMITTER {"));
+        assert!(canonical.contains("'send' = 'two'"));
+        assert!(canonical.contains("QUERY {"));
+        assert!(canonical.contains("'read' = 'three'"));
+        assert!(refused(&format!("{base} INGESTOR {{}} INGESTOR {{}};")));
+    }
+    assert!(refused(
+        "CREATE KAFKA CLIENT broker CONFIG { INGESTOR {'a' = 'b'} };"
+    ));
+}
+
+#[test]
+fn kafka_completion_keeps_shared_receive_and_send_keys_in_their_blocks() {
+    let complete_config = "CREATE KAFKA CLIENT broker CONFIG {} ";
+    assert_eq!(
+        crate::statement::suggest_statement(complete_config, complete_config.len()),
+        [";", "EMITTER", "INGESTOR", "LABELS"],
+    );
+    for (block, offered, other) in [
+        (
+            "CONFIG",
+            "receive.message.max.bytes",
+            ["fetch.max.bytes", "queue.buffering.max.kbytes"],
+        ),
+        (
+            "INGESTOR",
+            "fetch.max.bytes",
+            ["receive.message.max.bytes", "queue.buffering.max.kbytes"],
+        ),
+        (
+            "EMITTER",
+            "queue.buffering.max.kbytes",
+            ["receive.message.max.bytes", "fetch.max.bytes"],
+        ),
+    ] {
+        let prefix = if block == "CONFIG" {
+            "CREATE KAFKA CLIENT broker CONFIG { ".to_string()
+        } else {
+            format!("CREATE KAFKA CLIENT broker CONFIG {{}} {block} {{ ")
+        };
+        let suggestions = crate::statement::suggest_statement(&prefix, prefix.len());
+        assert!(
+            suggestions.contains(&format!("\"{offered}\"")),
+            "{prefix}: {suggestions:?}"
+        );
+        for key in other {
+            assert!(
+                !suggestions.contains(&format!("\"{key}\"")),
+                "{prefix}: {suggestions:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn every_declared_client_accepts_the_common_metadata_tail() {
     for (connector, declaration) in every_client() {
         let text = statement(connector, &pool_bounds(declaration.pooling));
@@ -92,8 +163,9 @@ fn config_completion_offers_the_selected_clients_declared_keys() {
         let prefix = format!("CREATE {connector} CLIENT generated {pool} CONFIG {{");
         let suggestions = crate::statement::suggest_statement(&prefix, prefix.len());
         for key in declaration.config.keys() {
-            assert!(
+            assert_eq!(
                 suggestions.contains(&format!("\"{}\"", key.name)),
+                key.block == ClientConfigBlock::Global,
                 "{connector} key {}: {suggestions:?}",
                 key.name
             );
@@ -200,4 +272,56 @@ fn completion_after_the_client_name_offers_exactly_its_declared_clauses() {
         }
         assert_offers_exactly(&prefix, &continuations);
     }
+}
+
+#[test]
+fn request_limit_round_trips_and_rejects_counts_outside_its_range() {
+    for connector in [ConnectorKind::Http, ConnectorKind::ClickHouse] {
+        let text = statement(connector, &["MAX REQUESTS 4294967295"]);
+        let model = created_model(&text).expect("the maximum count is valid");
+        assert_eq!(model.client_max_requests(), Some(NonZeroU32::MAX));
+        let canonical = model
+            .to_canonical_plexus()
+            .expect("the client has canonical text");
+        assert_eq!(created_model(&canonical), Some(model));
+
+        for invalid in ["MAX REQUESTS 0", "MAX REQUESTS 4294967296"] {
+            assert!(refused(&statement(connector, &[invalid])), "{invalid}");
+        }
+    }
+}
+
+#[test]
+fn alter_client_completes_and_parses_both_supported_changes() {
+    let prefix = "ALTER CLIENT destination ";
+    assert_offers_exactly(
+        prefix,
+        &[
+            "SET MAX REQUESTS 2",
+            "SET CONFIG {'key' = 'value'}",
+            "SET INGESTOR {'key' = 'value'}",
+            "SET EMITTER {'key' = 'value'}",
+            "SET QUERY {'key' = 'value'}",
+        ],
+    );
+
+    let Ok(Statement::AlterClient(limit)) =
+        crate::statement::parse_statement("ALTER CLIENT destination SET MAX REQUESTS 2;")
+    else {
+        panic!("the client request limit can be altered");
+    };
+    assert!(matches!(
+        limit.operation,
+        AlterClientOperation::SetMaxRequests(maximum) if maximum.get() == 2
+    ));
+    let Ok(Statement::AlterClient(settings)) =
+        crate::statement::parse_statement("ALTER CLIENT destination SET CONFIG {'key' = 'value'};")
+    else {
+        panic!("client configuration can still be altered");
+    };
+    assert!(matches!(
+        settings.operation,
+        AlterClientOperation::SetConfig(_)
+    ));
+    assert!(refused("ALTER CLIENT destination SET MAX REQUESTS 0;"));
 }

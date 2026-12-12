@@ -44,18 +44,16 @@ Feature: Process shutdown and its timeout
         TO held_events
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE SYSLOG CLIENT unreachable_sink CONFIG {
         'protocol' = 'tcp',
         'addr' = '{{syslog_emit_addr}}'
       };
       CREATE SYSLOG COLLECTOR EMITTER held_output FROM held_events
-        TO unreachable_sink MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 1s
+        TO unreachable_sink MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 1s ON LOST IN FLIGHT RESEND
         ENCODE USING held_event_codec
         INHERIT ALL
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       <start>
       """
     When http payload is posted to the server process with host "held-{{test_id}}.example.com" path "/events"

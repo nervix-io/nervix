@@ -40,7 +40,7 @@ Feature: Web console visual client, vhost and endpoint creation
     Then selector ".terminal" contains "CREATE HTTP ENDPOINT visual_ingest ON visual_edge PATH '/ingest'"
     When these Plexus commands are executed on the leader node
       """
-      CREATE HTTP ENDPOINT INGESTOR visual_ingestor FROM visual_ingest MODE NO ACK ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING visual_payload_codec TO visual_inbox INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+      CREATE HTTP ENDPOINT INGESTOR visual_ingestor FROM visual_ingest MODE NO ACK ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING visual_payload_codec TO visual_inbox INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       START;
       """
     And http payload is posted to host "visual-{{test_id}}.example.com" path "/ingest"
@@ -95,6 +95,44 @@ Feature: Web console visual client, vhost and endpoint creation
     Then selector ".terminal" contains "POOL SIZE MIN 1 MAX 4"
     And selector ".terminal" contains "CREATE REDIS CLIENT visual_redis"
     And selector ".terminal" contains "'addr' = '********'"
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
+  Scenario Outline: A Kafka client form puts receive settings in the receiving block
+    Given a <cluster_size> node nervix cluster is started
+    And the active domain is "{{domain}}"
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    And the web console is opened on the leader node
+    Then selector ".domain-menu [data-domain='{{domain}}'].active" exists
+    When selector ".create-menu-button" is clicked
+    And selector ".create-menu [data-create-kind='client']" is clicked
+    And selector ".create-name" is filled with "visual_kafka"
+    And selector ".create-client-type [data-client-type='kafka-client']" is clicked
+    And selector ".create-client-config-add" is clicked
+    And selector ".create-client-config-entry:nth-of-type(1) .create-client-config-key" is filled with "bootstrap.servers"
+    And selector ".create-client-config-entry:nth-of-type(1) .create-client-config-value" is filled with "127.0.0.1:9092"
+    And selector ".create-client-config-add" is clicked
+    And selector ".create-client-config-entry:nth-of-type(2) .create-client-config-block" is set to option "INGESTOR"
+    Then selector "#client-config-keys-INGESTOR option[value='fetch.max.bytes']" exists
+    And selector "#client-config-keys-INGESTOR option[value='receive.message.max.bytes']" does not exist
+    And selector ".create-client-config-block option[value='QUERY']" does not exist
+    When selector ".create-client-config-entry:nth-of-type(2) .create-client-config-key" is filled with "fetch.max.bytes"
+    And selector ".create-client-config-entry:nth-of-type(2) .create-client-config-value" is filled with "10485760"
+    Then selector ".create-preview" contains "INGESTOR {"
+    And selector ".create-preview" contains "'fetch.max.bytes' = '10485760'"
+    When selector ".create-submit" is clicked
+    Then selector ".create-status" contains "Completed"
+    When selector ".create-close" is clicked
+    And selector ".prompt-row input" is filled with "SHOW CREATE CLIENT visual_kafka;"
+    And selector ".prompt-row input" is pressed with "Enter"
+    Then selector ".terminal" contains "INGESTOR {"
+    And selector ".terminal" contains "'fetch.max.bytes' = '10485760'"
 
     Examples:
       | cluster_size |

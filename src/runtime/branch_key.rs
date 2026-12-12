@@ -4,9 +4,20 @@ use nervix_models::{
     SchemaField,
 };
 use nervix_primitives::sync::{ArcUnion, ArcUnionBorrow};
+use serde::{
+    Serialize, Serializer,
+    ser::{SerializeMap as _, SerializeSeq as _},
+};
 
 use super::*;
-use crate::runtime_schema::RuntimeValueTypeError;
+use crate::{
+    runtime_schema::{
+        JSON_ESCAPED_BYTE_MAX, REMOTE_DATETIME_TEXT_CAPACITY, REMOTE_DATETIME_WRITER_CAPACITY,
+        RemoteFootprint, RuntimeValueTypeError, alignment_padding, grown_text_capacity,
+        inline_conversion_bound, json_string_length,
+    },
+    std_collection_memory::{btree_entry_share, btree_map_bytes, shared_allocation_bytes},
+};
 
 /// A branch key: its typed fields, the canonical text they render to, and the fingerprint
 /// of that text, which also gives the key's partition seed. The text and the fingerprint are
@@ -22,6 +33,150 @@ struct BranchKeyInner {
 struct InheritedBranchKeyInner {
     key: BranchKeyInner,
     origin: InheritedPartitionOrigin,
+}
+
+/// What converting one remote key into a branch key takes at most: what the key keeps, and the
+/// largest scalar writer's temporary text while it renders the canonical key.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct KeyConversion {
+    pub(crate) kept: u64,
+    pub(crate) transient: u64,
+}
+
+/// What a field name of `length` bytes holds: the shared string its text lives in, and the text,
+/// which parsing the name copies exactly. Nothing when that does not fit a `u64`.
+fn field_name_bytes(length: usize) -> Option<u64> {
+    u64::try_from(shared_allocation_bytes::<String>()?.checked_add(length)?).ok()
+}
+
+/// The largest temporary scalar text while a key is rendered directly to its final buffer. A
+/// datetime's RFC 3339 writer can hold its 32-byte first buffer beside its 64-byte grown buffer;
+/// a duration's at most 39-byte literal grows from 32 to 64 bytes at most. Strings and lists are
+/// borrowed and written without a second representation.
+#[cfg_attr(
+    nervix_lint,
+    nervix::constant(
+        fixed,
+        reason = "the largest scalar writer holds its 32-byte first buffer beside its 64-byte \
+                  grown buffer while rendering one branch-key field"
+    )
+)]
+pub(in crate::runtime) const KEY_CONVERSION_TRANSIENT_BYTES: u64 =
+    REMOTE_DATETIME_WRITER_CAPACITY + REMOTE_DATETIME_TEXT_CAPACITY;
+
+/// Counts canonical JSON bytes without holding a copy of the text.
+#[derive(Default)]
+struct JsonLength(usize);
+
+impl std::io::Write for JsonLength {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0 = self
+            .0
+            .checked_add(bytes.len())
+            .ok_or_else(|| std::io::Error::other("branch key JSON length overflow"))?;
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Streams the same sorted JSON object that `serde_json::Map` builds from the key's ordered fields,
+/// without allocating a map or copies of all its field names and values.
+struct CanonicalKeyJson<'a>(&'a BTreeMap<FieldName, RuntimeValue>);
+
+impl Serialize for CanonicalKeyJson<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut object = serializer.serialize_map(Some(self.0.len()))?;
+        for (name, value) in self.0 {
+            object.serialize_entry(name.as_str(), &CanonicalValueJson(value))?;
+        }
+        object.end()
+    }
+}
+
+/// Serializes the untagged JSON value of a key field without building `serde_json::Value` or a
+/// second list. `RuntimeValue`'s general Serialize form is tagged, so it cannot be used here.
+struct CanonicalValueJson<'a>(&'a RuntimeValue);
+
+impl Serialize for CanonicalValueJson<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self.0 {
+            RuntimeValue::U8(value) => value.serialize(serializer),
+            RuntimeValue::I8(value) => value.serialize(serializer),
+            RuntimeValue::U16(value) => value.serialize(serializer),
+            RuntimeValue::I16(value) => value.serialize(serializer),
+            RuntimeValue::U32(value) => value.serialize(serializer),
+            RuntimeValue::I32(value) => value.serialize(serializer),
+            RuntimeValue::U64(value) => value.serialize(serializer),
+            RuntimeValue::I64(value) => value.serialize(serializer),
+            RuntimeValue::Bool(value) => value.serialize(serializer),
+            RuntimeValue::String(value) => value.serialize(serializer),
+            RuntimeValue::Datetime(value) => serializer.serialize_str(&value.to_rfc3339()),
+            RuntimeValue::Duration(value) => serializer.serialize_str(&value.to_string()),
+            RuntimeValue::F32(value) => {
+                serialize_canonical_float(f64::from(value.into_inner()), serializer)
+            }
+            RuntimeValue::F64(value) => serialize_canonical_float(value.into_inner(), serializer),
+            RuntimeValue::Array(values) | RuntimeValue::Vec(values) => {
+                let mut list = serializer.serialize_seq(Some(values.len()))?;
+                for value in values {
+                    list.serialize_element(&CanonicalValueJson(value))?;
+                }
+                list.end()
+            }
+        }
+    }
+}
+
+fn serialize_canonical_float<S: Serializer>(value: f64, serializer: S) -> Result<S::Ok, S::Error> {
+    if let Some(number) = serde_json::Number::from_f64(value) {
+        number.serialize(serializer)
+    } else {
+        let word = if value.is_nan() {
+            "NaN"
+        } else if value.is_sign_negative() {
+            "-Infinity"
+        } else {
+            "Infinity"
+        };
+        serializer.serialize_str(word)
+    }
+}
+
+fn canonical_key_json(
+    fields: &BTreeMap<FieldName, RuntimeValue>,
+) -> error_stack::Result<String, BranchKeyError> {
+    let json = CanonicalKeyJson(fields);
+    let mut length = JsonLength::default();
+    serde_json::to_writer(&mut length, &json)
+        .map_err(|error| Report::new(BranchKeyError::CanonicalText).attach_printable(error))?;
+    let mut bytes = Vec::with_capacity(length.0);
+    serde_json::to_writer(&mut bytes, &json)
+        .map_err(|error| Report::new(BranchKeyError::CanonicalText).attach_printable(error))?;
+    String::from_utf8(bytes)
+        .map_err(|error| Report::new(BranchKeyError::CanonicalText).attach_printable(error))
+}
+
+/// What a branch key converted from its remote form keeps at most for each part of that form, by
+/// the representation [`BranchKey::conversion_bound`] counts it in. Each part's text counts twice,
+/// as the canonical text's capacity holds at most twice its length beyond the least a text grows
+/// to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DecodedKeyParts {
+    /// A key beyond its fields: its shared allocation, inherited or not; the first leaf of its
+    /// fields' B-tree; and its canonical text's braces within the least capacity a text grows to.
+    pub(crate) key: u64,
+    /// One field whose name and value text sit inline in the archive: its name's shared string and
+    /// its value's text on the heap; its share of the B-tree beyond the first leaf; and its quoted
+    /// name, colon, value text and comma.
+    pub(crate) field: u64,
+    /// One list element whose text sits inline: its runtime value and its text on the heap, and
+    /// its text and comma.
+    pub(crate) element: u64,
+    /// One byte of a text out of line: the byte on the heap, and its escaped form.
+    pub(crate) text_byte: u64,
 }
 
 /// A one-word shared handle. Direct keys retain their field-only allocation.
@@ -55,6 +210,8 @@ pub(crate) enum BranchKeyError {
     RemoteFieldValue { field: FieldName },
     #[error("branch key field '{field}' holds a non-finite float")]
     NonFiniteFloat { field: FieldName },
+    #[error("branch key canonical text cannot be written")]
+    CanonicalText,
 }
 
 /// Why a branch key is not a key of a declared branch schema. No variant carries a field
@@ -82,14 +239,14 @@ impl std::fmt::Debug for BranchKey {
     }
 }
 
-/// How the concrete keys of one relay are divided among its units, as its branch declares.
+/// How the concrete keys of one relay are divided among its units, as its parametrizer declares.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RelayPartitioning {
-    /// An unparametrized relay, or one whose branch declares one partition: its one `Single` unit owns
+    /// An unparametrized relay, or one whose parametrizer declares one partition: its one `Single` unit owns
     /// every key.
     Whole,
     AwaitingTopology,
-    /// A relay whose branch declares several partitions: `Partition(seed mod n)` owns a key.
+    /// A relay whose parametrizer declares several partitions: `Partition(seed mod n)` owns a key.
     Partitioned(ResolvedParametrizerPartitions),
 }
 
@@ -100,7 +257,7 @@ pub(crate) enum RelayPartitionError {
     UnparametrizedBatchOfPartitionedRelay,
     #[error("an inherited branch key has no external partition coordinate")]
     MissingExternalPartition,
-    #[error("the inherited branch has no committed external partition topology")]
+    #[error("the inherited parametrizer has no committed external partition topology")]
     AwaitingTopology,
 }
 
@@ -116,8 +273,8 @@ impl RelayPartitioning {
         }
     }
 
-    /// The partitioning a relay of a branch declaring `partitions` has: one owner for a single
-    /// partition, and one unit per partition otherwise.
+    /// The partitioning a relay of a parametrizer declaring `partitions` has: one owner for a
+    /// single partition, and one unit per partition otherwise.
     pub(crate) fn of_partitions(partitions: ResolvedParametrizerPartitions) -> Self {
         if partitions.is_partitioned() || partitions.is_inherited() {
             Self::Partitioned(partitions)
@@ -256,11 +413,7 @@ impl BranchKey {
                 }));
             }
         }
-        let mut object = serde_json::Map::new();
-        for (field, value) in &fields {
-            object.insert(field.as_str().to_string(), value.to_json_value());
-        }
-        let json = serde_json::Value::Object(object).to_string();
+        let json = canonical_key_json(&fields)?;
         let fingerprint = BranchKeyFingerprint::of_canonical_text(&json);
         let key = BranchKeyInner {
             fields,
@@ -320,6 +473,164 @@ impl BranchKey {
         }
     }
 
+    /// What a branch key converted from its remote form keeps at most for each part of that form,
+    /// for remote texts that sit inline in an archive up to rkyv's inline capacity. A field's name
+    /// is a field name, which JSON never escapes. Nothing when that does not fit a `u64`.
+    pub(crate) fn decoded_parts() -> Option<DecodedKeyParts> {
+        let inline: u64 = rkyv::string::repr::INLINE_CAPACITY.arch_into();
+        let shared = shared_allocation_bytes::<BranchKeyInner>()?
+            .max(shared_allocation_bytes::<InheritedBranchKeyInner>()?);
+        let leaf = btree_map_bytes::<FieldName, RuntimeValue>(1)?;
+        // The braces, twice, within the least capacity a text grows to.
+        let key = u64::try_from(shared)
+            .ok()?
+            .checked_add(leaf)?
+            .checked_add(grown_text_capacity(0)?)?
+            .checked_add(4)?;
+        let value = inline_conversion_bound(inline)?;
+        // The quoted name, its colon, the value's text and a comma.
+        let field_text = inline
+            .checked_add(2)?
+            .checked_add(1)?
+            .checked_add(value.json_text)?
+            .checked_add(1)?;
+        let field = field_name_bytes(usize::try_from(inline).ok()?)?
+            .checked_add(value.decoded_heap)?
+            .checked_add(btree_entry_share::<FieldName, RuntimeValue>()?)?
+            .checked_add(field_text.checked_mul(2)?)?;
+        let element_size: u64 = std::mem::size_of::<RuntimeValue>().arch_into();
+        let element = element_size
+            .checked_add(value.decoded_heap)?
+            .checked_add(value.json_text.checked_add(1)?.checked_mul(2)?)?;
+        let text_byte = JSON_ESCAPED_BYTE_MAX.checked_mul(2)?.checked_add(1)?;
+        Some(DecodedKeyParts {
+            key,
+            field,
+            element,
+            text_byte,
+        })
+    }
+
+    /// What `key`'s remote form ([`Self::to_remote_key`]) takes, by the representation of remote
+    /// keys: the heap of its field list, of every field's name and value, and of an inherited
+    /// key's boxed origin; what archiving it writes beyond the record that holds the archived key
+    /// inline; and the serializer resolvers that writing holds at once. The unparametrized record's
+    /// key takes nothing. Nothing when that does not fit a `u64`.
+    pub(crate) fn remote_footprint(key: &Option<Self>) -> Option<RemoteFootprint> {
+        type Field = RemoteRuntimeField;
+        let Some(key) = key else {
+            return Some(RemoteFootprint::default());
+        };
+        let fields = key.inner().fields.len();
+        // The field list is collected from an exactly sized iterator, so it holds its fields and no
+        // more; the archive writes it after the padding that aligns it.
+        let mut heap = fields.checked_mul(std::mem::size_of::<Field>())?;
+        let mut archived = fields
+            .checked_mul(std::mem::size_of::<rkyv::Archived<Field>>())?
+            .checked_add(alignment_padding::<rkyv::Archived<Field>>())?;
+        let resolvers = fields
+            .checked_mul(std::mem::size_of::<rkyv::Resolver<Field>>())?
+            .checked_add(alignment_padding::<rkyv::Resolver<Field>>())?;
+        if key.inherited_origin().is_some() {
+            heap = heap.checked_add(std::mem::size_of::<InheritedRemoteBranchKey>())?;
+            archived = archived
+                .checked_add(std::mem::size_of::<rkyv::Archived<InheritedRemoteBranchKey>>())?
+                .checked_add(alignment_padding::<rkyv::Archived<InheritedRemoteBranchKey>>())?;
+        }
+        let mut footprint = RemoteFootprint {
+            heap: u64::try_from(heap).ok()?,
+            archived: u64::try_from(archived).ok()?,
+            resolvers: u64::try_from(resolvers).ok()?,
+            growing: 0,
+        };
+        let mut nested = 0_u64;
+        for (name, value) in &key.inner().fields {
+            // A field's name is copied into a string exactly as long as it, which its archive
+            // writes at most once beyond the archived field.
+            let name: u64 = name.as_str().len().arch_into();
+            let value = value.remote_footprint()?;
+            footprint.heap = footprint.heap.checked_add(name)?.checked_add(value.heap)?;
+            footprint.archived = footprint
+                .archived
+                .checked_add(name)?
+                .checked_add(value.archived)?;
+            footprint.growing = footprint.growing.max(value.growing);
+            nested = nested.max(value.resolvers);
+        }
+        footprint.resolvers = footprint.resolvers.checked_add(nested)?;
+        Some(footprint)
+    }
+
+    /// What this key holds, by its representation: its shared allocation, the B-tree of its fields,
+    /// every field name's shared string and every value's heap, and its canonical text's capacity.
+    /// Exact for a key of up to eleven fields, whose B-tree is one leaf, and an upper bound beyond.
+    /// Nothing when that does not fit a `u64`.
+    pub(crate) fn retained_bytes(&self) -> Option<u64> {
+        let (shared, key) = match self.0.borrow() {
+            ArcUnionBorrow::First(key) => (shared_allocation_bytes::<BranchKeyInner>()?, key.get()),
+            ArcUnionBorrow::Second(key) => (
+                shared_allocation_bytes::<InheritedBranchKeyInner>()?,
+                &key.get().key,
+            ),
+        };
+        let mut bytes = u64::try_from(shared)
+            .ok()?
+            .checked_add(btree_map_bytes::<FieldName, RuntimeValue>(
+                key.fields.len(),
+            )?)?
+            .checked_add(key.json.capacity().arch_into())?;
+        for (name, value) in &key.fields {
+            bytes = bytes
+                .checked_add(field_name_bytes(name.as_str().len())?)?
+                .checked_add(value.heap_bytes()?)?;
+        }
+        Some(bytes)
+    }
+
+    /// What converting `remote` into a branch key ([`Self::from_remote_key`]) takes at most, from
+    /// the remote key itself: what the key keeps, by the representation [`Self::retained_bytes`]
+    /// measures, with its canonical text's capacity bounded by the length of the text it renders
+    /// to; and the most one scalar writer holds while the text is written directly into its
+    /// exactly sized buffer. The unparametrized record's key takes nothing. Nothing when that does
+    /// not fit a `u64`.
+    pub(crate) fn conversion_bound(remote: &RemoteBranchKey) -> Option<KeyConversion> {
+        let Some(fields) = remote.fields() else {
+            return Some(KeyConversion::default());
+        };
+        let shared = match remote {
+            RemoteBranchKey::Inherited(_) => shared_allocation_bytes::<InheritedBranchKeyInner>()?,
+            RemoteBranchKey::Direct(_) | RemoteBranchKey::Unparametrized => {
+                shared_allocation_bytes::<BranchKeyInner>()?
+            }
+        };
+        let mut kept = u64::try_from(shared)
+            .ok()?
+            .checked_add(btree_map_bytes::<FieldName, RuntimeValue>(fields.len())?)?;
+        // The braces, and a comma between each two fields.
+        let separators = nervix_primitives::expect_lint!(
+            nervix::clamped_arithmetic,
+            "a key of one field renders no comma",
+            fields.len().saturating_sub(1)
+        );
+        let mut text = u64::try_from(separators.checked_add(2)?).ok()?;
+        for field in fields {
+            let value = RuntimeValue::conversion_from_remote(&field.value)?;
+            kept = kept
+                .checked_add(field_name_bytes(field.name.len())?)?
+                .checked_add(value.decoded_heap)?;
+            // The quoted name, its colon and the value's text.
+            text = text
+                .checked_add(json_string_length(&field.name)?)?
+                .checked_add(1)?
+                .checked_add(value.json_text)?;
+        }
+        kept = kept.checked_add(grown_text_capacity(text)?)?;
+        Some(KeyConversion {
+            kept,
+            transient: KEY_CONVERSION_TRANSIENT_BYTES,
+        })
+    }
+
     #[inline]
     fn inner(&self) -> &BranchKeyInner {
         match self.0.borrow() {
@@ -359,7 +670,7 @@ impl BranchKey {
     }
 
     /// The seed this key is partitioned by: the first eight bytes of its fingerprint. A key lands
-    /// in partition `seed mod n` of a branch declared with n partitions.
+    /// in partition `seed mod n` of a parametrizer declared with n partitions.
     pub(crate) fn partition_seed(&self) -> PartitionSeed {
         self.inner().fingerprint.partition_seed()
     }
@@ -695,6 +1006,54 @@ mod tests {
             .assured("a present remote key decodes to a present branch key");
 
         assert_eq!(key.as_str(), r#"{"tenant":"acme"}"#);
+    }
+
+    #[test]
+    fn direct_canonical_writer_keeps_the_persisted_json_bytes() {
+        use meticulous::ResultExt as _;
+
+        let fields = [
+            ("z_text", RuntimeValue::String("\u{1}\"\\é".repeat(32))),
+            (
+                "b_list",
+                RuntimeValue::Vec(vec![
+                    RuntimeValue::String("north".to_string()),
+                    RuntimeValue::Array(vec![RuntimeValue::Bool(false), RuntimeValue::I64(-7)]),
+                ]),
+            ),
+            (
+                "c_datetime",
+                RuntimeValue::Datetime(
+                    chrono::DateTime::parse_from_rfc3339("2026-12-09T12:34:56.123456789+05:30")
+                        .assured("the datetime parses"),
+                ),
+            ),
+            (
+                "d_duration",
+                RuntimeValue::Duration(nervix_models::DurationValue::from_nanoseconds(i64::MIN)),
+            ),
+            (
+                "e_f32",
+                RuntimeValue::F32(ordered_float::OrderedFloat(-0.0)),
+            ),
+            (
+                "f_f64",
+                RuntimeValue::F64(ordered_float::OrderedFloat(-1.0e-300)),
+            ),
+        ];
+        let key = BranchKey::from_fields(fields.into_iter().map(|(name, value)| {
+            (
+                FieldName::parse(name).assured("a test field name is valid"),
+                value,
+            )
+        }))
+        .assured("the test fields make a key");
+
+        let mut legacy = serde_json::Map::new();
+        for (name, value) in &key.inner().fields {
+            legacy.insert(name.as_str().to_string(), value.to_json_value());
+        }
+        assert_eq!(key.as_str(), serde_json::Value::Object(legacy).to_string());
     }
 
     #[test]

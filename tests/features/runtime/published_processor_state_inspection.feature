@@ -13,7 +13,7 @@ Feature: Typed inspection of published deduplicator keys and window state
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (tenant string, event_id integer, secret string);
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE SCHEMA tenant_key (tenant STRING);
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY incoming SCHEMA event PARAMETRIZED BY by_tenant;
       CREATE RELAY unique_events SCHEMA event PARAMETRIZED BY by_tenant;
       CREATE VHOST edge published-dedup-{{test_id}}.example.com;
@@ -21,7 +21,7 @@ Feature: Typed inspection of published deduplicator keys and window state
       CREATE HTTP ENDPOINT INGESTOR events FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO incoming INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE DEDUPLICATOR remembered FROM incoming
         DEDUPLICATE ON input.event_id, input.secret MAX TIME 1h PARAMETRIZED BY by_tenant
         TO unique_events INHERIT ALL FLUSH IMMEDIATE;
@@ -87,7 +87,16 @@ Feature: Typed inspection of published deduplicator keys and window state
       keys: 4
       state bytes:
       """
+    And the last command output contains
+      """
+      private state bytes:
+      """
     And the last processor description matches the last inspected counts
+    When these Plexus commands are executed on the leader node
+      """
+      STOP;
+      """
+    Then every node eventually reports held memory "state" between 0 and 0 bytes
 
     Examples:
       | cluster_size |
@@ -109,7 +118,7 @@ Feature: Typed inspection of published deduplicator keys and window state
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (tenant string, value integer, secret string);
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE SCHEMA tenant_key (tenant STRING);
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY incoming SCHEMA event PARAMETRIZED BY by_tenant;
       CREATE RELAY summaries SCHEMA summary PARAMETRIZED BY by_tenant;
       CREATE VHOST edge published-window-{{test_id}}.example.com;
@@ -117,7 +126,7 @@ Feature: Typed inspection of published deduplicator keys and window state
       CREATE HTTP ENDPOINT INGESTOR events FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO incoming INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE WINDOW PROCESSOR retained FROM incoming
         WIDTH 3 MESSAGES 1h DURATION STEP 3 MESSAGES MAX STATE SIZE 1MiB PARAMETRIZED BY by_tenant
         TO summaries SET samples = COUNT(input.value), total = SUM(input.value), tag = FIRST(input.secret);
@@ -150,6 +159,7 @@ Feature: Typed inspection of published deduplicator keys and window state
       {"branch":{"tenant":"west"},"fields":{"tenant":"west","value":200,"secret":"\u003cmasked\u003e","sequence":1,"argument_0":200,"argument_1":200,"argument_2":"\u003cmasked\u003e"}}
       """
     And the last window state has 2 branch headers for 2 retained rows each
+    And the last state page reports private bytes and shared input
     And the last processor state redacts "secret" in section "rows"
     And the last processor state redacts "argument_2" in section "rows"
     And the last processor state never carries the bytes of "east-ten", "east-twenty", "west-hundred" or "west-two-hundred"
@@ -165,6 +175,10 @@ Feature: Typed inspection of published deduplicator keys and window state
       rows: 4
       state bytes:
       """
+    And the last command output contains
+      """
+      shared memory held by node:
+      """
     And the last processor description matches the last inspected counts
 
     When http payload is posted to node "node-1" with host "published-window-{{test_id}}.example.com" path "/events"
@@ -172,6 +186,7 @@ Feature: Typed inspection of published deduplicator keys and window state
       {"tenant":"east","value":30,"secret":"east-thirty"}
       """
     Then within "30s" client "reader" sees window "retained" hold 2 rows
+    And the last state page reports less shared input
     And the last processor state counts 2 rows in 2 branches
     And the last processor state section "rows" rows match
       """
@@ -194,6 +209,11 @@ Feature: Typed inspection of published deduplicator keys and window state
     And the last processor state has no "rows" rows
     And the last window state keeps an empty branch header after sequence 3
     And the last inspection JSON is the complete typed envelope
+    When these Plexus commands are executed on the leader node
+      """
+      STOP;
+      """
+    Then every node eventually reports held memory "state" between 0 and 0 bytes
 
     Examples:
       | cluster_size |
@@ -214,7 +234,7 @@ Feature: Typed inspection of published deduplicator keys and window state
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (tenant string, event_id integer, secret string);
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE SCHEMA tenant_key (tenant STRING);
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY incoming SCHEMA event PARAMETRIZED BY by_tenant;
       CREATE RELAY unique_events SCHEMA event PARAMETRIZED BY by_tenant;
       CREATE VHOST edge published-dedup-{{test_id}}.example.com;
@@ -222,7 +242,7 @@ Feature: Typed inspection of published deduplicator keys and window state
       CREATE HTTP ENDPOINT INGESTOR events FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO incoming INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE DEDUPLICATOR remembered FROM incoming
         DEDUPLICATE ON input.event_id, input.secret MAX TIME 5s PARAMETRIZED BY by_tenant
         TO unique_events INHERIT ALL FLUSH IMMEDIATE;
@@ -269,7 +289,7 @@ Feature: Typed inspection of published deduplicator keys and window state
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (tenant string, message string);
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE SCHEMA tenant_key (tenant STRING);
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY incoming SCHEMA event PARAMETRIZED BY by_tenant;
       CREATE RELAY summaries SCHEMA summary PARAMETRIZED BY by_tenant;
       CREATE VHOST edge paged-window-{{test_id}}.example.com;
@@ -277,7 +297,7 @@ Feature: Typed inspection of published deduplicator keys and window state
       CREATE HTTP ENDPOINT INGESTOR events FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 4MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO incoming INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE WINDOW PROCESSOR retained FROM incoming
         WIDTH 100 MESSAGES 1h DURATION STEP 100 MESSAGES MAX STATE SIZE 64MiB PARAMETRIZED BY by_tenant
         TO summaries SET samples = COUNT(input.message);
@@ -322,7 +342,7 @@ Feature: Typed inspection of published deduplicator keys and window state
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (tenant string, message string);
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE SCHEMA tenant_key (tenant STRING);
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY incoming SCHEMA event PARAMETRIZED BY by_tenant;
       CREATE RELAY summaries SCHEMA summary PARAMETRIZED BY by_tenant;
       CREATE VHOST edge sectioned-window-{{test_id}}.example.com;
@@ -330,7 +350,7 @@ Feature: Typed inspection of published deduplicator keys and window state
       CREATE HTTP ENDPOINT INGESTOR events FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 4MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO incoming INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE WINDOW PROCESSOR retained FROM incoming
         WIDTH 100 MESSAGES 1h DURATION STEP 100 MESSAGES MAX STATE SIZE 64MiB PARAMETRIZED BY by_tenant
         TO summaries SET samples = COUNT(input.message);
@@ -370,7 +390,7 @@ Feature: Typed inspection of published deduplicator keys and window state
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (tenant string, seq integer);
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE SCHEMA tenant_key (tenant STRING);
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY incoming SCHEMA event PARAMETRIZED BY by_tenant;
       CREATE RELAY outgoing SCHEMA event PARAMETRIZED BY by_tenant;
       CREATE VHOST edge sealed-windows-{{test_id}}.example.com;
@@ -378,7 +398,7 @@ Feature: Typed inspection of published deduplicator keys and window state
       CREATE HTTP ENDPOINT INGESTOR events FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO incoming INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE WINDOW PROCESSOR retained FROM incoming
         WIDTH 10 MESSAGES 1h DURATION STEP 10 MESSAGES MAX STATE SIZE 1MiB
         PARAMETRIZED BY by_tenant

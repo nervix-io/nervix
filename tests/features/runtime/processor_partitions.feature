@@ -3,7 +3,7 @@ Feature: Partitioned processors and generators
   Processors keep one supervisor and branch registry per partition. The partition's state and
   materialized reads follow that partition's owner.
 
-  Scenario Outline: A deduplicator runs each branch partition on its scheduled owner
+  Scenario Outline: A deduplicator runs each parametrizer partition on its scheduled owner
     Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
     And the production sticky scheduler is configured
     And a <cluster_size> node nervix cluster is started
@@ -19,7 +19,7 @@ Feature: Partitioned processors and generators
         (tenant string, seq integer, amount integer);
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE SCHEMA tenant_key (tenant STRING);
-      CREATE PARAMETRIZER tenants SCHEMA tenant_key TTL 5m PARTITIONS 2;
+      CREATE PARAMETRIZER tenants SCHEMA tenant_key TTL 5m PARTITIONS 2 MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY events SCHEMA event PARAMETRIZED BY tenants;
       CREATE RELAY unique_events SCHEMA event PARAMETRIZED BY tenants;
       CREATE VHOST edge partition-{{test_id}}.example.com;
@@ -27,7 +27,7 @@ Feature: Partitioned processors and generators
       CREATE HTTP ENDPOINT INGESTOR event_ingestor FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO events INHERIT ALL PARAMETRIZED BY tenants SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE DEDUPLICATOR distinct_events FROM events
         DEDUPLICATE ON input.seq MAX TIME 10m PARAMETRIZED BY tenants
         TO unique_events INHERIT ALL FLUSH IMMEDIATE;
@@ -147,7 +147,7 @@ Feature: Partitioned processors and generators
         (tenant string, seq integer, amount integer);
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE SCHEMA tenant_key (tenant STRING);
-      CREATE PARAMETRIZER tenants SCHEMA tenant_key TTL 5m PARTITIONS 2;
+      CREATE PARAMETRIZER tenants SCHEMA tenant_key TTL 5m PARTITIONS 2 MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY events SCHEMA event PARAMETRIZED BY tenants
         WITH MATERIALIZED STATE LAST BY TIMESTAMP;
       CREATE RELAY generated_events SCHEMA event PARAMETRIZED BY tenants;
@@ -156,7 +156,7 @@ Feature: Partitioned processors and generators
       CREATE HTTP ENDPOINT INGESTOR event_ingestor FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec TIMESTAMP NOW
         TO events INHERIT ALL PARAMETRIZED BY tenants SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE GENERATOR sampled_events USING MATERIALIZED STATE events EACH 100ms
         PARAMETRIZED BY tenants
         TO generated_events SET tenant = branch.tenant,
@@ -241,7 +241,7 @@ Feature: Partitioned processors and generators
         FROM WIRE SCHEMA metric_wire
         TO SCHEMA metric;
         CREATE IF NOT EXISTS SCHEMA tenant_branch ( tenant STRING );
-        CREATE IF NOT EXISTS PARAMETRIZER by_metric_ingestor SCHEMA tenant_branch TTL 5m PARTITIONS 2;
+        CREATE IF NOT EXISTS PARAMETRIZER by_metric_ingestor SCHEMA tenant_branch TTL 5m PARTITIONS 2 MAX BRANCHES 1024 EVICT LRU;
         CREATE RELAY metrics SCHEMA metric PARAMETRIZED BY by_metric_ingestor;
         CREATE RELAY metric_summaries SCHEMA metric_summary PARAMETRIZED BY by_metric_ingestor;
         CREATE VHOST edge http-{{test_id}}.example.com;
@@ -253,8 +253,7 @@ Feature: Partitioned processors and generators
         INHERIT ALL
         PARAMETRIZED BY by_metric_ingestor
         SET tenant = message.tenant
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE WINDOW PROCESSOR restart_latency FROM metrics
         WIDTH 3 MESSAGES
         STEP 3 MESSAGES
@@ -320,7 +319,7 @@ Feature: Partitioned processors and generators
     And the production sticky scheduler is configured
     And a <cluster_size> node nervix cluster is started
     And node "node-1" has state-counting WASM processor fixture resource directory "wasm_processor"
-    And a state-counting WASM reset graph with 2 branch partitions is running
+    And a state-counting WASM reset graph with 2 parametrizer partitions is running
     When these Plexus commands are executed through the client on the leader node
       """
       SHOW CLUSTER STATUS;
@@ -404,7 +403,7 @@ Feature: Partitioned processors and generators
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (tenant string, seq integer, amount integer);
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE SCHEMA tenant_key (tenant STRING);
-      CREATE PARAMETRIZER tenants SCHEMA tenant_key TTL 5m PARTITIONS 2;
+      CREATE PARAMETRIZER tenants SCHEMA tenant_key TTL 5m PARTITIONS 2 MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY left_events SCHEMA event PARAMETRIZED BY tenants;
       CREATE RELAY right_events SCHEMA event PARAMETRIZED BY tenants;
       CREATE RELAY joined_events SCHEMA event PARAMETRIZED BY tenants;
@@ -414,11 +413,11 @@ Feature: Partitioned processors and generators
       CREATE HTTP ENDPOINT INGESTOR left_ingestor FROM left_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO left_events INHERIT ALL PARAMETRIZED BY tenants SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE HTTP ENDPOINT INGESTOR right_ingestor FROM right_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO right_events INHERIT ALL PARAMETRIZED BY tenants SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE CORRELATOR join_events LEFT FROM left_events RIGHT FROM right_events
         CORRELATE WHERE left.seq = right.seq MATCH EARLIEST MAX TIME 5m
         ON CORRELATION TIMEOUT DROP, DROP PARAMETRIZED BY tenants
@@ -475,7 +474,7 @@ Feature: Partitioned processors and generators
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (tenant string, seq integer, amount integer);
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE SCHEMA tenant_key (tenant STRING);
-      CREATE PARAMETRIZER tenants SCHEMA tenant_key TTL 5m PARTITIONS 2;
+      CREATE PARAMETRIZER tenants SCHEMA tenant_key TTL 5m PARTITIONS 2 MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY events SCHEMA event PARAMETRIZED BY tenants;
       CREATE RELAY preferences SCHEMA event PARAMETRIZED BY tenants
         WITH MATERIALIZED STATE LAST BY TIMESTAMP;
@@ -486,11 +485,11 @@ Feature: Partitioned processors and generators
       CREATE HTTP ENDPOINT INGESTOR state_ingestor FROM state_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec TIMESTAMP NOW
         TO preferences INHERIT ALL PARAMETRIZED BY tenants SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE HTTP ENDPOINT INGESTOR event_ingestor FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO events INHERIT ALL PARAMETRIZED BY tenants SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE JUNCTION enrich FROM events PARAMETRIZED BY tenants
         USING MATERIALIZED STATE preferences REQUIRED WAIT
         TO enriched INHERIT ALL SET amount = relay_state.preferences.amount
@@ -560,7 +559,7 @@ Feature: Partitioned processors and generators
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (tenant string, seq integer, amount integer);
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE SCHEMA tenant_key (tenant STRING);
-      CREATE PARAMETRIZER tenants SCHEMA tenant_key TTL 5m PARTITIONS 2;
+      CREATE PARAMETRIZER tenants SCHEMA tenant_key TTL 5m PARTITIONS 2 MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY events SCHEMA event PARAMETRIZED BY tenants;
       CREATE RELAY checks SCHEMA event PARAMETRIZED BY tenants;
       CREATE RELAY preferences SCHEMA event PARAMETRIZED BY tenants
@@ -573,15 +572,15 @@ Feature: Partitioned processors and generators
       CREATE HTTP ENDPOINT INGESTOR state_ingestor FROM state_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec TIMESTAMP NOW
         TO preferences INHERIT ALL PARAMETRIZED BY tenants SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE HTTP ENDPOINT INGESTOR event_ingestor FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO events INHERIT ALL PARAMETRIZED BY tenants SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE HTTP ENDPOINT INGESTOR check_ingestor FROM check_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO checks INHERIT ALL PARAMETRIZED BY tenants SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE JUNCTION enrich FROM events PARAMETRIZED BY tenants
         USING MATERIALIZED STATE preferences REQUIRED WAIT
         TO enriched INHERIT ALL SET amount = relay_state.preferences.amount

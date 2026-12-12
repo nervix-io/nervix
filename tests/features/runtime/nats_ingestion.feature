@@ -19,7 +19,7 @@ Feature: NATS ingestion
         FROM WIRE SCHEMA notification_wire
         TO SCHEMA notification;
         CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
-        CREATE IF NOT EXISTS PARAMETRIZER by_nats_notifications SCHEMA user_id_branch TTL 5m;
+        CREATE IF NOT EXISTS PARAMETRIZER by_nats_notifications SCHEMA user_id_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
         CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_nats_notifications;
         CREATE NATS CLIENT nats_main
         CONFIG {
@@ -33,8 +33,7 @@ Feature: NATS ingestion
         INHERIT ALL
         PARAMETRIZED BY by_nats_notifications
         SET user_id = message.user_id
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE SUBSCRIPTION notifications_subscription TO notifications;
         START;
       """
@@ -81,7 +80,7 @@ Feature: NATS ingestion
         FROM WIRE SCHEMA notification_wire
         TO SCHEMA notification;
         CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
-        CREATE IF NOT EXISTS PARAMETRIZER by_nats_notifications SCHEMA user_id_branch TTL 5m;
+        CREATE IF NOT EXISTS PARAMETRIZER by_nats_notifications SCHEMA user_id_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
         CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_nats_notifications;
         CREATE NATS CLIENT nats_main
         CONFIG {
@@ -94,8 +93,7 @@ Feature: NATS ingestion
         INHERIT ALL
         PARAMETRIZED BY by_nats_notifications
         SET user_id = message.user_id
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE SUBSCRIPTION notifications_subscription TO notifications;
         START;
       """
@@ -156,8 +154,7 @@ Feature: NATS ingestion
         TO notifications
         INHERIT ALL
         UNPARAMETRIZED
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       CREATE SUBSCRIPTION notifications_subscription TO notifications;
       START;
       """
@@ -235,7 +232,7 @@ Feature: NATS ingestion
       CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE NATS CLIENT nats_main CONFIG {
         'addr' = '{{nats_addr}}'
-      };
+      } INGESTOR { 'max_pull_bytes' = 1048576 };
       CREATE NATS STREAM INGESTOR nats_orders
         FROM nats_main STREAM 'orders_{{test_id}}' CONSUMER 'nervix_{{test_id}}'
           MODE <mode>
@@ -244,8 +241,7 @@ Feature: NATS ingestion
         TO notifications
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION notifications_subscription TO notifications;
       START;
       """
@@ -286,6 +282,147 @@ Feature: NATS ingestion
       | 3            | 1             | ACK SEQUENTIAL | ACK SEQUENTIAL ACK TIMEOUT 10s RETRY POLICY BACKOFF 100ms MAX 1s                        |
       | 3            | 1             | ACK PARALLEL   | ACK PARALLEL MAX 4 BATCH TIMEOUT 50ms ACK TIMEOUT 10s RETRY POLICY BACKOFF 100ms MAX 1s |
 
+  @nats_stream_ingestion
+  Scenario Outline: A NATS STREAM ingestor skips one oversized message and reads the next one
+    Given NATS is running
+    And a NATS endpoint the scenario controls is configured
+    And runtime replication is configured with replica count <replica_count> and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    And client "observer" is connected to the leader node
+    And NATS JetStream stream "sized_{{test_id}}" exists for subject "sized_{{test_id}}"
+    And NATS JetStream durable pull consumer "nervix_{{test_id}}" exists on stream "sized_{{test_id}}" with a request limit of 256 bytes
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE SCHEMA event (name STRING);
+      CREATE WIRE JSON SCHEMA event_wire MODE STRICT (name string);
+      CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
+      CREATE NATS CLIENT nats_main CONFIG { 'addr' = '{{nats_controlled_addr}}' }
+        INGESTOR { 'max_pull_bytes' = '256' };
+      CREATE NATS STREAM INGESTOR intake
+        FROM nats_main STREAM 'sized_{{test_id}}' CONSUMER 'nervix_{{test_id}}' MODE <mode>
+          RETRY POLICY BACKOFF 100ms MAX 1s
+        ON QUIESCE SUSPEND DECODE USING event_codec
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
+      CREATE SUBSCRIPTION events_subscription TO events;
+      START;
+      """
+    Then within "30s" NATS JetStream consumer "nervix_{{test_id}}" of stream "sized_{{test_id}}" has a waiting pull request
+    # Allow the one-message check through, then hold its terminal acknowledgement. The body has
+    # reached the driver's read path while the ingestor still has the rejection in flight.
+    When the controlled NATS endpoint holds what each client sends after 1 publishes
+    And NATS JetStream message is published to subject "sized_{{test_id}}"
+      """
+      {"name":"abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz"}
+      """
+    Then within "30s" the controlled NATS endpoint has stopped reading a publish
+    And every node eventually reports held memory "ingest" between 0 and 0 bytes
+    When the controlled NATS endpoint forwards everything
+    And NATS JetStream message is published to subject "sized_{{test_id}}"
+      """
+      {"name":"next"}
+      """
+    Then within "30s" client "observer" receives a runtime error containing "NATS JetStream message at stream sequence 1"
+    And within "30s" the relay subscription receives payloads in order
+      """
+      "name":"next"
+      """
+    And within "30s" NATS JetStream consumer "nervix_{{test_id}}" of stream "sized_{{test_id}}" delivers each of its 2 messages once and acknowledges them all
+    And within "30s" DESCRIBE INGESTOR "intake" on the leader node contains
+      """
+      nervix_ingestor_oversized_payloads_total: 1
+      """
+
+    Examples:
+      | cluster_size | replica_count | mode                                                  |
+      | 1            | 0             | ACK SEQUENTIAL ACK TIMEOUT 10s                        |
+      | 1            | 0             | ACK PARALLEL MAX 4 BATCH TIMEOUT 50ms ACK TIMEOUT 10s |
+      | 3            | 1             | ACK SEQUENTIAL ACK TIMEOUT 10s                        |
+      | 3            | 1             | ACK PARALLEL MAX 4 BATCH TIMEOUT 50ms ACK TIMEOUT 10s |
+
+  Scenario Outline: A NATS STREAM ingestor reports when the consumer allows fewer bytes per pull
+    Given NATS is running
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    And NATS JetStream stream "limited_{{test_id}}" exists for subject "limited_{{test_id}}"
+    And NATS JetStream durable pull consumer "nervix_{{test_id}}" exists on stream "limited_{{test_id}}" with a request limit of 128 bytes
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE SCHEMA event (name STRING);
+      CREATE WIRE JSON SCHEMA event_wire MODE STRICT (name string);
+      CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
+      CREATE NATS CLIENT nats_main CONFIG { 'addr' = '{{nats_addr}}' }
+        INGESTOR { 'max_pull_bytes' = 256 };
+      CREATE NATS STREAM INGESTOR intake
+        FROM nats_main STREAM 'limited_{{test_id}}' CONSUMER 'nervix_{{test_id}}'
+          MODE ACK SEQUENTIAL ACK TIMEOUT 10s RETRY POLICY BACKOFF 100ms MAX 1s
+        ON QUIESCE SUSPEND DECODE USING event_codec
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
+      START;
+      """
+    Then within "30s" DESCRIBE INGESTOR "intake" on the leader node contains
+      """
+      allows 128 bytes per pull, below max_pull_bytes 256
+      """
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
+  # One pull of a NATS STREAM ingestor asks for its whole ACK PARALLEL window, and the inbox the pull
+  # delivers to holds every delivery that pull may bring. A window above the 65,536 messages the
+  # NATS driver's subscriptions hold by default loses no delivery, so the consumer delivers each
+  # stored message once and the ingestor acknowledges them all.
+  @nats_stream_ingestion @slots_4
+  Scenario Outline: A NATS STREAM pull for more deliveries than the driver's default subscription holds delivers each message once
+    Given NATS is running
+    Given runtime replication is configured with replica count <replica_count> and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    And NATS JetStream stream "bulk_{{test_id}}" exists for subject "bulk_{{test_id}}"
+    And NATS JetStream durable pull consumer "nervix_{{test_id}}" exists on stream "bulk_{{test_id}}" and lets 100000 deliveries await acknowledgement for "10m" each
+    And 100000 NATS JetStream messages are published to subject "bulk_{{test_id}}"
+      """
+      {"user_id":41}
+      """
+    When these Plexus commands are executed
+      """
+      CREATE SCHEMA notification (user_id I64);
+      CREATE WIRE JSON SCHEMA notification_wire MODE STRICT (user_id integer);
+      CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
+      CREATE NATS CLIENT nats_main CONFIG {
+        'addr' = '{{nats_addr}}'
+      } INGESTOR { 'max_pull_bytes' = 33554432 };
+      CREATE NATS STREAM INGESTOR nats_bulk
+        FROM nats_main STREAM 'bulk_{{test_id}}' CONSUMER 'nervix_{{test_id}}'
+          MODE ACK PARALLEL MAX 100000 BATCH TIMEOUT 50ms ACK TIMEOUT 10m RETRY POLICY BACKOFF 100ms MAX 1s
+        ON QUIESCE SUSPEND DECODE USING notification_codec
+        TO notifications
+          INHERIT ALL
+          UNPARAMETRIZED
+          FLUSH IMMEDIATE;
+      START;
+      """
+    Then within "900s" NATS JetStream consumer "nervix_{{test_id}}" of stream "bulk_{{test_id}}" delivers each of its 100000 messages once and acknowledges them all
+
+    Examples:
+      | cluster_size | replica_count |
+      | 1            | 0             |
+      | 3            | 1             |
+
   # A delivery whose record cannot be emitted is rejected once its ACK TIMEOUT passes. The ingestor
   # negatively acknowledges it on the stream, so the consumer delivers it again when the ingestor
   # reads on its RETRY POLICY, and the consumer acknowledges it once the emitter recovers.
@@ -309,7 +446,7 @@ Feature: NATS ingestion
       CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE NATS CLIENT nats_main CONFIG {
         'addr' = '{{nats_addr}}'
-      };
+      } INGESTOR { 'max_pull_bytes' = 1048576 };
       CREATE NATS STREAM INGESTOR nats_orders
         FROM nats_main STREAM 'redelivered_{{test_id}}' CONSUMER 'nervix_{{test_id}}'
           MODE ACK SEQUENTIAL ACK TIMEOUT 500ms RETRY POLICY BACKOFF 100ms MAX 200ms
@@ -317,15 +454,13 @@ Feature: NATS ingestion
         TO notifications
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE NATS SUBJECT EMITTER nats_forward FROM notifications
         TO nats_main SUBJECT 'redelivered_out_{{test_id}}'
           MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s
-        ENCODE USING notification_codec
+        ON LOST IN FLIGHT RESEND ENCODE USING notification_codec
           INHERIT ALL
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION notifications_subscription TO notifications;
       START;
       """
@@ -355,8 +490,8 @@ Feature: NATS ingestion
       | 3            | 1             |
 
   # Nervix creates no stream: an ingestor whose stream an operator has not provisioned reports the
-  # stream by name as misconfigured, and keeps reporting it while it retries at its retry policy's
-  # MAX.
+  # stream by name as misconfigured. Retries start at BACKOFF and grow up to MAX while the stream
+  # is missing.
   @nats_stream_ingestion
   Scenario Outline: A NATS STREAM ingestor whose stream does not exist reports the stream by name
     Given NATS is running
@@ -373,7 +508,7 @@ Feature: NATS ingestion
       CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE NATS CLIENT nats_main CONFIG {
         'addr' = '{{nats_addr}}'
-      };
+      } INGESTOR { 'max_pull_bytes' = 1048576 };
       CREATE NATS STREAM INGESTOR nats_orders
         FROM nats_main STREAM 'absent_{{test_id}}' CONSUMER 'nervix_{{test_id}}'
           MODE ACK SEQUENTIAL ACK TIMEOUT 10s RETRY POLICY BACKOFF 100ms MAX 1s
@@ -381,18 +516,14 @@ Feature: NATS ingestion
         TO notifications
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       START;
       """
     Then within "30s" DESCRIBE INGESTOR "nats_orders" on the leader node contains
       """
       misconfigured: NATS stream 'absent_{{test_id}}' does not exist
       """
-    And the last command output contains
-      """
-      reconnect backoff: 1s
-      """
+    And the last command output reports a reconnect backoff from "100ms" through "1s"
     And NATS JetStream holds no stream "absent_{{test_id}}"
 
     Examples:
@@ -419,7 +550,7 @@ Feature: NATS ingestion
       CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE NATS CLIENT nats_main CONFIG {
         'addr' = '{{nats_addr}}'
-      };
+      } INGESTOR { 'max_pull_bytes' = 1048576 };
       CREATE NATS STREAM INGESTOR nats_orders
         FROM nats_main STREAM 'unconsumed_{{test_id}}' CONSUMER 'missing_{{test_id}}'
           MODE ACK SEQUENTIAL ACK TIMEOUT 10s RETRY POLICY BACKOFF 100ms MAX 1s
@@ -427,8 +558,7 @@ Feature: NATS ingestion
         TO notifications
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       START;
       """
     Then within "30s" DESCRIBE INGESTOR "nats_orders" on the leader node contains
@@ -467,7 +597,7 @@ Feature: NATS ingestion
       CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE NATS CLIENT nats_main CONFIG {
         'addr' = '{{nats_addr}}'
-      };
+      } INGESTOR { 'max_pull_bytes' = 1048576 };
       CREATE NATS STREAM INGESTOR nats_orders
         FROM nats_main STREAM 'suspended_{{test_id}}' CONSUMER 'nervix_{{test_id}}'
           MODE ACK SEQUENTIAL ACK TIMEOUT 10s RETRY POLICY BACKOFF 100ms MAX 1s
@@ -475,8 +605,7 @@ Feature: NATS ingestion
         TO notifications
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION notifications_subscription TO notifications;
       START;
       """
@@ -538,13 +667,12 @@ Feature: NATS ingestion
       CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE NATS CLIENT nats_main CONFIG {
         'addr' = '{{nats_release_peer}}', 'timeout_ms' = 500
-      };
+      } INGESTOR { 'max_pull_bytes' = 1048576 };
       CREATE NATS STREAM INGESTOR nats_orders
         FROM nats_main STREAM 'release_{{test_id}}' CONSUMER 'nervix_{{test_id}}'
           MODE ACK SEQUENTIAL ACK TIMEOUT 10s RETRY POLICY BACKOFF 100ms MAX 1s
         ON QUIESCE SUSPEND DECODE USING notification_codec
-        TO notifications INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        TO notifications INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       START;
       """
     Then within "30s" NATS JetStream consumer "nervix_{{test_id}}" of stream "release_{{test_id}}" has a waiting pull request
@@ -590,7 +718,7 @@ Feature: NATS ingestion
       CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE NATS CLIENT nats_main CONFIG {
         'addr' = '{{nats_addr}}'
-      };
+      } INGESTOR { 'max_pull_bytes' = 1048576 };
       CREATE NATS STREAM INGESTOR nats_orders
         FROM nats_main STREAM 'first_{{test_id}}' CONSUMER 'nervix_{{test_id}}'
           MODE ACK SEQUENTIAL ACK TIMEOUT 10s RETRY POLICY BACKOFF 100ms MAX 1s
@@ -598,8 +726,7 @@ Feature: NATS ingestion
         TO notifications
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION notifications_subscription TO notifications;
       START;
       """
@@ -678,7 +805,7 @@ Feature: NATS ingestion
       CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE NATS CLIENT nats_main CONFIG {
         'addr' = '{{nats_addr}}'
-      };
+      } INGESTOR { 'max_pull_bytes' = 1048576 };
       CREATE NATS STREAM INGESTOR nats_orders
         FROM nats_main STREAM 'failover_{{test_id}}' CONSUMER 'nervix_{{test_id}}'
           MODE ACK SEQUENTIAL ACK TIMEOUT 10s RETRY POLICY BACKOFF 100ms MAX 1s
@@ -686,15 +813,13 @@ Feature: NATS ingestion
         TO notifications
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE NATS SUBJECT EMITTER nats_forward FROM notifications
         TO nats_main SUBJECT 'failover_out_{{test_id}}'
           MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 1s
-        ENCODE USING notification_codec
+        ON LOST IN FLIGHT RESEND ENCODE USING notification_codec
           INHERIT ALL
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       START;
       DESCRIBE INGESTOR nats_orders;
       """

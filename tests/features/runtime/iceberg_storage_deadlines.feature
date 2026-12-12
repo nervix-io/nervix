@@ -24,7 +24,7 @@ Feature: Iceberg storage deadlines and retry ownership
         FROM notification_endpoint MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
         TO notifications INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE S3 CLIENT s3_main CONFIG {
         'endpoint' = '{{iceberg_objects}}',
         'region' = 'us-east-1',
@@ -40,7 +40,7 @@ Feature: Iceberg storage deadlines and retry ownership
       CREATE ICEBERG TABLE EMITTER iceberg_output FROM notifications
         TO s3_main TABLE 'storage_timeout_{{test_id}}' NAMESPACE '{{domain}}'
         LOCATION 's3://nervix-iceberg/tables/storage_timeout_{{test_id}}'
-        CATALOG iceberg_catalog COMMIT EACH 100ms MAX SIZE 1MiB MODE ACK RETRY POLICY BACKOFF 2s MAX 2s VALUES { 'user_id' = input.user_id } FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        CATALOG iceberg_catalog COMMIT EACH 100ms MAX SIZE 1MiB MODE ACK RETRY POLICY BACKOFF 2s MAX 2s VALUES { 'user_id' = input.user_id } FLUSH IMMEDIATE;
       START;
       """
     Then within "30s" DESCRIBE EMITTER "iceberg_output" on the leader node contains

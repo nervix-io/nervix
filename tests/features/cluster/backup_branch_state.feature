@@ -21,7 +21,7 @@ Feature: Deduplicator and window state in backup archives
         latency_p0 F64 OPTIONAL
       );
       CREATE SCHEMA tenant_key ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 30m;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 30m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY payments SCHEMA payment PARAMETRIZED BY by_tenant;
       CREATE RELAY unique_payments SCHEMA payment PARAMETRIZED BY by_tenant;
       CREATE RELAY metrics SCHEMA metric PARAMETRIZED BY by_tenant;
@@ -32,13 +32,11 @@ Feature: Deduplicator and window state in backup archives
       CREATE HTTP ENDPOINT INGESTOR payment_ingestor FROM payment_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING payment_codec
         TO payments INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE HTTP ENDPOINT INGESTOR metric_ingestor FROM metric_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING metric_codec
         TO metrics INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE DEDUPLICATOR unique_payment_filter FROM payments
         DEDUPLICATE ON input.transaction_id, input.amount
         MAX TIME 3m
@@ -243,7 +241,7 @@ Feature: Deduplicator and window state in backup archives
       | 3            | 1             |
 
   @long_running
-  Scenario Outline: A stopped cut taken as soon as STOP returns holds the windows whose last writes outlast the stop grace
+  Scenario Outline: A stopped cut taken as soon as STOP returns holds the windows whose last writes are slow
     Given runtime replication is configured with replica count <replica_count> and snapshot interval "10m"
     And the production sticky scheduler is configured
     And a <cluster_size> node nervix cluster is started
@@ -292,7 +290,9 @@ Feature: Deduplicator and window state in backup archives
       """
     And the CLI backs up "domain {{domain}}" from node "{{leader}}" into "stopped.nvxb" reporting JSON
     Then the CLI backup succeeded with a JSON report naming domain "{{domain}}"
-    And backup archives "running.nvxb" and "stopped.nvxb" have identical deduplicator and window state
+    # The quiesced cut archived each window as a final copy while its branch kept running; the STOP
+    # publishes the unchanged window once more as its final copy, one generation later.
+    And backup archives "running.nvxb" and "stopped.nvxb" have identical deduplicator and window state, each window published once more as the stop's final copy
 
     Examples:
       | cluster_size | replica_count |

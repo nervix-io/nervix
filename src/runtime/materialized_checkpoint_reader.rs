@@ -22,12 +22,14 @@
 
 use error_stack::{Report, ResultExt as _};
 use meticulous::ResultExt as _;
-use nervix_execution::{ChargedBytes, CpuClass, Executor, MemoryClass, Reservation};
+use nervix_execution::{ChargedBytes, CpuForm, CpuSemaphore, Executor, MemoryClass, Reservation};
 use nervix_models::RemoteRuntimeRecordMetadata;
 
 use super::{
     MaterializedSnapshotError, SealedRecordIdentities, SealedSectionKind, SealedSnapshotHeader,
-    SealedSnapshotSummary, SealedSource, decode_rkyv,
+    SealedSnapshotSummary, SealedSource,
+    container_memory::{identity_decode_scratch, identity_decoded_bound},
+    decode_rkyv,
 };
 
 pub(crate) struct CapturedMaterializedCheckpoint {
@@ -72,7 +74,9 @@ impl CapturedMaterializedCheckpoint {
         let mut source = self.source;
         // A checkpoint is read here for a backup, a request whose caller is answered at once, so
         // a full bulk queue refuses the read as the reader's own decoding does.
-        let header = source.take_header(executor).await?;
+        let header = source
+            .take_header(executor, nervix_execution::CpuSemaphore::DataPath)
+            .await?;
         let _layout = header.metadata_layout(
             super::RestoredRows::Relay,
             executor.memory(MemoryClass::Relay).capacity_bytes,
@@ -117,16 +121,19 @@ impl MaterializedCheckpointReader {
             .source
             .take_section(SealedSectionKind::RecordIdentities, identity_limit)
             .await?;
-        let metadata_bytes = u64::try_from(bytes.len())
-            .verified("bounded identity bytes fit")
-            .checked_mul(8)
-            .ok_or_else(|| Report::new(MaterializedSnapshotError::MetadataTooLarge))?;
+        let length = u64::try_from(bytes.len()).verified("bounded identity bytes fit");
+        // The group keeps its remote identities, which the section's own representation bounds.
+        let metadata_bytes = identity_decoded_bound(length)?;
         let metadata = executor
             .reserve(MemoryClass::Bulk, metadata_bytes.max(1))
             .await
             .change_context(MaterializedSnapshotError::Admission)?;
-        let identities =
-            decode_rkyv::<SealedRecordIdentities>(executor, bytes, identity_limit).await?;
+        let (identities, scratch) = decode_rkyv::<SealedRecordIdentities>(
+            executor,
+            bytes,
+            identity_decode_scratch(length)?,
+        )
+        .await?;
         if identities.identities.is_empty() {
             return Err(MaterializedSnapshotError::decoding(
                 "materialized group has no identities",
@@ -141,17 +148,31 @@ impl MaterializedCheckpointReader {
                 "materialized records exceed their declared count",
             ));
         }
+        // The decoded identities keep their scratch until the projection that takes them apart is
+        // done, beside the charge the projected list keeps.
+        let kept = metadata.bytes();
+        let charge = metadata
+            .merge(scratch)
+            .change_context(MaterializedSnapshotError::Admission)?;
         let (identities, metadata) = executor
-            .run_cpu(CpuClass::Bulk, metadata, move |metadata, cancellation| {
-                let mut projected = Vec::with_capacity(identities.identities.len());
-                for identity in identities.identities {
-                    cancellation
-                        .check()
-                        .change_context(MaterializedSnapshotError::Execution)?;
-                    projected.push((identity.branch, identity.watermarks));
-                }
-                Ok::<_, Report<MaterializedSnapshotError>>((projected, metadata))
-            })
+            .run(
+                CpuForm::BySize(CpuSemaphore::DataPath),
+                charge,
+                move |charge, cancellation| {
+                    let mut projected = Vec::with_capacity(identities.identities.len());
+                    for identity in identities.identities {
+                        cancellation
+                            .check()
+                            .change_context(MaterializedSnapshotError::Execution)?;
+                        projected.push((identity.branch, identity.watermarks));
+                    }
+                    let (metadata, scratch) = charge
+                        .split(kept)
+                        .change_context(MaterializedSnapshotError::Admission)?;
+                    drop(scratch);
+                    Ok::<_, Report<MaterializedSnapshotError>>((projected, metadata))
+                },
+            )
             .await
             .change_context(MaterializedSnapshotError::Execution)??;
         let columns = self

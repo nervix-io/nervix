@@ -21,12 +21,12 @@ use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_connector::RecordEnvelope;
 use nervix_models::{
     AckMode, Assignment, AssignmentTarget, CodecName, ConnectorKind, CreateEmitter,
-    DomainPlacement, EmitterEntityModel, EmitterInstances, EmitterName, EnvelopeClauseForm,
-    EnvelopeClauseKind, EnvelopeValueType, Expression, FieldName, FlushPolicy, GeneralErrorPolicy,
-    HeaderValues, HttpRequestEmitter, InputCollectPolicy, MaterializedStateDependency, Model,
-    ModelKind, ModelName, NodePlacement, NodeRef, PropertyDeclaration, RelayName,
-    ResolvedParametrization, ResolvedParametrizerPartitions, RouteConstruction, ScheduledNodes,
-    SchemaDefinition, SchemaField, SchemaName, Unit, UnitKind, parse_duration_text,
+    DomainPlacement, EmitterInstances, EmitterName, EnvelopeClauseForm, EnvelopeClauseKind,
+    EnvelopeValueType, Expression, FieldName, FlushPolicy, HeaderValues, InputCollectPolicy,
+    MaterializedStateDependency, Model, ModelKind, ModelName, NodePlacement, NodeRef,
+    PropertyDeclaration, RelayName, ResolvedParametrization, ResolvedParametrizerPartitions,
+    RouteConstruction, ScheduledNodes, SchemaDefinition, SchemaField, SchemaName, Unit, UnitKind,
+    parse_duration_text,
 };
 use nervix_primitives::sync::{Arc, StdArc};
 use nervix_vm::{
@@ -41,7 +41,6 @@ use crate::{
     runtime_schema::CompiledSchema,
 };
 
-const HTTP_REQUEST_NAMESPACE: &str = "http_request";
 /// The internal namespace an envelope program writes its values into. No field reference a user
 /// writes names it: the program assigns it only through the bare targets this plan synthesizes.
 pub(crate) const ENVELOPE_NAMESPACE: &str = "envelope";
@@ -91,11 +90,6 @@ pub(crate) enum EmitterExecutionPlanError {
         emitter: EmitterName,
         connector: &'static str,
     },
-    #[error(
-        "{kind} emitter '{emitter}' has invalid request fields",
-        kind = HttpRequestEmitter::KIND
-    )]
-    HttpRequest { emitter: EmitterName },
     #[error("emitter '{emitter}' has an invalid ordering group expression")]
     OrderingGroup { emitter: EmitterName },
     #[error("emitter '{emitter}' has an invalid envelope")]
@@ -107,7 +101,7 @@ pub(crate) enum EmitterExecutionPlanError {
 pub(crate) struct EmitterInputPlan {
     pub(crate) relay: RelayName,
     pub(crate) from_where: Option<LoweredFilter>,
-    pub(crate) retention: PlannedRelayRetention,
+    pub(crate) retention: Option<PlannedRelayRetention>,
     pub(crate) partitions: Option<ResolvedParametrizerPartitions>,
 }
 
@@ -281,14 +275,14 @@ pub(crate) struct EmitterExecutionPlan {
     pub(crate) output_schema: Arc<CompiledSchema>,
     pub(crate) connector: EmitterStartPlan<DeclaredClientConfig>,
     pub(crate) route: Option<EmitterRoutePlan>,
-    pub(crate) http_request: Option<SpannedNode<Program>>,
     pub(crate) ordering_group: Option<EmitterOrderingGroupPlan>,
     /// The envelope every record carries, absent where the emitter writes none.
     pub(crate) envelope: Option<EmitterEnvelopePlan>,
     pub(crate) flush_policy: FlushPolicy,
     /// Whether handling an error with the emitter's arms can read the row it names.
     pub(crate) error_arms_read_rows: bool,
-    pub(crate) general_error_policy: GeneralErrorPolicy,
+    /// Whether the emitter publishes its records without a body, as `WITHOUT BODY` declares.
+    pub(crate) without_body: bool,
     pub(crate) materialized_state: Vec<MaterializedStateDependency>,
 }
 
@@ -354,7 +348,7 @@ impl EmitterExecutionPlan {
     }
 
     /// The unit plan the scheduled `units` of `emitter` form, refused unless they are exactly the
-    /// units its declaration and its inputs' shared branch give it.
+    /// units its declaration and its inputs' shared parametrizer give it.
     fn decide_units<'a>(
         emitter: &CreateEmitter,
         units: impl Iterator<Item = &'a Unit>,
@@ -473,7 +467,6 @@ impl EmitterExecutionPlan {
             },
         };
         let route = Self::route(emitter, &input_schema, &output_schema.arrow_schema())?;
-        let http_request = Self::http_request(emitter)?;
         let mut ordering_group = Self::ordering_group(emitter, &input_schema)?;
         if let Some(EmitterOrderingGroupPlan::Expression { sources, .. }) = &mut ordering_group
             && let nervix_models::EmitterEntity::Sqs(nervix_models::SqsEmitter::Queue(entity)) =
@@ -501,19 +494,19 @@ impl EmitterExecutionPlan {
             output_schema,
             connector,
             route,
-            http_request,
             ordering_group,
             envelope,
             flush_policy: emitter.flush_policy.clone(),
             error_arms_read_rows: emitter.error_arms.read_rows(),
-            general_error_policy: emitter.general_error_policy.clone(),
+            without_body: matches!(emitter.body, nervix_models::EmitterBody::WithoutBody),
             materialized_state: emitter.materialized_state.clone(),
         })
     }
 
     /// Whether the emitter's route constructs the record it publishes from each source record: a
     /// codec or native body, built by the construction the emitter writes or, for an HTTP emitter,
-    /// by the request route it always runs. Otherwise the emitter publishes its source records.
+    /// by the route it always runs, which finalizes the record its codec encodes. Otherwise the
+    /// emitter publishes its source records.
     pub(crate) fn constructs_output(emitter: &CreateEmitter) -> bool {
         let output_body = match emitter.body {
             nervix_models::EmitterBody::Codec { .. } | nervix_models::EmitterBody::Client => true,
@@ -557,13 +550,7 @@ impl EmitterExecutionPlan {
         {
             return Ok(None);
         }
-        let construction = match emitter.connector.as_ref() {
-            nervix_models::EmitterEntity::Http(_) => RouteConstruction {
-                invocations: Vec::new(),
-                ..emitter.construction.clone()
-            },
-            _ => emitter.construction.clone(),
-        };
+        let construction = emitter.construction.clone();
         if construction.is_empty() && !codec_route {
             return Ok(None);
         }
@@ -617,41 +604,6 @@ impl EmitterExecutionPlan {
             codec_route,
             header_writes,
         }))
-    }
-
-    fn http_request(
-        emitter: &CreateEmitter,
-    ) -> error_stack::Result<Option<SpannedNode<Program>>, EmitterExecutionPlanError> {
-        let nervix_models::EmitterEntity::Http(nervix_models::HttpEmitter::Request(
-            nervix_models::HttpRequestEmitter { method, path, .. },
-        )) = emitter.connector.as_ref()
-        else {
-            return Ok(None);
-        };
-        let method_field = FieldName::parse("method").assured("method is a valid field literal");
-        let path_field = FieldName::parse("path").assured("path is a valid field literal");
-        let construction = RouteConstruction {
-            assignments: vec![
-                Assignment {
-                    target: AssignmentTarget::bare(method_field),
-                    value: method.clone(),
-                },
-                Assignment {
-                    target: AssignmentTarget::bare(path_field),
-                    value: path.clone(),
-                },
-            ],
-            invocations: emitter.construction.invocations.clone(),
-            ..RouteConstruction::default()
-        };
-        let program = lower_route_construction(
-            &construction,
-            SemanticScopePolicy::read_write("message", HTTP_REQUEST_NAMESPACE),
-        )
-        .change_context(EmitterExecutionPlanError::HttpRequest {
-            emitter: emitter.name.clone(),
-        })?;
-        Ok(Some(program))
     }
 
     fn ordering_group(
@@ -911,8 +863,8 @@ impl EmitterExecutionPlans {
 )]
 mod tests {
     use nervix_models::{
-        AckMode, ClientName, EmitterBody, EmitterEntity, FlushPolicy, GeneralErrorPolicy,
-        HttpEmitter, HttpRequestEmitter, ProcessorInputs, RetryPolicy, SqsEmitter, SqsQueueEmitter,
+        AckMode, ClientName, EmitterBody, EmitterEntity, FlushPolicy, HttpEmitter,
+        HttpRequestEmitter, ProcessorInputs, RetryPolicy, SqsEmitter, SqsQueueEmitter,
         ZeroMqEmitter, ZeroMqPushEmitter,
     };
     use nonzero_ext::nonzero;
@@ -928,14 +880,7 @@ mod tests {
     }
 
     #[test]
-    fn connector_diagnostics_name_the_http_entity_and_client_output() {
-        assert_eq!(
-            EmitterExecutionPlanError::HttpRequest {
-                emitter: named("output"),
-            }
-            .to_string(),
-            "HTTP REQUEST emitter 'output' has invalid request fields"
-        );
+    fn connector_diagnostics_name_the_client_output() {
         assert_eq!(
             EmitterExecutionPlanError::MissingClientSchema {
                 emitter: named("output"),
@@ -962,7 +907,6 @@ mod tests {
             batch: None,
             flush_policy: FlushPolicy::Immediate,
             error_arms: nervix_models::ErrorArms::NONE,
-            general_error_policy: GeneralErrorPolicy::Log,
             mode: AckMode::Attached,
             construction: RouteConstruction::default(),
             materialized_state: Vec::new(),
@@ -1011,10 +955,10 @@ mod tests {
             relay: named(relay),
             from_where: None,
             partitions,
-            retention: PlannedRelayRetention {
-                branch_ttl: None,
-                branch_capacity: None,
-            },
+            retention: partitions.map(|_| PlannedRelayRetention {
+                ttl: std::time::Duration::from_secs(300),
+                max_branches: nonzero!(1024usize),
+            }),
         }
     }
 
@@ -1025,6 +969,7 @@ mod tests {
                     retry_policy: nervix_models::EmitterRetryPolicy {
                         pacing: retry_policy(),
                         give_up_after: None,
+                        lost_in_flight: None,
                     },
                 },
                 client: named("emitter"),
@@ -1065,7 +1010,7 @@ mod tests {
                 per_partition.iter(),
                 &four,
             )
-            .expect("one instance per partition of the shared branch"),
+            .expect("one instance per partition of the shared parametrizer"),
             EmitterUnitPlan::instances(nonzero!(4u64))
         );
         assert_eq!(
@@ -1103,7 +1048,7 @@ mod tests {
             ResolvedParametrization::awaiting_topology(named("by_tenant"), key_schema());
         let emitter = instanced(EmitterInstances::PerPartition);
         let plan = EmitterExecutionPlan::decide_units(&emitter, [].iter(), &parametrization)
-            .expect("an unresolved inherited branch has no execution units");
+            .expect("an unresolved inherited parametrization has no execution units");
         assert_eq!(plan, EmitterUnitPlan::AWAITING_TOPOLOGY);
         assert_eq!(
             std::mem::size_of::<EmitterUnitPlan>(),
@@ -1197,11 +1142,13 @@ mod tests {
                     retry_policy: nervix_models::EmitterRetryPolicy {
                         pacing: retry_policy(),
                         give_up_after: None,
+                        lost_in_flight: None,
                     },
                 },
                 client: named::<ClientName>("api"),
-                method: expression("'POST'"),
-                path: expression("'/events'"),
+                method: "POST".to_string(),
+                path: "/events".to_string(),
+                headers: Vec::new(),
             })),
             EmitterBody::WithoutBody,
         );
@@ -1218,6 +1165,7 @@ mod tests {
                 retry_policy: nervix_models::EmitterRetryPolicy {
                     pacing: retry_policy(),
                     give_up_after: None,
+                    lost_in_flight: None,
                 },
             },
             client: named("emitter"),
@@ -1234,27 +1182,23 @@ mod tests {
     }
 
     #[test]
-    fn http_request_fields_are_lowered_beside_the_route() {
+    fn an_http_emitter_without_a_body_runs_no_route_until_it_filters() {
         let http = emitter(
             EmitterEntity::Http(HttpEmitter::Request(HttpRequestEmitter {
                 mode: nervix_models::HttpRequestPublishingMode::Ack {
                     retry_policy: nervix_models::EmitterRetryPolicy {
                         pacing: retry_policy(),
                         give_up_after: None,
+                        lost_in_flight: None,
                     },
                 },
                 client: named("api"),
-                method: expression("'POST'"),
-                path: expression("'/events'"),
+                method: "POST".to_string(),
+                path: "/events".to_string(),
+                headers: Vec::new(),
             })),
             EmitterBody::WithoutBody,
         );
-        let request = EmitterExecutionPlan::http_request(&http)
-            .expect("HTTP fields should lower")
-            .expect("HTTP has request fields");
-        assert_eq!(request.inner.set.len(), 2);
-        assert_eq!(request.inner.set[0].0.field, "method");
-        assert_eq!(request.inner.set[1].0.field, "path");
         assert!(
             EmitterExecutionPlan::route(&http, &input_schema(), &input_schema())
                 .expect("HTTP has a valid empty route")
@@ -1270,6 +1214,7 @@ mod tests {
                     retry_policy: nervix_models::EmitterRetryPolicy {
                         pacing: retry_policy(),
                         give_up_after: None,
+                        lost_in_flight: None,
                     },
                 },
                 client: named("queue_client"),
@@ -1298,6 +1243,7 @@ mod tests {
                     retry_policy: nervix_models::EmitterRetryPolicy {
                         pacing: retry_policy(),
                         give_up_after: None,
+                        lost_in_flight: None,
                     },
                 },
                 client: named("emitter"),
@@ -1374,6 +1320,7 @@ mod tests {
                             retry_policy: nervix_models::EmitterRetryPolicy {
                                 pacing: retry_policy(),
                                 give_up_after: None,
+                                lost_in_flight: Some(nervix_models::LostInFlightAction::Resend),
                             },
                         },
                         client: named("emitter"),
@@ -1475,11 +1422,13 @@ mod tests {
                         retry_policy: nervix_models::EmitterRetryPolicy {
                             pacing: retry_policy(),
                             give_up_after: None,
+                            lost_in_flight: None,
                         },
                     },
                     client: named::<ClientName>("api"),
-                    method: expression("'POST'"),
-                    path: expression("'/events'"),
+                    method: "POST".to_string(),
+                    path: "/events".to_string(),
+                    headers: Vec::new(),
                 })),
                 body,
             )

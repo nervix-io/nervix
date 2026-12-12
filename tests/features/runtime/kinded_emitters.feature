@@ -17,7 +17,7 @@ Feature: Emitters name their connector and entity in the Plexus statement head
       CREATE KAFKA TOPIC EMITTER outgoing FROM events
         DETACHED
         TO kafka_main TOPIC 'Orders' MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 1s
-        ENCODE USING event_codec INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        ENCODE USING event_codec INHERIT ALL FLUSH IMMEDIATE;
       SHOW CREATE EMITTER outgoing;
       """
     Then the last command output contains
@@ -51,7 +51,7 @@ Feature: Emitters name their connector and entity in the Plexus statement head
       CREATE KAFKA CLIENT broker CONFIG { 'bootstrap.servers' = '127.0.0.1:9092' };
       CREATE KAFKA TOPIC EMITTER outgoing FROM events TO broker TOPIC 'Orders'
         MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 1s ENCODE USING event_codec
-        INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        INHERIT ALL FLUSH IMMEDIATE;
       """
     And these Plexus commands fail with "ALTER NATS SUBJECT EMITTER targets an emitter declared as KAFKA TOPIC"
       """
@@ -92,7 +92,7 @@ Feature: Emitters name their connector and entity in the Plexus statement head
       CREATE KAFKA CLIENT broker CONFIG { 'bootstrap.servers' = '127.0.0.1:9092' };
       CREATE KAFKA TOPIC EMITTER outgoing FROM events TO broker TOPIC 'Orders'
         MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 1s ENCODE USING event_codec
-        INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        INHERIT ALL FLUSH IMMEDIATE;
       DESCRIBE EMITTER outgoing;
       """
     Then the last command output contains
@@ -119,7 +119,7 @@ Feature: Emitters name their connector and entity in the Plexus statement head
       CREATE OTEL CLIENT collector CONFIG { 'endpoint' = 'http://127.0.0.1:4317', 'protocol' = 'grpc', 'timeout_ms' = 5000 };
       CREATE OTEL <entity> EMITTER outgoing FROM events TO collector <options>
         MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s VALUES { <values> }
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        BATCH MAX MESSAGES 100 MAX SIZE 1MiB FLUSH IMMEDIATE;
       SHOW CREATE EMITTER outgoing;
       """
     Then the last command output contains
@@ -152,7 +152,7 @@ Feature: Emitters name their connector and entity in the Plexus statement head
       CREATE ICEBERG TABLE EMITTER outgoing FROM events TO storage TABLE 'Orders' NAMESPACE '{{domain}}'
         LOCATION '<location>' CATALOG catalog COMMIT EACH 1m MAX SIZE 64MiB
         MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s VALUES { 'seq' = input.seq }
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       SHOW CREATE EMITTER outgoing;
       """
     Then the last command output contains
@@ -188,7 +188,7 @@ Feature: Emitters name their connector and entity in the Plexus statement head
       CREATE ICEBERG TABLE EMITTER outgoing FROM events TO broker TABLE 'Orders' NAMESPACE '{{domain}}'
         LOCATION 's3://warehouse/Orders' CATALOG catalog COMMIT EACH 1m MAX SIZE 64MiB
         MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s VALUES { 'seq' = input.seq }
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       """
 
     Examples:
@@ -210,7 +210,7 @@ Feature: Emitters name their connector and entity in the Plexus statement head
       CREATE <connector> CLIENT database POOL SIZE MIN 1 MAX 2 CONFIG { <config> };
       CREATE <connector> <entity> EMITTER outgoing FROM events TO database <locator> '<name>'
         MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s VALUES { 'seq' = input.seq }
-        BATCH MAX MESSAGES 10 MAX SIZE 1MiB FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        BATCH MAX MESSAGES 10 MAX SIZE 1MiB FLUSH IMMEDIATE;
       SHOW CREATE EMITTER outgoing;
       """
     Then the last command output contains

@@ -5,16 +5,17 @@
 Processors consume relay records and create one or more route-local outputs. Relay names identify
 graph edges; expressions use language-defined scopes instead of relay-qualified fields.
 
-## Shared input and branch contracts
+## Shared input and parametrization contracts
 
-An internal worker class at capacity backpressures accepted input. The branch keeps its records,
-acknowledgements and processor state while waiting for a place, and takes no more input meanwhile.
+A CPU semaphore whose permits are all held, or a full memory class, backpressures accepted input.
+The branch keeps its records, acknowledgements and processor state while waiting for a permit or for
+room, and takes no more input meanwhile.
 The wait produces no error-policy outcome or retry, including for `NO ACK` sources and detached
 consumers. The same rule covers branch input preparation, expression programs, inference session
 setup and model runs, and WASM input and output processing. Active waits renew the held
-acknowledgements, including other rows retained by a reorderer or correlator; parked window
-acknowledgements and an HTTP endpoint's absolute ACK deadline retain their existing meaning.
-Normal evaluation failures keep their
+acknowledgements, including other rows retained by a reorderer or correlator; an HTTP endpoint's
+absolute ACK deadline retains its existing meaning. A window holds no acknowledgement to renew,
+because it confirms each row as it admits it. Normal evaluation failures keep their
 existing handling. Stop, eviction and ownership teardown bound the wait with their existing
 deadlines; logical timers due during a wait run in order afterwards. See
 [VM Execution Bounds](vm-functions.md#scheduling-and-execution-bounds).
@@ -48,10 +49,18 @@ The optional `ATTACHED | DETACHED` clause follows the complete input list and it
 correlator it follows the complete `RIGHT FROM` list and its collection policy. Omitting the clause
 selects `ATTACHED`; canonical Plexus and `SHOW CREATE` always write it explicitly in that body
 position. The supported `ALTER ... SET ATTACHED | SET DETACHED` operations change the same mode.
-These operations are available on junctions, deduplicators, reorderers and reingestors. Window
-processors, correlators, inferencers and WASM processors have no `ALTER` statement. Their heads
+These operations are available on junctions, deduplicators, reorderers and reingestors. The
+`ALTER` of a window processor, correlator, inferencer or WASM processor changes only its
+[error arms](#altering-error-arms) and offers no `SET ATTACHED | SET DETACHED`. Their heads
 still select the node kind, and acknowledgement remains a body property; see the
 [statement-head contract](architecture.md#statement-heads-and-body-properties).
+
+An `ATTACHED` processor takes part in its source's acknowledgement. A pass-through processor hands
+each input row's share on with the output rows that come from it, so the source hears the outcome
+once they finish downstream. A terminal processor, such as a window, answers each input row itself
+and starts a new acknowledgement for each result. A `DETACHED` processor receives its input after
+relay fan-out has acknowledged it upstream. [Pass-through and terminal
+nodes](data-plane-concurrency.md#pass-through-and-terminal-nodes) lists which each kind is.
 
 Without `COLLECT FOR`, each relay batch is executed immediately and Nervix creates no additional
 input buffer. With it, the duration starts when data enters an empty input collector. The node
@@ -71,7 +80,7 @@ and any Roto or WASM call made for that execution all see that same instant. A b
 `COLLECT FOR` starts a new execution with a fresh snapshot; the collection deadline itself remains
 bound to the source relay, branch, domain, and `START` generation.
 
-Branch-preserving processors declare one node-wide contract:
+Parametrization-preserving processors declare one node-wide contract:
 
 ```plexus,ignore
 PARAMETRIZED BY <parametrizer>
@@ -90,22 +99,26 @@ construct branch keys.
 `DROP <kind> <processor>` removes a processor at once and waits for nothing it holds. Every node
 that runs it first takes it out of the relays it reads, then destroys each branch with what it
 holds, without a final flush: collected input and output waiting in a route's buffer, `REQUIRED
-WAIT` messages, rows a reorderer or a window holds, records a correlator holds for a partner and
-messages a WASM guest holds. The processor's share of each is counted as done, the answer reports
-them by kind, and the processor's stored state, a deduplicator's keys or a window's rows included,
-is removed on every node, so a processor created later under the same name starts empty.
+WAIT` messages, rows a reorderer holds, records a correlator holds for a partner and messages a
+WASM guest holds. The processor's share of each is counted as done, the answer reports them by
+kind, and the processor's stored state, a deduplicator's keys or a window's rows included, is
+removed on every node, so a processor created later under the same name starts empty. A window
+confirmed its rows as it admitted them, so a dropped window reports nothing it discarded.
 
 ### Partitioned processing
 
 A processor or generator whose parametrizer declares `PARTITIONS n` runs as one independently
-owned unit per partition. A concrete key selects the same partition index throughout the branch.
-Each unit has its own supervisor, branch registry, collection and output buffers, retained state,
-and state replicas. Branch TTL and `MAX BRANCHES` apply inside each unit's registry; account for
-all partitions when sizing a parametrized graph.
+owned unit per partition. A branch key selects the same partition index throughout the
+[parametrizer](parametrization.md). Each unit has its own supervisor, branch registry, collection
+and output buffers, retained state, and state replicas. Branch TTL and `MAX BRANCHES` apply
+inside each unit's registry. Account for all partitions when sizing a parametrized graph.
 
 The scheduler prefers the corresponding upstream partition's owner. A materialized dependency
 reads the branch from that relay partition's owner, locally when colocated and remotely
-otherwise. Each generator enumerates only its own partition's materialized rows.
+otherwise. A remote read waits for the owner for as long as the owner lives: an owner whose workers
+are busy costs the message latency, never the message
+([Liveness And Deadlines](interconnect.md#liveness-and-deadlines)). Each generator enumerates
+only its own partition's materialized rows.
 
 `SHOW CLUSTER STATUS` and `DESCRIBE` report each partition's owner and replicas. Processor metrics
 include `partition`. Failover and drain transfer unit-qualified state; a sibling unit keeps its
@@ -172,7 +185,7 @@ USING MATERIALIZED STATE preferences DEFAULT {
 ```
 
 State is read as `relay_state.<relay>.<field>`. Each relay must be materialized, in the same domain,
-and exactly branch-compatible. Duplicate dependencies are invalid.
+and share the processor's exact parametrization. Duplicate dependencies are invalid.
 
 Dependencies execute in written order. Real state binds immediately; `DEFAULT` binds a typed
 constant record; `REQUIRED SKIP` suppresses the input successfully; and `REQUIRED WAIT` retains the
@@ -242,13 +255,13 @@ Routes support `ADD ROUTE TO <relay> <full route body>`, `DROP ROUTE TO <relay>`
 Multiple routes may target the same relay, so drop and replace require that their target identify
 exactly one route. A junction must retain at least one route.
 `ALTER ROUTE TO <relay>` changes the [error arms](#altering-error-arms) of one route where it
-stands.
+stands, and the same changes written directly change the junction's own arms.
 
 Filter, per-input `WHERE`, construction, flush, collect, and error arm changes that keep the same
 error relays are classified dynamic and hot-applied from the published schedule. Existing input
 collectors, buffered route output, pending materialized-state work, subscriptions, and branch-local
 processor state remain in place. Before publication, the runtime binds a complete typed plan for
-each changed processor against its installed schemas, branch contract, lookups and UDFs. Existing
+each changed processor against its installed schemas, parametrization, lookups and UDFs. Existing
 branches adopt that plan by typed revision identity, and branches that appear later start from the
 same plan. Unchanged processors retain the exact prepared programs they already hold. A flush-policy
 update also forces an immediate convergence pass so buffered output is evaluated against the new
@@ -413,21 +426,22 @@ waiting on two routes is listed once for each. An order key computed from a sens
 branch field is redacted like the field. Each branch lists its routes in order and, within a route,
 the rows in the order they arrived; rows are released in key order regardless.
 
-Each branch task answers the read between two of its batches with a bounded copy of the rows it
-holds, so an inspection never sees a partial batch and never changes what the reorderer releases or
-in which order. The read counts every held row and its logical Arrow bytes, the bytes the route
-charges against `MAX BATCH SIZE`. A continuation names every read branch's lifetime and the events
-it handled, so a page resumed after any branch took another batch, released rows or ended is
-refused as `stale_continuation`. A branch that is stopping refuses the read as `owner_unavailable`.
-A unit that has not yet installed every branch its node held, while it restores them after its
-task starts or takes the unit over, refuses the read as `not_ready` instead of reporting the
-branches it has not restored as empty. The owner's bulk charge covers the selected column buffers,
-the views and indices used to gather them, and the runs that identify their branches. A page read
-through another node also sets each row's body aside. A page ends before a row the bulk memory
-left cannot hold, with complete counts and a continuation, as a [window
-page](#inspect-retained-window-state) does. A page always returns its first row: when
-the owner's bulk memory cannot hold even that row now, the read waits for room for it rather than
-being refused.
+Each branch task answers the read at once with what it held at the end of its last batch, also while
+a batch of it waits for a worker or for memory, and the read copies a bounded selection of those
+rows, so an inspection never sees a partial batch, never waits for one, and never changes what the
+reorderer releases or in which order. The read counts every held row and its logical Arrow bytes,
+the bytes the route charges against `MAX BATCH SIZE`. A continuation names every read branch's
+lifetime and the events it handled, so a page resumed after any branch took another batch, released
+rows or ended is refused as `stale_continuation`. A branch whose stop waits for its batch in hand
+still answers the read; one that ended, or that runs the input still queued after its stop, refuses
+it as `owner_unavailable`. A unit that has not yet installed every branch its node held, while it
+restores them after its task starts or takes the unit over, refuses the read as `not_ready` instead
+of reporting the branches it has not restored as empty. The owner's bulk charge covers the selected
+column buffers, the views and indices used to gather them, and the runs that identify their
+branches. A page read through another node also sets each row's body aside. A page ends before a row
+the bulk memory left cannot hold, with complete counts and a continuation, as a [window
+page](#inspect-retained-window-state) does. A page always returns its first row: when the owner's
+bulk memory cannot hold even that row now, the read waits for room for it rather than being refused.
 
 `DESCRIBE REORDERER` reports, for each execution unit, the branches the reorderer runs and
 the rows and bytes they hold, after its placement lines:
@@ -501,14 +515,21 @@ changes. Those values and the shared `sequence` structure are visible through
 The [sampled-sequence walkthrough](quickstart-generators.md#collect-samples-for-a-fixed-tensor)
 shows how a generator, window and inferencer use these fields.
 
+The window's resident memory reading shows the private bytes of its retained entries, computed
+argument columns and accumulator structures, including sketches and delayed histogram removals.
+It reports projected arguments and retained input columns as shared input, using the full Arrow
+allocation size. The node keeps counting any input and argument allocations pinned by a publication
+until the last reference is released. See [Resident memory](state-inspection.md#resident-memory).
+
 `MAX STATE SIZE <bytes>` caps the live state of each branch. It charges retained Arrow
 input and argument allocations, row handles, branch keys, and the reserved capacity of every
 sketch in every active pane. A row that would exceed the cap, or a row whose aggregate arguments
-fail, is refused before it changes the window: the refusal is logged and the row is not
-acknowledged. Sketches require this clause and duration `WIDTH` and `STEP`. A parametrized sketch
-also requires its parametrizer to declare `MAX BRANCHES ... EVICT LRU`. That bounds live
-sketch state in each partition to `MAX STATE SIZE * MAX BRANCHES`. An unparametrized window has one
-state.
+fail, is refused before it changes the window. The refusal, with operation `window`, is `LIMIT` for
+a row over the cap and `EVALUATION` for a failed argument, and goes to the window processor's own
+[error arms](#errors-before-the-routes), which read the refused row as `input`; a refusal they do
+not handle is reported and the row is not acknowledged. Sketches require this clause and duration
+`WIDTH` and `STEP`. The parametrizer's required `MAX BRANCHES` bounds live sketch state in each
+partition to `MAX STATE SIZE * MAX BRANCHES`. An unparametrized window has one state.
 A sketch's pane size is the greatest common divisor of its width and step, aligned to the Unix
 epoch. Each pane includes its starting timestamp and excludes the next pane's starting timestamp.
 Stepping removes records strictly before the step cutoff; records exactly at that cutoff remain.
@@ -531,6 +552,55 @@ restoring a snapshot re-admits its retained rows.
 In a window route, `COUNT`, `SUM`, `FIRST`, `LAST`, `MIN`, and `MAX` always name window aggregates.
 The [array and vector functions](filter-map-functions.md#array-and-vector-functions) with the same
 names apply to one `ARRAY` or `VEC` value everywhere else.
+
+### Window Acknowledgements And Recovery
+
+A window confirms each input row as soon as it admits the row into its state, once the row fits
+`MAX STATE SIZE` and its aggregate arguments have been evaluated. The rows it retains hold no
+acknowledgement: they are state, like a deduplicator's keys, and stepping past a row answers
+nothing. A source therefore never waits for a window to fill or step, and a `MODE ACK SEQUENTIAL`
+source can feed a window that needs several rows. A row the window refuses before admission,
+because it would exceed `MAX STATE SIZE` or an aggregate argument fails, is handled by the node's
+error handling, as [Message errors](#message-errors) describes.
+
+Each window result is a new row with an acknowledgement of its own, as a generator's row is. Nothing
+waits for its outcome, and a domain drain counts it only while it is in motion. A result that fails
+downstream refuses no input row and makes no source send anything again. `ATTACHED` and `DETACHED`
+windows produce results the same way.
+
+No failure after admission empties a window. A publication of the live window that fails keeps
+every row, is reported as an `INTERNAL` error that names no row, so no error rule handles it, and is
+tried again at the next publication. A single result that fails is handled by its route's error
+rules, as above, and the window steps as after any result. A window that cannot compute its
+results at all reports the failure the same way and keeps its rows. Only the eviction
+or expiry of a branch, and a window whose routes are all gone, clear rows the window accepted.
+
+A planned operation carries the window with every row it admitted: `STOP` and `START`, a restart in
+order, `RELOCATE`, `DRAIN NODE`, a [partition move](relay.md#changing-the-partition-count), and a
+quiesced backup and its restore cut nothing and send nothing again. After a crash, a forced
+recovery, an enforced stop, a power loss or a restore from a `WITHOUT PAUSE` backup, a window branch
+continues from the newest surviving copy of its window. Rows the window confirmed after that copy
+are lost: no source sends them again, so nothing is counted twice. A crash loses at most the rows
+accepted since the window's newest copy, which is the contract [Inferencer State And
+Recovery](inferencer-state.md#replay-skips-and-duplicates) states for carried tensors.
+
+Every copy a window branch publishes records whether it is the branch's final copy, published as the
+branch stopped or handed over or taken by a quiesced backup cut, after which the window confirmed
+nothing, or a running copy with the domain time it was published at. A planned ending always leaves
+a final copy, even when the window has not changed since its last save. The first running copy
+after a final copy, and the first copy of a branch lifetime, is persisted at the next replication
+poll instead of waiting for the snapshot interval, so a crash right after `START` leaves unreported
+at most the loss of the rows taken before that poll; later copies keep the interval.
+
+Each restore of a window processor's branches that continues any of them from a running copy, and
+each branch a partition move installs from one, is reported once at `info`: `window branches
+continued from running copies; rows the window confirmed after a copy are lost`, with the `domain`,
+the `window`, the number of `branches` that continued from a running copy,
+`oldest_copy_published_at`, the domain time of the oldest such copy, and `oldest_copy_age`, its
+age in domain time, left out when the domain's clock cannot be read or stands before the copy. No
+branch key appears. The counter
+[`nervix_window_state_recoveries_total`](metrics-and-observability.md#window-state-recoveries)
+counts these reports.
 
 ### Inspect Retained Window State
 
@@ -593,15 +663,14 @@ as its high watermark.
 
 ## Inferencer
 
-Commands that bind an ONNX model inspect its tensor metadata on the node's bulk workers. Each
-inspection reserves a bulk buffer of one bulk chunk (`--execution-bulk-chunk-bytes`) and uses its
-admitted worker to read an explicitly configured absolute native-library image sequentially before
-ONNX initialization and optimization. Its
-thirty-second bound covers memory admission, the worker queue, image preparation, model loading,
-metadata extraction and session release. Image preparation is advisory; native library discovery
-and loading errors remain owned by ONNX Runtime. A full bulk
-queue refuses the inspection with its execution cause; releasing that capacity permits the same
-valid inferencer to be created. Tensor names, element types and dimensions are checked before the
+Commands that bind an ONNX model inspect its tensor metadata behind the node's control semaphore.
+Each inspection reserves a bulk buffer of one bulk chunk (`--execution-bulk-chunk-bytes`) and, once
+granted a control permit, reads an explicitly configured absolute native-library image sequentially
+before ONNX initialization and optimization. Its
+thirty-second bound covers memory admission, the wait for a control permit, image preparation, model
+loading, metadata extraction and session release. Image preparation is advisory; native library
+discovery and loading errors remain owned by ONNX Runtime. While every control permit is held, the
+inspection waits for one; once a permit frees, the same valid inferencer is created. Tensor names, element types and dimensions are checked before the
 model is committed.
 
 Inferencers keep the explicit tensor mapping surface. `INPUTS` expressions may read `input`; route
@@ -692,9 +761,9 @@ The tensor declarations select one of two execution modes:
   along the `BATCH` axis in arrival order. The model's batch is the admitted batch: a relay batch,
   or the batch `COLLECT FOR` releases. Size model batches with
   `COLLECT FOR <duration> MAX BATCH SIZE <bytes>` on the input; a route's `FLUSH` dispatches results
-  and never forms a model batch. A call the model refuses fails its messages together through the
-  inferencer's general error policy, which reports them with a value-free diagnostic and
-  acknowledges them negatively.
+  and never forms a model batch. A call the model refuses fails its messages together: the
+  inferencer reports an internal error with a value-free diagnostic and acknowledges them
+  negatively.
 
 In both modes, a message whose `INPUTS` evaluation fails, or whose mapped values do not form the
 declared tensors, fails alone. A message that fails alone is offered to each route's error arms
@@ -705,11 +774,12 @@ thread. When every permit is held, the admitted batch waits until one frees, wit
 branch keeps its session while it waits. One
 message at a time, a message's working set is its mapped input, the native copy the model reads, its
 public outputs and any carried state; a message whose working set exceeds the configured relay
-operation limit fails alone through the general error policy, and the other messages of the batch
-run in admitted jobs whose working sets fit that limit. A batched call cannot be divided, so it runs
-whole and is charged at most that limit. The charge covers what Nervix holds for the run, not the
-intermediate tensors the model computes inside it: [`WORKING MEMORY RELEASED`](#working-memory)
-frees those when the run ends, and `RETAINED` keeps them for the branch's next run.
+operation limit fails alone as an internal error the inferencer reports, and the other messages of
+the batch run in admitted jobs whose working sets fit that limit. A batched call cannot be divided,
+so it runs whole and is charged at most that limit. The charge covers what Nervix holds for the run,
+not the intermediate tensors the model computes inside it: [`WORKING MEMORY
+RELEASED`](#working-memory) frees those when the run ends, and `RETAINED` keeps them for the
+branch's next run.
 
 Acknowledgements wait for dispatch: the inferencer releases its share of a message once every route
 has taken or buffered its own. A route failure's error record carries the admitted input message as
@@ -759,9 +829,10 @@ Each admitted batch that advances the state publishes an immutable tensor genera
 persists the newest generation on the runtime state snapshot interval and once more during a
 graceful stop; replicas receive the same generation. A restart continues from the newest surviving snapshot for that
 model binding and branch incarnation. Recovery can skip updates made after that snapshot.
-Inference releases its input acknowledgement shares after dispatch, but another attached consumer
-can still hold the ingestor's position. A redelivered input invokes the model again, including when
-the restored state already reflects it. A graceful stop
+Inference hands each input's acknowledgement share on with the output row it dispatches for it, so
+an input stays unacknowledged, and holds the ingestor's position, until that row and every other
+attached consumer of the input have finished. A redelivered input invokes the model again,
+including when the restored state already reflects it. A graceful stop
 persists the final generation before the branch ends. `STOP` followed by `START` retains it.
 A planned ownership handoff, by `RELOCATE`, a node drain or a placement change, carries the
 generation each branch published at the handoff's freeze, so the new owner continues every branch
@@ -779,7 +850,7 @@ Branch eviction by `TTL` or `MAX BRANCHES` discards the tensors and publishes an
 generation, so a returning key starts from `INITIAL`. Dropping the inferencer removes its stored
 state. The state identity includes the resource, pinned version, file and complete `STATE`
 declarations; changing that identity starts fresh state. `UNPARAMETRIZED` owns one state sequence;
-`PARAMETRIZED BY` owns one per concrete key.
+`PARAMETRIZED BY` owns one per branch key.
 
 `REBIND RESOURCE` to a different version starts every stateful branch from its declared `INITIAL`,
 even when the new version contains identical ONNX bytes. Applying the running domain's schedule
@@ -894,8 +965,7 @@ CREATE WASM PROCESSOR normalize_events
     SET tenant = tenant,
         normalized = normalized
     WHERE output.normalized != ""
-  ON REJECTED STATE PRESERVE
-  ON GLOBAL ERROR LOG;
+  ON REJECTED STATE PRESERVE;
 ```
 
 `USING RESOURCE` requires `VERSION <n>` or `VERSION LATEST`, and the processor compiles the module
@@ -909,6 +979,12 @@ logical guest operation, memory bounds the branch's Wasmtime linear memory, and 
 elements bound the slots of the branch's table. See
 [WASM Processor Guests](wasm-processor-guests.md#execution-limits) for exact accounting and
 failure behavior.
+
+A guest failure (a trap, a guest error state, exhausted fuel, memory or table elements, output
+the host refuses, or a guest instance that cannot be created) goes to the processor's own
+[error arms](#errors-before-the-routes), written before its first `TO`, once for each input the
+guest held. See [WASM Processor Guests](wasm-processor-guests.md#guest-failures) for the classes
+and what the arms decide.
 
 Guest initialization, input processing, requested-timeout callbacks, quiesce flushes, and state
 saves and restores each receive the snapshot selected for that operation. The guest cannot ask
@@ -1044,7 +1120,9 @@ against any one of them, for example because it divides by zero, the arriving re
 with an `EVALUATION` error of the operation `correlate`. It emits no pair, not even with a waiting
 record it compared true with, and it does not wait for a partner. Every waiting record stays where
 it was, with its own `MAX TIME`, for the records that come after it. The failure comes before any
-route, so it is reported and not acknowledged, as [Message errors](#message-errors) states. A
+route, so it goes to the correlator's own [error arms](#errors-before-the-routes), which read
+`left` and `right` with every field optional, only the arriving record's side set; a failure they
+do not handle is reported and the record is not acknowledged. A
 waiting record that cannot be compared with any record of the other side, such as one that divides
 by a zero field of its own, therefore fails every record that arrives on the other side of its
 branch until its own `MAX TIME` passes.
@@ -1124,8 +1202,10 @@ ALTER REINGESTOR repartition_events
 ```
 
 The input, collection, filter, attachment, materialized-state, and error arm forms are the same as
-for junctions. Parametrization is set on each route. Added and replaced routes declare
-`PARAMETRIZED BY <parametrizer> SET ...` or `UNPARAMETRIZED` for their destination.
+for junctions; the reingestor's own arms, written before its first `TO`, receive the failures of
+its inputs' `FROM ... WHERE` and its `FILTER WHERE`. Parametrization is set on each route. Added
+and replaced routes declare `PARAMETRIZED BY <parametrizer> SET ...` or `UNPARAMETRIZED` for their
+destination.
 
 Every reingestor change uses entity pause because inputs, route construction, attachment, and
 dependency changes affect its relay consumers or branch-entrypoint wiring. Nervix gates both old
@@ -1191,8 +1271,9 @@ before the replacement starts.
 [Errors And Diagnostics](./errors-and-diagnostics.md) owns the typed failure and structured
 message-error model; this section defines the route behavior and available expressions.
 
-When an operation fails for one row, the row's error is offered to the **error arms** its route
-writes after its construction and flush:
+When an operation fails for one row inside a route, the row's error is offered to the **error
+arms** its route writes after its construction and flush. A failure before any route goes to the
+node's own arms instead; see [Errors before the routes](#errors-before-the-routes).
 
 ```plexus,ignore
 TO order_totals
@@ -1214,7 +1295,8 @@ An arm is `ON <class> ERROR [WHERE <condition>] <action> … [RETHROW]`:
   false or null does not hold.
 - The actions run in the order the arm writes them. `SEND TO <relay> SET …` constructs a record and
   sends it to an error relay, and an arm may send several. `LOG` reports the error as a runtime
-  event and a warning. `DROP` does nothing more.
+  event and a warning, `<kind> '<name>' message error in domain '<domain>': <message>`. `DROP`
+  does nothing more.
 - `RETHROW` ends the arm and leaves the row failed. It may stand alone. An arm with neither an
   action nor `RETHROW` is refused.
 
@@ -1239,12 +1321,9 @@ without an event and a warning for each row, and an arm that should report them 
 `LOG RETHROW`. [`nervix_message_errors_total`](./metrics-and-observability.md) counts every error by
 class, whatever handles it.
 
-An error in a processor's or reingestor's input `WHERE` or `FILTER WHERE`, in a deduplicator's
-`DEDUPLICATE ON` or a reorderer's `BY` key, in admitting a row to a window, or in a correlator's
-`CORRELATE WHERE` comes before any route and is offered to no arm: it is reported as `LOG` reports
-it, and the row is not acknowledged. An ingestor offers such an error to the arms of every route,
-and an emitter to its own. A failure that names a batch and no row of it is offered to no arm
-either; the node's general or global error policy handles it.
+A failure that names a batch and no row of it, such as a route's buffered output that cannot be
+assembled, is offered to no arm: it is always reported, as `<kind> '<name>' batch failure in domain
+'<domain>': <cause>`, and every row the failed work held is not acknowledged.
 
 `SEND TO` constructs its record with ordered `SET` assignments:
 
@@ -1270,30 +1349,90 @@ in one transaction.
 
 `error` is structured: `error.class` is one of the eleven [error
 classes](./errors-and-diagnostics.md#the-message-error-record), `error.node` and `error.node_kind`
-name the node whose route failed, and `error.external_code`, when an outside system refused the
-row with a code of its own such as a PostgreSQL SQLSTATE, holds that code and is null otherwise.
+name the node that failed, and `error.external_code`, when an outside system refused the row with a
+code of its own such as a PostgreSQL SQLSTATE, holds that code and is null otherwise.
+`error.payload`, an optional `SENSITIVE` `BYTES` value, holds the bytes a transport payload's codec
+refused (the value that failed, for a payload read value by value) or of a payload its `RATE LIMIT`
+refused, which only an ingestor's own arms receive, and is null otherwise;
+see [Errors Before The Routes](ingestors.md#errors-before-the-routes).
 `partial_output` is an all-optional view of the failed route output. An arm may also read the
-original `input` (or correlator `left` and `right`; a generator and a window offer none) and the
-exact `relay_state` snapshot. Its `WHERE` and the `SET` of each `SEND TO` read the same scopes, and
-both name the scope of every field. Error records preserve the branch in which the failed operation
-executed and never construct a new key. The condition and the assignments run through the same typed
-expression VM as ordinary `WHERE` and `SET`, so deterministic scalar functions, casts, unary
-expressions and binary expressions are supported, and an assignment may read the error-record
-assignments before it. A field of the record is null until its own assignment has run, so a required
-field cannot take the value of one that is set after it. Window aggregates and side-effect functions
-are not available in an error arm.
+original `input` (or correlator `left` and `right`; a generator and a window's routes offer none)
+and the exact `relay_state` snapshot. Its `WHERE` and the `SET` of each `SEND TO` read the same
+scopes, and both name the scope of every field. Error records preserve the branch in which the
+failed operation executed and never construct a new key. The condition and the assignments run
+through the same typed expression VM as ordinary `WHERE` and `SET`, so deterministic scalar
+functions, casts, unary expressions and binary expressions are supported, and an assignment may read
+the error-record assignments before it. A field of the record is null until its own assignment has
+run, so a required field cannot take the value of one that is set after it. Window aggregates and
+side-effect functions are not available in an error arm.
 
 The error relay must declare the same exact parametrizer as the source route, or be unparametrized
 when the source is unparametrized. A rejected binding identifies the node, source route, error relay,
 and both parametrizers.
 
+### Errors before the routes
+
+Every node with routes except a generator (an ingestor, a reingestor, a junction, a deduplicator, a
+reorderer, a window processor, a correlator, an inferencer and a WASM processor) may write its own
+ordered list of arms, with the same arm grammar, once among its node-wide clauses before its first
+`TO`: a processor writes it after its parametrization and materialized-state clauses. An arm
+written after a route's clauses belongs to that route. An emitter has no routes, and its one list
+is its only error handling; a generator has no list of its own.
+
+The node's own arms receive only the failures that happen before a row reaches a route, each once:
+
+| Node | Failures its own arms receive |
+| --- | --- |
+| Every processor and reingestor | Its inputs' `FROM ... WHERE` and its `FILTER WHERE` |
+| Deduplicator | Its `DEDUPLICATE ON` key, operation `deduplicate` |
+| Reorderer | Its `BY` key, operation `reorder` |
+| Correlator | Its `CORRELATE WHERE`, operation `correlate` |
+| Window processor | A row it refuses before it changes the window, operation `window`: `LIMIT` for one over `MAX STATE SIZE`, `EVALUATION` for a failed aggregate argument |
+| WASM processor | A guest failure, operation `wasm`: `INTERNAL` for a trap, a guest error state, guest output the host refuses or a guest instance that cannot be created, and `LIMIT` for exhausted fuel, memory or table elements |
+| Ingestor | A payload its codec or `RATE LIMIT` refuses, a message it cannot admit and its `FILTER WHERE`; see [Errors Before The Routes](ingestors.md#errors-before-the-routes) |
+
+A route's arms receive only the failures inside that route. The two lists are not a hierarchy:
+an error that a route's arms rethrow, or that none of them handles, is reported and its row is not
+acknowledged, and it never reaches the node's own arms. An error the node's own arms rethrow, or
+that none of them handles, is reported the same way and its row is not acknowledged. `RETHROW`
+reports nothing by itself here too.
+
+The node's own arms read the failed row as `input` and the `error` scope, and no `partial_output`,
+since no route built one. A window processor's own arms read the
+refused input row. A correlator's own arms read `left` and `right` with every field optional: only
+the side the failed record arrived on is set. A WASM processor's own arms receive a guest failure
+once for each input the guest held, or for each message of the batch when the guest instance could
+not be created, with that input as `input`. What the node's own arms send goes to a relay with the
+node's exact parametrizer (for a reingestor, its input's), at once, since the list belongs to no
+route and to no route's `FLUSH`.
+
+```plexus
+CREATE JUNCTION total_orders
+  FROM orders WHERE input.quantity / input.packs > 0
+  PARAMETRIZED BY by_tenant
+  ON EVALUATION ERROR WHERE error.operation = 'source_where'
+    SEND TO bad_orders SET reason = error.message, order_id = input.order_id
+  TO order_totals
+    SET total = input.price * input.quantity
+    FLUSH IMMEDIATE
+    ON EVALUATION ERROR
+      SEND TO bad_orders SET reason = error.message, order_id = input.order_id;
+```
+
+Here a row whose `FROM ... WHERE` divides by zero is sent to `bad_orders` by the junction's own arm,
+and a row whose `total` overflows by the route's arm. A row the route's arm could not handle would
+be reported and not acknowledged; the junction's own arm is never offered it.
+
+`DESCRIBE` lists a node's own arms as `error arm <n>: <arm>` lines, or `error arms: none`, before
+its outputs, and each route's arms as `output <i> error arm <n>: <arm>`.
+
 ### Altering Error Arms
 
-A route's arms are numbered from 1 in written order, separately for each route, and `DESCRIBE` shows
-every arm with its number; a generator, which has no `DESCRIBE`, lists its arms in that order in
-`SHOW CREATE GENERATOR`. `ALTER JUNCTION`, `ALTER DEDUPLICATOR`, `ALTER REORDERER`, `ALTER
-REINGESTOR`, `ALTER GENERATOR` and the ingestors' `ALTER` change them inside `ALTER ROUTE TO
-<relay>`, and an emitter's `ALTER` changes the emitter's one list directly:
+Arms are numbered from 1 in written order, separately for the node's own list and for each route,
+and `DESCRIBE` shows every arm with its number; a generator, which has no `DESCRIBE`, lists its
+arms in that order in `SHOW CREATE GENERATOR`. A node's `ALTER` changes the node's own list with
+the changes below written directly, and a route's list with the same changes inside
+`ALTER ROUTE TO <relay>`. An emitter's `ALTER` changes the emitter's one list directly:
 
 | Change | Result |
 | --- | --- |
@@ -1301,26 +1440,55 @@ REINGESTOR`, `ALTER GENERATOR` and the ingestors' `ALTER` change them inside `AL
 | `ADD <arm> AT <n>` | The arm is inserted at position `n`, and the arms from `n` on move down |
 | `DROP ON ERROR <n>` | The arm at position `n` is removed, and the arms below it move up |
 | `REPLACE ON ERROR <n> <arm>` | The arm replaces the one at position `n` |
-| `SET <arm> …` | The complete list the operation writes replaces the route's list |
+| `SET <arm> …` | The complete list the operation writes replaces the list |
 | `DROP ON ERROR` | Every arm is removed |
 
 ```plexus,ignore
 ALTER JUNCTION total_orders
+  ADD ON ANY ERROR LOG,
   ALTER ROUTE TO order_totals ADD ON LIMIT ERROR DROP AT 1,
   ALTER ROUTE TO order_totals REPLACE ON ERROR 2
     ON EVALUATION ERROR SEND TO bad_orders SET reason = error.message, order_id = input.order_id;
 ```
 
+A window processor, a correlator, an inferencer and a WASM processor change only their arms through
+`ALTER`, which accepts exactly these operations:
+
+```plexus,ignore
+ALTER WINDOW PROCESSOR <name> <operation> [, ...];
+ALTER CORRELATOR <name> <operation> [, ...];
+ALTER INFERENCER <name> <operation> [, ...];
+ALTER WASM PROCESSOR <name> <operation> [, ...];
+
+<operation> ::=
+    <error arm change>
+  | ALTER ROUTE TO <relay> <error arm change>
+
+<error arm change> ::=
+    ADD <arm> [AT <n>]
+  | DROP ON ERROR <n>
+  | REPLACE ON ERROR <n> <arm>
+  | SET <arm> [<arm> ...]
+  | DROP ON ERROR
+```
+
+```plexus,ignore
+ALTER WINDOW PROCESSOR latency_windows
+  ADD ON LIMIT ERROR SEND TO oversized_latencies SET tenant = input.tenant,
+  ALTER ROUTE TO latency_summary SET ON EVALUATION ERROR LOG;
+```
+
+Any other change of these processors drops and creates the processor in one transaction.
+
 Operations apply in written order, so each position counts the arms as the operations before it left
 them. A position outside the list, removing a list that is empty, and a route that does not exist or
 is not the only one to its relay are refused. The resulting list is validated exactly as the
 `CREATE` that writes it would be, so a change that leaves an arm unreachable, or a `SEND TO` whose
-`SET` leaves a required field unset, is refused too. Window processors, correlators, inferencers and
-WASM processors have no `ALTER`; their arms change by dropping and creating the processor in one
-transaction.
+`SET` leaves a required field unset, is refused too.
 
-On a junction, deduplicator or reorderer, a change of arms that sends to the same set of relays is
-dynamic: the next row that fails is offered to the new list, and nothing is paused. A change of that
-set is an entity pause, as is every change of an ingestor, a reingestor, a generator or an emitter.
+On a junction, deduplicator, reorderer, window processor, correlator, inferencer or WASM processor,
+a change of arms, its own or a route's, that sends to the same set of relays is dynamic: the next
+row that fails is offered to the new list, and nothing is paused. A change of that set is an entity
+pause, as is every change of an ingestor, a reingestor, a generator or an emitter.
 A row that failed under the preceding list is handled by it, and records its arms had buffered are
 delivered.

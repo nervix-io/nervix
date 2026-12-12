@@ -20,7 +20,8 @@ Feature: Model alteration quiesce classification
       CREATE ZEROMQ CLIENT alter_sink
         CONFIG {
           'addr' = '{{zeromq_emit_addr}}',
-          'bind' = 'false'
+          'bind' = 'false',
+          'max_message_size' = '16777216'
         };
       CREATE VHOST alter_edge http-{{test_id}}-quiesce.example.com;
       CREATE HTTP ENDPOINT alter_ingress ON alter_edge PATH '/alter-quiesce';
@@ -30,14 +31,12 @@ Feature: Model alteration quiesce classification
         TO alter_events
         INHERIT ALL
         UNPARAMETRIZED
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE ZEROMQ PUSH EMITTER alter_out
         FROM alter_events
         TO alter_sink MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING alter_event_codec
         INHERIT ALL
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     And emitter "alter_out" enters stall mode

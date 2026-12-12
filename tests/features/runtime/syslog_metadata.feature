@@ -25,8 +25,7 @@ Feature: Syslog listener transport metadata
               transport = metadata.transport,
               tls_peer = coalesce(metadata.tls_peer, 'unverified')
           WHERE metadata.transport = 'udp'
-          UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION observed TO events;
       START;
       """
@@ -68,7 +67,7 @@ Feature: Syslog listener transport metadata
       CREATE WIRE JSON SCHEMA syslog_payload_wire MODE STRICT (message string);
       CREATE WIRE JSON CODEC payload_json FROM WIRE SCHEMA syslog_payload_wire TO SCHEMA syslog_payload;
       CREATE RELAY events SCHEMA received_syslog UNPARAMETRIZED;
-      CREATE SYSLOG CLIENT metadata_listener CONFIG {'protocol' = 'tcp', 'addr' = '{{syslog_ingest_addr}}'};
+      CREATE SYSLOG CLIENT metadata_listener CONFIG { 'protocol' = 'tcp', 'addr' = '{{syslog_ingest_addr}}' } INGESTOR { 'max_connections' = '64' };
       CREATE SYSLOG LISTENER INGESTOR intake
         FROM metadata_listener MODE NO ACK ON QUIESCE SUSPEND DECODE USING payload_json
         TO events INHERIT ALL
@@ -76,8 +75,7 @@ Feature: Syslog listener transport metadata
               transport = metadata.transport,
               tls_peer = coalesce(metadata.tls_peer, 'unverified')
           WHERE metadata.transport = 'tcp'
-          UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION observed TO events;
       START;
       """
@@ -143,8 +141,8 @@ Feature: Syslog listener transport metadata
         'protocol' = 'tls',
         'addr' = '{{syslog_ingest_addr}}',
         'tls_cert_file' = '{{ syslog_tls }}/tls.crt',
-        'tls_key_file' = '{{ syslog_tls }}/tls.key'<client_authority>
-      };
+        'tls_key_file' = '{{ syslog_tls }}/tls.key'
+      } INGESTOR { 'max_connections' = '64'<client_authority> };
       CREATE SYSLOG LISTENER INGESTOR intake
         FROM metadata_listener MODE NO ACK ON QUIESCE SUSPEND DECODE USING payload_json
         TO events INHERIT ALL
@@ -152,8 +150,7 @@ Feature: Syslog listener transport metadata
               transport = metadata.transport,
               tls_peer = coalesce(metadata.tls_peer, 'unverified')
           WHERE metadata.transport = 'tls'
-          UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION observed TO events;
       START;
       """

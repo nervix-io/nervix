@@ -69,8 +69,9 @@ fn snapshot_task(
     })
 }
 
-/// A runtime closes its snapshot task owner while one branch stops in time, one is ended at its
-/// stop grace and drops what it held, and one never tells its snapshot task anything. Whichever
+/// A runtime closes its snapshot task owner while one branch stops in time, one is ended at once,
+/// as an enforced stop ends it, and drops what it held, and one never tells its snapshot task
+/// anything. Whichever
 /// comes first, the wait returns only once every task has made its last write. A task that waited
 /// for its branch alone would leave the wait hanging on the third branch, which Shuttle reports as
 /// a deadlock.
@@ -113,7 +114,7 @@ fn shuttle_a_closed_snapshot_task_owner_is_waited_for_until_every_task_has_writt
     check_interleavings(a_closing_runtime_racing_its_branches);
 }
 
-/// A domain stops while one of its branches stops in time and one is ended at its stop grace,
+/// A domain stops while one of its branches stops in time and one an enforced stop ends at once,
 /// another domain's branch keeps running, and a branch of the stopping domain appears and stops
 /// while the stop waits and removes the domain's tracker. Whichever comes first, the stop returns
 /// only once both tasks of the branches it ended have written; it never waits for the other
@@ -149,8 +150,8 @@ fn a_stopping_domain_racing_its_branches() {
                 let (late_branch, _) = watch::channel(false);
                 let late_task = snapshot_task(&tasks, &stopping, &late_branch, written_late);
                 late_branch.send_replace(true);
-                // Nothing joins the late task, as nothing joins the snapshot task of a branch ended
-                // at its grace: only the stops below and the owner's last wait can observe it.
+                // Nothing joins the late task, as nothing joins the snapshot task of a branch an
+                // enforced stop ended: only the stops below and the owner's last wait can observe it.
                 drop(late_task);
             }
         });

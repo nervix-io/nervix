@@ -24,7 +24,7 @@ Feature: MongoDB emission
         FROM WIRE SCHEMA notification_wire
         TO SCHEMA notification;
         CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
-        CREATE IF NOT EXISTS PARAMETRIZER by_mqtt_notifications SCHEMA user_id_branch TTL 5m;
+        CREATE IF NOT EXISTS PARAMETRIZER by_mqtt_notifications SCHEMA user_id_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
         CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_mqtt_notifications;
         CREATE MQTT CLIENT mqtt_ingress
         CONFIG {
@@ -39,8 +39,7 @@ Feature: MongoDB emission
         INHERIT ALL
         PARAMETRIZED BY by_mqtt_notifications
         SET user_id = message.user_id
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE MONGODB CLIENT mongodb_client
         POOL SIZE MIN 2 MAX 8
         CONFIG {
@@ -48,8 +47,7 @@ Feature: MongoDB emission
           'database' = 'nervix'
         };
         CREATE MONGODB COLLECTION EMITTER to_mongodb FROM notifications TO mongodb_client COLLECTION 'notifications_mongodb_out_{{test_id}}' MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s VALUES { "mongodb_user_id" = input.user_id, "mongodb_small" = 42 AS I32, "mongodb_date" = '2000-01-01T00:00:00Z' AS DATETIME, "mongodb_now" = NOW() AS STRING, "mongodb_action" = CASE WHEN NOW() < ('2001-01-01T00:00:00Z' AS DATETIME) THEN LOWER(input.action) ELSE 'physical-time' END } BATCH MAX MESSAGES 2 MAX SIZE 1MiB
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE SUBSCRIPTION notifications_subscription TO notifications;
         START AT '2000-01-01T00:00:00Z' TIME RATE 1.0;
       """
@@ -106,7 +104,7 @@ Feature: MongoDB emission
         FROM WIRE SCHEMA notification_wire
         TO SCHEMA notification;
         CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
-        CREATE IF NOT EXISTS PARAMETRIZER by_mqtt_notifications SCHEMA user_id_branch TTL 5m;
+        CREATE IF NOT EXISTS PARAMETRIZER by_mqtt_notifications SCHEMA user_id_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
         CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_mqtt_notifications;
         CREATE MQTT CLIENT mqtt_ingress
         CONFIG {
@@ -120,8 +118,7 @@ Feature: MongoDB emission
         INHERIT ALL
         PARAMETRIZED BY by_mqtt_notifications
         SET user_id = message.user_id
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE MONGODB CLIENT mongodb_client
         POOL SIZE MIN 2 MAX 8
         CONFIG {
@@ -130,8 +127,7 @@ Feature: MongoDB emission
         };
         CREATE MONGODB COLLECTION EMITTER to_mongodb FROM notifications TO mongodb_client COLLECTION 'notifications_mongodb_conflict_{{test_id}}' MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s VALUES { "mongodb_user_id" = input.user_id, "mongodb_now" = NOW() AS STRING, "mongodb_action" = LOWER(input.action) } ON CONFLICT ("mongodb_user_id") <conflict_action>
         BATCH MAX MESSAGES 2 MAX SIZE 1MiB
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE SUBSCRIPTION notifications_subscription TO notifications;
         START;
       """
@@ -199,8 +195,7 @@ Feature: MongoDB emission
       TO notifications
       INHERIT ALL
       UNPARAMETRIZED
-      FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-      ON GENERAL ERROR LOG;
+      FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       CREATE MONGODB CLIENT mongodb_client
       POOL SIZE MIN 2 MAX 8
       CONFIG {
@@ -219,8 +214,7 @@ Feature: MongoDB emission
       ON ANY ERROR SEND TO emitter_errors
       SET error_code = error.class,
           source_user_id = input.user_id,
-          source_action = input.action
-      ON GENERAL ERROR LOG;
+          source_action = input.action;
       CREATE SUBSCRIPTION emitter_errors_subscription TO emitter_errors;
       START;
       """
@@ -279,8 +273,7 @@ Feature: MongoDB emission
       TO notifications
       INHERIT ALL
       UNPARAMETRIZED
-      FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-      ON GENERAL ERROR LOG;
+      FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       CREATE MONGODB CLIENT mongodb_client POOL SIZE MIN 2 MAX 8 CONFIG {
         'addr' = '{{mongodb_addr}}',
         'database' = 'nervix'
@@ -289,15 +282,14 @@ Feature: MongoDB emission
       FROM notifications
       TO mongodb_client COLLECTION 'batch_mongodb_{{test_id}}'
       MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s VALUES { "mongodb_user_id" = input.user_id } BATCH MAX MESSAGES 2 MAX SIZE 1MiB
-      FLUSH EACH 2s MAX BATCH SIZE 1MiB
-      ON GENERAL ERROR LOG;
+      FLUSH EACH 2s MAX BATCH SIZE 1MiB;
       START;
       """
     When 5 JSON messages with user id 42 are rapidly published to "MQTT" input "mongodb_batch_in_{{test_id}}"
     Then the MongoDB collection eventually contains 5 documents across at least 3 inserts of at most 2 documents
     When 2 JSON messages with user id 43 are rapidly published to "MQTT" input "mongodb_batch_in_{{test_id}}"
     Then the MongoDB collection eventually contains 7 documents across at least 4 inserts of at most 2 documents
-    And MongoDB recorded exactly 1 lookup of the collection
+    And MongoDB recorded exactly 0 lookup of the collection
 
     Examples:
       | cluster_size |
@@ -305,14 +297,19 @@ Feature: MongoDB emission
       | 3            |
 
   @mongodb_collection_verification
-  Scenario Outline: A missing MongoDB collection is named before the first write
+  Scenario Outline: MongoDB creates a missing collection on the first write and after a drop
     Given MongoDB is running
+    And MongoDB collection "missing_{{test_id}}" is absent
     And a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus commands
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA event (seq I64);
       CREATE RELAY events SCHEMA event UNPARAMETRIZED;
+      CREATE CLIENT PRODUCER INGESTOR events_in
+        FROM SCHEMA event MODE ACK PARALLEL MAX 4 ACK TIMEOUT 30s
+        RETRY POLICY BACKOFF 100ms MAX 1s ON QUIESCE SUSPEND
+        TIMESTAMP NOW TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE MONGODB CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG {
         'addr' = '{{mongodb_addr}}',
         'database' = 'nervix'
@@ -320,15 +317,19 @@ Feature: MongoDB emission
       CREATE MONGODB COLLECTION EMITTER checked FROM events TO db COLLECTION 'missing_{{test_id}}'
         MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
         VALUES { "mongodb_user_id" = input.seq } BATCH MAX MESSAGES 1 MAX SIZE 1MiB
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
-    Then within "20s" DESCRIBE EMITTER "checked" on the leader node contains
+    And client "publisher" is connected to the leader node
+    When client "publisher" opens producer "events" on ingestor "events_in" expecting fields "seq I64"
+    And producer "events" submits batch "first" with rows
+      | seq |
+      | 1   |
+    Then the MongoDB collection eventually contains a document
       """
-      misconfigured: collection 'missing_{{test_id}}' does not exist
+      {"mongodb_user_id":1,"mongodb_action":""}
       """
-    Given MongoDB collection "missing_{{test_id}}" exists
-    Then within "20s" DESCRIBE EMITTER "checked" on the leader node contains
+    And within "20s" DESCRIBE EMITTER "checked" on the leader node contains
       """
       status: OK
       """
@@ -336,6 +337,15 @@ Feature: MongoDB emission
       """
       misconfigured: -
       """
+    When the MongoDB collection is dropped
+    And producer "events" submits batch "second" with rows
+      | seq |
+      | 2   |
+    Then the MongoDB collection eventually contains a document
+      """
+      {"mongodb_user_id":2,"mongodb_action":""}
+      """
+    And the MongoDB collection eventually contains exactly 1 documents
 
     Examples:
       | cluster_size |
@@ -356,7 +366,7 @@ Feature: MongoDB emission
       CREATE CLIENT PRODUCER INGESTOR events_in
         FROM SCHEMA event MODE ACK PARALLEL MAX 4 ACK TIMEOUT 30s
         RETRY POLICY BACKOFF 100ms MAX 1s ON QUIESCE SUSPEND
-        TIMESTAMP NOW TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TIMESTAMP NOW TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE MONGODB CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG {
         'addr' = '{{mongodb_read_only_addr}}',
         'database' = 'nervix'
@@ -364,7 +374,7 @@ Feature: MongoDB emission
       CREATE MONGODB COLLECTION EMITTER checked FROM events TO db COLLECTION 'read_only_{{test_id}}'
         MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
         VALUES { "mongodb_user_id" = input.seq } BATCH MAX MESSAGES 1 MAX SIZE 1MiB
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     And client "publisher" is connected to the leader node
@@ -400,7 +410,7 @@ Feature: MongoDB emission
       CREATE MONGODB COLLECTION EMITTER checked FROM events TO db COLLECTION 'private_{{test_id}}'
         MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
         VALUES { "mongodb_user_id" = input.seq } BATCH MAX MESSAGES 1 MAX SIZE 1MiB
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     Then within "20s" DESCRIBE EMITTER "checked" on the leader node contains
@@ -457,8 +467,7 @@ Feature: MongoDB emission
       TO notifications
       INHERIT ALL
       UNPARAMETRIZED
-      FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-      ON GENERAL ERROR LOG;
+      FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       CREATE MONGODB CLIENT mongodb_client
       POOL SIZE MIN 2 MAX 8
       CONFIG {
@@ -479,8 +488,7 @@ Feature: MongoDB emission
           error_operation = error.operation,
           error_message = error.message,
           affected_fields = error.fields,
-          source_action = input.action
-      ON GENERAL ERROR LOG;
+          source_action = input.action;
       CREATE SUBSCRIPTION emitter_errors_subscription TO emitter_errors;
       START;
       """
@@ -500,7 +508,7 @@ Feature: MongoDB emission
       """
     And the last relay subscription payload contains
       """
-      "error_message":"MongoDB VALUES field 'mongodb_user_id' holds an unsigned integer above the BSON signed 64-bit range","error_operation":"values"
+      "error_message":"MONGODB VALUES key 'mongodb_user_id' holds a U64 above the signed 64-bit maximum, which the store does not hold","error_operation":"values"
       """
     And the last relay subscription payload does not contain "18446744073709551615"
     And the relay subscription does not receive a payload within "1s"
@@ -558,8 +566,7 @@ Feature: MongoDB emission
       TO notifications
       INHERIT ALL
       UNPARAMETRIZED
-      FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-      ON GENERAL ERROR LOG;
+      FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       CREATE MONGODB CLIENT mongodb_client
       POOL SIZE MIN 2 MAX 8
       CONFIG {
@@ -576,8 +583,7 @@ Feature: MongoDB emission
       }
       <conflict_clause>
       BATCH MAX MESSAGES 2 MAX SIZE 1MiB
-      FLUSH EACH 2s MAX BATCH SIZE 1MiB
-      ON GENERAL ERROR LOG;
+      FLUSH EACH 2s MAX BATCH SIZE 1MiB;
       START;
       """
     Then within "20s" DESCRIBE EMITTER "to_mongodb" on the leader node contains

@@ -59,6 +59,69 @@ pub struct StateInspectionCounts {
     pub rows: u64,
     /// The inspected state owner's byte charge: logical payloads or bounded live window state.
     pub bytes: u64,
+    /// Resident state, when this kind has a graph-owned state allocation to report.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resident_memory: Option<ResidentStateMemory>,
+}
+
+/// What a graph step holds in memory on its owner. Input backing stays shared while at least
+/// one row or projected column refers to it, even if this step holds the last reference.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    Archive,
+    RkyvSerialize,
+    RkyvDeserialize,
+)]
+pub struct ResidentStateMemory {
+    pub private_bytes: u64,
+    pub shared_input_bytes: u64,
+}
+
+impl ResidentStateMemory {
+    /// Add observations for distinct owners. Their shared figures describe each owner's
+    /// residency and can overlap.
+    pub fn checked_add(self, other: Self) -> Option<Self> {
+        Some(Self {
+            private_bytes: self.private_bytes.checked_add(other.private_bytes)?,
+            shared_input_bytes: self
+                .shared_input_bytes
+                .checked_add(other.shared_input_bytes)?,
+        })
+    }
+}
+
+/// How far a unit has come with its part of a partition transition, by counts of keys.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Archive, RkyvSerialize, RkyvDeserialize)]
+pub struct UnitPartitionCounts {
+    /// Keys held outside their destination partition, including releases that await a forget.
+    pub held: u64,
+    /// Keys this unit is claiming from another partition.
+    pub claiming: u64,
+    /// Keys whose input is waiting for the key to be found or claimed.
+    pub waiting: u64,
+    /// Keys this unit has claimed in this epoch.
+    pub claimed: u64,
+}
+
+impl UnitPartitionCounts {
+    /// Keys still to move from or into this unit.
+    pub fn pending(&self) -> Option<u64> {
+        self.held.checked_add(self.claiming)
+    }
+}
+
+/// The movement counts summed over every unit of a parametrizer in its current transition.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PartitionTransitionTotals {
+    pub pending: u64,
+    pub claimed: u64,
 }
 
 #[derive(

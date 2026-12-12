@@ -21,7 +21,7 @@ use nervix_backup::{
     MaterializedIdentitiesRecord, MaterializedRecordIdentity, MaterializedRelayDescriptor,
     SectionContent, SectionPath, StateField,
 };
-use nervix_execution::{ChargedBytes, CpuClass, Executor, MemoryClass};
+use nervix_execution::{ChargedBytes, CpuForm, CpuSemaphore, Executor, MemoryClass};
 use nervix_interconnect::{RemoteOperationFailure, RuntimeState};
 use nervix_models::ScheduledDomain;
 
@@ -57,10 +57,14 @@ impl SessionServiceImpl {
             let generation = captured.generation;
             let _capture_charge = captured.charge;
             // Leave room for IPC framing and rkyv pointers beside the measured retained values.
-            let groups = generation.bounded_groups(
-                MATERIALIZED_IDENTITIES_BYTES / 2,
-                MATERIALIZED_COLUMNS_BYTES / 2,
-            );
+            let groups = generation
+                .bounded_groups(
+                    MATERIALIZED_IDENTITIES_BYTES / 2,
+                    MATERIALIZED_COLUMNS_BYTES / 2,
+                )
+                .change_context_lazy(|| {
+                    failure_context(&request.domain, "materialized groups could not be bounded")
+                })?;
             let descriptor = MaterializedRelayDescriptor {
                 domain: request.domain.clone(),
                 entity: placement.identifier.clone(),
@@ -108,32 +112,36 @@ impl SessionServiceImpl {
                 let domain = request.domain.clone();
                 let entity = placement.identifier.clone();
                 let bytes = executor
-                    .run_cpu(CpuClass::Bulk, reservation, move |charge, cancellation| {
-                        cancellation.check().change_context(
-                            nervix_backup::ArchiveWriteError::Encode {
-                                kind: MaterializedIdentitiesRecord::KIND,
-                            },
-                        )?;
-                        let identities = captured.records()[range]
-                            .iter()
-                            .map(|record| MaterializedRecordIdentity {
-                                branch: BranchKey::to_remote_key(&record.branch)
-                                    .map_fields(StateField::from_remote),
-                                watermarks: record.row.metadata().to_remote(),
-                            })
-                            .collect();
-                        let bytes = MaterializedIdentitiesRecord {
-                            domain,
-                            entity,
-                            unit: placement.unit,
-                            group: index,
-                            identities,
-                        }
-                        .encode()?;
-                        Ok::<_, Report<nervix_backup::ArchiveWriteError>>(ChargedBytes::from_owned(
-                            bytes, charge,
-                        ))
-                    })
+                    .run(
+                        CpuForm::Behind(CpuSemaphore::Control),
+                        reservation,
+                        move |charge, cancellation| {
+                            cancellation.check().change_context(
+                                nervix_backup::ArchiveWriteError::Encode {
+                                    kind: MaterializedIdentitiesRecord::KIND,
+                                },
+                            )?;
+                            let identities = captured.records()[range]
+                                .iter()
+                                .map(|record| MaterializedRecordIdentity {
+                                    branch: BranchKey::to_remote_key(&record.branch)
+                                        .map_fields(StateField::from_remote),
+                                    watermarks: record.row.metadata().to_remote(),
+                                })
+                                .collect();
+                            let bytes = MaterializedIdentitiesRecord {
+                                domain,
+                                entity,
+                                unit: placement.unit,
+                                group: index,
+                                identities,
+                            }
+                            .encode()?;
+                            Ok::<_, Report<nervix_backup::ArchiveWriteError>>(
+                                ChargedBytes::from_owned(bytes, charge),
+                            )
+                        },
+                    )
                     .await
                     .change_context_lazy(|| {
                         failure_context(&request.domain, "backup state section operation failed")

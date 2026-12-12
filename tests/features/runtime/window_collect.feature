@@ -12,7 +12,7 @@ Feature: Window collection of retained values
       CREATE SCHEMA history (tenant STRING, values <vector_type>, first_value I64, last_value I64, head I64 OPTIONAL, mean_value F64 OPTIONAL);
       CREATE JAQ JSON CODEC reading_codec TO SCHEMA reading WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
       CREATE SCHEMA tenant_key (tenant STRING);
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY readings SCHEMA reading PARAMETRIZED BY by_tenant;
       CREATE RELAY histories SCHEMA history PARAMETRIZED BY by_tenant;
       CREATE VHOST edge collect-{{test_id}}.example.com;
@@ -20,7 +20,7 @@ Feature: Window collection of retained values
       CREATE HTTP ENDPOINT INGESTOR reading_ingestor FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING reading_codec
         TO readings INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE WINDOW PROCESSOR history_window FROM readings
         WIDTH 3 MESSAGES STEP 1 MESSAGES PARAMETRIZED BY by_tenant
         TO histories SET tenant = FIRST(input.tenant), values = COLLECT_VEC(input.value),
@@ -62,7 +62,7 @@ Feature: Window collection of retained values
       CREATE SCHEMA history (tenant STRING, pairs <pairs_type>, secrets <secrets_type> SENSITIVE, visible <secrets_type>, first_value I64, last_value I64);
       CREATE JAQ JSON CODEC reading_codec TO SCHEMA reading WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
       CREATE SCHEMA tenant_key (tenant STRING);
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY readings SCHEMA reading PARAMETRIZED BY by_tenant;
       CREATE RELAY histories SCHEMA history PARAMETRIZED BY by_tenant;
       CREATE VHOST edge collect-order-{{test_id}}.example.com;
@@ -70,7 +70,7 @@ Feature: Window collection of retained values
       CREATE HTTP ENDPOINT INGESTOR reading_ingestor FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING reading_codec TIMESTAMP AT occurred_at
         TO readings INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE WINDOW PROCESSOR history_window FROM readings
         WIDTH 3 MESSAGES STEP 3 MESSAGES PARAMETRIZED BY by_tenant
         TO histories SET tenant = FIRST(input.tenant), pairs = COLLECT_VEC([input.value, input.value + 1]),
@@ -112,7 +112,7 @@ Feature: Window collection of retained values
       CREATE SCHEMA history (tenant STRING, values <vector_type>);
       CREATE JAQ JSON CODEC reading_codec TO SCHEMA reading WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
       CREATE SCHEMA tenant_key (tenant STRING);
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY readings SCHEMA reading PARAMETRIZED BY by_tenant;
       CREATE RELAY histories SCHEMA history PARAMETRIZED BY by_tenant;
       CREATE VHOST edge collect-duration-{{test_id}}.example.com;
@@ -120,7 +120,7 @@ Feature: Window collection of retained values
       CREATE HTTP ENDPOINT INGESTOR reading_ingestor FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING reading_codec
         TO readings INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE WINDOW PROCESSOR history_window FROM readings
         WIDTH 1s DURATION STEP 1s DURATION MAX STATE SIZE 1MiB PARAMETRIZED BY by_tenant
         TO histories SET tenant = FIRST(input.tenant), values = COLLECT_VEC(coalesce(input.value, 0));
@@ -155,7 +155,7 @@ Feature: Window collection of retained values
       CREATE SCHEMA history (values <vector_type>, first_value I64, last_value I64);
       CREATE JAQ JSON CODEC reading_codec TO SCHEMA reading WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
       CREATE SCHEMA tenant_key (tenant STRING);
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY readings SCHEMA reading PARAMETRIZED BY by_tenant;
       CREATE RELAY histories SCHEMA history PARAMETRIZED BY by_tenant;
       CREATE VHOST edge collect-inspect-{{test_id}}.example.com;
@@ -163,7 +163,7 @@ Feature: Window collection of retained values
       CREATE HTTP ENDPOINT INGESTOR reading_ingestor FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING reading_codec
         TO readings INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE WINDOW PROCESSOR history_window FROM readings
         WIDTH 3 MESSAGES STEP 3 MESSAGES PARAMETRIZED BY by_tenant
         TO histories SET values = COLLECT_VEC(input.value),
@@ -225,7 +225,7 @@ Feature: Window collection of retained values
       CREATE JAQ JSON CODEC reading_codec TO SCHEMA reading
         WITH JAQ TRANSFORMATIONS ON INGESTION '{tenant:.tenant,value:("x" * .size)}';
       CREATE SCHEMA tenant_key (tenant STRING);
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY readings SCHEMA reading PARAMETRIZED BY by_tenant;
       CREATE RELAY histories SCHEMA history PARAMETRIZED BY by_tenant;
       CREATE VHOST edge collect-budget-{{test_id}}.example.com;
@@ -233,7 +233,7 @@ Feature: Window collection of retained values
       CREATE HTTP ENDPOINT INGESTOR reading_ingestor FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING reading_codec
         TO readings INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE WINDOW PROCESSOR history_window FROM readings
         WIDTH 2 MESSAGES STEP 2 MESSAGES MAX STATE SIZE 32KiB PARAMETRIZED BY by_tenant
         TO histories SET values = COLLECT_VEC(input.value);

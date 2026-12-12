@@ -37,7 +37,7 @@ use super::{
     reorder_key_part,
     snapshot_staging::MappedArtifact,
 };
-use crate::runtime_schema::RuntimeRecordBatch;
+use crate::runtime_schema::{RowsLayout, RuntimeRecordBatch, SectionEncoding};
 
 /// Why a keyspace could not become archive columns, or archive columns a keyspace.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -150,6 +150,8 @@ impl CapturedDeduplicatorKeyspace {
                 let count = keys.len();
                 let keys = PublishedKeyspace {
                     generation: StdArc::new(Generation {
+                        owner_bytes: 0,
+                        _private: None,
                         revision: *revision,
                         value: keys,
                     }),
@@ -201,42 +203,40 @@ impl PublishedKeyspace {
         let Some(keys) = self.generation.value.get(group.clone()) else {
             return Err(Report::new(DeduplicatorArchiveError::Columns));
         };
-        let mut payload = 0_u64;
-        for published in keys {
-            payload = payload
-                .checked_add(published.key.estimated_bytes())
-                .ok_or_else(|| Report::new(DeduplicatorArchiveError::Admission))?;
-        }
-        // Builders may double a buffer while appending, and every row carries offsets and
-        // validity beside its values.
-        let rows = u64::try_from(keys.len())
-            .map_err(|_| Report::new(DeduplicatorArchiveError::Admission))?;
-        let row_bytes = rows
-            .checked_mul(64)
-            .ok_or_else(|| Report::new(DeduplicatorArchiveError::Admission))?;
-        let doubled = payload
-            .checked_mul(2)
-            .ok_or_else(|| Report::new(DeduplicatorArchiveError::Admission))?;
-        let projection_bytes = doubled
-            .checked_add(row_bytes)
-            .ok_or_else(|| Report::new(DeduplicatorArchiveError::Admission))?;
-        let encoded_estimate = payload
-            .checked_add(64 * 1024)
-            .ok_or_else(|| Report::new(DeduplicatorArchiveError::Admission))?;
+        let charge = Self::section_encoding(schema, keys)?;
         let keyspace = self.clone();
         let schema = StdArc::clone(schema);
-        RuntimeRecordBatch::encode_arrow_snapshot_projection(
-            executor,
-            projection_bytes,
-            encoded_estimate,
-            move || {
-                let batch = keyspace.key_batch(&schema, group.clone())?;
-                RuntimeRecordBatch::from_record_batch(StdArc::clone(&schema), batch)
-                    .change_context(DeduplicatorArchiveError::Columns)
-            },
-        )
+        RuntimeRecordBatch::encode_arrow_snapshot_projection(executor, charge, move || {
+            keyspace.key_batch(&schema, group.clone())
+        })
         .await
         .change_context(DeduplicatorArchiveError::Columns)
+    }
+
+    /// The key column builders reserve their row count and exact text and binary payloads.
+    /// Count that layout before admitting the builders, Arrow's writer, and the output together.
+    fn section_encoding(
+        schema: &StdArc<ArrowSchema>,
+        keys: &[PublishedDeduplicatorKey],
+    ) -> error_stack::Result<SectionEncoding, DeduplicatorArchiveError> {
+        let too_large = || Report::new(DeduplicatorArchiveError::Admission);
+        let mut value_bytes = vec![0_u64; schema.fields().len()];
+        for published in keys {
+            for (column_bytes, part) in value_bytes.iter_mut().zip(published.key.parts()) {
+                *column_bytes = column_bytes
+                    .checked_add(part.value_bytes())
+                    .ok_or_else(too_large)?;
+            }
+        }
+        let rows = u64::try_from(keys.len()).map_err(|_| too_large())?;
+        let layout = RowsLayout::for_scalar_columns(schema, rows, &value_bytes)
+            .change_context(DeduplicatorArchiveError::Admission)?;
+        let projection = layout.direct_projection_bytes().ok_or_else(too_large)?;
+        let body = layout.body_bytes().ok_or_else(too_large)?;
+        let framing = RuntimeRecordBatch::empty_snapshot_section_length(schema)
+            .change_context(DeduplicatorArchiveError::Columns)?;
+        let encoded = SectionEncoding::encoded_bound(body, framing).ok_or_else(too_large)?;
+        SectionEncoding::with_growing_writer(projection, encoded).ok_or_else(too_large)
     }
 
     /// The keys in `range` as one batch of `schema`: a column per key part, typed as `schema`
@@ -245,7 +245,7 @@ impl PublishedKeyspace {
         &self,
         schema: &StdArc<ArrowSchema>,
         range: Range<usize>,
-    ) -> error_stack::Result<RecordBatch, DeduplicatorArchiveError> {
+    ) -> error_stack::Result<RuntimeRecordBatch, DeduplicatorArchiveError> {
         let keys = self
             .generation
             .value
@@ -276,8 +276,10 @@ impl PublishedKeyspace {
         }
         let seen_at: ArrayRef = StdArc::new(seen_at.finish().with_timezone("+00:00"));
         columns.push(seen_at);
-        RecordBatch::try_new(StdArc::clone(schema), columns)
-            .map_err(|error| Report::new(DeduplicatorArchiveError::Columns).attach_printable(error))
+        let batch = RecordBatch::try_new(StdArc::clone(schema), columns)
+            .change_context(DeduplicatorArchiveError::Columns)?;
+        RuntimeRecordBatch::from_record_batch(StdArc::clone(schema), batch)
+            .change_context(DeduplicatorArchiveError::Columns)
     }
 }
 
@@ -742,8 +744,8 @@ mod tests {
             .await
             .assured("a one-byte test charge is admitted");
         executor
-            .run_cpu(
-                nervix_execution::CpuClass::Bulk,
+            .run(
+                nervix_execution::CpuForm::Behind(nervix_execution::CpuSemaphore::Control),
                 charge,
                 move |_charge, cancellation| {
                     let admitted = keys.admit_group(&batch, cancellation);
@@ -770,8 +772,8 @@ mod tests {
             .await
             .assured("a one-byte test charge is admitted");
         executor
-            .run_cpu(
-                nervix_execution::CpuClass::Bulk,
+            .run(
+                nervix_execution::CpuForm::Behind(nervix_execution::CpuSemaphore::Control),
                 charge,
                 move |_charge, cancellation| {
                     let mut checkpoint = Vec::new();
@@ -881,6 +883,8 @@ mod tests {
                 let revision = entropy.any_u64();
                 let limit = entropy.between(1..=96);
                 let generation = StdArc::new(Generation {
+                    owner_bytes: 0,
+                    _private: None,
                     revision,
                     value: ReplicatedDeduplicatorState::published_keys(&keys),
                 });
@@ -978,10 +982,117 @@ mod tests {
         keys.insert(DeduplicatorKey::new(parts), Timestamp::from_unix_nanos(7));
         PublishedKeyspace {
             generation: StdArc::new(Generation {
+                owner_bytes: 0,
+                _private: None,
                 revision: 1,
                 value: ReplicatedDeduplicatorState::published_keys(&keys),
             }),
         }
+    }
+
+    #[test]
+    fn encoding_a_key_section_holds_at_most_its_charge() {
+        let key_types = [
+            DataType::Boolean,
+            DataType::Int8,
+            DataType::Int16,
+            DataType::Int32,
+            DataType::Int64,
+            DataType::UInt8,
+            DataType::UInt16,
+            DataType::UInt32,
+            DataType::UInt64,
+            DataType::Float32,
+            DataType::Float64,
+            DataType::Utf8,
+            DataType::Binary,
+            DataType::Timestamp(TimeUnit::Nanosecond, Some("+00:00".into())),
+            DataType::Duration(TimeUnit::Nanosecond),
+            DataType::List(StdArc::new(Field::new_list_field(DataType::Int64, true))),
+        ];
+        let schema = key_schema(&key_types);
+        let keyspace = one_key_keyspace(vec![
+            ReorderKeyPart::Boolean(true),
+            ReorderKeyPart::Int64(-8),
+            ReorderKeyPart::Int64(-16),
+            ReorderKeyPart::Int64(-32),
+            ReorderKeyPart::Int64(-64),
+            ReorderKeyPart::UInt64(8),
+            ReorderKeyPart::UInt64(16),
+            ReorderKeyPart::UInt64(32),
+            ReorderKeyPart::UInt64(64),
+            ReorderKeyPart::Float64(OrderedFloat(1.5)),
+            ReorderKeyPart::Float64(OrderedFloat(0.1)),
+            ReorderKeyPart::Utf8("é".repeat(256 * 1024 + 8)),
+            ReorderKeyPart::Bytes(vec![255; 32 * 1024 + 3]),
+            ReorderKeyPart::Datetime(7),
+            ReorderKeyPart::Duration(9),
+            ReorderKeyPart::Null,
+        ]);
+        assert_key_section_charge(&keyspace, &schema, 0..1);
+        assert_key_section_charge(&keyspace, &schema, 0..0);
+
+        let schema = key_schema(&[
+            DataType::Null,
+            DataType::Boolean,
+            DataType::Utf8,
+            DataType::Binary,
+            DataType::FixedSizeList(
+                StdArc::new(Field::new_list_field(DataType::Int64, false)),
+                128,
+            ),
+        ]);
+        let null_key = one_key_keyspace(vec![ReorderKeyPart::Null; 5]);
+        assert_key_section_charge(&null_key, &schema, 0..1);
+    }
+
+    fn assert_key_section_charge(
+        keyspace: &PublishedKeyspace,
+        schema: &StdArc<ArrowSchema>,
+        group: Range<usize>,
+    ) {
+        use nervix_execution::BudgetedBuffer;
+
+        use crate::{runtime_schema::write_ipc_stream, test_allocator::peak_of};
+
+        let charge =
+            PublishedKeyspace::section_encoding(schema, &keyspace.generation.value[group.clone()])
+                .assured("the key section has an addressable charge");
+        let executor = executor();
+        let section = executor
+            .try_reserve(MemoryClass::Bulk, charge.encoded)
+            .assured("the idle bulk pool admits the encoded section");
+        let (peak, written) = peak_of(|| {
+            let (projection_peak, batch) = peak_of(|| {
+                keyspace
+                    .key_batch(schema, group)
+                    .assured("the keys fit their declared columns")
+            });
+            assert!(
+                projection_peak <= charge.projection,
+                "the key columns hold {projection_peak} bytes, charged {}",
+                charge.projection
+            );
+            let mut buffer = BudgetedBuffer::with_limit(section, u64::MAX);
+            write_ipc_stream(&mut buffer, batch.batch()).assured("the key section writes");
+            let written = ChargedBytes::from_buffer(buffer);
+            drop(batch);
+            written
+        });
+        let length = u64::try_from(written.len()).assured("the section's length fits u64");
+        assert!(length <= charge.encoded, "{length} bytes exceed {charge:?}");
+        let total = charge
+            .working()
+            .assured("the working charge for a bounded group fits u64")
+            .checked_add(charge.encoded)
+            .assured("the full charge for a bounded group fits u64");
+        assert!(
+            peak <= total,
+            "the key section holds {peak} bytes, charged {total} ({charge:?})"
+        );
+        eprintln!(
+            "The key section holds {peak} bytes with {total} charged, and writes {length} bytes"
+        );
     }
 
     fn key_batch_error(

@@ -26,15 +26,16 @@
     nervix_lint,
     nervix::host_services(
         dns,
+        executor,
         metrics,
         tls_policy,
         reason = "the OTLP engine of the OpenTelemetry logs, metrics and traces emitters dials \
                   through its node's resolver, builds its HTTP transport under the node's outward \
-                  TLS policy and records the subdivisions of the export requests it prepares"
+                  TLS policy and records the subdivisions and owned storage of its requests"
     )
 )]
 
-use std::{io::Write, ops::Range, str::FromStr, time::Duration};
+use std::{ops::Range, str::FromStr, time::Duration};
 
 use ahash::{HashMap, HashMapExt as _};
 use arrow_array::{
@@ -44,17 +45,17 @@ use arrow_array::{
 };
 use arrow_schema::{DataType, TimeUnit};
 use error_stack::{Report, ResultExt as _};
-use flate2::{Compression as GzipLevel, write::GzEncoder};
 use hyper_util::client::legacy::connect::HttpConnector;
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_approx_into::ApproxInto as _;
 use nervix_connector::{
-    BackoffHint, BackoffHintSource, ConfiguredDeadline, EmitterFinish, EmitterFinishResult,
-    EmitterHost, EmitterOpenError, EmitterRecordPosition, EmitterRowRequest, EmitterStartResult,
-    EmitterWriteError, EmitterWriteResult, HttpClientConfig, MappedEmitterCarrier,
-    MappedEmitterRows, MeasuredRequest, PreparedRowRequest, RejectedEmitterMember, RowRequest,
-    RowRequestLimits, RowRequestOutcome, RowRequestPreparation, client_config_value,
-    client_tls_paths, optional_client_config_value, read_tls_file,
+    BackoffHint, ConfiguredDeadline, EmitterFinish, EmitterFinishResult, EmitterHost,
+    EmitterOpenError, EmitterRecordPosition, EmitterRowRequest, EmitterStartResult,
+    EmitterWriteError, EmitterWriteResult, HeldLine, Http2Windows, HttpClientConfig,
+    MappedEmitterCarrier, MappedEmitterRows, MeasuredRequest, PreparedRowRequest,
+    RejectedEmitterMember, RowRequest, RowRequestLimits, RowRequestOutcome, RowRequestPreparation,
+    UnavailableRowRequest, client_config_value, client_tls_paths, optional_client_config_value,
+    read_tls_file,
 };
 use nervix_models::{
     ClientConfigEntry, ConnectorKind, EmitterBatchPolicy, FieldPath, HeaderPair, OtelValueRule,
@@ -76,44 +77,43 @@ use opentelemetry_proto::tonic::{
     resource::v1::Resource,
     trace::v1::{ResourceSpans, ScopeSpans, Span, Status, span, status},
 };
-use otel_prost::{
-    Message as OtelMessage,
-    bytes::{Buf, BufMut as _, Bytes},
-};
+use otel_prost::{Message as OtelMessage, bytes::Buf};
 use otel_tonic::{
-    Request as GrpcRequest, Status as GrpcStatus,
-    client::Grpc as GrpcClient,
-    codec::{Codec, CompressionEncoding, DecodeBuf, Decoder, EncodeBuf, Encoder},
-    codegen::http::uri::PathAndQuery,
     metadata::{Ascii, MetadataKey, MetadataMap, MetadataValue},
     transport::{Certificate, Channel, ClientTlsConfig, Endpoint, Identity},
 };
-use otel_tonic_types::StatusExt;
-use refusal::{OtlpAnswer, OtlpStatus, RefusedExport, SettledExport};
+use refusal::{OtlpAnswer, RefusedExport, SettledExport};
 use reqwest::{
     Client as HttpClient,
-    header::{CONTENT_ENCODING, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue},
+    header::{HeaderMap, HeaderName, HeaderValue},
 };
 use thiserror::Error;
 use tracing::{debug, warn};
 
+mod grpc_response;
+mod request_memory;
+mod transport;
+
+use request_memory::RequestMemory;
+use transport::TransportBody;
+
 const OTEL: &str = "otel";
 
 const MEASURED_REQUEST: &str = "OTEL export request";
-const OTLP_PROTOBUF_CONTENT_TYPE: &str = "application/x-protobuf";
 
 /// The OpenTelemetry emitter, which exports each mapped row as one OTLP record.
 pub(super) struct OtlpEncoder {
     host: EmitterHost,
+    buffer_memory: Option<HeldLine>,
     client: OtelClient,
     signal: OtlpSignal,
     /// Where the signal's Export requests go, and the response each is answered with.
     service: OtelExportService,
-    /// The limits each export request keeps to, when the emitter declares `BATCH`.
-    batch: Option<RowRequestLimits>,
+    /// The limits of the emitter's required `BATCH`, which every export request keeps to.
+    batch: RowRequestLimits,
     /// The emitter's `BATCH MAX SIZE`, which a receiver's answer that a request of several records
     /// is larger than it takes names.
-    batch_max_size: Option<PayloadSizeLimit>,
+    batch_max_size: PayloadSizeLimit,
     /// Where each signal key sits among the mapped columns, resolved once at start.
     value_columns: HashMap<String, usize>,
     /// The attribute keys, in the order their columns follow the signal's own.
@@ -129,8 +129,8 @@ pub(super) struct OtlpEncoderConfig {
     pub config: Vec<ClientConfigEntry>,
     pub signal: OtlpSignal,
     /// The emitter's `BATCH` limits, which bound the records and the exact protobuf size of
-    /// every export request when it declares them.
-    pub batch: Option<EmitterBatchPolicy>,
+    /// every export request.
+    pub batch: EmitterBatchPolicy,
     /// The signal keys this emitter maps, in the order of its mapped columns.
     pub values: Vec<String>,
     /// The attribute keys this emitter maps, whose columns follow the signal's own.
@@ -231,6 +231,16 @@ impl OtelLiteral {
 enum OtelProtocol {
     Grpc,
     HttpProtobuf,
+}
+
+impl OtelProtocol {
+    /// The transport as the emitter's messages name it: `OTEL gRPC export …`, `OTEL HTTP export …`.
+    fn transport(self) -> &'static str {
+        match self {
+            Self::Grpc => "gRPC",
+            Self::HttpProtobuf => "HTTP",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -403,6 +413,11 @@ enum OtelTransportOutcome {
     Accepted(Option<OtelPartialSuccess>),
     /// The receiver answered the request with a status other than success.
     Answered(OtlpAnswer),
+    /// The receiver may have accepted the export, but its answer over `protocol` exceeded the
+    /// Export response bound, including after decompression.
+    OversizedResponse {
+        protocol: OtelProtocol,
+    },
     /// Nothing says whether the receiver took the request: it timed out, the connection was lost,
     /// or the answer could not be read.
     Failed(Report<EmitterWriteError>),
@@ -518,6 +533,11 @@ fn invalid_configuration(reason: impl std::fmt::Display) -> Report<EmitterOpenEr
 )]
 fn publish_failure(reason: impl std::fmt::Display) -> Report<EmitterWriteError> {
     Report::new(EmitterWriteError::Publish { connector: OTEL }).attach_printable(reason.to_string())
+}
+
+/// Interprets the receiver's `Retry-After` using UTC at the point the answer arrives.
+fn http_retry_after(headers: &HeaderMap) -> Option<BackoffHint> {
+    BackoffHint::retry_after(headers, nervix_connector::physical_time::actual_utc_now())
 }
 
 /// A failed export the host retries, carrying the back-off hint the receiver stated with it, if
@@ -674,8 +694,9 @@ impl OtlpEncoder {
             client,
             service: OtelExportService::from(&signal),
             signal,
-            batch: batch.map(RowRequestLimits::from),
-            batch_max_size: batch.map(|declared| declared.max_size),
+            batch: RowRequestLimits::from(batch),
+            batch_max_size: batch.max_size,
+            buffer_memory: host.held_buffer_line(),
             host,
             attribute_offset: values.len(),
             value_columns,
@@ -697,9 +718,13 @@ impl OtlpEncoder {
                     Endpoint::from_shared(settings.endpoint.to_string()).map_err(|error| {
                         invalid_configuration(format!("invalid OTEL endpoint: {error}"))
                     })?;
+                let windows = Http2Windows::read(config, ConnectorKind::Otel.keyword())
+                    .map_err(|error| invalid_configuration(format!("{error:?}")))?;
                 endpoint = endpoint
                     .timeout(settings.timeout)
-                    .connect_timeout(settings.timeout);
+                    .connect_timeout(settings.timeout)
+                    .initial_stream_window_size(windows.stream)
+                    .initial_connection_window_size(windows.connection);
                 let tls = client_tls_paths(config);
                 if settings.endpoint.scheme() == "https" {
                     let host = settings.endpoint.host_str().verified(
@@ -898,15 +923,15 @@ impl OtlpEncoder {
     /// exactly once.
     ///
     /// Every log record carries the observed time this call samples, so a request sent again after
-    /// an unknown outcome carries the time of its first attempt. Without `BATCH`, one request
-    /// carries every converted record of a carrier. With it, a request holds at most `MAX MESSAGES`
-    /// records and at most `MAX SIZE` encoded bytes: a candidate larger than that is halved, and a
-    /// record that alone exceeds it is refused.
+    /// an unknown outcome carries the time of its first attempt. A request holds at most the
+    /// required `BATCH`'s `MAX MESSAGES` records and at most its `MAX SIZE` encoded bytes: a
+    /// candidate larger than that is halved, and a record that alone exceeds it is refused.
     pub(super) async fn prepare(
         &mut self,
         rows: MappedEmitterRows<'_>,
     ) -> EmitterWriteResult<RowRequestPreparation> {
         let mut preparation = RowRequestPreparation::default();
+        let mut prepared_memory = RequestMemory::new(self.buffer_memory.as_ref());
         let observed_time = {
             let mapping_input = OtlpEncoder::observation_time_unix_nano();
             match mapping_input {
@@ -921,8 +946,13 @@ impl OtlpEncoder {
         }?;
         for carrier in &rows.carriers {
             nervix_primitives::task::consume_budget().await;
-            self.prepare_carrier(carrier, observed_time, &mut preparation)
-                .await;
+            self.prepare_carrier(
+                carrier,
+                observed_time,
+                &mut preparation,
+                &mut prepared_memory,
+            )
+            .await;
         }
         Ok(preparation)
     }
@@ -949,6 +979,13 @@ impl OtlpEncoder {
     )]
     pub(super) async fn publish(&mut self, requests: Vec<EmitterRowRequest>) -> RowRequestOutcome {
         let mut outcome = RowRequestOutcome::with_capacity(requests.len());
+        let mut pending_memory = RequestMemory::new(self.buffer_memory.as_ref());
+        let pending_bytes = requests
+            .iter()
+            .map(|request| request.body.capacity())
+            .try_fold(0_usize, usize::checked_add)
+            .assured("the distinct request bodies fit the process address space");
+        pending_memory.add(pending_bytes);
         for request in requests {
             nervix_primitives::task::consume_budget().await;
             let EmitterRowRequest {
@@ -959,8 +996,13 @@ impl OtlpEncoder {
             } = request;
             // The request keeps its bytes while the transport sends them, in case the receiver
             // refuses the request as a whole and it is divided: sharing them copies nothing.
-            let body = Bytes::from(body);
-            let answer = match self.client.export(self.service, body.clone()).await {
+            let held = pending_memory.split_off(body.capacity());
+            let body = TransportBody::into_bytes(body, held);
+            let answer = match self
+                .client
+                .export(self.service, body.clone(), self.buffer_memory.as_ref())
+                .await
+            {
                 OtelTransportOutcome::Accepted(partial_success) => {
                     if let Some(partial) = partial_success
                         && (partial.rejected != 0 || !partial.error_message.is_empty())
@@ -977,6 +1019,18 @@ impl OtlpEncoder {
                 }
                 OtelTransportOutcome::Failed(error) => {
                     outcome.fail(error);
+                    return outcome;
+                }
+                OtelTransportOutcome::OversizedResponse { protocol } => {
+                    let transport = protocol.transport();
+                    outcome.unavailable(UnavailableRowRequest::new(
+                        id,
+                        occurred_at,
+                        format!(
+                            "OTEL {transport} export response exceeded Nervix's 4 MiB receive \
+                             limit; the collector may have accepted the export"
+                        ),
+                    ));
                     return outcome;
                 }
                 OtelTransportOutcome::Answered(answer) => answer,
@@ -1004,14 +1058,14 @@ impl OtlpEncoder {
 }
 
 impl OtlpEncoder {
-    /// Prepares the Export requests that carry the rows of one carrier: one request without
-    /// `BATCH`, and with it requests of at most `MAX MESSAGES` records whose protobuf encoding is at
-    /// most `MAX SIZE` bytes.
+    /// Prepares the Export requests that carry the rows of one carrier: requests of at most
+    /// `MAX MESSAGES` records whose protobuf encoding is at most `MAX SIZE` bytes.
     async fn prepare_carrier(
         &self,
         carrier: &MappedEmitterCarrier<'_>,
         observed_time: u64,
         preparation: &mut RowRequestPreparation,
+        prepared_memory: &mut RequestMemory,
     ) {
         let mapped = OtelMappedBatch {
             batch: carrier.batch,
@@ -1024,13 +1078,16 @@ impl OtlpEncoder {
             row_index: row,
         };
         let mut positions = Vec::with_capacity(carrier.selected_rows.len());
+        let mut building = RequestMemory::new(self.buffer_memory.as_ref());
         let request = match &self.signal {
             OtlpSignal::Logs => {
                 let mut records = Vec::with_capacity(carrier.selected_rows.len());
+                building.add(request_memory::slots(&records));
                 for row in carrier.selected_rows {
                     nervix_primitives::task::consume_budget().await;
                     match mapped.log_record(*row, observed_time) {
                         Ok(record) => {
+                            building.add(request_memory::log_bytes(&record));
                             records.push(record);
                             positions.push(position(*row));
                         }
@@ -1055,10 +1112,12 @@ impl OtlpEncoder {
             }
             OtlpSignal::Traces => {
                 let mut spans = Vec::with_capacity(carrier.selected_rows.len());
+                building.add(request_memory::slots(&spans));
                 for row in carrier.selected_rows {
                     nervix_primitives::task::consume_budget().await;
                     match mapped.span(*row) {
                         Ok(span) => {
+                            building.add(request_memory::span_bytes(&span));
                             spans.push(span);
                             positions.push(position(*row));
                         }
@@ -1083,7 +1142,13 @@ impl OtlpEncoder {
             }
             OtlpSignal::Metric(metric) => {
                 let metric = mapped
-                    .metric(metric, carrier, &mut positions, &mut preparation.rejected)
+                    .metric(
+                        metric,
+                        carrier,
+                        &mut positions,
+                        &mut preparation.rejected,
+                        &mut building,
+                    )
                     .await;
                 OtelExportRequest::Metrics(ExportMetricsServiceRequest {
                     resource_metrics: vec![ResourceMetrics {
@@ -1098,24 +1163,19 @@ impl OtlpEncoder {
                 })
             }
         };
+        building.add(request.envelope_bytes());
         if positions.is_empty() {
             return;
         }
 
-        let Some(limits) = self.batch else {
-            preparation.requests.push(PreparedRowRequest {
-                members: positions,
-                body: request.encode_to_vec(),
-            });
-            return;
-        };
-        let requests = limits.divide(positions.len(), |candidate| {
+        let requests = self.batch.divide(positions.len(), |candidate| {
             let export = request.members(candidate);
             let size = u64::try_from(export.encoded_len())
                 .assured("Nervix runs on 64-bit targets, so u64 holds a protobuf length");
+            let held = export.hold_allocations(self.buffer_memory.as_ref());
             MeasuredRequest {
                 size,
-                request: export,
+                request: (export, held),
             }
         });
         if requests.subdivisions > 0 {
@@ -1128,14 +1188,18 @@ impl OtlpEncoder {
         for request in requests.requests {
             match request {
                 RowRequest::Write {
-                    members, request, ..
+                    members,
+                    request: (request, _held),
+                    ..
                 } => {
                     let carried = positions
                         .get(members)
                         .assured("a request carries records of the carrier it divided");
+                    let body = request.encode_to_vec();
+                    prepared_memory.add(body.capacity());
                     preparation.requests.push(PreparedRowRequest {
                         members: carried.to_vec(),
-                        body: request.encode_to_vec(),
+                        body,
                     });
                 }
                 RowRequest::Oversize { member, oversize } => {
@@ -1147,167 +1211,6 @@ impl OtlpEncoder {
                 }
             }
         }
-    }
-}
-
-impl OtelClient {
-    async fn export(&self, service: OtelExportService, body: Bytes) -> OtelTransportOutcome {
-        self.transport.export(service, body).await
-    }
-}
-
-impl OtelTransport {
-    /// Sends one prepared Export request's bytes to `service`, compressed as the client is
-    /// configured, and classifies the answer.
-    async fn export(&self, service: OtelExportService, body: Bytes) -> OtelTransportOutcome {
-        match self {
-            Self::Grpc {
-                channel,
-                metadata,
-                compression,
-            } => Self::export_grpc(channel, metadata, *compression, service, body).await,
-            Self::HttpProtobuf {
-                client,
-                endpoint,
-                headers,
-                compression,
-            } => Self::export_http(client, endpoint, headers, *compression, service, body).await,
-        }
-    }
-
-    fn grpc_request<T>(value: T, metadata: &MetadataMap) -> GrpcRequest<T> {
-        let mut request = GrpcRequest::new(value);
-        *request.metadata_mut() = metadata.clone();
-        request
-    }
-
-    async fn export_grpc(
-        channel: &Channel,
-        metadata: &MetadataMap,
-        compression: OtelCompression,
-        service: OtelExportService,
-        body: Bytes,
-    ) -> OtelTransportOutcome {
-        let mut client = GrpcClient::new(channel.clone());
-        if compression == OtelCompression::Gzip {
-            client = client.send_compressed(CompressionEncoding::Gzip);
-        }
-        // A channel that cannot take a request has not sent it. The failure keeps its cause, so it
-        // classifies as an export without an answer and the host retries it.
-        if let Err(error) = client.ready().await {
-            return Self::grpc_failure(GrpcStatus::from_error(error.into()));
-        }
-        let exported = client
-            .unary(
-                Self::grpc_request(body, metadata),
-                PathAndQuery::from_static(service.grpc_path()),
-                PreparedExportCodec { service },
-            )
-            .await;
-        match exported {
-            Ok(response) => OtelTransportOutcome::Accepted(response.into_inner()),
-            Err(status) => Self::grpc_failure(status),
-        }
-    }
-
-    /// Classifies a gRPC export that did not succeed.
-    ///
-    /// tonic keeps the local or transport failure it reports a status for as that status's source,
-    /// and a status the receiver answered with carries none. Without an answer — the request timed
-    /// out, the connection was lost, or the response could not be read — nothing says whether the
-    /// receiver accepted the export, so it is retried. An answer keeps its code, which the OTEL
-    /// emitters' declared outcomes classify, and the wait its `RetryInfo` asks for.
-    fn grpc_failure(status: GrpcStatus) -> OtelTransportOutcome {
-        if std::error::Error::source(&status).is_some() {
-            return OtelTransportOutcome::Failed(publish_failure(format!(
-                "OTEL gRPC export ended without an answer from the receiver: {} ({})",
-                status.code(),
-                status.message()
-            )));
-        }
-        let retry_delay = status
-            .get_details_retry_info()
-            .and_then(|info| info.retry_delay);
-        let hint = match retry_delay {
-            Some(delay) => BackoffHint::new(delay, BackoffHintSource::GrpcRetryInfo),
-            None => None,
-        };
-        OtelTransportOutcome::Answered(OtlpAnswer {
-            status: OtlpStatus::Grpc(status.code()),
-            hint,
-        })
-    }
-
-    async fn export_http(
-        client: &HttpClient,
-        endpoint: &url::Url,
-        headers: &HeaderMap,
-        compression: OtelCompression,
-        service: OtelExportService,
-        body: Bytes,
-    ) -> OtelTransportOutcome {
-        let body = match Self::http_body(body, compression) {
-            Ok(body) => body,
-            Err(error) => return OtelTransportOutcome::Failed(error),
-        };
-        let mut url = endpoint.clone();
-        let base_path = url.path().trim_end_matches('/');
-        url.set_path(&format!("{base_path}/v1/{}", service.http_path()));
-        let mut request = client
-            .post(url)
-            .headers(headers.clone())
-            .header(CONTENT_TYPE, OTLP_PROTOBUF_CONTENT_TYPE);
-        if compression == OtelCompression::Gzip {
-            request = request.header(CONTENT_ENCODING, "gzip");
-        }
-        let response = match request.body(body).send().await {
-            Ok(response) => response,
-            Err(error) => {
-                return OtelTransportOutcome::Failed(publish_failure(format!(
-                    "OTEL HTTP export request failed: {error}"
-                )));
-            }
-        };
-        let status = response.status();
-        if !status.is_success() {
-            // The wait a `Retry-After` asks for, which only a transient answer honours.
-            let hint = BackoffHint::retry_after(
-                response.headers(),
-                nervix_connector::physical_time::actual_utc_now(),
-            );
-            return OtelTransportOutcome::Answered(OtlpAnswer {
-                status: OtlpStatus::Http(status),
-                hint,
-            });
-        }
-        let body = match response.bytes().await {
-            Ok(body) => body,
-            Err(error) => {
-                return OtelTransportOutcome::Failed(publish_failure(format!(
-                    "failed to read OTEL HTTP response: {error}"
-                )));
-            }
-        };
-        match service.decode_response(&body[..]) {
-            Ok(partial) => OtelTransportOutcome::Accepted(partial),
-            Err(error) => OtelTransportOutcome::Failed(publish_failure(format!(
-                "failed to decode OTEL HTTP protobuf response: {error}"
-            ))),
-        }
-    }
-
-    fn http_body(body: Bytes, compression: OtelCompression) -> EmitterWriteResult<Bytes> {
-        if compression == OtelCompression::None {
-            return Ok(body);
-        }
-        let mut encoder = GzEncoder::new(Vec::new(), GzipLevel::default());
-        encoder.write_all(&body).map_err(|error| {
-            publish_failure(format!("failed to gzip OTEL HTTP request: {error}"))
-        })?;
-        let compressed = encoder.finish().map_err(|error| {
-            publish_failure(format!("failed to finish OTEL HTTP gzip request: {error}"))
-        })?;
-        Ok(Bytes::from(compressed))
     }
 }
 
@@ -1370,61 +1273,6 @@ impl From<&OtlpSignal> for OtelExportService {
             OtlpSignal::Logs => Self::Logs,
             OtlpSignal::Traces => Self::Traces,
             OtlpSignal::Metric(_) => Self::Metrics,
-        }
-    }
-}
-
-/// The gRPC codec that sends a prepared Export request's bytes exactly as they were prepared and
-/// reads the receiver's response for one export service.
-struct PreparedExportCodec {
-    service: OtelExportService,
-}
-
-impl Codec for PreparedExportCodec {
-    type Encode = Bytes;
-    type Decode = Option<OtelPartialSuccess>;
-    type Encoder = PreparedExportEncoder;
-    type Decoder = ExportResponseDecoder;
-
-    fn encoder(&mut self) -> Self::Encoder {
-        PreparedExportEncoder
-    }
-
-    fn decoder(&mut self) -> Self::Decoder {
-        ExportResponseDecoder {
-            service: self.service,
-        }
-    }
-}
-
-/// Writes a prepared request's bytes as the gRPC message, unchanged.
-struct PreparedExportEncoder;
-
-impl Encoder for PreparedExportEncoder {
-    type Item = Bytes;
-    type Error = GrpcStatus;
-
-    fn encode(&mut self, item: Bytes, dst: &mut EncodeBuf<'_>) -> Result<(), GrpcStatus> {
-        dst.put_slice(&item);
-        Ok(())
-    }
-}
-
-/// Reads the receiver's Export response for one service.
-struct ExportResponseDecoder {
-    service: OtelExportService,
-}
-
-impl Decoder for ExportResponseDecoder {
-    type Item = Option<OtelPartialSuccess>;
-    type Error = GrpcStatus;
-
-    fn decode(&mut self, src: &mut DecodeBuf<'_>) -> Result<Option<Self::Item>, GrpcStatus> {
-        match self.service.decode_response(src) {
-            Ok(partial_success) => Ok(Some(partial_success)),
-            // A response that cannot be read says nothing about whether the export was accepted,
-            // so the status keeps the decode error as its ingestor and classifies as no answer.
-            Err(error) => Err(GrpcStatus::from_error(Box::new(error))),
         }
     }
 }
@@ -1650,11 +1498,12 @@ impl OtelMappedBatch<'_> {
         carrier: &MappedEmitterCarrier<'_>,
         positions: &mut Vec<EmitterRecordPosition>,
         rejected: &mut Vec<RejectedEmitterMember<EmitterRecordPosition>>,
+        building: &mut RequestMemory,
     ) -> Metric {
         let data = match &metric.kind {
             OtelMetricKind::Gauge => {
                 let points = self
-                    .number_points(carrier, false, positions, rejected)
+                    .number_points(carrier, false, positions, rejected, building)
                     .await;
                 metric::Data::Gauge(Gauge {
                     data_points: points,
@@ -1666,7 +1515,7 @@ impl OtelMappedBatch<'_> {
             } => {
                 let require_start_time = *temporality == OtelAggregationTemporality::Delta;
                 let points = self
-                    .number_points(carrier, require_start_time, positions, rejected)
+                    .number_points(carrier, require_start_time, positions, rejected, building)
                     .await;
                 metric::Data::Sum(Sum {
                     data_points: points,
@@ -1677,6 +1526,7 @@ impl OtelMappedBatch<'_> {
             OtelMetricKind::Histogram { temporality } => {
                 let require_start_time = *temporality == OtelAggregationTemporality::Delta;
                 let mut points = Vec::with_capacity(carrier.selected_rows.len());
+                building.add(request_memory::slots(&points));
                 for row in carrier.selected_rows {
                     nervix_primitives::task::consume_budget().await;
                     let position = EmitterRecordPosition {
@@ -1685,6 +1535,7 @@ impl OtelMappedBatch<'_> {
                     };
                     match self.histogram_point(*row, require_start_time) {
                         Ok(point) => {
+                            building.add(request_memory::histogram_bytes(&point));
                             points.push(point);
                             positions.push(position);
                         }
@@ -1716,8 +1567,10 @@ impl OtelMappedBatch<'_> {
         require_start_time: bool,
         positions: &mut Vec<EmitterRecordPosition>,
         rejected: &mut Vec<RejectedEmitterMember<EmitterRecordPosition>>,
+        building: &mut RequestMemory,
     ) -> Vec<NumberDataPoint> {
         let mut points = Vec::with_capacity(carrier.selected_rows.len());
+        building.add(request_memory::slots(&points));
         for row in carrier.selected_rows {
             nervix_primitives::task::consume_budget().await;
             let position = EmitterRecordPosition {
@@ -1726,6 +1579,7 @@ impl OtelMappedBatch<'_> {
             };
             match self.number_point(*row, require_start_time) {
                 Ok(point) => {
+                    building.add(request_memory::number_bytes(&point));
                     points.push(point);
                     positions.push(position);
                 }
@@ -2381,12 +2235,15 @@ mod prepared_request_tests;
     nervix::layer(harness, reason = "test module remains outside product execution")
 )]
 mod tests {
+    use nervix_connector::BackoffHintSource;
     use nervix_dns::{DnsConfiguration, NameServers};
     use nervix_models::{ConnectorOutcome, ExternalErrorCode};
     use nervix_test_environment::dns_authority::{DnsAnswer, DnsAuthority};
-    use otel_tonic::Code as GrpcCode;
+    use otel_prost::bytes::Bytes;
+    use otel_tonic::{Code as GrpcCode, Status as GrpcStatus};
+    use otel_tonic_types::StatusExt;
 
-    use super::*;
+    use super::{grpc_response::CollectorStatus, *};
 
     fn config(entries: &[(&str, &str)]) -> Vec<ClientConfigEntry> {
         entries
@@ -2624,7 +2481,7 @@ mod tests {
             panic!("an unavailable endpoint must initialize for publish-time retry: {error:?}")
         });
         let outcome = transport
-            .export(OtelExportService::Logs, Bytes::new())
+            .export(OtelExportService::Logs, Bytes::new(), None)
             .await;
         let OtelTransportOutcome::Failed(error) = outcome else {
             panic!("an unavailable endpoint must fail as infrastructure");
@@ -2689,6 +2546,7 @@ mod tests {
                     }
                     .encode_to_vec(),
                 ),
+                None,
             )
             .await;
         assert!(matches!(outcome, OtelTransportOutcome::Failed(_)));
@@ -2894,12 +2752,13 @@ mod tests {
             retried.hint.is_none(),
             "a status without RetryInfo states no hint"
         );
+        let collector_status = GrpcStatus::with_error_details(
+            GrpcCode::ResourceExhausted,
+            "slow down",
+            otel_tonic_types::ErrorDetails::with_retry_info(Some(Duration::from_secs(2))),
+        );
         let OtelTransportOutcome::Answered(hinted) =
-            OtelTransport::grpc_failure(GrpcStatus::with_error_details(
-                GrpcCode::ResourceExhausted,
-                "slow down",
-                otel_tonic_types::ErrorDetails::with_retry_info(Some(Duration::from_secs(2))),
-            ))
+            OtelTransport::grpc_failure(CollectorStatus::marked(collector_status))
         else {
             panic!("RESOURCE_EXHAUSTED is the receiver's answer");
         };

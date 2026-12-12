@@ -39,7 +39,7 @@ Feature: Ingestor retry cadence
         MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 10ms MAX 40ms
         ON QUIESCE SUSPEND DECODE USING event_codec
         TO events INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION event_subscription TO events;
       START;
       """
@@ -97,7 +97,7 @@ Feature: Ingestor retry cadence
         MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 500ms MAX 2s
         ON QUIESCE SUSPEND DECODE USING event_codec
         TO events INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     Then HTTP receiver "sqs" eventually receives at least 5 requests
@@ -115,8 +115,8 @@ Feature: Ingestor retry cadence
       | 1            |
       | 3            |
 
-  # The broker refuses authorization for every commit. The graph delivers each record, and the
-  # ingestor waits the retry policy's maximum before reading it again.
+  # The broker refuses every commit. The graph delivers the record, and the ingestor waits BACKOFF
+  # before trying again. Continued refusals grow the delay until it reaches MAX.
   @ingestor_retry_cadence
   Scenario Outline: An ingestor whose broker refuses its acknowledgements tries again on its declared RETRY POLICY, however short, on <cluster_size> nodes
     Given a mock Kafka broker serves topic "cadence_{{test_id}}"
@@ -141,7 +141,7 @@ Feature: Ingestor retry cadence
           MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 10ms MAX 40ms
         ON QUIESCE SUSPEND DECODE USING event_codec
         TO events INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION event_subscription TO events;
       START;
       """
@@ -199,7 +199,7 @@ Feature: Ingestor retry cadence
         OFFSET BY DOMAIN MODE NO ACK
         ON QUIESCE SUSPEND DECODE USING event_codec
         TO events INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION event_subscription TO events;
       START;
       """
@@ -243,7 +243,7 @@ Feature: Ingestor retry cadence
       CREATE HTTP REQUEST INGESTOR polled FROM source METHOD 'GET' EVERY 1s
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING event_codec
         TO events INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION event_subscription TO events;
       START;
       """

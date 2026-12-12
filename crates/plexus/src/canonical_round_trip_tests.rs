@@ -550,9 +550,8 @@ fn calls_and_scopes_named_like_clause_keywords_round_trip_in_every_region() {
         "CREATE REORDERER peaks_in_order FROM sensors WHERE max(input.readings) > 0 BY \
          (input.first + input.second) * 2 MAX TIME 10s UNPARAMETRIZED TO ordered_readings INHERIT \
          ALL FLUSH IMMEDIATE;",
-        "CREATE HTTP REQUEST EMITTER send FROM source WHERE output.total > 0 TO api METHOD \
-         input.method PATH (input.prefix + input.tenant) * 2 MODE ACK RETRY POLICY BACKOFF 250ms \
-         MAX 30s WITHOUT BODY FLUSH IMMEDIATE ON GENERAL ERROR LOG;",
+        "CREATE HTTP REQUEST EMITTER send FROM source WHERE output.total > 0 TO api METHOD 'POST' \
+         PATH '/events' MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s WITHOUT BODY FLUSH IMMEDIATE;",
         "CREATE JUNCTION peaks FROM sensors WHERE (max(input.readings) > 10) FILTER WHERE \
          (output.total > 0) UNPARAMETRIZED TO alerts INHERIT ALL FLUSH IMMEDIATE;",
         "CREATE DEDUPLICATOR distinct_peaks FROM sensors FILTER WHERE max(input.readings) > 0 \

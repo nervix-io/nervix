@@ -8,7 +8,7 @@ Feature: Schema type strictness
       CREATE WIRE JSON SCHEMA notification_wire MODE STRICT ( tenant string );
       CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
       CREATE SCHEMA tenant_branch ( tenant U32 );
-      CREATE IF NOT EXISTS PARAMETRIZER by_kafka_notifications SCHEMA tenant_branch TTL 5m;
+      CREATE IF NOT EXISTS PARAMETRIZER by_kafka_notifications SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_kafka_notifications;
       CREATE KAFKA CLIENT kafka_main CONFIG { 'bootstrap.servers' = '127.0.0.1:9092' };
       CREATE KAFKA TOPIC INGESTOR kafka_notifications
@@ -18,8 +18,7 @@ Feature: Schema type strictness
         INHERIT ALL
         PARAMETRIZED BY by_kafka_notifications
         SET tenant = message.tenant
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       """
     Then the last command error contains
       """

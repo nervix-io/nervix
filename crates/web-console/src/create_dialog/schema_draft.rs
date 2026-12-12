@@ -19,8 +19,8 @@ use std::{
 use error_stack::Report;
 use nervix_models::{
     AvroType, CborType, CreateParametrizer, CreateSchema, CreateWireSchema, FieldName, JsonType,
-    Model, ModelKind, NodeRef, ParametrizerEviction, ParametrizerName, ParseAsType, SchemaField,
-    SchemaName, WireSchemaField, WireSchemaName, WireSchemaStrictness,
+    Model, ModelKind, NodeRef, ParametrizerName, ParseAsType, SchemaField, SchemaName,
+    WireSchemaField, WireSchemaName, WireSchemaStrictness,
 };
 use thiserror::Error;
 
@@ -466,10 +466,9 @@ pub(super) struct ParametrizerDraft {
     /// A changed domain keeps the prior reference visible until it is reselected.
     pub(super) schema: Option<SelectedReference<SchemaName>>,
     pub(super) ttl: String,
-    /// The partition count as typed; a new draft starts at the single partition every branch
+    /// The partition count as typed; a new draft starts at the single partition every parametrizer
     /// has when its declaration writes no count.
     pub(super) partitions: String,
-    pub(super) limit_branches: bool,
     pub(super) max_branches: String,
 }
 
@@ -481,7 +480,6 @@ impl Default for ParametrizerDraft {
             schema: None,
             ttl: String::new(),
             partitions: nervix_models::ParametrizerPartitions::ONE.to_string(),
-            limit_branches: false,
             max_branches: String::new(),
         }
     }
@@ -529,25 +527,18 @@ impl ParametrizerDraft {
             .trim()
             .parse::<NonZeroU16>()
             .map_err(|cause| Report::new(cause).change_context(SchemaDraftError::Partitions))?;
-        let eviction = if self.limit_branches {
-            let max_branches = self
-                .max_branches
-                .trim()
-                .parse::<NonZeroU64>()
-                .map_err(|cause| {
-                    Report::new(cause).change_context(SchemaDraftError::MaxBranches)
-                })?;
-            Some(ParametrizerEviction::Lru { max_branches })
-        } else {
-            None
-        };
+        let max_branches = self
+            .max_branches
+            .trim()
+            .parse::<NonZeroU64>()
+            .map_err(|cause| Report::new(cause).change_context(SchemaDraftError::MaxBranches))?;
         Ok(CreateParametrizer {
             labels: Default::default(),
             name,
             schema: schema.clone(),
             ttl: ttl.to_string(),
             partitions: nervix_models::ParametrizerPartitions::Direct(partitions),
-            eviction,
+            max_branches,
         })
     }
 }
@@ -812,8 +803,7 @@ mod tests {
             name: "by_key".to_string(),
             schema: Some(selected),
             ttl: "5m".to_string(),
-            limit_branches: true,
-            max_branches: "3".to_string(),
+            max_branches: u64::MAX.to_string(),
             ..ParametrizerDraft::default()
         };
         assert_eq!(
@@ -825,15 +815,13 @@ mod tests {
             .build()
             .assured("the selected schema and positive limit are valid");
         assert_eq!(model.schema, schema);
-        assert_eq!(
-            model
-                .eviction
-                .as_ref()
-                .map(ParametrizerEviction::max_branches)
-                .map(NonZeroU64::get),
-            Some(3)
-        );
+        assert_eq!(model.max_branches, NonZeroU64::MAX);
         assert_canonical_round_trip(Model::Parametrizer(model), false);
+        parametrizer.max_branches.clear();
+        assert_eq!(
+            draft_error(parametrizer.build()),
+            SchemaDraftError::MaxBranches
+        );
         parametrizer.max_branches = "0".to_string();
         assert_eq!(
             draft_error(parametrizer.build()),
@@ -842,12 +830,13 @@ mod tests {
     }
 
     #[test]
-    fn branch_partitions_default_to_one_and_keep_the_typed_count() {
+    fn parametrizer_partitions_default_to_one_and_keep_the_typed_count() {
         let schema = SchemaName::parse("branch_key").assured("the test name is valid");
         let mut parametrizer = ParametrizerDraft {
             name: "by_key".to_string(),
             schema: Some(SelectedReference::chosen(schema)),
             ttl: "5m".to_string(),
+            max_branches: "10".to_string(),
             ..ParametrizerDraft::default()
         };
         assert_eq!(parametrizer.partitions, "1");

@@ -45,12 +45,12 @@ pub(crate) fn inspection(value: u64) -> StateInspection {
             field("low", ParseAsType::Datetime, false),
             field("high", ParseAsType::Datetime, false),
         ],
-        branch: Some(
+        parametrization: Some(
             RowParametrization::new(
                 name("by_tenant"),
                 vec![field("tenant", ParseAsType::String, true)],
             )
-            .assured("the branch has one field"),
+            .assured("the parametrization has one field"),
         ),
     };
     let mut rows = StateRowsEncoder::parametrized(&limits, |writer| writer.push_redacted())
@@ -70,6 +70,7 @@ pub(crate) fn inspection(value: u64) -> StateInspection {
         branches: 2,
         rows: 2,
         bytes: 80,
+        resident_memory: None,
     };
     StateInspection {
         entity: DomainNodeRef::node_in(
@@ -160,6 +161,7 @@ pub(crate) fn wasm_inspection() -> StateInspection {
         branches: 3,
         rows: 0,
         bytes: 0,
+        resident_memory: None,
     };
     StateInspection {
         entity: DomainNodeRef::node_in(
@@ -451,6 +453,7 @@ fn license_page(section: StateInspectionSection, rows: usize) -> StateInspection
         branches: 0,
         rows: u64::try_from(rows).assured("a fixture row count fits u64"),
         bytes: 1,
+        resident_memory: None,
     };
     StateInspection {
         entity: StateInspectionEntity::ClusterLicense,
@@ -490,7 +493,7 @@ fn license_capabilities(rows: &[(&str, &str, Option<Timestamp>)]) -> StateInspec
                 ..field("permitted_until", ParseAsType::Datetime, false)
             },
         ],
-        branch: None,
+        parametrization: None,
     };
     let mut encoder = StateRowsEncoder::unparametrized(&limits);
     for (condition, state, deadline) in rows {
@@ -540,7 +543,7 @@ fn a_license_summary_renders_one_line_per_typed_cell() {
             optional("valid_until", ParseAsType::Datetime),
             optional("last_success_at", ParseAsType::Datetime),
         ],
-        branch: None,
+        parametrization: None,
     };
     let mut encoder = StateRowsEncoder::unparametrized(&limits);
     encoder
@@ -576,6 +579,44 @@ fn a_license_summary_renders_one_line_per_typed_cell() {
              false\nrefresh after: {at}\nvalid until: none\nlast success at: {at}\n"
         )
     );
+}
+
+/// A projection written within a byte limit is exactly the unbounded projection when it fits, and
+/// stops at the limit, naming it, when it needs one byte more, for text and JSON alike and for
+/// every kind of page.
+#[test]
+fn a_projection_within_a_limit_is_whole_when_it_fits_and_stops_at_the_limit_otherwise() {
+    let pages = [
+        inspection(u64::MAX),
+        wasm_inspection(),
+        license_capabilities(&[("licensing.dummy", "enabled", None)]),
+    ];
+    for state in pages {
+        let text = state.display_text().assured("the page's rows conform");
+        let short = text.len().checked_sub(1).assured("every page renders text");
+        assert_eq!(
+            state
+                .display_text_within(text.len())
+                .assured("the page's rows conform"),
+            BoundedRendering::Within(text.clone())
+        );
+        assert_eq!(
+            state
+                .display_text_within(short)
+                .assured("the page's rows conform"),
+            BoundedRendering::Exceeds { limit: short }
+        );
+        let json = state.to_json();
+        let short = json.len().checked_sub(1).assured("every page renders JSON");
+        assert_eq!(
+            state.to_json_within(json.len()),
+            BoundedRendering::Within(json.clone())
+        );
+        assert_eq!(
+            state.to_json_within(short),
+            BoundedRendering::Exceeds { limit: short }
+        );
+    }
 }
 
 #[test]
@@ -711,7 +752,9 @@ fn bolero_state_inspection_envelope_round_trips() {
                     .entropy()
                     .flag()
                     .then(|| arbitrary.non_empty_string());
+                page.counts.resident_memory = arbitrary.resident_state_memory();
                 let unit = &mut page.units[0];
+                unit.counts.resident_memory = page.counts.resident_memory;
                 unit.owner = arbitrary.name();
                 unit.origin.node = ClusterNodeIdentity::new(
                     unit.owner.clone(),

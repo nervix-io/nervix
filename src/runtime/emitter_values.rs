@@ -24,7 +24,9 @@ use nervix_connector::{
     MappedEmitterRows, RowEmitter, RowRequestEmitter,
 };
 
-use super::{internal_batch_payloads::PreparedContent as _, *};
+use super::{
+    emitter_store_values::StoreValueChecks, internal_batch_payloads::PreparedContent as _, *,
+};
 
 /// Why an emitter's `VALUES` mapping did not compile. The VM's own failure is beneath, and the
 /// emitter that starts the emitter names itself and its domain in the contexts above.
@@ -200,7 +202,7 @@ impl MappedRowEmitter {
             self.connector.publish(write).await
         };
         let outcome = context.received_outcome(self.connector.kind().connector(), rows, outcome);
-        RowAnswers::from(outcome)
+        RowAnswers::of_rows(outcome, context.lost_in_flight)?
             .apply(context, batches, acknowledgements)
             .await
     }
@@ -277,6 +279,7 @@ impl EmitterConnector for MappedRequestEmitter {
             row_requests,
             ..
         } = publication;
+        row_requests.report_unavailable(context, batches).await?;
         for batch_index in 0..batches.len() {
             nervix_primitives::task::consume_budget().await;
             let mut projected = {
@@ -353,12 +356,20 @@ impl EmitterConnector for MappedRequestEmitter {
                 request_count,
                 outcome,
             );
-            let RowRequestAnswers { answers, divided } =
-                row_requests.row_request_answers(batches, payloads, outcome)?;
+            let RowRequestAnswers {
+                answers,
+                continue_writing,
+            } = row_requests.row_request_answers(
+                batches,
+                payloads,
+                outcome,
+                context.lost_in_flight,
+            )?;
             answers
                 .apply(context, batches, DeliveredAcknowledgements::Host)
                 .await?;
-            if !divided {
+            row_requests.report_unavailable(context, batches).await?;
+            if !continue_writing {
                 return Ok(());
             }
         }
@@ -407,6 +418,7 @@ fn compile_sql_values_program(
         label,
         columns,
         program: parsed,
+        encodings: _,
     } = mapping;
     let label = *label;
     let namespace = mapping.namespace();
@@ -519,6 +531,8 @@ pub(in crate::runtime) struct MappedValuesProjection {
     /// nullable because a mapped expression may evaluate to a typed null.
     mapped_schema: StdArc<arrow_schema::Schema>,
     target_columns: Vec<String>,
+    /// The mapped columns whose store holds only part of their type's values.
+    store_values: StoreValueChecks,
 }
 
 impl MappedValuesProjection {
@@ -551,10 +565,18 @@ impl MappedValuesProjection {
                 arrow_schema::Field::new(column, field.data_type().clone(), true)
             })
             .collect::<Vec<_>>();
+        let mapped_schema = StdArc::new(arrow_schema::Schema::new(fields));
+        let store_values = StoreValueChecks::decide(
+            mapping.label,
+            mapping.namespace(),
+            mapping.encodings,
+            &mapped_schema,
+        );
         Ok(Self {
             program,
-            mapped_schema: StdArc::new(arrow_schema::Schema::new(fields)),
+            mapped_schema,
             target_columns,
+            store_values,
         })
     }
 
@@ -603,11 +625,11 @@ impl MappedValuesProjection {
         let output = self
             .execute(executor, ack_timing, batch, execution_now)
             .await?;
-        let mut selected_rows = Vec::with_capacity(pending_rows.len());
+        let mut evaluated_rows = Vec::with_capacity(pending_rows.len());
         let mut rejected = Vec::new();
         for row in pending_rows {
             let Some(side_error) = output.errors().row(*row).first() else {
-                selected_rows.push(*row);
+                evaluated_rows.push(*row);
                 continue;
             };
             let reason = format!(
@@ -638,6 +660,29 @@ impl MappedValuesProjection {
                     self.program.label
                 ))
             })?;
+        // A row whose value its store does not hold never reaches the emitter: it is refused here,
+        // naming the field, before any write could change or drop the value.
+        let selected_rows = match self.store_values.is_empty() {
+            true => evaluated_rows,
+            false => {
+                let mut selected_rows = Vec::with_capacity(evaluated_rows.len());
+                for row in evaluated_rows {
+                    let Some(refusal) = self.store_values.refusal(&mapped, row, execution_now)
+                    else {
+                        selected_rows.push(row);
+                        continue;
+                    };
+                    rejected.push(RejectedEmitterRecord::structured(
+                        EmitterRecordPosition {
+                            batch_index,
+                            row_index: row,
+                        },
+                        refusal,
+                    ));
+                }
+                selected_rows
+            }
+        };
         Ok(ProjectedValueRows {
             batch_index,
             batch: mapped,
@@ -819,7 +864,7 @@ mod tests {
                     payloads: &mut PreparedPayloads::default(),
                     client_payloads: &mut PreparedPayloads::default(),
                     requests: &mut PreparedPayloads::default(),
-                    row_requests: &mut PreparedPayloads::default(),
+                    row_requests: &mut RowRequestStore::default(),
                 },
             )
             .await
@@ -863,6 +908,7 @@ mod tests {
                 nervix_models::ConnectorKind::ClickHouse,
             ),
             &values,
+            None,
         )
         .expect("the mapping should lower");
 
@@ -934,7 +980,7 @@ mod tests {
         let batch = test_batch(1025);
         let projected = accepted_work_after_cpu_room(
             &executor,
-            nervix_execution::CpuClass::Data,
+            nervix_execution::CpuSemaphore::DataPath,
             projection.project(
                 &executor,
                 &SharedRemoteAckTiming::default(),
@@ -975,6 +1021,7 @@ mod tests {
                 nervix_models::ConnectorKind::Iceberg,
             ),
             &values,
+            None,
         )
         .expect("the mapping should lower");
         let projection = MappedValuesProjection::compile(MappedValuesProjectionInit {
@@ -1016,6 +1063,7 @@ mod tests {
                 nervix_models::ConnectorKind::ClickHouse,
             ),
             &values,
+            None,
         )
         .expect("the mapping should lower");
         let projection = MappedValuesProjection::compile(MappedValuesProjectionInit {
@@ -1196,6 +1244,7 @@ mod tests {
             &emitter,
             &crate::emitter_start_plan::EmitterPlanLabel::new(nervix_models::ConnectorKind::Otel),
             &values,
+            None,
         )
         .expect("the mapping should lower");
         MappedValuesProjection::compile(MappedValuesProjectionInit {
@@ -1238,7 +1287,7 @@ mod tests {
         ]);
         let (first, first_completions) = acknowledged_batch(&[1, 2, 3]);
         let mut batches = vec![first];
-        let mut row_requests = PreparedPayloads::default();
+        let mut row_requests = RowRequestStore::default();
 
         let failed = connector
             .publish_batches(
@@ -1322,7 +1371,7 @@ mod tests {
         ]);
         let (batch, completions) = acknowledged_batch(&[1, 2, 3, 4, 5]);
         let mut batches = vec![batch];
-        let mut row_requests = PreparedPayloads::default();
+        let mut row_requests = RowRequestStore::default();
 
         connector
             .publish_batches(
@@ -1388,7 +1437,7 @@ mod tests {
         } = scripted_requests([RequestAnswer::DivideAt(2)]);
         let (batch, _completions) = acknowledged_batch(&[1, 2, 3, 4, 5]);
         let mut batches = vec![batch];
-        let mut row_requests = PreparedPayloads::default();
+        let mut row_requests = RowRequestStore::default();
 
         let error = connector
             .publish_batches(
@@ -1424,7 +1473,7 @@ mod tests {
         let mut connector = MappedRequestEmitter::new(Box::new(publisher), value_projection());
         let (batch, _completions) = acknowledged_batch(&[1, 2]);
         let mut batches = vec![batch];
-        let mut row_requests = PreparedPayloads::default();
+        let mut row_requests = RowRequestStore::default();
 
         let error = connector
             .publish_batches(
@@ -1461,7 +1510,7 @@ mod tests {
         ]
         .map(|kind| {
             let label = crate::emitter_start_plan::EmitterPlanLabel::new(kind);
-            MappedValuesPlan::decide(&emitter, &label, &[]).err()
+            MappedValuesPlan::decide(&emitter, &label, &[], None).err()
         });
         for result in errors {
             let Some(error) = result else {
@@ -1486,6 +1535,7 @@ mod tests {
                 nervix_models::ConnectorKind::ClickHouse,
             ),
             &values,
+            None,
         )
         .assured("the syntactically valid fixture mapping lowers before type checking");
         let report = MappedValuesProjection::compile(MappedValuesProjectionInit {

@@ -250,7 +250,7 @@ pub(super) struct RelayBoundaryServices {
     /// The remote acknowledgement timing the node installed, kept from the dispatcher when these
     /// services are built. A delivery that waits reports its records alive at its alive interval.
     pub(super) remote_ack_timing: SharedRemoteAckTiming,
-    /// How the relay's concrete keys are divided among its units, as its branch declares.
+    /// How the relay's concrete keys are divided among its units, as its parametrizer declares.
     pub(super) partitioning: RelayPartitioning,
     /// Where each unit's owner runs, published whole whenever the committed schedule moves one.
     pub(super) owners: ArcSwap<RelayOwnerRoutes>,
@@ -688,14 +688,17 @@ pub(super) enum RelayTaskKind {
 pub(super) enum RelayTaskStopError {
     #[error("{task} task failed")]
     Join { task: RelayTaskKind },
-    #[error("{task} task did not drain within {grace:?}")]
-    DrainTimeout {
-        task: RelayTaskKind,
-        grace: Duration,
-    },
+    #[error(
+        "{task} task was still finishing the work it holds when the limit of its stop passed, and \
+         was ended"
+    )]
+    LimitPassed { task: RelayTaskKind },
 }
 
 impl RelayOwnerTask {
+    /// Stops the owner task as `wait` asks: a graceful stop waits for it to hand on what its buffer
+    /// still holds and end, and an enforced stop ends it at once. A task the limit of a graceful
+    /// stop ended is a stop that did not end cleanly.
     pub(super) async fn stop(
         mut self,
         wait: TaskStopWait,
@@ -709,20 +712,27 @@ impl RelayOwnerTask {
                 );
             })
             .await;
-        match stopped {
-            Ok(Ok(())) => Ok(()),
-            Ok(Err(error)) => Err(Report::new(error).change_context(RelayTaskStopError::Join {
-                task: RelayTaskKind::Owner,
-            })),
-            Err(grace) => {
+        let joined = match stopped {
+            TaskStopOutcome::Finished(joined) => joined,
+            // The enforced stop ends it at once, as it asked, and reports what it cut.
+            TaskStopOutcome::Enforced => {
                 self.task.abort();
                 self.task.join_after_shutdown("relay owner").await;
-                Err(Report::new(RelayTaskStopError::DrainTimeout {
-                    task: RelayTaskKind::Owner,
-                    grace,
-                }))
+                return Ok(());
             }
-        }
+            TaskStopOutcome::LimitPassed => {
+                self.task.abort();
+                self.task.join_after_shutdown("relay owner").await;
+                return Err(Report::new(RelayTaskStopError::LimitPassed {
+                    task: RelayTaskKind::Owner,
+                }));
+            }
+        };
+        joined.map_err(|error| {
+            Report::new(error).change_context(RelayTaskStopError::Join {
+                task: RelayTaskKind::Owner,
+            })
+        })
     }
 }
 
@@ -734,8 +744,16 @@ pub(super) struct RelayRuntimeFanIn {
     pub(super) receiver: RelayRuntimeConsumerReceiver,
 }
 
+/// Held memory that no node shows, for a relay a test builds on its own.
+#[cfg(test)]
+pub(super) fn test_held_memory() -> nervix_execution::HeldMemory {
+    nervix_execution::HeldMemory::new()
+}
+
 impl RelayConsumerFanout {
-    pub(super) fn with_capacity(capacity: NonZeroUsize) -> Self {
+    /// A relay's fan-out of `capacity` owner places, whose content counts in `held`, the node's
+    /// held memory.
+    pub(super) fn new(capacity: NonZeroUsize, held: &nervix_execution::HeldMemory) -> Self {
         let dispatch_capacity = NonZeroUsize::MIN;
         Self {
             dispatch_gate: Arc::new(RelayDispatchGate::new()),
@@ -746,7 +764,7 @@ impl RelayConsumerFanout {
             owner_buffers: ArcSwap::from_pointee(RelayOwnerBuffers::default()),
             owner_capacity: AtomicUsize::new(capacity.get()),
             transit: Arc::new(RelayTransit::default()),
-            held_messages: Arc::new(RelayHeldMessages::new()),
+            held_messages: Arc::new(RelayHeldMessages::new(held)),
             subscriptions: RelaySubscriptions::new(),
             attached_runtime_consumers: RelayBroadcast::with_capacity(dispatch_capacity),
             detached_runtime_consumers: RelayBroadcast::with_capacity(dispatch_capacity),
@@ -1057,9 +1075,9 @@ impl RelayConsumerFanout {
 }
 
 impl BranchCollapseNode {
-    pub(super) fn with_capacity(capacity: NonZeroUsize) -> Self {
+    pub(super) fn new(capacity: NonZeroUsize, held: &nervix_execution::HeldMemory) -> Self {
         Self {
-            fanout: RelayConsumerFanout::with_capacity(capacity),
+            fanout: RelayConsumerFanout::new(capacity, held),
         }
     }
 
@@ -1148,12 +1166,19 @@ impl RelayBoundaryFanout {
         }
         Some(self.consumers().unit_audiences(unit).dispatch_gate.clone())
     }
-    pub(super) fn direct_with_capacity(capacity: NonZeroUsize) -> Self {
-        Self::Direct(Arc::new(RelayConsumerFanout::with_capacity(capacity)))
+    /// A relay's fan-out that delivers each batch as its producer sent it, its content counting in
+    /// `held`, the node's held memory.
+    pub(super) fn direct(capacity: NonZeroUsize, held: &nervix_execution::HeldMemory) -> Self {
+        Self::Direct(Arc::new(RelayConsumerFanout::new(capacity, held)))
     }
 
-    pub(super) fn branch_collapse_with_capacity(capacity: NonZeroUsize) -> Self {
-        Self::BranchCollapse(Arc::new(BranchCollapseNode::with_capacity(capacity)))
+    /// A relay's fan-out that collapses its branches, its content counting in `held`, the node's
+    /// held memory.
+    pub(super) fn branch_collapse(
+        capacity: NonZeroUsize,
+        held: &nervix_execution::HeldMemory,
+    ) -> Self {
+        Self::BranchCollapse(Arc::new(BranchCollapseNode::new(capacity, held)))
     }
 
     pub(super) fn uses_branch_collapse(&self) -> bool {
@@ -1421,7 +1446,7 @@ impl RelayRuntimeFanIn {
 }
 
 /// A relay owner consumes the retention decision made with the rest of its domain plan.
-pub(super) use crate::registry::PlannedRelayRetention as RelayRetention;
+pub(super) type RelayRetention = Option<crate::registry::PlannedRelayRetention>;
 
 impl RelayBoundaryServices {
     fn transit_for_unit(&self, unit: Unit) -> &Arc<RelayTransit> {
@@ -1525,8 +1550,8 @@ impl RelayBoundaryServices {
         self.branch_presences.of(unit).is_some()
     }
 
-    /// The input of a consumer unit that holds only keys the branch's previous partition count
-    /// placed there: an audience of the relay's fan-out no producer dispatches to, since the
+    /// The input of a consumer unit that holds only keys the parametrizer's previous partition
+    /// count placed there: an audience of the relay's fan-out no producer dispatches to, since the
     /// current count places no key in `unit`. Delivery counts no such consumer.
     #[cfg_attr(
         nervix_lint,
@@ -1755,12 +1780,16 @@ impl RelayBoundaryServices {
         batch: &RelayRecordBatch,
         unit: Unit,
     ) -> RelayDispatchResult {
+        // Counted from the first time the batch finds no room until the relay takes it or the
+        // attempt ends.
+        let mut waiting = None;
         loop {
             nervix_primitives::task::consume_budget().await;
             let full = match self.admit_owner_batch_without_waiting(batch, unit).await {
                 OwnerBatchAdmission::Done(result) => return result,
                 OwnerBatchAdmission::Full(buffer) => buffer,
             };
+            waiting.get_or_insert_with(|| self.fanout.held_messages().wait_for_room(batch));
             // The gates are left: the room this batch waits for is freed by an owner that may be
             // waiting for a swap holding those gates.
             full.batches.publication().wait_for_room().await;
@@ -1795,10 +1824,15 @@ impl RelayBoundaryServices {
         let admission = RelayOwnerAdmission::new(self.transit_for_unit(unit).clone());
         // The batch's acknowledgement share is built only once the buffer has room for it, so a
         // batch that finds the buffer full leaves no share behind.
+        // Claimed and measured before the buffer is entered, so the entry is built without either.
+        let held_messages = self.fanout.held_messages();
+        held_messages.claim_borrowed(batch);
+        let held_bytes = batch.held_bytes();
         match buffer.batches.publication().try_broadcast_with(|| {
             let mut held = batch.attached();
+            held.claimed = true;
             held.relay_hold =
-                RelayHeldMessages::admit_local(self.fanout.held_messages(), batch.message_count());
+                RelayHeldMessages::admit_local(held_messages, held.message_count(), held_bytes);
             held
         }) {
             Ok(_departures) => {}
@@ -2377,8 +2411,8 @@ impl RelayBoundaryBuilder {
             .load(Ordering::Acquire)
     }
 
-    /// The input of a consumer unit that holds only keys its branch's previous partition count
-    /// placed there: an audience no producer dispatches to, counted by no delivery.
+    /// The input of a consumer unit that holds only keys its parametrizer's previous partition
+    /// count placed there: an audience no producer dispatches to, counted by no delivery.
     pub(super) fn dormant_unit_fan_in(&self, mode: AckMode, unit: Unit) -> RelayRuntimeFanIn {
         let audiences = self.fanout.consumers().unit_audiences(unit);
         let audience = match mode {
@@ -2683,10 +2717,8 @@ impl Runtime {
         let runtime = self.clone();
         let domain = domain.clone();
         let relay = relay.clone();
-        let RelayRetention {
-            branch_ttl,
-            branch_capacity,
-        } = retention;
+        let branch_ttl = retention.map(|policy| policy.ttl);
+        let branch_capacity = retention.map(|policy| policy.max_branches);
         let expiration_scan_interval = self.inner.branch_expiration_scan_interval;
         // Claiming before the task starts makes this owner the presence's only publisher from here
         // on: a predecessor that is still ending can no longer change what observers read.
@@ -2698,7 +2730,17 @@ impl Runtime {
             )
         )]
         let instances = OwnedBranches::claim(presence);
+        let release = RelayOwnerRelease {
+            runtime: runtime.clone(),
+            domain: domain.clone(),
+            relay: relay.clone(),
+            unit,
+            services: services.clone(),
+            owner_buffer: owner_buffer.clone(),
+            armed: true,
+        };
         let task = nervix_primitives::task::spawn(async move {
+            let mut release = release;
             let mut branches = RelayOwnerBranchState {
                 instances,
                 global_metrics,
@@ -2770,6 +2812,12 @@ impl Runtime {
                 }
             }
 
+            #[cfg(feature = "testing")]
+            runtime
+                .inner
+                .fault_injection
+                .delay_relay_owner_end_if_armed(&domain, &relay)
+                .await;
             loop {
                 nervix_primitives::task::consume_budget().await;
                 let batch = match receiver.receiver.try_recv() {
@@ -2803,8 +2851,36 @@ impl Runtime {
                 .inner
                 .metrics
                 .remove_relay_unit(&domain, &relay, unit);
+            release.armed = false;
         });
         Ok(RelayOwnerTask { shutdown, task })
+    }
+}
+
+/// What a relay owner task releases if it ends before the end of its loop, as an enforced stop
+/// ends it, at once and wherever it is: the owner buffer it activated and its unit's metrics. A
+/// task that reaches the end of its loop releases them there, in order, and disarms this.
+struct RelayOwnerRelease {
+    runtime: Runtime,
+    domain: DomainName,
+    relay: RelayName,
+    unit: Unit,
+    services: Arc<RelayBoundaryServices>,
+    owner_buffer: StdArc<RelayOwnerBuffer>,
+    armed: bool,
+}
+
+impl Drop for RelayOwnerRelease {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        self.services
+            .deactivate_owner_buffer(self.unit, &self.owner_buffer);
+        self.runtime
+            .inner
+            .metrics
+            .remove_relay_unit(&self.domain, &self.relay, self.unit);
     }
 }
 
@@ -2894,6 +2970,10 @@ mod tests;
 #[cfg(test)]
 #[path = "relay_boundary_keepalive_tests.rs"]
 mod keepalive_tests;
+
+#[cfg(test)]
+#[path = "relay_task_stop_tests.rs"]
+mod task_stop_tests;
 
 #[cfg(all(test, feature = "testing"))]
 #[path = "relay_boundary_reroute_tests.rs"]

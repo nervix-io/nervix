@@ -22,12 +22,10 @@ Feature: Web console execution graph
         TO orders
         INHERIT ALL
         UNPARAMETRIZED
-        FLUSH EACH 250ms MAX BATCH SIZE 512kb
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 250ms MAX BATCH SIZE 512kb;
       CREATE KAFKA TOPIC EMITTER orders_out FROM orders TO kafka_out TOPIC 'orders_out_topic' MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING order_codec
         INHERIT ALL
-        FLUSH EACH 1s MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 1s MAX BATCH SIZE 1MiB;
       """
     And the web console is opened on the leader node
     Then selector ".topbar-status .pill.ok" contains "CONNECTED"
@@ -68,8 +66,7 @@ Feature: Web console execution graph
         TO orders
         INHERIT ALL
         UNPARAMETRIZED
-        FLUSH EACH 250ms MAX BATCH SIZE 512kb
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 250ms MAX BATCH SIZE 512kb;
       CREATE JUNCTION route_orders FROM orders
         UNPARAMETRIZED
         TO high_value_orders
@@ -81,8 +78,7 @@ Feature: Web console execution graph
         FLUSH EACH 250ms MAX BATCH SIZE 512kb;
       CREATE KAFKA TOPIC EMITTER high_value_out FROM high_value_orders TO kafka_out TOPIC 'high_value_topic' MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING order_codec
         INHERIT ALL
-        FLUSH EACH 1s MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 1s MAX BATCH SIZE 1MiB;
       """
     And the web console is opened on the leader node
     Then selector ".topbar-status .pill.ok" contains "CONNECTED"
@@ -128,7 +124,7 @@ Feature: Web console execution graph
     And the whole graph is visible in the graph viewport
     And graph geometry does not change while snapshots arrive
 
-  Scenario: Execution graph contains a branch group and names its branch and key fields
+  Scenario: Execution graph contains a parametrizer group and names its parametrizer and key fields
     Given a 1 node nervix cluster is started
     When these Plexus commands are executed on the leader node
       """
@@ -143,7 +139,7 @@ Feature: Web console execution graph
       );
       CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
       CREATE SCHEMA tenant_user_key ( tenant STRING, user_id I64 );
-      CREATE PARAMETRIZER by_tenant_user SCHEMA tenant_user_key TTL 5m;
+      CREATE PARAMETRIZER by_tenant_user SCHEMA tenant_user_key TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_tenant_user;
       CREATE RELAY validated_notifications SCHEMA notification PARAMETRIZED BY by_tenant_user;
       CREATE VHOST edge http-{{test_id}}.example.com;
@@ -155,8 +151,7 @@ Feature: Web console execution graph
         INHERIT ALL
         PARAMETRIZED BY by_tenant_user
         SET tenant = message.tenant, user_id = message.user_id
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       CREATE DEDUPLICATOR notification_forwarder FROM notifications
         DEDUPLICATE ON input.tenant, input.user_id
         MAX TIME 10m
@@ -168,11 +163,11 @@ Feature: Web console execution graph
     And the web console is opened on the leader node
     Then selector ".topbar-status .pill.ok" contains "CONNECTED"
     And selector ".graph-hit-layer" contains "notification_forwarder"
-    And branch group "by_tenant_user" header shows key fields "tenant, user_id"
-    And branch group "by_tenant_user" contains graph item "notifications"
-    And branch group "by_tenant_user" contains graph item "notification_forwarder"
-    And branch group "by_tenant_user" contains graph item "validated_notifications"
-    And branch group "by_tenant_user" does not contain graph item "notifications_ingestor"
+    And parametrizer group "by_tenant_user" header shows key fields "tenant, user_id"
+    And parametrizer group "by_tenant_user" contains graph item "notifications"
+    And parametrizer group "by_tenant_user" contains graph item "notification_forwarder"
+    And parametrizer group "by_tenant_user" contains graph item "validated_notifications"
+    And parametrizer group "by_tenant_user" does not contain graph item "notifications_ingestor"
     And no graph edge crosses any graph item
 
   Scenario: Execution graph reports its framing, feed state and every node kind
@@ -197,8 +192,7 @@ Feature: Web console execution graph
         TO orders
         INHERIT ALL
         UNPARAMETRIZED
-        FLUSH EACH 250ms MAX BATCH SIZE 512kb
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 250ms MAX BATCH SIZE 512kb;
       """
     And the web console is opened on the leader node
     Then selector ".topbar-status .pill.ok" contains "CONNECTED"

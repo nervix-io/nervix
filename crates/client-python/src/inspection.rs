@@ -109,6 +109,18 @@ impl InspectionCounts {
     fn bytes(&self) -> u64 {
         self.counts.bytes
     }
+    #[getter]
+    fn private_state_bytes(&self) -> Option<u64> {
+        self.counts
+            .resident_memory
+            .map(|memory| memory.private_bytes)
+    }
+    #[getter]
+    fn shared_state_input_bytes(&self) -> Option<u64> {
+        self.counts
+            .resident_memory
+            .map(|memory| memory.shared_input_bytes)
+    }
 }
 
 /// An index into immutable metadata, retaining its inspection after its parent is collected.

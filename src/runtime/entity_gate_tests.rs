@@ -11,9 +11,9 @@ use std::time::Duration;
 use nervix_interconnect::EntityGatePurpose;
 use nervix_models::{
     AckMode, ClusterNodeName, CoordinationIdentity, CreateEmitter, CreateJunction, CreateRelay,
-    EmitterEntity, EmitterName, GeneralErrorPolicy, IngestQuiesceMode, IngestorName, ModelKind,
-    ModelName, NodeParametrization, NodeRef, ProcessorInputWhere, ProcessorInputs,
-    ProcessorOutputs, RelayName, RelayParametrization, RetryPolicy, ScheduledDomain, ZeroMqEmitter,
+    EmitterEntity, EmitterName, IngestQuiesceMode, IngestorName, ModelKind, ModelName,
+    NodeParametrization, NodeRef, ProcessorInputWhere, ProcessorInputs, ProcessorOutputs,
+    RelayName, RelayParametrization, RetryPolicy, ScheduledDomain, ZeroMqEmitter,
     ZeroMqPushEmitter,
 };
 use nervix_primitives::{
@@ -708,8 +708,18 @@ async fn runtime_shutdown_ends_an_entity_gate_lease_held_past_its_stop() {
     );
     assert_eq!(
         quiesced.cause(),
+        Some(IngestorQuiesceCause::Shutdown),
+        "the terminating node closed its intake, so its ingestor stays quiesced for its stop"
+    );
+    assert!(
+        quiesced.release(IngestorQuiesceCause::Shutdown),
+        "the node's closed intake quiesced the ingestor for its stop"
+    );
+    assert_eq!(
+        quiesced.cause(),
         None,
-        "the ended lease releases the ingestor it quiesced"
+        "the ended lease released the ingestor it quiesced: with the stop's own reason set aside, \
+         nothing holds it"
     );
 
     runtime
@@ -1238,6 +1248,7 @@ fn emitter_entity_pause_gates_every_input_relay() {
                             max_backoff: "30s".to_string(),
                         },
                         give_up_after: None,
+                        lost_in_flight: None,
                     },
                 },
                 client: named("emitter"),
@@ -1246,7 +1257,6 @@ fn emitter_entity_pause_gates_every_input_relay() {
         batch: None,
         flush_policy: FlushPolicy::Immediate,
         error_arms: nervix_models::ErrorArms::NONE,
-        general_error_policy: GeneralErrorPolicy::Log,
         mode: AckMode::Attached,
         construction: nervix_models::RouteConstruction::default(),
         materialized_state: Vec::new(),
@@ -1286,7 +1296,7 @@ fn emitter_entity_pause_gates_every_input_relay() {
                     labels: Default::default(),
                     name: named("emitter"),
                     mount: None,
-                    config: Vec::new(),
+                    config: Default::default(),
                 },
             )),
             input_relay("source_a"),
@@ -1365,6 +1375,7 @@ fn ownership_handoff_keeps_internal_moved_group_relays_open() {
             mode: AckMode::Attached,
             filter_where: None,
             materialized_state: Vec::new(),
+            error_arms: nervix_models::ErrorArms::NONE,
         }))
     };
     let schedule = ScheduledDomain::new(

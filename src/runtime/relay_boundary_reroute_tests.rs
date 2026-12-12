@@ -170,8 +170,8 @@ impl NewOwner {
 
     async fn stop(self) {
         self.task
-            .stop(crate::runtime::TaskStopWait::Teardown {
-                grace: Duration::from_secs(1),
+            .stop(crate::runtime::TaskStopWait::Finish {
+                report_after: Duration::from_secs(1),
             })
             .await
             .expect("the relay owner stops");

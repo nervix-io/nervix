@@ -86,19 +86,16 @@ pub(crate) enum SnapshotStagingError {
 /// The disk a node will hold incomplete snapshot transfers on at one time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::runtime) struct SnapshotStagingLimits {
-    /// The staging bytes every concurrent transfer shares.
+    /// The staging bytes every concurrent transfer shares; one snapshot may take all of it.
     pub(in crate::runtime) staging_bytes: u64,
-    /// The largest sealed snapshot one transfer may stage.
-    pub(in crate::runtime) snapshot_bytes: u64,
 }
 
 impl Default for SnapshotStagingLimits {
-    /// 128 GiB of node staging quota and 64 GiB for one sealed snapshot, matching the bulk storage
-    /// bounds the interconnection settings declare.
+    /// 128 GiB of node staging quota, matching the bulk storage bound the interconnection settings
+    /// declare.
     fn default() -> Self {
         Self {
             staging_bytes: nervix_models::DataPlaneSettings::default().snapshot_staging_bytes(),
-            snapshot_bytes: nervix_models::DataPlaneSettings::default().snapshot_bytes(),
         }
     }
 }
@@ -186,13 +183,13 @@ impl SnapshotStaging {
         self.open(length, reservation).await
     }
 
-    /// The quota permits `length` staged bytes take, or a refusal when one snapshot may not be that
-    /// large.
+    /// The quota permits `length` staged bytes take, or a refusal when the snapshot is larger than
+    /// the whole quota: its permits could never all be free, so waiting for them would never end.
     fn quota_blocks(&self, length: u64) -> Result<u32, Report<SnapshotStagingError>> {
-        if length > self.limits.snapshot_bytes {
+        if length > self.limits.staging_bytes {
             return Err(Report::new(SnapshotStagingError::QuotaExceeded {
                 actual: length,
-                limit: self.limits.snapshot_bytes,
+                limit: self.limits.staging_bytes,
             }));
         }
         let blocks = length.div_ceil(STAGING_PERMIT_BYTES).max(1);

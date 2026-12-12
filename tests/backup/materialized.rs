@@ -24,7 +24,7 @@ async fn when_materialized_workload_is_created(world: &mut ScenarioWorld, relays
         "CREATE UNPACED DOMAIN {domain};
          CREATE SCHEMA event ( tenant STRING, value STRING, round I64, occurred_at DATETIME );
          CREATE SCHEMA tenant_key ( tenant STRING );
-         CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 30m;
+         CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 30m MAX BRANCHES 1024 EVICT LRU;
          CREATE SCHEMA summary ( tenant STRING, relay STRING, length I64, round I64 );
          CREATE RELAY summaries SCHEMA summary PARAMETRIZED BY by_tenant;"
     );
@@ -50,7 +50,7 @@ async fn when_materialized_workload_is_created(world: &mut ScenarioWorld, relays
              FLUSH IMMEDIATE "
         ));
     }
-    commands.push_str("ON GENERAL ERROR LOG; START;");
+    commands.push_str("; START;");
     let leader = current_leader_node(world).await;
     let grpc_uri = world
         .cluster()

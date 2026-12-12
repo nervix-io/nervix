@@ -11,8 +11,8 @@ use nervix_models::{
     CreateClientMqtt, CreateClientMySql, CreateClientNats, CreateClientOtel, CreateClientPostgres,
     CreateClientPulsar, CreateClientRabbitMq, CreateClientRedis, CreateClientS3,
     CreateClientSentry, CreateClientSqs, CreateClientSyslog, CreateClientZeroMq,
-    EmitterBatchLegality, FlushPolicy, GeneralErrorPolicy, OtelLogsEmitter, ProcessorInputs,
-    RouteConstruction, SentryEventEmitter,
+    EmitterBatchLegality, FlushPolicy, OtelLogsEmitter, ProcessorInputs, RouteConstruction,
+    SentryEventEmitter,
 };
 use nonzero_ext::nonzero;
 use rstest::rstest;
@@ -65,6 +65,26 @@ fn client_config() -> Vec<ClientConfigEntry> {
     }]
 }
 
+#[test]
+fn an_emitter_plan_receives_only_its_block_and_shared_settings() {
+    let key = |name: &str, value: &str| ClientConfigEntry {
+        key: name.to_string(),
+        value: value.to_string(),
+    };
+    let shared = key("bootstrap.servers", "127.0.0.1:9092");
+    let producer_setting = key("compression.type", "gzip");
+    let config = ClientConfig {
+        global: vec![shared.clone()],
+        ingestor: Some(vec![key("fetch.max.bytes", "10485760")]),
+        emitter: Some(vec![producer_setting.clone()]),
+        ..ClientConfig::default()
+    };
+    let client = named("broker");
+    let planned = EmitterClientSpec::declared(&client, &client, None, &config)
+        .expect("the emitter binds to the named client");
+    assert_eq!(planned.config.entries, [shared, producer_setting]);
+}
+
 fn http_client_config(endpoint: &str) -> Vec<ClientConfigEntry> {
     vec![
         ClientConfigEntry {
@@ -107,7 +127,6 @@ fn emitter(connector: EmitterEntity) -> CreateEmitter {
         batch: None,
         flush_policy: FlushPolicy::Immediate,
         error_arms: nervix_models::ErrorArms::NONE,
-        general_error_policy: GeneralErrorPolicy::Log,
         mode: AckMode::Attached,
         construction: RouteConstruction::default(),
         materialized_state: Vec::new(),
@@ -123,6 +142,7 @@ fn iceberg_emitter() -> EmitterEntity {
                     max_backoff: "1s".to_string(),
                 },
                 give_up_after: None,
+                lost_in_flight: None,
             },
         },
         client: named("upstream"),
@@ -143,7 +163,7 @@ fn iceberg_catalog() -> Model {
         labels: Default::default(),
         name: named("catalog"),
         mount: client_mount(),
-        config: client_config(),
+        config: client_config().into(),
     })
 }
 
@@ -161,6 +181,11 @@ impl EmitterCase {
         let mut emitter = emitter(self.connector.clone());
         if let EmitterBatchLegality::Required { .. } = self.connector.batch_legality() {
             emitter.batch = Some(batch_policy());
+        }
+        // An HTTP request either encodes a body or sends none, and the plan decides its method
+        // for that body.
+        if let EmitterEntity::Http(_) = self.connector {
+            emitter.body = nervix_models::EmitterBody::WithoutBody;
         }
         emitter
     }
@@ -236,17 +261,33 @@ impl EmitterKind {
                                 max_backoff: "1s".to_string(),
                             },
                             give_up_after: None,
+                            lost_in_flight: None,
                         },
                     },
                     client: client(),
-                    method: expression("input.method"),
-                    path: expression("concat('/orders/', input.id)"),
+                    method: "POST".to_string(),
+                    path: "/orders/../orders/7?notify=true".to_string(),
+                    headers: vec![
+                        nervix_models::HttpRequestHeader {
+                            name: "Accept".to_string(),
+                            value: nervix_models::HttpRequestHeaderValue::Literal(
+                                "application/json".to_string(),
+                            ),
+                        },
+                        nervix_models::HttpRequestHeader {
+                            name: "authorization".to_string(),
+                            value: nervix_models::HttpRequestHeaderValue::ClientSecret(
+                                "secret.api_token".to_string(),
+                            ),
+                        },
+                    ],
                 })),
                 client: Model::ClientHttp(CreateClientHttp {
                     labels: Default::default(),
+                    max_requests: None,
                     name: client(),
                     mount: client_mount(),
-                    config: http_client_config("https://orders.example.com:8443"),
+                    config: http_client_config("https://orders.example.com:8443").into(),
                 }),
                 catalog_client: None,
             },
@@ -259,6 +300,7 @@ impl EmitterKind {
                                 max_backoff: "1s".to_string(),
                             },
                             give_up_after: None,
+                            lost_in_flight: None,
                         },
                     },
                     client: client(),
@@ -268,7 +310,7 @@ impl EmitterKind {
                     labels: Default::default(),
                     name: client(),
                     mount: client_mount(),
-                    config: client_config(),
+                    config: client_config().into(),
                 }),
                 catalog_client: None,
             },
@@ -281,6 +323,7 @@ impl EmitterKind {
                                 max_backoff: "1s".to_string(),
                             },
                             give_up_after: None,
+                            lost_in_flight: None,
                         },
                     },
                     client: client(),
@@ -290,7 +333,7 @@ impl EmitterKind {
                     labels: Default::default(),
                     name: client(),
                     mount: client_mount(),
-                    config: client_config(),
+                    config: client_config().into(),
                 }),
                 catalog_client: None,
             },
@@ -303,6 +346,7 @@ impl EmitterKind {
                                 max_backoff: "1s".to_string(),
                             },
                             give_up_after: None,
+                            lost_in_flight: Some(nervix_models::LostInFlightAction::Resend),
                         },
                     },
                     client: client(),
@@ -312,7 +356,7 @@ impl EmitterKind {
                     labels: Default::default(),
                     name: client(),
                     mount: client_mount(),
-                    config: client_config(),
+                    config: client_config().into(),
                 }),
                 catalog_client: None,
             },
@@ -325,6 +369,7 @@ impl EmitterKind {
                                 max_backoff: "1s".to_string(),
                             },
                             give_up_after: None,
+                            lost_in_flight: None,
                         },
                     },
                     client: client(),
@@ -335,7 +380,7 @@ impl EmitterKind {
                     name: client(),
                     pool: pool_bounds(),
                     mount: client_mount(),
-                    config: client_config(),
+                    config: client_config().into(),
                 }),
                 catalog_client: None,
             },
@@ -348,6 +393,7 @@ impl EmitterKind {
                                 max_backoff: "1s".to_string(),
                             },
                             give_up_after: None,
+                            lost_in_flight: None,
                         },
                     },
                     client: client(),
@@ -358,7 +404,7 @@ impl EmitterKind {
                     labels: Default::default(),
                     name: client(),
                     mount: client_mount(),
-                    config: client_config(),
+                    config: client_config().into(),
                 }),
                 catalog_client: None,
             },
@@ -371,6 +417,7 @@ impl EmitterKind {
                                 max_backoff: "1s".to_string(),
                             },
                             give_up_after: None,
+                            lost_in_flight: Some(nervix_models::LostInFlightAction::Resend),
                         },
                     },
                     client: client(),
@@ -380,7 +427,7 @@ impl EmitterKind {
                     labels: Default::default(),
                     name: client(),
                     mount: client_mount(),
-                    config: client_config(),
+                    config: client_config().into(),
                 }),
                 catalog_client: None,
             },
@@ -393,6 +440,7 @@ impl EmitterKind {
                                 max_backoff: "1s".to_string(),
                             },
                             give_up_after: None,
+                            lost_in_flight: None,
                         },
                     },
                     client: client(),
@@ -401,7 +449,7 @@ impl EmitterKind {
                     labels: Default::default(),
                     name: client(),
                     mount: client_mount(),
-                    config: client_config(),
+                    config: client_config().into(),
                 }),
                 catalog_client: None,
             },
@@ -415,6 +463,7 @@ impl EmitterKind {
                                     max_backoff: "1s".to_string(),
                                 },
                                 give_up_after: None,
+                                lost_in_flight: None,
                             },
                         },
                         client: client(),
@@ -424,7 +473,7 @@ impl EmitterKind {
                     labels: Default::default(),
                     name: client(),
                     mount: client_mount(),
-                    config: client_config(),
+                    config: client_config().into(),
                 }),
                 catalog_client: None,
             },
@@ -437,6 +486,7 @@ impl EmitterKind {
                                 max_backoff: "1s".to_string(),
                             },
                             give_up_after: None,
+                            lost_in_flight: None,
                         },
                     },
                     client: client(),
@@ -448,7 +498,7 @@ impl EmitterKind {
                     labels: Default::default(),
                     name: client(),
                     mount: client_mount(),
-                    config: client_config(),
+                    config: client_config().into(),
                 }),
                 catalog_client: None,
             },
@@ -461,6 +511,7 @@ impl EmitterKind {
                                 max_backoff: "1s".to_string(),
                             },
                             give_up_after: None,
+                            lost_in_flight: None,
                         },
                     },
                     client: client(),
@@ -470,7 +521,7 @@ impl EmitterKind {
                     labels: Default::default(),
                     name: client(),
                     mount: client_mount(),
-                    config: client_config(),
+                    config: client_config().into(),
                 }),
                 catalog_client: None,
             },
@@ -483,6 +534,7 @@ impl EmitterKind {
                                 max_backoff: "1s".to_string(),
                             },
                             give_up_after: None,
+                            lost_in_flight: None,
                         },
                     },
                     client: client(),
@@ -497,7 +549,7 @@ impl EmitterKind {
                     labels: Default::default(),
                     name: client(),
                     mount: client_mount(),
-                    config: client_config(),
+                    config: client_config().into(),
                 }),
                 catalog_client: None,
             },
@@ -511,6 +563,7 @@ impl EmitterKind {
                                     max_backoff: "1s".to_string(),
                                 },
                                 give_up_after: None,
+                                lost_in_flight: Some(nervix_models::LostInFlightAction::Resend),
                             },
                         },
                         client: client(),
@@ -520,9 +573,10 @@ impl EmitterKind {
                 )),
                 client: Model::ClientClickHouse(CreateClientClickHouse {
                     labels: Default::default(),
+                    max_requests: None,
                     name: client(),
                     mount: client_mount(),
-                    config: client_config(),
+                    config: client_config().into(),
                 }),
                 catalog_client: None,
             },
@@ -535,6 +589,7 @@ impl EmitterKind {
                                 max_backoff: "1s".to_string(),
                             },
                             give_up_after: None,
+                            lost_in_flight: None,
                         },
                     },
                     client: client(),
@@ -547,7 +602,7 @@ impl EmitterKind {
                     name: client(),
                     pool: pool_bounds(),
                     mount: client_mount(),
-                    config: client_config(),
+                    config: client_config().into(),
                 }),
                 catalog_client: None,
             },
@@ -560,6 +615,7 @@ impl EmitterKind {
                                 max_backoff: "1s".to_string(),
                             },
                             give_up_after: None,
+                            lost_in_flight: None,
                         },
                     },
                     client: client(),
@@ -572,7 +628,7 @@ impl EmitterKind {
                     name: client(),
                     pool: pool_bounds(),
                     mount: client_mount(),
-                    config: client_config(),
+                    config: client_config().into(),
                 }),
                 catalog_client: None,
             },
@@ -586,6 +642,7 @@ impl EmitterKind {
                                     max_backoff: "1s".to_string(),
                                 },
                                 give_up_after: None,
+                                lost_in_flight: None,
                             },
                         },
                         client: client(),
@@ -599,7 +656,7 @@ impl EmitterKind {
                     name: client(),
                     pool: pool_bounds(),
                     mount: client_mount(),
-                    config: client_config(),
+                    config: client_config().into(),
                 }),
                 catalog_client: None,
             },
@@ -609,7 +666,7 @@ impl EmitterKind {
                     labels: Default::default(),
                     name: client(),
                     mount: client_mount(),
-                    config: client_config(),
+                    config: client_config().into(),
                 }),
                 catalog_client: Some(iceberg_catalog()),
             },
@@ -619,7 +676,7 @@ impl EmitterKind {
                     labels: Default::default(),
                     name: client(),
                     mount: client_mount(),
-                    config: client_config(),
+                    config: client_config().into(),
                 }),
                 catalog_client: Some(iceberg_catalog()),
             },
@@ -629,7 +686,7 @@ impl EmitterKind {
                     labels: Default::default(),
                     name: client(),
                     mount: client_mount(),
-                    config: client_config(),
+                    config: client_config().into(),
                 }),
                 catalog_client: Some(iceberg_catalog()),
             },
@@ -823,15 +880,18 @@ fn iceberg_plan_preserves_namespace_and_exact_commit_bytes() {
 
 #[test]
 fn carries_the_batch_clause_into_the_plan_of_every_emitter() {
-    for kind in [
-        EmitterKind::Kafka,
-        EmitterKind::Sentry,
-        EmitterKind::Otel,
-        EmitterKind::IcebergS3,
+    // An OTEL emitter requires BATCH, so its case is already batched; the others plan without one.
+    for (kind, batch_optional) in [
+        (EmitterKind::Kafka, true),
+        (EmitterKind::Sentry, true),
+        (EmitterKind::Otel, false),
+        (EmitterKind::IcebergS3, true),
     ] {
         let case = kind.case();
-        let unbatched = case.decide().expect("the emitter must be planned");
-        assert_eq!(unbatched.connector.batch(), None, "{}", kind.label());
+        if batch_optional {
+            let unbatched = case.decide().expect("the emitter must be planned");
+            assert_eq!(unbatched.connector.batch(), None, "{}", kind.label());
+        }
 
         let mut emitter = case.emitter();
         emitter.batch = Some(batch_policy());
@@ -897,7 +957,7 @@ fn sentry_plan_resolves_the_platform_before_runtime_composition() {
 }
 
 #[test]
-fn plans_an_http_emitter_with_its_client_origin() {
+fn plans_an_http_emitter_with_its_fixed_request_head_on_its_client_origin() {
     let case = EmitterKind::Http.case();
     let emitter = case.emitter();
 
@@ -914,12 +974,67 @@ fn plans_an_http_emitter_with_its_client_origin() {
     let EmitterConnectorPlan::Http(HttpEmitterPlan::Request(connector)) = plan.connector else {
         panic!("an HTTP emitter must be planned as HTTP");
     };
+    assert_eq!(connector.method.as_str(), "POST");
+    // The target is the declared path normalized on the client's origin.
     assert_eq!(
-        connector.origin,
-        HttpOrigin::parse("https://orders.example.com:8443")
-            .expect("the fixture endpoint is an origin")
+        connector.target.url().as_str(),
+        "https://orders.example.com:8443/orders/7?notify=true"
     );
+    let EmitterEntity::Http(HttpEmitter::Request(declared)) = emitter.connector.as_ref() else {
+        panic!("the fixture declares an HTTP emitter");
+    };
+    assert_eq!(connector.headers, declared.headers);
     assert_eq!(connector.client.name, named::<ClientName>("upstream"));
+}
+
+#[test]
+fn a_method_its_body_cannot_carry_is_not_planned() {
+    let case = EmitterKind::Http.case();
+    let mut emitter = case.emitter();
+    emitter.body = nervix_models::EmitterBody::Codec {
+        codec: named("orders_codec"),
+    };
+    let EmitterEntity::Http(HttpEmitter::Request(request)) = emitter.connector.as_mut() else {
+        panic!("the fixture declares an HTTP emitter");
+    };
+    request.method = "GET".to_string();
+
+    let error = EmitterStartPlan::decide(
+        &emitter,
+        EmitterClientModels {
+            client: Some(&case.client),
+            catalog_client: None,
+        },
+    )
+    .expect_err("GET requires WITHOUT BODY");
+
+    assert_eq!(
+        *error.current_context(),
+        EmitterStartPlanError::InvalidHttpRequestHead {
+            client: named("upstream"),
+        }
+    );
+    assert_eq!(
+        error.downcast_ref::<nervix_models::HttpRequestFieldError>(),
+        Some(&nervix_models::HttpRequestFieldError::MethodRequiresNoBody)
+    );
+
+    // A body an HTTP request cannot carry has no method to decide either.
+    emitter.body = nervix_models::EmitterBody::Values;
+    let error = EmitterStartPlan::decide(
+        &emitter,
+        EmitterClientModels {
+            client: Some(&case.client),
+            catalog_client: None,
+        },
+    )
+    .expect_err("an HTTP request encodes a body or sends none");
+    assert_eq!(
+        *error.current_context(),
+        EmitterStartPlanError::InvalidHttpRequestHead {
+            client: named("upstream"),
+        }
+    );
 }
 
 #[test]
@@ -931,9 +1046,10 @@ fn an_http_client_without_an_origin_endpoint_is_not_planned() {
         let mut case = EmitterKind::Http.case();
         case.client = Model::ClientHttp(CreateClientHttp {
             labels: Default::default(),
+            max_requests: None,
             name: named("upstream"),
             mount: None,
-            config,
+            config: config.into(),
         });
 
         let error = case
@@ -1021,6 +1137,7 @@ fn decides_a_broker_confirmation_window_timeout_and_retry_policy() {
         retry_policy: nervix_models::EmitterRetryPolicy {
             pacing: retry_policy("25ms", "2s"),
             give_up_after: None,
+            lost_in_flight: None,
         },
     };
 
@@ -1062,6 +1179,7 @@ fn decides_transport_specific_mqtt_nats_and_sqs_modes() {
         retry_policy: nervix_models::EmitterRetryPolicy {
             pacing: retry_policy("10ms", "1s"),
             give_up_after: None,
+            lost_in_flight: None,
         },
     };
     let EmitterConnectorPlan::Mqtt(MqttEmitterPlan::Topic(mqtt)) =
@@ -1093,6 +1211,7 @@ fn decides_transport_specific_mqtt_nats_and_sqs_modes() {
             retry_policy: nervix_models::EmitterRetryPolicy {
                 pacing: retry_policy("10ms", "1s"),
                 give_up_after: None,
+                lost_in_flight: None,
             },
         },
     }));
@@ -1163,6 +1282,7 @@ fn rejects_an_unusable_retry_policy(
         retry_policy: nervix_models::EmitterRetryPolicy {
             pacing: policy,
             give_up_after: None,
+            lost_in_flight: None,
         },
     };
 
@@ -1193,6 +1313,7 @@ fn mqtt_acknowledged() -> MqttTopicPublishingMode {
         retry_policy: nervix_models::EmitterRetryPolicy {
             pacing: retry_policy("10ms", "1s"),
             give_up_after: None,
+            lost_in_flight: None,
         },
     }
 }
@@ -1202,6 +1323,7 @@ fn mqtt_unacknowledged() -> MqttTopicPublishingMode {
         retry_policy: nervix_models::EmitterRetryPolicy {
             pacing: retry_policy("10ms", "1s"),
             give_up_after: None,
+            lost_in_flight: None,
         },
     }
 }
@@ -1298,6 +1420,7 @@ fn rejects_an_unusable_ack_timeout(
         retry_policy: nervix_models::EmitterRetryPolicy {
             pacing: retry_policy("25ms", "2s"),
             give_up_after: None,
+            lost_in_flight: None,
         },
     };
 
@@ -1437,7 +1560,7 @@ fn reports_a_client_model_registered_under_another_name() {
         labels: Default::default(),
         name: named("different"),
         mount: None,
-        config: Vec::new(),
+        config: Default::default(),
     });
 
     let error = case

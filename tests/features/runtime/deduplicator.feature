@@ -20,7 +20,7 @@ Feature: Relay deduplication
         FROM WIRE SCHEMA transaction_wire
         TO SCHEMA transaction;
         CREATE IF NOT EXISTS SCHEMA transaction_id_branch ( transaction_id STRING );
-        CREATE IF NOT EXISTS PARAMETRIZER by_source_txns SCHEMA transaction_id_branch TTL 5m;
+        CREATE IF NOT EXISTS PARAMETRIZER by_source_txns SCHEMA transaction_id_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
         CREATE RELAY ss1 SCHEMA transaction PARAMETRIZED BY by_source_txns;
         CREATE RELAY ss2 SCHEMA transaction PARAMETRIZED BY by_source_txns;
         CREATE VHOST edge http-{{test_id}}.example.com;
@@ -34,8 +34,7 @@ Feature: Relay deduplication
         INHERIT ALL
         PARAMETRIZED BY by_source_txns
         SET transaction_id = message.transaction_id
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE DEDUPLICATOR dedup_txns FROM ss1
         DEDUPLICATE ON input.transaction_id
         MAX TIME 10m
@@ -90,7 +89,7 @@ Feature: Relay deduplication
         FROM WIRE SCHEMA transaction_wire
         TO SCHEMA transaction;
         CREATE IF NOT EXISTS SCHEMA transaction_id_branch ( transaction_id I64 );
-        CREATE IF NOT EXISTS PARAMETRIZER by_source_txns SCHEMA transaction_id_branch TTL 5m;
+        CREATE IF NOT EXISTS PARAMETRIZER by_source_txns SCHEMA transaction_id_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
         CREATE RELAY ss1 SCHEMA transaction PARAMETRIZED BY by_source_txns;
         CREATE RELAY ss2 SCHEMA transaction PARAMETRIZED BY by_source_txns;
         CREATE VHOST edge http-{{test_id}}.example.com;
@@ -102,8 +101,7 @@ Feature: Relay deduplication
         INHERIT ALL
         PARAMETRIZED BY by_source_txns
         SET transaction_id = message.transaction_id
-        FLUSH EACH 1h MAX BATCH SIZE 32B
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 1h MAX BATCH SIZE 32B;
         CREATE DEDUPLICATOR dedup_txns FROM ss1
         DEDUPLICATE ON input.transaction_id
         MAX TIME <max_time>
@@ -171,7 +169,7 @@ Feature: Relay deduplication
         FROM WIRE SCHEMA transaction_wire
         TO SCHEMA transaction;
         CREATE IF NOT EXISTS SCHEMA tenant_branch ( tenant STRING );
-        CREATE IF NOT EXISTS PARAMETRIZER by_source_txns SCHEMA tenant_branch TTL 5m;
+        CREATE IF NOT EXISTS PARAMETRIZER by_source_txns SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
         CREATE RELAY ss1 SCHEMA transaction PARAMETRIZED BY by_source_txns;
         CREATE RELAY ss2 SCHEMA transaction PARAMETRIZED BY by_source_txns;
         CREATE VHOST edge http-{{test_id}}.example.com;
@@ -185,8 +183,7 @@ Feature: Relay deduplication
         INHERIT ALL
         PARAMETRIZED BY by_source_txns
         SET tenant = message.tenant
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE DEDUPLICATOR dedup_txns FROM ss1
         DEDUPLICATE ON lower(trim(input.transaction_id)), abs(input.amount)
         MAX TIME 10m
@@ -249,7 +246,7 @@ Feature: Relay deduplication
         FROM WIRE SCHEMA transaction_wire
         TO SCHEMA transaction;
         CREATE IF NOT EXISTS SCHEMA tenant_branch ( tenant STRING );
-        CREATE IF NOT EXISTS PARAMETRIZER by_source_txns SCHEMA tenant_branch TTL 5m;
+        CREATE IF NOT EXISTS PARAMETRIZER by_source_txns SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
         CREATE RELAY ss1 SCHEMA transaction PARAMETRIZED BY by_source_txns;
         CREATE RELAY ss2 SCHEMA transaction PARAMETRIZED BY by_source_txns;
         CREATE VHOST edge http-{{test_id}}.example.com;
@@ -261,8 +258,7 @@ Feature: Relay deduplication
         INHERIT ALL
         PARAMETRIZED BY by_source_txns
         SET tenant = message.tenant
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE DEDUPLICATOR dedup_txns FROM ss1
         DEDUPLICATE ON input.transaction_id
         MAX TIME 10m
@@ -330,7 +326,7 @@ Feature: Relay deduplication
         FROM WIRE SCHEMA transaction_wire
         TO SCHEMA transaction;
         CREATE IF NOT EXISTS SCHEMA transaction_id_branch ( transaction_id STRING );
-        CREATE IF NOT EXISTS PARAMETRIZER by_source_txns SCHEMA transaction_id_branch TTL 5m;
+        CREATE IF NOT EXISTS PARAMETRIZER by_source_txns SCHEMA transaction_id_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
         CREATE RELAY state_txns
         SCHEMA transaction PARAMETRIZED BY by_source_txns
         WITH MATERIALIZED STATE LAST BY TIMESTAMP;
@@ -350,8 +346,7 @@ Feature: Relay deduplication
         INHERIT ALL
         PARAMETRIZED BY by_source_txns
         SET transaction_id = message.transaction_id
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE HTTP ENDPOINT INGESTOR ingestor_txns
         FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING transaction_codec
@@ -359,8 +354,7 @@ Feature: Relay deduplication
         INHERIT ALL
         PARAMETRIZED BY by_source_txns
         SET transaction_id = message.transaction_id
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE DEDUPLICATOR dedup_txns FROM ss1
         DEDUPLICATE ON input.transaction_id
         MAX TIME 10m
@@ -410,7 +404,7 @@ Feature: Relay deduplication
         source STRING
       );
         CREATE IF NOT EXISTS SCHEMA transaction_id_branch ( transaction_id STRING );
-        CREATE IF NOT EXISTS PARAMETRIZER by_dedup_txns SCHEMA transaction_id_branch TTL 5m;
+        CREATE IF NOT EXISTS PARAMETRIZER by_dedup_txns SCHEMA transaction_id_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
         CREATE RELAY ss1 SCHEMA notification PARAMETRIZED BY by_dedup_txns;
         CREATE RELAY ss2 SCHEMA notification PARAMETRIZED BY by_dedup_txns;
         CREATE DEDUPLICATOR dedup_txns FROM ss1
@@ -458,7 +452,7 @@ Feature: Relay deduplication
         FROM WIRE SCHEMA transaction_wire
         TO SCHEMA transaction;
         CREATE IF NOT EXISTS SCHEMA transaction_id_branch ( transaction_id STRING );
-        CREATE IF NOT EXISTS PARAMETRIZER by_dedup_default SCHEMA transaction_id_branch TTL 5m;
+        CREATE IF NOT EXISTS PARAMETRIZER by_dedup_default SCHEMA transaction_id_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
         CREATE RELAY default_preferences
         SCHEMA preference PARAMETRIZED BY by_dedup_default
         WITH MATERIALIZED STATE LAST BY TIMESTAMP;
@@ -475,8 +469,7 @@ Feature: Relay deduplication
         INHERIT ALL
         PARAMETRIZED BY by_dedup_default
         SET transaction_id = message.transaction_id
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE DEDUPLICATOR dedup_defaults FROM ss1
         DEDUPLICATE ON input.transaction_id
         MAX TIME 10m
@@ -528,7 +521,7 @@ Feature: Relay deduplication
         TO SCHEMA order_event
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
       CREATE IF NOT EXISTS SCHEMA tenant_branch ( tenant STRING );
-      CREATE IF NOT EXISTS PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m;
+      CREATE IF NOT EXISTS PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY incoming_orders SCHEMA order_event PARAMETRIZED BY by_tenant;
       CREATE RELAY unique_orders SCHEMA order_event PARAMETRIZED BY by_tenant;
       CREATE VHOST edge key-failures-{{test_id}}.example.com;
@@ -541,8 +534,7 @@ Feature: Relay deduplication
         INHERIT ALL
         PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE HTTP ENDPOINT INGESTOR acknowledged_order_ingestor
         FROM acknowledged_orders MODE ACK MAX 8 ACK TIMEOUT 30s
         ON QUIESCE REJECT RETRY AFTER 1s DECODE USING order_codec
@@ -550,8 +542,7 @@ Feature: Relay deduplication
         INHERIT ALL
         PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE DEDUPLICATOR unique_by_order FROM incoming_orders
         DEDUPLICATE ON input.order_id / input.shard
         MAX TIME 10m

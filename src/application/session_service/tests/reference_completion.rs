@@ -38,9 +38,9 @@ const CORRELATOR: &str = "CREATE CORRELATOR pairs LEFT FROM readings RIGHT FROM 
                           WHERE left.id = right.id MATCH EARLIEST MAX TIME 5s ON CORRELATION \
                           TIMEOUT";
 
-/// Queues, in one open transaction, schemas, a branch, relays on and off it, one with materialized
-/// state on each side of it, one whose schema `reading` is compatible with but not equal to, and
-/// codecs that decode and encode, only decode, and only encode.
+/// Queues, in one open transaction, schemas, a parametrizer, relays on and off it, one with
+/// materialized state on each side of it, one whose schema `reading` is compatible with but not
+/// equal to, and codecs that decode and encode, only decode, and only encode.
 async fn queue_configuration(
     service: &SessionServiceImpl,
     subscriptions: &mut SessionSubscriptions,
@@ -50,7 +50,7 @@ async fn queue_configuration(
         "CREATE SCHEMA reading ( id I64, value STRING );",
         "CREATE SCHEMA label ( id I64, name STRING );",
         "CREATE SCHEMA reading_key ( id I64 );",
-        "CREATE PARAMETRIZER by_reading SCHEMA reading_key TTL 1h;",
+        "CREATE PARAMETRIZER by_reading SCHEMA reading_key TTL 1h MAX BRANCHES 1024 EVICT LRU;",
         "CREATE RELAY readings SCHEMA reading UNPARAMETRIZED;",
         "CREATE RELAY more_readings SCHEMA reading UNPARAMETRIZED;",
         "CREATE RELAY labels SCHEMA label UNPARAMETRIZED;",
@@ -83,7 +83,7 @@ fn relay(name: &str) -> ChoiceSelection {
     }
 }
 
-fn branch(name: &str) -> ChoiceSelection {
+fn parametrizer(name: &str) -> ChoiceSelection {
     ChoiceSelection {
         value: ChoiceValue::Model(NodeRef::new(
             ModelKind::Parametrizer,
@@ -194,9 +194,9 @@ async fn codec_and_relay_positions_offer_what_their_statement_can_accept() {
             "CREATE CORRELATOR pairs LEFT FROM readings RIGHT FROM labels, ".to_string(),
             vec!["labels"],
         ),
-        // A timeout relay keeps the correlator's branch, and validation accepts any schema that
-        // provides the side's fields, such as `reading_ids` for `readings`, so completion leaves
-        // the schema to validation.
+        // A timeout relay keeps the correlator's parametrization, and validation accepts any schema
+        // that provides the side's fields, such as `reading_ids` for `readings`, so completion
+        // leaves the schema to validation.
         (format!("{CORRELATOR} SEND TO "), unparametrized.clone()),
         (
             format!("{CORRELATOR} DROP, SEND TO "),
@@ -258,9 +258,9 @@ async fn each_position_offers_what_the_choice_target_of_its_form_control_offers(
     let mut subscriptions = SessionSubscriptions::new();
     queue_configuration(&service, &mut subscriptions).await;
 
-    // Each position with the questions its form control asks. A form that chooses the node's branch
-    // before a relay the statement names ahead of its branch asks one question per branch, and the
-    // position offers what any of them offers.
+    // Each position with the questions its form control asks. A form that chooses the node's
+    // parametrization before a relay the statement names ahead of its parametrization asks one
+    // question per parametrization, and the position offers what any of them offers.
     let cases = [
         (
             format!("{INGESTOR} DECODE USING "),
@@ -280,7 +280,7 @@ async fn each_position_offers_what_the_choice_target_of_its_form_control_offers(
         (
             "CREATE JUNCTION copy FROM readings UNPARAMETRIZED TO ".to_string(),
             vec![(
-                ChoiceTarget::ProcessorInputBranchRelay,
+                ChoiceTarget::ProcessorInputParametrizationRelay,
                 vec![domain(), relay("readings")],
             )],
         ),
@@ -289,7 +289,7 @@ async fn each_position_offers_what_the_choice_target_of_its_form_control_offers(
              IMMEDIATE ON ANY ERROR SEND TO "
                 .to_string(),
             vec![(
-                ChoiceTarget::ProcessorInputBranchRelay,
+                ChoiceTarget::ProcessorInputParametrizationRelay,
                 vec![domain(), relay("readings")],
             )],
         ),
@@ -309,7 +309,7 @@ async fn each_position_offers_what_the_choice_target_of_its_form_control_offers(
             "CREATE CORRELATOR pairs LEFT FROM parametrized_readings RIGHT FROM ".to_string(),
             vec![(
                 ChoiceTarget::IngestParametrizedRelay,
-                vec![domain(), branch("by_reading")],
+                vec![domain(), parametrizer("by_reading")],
             )],
         ),
         (
@@ -318,7 +318,7 @@ async fn each_position_offers_what_the_choice_target_of_its_form_control_offers(
                 (ChoiceTarget::GeneratorMaterializedRelay, vec![domain()]),
                 (
                     ChoiceTarget::GeneratorMaterializedRelay,
-                    vec![domain(), branch("by_reading")],
+                    vec![domain(), parametrizer("by_reading")],
                 ),
             ],
         ),

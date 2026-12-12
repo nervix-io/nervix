@@ -1,7 +1,7 @@
 Feature: Altering an ingestor or an emitter in place
   An ALTER changes one part of an ingestor or an emitter and keeps the rest of it as it was: the
   client, the locator, a declared option, the mode, the quiesce mode, an envelope clause, the
-  construction of a route or of the emitter, and the general error policy. Each operation takes
+  construction of a route or of the emitter, and the error arms of the node itself. Each operation takes
   only what the entity declares, and the result is validated as the statement that writes it.
 
   @alter_ingestor_in_place
@@ -23,7 +23,7 @@ Feature: Altering an ingestor or an emitter in place
         FROM primary_broker TOPIC 'Orders' OFFSET BY DOMAIN
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING order_event_codec
         TO orders INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
 
       ALTER KAFKA TOPIC INGESTOR order_ingestor
         SET CLIENT audit_broker,
@@ -39,7 +39,7 @@ Feature: Altering an ingestor or an emitter in place
         ALTER ROUTE TO orders DROP SET seq,
         ALTER ROUTE TO orders ADD SET seq = input.seq,
         ALTER ROUTE TO orders SET WHERE input.seq > 0,
-        SET GENERAL ERROR IGNORE;
+        ADD ON ANY ERROR DROP;
       SHOW CREATE INGESTOR order_ingestor;
       """
     Then the last command output contains
@@ -62,7 +62,8 @@ Feature: Altering an ingestor or an emitter in place
       """
     And the last command output contains
       """
-        ON GENERAL ERROR IGNORE;
+      ON ANY ERROR DROP
+        TO orders
       """
     When these Plexus commands are executed on the leader node
       """
@@ -135,7 +136,7 @@ Feature: Altering an ingestor or an emitter in place
         FROM nats_main SUBJECT 'orders.created' QUEUE GROUP 'workers' INSTANCES 1
         MODE NO ACK ON QUIESCE DROP DECODE USING order_event_codec
         TO orders INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       """
     When these Plexus commands fail with "found ACK"
       """
@@ -195,7 +196,7 @@ Feature: Altering an ingestor or an emitter in place
         TO sqs_main QUEUE 'orders' SEND SINGLE MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s
         ENCODE USING event_codec
         INHERIT ALL
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
 
       ALTER SQS QUEUE EMITTER publishing
         SET CLIENT sqs_audit,
@@ -209,7 +210,7 @@ Feature: Altering an ingestor or an emitter in place
         ADD SET value = input.value,
         ADD INVOKE write_header('tenant', input.tenant),
         SET WHERE input.value != '',
-        SET GENERAL ERROR IGNORE;
+        ADD ON ANY ERROR DROP;
       SHOW CREATE EMITTER publishing;
       """
     Then the last command output contains
@@ -225,7 +226,7 @@ Feature: Altering an ingestor or an emitter in place
       """
     And the last command output contains
       """
-        ON GENERAL ERROR IGNORE;
+        ON ANY ERROR DROP;
       """
     When these Plexus commands are executed on the leader node
       """
@@ -300,7 +301,7 @@ Feature: Altering an ingestor or an emitter in place
         TO sqs_main QUEUE 'orders' SEND SINGLE MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s
         ENCODE USING event_codec
         INHERIT ALL
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
 
       ALTER SQS QUEUE EMITTER publishing
         SET TO sqs_main QUEUE 'orders.fifo' FIFO GROUP input.tenant SEND BATCH
@@ -348,17 +349,18 @@ Feature: Altering an ingestor or an emitter in place
       CREATE HTTP ENDPOINT altered_ingress ON altered_edge PATH '/alter-in-place';
       CREATE ZEROMQ CLIENT altered_sink CONFIG {
         'addr' = '{{zeromq_emit_addr}}',
-        'bind' = 'false'
+        'bind' = 'false',
+        'max_message_size' = '16777216'
       };
       CREATE HTTP ENDPOINT INGESTOR altered_ingestor
         FROM altered_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING altered_event_codec
         TO altered_events INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE ZEROMQ PUSH EMITTER altered_out FROM altered_events
         TO altered_sink MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s
         ENCODE USING altered_event_codec INHERIT ALL
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     And http payload is posted to node "node-1" with host "http-{{test_id}}-alter-in-place.example.com" path "/alter-in-place"

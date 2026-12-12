@@ -19,7 +19,7 @@ Feature: Ingestor metrics
         FROM WIRE SCHEMA notification_wire
         TO SCHEMA notification;
         CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
-        CREATE IF NOT EXISTS PARAMETRIZER by_ingestor_metrics_source SCHEMA user_id_branch TTL 5m;
+        CREATE IF NOT EXISTS PARAMETRIZER by_ingestor_metrics_source SCHEMA user_id_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
         CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_ingestor_metrics_source;
         CREATE VHOST edge http-{{test_id}}.example.com;
         CREATE HTTP ENDPOINT ingestor_metrics_ingress ON edge PATH '/ingestor-metrics';
@@ -30,8 +30,7 @@ Feature: Ingestor metrics
         INHERIT ALL
         PARAMETRIZED BY by_ingestor_metrics_source
         SET user_id = message.user_id
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE SUBSCRIPTION notifications_subscription TO notifications;
         START;
       """
@@ -174,8 +173,7 @@ Feature: Ingestor metrics
         TO notifications
         INHERIT ALL
         UNPARAMETRIZED
-        FLUSH EACH 3s MAX BATCH SIZE 64B
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 3s MAX BATCH SIZE 64B;
       CREATE SUBSCRIPTION notifications_subscription TO notifications;
       START;
       """
@@ -219,7 +217,7 @@ Feature: Ingestor metrics
         FROM WIRE SCHEMA notification_wire
         TO SCHEMA notification;
         CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
-        CREATE IF NOT EXISTS PARAMETRIZER by_ingestor_metrics_source SCHEMA user_id_branch TTL 5m;
+        CREATE IF NOT EXISTS PARAMETRIZER by_ingestor_metrics_source SCHEMA user_id_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
         CREATE RELAY notifications SCHEMA notification <relay_parametrization>;
         CREATE MQTT CLIENT mqtt_main
         CONFIG {
@@ -240,8 +238,7 @@ Feature: Ingestor metrics
         TO notifications
         INHERIT ALL
         <output_parametrization>
-        FLUSH EACH 1h MAX BATCH SIZE 80B
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 1h MAX BATCH SIZE 80B;
         START;
       """
     Then within "5s" node "node-1" eventually reports describe ingestor "ingestor_metrics_ingestor" as "status: running"
@@ -312,7 +309,7 @@ Feature: Ingestor metrics
         FROM WIRE SCHEMA notification_wire
         TO SCHEMA notification;
         CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
-        CREATE IF NOT EXISTS PARAMETRIZER by_immediate_source SCHEMA user_id_branch TTL 5m;
+        CREATE IF NOT EXISTS PARAMETRIZER by_immediate_source SCHEMA user_id_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
         CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_immediate_source;
         CREATE MQTT CLIENT mqtt_main
         CONFIG {
@@ -326,8 +323,7 @@ Feature: Ingestor metrics
         INHERIT ALL
         PARAMETRIZED BY by_immediate_source
         SET user_id = message.user_id
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
         START;
       """
     Then within "5s" node "node-1" eventually reports describe ingestor "immediate_ingestor" as "status: running"
@@ -363,7 +359,7 @@ Feature: Ingestor metrics
         FROM WIRE SCHEMA notification_wire
         TO SCHEMA notification;
         CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
-        CREATE IF NOT EXISTS PARAMETRIZER by_ingestor_metrics_source SCHEMA user_id_branch TTL 5m;
+        CREATE IF NOT EXISTS PARAMETRIZER by_ingestor_metrics_source SCHEMA user_id_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
         CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_ingestor_metrics_source;
         CREATE VHOST edge http-{{test_id}}-ingestor-restart.example.com;
         CREATE HTTP ENDPOINT ingestor_metrics_restart_ingress ON edge PATH '/ingestor-metrics-restart';
@@ -374,8 +370,7 @@ Feature: Ingestor metrics
         INHERIT ALL
         PARAMETRIZED BY by_ingestor_metrics_source
         SET user_id = message.user_id
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         START;
       """
     And http payload is posted to node "node-1" with host "http-{{test_id}}-ingestor-restart.example.com" path "/ingestor-metrics-restart"
@@ -432,7 +427,7 @@ Feature: Ingestor metrics
         FROM WIRE SCHEMA notification_wire
         TO SCHEMA notification;
         CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
-        CREATE IF NOT EXISTS PARAMETRIZER by_remote_owner_metrics_source SCHEMA user_id_branch TTL 5m;
+        CREATE IF NOT EXISTS PARAMETRIZER by_remote_owner_metrics_source SCHEMA user_id_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
         CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_remote_owner_metrics_source;
         CREATE REDIS CLIENT redis_main
         POOL SIZE MIN 1 MAX 4
@@ -448,8 +443,7 @@ Feature: Ingestor metrics
         INHERIT ALL
         PARAMETRIZED BY by_remote_owner_metrics_source
         SET user_id = message.user_id
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         START;
         DRAIN NODE node-1;
         SHOW CLUSTER STATUS;
@@ -486,8 +480,7 @@ Feature: Ingestor metrics
         TO notifications
         INHERIT ALL
         UNPARAMETRIZED
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       CREATE SUBSCRIPTION notifications_subscription TO notifications;
       START;
       """

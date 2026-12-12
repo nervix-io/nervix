@@ -19,7 +19,7 @@ Feature: Collected window sequences survive state lifecycle changes
       CREATE WIRE JSON SCHEMA reading_wire MODE STRICT (tenant string, value integer, pair array);
       CREATE WIRE JSON CODEC reading_codec FROM WIRE SCHEMA reading_wire TO SCHEMA reading;
       CREATE SCHEMA tenant_key (tenant STRING);
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 30m;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 30m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY readings SCHEMA reading PARAMETRIZED BY by_tenant;
       CREATE RELAY histories SCHEMA history PARAMETRIZED BY by_tenant;
       CREATE VHOST edge collection-recovery-{{test_id}}.example.com;
@@ -27,7 +27,7 @@ Feature: Collected window sequences survive state lifecycle changes
       CREATE HTTP ENDPOINT INGESTOR reading_ingestor FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING reading_codec
         TO readings INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE WINDOW PROCESSOR collection_window FROM readings
         WIDTH 3 MESSAGES STEP 3 MESSAGES PARAMETRIZED BY by_tenant
         TO histories SET tenant = FIRST(input.tenant), values = COLLECT_ARRAY(input.value),
@@ -130,6 +130,12 @@ Feature: Collected window sequences survive state lifecycle changes
       RELOCATE WINDOW PROCESSOR collection_window ONTO NODE {{replica}} IGNORE PREFERENCES;
       """
     Then within "90s" node "{{replica}}" eventually reports scheduled "window_processor" "collection_window" owner equals placeholder "replica"
+    And node "{{replica}}" observability metric "nervix_graph_node_shared_state_input_bytes" with labels eventually reaches at least 1
+      """
+      domain="{{domain}}"
+      kind="window_processor"
+      node="collection_window"
+      """
     Then node "{{replica}}" eventually observes a stable leader
     When these Plexus commands are executed on node "{{replica}}"
       """

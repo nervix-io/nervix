@@ -18,7 +18,7 @@ Feature: Partitioned processor recovery and handoff
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (tenant string, seq integer, amount integer);
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE SCHEMA tenant_key (tenant STRING);
-      CREATE PARAMETRIZER tenants SCHEMA tenant_key TTL 5m PARTITIONS 2;
+      CREATE PARAMETRIZER tenants SCHEMA tenant_key TTL 5m PARTITIONS 2 MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY events SCHEMA event PARAMETRIZED BY tenants;
       CREATE RELAY unique_events SCHEMA event PARAMETRIZED BY tenants;
       CREATE VHOST edge partition-recovery-{{test_id}}.example.com;
@@ -26,7 +26,7 @@ Feature: Partitioned processor recovery and handoff
       CREATE HTTP ENDPOINT INGESTOR event_ingestor FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO events INHERIT ALL PARAMETRIZED BY tenants SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE DEDUPLICATOR distinct_events FROM events
         DEDUPLICATE ON input.seq MAX TIME 10m PARAMETRIZED BY tenants
         TO unique_events INHERIT ALL FLUSH IMMEDIATE;

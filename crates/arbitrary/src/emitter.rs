@@ -15,7 +15,19 @@ use crate::{Arbitrary, Domain, route::RouteShape};
 const ITEMS: usize = 3;
 
 impl Arbitrary<'_> {
-    /// An emitter's retry policy: the shared pacing, and a `GIVE UP AFTER` limit or none.
+    /// An `ON LOST IN FLIGHT` action, or none.
+    pub fn lost_in_flight(&mut self) -> Option<LostInFlightAction> {
+        self.entropy.pick([
+            None,
+            Some(LostInFlightAction::Resend),
+            Some(LostInFlightAction::AssumeDelivered),
+            Some(LostInFlightAction::Fail),
+        ])
+    }
+
+    /// An emitter's retry policy: the shared pacing, and a `GIVE UP AFTER` limit or none. The
+    /// policy of a mode whose transfers can break partway draws its `ON LOST IN FLIGHT` action
+    /// where its entity's publishing policies are generated.
     pub fn emitter_retry_policy(&mut self) -> EmitterRetryPolicy {
         let pacing = self.retry_policy();
         let give_up_after = if self.entropy.flag() {
@@ -26,6 +38,7 @@ impl Arbitrary<'_> {
         EmitterRetryPolicy {
             pacing,
             give_up_after,
+            lost_in_flight: None,
         }
     }
 
@@ -85,7 +98,6 @@ impl Arbitrary<'_> {
             batch,
             flush_policy: self.flush_policy(),
             error_arms: self.error_arms(),
-            general_error_policy: self.general_error_policy(),
             mode: self.ack_mode(),
             construction: self.route_construction(construction_shape),
             materialized_state: self.materialized_state(),
@@ -247,8 +259,11 @@ impl Arbitrary<'_> {
                 EmitterEntity::Http(HttpEmitter::Request(HttpRequestEmitter {
                     mode: self.http_request_publication(),
                     client: self.name(),
-                    method: self.expression(),
-                    path: self.expression(),
+                    method: ["POST", "PUT", "PATCH", "DELETE"]
+                        [usize::from(self.entropy().byte() % 4)]
+                    .to_owned(),
+                    path: format!("/fixture-{}'\"\\", self.entropy().byte()),
+                    headers: self.http_request_headers(),
                 }))
             }
             EmitterEntityKind::Kafka(KafkaEmitterEntity::Topic) => {
@@ -641,38 +656,54 @@ impl Arbitrary<'_> {
     }
 }
 
+/// Each entity's publishing policies, one picked per draw. A policy whose mode the entity declares
+/// can break a transfer partway always draws an action when every transport requires it. A client
+/// whose transport can avoid partial transfers can still draw no clause.
 macro_rules! publication_generators {
-    ($($method:ident($arbitrary:ident) -> $Mode:ty = [$($policy:expr),+ $(,)?];)+) => {
+    ($($method:ident($arbitrary:ident) -> $Mode:ident for $Entity:ident = [$($policy:expr),+ $(,)?];)+) => {
         impl Arbitrary<'_> {
             $(fn $method(&mut self) -> $Mode {
                 let $arbitrary = self;
                 let policies = [$($policy,)+];
-                $arbitrary.entropy.pick(policies)
+                let mut policy = $arbitrary.entropy.pick(policies);
+                let declaration = <$Entity as EmitterDeclaration>::CAPABILITIES.lost_in_flight;
+                if let LostInFlightDeclaration::Partial(partial) = declaration
+                    && partial.modes.contains(&policy.publishing().kind())
+                {
+                    let action = match partial.transports {
+                        LostInFlightTransports::Any => {
+                            Some($arbitrary.entropy.pick(LostInFlightAction::ALL))
+                        }
+                        LostInFlightTransports::Choice { .. } => $arbitrary.lost_in_flight(),
+                    };
+                    policy.retry_policy_mut().lost_in_flight = action;
+                }
+                policy
             })+
         }
     };
 }
 publication_generators! {
-    client_consumer_publication(arbitrary) -> ClientConsumerPublishingMode = [ClientConsumerPublishingMode::Ack { window: arbitrary.ack_window(), ack_timeout: arbitrary.duration(), retry_policy: arbitrary.emitter_retry_policy() }];
-    http_request_publication(arbitrary) -> HttpRequestPublishingMode = [HttpRequestPublishingMode::Ack { retry_policy: arbitrary.emitter_retry_policy() }];
-    kafka_topic_publication(arbitrary) -> KafkaTopicPublishingMode = [KafkaTopicPublishingMode::NoAck { retry_policy: arbitrary.emitter_retry_policy() }, KafkaTopicPublishingMode::Ack { window: arbitrary.ack_window(), ack_timeout: arbitrary.duration(), retry_policy: arbitrary.emitter_retry_policy() }];
-    pulsar_topic_publication(arbitrary) -> PulsarTopicPublishingMode = [PulsarTopicPublishingMode::NoAck { retry_policy: arbitrary.emitter_retry_policy() }, PulsarTopicPublishingMode::Ack { window: arbitrary.ack_window(), ack_timeout: arbitrary.duration(), retry_policy: arbitrary.emitter_retry_policy() }];
-    rabbitmq_queue_publication(arbitrary) -> RabbitMqQueuePublishingMode = [RabbitMqQueuePublishingMode::NoAck { retry_policy: arbitrary.emitter_retry_policy() }, RabbitMqQueuePublishingMode::Ack { window: arbitrary.ack_window(), ack_timeout: arbitrary.duration(), retry_policy: arbitrary.emitter_retry_policy() }];
-    rabbitmq_exchange_publication(arbitrary) -> RabbitMqExchangePublishingMode = [RabbitMqExchangePublishingMode::NoAck { retry_policy: arbitrary.emitter_retry_policy() }, RabbitMqExchangePublishingMode::Ack { window: arbitrary.ack_window(), ack_timeout: arbitrary.duration(), retry_policy: arbitrary.emitter_retry_policy() }];
-    redis_pubsub_publication(arbitrary) -> RedisPubSubPublishingMode = [RedisPubSubPublishingMode::NoAck { retry_policy: arbitrary.emitter_retry_policy() }];
-    mqtt_topic_publication(arbitrary) -> MqttTopicPublishingMode = [MqttTopicPublishingMode::NoAck { retry_policy: arbitrary.emitter_retry_policy() }, MqttTopicPublishingMode::Ack { window: arbitrary.ack_window(), ack_timeout: arbitrary.duration(), retry_policy: arbitrary.emitter_retry_policy() }];
-    nats_subject_publication(arbitrary) -> NatsSubjectPublishingMode = [NatsSubjectPublishingMode::NoAck { retry_policy: arbitrary.emitter_retry_policy() }];
-    nats_stream_publication(arbitrary) -> NatsStreamPublishingMode = [NatsStreamPublishingMode::Ack { window: arbitrary.ack_window(), ack_timeout: arbitrary.duration(), retry_policy: arbitrary.emitter_retry_policy() }];
-    zeromq_push_publication(arbitrary) -> ZeroMqPushPublishingMode = [ZeroMqPushPublishingMode::NoAck { retry_policy: arbitrary.emitter_retry_policy() }];
-    sqs_queue_publication(arbitrary) -> SqsQueuePublishingMode = [SqsQueuePublishingMode::Ack { retry_policy: arbitrary.emitter_retry_policy() }];
-    sentry_event_publication(arbitrary) -> SentryEventPublishingMode = [SentryEventPublishingMode::Ack { retry_policy: arbitrary.emitter_retry_policy() }];
-    syslog_collector_publication(arbitrary) -> SyslogCollectorPublishingMode = [SyslogCollectorPublishingMode::NoAck { retry_policy: arbitrary.emitter_retry_policy() }];
-    otel_logs_publication(arbitrary) -> OtelLogsPublishingMode = [OtelLogsPublishingMode::Ack { retry_policy: arbitrary.emitter_retry_policy() }];
-    otel_traces_publication(arbitrary) -> OtelTracesPublishingMode = [OtelTracesPublishingMode::Ack { retry_policy: arbitrary.emitter_retry_policy() }];
-    otel_metrics_publication(arbitrary) -> OtelMetricsPublishingMode = [OtelMetricsPublishingMode::Ack { retry_policy: arbitrary.emitter_retry_policy() }];
-    clickhouse_table_publication(arbitrary) -> ClickHouseTablePublishingMode = [ClickHouseTablePublishingMode::Ack { retry_policy: arbitrary.emitter_retry_policy() }];
-    postgres_table_publication(arbitrary) -> PostgresTablePublishingMode = [PostgresTablePublishingMode::Ack { retry_policy: arbitrary.emitter_retry_policy() }];
-    mysql_table_publication(arbitrary) -> MySqlTablePublishingMode = [MySqlTablePublishingMode::Ack { retry_policy: arbitrary.emitter_retry_policy() }];
-    mongodb_collection_publication(arbitrary) -> MongoDbCollectionPublishingMode = [MongoDbCollectionPublishingMode::Ack { retry_policy: arbitrary.emitter_retry_policy() }];
-    iceberg_table_publication(arbitrary) -> IcebergTablePublishingMode = [IcebergTablePublishingMode::Ack { retry_policy: arbitrary.emitter_retry_policy() }];
+    client_consumer_publication(arbitrary) -> ClientConsumerPublishingMode for ClientConsumerEmitter = [ClientConsumerPublishingMode::Ack { window: arbitrary.ack_window(), ack_timeout: arbitrary.duration(), retry_policy: arbitrary.emitter_retry_policy() }];
+    http_request_publication(arbitrary) -> HttpRequestPublishingMode for HttpRequestEmitter = [HttpRequestPublishingMode::Ack { retry_policy: arbitrary.emitter_retry_policy() }];
+    kafka_topic_publication(arbitrary) -> KafkaTopicPublishingMode for KafkaTopicEmitter = [KafkaTopicPublishingMode::NoAck { retry_policy: arbitrary.emitter_retry_policy() }, KafkaTopicPublishingMode::Ack { window: arbitrary.ack_window(), ack_timeout: arbitrary.duration(), retry_policy: arbitrary.emitter_retry_policy() }];
+    pulsar_topic_publication(arbitrary) -> PulsarTopicPublishingMode for PulsarTopicEmitter = [PulsarTopicPublishingMode::NoAck { retry_policy: arbitrary.emitter_retry_policy() }, PulsarTopicPublishingMode::Ack { window: arbitrary.ack_window(), ack_timeout: arbitrary.duration(), retry_policy: arbitrary.emitter_retry_policy() }];
+    rabbitmq_queue_publication(arbitrary) -> RabbitMqQueuePublishingMode for RabbitMqQueueEmitter = [RabbitMqQueuePublishingMode::NoAck { retry_policy: arbitrary.emitter_retry_policy() }, RabbitMqQueuePublishingMode::Ack { window: arbitrary.ack_window(), ack_timeout: arbitrary.duration(), retry_policy: arbitrary.emitter_retry_policy() }];
+    rabbitmq_exchange_publication(arbitrary) -> RabbitMqExchangePublishingMode for RabbitMqExchangeEmitter = [RabbitMqExchangePublishingMode::NoAck { retry_policy: arbitrary.emitter_retry_policy() }, RabbitMqExchangePublishingMode::Ack { window: arbitrary.ack_window(), ack_timeout: arbitrary.duration(), retry_policy: arbitrary.emitter_retry_policy() }];
+    redis_pubsub_publication(arbitrary) -> RedisPubSubPublishingMode for RedisPubSubEmitter = [RedisPubSubPublishingMode::NoAck { retry_policy: arbitrary.emitter_retry_policy() }];
+    mqtt_topic_publication(arbitrary) -> MqttTopicPublishingMode for MqttTopicEmitter = [MqttTopicPublishingMode::NoAck { retry_policy: arbitrary.emitter_retry_policy() }, MqttTopicPublishingMode::Ack { window: arbitrary.ack_window(), ack_timeout: arbitrary.duration(), retry_policy: arbitrary.emitter_retry_policy() }];
+    nats_subject_publication(arbitrary) -> NatsSubjectPublishingMode for NatsSubjectEmitter = [NatsSubjectPublishingMode::NoAck { retry_policy: arbitrary.emitter_retry_policy() }];
+    nats_stream_publication(arbitrary) -> NatsStreamPublishingMode for NatsStreamEmitter = [NatsStreamPublishingMode::Ack { window: arbitrary.ack_window(), ack_timeout: arbitrary.duration(), retry_policy: arbitrary.emitter_retry_policy() }];
+    zeromq_push_publication(arbitrary) -> ZeroMqPushPublishingMode for ZeroMqPushEmitter = [ZeroMqPushPublishingMode::NoAck { retry_policy: arbitrary.emitter_retry_policy() }];
+    sqs_queue_publication(arbitrary) -> SqsQueuePublishingMode for SqsQueueEmitter = [SqsQueuePublishingMode::Ack { retry_policy: arbitrary.emitter_retry_policy() }];
+    sentry_event_publication(arbitrary) -> SentryEventPublishingMode for SentryEventEmitter = [SentryEventPublishingMode::Ack { retry_policy: arbitrary.emitter_retry_policy() }];
+    syslog_collector_publication(arbitrary) -> SyslogCollectorPublishingMode for SyslogCollectorEmitter = [SyslogCollectorPublishingMode::NoAck { retry_policy: arbitrary.emitter_retry_policy() }];
+    otel_logs_publication(arbitrary) -> OtelLogsPublishingMode for OtelLogsEmitter = [OtelLogsPublishingMode::Ack { retry_policy: arbitrary.emitter_retry_policy() }];
+    otel_traces_publication(arbitrary) -> OtelTracesPublishingMode for OtelTracesEmitter = [OtelTracesPublishingMode::Ack { retry_policy: arbitrary.emitter_retry_policy() }];
+    otel_metrics_publication(arbitrary) -> OtelMetricsPublishingMode for OtelMetricsEmitter = [OtelMetricsPublishingMode::Ack { retry_policy: arbitrary.emitter_retry_policy() }];
+    clickhouse_table_publication(arbitrary) -> ClickHouseTablePublishingMode for ClickHouseTableEmitter = [ClickHouseTablePublishingMode::Ack { retry_policy: arbitrary.emitter_retry_policy() }];
+    postgres_table_publication(arbitrary) -> PostgresTablePublishingMode for PostgresTableEmitter = [PostgresTablePublishingMode::Ack { retry_policy: arbitrary.emitter_retry_policy() }];
+    mysql_table_publication(arbitrary) -> MySqlTablePublishingMode for MySqlTableEmitter = [MySqlTablePublishingMode::Ack { retry_policy: arbitrary.emitter_retry_policy() }];
+    mongodb_collection_publication(arbitrary) -> MongoDbCollectionPublishingMode for MongoDbCollectionEmitter = [MongoDbCollectionPublishingMode::Ack { retry_policy: arbitrary.emitter_retry_policy() }];
+    iceberg_table_publication(arbitrary) -> IcebergTablePublishingMode for IcebergTableEmitter = [IcebergTablePublishingMode::Ack { retry_policy: arbitrary.emitter_retry_policy() }];
 }

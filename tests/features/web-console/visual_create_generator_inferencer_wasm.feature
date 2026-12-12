@@ -10,7 +10,7 @@ Feature: Web console visual generator, inferencer and WASM processor creation
       CREATE SCHEMA visual_generator_event (tenant STRING, amount I64);
       CREATE SCHEMA visual_generator_total (tenant STRING, total I64);
       CREATE SCHEMA visual_generator_key (tenant STRING);
-      CREATE PARAMETRIZER visual_generator_tenant SCHEMA visual_generator_key TTL 5m;
+      CREATE PARAMETRIZER visual_generator_tenant SCHEMA visual_generator_key TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE JAQ JSON CODEC visual_generator_codec TO SCHEMA visual_generator_event
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
       CREATE RELAY visual_generator_state SCHEMA visual_generator_event PARAMETRIZED BY visual_generator_tenant
@@ -24,8 +24,7 @@ Feature: Web console visual generator, inferencer and WASM processor creation
       CREATE HTTP ENDPOINT INGESTOR visual_generator_ingestor FROM visual_generator_endpoint MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING visual_generator_codec TIMESTAMP NOW
         TO visual_generator_state INHERIT ALL PARAMETRIZED BY visual_generator_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       """
     And the web console is opened on the leader node
     Then selector ".domain-menu [data-domain='{{domain}}'].active" exists
@@ -40,7 +39,7 @@ Feature: Web console visual generator, inferencer and WASM processor creation
     And selector ".create-processor-parametrizer .create-choice-search" is filled with "visual_generator_tenant"
     Then selector ".create-processor-parametrizer [data-value='visual_generator_tenant']" exists
     When selector ".create-processor-parametrizer [data-value='visual_generator_tenant']" is clicked
-    # Only a materialized relay on exactly the generator's branch can feed it.
+    # Only a materialized relay under exactly the generator's parametrization can feed it.
     And selector ".create-generator-relay .create-choice-search" is filled with "visual_generator_"
     Then selector ".create-generator-relay [data-value='visual_generator_state']" exists
     And selector ".create-generator-relay [data-value='visual_generator_plain']" does not exist
@@ -123,7 +122,7 @@ Feature: Web console visual generator, inferencer and WASM processor creation
       CREATE SCHEMA visual_infer_feature (tenant STRING, vector <vector_type>);
       CREATE SCHEMA visual_infer_score (tenant STRING, score <score_type>);
       CREATE SCHEMA visual_infer_key (tenant STRING);
-      CREATE PARAMETRIZER visual_infer_tenant SCHEMA visual_infer_key TTL 5m;
+      CREATE PARAMETRIZER visual_infer_tenant SCHEMA visual_infer_key TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE WIRE JSON SCHEMA visual_infer_wire MODE STRICT (tenant string, vector array);
       CREATE WIRE JSON CODEC visual_infer_codec FROM WIRE SCHEMA visual_infer_wire TO SCHEMA visual_infer_feature;
       CREATE RELAY visual_infer_features SCHEMA visual_infer_feature PARAMETRIZED BY visual_infer_tenant;
@@ -133,8 +132,7 @@ Feature: Web console visual generator, inferencer and WASM processor creation
       CREATE HTTP ENDPOINT INGESTOR visual_infer_ingestor FROM visual_infer_endpoint MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING visual_infer_codec
         TO visual_infer_features INHERIT ALL PARAMETRIZED BY visual_infer_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       """
     And the web console is opened on the leader node
     Then selector ".domain-menu [data-domain='{{domain}}'].active" exists
@@ -253,7 +251,7 @@ Feature: Web console visual generator, inferencer and WASM processor creation
       CREATE SCHEMA visual_wasm_event (value I32, tenant STRING);
       CREATE SCHEMA visual_wasm_tagged (value I32, tenant STRING, bucket STRING);
       CREATE SCHEMA visual_wasm_key (tenant STRING);
-      CREATE PARAMETRIZER visual_wasm_tenant SCHEMA visual_wasm_key TTL 5m;
+      CREATE PARAMETRIZER visual_wasm_tenant SCHEMA visual_wasm_key TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE WIRE JSON SCHEMA visual_wasm_wire MODE STRICT (value integer, tenant string);
       CREATE WIRE JSON CODEC visual_wasm_codec FROM WIRE SCHEMA visual_wasm_wire TO SCHEMA visual_wasm_event;
       CREATE RELAY visual_wasm_events SCHEMA visual_wasm_event PARAMETRIZED BY visual_wasm_tenant;
@@ -263,8 +261,7 @@ Feature: Web console visual generator, inferencer and WASM processor creation
       CREATE HTTP ENDPOINT INGESTOR visual_wasm_ingestor FROM visual_wasm_endpoint MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING visual_wasm_codec
         TO visual_wasm_events INHERIT ALL PARAMETRIZED BY visual_wasm_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       """
     And the web console is opened on the leader node
     Then selector ".domain-menu [data-domain='{{domain}}'].active" exists
@@ -293,8 +290,7 @@ Feature: Web console visual generator, inferencer and WASM processor creation
     And selector ".create-wasm-rejected-state-consequence" contains "keeps the snapshot"
     When selector ".create-wasm-rejected-state [data-policy='reset']" is clicked
     Then selector ".create-wasm-rejected-state-consequence" contains "initial state"
-    When selector ".create-wasm-global-error [data-error='log']" is clicked
-    And selector ".create-processor-route-relay .create-choice-search" is filled with "visual_wasm_tagged_events"
+    When selector ".create-processor-route-relay .create-choice-search" is filled with "visual_wasm_tagged_events"
     Then selector ".create-processor-route-relay [data-value='visual_wasm_tagged_events']" exists
     # The guest owns when a route emits, so a WASM route declares no flush and inherits nothing.
     And selector ".create-processor-flush" does not exist
@@ -319,7 +315,7 @@ Feature: Web console visual generator, inferencer and WASM processor creation
     Then selector ".create-wasm-guest-fields [data-value='bucket']" exists
     When selector ".create-wasm-guest-fields [data-value='bucket']" is clicked
     Then selector ".create-preview" contains "USING RESOURCE visual_wasm_bundle VERSION LATEST FILE 'processors/filter_even.wasm' MAX FUEL 1000000000 MAX MEMORY 64MiB MAX TABLE ELEMENTS 4096 PARAMETRIZED BY visual_wasm_tenant"
-    And selector ".create-preview" contains "SET value = value, tenant = tenant, bucket = bucket ON REJECTED STATE RESET ON GLOBAL ERROR LOG"
+    And selector ".create-preview" contains "SET value = value, tenant = tenant, bucket = bucket ON REJECTED STATE RESET"
     When selector ".create-submit" is clicked
     Then selector ".create-status" contains "Completed"
     When selector ".create-close" is clicked
@@ -369,7 +365,7 @@ Feature: Web console visual generator, inferencer and WASM processor creation
       | 3            |
 
   @visual_generator_validation
-  Scenario: A generator draft requires its branch, materialized relay, cadence and SET routes, and keeps itself through a refused input scope
+  Scenario: A generator draft requires its parametrization, materialized relay, cadence and SET routes, and keeps itself through a refused input scope
     Given a 1 node nervix cluster is started
     And the active domain is "{{domain}}"
     When these Plexus commands are executed on the leader node
@@ -438,7 +434,7 @@ Feature: Web console visual generator, inferencer and WASM processor creation
       """
 
   @visual_generator_transaction
-  Scenario: A generator offers the materialized relays staged in its transaction on exactly its branch and is queued with them
+  Scenario: A generator offers the materialized relays staged in its transaction on exactly its parametrization and is queued with them
     Given a 1 node nervix cluster is started
     And the active domain is "{{domain}}"
     When these Plexus commands are executed on the leader node
@@ -447,7 +443,7 @@ Feature: Web console visual generator, inferencer and WASM processor creation
       CREATE SCHEMA visual_tx_event (tenant STRING, amount I64);
       CREATE SCHEMA visual_tx_total (total I64);
       CREATE SCHEMA visual_tx_key (tenant STRING);
-      CREATE PARAMETRIZER visual_tx_tenant SCHEMA visual_tx_key TTL 5m;
+      CREATE PARAMETRIZER visual_tx_tenant SCHEMA visual_tx_key TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY visual_tx_plain SCHEMA visual_tx_event UNPARAMETRIZED;
       CREATE RELAY visual_tx_parametrized_state SCHEMA visual_tx_event PARAMETRIZED BY visual_tx_tenant
         WITH MATERIALIZED STATE LAST BY TIMESTAMP;
@@ -467,7 +463,7 @@ Feature: Web console visual generator, inferencer and WASM processor creation
     And selector ".create-menu [data-create-kind='generator']" is clicked
     And selector ".create-name" is filled with "visual_tx_generator"
     And selector ".create-processor-parametrization [data-parametrization='unparametrized']" is clicked
-    # Only relays with materialized state on exactly the generator's branch are offered, the staged one included.
+    # Only relays with materialized state under exactly the generator's parametrization are offered, the staged one included.
     And selector ".create-generator-relay .create-choice-search" is filled with "visual_tx_plain"
     Then selector ".create-generator-relay [data-value='visual_tx_plain']" does not exist
     When selector ".create-generator-relay .create-choice-search" is filled with "visual_tx_parametrized_state"
@@ -610,7 +606,7 @@ Feature: Web console visual generator, inferencer and WASM processor creation
       """
 
   @visual_wasm_validation
-  Scenario: A WASM processor draft requires positive limits and its global error policy, and keeps itself through refused scopes and a missing guest
+  Scenario: A WASM processor draft requires positive limits, writes arms of its own before its routes, and keeps itself through refused scopes and a missing guest
     Given a 1 node nervix cluster is started
     And the active domain is "{{domain}}"
     And node "node-1" has WASM processor fixture resource directory "visual_wasm_check"
@@ -661,9 +657,11 @@ Feature: Web console visual generator, inferencer and WASM processor creation
     Then selector ".create-wasm-guest-fields [data-value='value']" exists
     When selector ".create-wasm-guest-fields [data-value='value']" is clicked
     Then selector ".create-processor-assignment-expression" has value "value"
-    When selector ".create-submit" is clicked
-    Then selector ".create-validation" contains "ON GLOBAL ERROR"
-    When selector ".create-wasm-global-error [data-error='ignore']" is clicked
+    When selector ".create-error-arms-list [data-arms-list='node']" is clicked
+    Then selector ".create-error-arms-scope" contains "before the routes"
+    When selector ".create-error-arm-add" is clicked
+    And selector ".create-error-arm-class" is set to option "LIMIT"
+    And selector ".create-error-action-add-drop" is clicked
     And selector ".create-submit" is clicked
     # The guest module is compiled when the processor is created; the refusal keeps the draft.
     Then selector ".create-status" contains "Failed"
@@ -679,7 +677,8 @@ Feature: Web console visual generator, inferencer and WASM processor creation
     And selector ".create-processor-file" has value "processors/filter_even.wasm"
     When selector ".create-processor-assignment-expression" is filled with "value"
     Then selector ".create-preview" contains "MAX FUEL 500000000 MAX MEMORY 32MiB MAX TABLE ELEMENTS 4096 UNPARAMETRIZED"
-    And selector ".create-preview" contains "ON REJECTED STATE PRESERVE ON GLOBAL ERROR IGNORE"
+    And selector ".create-preview" contains "UNPARAMETRIZED ON LIMIT ERROR DROP TO visual_check_filtered"
+    And selector ".create-preview" contains "ON REJECTED STATE PRESERVE"
     When selector ".create-submit" is clicked
     Then selector ".create-status" contains "Completed"
     When selector ".create-close" is clicked
@@ -697,7 +696,7 @@ Feature: Web console visual generator, inferencer and WASM processor creation
       """
     And the last command output contains
       """
-      ON GLOBAL ERROR IGNORE
+      ON LIMIT ERROR DROP
       """
 
   @visual_inferencer_stale_scope

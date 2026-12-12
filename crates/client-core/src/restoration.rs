@@ -149,9 +149,14 @@ impl RestorationDelay {
     /// The wait before the next attempt. Each call doubles the wait after it, up to the limit.
     fn advance(&mut self) -> Duration {
         let current = self.next;
-        let doubled = current
-            .checked_mul(2)
-            .assured("a validated wait of at most one day doubles within Duration's range");
+        let doubled = nervix_primitives::expect_lint!(
+            nervix::hidden_tunable,
+            "the restoration's wait keeps doubling until its repair task decides how it grows \
+             https://app.clickup.com/t/86bd8j4cq",
+            current.checked_mul(2)
+        );
+        let doubled =
+            doubled.assured("a validated wait of at most one day doubles within Duration's range");
         self.next = doubled.min(self.limit);
         current
     }

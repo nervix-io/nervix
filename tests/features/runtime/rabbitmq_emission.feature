@@ -21,7 +21,7 @@ Feature: RabbitMQ emission
         FROM WIRE SCHEMA notification_wire
         TO SCHEMA notification;
         CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
-        CREATE IF NOT EXISTS PARAMETRIZER by_mqtt_notifications SCHEMA user_id_branch TTL 5m;
+        CREATE IF NOT EXISTS PARAMETRIZER by_mqtt_notifications SCHEMA user_id_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
         CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_mqtt_notifications;
         CREATE MQTT CLIENT mqtt_ingress
         CONFIG {
@@ -35,16 +35,14 @@ Feature: RabbitMQ emission
         INHERIT ALL
         PARAMETRIZED BY by_mqtt_notifications
         SET user_id = message.user_id
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE RABBITMQ CLIENT rabbit_main
         CONFIG {
           'addr' = '{{rabbitmq_addr}}'
         };
         CREATE RABBITMQ QUEUE EMITTER rabbit_notifications FROM notifications TO rabbit_main QUEUE 'notifications_out_{{test_id}}' MODE ACK PARALLEL MAX 2 ACK TIMEOUT 5s RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING notification_codec
         INHERIT ALL
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         START;
       """
     And emitter "rabbit_notifications" enters stall mode
@@ -93,7 +91,7 @@ Feature: RabbitMQ emission
         FROM WIRE SCHEMA notification_wire
         TO SCHEMA notification;
       CREATE SCHEMA user_id_branch ( user_id I64 );
-      CREATE PARAMETRIZER by_kafka_notifications SCHEMA user_id_branch TTL 5m;
+      CREATE PARAMETRIZER by_kafka_notifications SCHEMA user_id_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_kafka_notifications;
       CREATE KAFKA CLIENT kafka_ingress CONFIG {
         'bootstrap.servers' = '{{kafka_addr}}'
@@ -108,8 +106,7 @@ Feature: RabbitMQ emission
           INHERIT ALL
           PARAMETRIZED BY by_kafka_notifications
           SET user_id = message.user_id
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE RABBITMQ CLIENT rabbitmq_sink CONFIG {
         'addr' = '{{rabbitmq_stallable_addr}}'
       };
@@ -121,8 +118,7 @@ Feature: RabbitMQ emission
           ENCODE USING notification_codec
         INHERIT ALL
         <batch>
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     Then Kafka consumer group "rabbitmq_boundary_group_{{test_id}}" eventually has 1 consumers
@@ -181,14 +177,13 @@ Feature: RabbitMQ emission
       CREATE HTTP ENDPOINT incoming ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR incoming FROM incoming MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE RABBITMQ CLIENT broker CONFIG { 'addr' = '{{envelope_broker_addr}}' };
       CREATE RABBITMQ QUEUE EMITTER outgoing FROM events
         TO broker QUEUE 'publisher_recovery_{{test_id}}'
         MODE ACK PARALLEL MAX 2 ACK TIMEOUT 5s RETRY POLICY BACKOFF 100ms MAX 1s
         ENCODE USING event_codec PERSISTENT INHERIT ALL
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     And http payload is posted to host "publisher-recovery-{{test_id}}.example.com" path "/events"
@@ -267,8 +262,7 @@ Feature: RabbitMQ emission
         TO returned_events
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE RABBITMQ CLIENT rabbit_main
       CONFIG {
         'addr' = '{{rabbitmq_addr}}'
@@ -279,8 +273,7 @@ Feature: RabbitMQ emission
         ENCODE USING returned_event_codec
         MANDATORY
         INHERIT ALL
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     When the server process eventually accepts http payload with host "returned-{{test_id}}.example.com" path "/events"
@@ -325,13 +318,13 @@ Feature: RabbitMQ emission
       CREATE HTTP ENDPOINT INGESTOR http_events
         FROM events_endpoint MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE RABBITMQ CLIENT broker CONFIG { 'addr' = '{{rabbitmq_addr}}' };
       CREATE RABBITMQ QUEUE EMITTER queued FROM events
         TO broker QUEUE 'unprovisioned_{{test_id}}'
-          MODE <mode> RETRY POLICY BACKOFF 100ms MAX 2s
+          MODE <mode> RETRY POLICY BACKOFF 100ms MAX 2s <lost_in_flight>
           ENCODE USING event_codec
-        INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        INHERIT ALL FLUSH IMMEDIATE;
       START;
       """
     And http payload is posted to host "unprovisioned-{{test_id}}.example.com" path "/events"
@@ -357,9 +350,9 @@ Feature: RabbitMQ emission
       """
 
     Examples:
-      | cluster_size | mode                           |
-      | 1            | NO ACK                         |
-      | 3            | ACK SEQUENTIAL ACK TIMEOUT 30s |
+      | cluster_size | mode                           | lost_in_flight           |
+      | 1            | NO ACK                         | ON LOST IN FLIGHT RESEND |
+      | 3            | ACK SEQUENTIAL ACK TIMEOUT 30s |                          |
 
   # The broker refuses a login by closing the connection, and a publish its user may not make by
   # closing the channel, both with ACCESS_REFUSED. It took no message either way, so the record is
@@ -389,13 +382,13 @@ Feature: RabbitMQ emission
       CREATE HTTP ENDPOINT INGESTOR http_events
         FROM events_endpoint MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE RABBITMQ CLIENT broker CONFIG { 'addr' = '{{rabbitmq_writer_addr}}' };
       CREATE RABBITMQ <entity> EMITTER guarded FROM events
         TO broker <destination>
-          MODE <mode> RETRY POLICY BACKOFF 100ms MAX 2s
+          MODE <mode> RETRY POLICY BACKOFF 100ms MAX 2s <lost_in_flight>
           ENCODE USING event_codec
-        INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        INHERIT ALL FLUSH IMMEDIATE;
       START;
       """
     And http payload is posted to host "guarded-{{test_id}}.example.com" path "/events"
@@ -421,13 +414,13 @@ Feature: RabbitMQ emission
       """
 
     Examples:
-      | cluster_size | entity   | destination                                               | mode                               | standing                 | refusal                                                                                                             |
-      | 1            | QUEUE    | QUEUE 'guarded_{{test_id}}'                               | ACK SEQUENTIAL ACK TIMEOUT 30s     | is unknown to the broker | the AMQP handshake with RABBITMQ host '127.0.0.1' failed: RABBITMQ answered 403: ACCESS_REFUSED - Login was refused |
-      | 3            | EXCHANGE | EXCHANGE 'guarded_{{test_id}}' ROUTING KEY input.category | NO ACK                             | is unknown to the broker | the AMQP handshake with RABBITMQ host '127.0.0.1' failed: RABBITMQ answered 403: ACCESS_REFUSED - Login was refused |
-      | 1            | QUEUE    | QUEUE 'guarded_{{test_id}}'                               | NO ACK                             | may access nothing       | RABBITMQ answered 403: ACCESS_REFUSED - write access to exchange 'amq.default' in vhost '/' refused                 |
-      | 3            | QUEUE    | QUEUE 'guarded_{{test_id}}'                               | ACK PARALLEL MAX 2 ACK TIMEOUT 30s | may access nothing       | RABBITMQ answered 403: ACCESS_REFUSED - write access to exchange 'amq.default' in vhost '/' refused                 |
-      | 1            | EXCHANGE | EXCHANGE 'guarded_{{test_id}}' ROUTING KEY input.category | ACK SEQUENTIAL ACK TIMEOUT 30s     | may access nothing       | RABBITMQ answered 403: ACCESS_REFUSED - write access to exchange 'guarded_{{test_id}}' in vhost '/' refused         |
-      | 3            | EXCHANGE | EXCHANGE 'guarded_{{test_id}}' ROUTING KEY input.category | NO ACK                             | may access nothing       | RABBITMQ answered 403: ACCESS_REFUSED - write access to exchange 'guarded_{{test_id}}' in vhost '/' refused         |
+      | cluster_size | entity   | destination                                               | mode                               | standing                 | refusal                                                                                                             | lost_in_flight                     |
+      | 1            | QUEUE    | QUEUE 'guarded_{{test_id}}'                               | ACK SEQUENTIAL ACK TIMEOUT 30s     | is unknown to the broker | the AMQP handshake with RABBITMQ host '127.0.0.1' failed: RABBITMQ answered 403: ACCESS_REFUSED - Login was refused |                                    |
+      | 3            | EXCHANGE | EXCHANGE 'guarded_{{test_id}}' ROUTING KEY input.category | NO ACK                             | is unknown to the broker | the AMQP handshake with RABBITMQ host '127.0.0.1' failed: RABBITMQ answered 403: ACCESS_REFUSED - Login was refused | ON LOST IN FLIGHT ASSUME DELIVERED |
+      | 1            | QUEUE    | QUEUE 'guarded_{{test_id}}'                               | NO ACK                             | may access nothing       | RABBITMQ answered 403: ACCESS_REFUSED - write access to exchange 'amq.default' in vhost '/' refused                 | ON LOST IN FLIGHT ASSUME DELIVERED |
+      | 3            | QUEUE    | QUEUE 'guarded_{{test_id}}'                               | ACK PARALLEL MAX 2 ACK TIMEOUT 30s | may access nothing       | RABBITMQ answered 403: ACCESS_REFUSED - write access to exchange 'amq.default' in vhost '/' refused                 |                                    |
+      | 1            | EXCHANGE | EXCHANGE 'guarded_{{test_id}}' ROUTING KEY input.category | ACK SEQUENTIAL ACK TIMEOUT 30s     | may access nothing       | RABBITMQ answered 403: ACCESS_REFUSED - write access to exchange 'guarded_{{test_id}}' in vhost '/' refused         |                                    |
+      | 3            | EXCHANGE | EXCHANGE 'guarded_{{test_id}}' ROUTING KEY input.category | NO ACK                             | may access nothing       | RABBITMQ answered 403: ACCESS_REFUSED - write access to exchange 'guarded_{{test_id}}' in vhost '/' refused         | ON LOST IN FLIGHT ASSUME DELIVERED |
 
   # Every attempt ends in an answer of the broker, so its reply code is what the emitter knows of the
   # failure once it gives the record up, whether a login or the queue's lookup was answered.
@@ -457,7 +450,7 @@ Feature: RabbitMQ emission
       CREATE HTTP ENDPOINT INGESTOR http_events
         FROM events_endpoint MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE RABBITMQ CLIENT broker CONFIG { 'addr' = '{{rabbitmq_writer_addr}}' };
       CREATE RABBITMQ QUEUE EMITTER abandoned FROM events
         TO broker QUEUE 'abandoned_{{test_id}}'
@@ -469,8 +462,7 @@ Feature: RabbitMQ emission
           SET seq = input.seq,
               error_code = error.class,
               operation = error.operation,
-              external_code = error.external_code
-        ON GENERAL ERROR LOG;
+              external_code = error.external_code;
       CREATE SUBSCRIPTION failed_events_subscription TO failed_events;
       START;
       """

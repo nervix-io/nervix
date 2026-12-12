@@ -27,6 +27,7 @@ fn every_declared_ingestor_completes_its_filter_functions_and_metadata() {
         let mut ingestor = arbitrary.create_ingestor_from(kind);
         ingestor.filter_where = None;
         ingestor.timestamp_source = None;
+        ingestor.error_arms = nervix_models::ErrorArms::NONE;
         let statement = Statement::Create(nervix_models::CreateStatement::new(
             Box::new(nervix_models::Model::Ingestor(ingestor)),
             false,
@@ -145,14 +146,6 @@ fn connector_expression_positions_keep_their_declared_function_scope() {
         ),
         (
             "CREATE KAFKA TOPIC EMITTER e FROM incoming WHERE co",
-            BuiltinFunctionScope::Ordinary,
-        ),
-        (
-            "CREATE HTTP REQUEST EMITTER e FROM incoming TO client METHOD co",
-            BuiltinFunctionScope::Ordinary,
-        ),
-        (
-            "CREATE HTTP REQUEST EMITTER e FROM incoming TO client METHOD 'POST' PATH co",
             BuiltinFunctionScope::Ordinary,
         ),
         (

@@ -224,9 +224,12 @@ impl PacedIngestorLoopServices for ChannelHost {
         &mut self,
         poll: IngestorPoll,
         _intake_batch: NonZeroUsize,
-    ) -> IngestorIntakeResult<bool> {
-        let mut messages = Vec::with_capacity(poll.messages.len());
-        for message in &poll.messages {
+    ) -> IngestorIntakeResult<PollIntake> {
+        let nervix_connector::IngestorPollAnswer::Messages(polled) = &poll.answer else {
+            panic!("the checks drive polls of messages read whole");
+        };
+        let mut messages = Vec::with_capacity(polled.len());
+        for message in polled {
             nervix_primitives::task::consume_budget().await;
             messages.push(IngestorIntakeMessage {
                 payload: &message.payload,
@@ -237,10 +240,16 @@ impl PacedIngestorLoopServices for ChannelHost {
             });
         }
         if messages.is_empty() {
-            return Ok(false);
+            return Ok(PollIntake {
+                entered: false,
+                arriving: None,
+            });
         }
         self.intake_unacknowledged(messages, None).await?;
-        Ok(true)
+        Ok(PollIntake {
+            entered: true,
+            arriving: None,
+        })
     }
 
     fn should_skip_poll(&self) -> bool {
@@ -1092,9 +1101,10 @@ impl IngestorLoopServices for RefusingGraphHost {
                 dispatched.push(roots.dispatched());
                 continue;
             }
-            // The root is created and resolved in one step, so the batch is recorded resolved once
-            // its root exists: a drain that reads the batch resolved reads that root afterwards.
-            roots.consumed();
+            // A refused payload's root resolves once the ingestor's own arms are done with it, here
+            // at once, so the batch is recorded resolved once its root exists: a drain that reads
+            // the batch resolved reads that root afterwards.
+            roots.dispatched().ack_success();
             if self.unresolved.fetch_sub(1, Ordering::SeqCst) == 1 {
                 self.progress
                     .resolved_batches

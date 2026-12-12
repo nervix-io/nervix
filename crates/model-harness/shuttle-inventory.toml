@@ -34,19 +34,11 @@ checks = [
   "cpu_semaphore::shuttle_checks::shuttle_a_withdrawn_carrying_job_racing_its_permit_runs_or_hands_its_state_back",
   "cpu_semaphore::shuttle_checks::shuttle_a_withdrawn_waiting_job_gives_its_place_and_charge_to_the_job_after_it",
   "cpu_semaphore::shuttle_checks::shuttle_an_owner_sees_its_job_begin_and_end_waiting_for_a_permit",
-  "cpu_semaphore::shuttle_checks::shuttle_every_held_permit_of_one_semaphore_leaves_the_other_running",
-  "tests::shuttle_checks::shuttle_a_dropped_waiting_job_gives_its_turn_to_the_job_after_it",
-  "tests::shuttle_checks::shuttle_a_dropped_waiting_job_releases_its_reservation_and_exact_entry",
+  "cpu_semaphore::shuttle_checks::shuttle_every_held_permit_of_one_semaphore_leaves_the_others_running",
   "tests::shuttle_checks::shuttle_a_growing_job_that_ran_short_waits_for_its_charge_holding_nothing",
-  "tests::shuttle_checks::shuttle_a_job_that_finds_every_worker_busy_waits_until_one_frees",
-  "tests::shuttle_checks::shuttle_a_waiting_job_takes_the_freed_worker_ahead_of_a_later_job",
-  "tests::shuttle_checks::shuttle_a_withdrawn_carrying_job_racing_its_worker_runs_or_hands_its_state_back",
-  "tests::shuttle_checks::shuttle_an_owner_sees_its_job_begin_and_end_waiting_for_a_worker",
   "tests::shuttle_checks::shuttle_connector_admission_is_fifo_and_withdraws_a_cancelled_waiter",
   "tests::shuttle_checks::shuttle_consensus_storage_preserves_admission_order_and_returns_every_permit",
-  "tests::shuttle_checks::shuttle_occupied_bulk_execution_leaves_control_execution_untouched",
-  "tests::shuttle_checks::shuttle_occupied_connector_leaves_filesystem_and_consensus_execution_untouched",
-  "tests::shuttle_checks::shuttle_running_job_observes_cancellation_and_keeps_its_charge_until_exit",
+  "tests::shuttle_checks::shuttle_occupied_connector_leaves_ordinary_blocking_and_consensus_execution_untouched",
   "tests::shuttle_checks::shuttle_saturated_class_keeps_live_reservations_within_each_class_capacity",
   "tests::shuttle_checks::shuttle_submission_racing_worker_exit_never_strands_an_admitted_job",
 ]
@@ -59,6 +51,7 @@ checks = [
   "connection::relay_owner::tests::shuttle_peer_retirement_racing_runtime_admission_releases_the_exact_intake",
   "connection::relay_owner::tests::shuttle_a_wait_for_a_runs_end_is_never_missed_when_its_next_run_binds",
   "connection::relay_owner::tests::shuttle_a_wait_for_a_runs_end_is_never_missed_when_membership_retires_its_peer",
+  "connection::relay_owner::tests::shuttle_a_requested_relay_rebind_waits_for_the_peer_to_return",
   "connection::relay_owner::tests::shuttle_a_claimed_body_racing_cancellation_keeps_one_reconcilable_verdict",
   "connection::relay_owner::tests::shuttle_another_peer_progresses_while_one_peer_holds_its_protocol_guard",
   "connection::relay_owner::tests::shuttle_the_next_grant_racing_the_outcome_return_before_it_takes_the_next_position",
@@ -69,8 +62,8 @@ checks = [
   "request::shuttle_checks::a_membership_change_between_a_callers_check_and_its_wait_is_never_lost",
   "request::shuttle_checks::a_return_between_a_callers_check_and_its_wait_is_never_lost",
   "request::shuttle_checks::racing_registrations_lose_no_handler_and_publish_each_name_once",
-  "wire::admission_tests::shuttle_a_received_body_waiting_for_a_place_ends_with_its_exchange_or_takes_the_freed_place",
-  "wire::admission_tests::shuttle_an_answer_waiting_for_a_place_ends_with_its_exchange_or_takes_the_freed_place",
+  "wire::admission_tests::shuttle_a_received_body_waiting_for_a_permit_ends_with_its_exchange_or_takes_the_freed_permit",
+  "wire::admission_tests::shuttle_an_answer_waiting_for_a_permit_ends_with_its_exchange_or_takes_the_freed_permit",
   "wire::admission_tests::shuttle_bulk_receive_admission_releases_held_input_and_cancelled_jobs",
 ]
 name = "nervix-interconnect"
@@ -103,6 +96,8 @@ name = "nervix-client-core"
 
 [[package]]
 checks = [
+  "client_places::shuttle_tests::shuttle_a_canceled_client_wait_leaves_the_place_for_the_next_request",
+  "client_places::shuttle_tests::shuttle_client_places_grant_in_arrival_order",
   "confirmation_window::shuttle_tests::shuttle_a_failed_oldest_answer_settles_the_younger_answers_given_before_it",
   "confirmation_window::shuttle_tests::shuttle_a_failure_settles_every_answer_its_broker_gave_before_it",
   "confirmation_window::shuttle_tests::shuttle_a_give_up_settles_every_answer_its_driver_gives",
@@ -120,6 +115,7 @@ checks = [
   "topic::delivery::shuttle_tests::shuttle_a_finish_waits_for_the_last_report_and_no_longer",
   "topic::delivery::shuttle_tests::shuttle_a_publish_that_reads_a_report_finds_its_record_no_longer_retained",
   "topic::delivery::shuttle_tests::shuttle_the_count_holds_every_record_until_its_report_is_served",
+  "topic::ingestor::control::shuttle_tests::shuttle_a_cancelled_read_leaves_its_rebalance_ordered_before_the_next_read",
   "topic::ingestor::rejection::shuttle_tests::shuttle_a_commit_past_the_rejected_record_lets_the_group_resume_from_the_committed_offset",
   "topic::ingestor::rejection::shuttle_tests::shuttle_a_rejected_record_is_read_again_whenever_its_group_takes_the_partition_away",
 ]
@@ -197,9 +193,11 @@ checks = [
   "cluster::subscription_interest_shuttle_tests::shuttle_a_withdrawal_racing_a_relay_owners_wait_is_never_missed",
   "runtime::backup_capture_fence::shuttle_tests::shuttle_backup_cut_includes_pre_cut_branch_publication",
   "runtime::backup_state::branch_state_shuttle_tests::shuttle_a_forced_deduplicator_publication_holds_every_key_acknowledged_before_the_cut",
+  "runtime::backup_state::branch_state_shuttle_tests::shuttle_a_forced_window_publication_holds_every_row_confirmed_before_the_cut",
   "runtime::backup_state::branch_state_shuttle_tests::shuttle_a_forced_window_publication_holds_every_step_acknowledged_before_the_cut",
   "runtime::inferencer::stateful::tests::shuttle_a_forced_inferencer_publication_holds_every_row_acknowledged_before_the_cut",
   "runtime::inferencer::stateful::tests::shuttle_inferencer_publication_keeps_captured_tensors_stable_through_handoff_freeze",
+  "runtime::inferencer::stateful::tests::shuttle_initial_tensor_bytes_follow_competing_branches",
   "runtime::branch_lifecycle_state::shuttle_tests::shuttle_an_announced_branch_racing_the_replica_round_is_never_missed",
   "runtime::branch_lifecycle_state::shuttle_tests::shuttle_announcements_of_one_branch_keep_the_newest_pending",
   "runtime::client_emitter::shuttle_tests::shuttle_consumer_loss_and_ack_race_release_one_retained_delivery",
@@ -220,6 +218,7 @@ checks = [
   "runtime::domain_clock::shuttle_lifecycle_tests::shuttle_an_attach_waiting_for_the_first_installation_observes_its_domains",
   "runtime::domain_clock::shuttle_lifecycle_tests::shuttle_delivery_sends_state_before_ticks_without_regressing_progress",
   "runtime::ingestor_quiesce::readiness::shuttle_tests::shuttle_retirement_racing_ingestor_polling_is_final_and_instance_local",
+  "runtime::ingestor_quiesce::retention::held_shuttle_checks::shuttle_a_retained_payload_counts_once_at_every_moment_of_its_hand_over",
   "runtime::message_error_delivery::shuttle_tests::shuttle_a_record_racing_its_workers_retirement_is_published_once_and_handles_its_row",
   "runtime::relay_boundary::channels::shuttle_tests::shuttle_first_binding_has_one_winner_and_routing_retirement_cancels_every_slot",
   "runtime::relay_boundary::channels::shuttle_tests::shuttle_binding_racing_the_last_producer_keeps_a_live_channel",
@@ -231,7 +230,7 @@ checks = [
   "runtime::domain_execution::shuttle_tests::shuttle_a_reader_observes_one_complete_typed_routing_revision",
   "runtime::domain_execution::shuttle_tests::shuttle_a_routing_published_between_a_waiters_check_and_its_wait_is_never_missed",
   "runtime::emitter_record_writes::shuttle_tests::shuttle_a_cancelled_attempt_leaves_each_member_to_resolve_once",
-  "runtime::emitter_record_writes::shuttle_tests::shuttle_a_misconfigured_destination_retries_the_retained_payload_at_maximum_backoff",
+  "runtime::emitter_record_writes::shuttle_tests::shuttle_a_misconfigured_destination_retries_the_retained_payload_with_growing_backoff",
   "runtime::emitter_lifecycle::shuttle_tests::shuttle_cancelling_resume_retains_one_owner_until_finish_then_close",
   "runtime::emitter_task::flush_policy_shuttle_tests::shuttle_a_flush_policy_is_observed_after_an_active_send_and_during_an_idle_wait",
   "runtime::emitter_retry::shuttle_tests::shuttle_an_attempt_in_flight_when_the_limit_runs_out_never_fails_a_confirmed_row",
@@ -317,6 +316,7 @@ checks = [
   "runtime::partition_claims::shuttle_tests::shuttle_a_claimed_key_runs_its_input_once_in_arrival_order_after_its_state_installs",
   "runtime::partition_holdings::shuttle_tests::shuttle_a_successor_unit_owner_keeps_its_holdings_when_its_predecessor_withdraws",
   "runtime::processor_branch_task::tests::accepted_work_shuttle::shuttle_accepted_branch_wait_cancellation_races_worker_room_and_eviction",
+  "runtime::processor_state_inspection::shuttle_tests::shuttle_a_branch_answers_an_inspection_and_takes_a_stop_while_its_batch_waits_for_room",
   "runtime::processor_state_inspection::shuttle_tests::shuttle_a_branch_inspection_answers_whole_batches_in_arrival_order_or_is_refused_after_the_end",
   "runtime::processor_unit_steps::tests::shuttle_checks::shuttle_a_branch_handed_to_a_step_takes_no_input_while_its_sibling_does",
   "runtime::processor_unit_steps::tests::shuttle_checks::shuttle_a_steps_outcome_survives_every_dropped_wait_and_is_reported_once",
@@ -452,3 +452,9 @@ checks = [
   "shuttle_tests::shuttle_capture_racing_publication_keeps_one_complete_pair_and_the_retained_snapshot",
 ]
 name = "nervix-tls"
+
+[[package]]
+checks = [
+  "shuttle_tests::shuttle_a_use_racing_a_replacement_sees_one_whole_set_and_later_uses_see_the_removal",
+]
+name = "nervix-storage-keys"

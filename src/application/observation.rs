@@ -16,8 +16,11 @@
     )
 )]
 
+mod describe_stream;
+use describe_stream::{PendingPart, StreamedDescribe, SummaryPart, concurrent_parts};
 mod inferencer;
 mod inspection_pages;
+pub(in crate::application) use inspection_pages::rendered_inspection;
 mod materialized_state;
 mod processor_descriptions;
 mod processor_state;
@@ -48,17 +51,17 @@ use nervix_models::{
     DescribeCorrelator, DescribeDeduplicator, DescribeDomain, DescribeEmitter, DescribeEndpoint,
     DescribeIngestor, DescribeJunction, DescribeLookup, DescribePlacement, DescribeReingestor,
     DescribeRelay, DescribeReorderer, DescribeResource, DescribeUdf, DescribeWasmProcessor,
-    DescribeWindowProcessor, DomainName, DomainStatus, EmitterName, FieldName, IngestorName,
-    LookupName, LookupQuery, Model, ModelKind, ModelName, NodeRef, NodeSchedule, ParseAsType,
-    ResourceDescription, ResourceId, ResourceName, ResourceUsage, ResourceVersion,
-    ResourceVersionDescription, ResourceVersionEntries, SchemaName, UniquelyKindedModel, Unit,
-    UnitKind,
+    DescribeWindowProcessor, DomainName, DomainStatus, EmitterName, FieldName, HttpBodyReading,
+    HttpIngestor, IngestorEntity, IngestorInput, IngestorName, LookupName, LookupQuery, Model,
+    ModelKind, ModelName, NodeRef, NodeSchedule, ParseAsType, ResourceDescription, ResourceId,
+    ResourceName, ResourceUsage, ResourceVersion, ResourceVersionDescription,
+    ResourceVersionEntries, SchemaName, UniquelyKindedModel, Unit, UnitKind,
 };
 use nervix_vm::window::{WindowAggregateProgram, lower_window_assignments};
 use tracing::{debug, warn};
 
 use super::{
-    command_result::CommandResult,
+    command_result::{CommandRecordOutput, CommandResult},
     describe_output::{
         append_entity_label_lines, append_metrics_lines, dataflow_node_status_from_envelope,
         dataflow_node_status_to_envelope, format_correlator_describe_output,
@@ -192,6 +195,7 @@ impl SessionServiceImpl {
         &self,
         domain: &DomainName,
         describe: DescribeRelay,
+        output: &mut CommandRecordOutput<'_>,
     ) -> CommandResult {
         let target = match self
             .subscription_target_from_schedule(domain, &describe.relay)
@@ -214,7 +218,7 @@ impl SessionServiceImpl {
         };
 
         if describe.bindings.is_empty() {
-            return self.describe_unfiltered_relay(domain, target).await;
+            return self.describe_unfiltered_relay(domain, target, output).await;
         }
         let SubscriptionTarget {
             relay: ack_model,
@@ -337,6 +341,7 @@ impl SessionServiceImpl {
         &self,
         domain: &DomainName,
         target: SubscriptionTarget,
+        output: &mut CommandRecordOutput<'_>,
     ) -> CommandResult {
         let SubscriptionTarget {
             relay,
@@ -345,7 +350,7 @@ impl SessionServiceImpl {
         } = target;
         if relay.materialized_state.is_some() {
             return self
-                .describe_materialized_relay(domain, &relay, &parametrization)
+                .describe_materialized_relay(domain, &relay, &parametrization, output)
                 .await;
         }
         let scheduled = self
@@ -878,6 +883,10 @@ impl SessionServiceImpl {
             Err(message) => return command_error(format!("{message:#}")),
         };
 
+        let body = match self.http_body_reading(domain, &ingestor) {
+            Ok(body) => body,
+            Err(error) => return command_error(format!("{error:#}")),
+        };
         let mut outputs = Vec::with_capacity(ingestor_node.placement.units.len());
         let mut metric_lines = std::collections::BTreeSet::new();
         for unit in ingestor_node.placement.units.keys() {
@@ -894,6 +903,7 @@ impl SessionServiceImpl {
                 &ingestor_node,
                 *unit,
                 &summary,
+                body,
             ) {
                 Ok(output) => output,
                 Err(error) => return command_error(format!("{error:#}")),
@@ -905,6 +915,30 @@ impl SessionServiceImpl {
             outputs.join("\n\n"),
             metric_lines.into_iter().collect(),
         ))
+    }
+
+    /// How `ingestor`, when it polls an HTTP request, reads each answer through the codec it
+    /// decodes with, which says what its `MAX BODY SIZE` bounds. Every other ingestor, and one
+    /// whose codec the domain no longer holds, has none.
+    fn http_body_reading(
+        &self,
+        domain: &DomainName,
+        ingestor: &CreateIngestor,
+    ) -> error_stack::Result<Option<HttpBodyReading>, RegistryError> {
+        let IngestorInput::Transport(transport) = &ingestor.input else {
+            return Ok(None);
+        };
+        let IngestorEntity::Http(HttpIngestor::Request(request)) = &transport.source else {
+            return Ok(None);
+        };
+        let Some(codec) = self
+            .inner
+            .registry
+            .get::<CreateCodec>(domain, &transport.codec)?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(request.body_reading(&codec)))
     }
 
     pub(in crate::application) async fn dataflow_node_status_for_graph(
@@ -1392,118 +1426,6 @@ impl SessionServiceImpl {
         )
     }
 
-    pub(in crate::application) async fn describe_correlator(
-        &self,
-        domain: &DomainName,
-        describe: DescribeCorrelator,
-    ) -> CommandResult {
-        let DescribedModel {
-            config: correlator,
-            scheduled: scheduled_node,
-        } = match self
-            .described_model::<CreateCorrelator>(domain, &describe.name)
-            .await
-        {
-            Ok(Some(described)) => described,
-            Ok(None) => {
-                return command_error(format!(
-                    "correlator '{}' does not exist in domain '{}'",
-                    describe.name.as_str(),
-                    domain.as_str()
-                ));
-            }
-            Err(error) => {
-                return command_error(format!(
-                    "failed to read correlator '{}' in domain '{}': {error:?}",
-                    describe.name.as_str(),
-                    domain.as_str()
-                ));
-            }
-        };
-
-        let metrics = match self
-            .describe_metrics_for_scheduled_node(
-                domain,
-                ModelKind::Correlator,
-                &describe.name,
-                scheduled_node.as_ref(),
-            )
-            .await
-        {
-            Ok(metrics) => metrics,
-            Err(message) => return command_error(format!("{message:#}")),
-        };
-        // A running correlator reports the rows its units hold before its metrics.
-        let mut lines = match scheduled_node.as_ref() {
-            Some(node) => {
-                let processor = NodeRef::new(ModelKind::Correlator, describe.name.clone());
-                self.processor_state_lines(domain, processor, node).await
-            }
-            None => Vec::new(),
-        };
-        lines.extend(metrics);
-        command_described(
-            format_correlator_describe_output(&describe.name, &correlator, scheduled_node.as_ref()),
-            lines,
-        )
-    }
-
-    pub(in crate::application) async fn describe_reorderer(
-        &self,
-        domain: &DomainName,
-        describe: DescribeReorderer,
-    ) -> CommandResult {
-        let DescribedModel {
-            config: reorderer,
-            scheduled: scheduled_node,
-        } = match self
-            .described_model::<CreateReorderer>(domain, &describe.name)
-            .await
-        {
-            Ok(Some(described)) => described,
-            Ok(None) => {
-                return command_error(format!(
-                    "reorderer '{}' does not exist in domain '{}'",
-                    describe.name.as_str(),
-                    domain.as_str()
-                ));
-            }
-            Err(error) => {
-                return command_error(format!(
-                    "failed to read reorderer '{}' in domain '{}': {error:?}",
-                    describe.name.as_str(),
-                    domain.as_str()
-                ));
-            }
-        };
-
-        let metrics = match self
-            .describe_metrics_for_scheduled_node(
-                domain,
-                ModelKind::Reorderer,
-                &describe.name,
-                scheduled_node.as_ref(),
-            )
-            .await
-        {
-            Ok(metrics) => metrics,
-            Err(message) => return command_error(format!("{message:#}")),
-        };
-        // A running reorderer reports the rows its units hold before its metrics.
-        let mut lines = match scheduled_node.as_ref() {
-            Some(node) => {
-                let processor = NodeRef::new(ModelKind::Reorderer, describe.name.clone());
-                self.processor_state_lines(domain, processor, node).await
-            }
-            None => Vec::new(),
-        };
-        lines.extend(metrics);
-        command_described(
-            format_reorderer_describe_output(&describe.name, &reorderer, scheduled_node.as_ref()),
-            lines,
-        )
-    }
-
     pub(in crate::application) async fn describe_emitter(
         &self,
         domain: &DomainName,
@@ -1625,7 +1547,9 @@ impl SessionServiceImpl {
                         let epoch = placed
                             .node
                             .partition_parametrizer()
-                            .and_then(|branch| domain.schedule.partition_epochs.get(branch));
+                            .and_then(|parametrizer| {
+                                domain.schedule.partition_epochs.get(parametrizer)
+                            });
                         (
                             Some(placed.cloned()),
                             placed.node.has_inherited_partition_state(epoch),

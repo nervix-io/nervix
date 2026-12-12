@@ -212,7 +212,7 @@ fn corpus_frames() -> Vec<(&'static str, Bytes)> {
     let runtime_error_notice = ServerNotice {
         level: NoticeLevel::Error,
         kind: NoticeKind::Runtime,
-        message: "ingestor 'orders_in' general error in domain 'tenant': decode rejection"
+        message: "ingestor 'orders_in' message error in domain 'tenant': decode rejection"
             .to_string(),
         error: Some(nervix_models::ReportedError {
             class: nervix_models::MessageErrorClass::CODEC,
@@ -1588,9 +1588,12 @@ fn schema_lines(schema: &RowSchema, lines: &mut Vec<String>) {
     for field in &schema.fields {
         lines.push(field_line("FIELD", field));
     }
-    if let Some(branch) = &schema.branch {
-        lines.push(format!("PARAMETRIZER {}", branch.parametrizer().as_str()));
-        for field in branch.fields() {
+    if let Some(parametrization) = &schema.parametrization {
+        lines.push(format!(
+            "PARAMETRIZER {}",
+            parametrization.parametrizer().as_str()
+        ));
+        for field in parametrization.fields() {
             lines.push(field_line("KEY", field));
         }
     }
@@ -1886,8 +1889,8 @@ fn render_server(message: &ServerMessage, lines: &mut Vec<String>) {
             batch
                 .conform(&schema)
                 .assured("the corpus batch conforms to the corpus schema");
-            let key = match (batch.branch_key(), &schema.branch) {
-                (Some(key), Some(branch)) => cells(key, branch.fields()),
+            let key = match (batch.branch_key(), &schema.parametrization) {
+                (Some(key), Some(parametrization)) => cells(key, parametrization.fields()),
                 _ => String::new(),
             };
             for row in batch.rows() {
@@ -2222,6 +2225,22 @@ fn render_command(head: &str, outcome: &CommandOutcome, lines: &mut Vec<String>)
                     loss.since.unix_nanos(),
                     loss.term
                 ));
+            }
+            match &row.held_memory {
+                Some(nervix_models::NodeHeldMemory::Reported(report)) => {
+                    lines.push(format!("NODE_HELD_MEMORY total={}", report.total_bytes));
+                    for line in &report.lines {
+                        lines.push(format!(
+                            "NODE_HELD_LINE holder={} bytes={}",
+                            crate::wire::NodeHeldMemoryHolder::from(line.holder).0,
+                            line.bytes
+                        ));
+                    }
+                }
+                Some(nervix_models::NodeHeldMemory::Unavailable { reason }) => {
+                    lines.push(format!("NODE_HELD_MEMORY unavailable={}", text(reason)));
+                }
+                None => {}
             }
             let Some(record) = &row.record else {
                 lines.push("NODE_RECORD none".to_string());
@@ -2649,8 +2668,8 @@ fn render_state_inspection(state: &crate::StateInspection, lines: &mut Vec<Strin
             schema_lines(&section.schema, lines);
             for frame in &section.frames {
                 let batch = frame.batch();
-                let key = match (batch.branch_key(), &section.schema.branch) {
-                    (Some(key), Some(branch)) => cells(key, branch.fields()),
+                let key = match (batch.branch_key(), &section.schema.parametrization) {
+                    (Some(key), Some(parametrization)) => cells(key, parametrization.fields()),
                     _ => String::new(),
                 };
                 for row in batch.rows() {

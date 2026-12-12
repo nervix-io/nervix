@@ -19,8 +19,8 @@ use strum::AsRefStr;
 
 use super::{
     bounds::{
-        BufferBound, DeadlineKey, DeclaredBounds, DeclaredBuffer, DeclaredWait, OmittedDeadline,
-        WaitBound,
+        BufferBound, BufferCapacity, BufferOverflow, DeadlineKey, DeclaredBounds, DeclaredBuffer,
+        DeclaredWait, OmittedDeadline, WaitBound,
     },
     configured_client::configured_client,
     entity_union::connector_emitters,
@@ -49,6 +49,8 @@ const CLIENT_CONFIG: crate::ClientConfigSchema = {
             K::optional("compression", V::Choice(&["gzip"])),
             K::required("endpoint", V::Url(&["http", "https"])),
             K::optional("headers", V::PercentEncodedHeaders).secret(),
+            K::HTTP2_CONNECTION_WINDOW,
+            K::HTTP2_STREAM_WINDOW,
             K::required("protocol", V::Choice(&["grpc", "http/protobuf"])),
             K::required("timeout_ms", V::Milliseconds),
             K::TLS_CA.only_for_scheme("endpoint", "https"),
@@ -241,12 +243,49 @@ const METRIC: OptionDeclaration = OptionDeclaration {
     ]),
 };
 
+/// The largest Export response an OTEL emitter reads from its receiver, over gRPC or HTTP,
+/// including after decompression. A larger answer fails its export without a resend.
+#[cfg_attr(
+    nervix_lint,
+    nervix::constant(
+        fixed,
+        reason = "the OTLP specification requires a client to limit an Export response, including \
+                  after decompression, recommends 4 MiB for OTLP/HTTP and admits the 4 MiB gRPC \
+                  default"
+    )
+)]
+pub const OTEL_EXPORT_RESPONSE_BYTES: u64 = 4 * 1024 * 1024;
+
 /// What the connector of a OTEL holds and how long it waits.
 const OTEL_BOUNDS: DeclaredBounds = DeclaredBounds {
-    buffers: &[DeclaredBuffer {
-        holds: "the export request of a publish without BATCH",
-        bound: BufferBound::Unbounded,
-    }],
+    // BATCH is required, so every Export request is divided at the emitter's MAX SIZE: a
+    // candidate above it is halved, and a record that alone exceeds it is rejected.
+    buffers: &[
+        DeclaredBuffer {
+            holds: "one Export request while it is sent: its converted records and their protobuf \
+                    encoding, at most BATCH MAX SIZE encoded bytes",
+            bound: BufferBound::Bounded {
+                capacity: BufferCapacity::Setting("BATCH MAX SIZE"),
+                overflow: BufferOverflow::Backpressure,
+            },
+        },
+        super::bounds::HTTP2_RESPONSE_WINDOW,
+        DeclaredBuffer {
+            holds: "an OTLP/HTTP Export response, read as it arrives, including after \
+                    decompression",
+            bound: BufferBound::Bounded {
+                capacity: BufferCapacity::Bytes(OTEL_EXPORT_RESPONSE_BYTES),
+                overflow: BufferOverflow::FailExport,
+            },
+        },
+        DeclaredBuffer {
+            holds: "a decoded OTLP/gRPC Export response, including after decompression",
+            bound: BufferBound::Bounded {
+                capacity: BufferCapacity::Bytes(OTEL_EXPORT_RESPONSE_BYTES),
+                overflow: BufferOverflow::FailExport,
+            },
+        },
+    ],
     waits: &[DeclaredWait {
         wait: "an export: name resolution, connection, TLS and the response",
         bound: WaitBound::Key {
@@ -254,7 +293,10 @@ const OTEL_BOUNDS: DeclaredBounds = DeclaredBounds {
             omitted: OmittedDeadline::Required,
         },
     }],
-    driver_limits: &["gRPC responses above 4 MiB are refused."],
+    driver_limits: &[
+        "gRPC responses above 4 MiB fail the export without a collector status or automatic \
+         resend.",
+    ],
 };
 
 /// One status an OTLP receiver can answer an Export request with, and its declared outcome.
@@ -323,9 +365,13 @@ const fn otel_capabilities(
         reference: EmitterReferenceKind::Client(ConnectorKind::Otel),
         body: EmitterBodyForm::Values,
         payload: super::EmitterPayloadFormat::Otlp,
-        batch: EmitterBatchLegality::Optional { maximum: None },
+        // An Export request holds every record it carries while it is sent, so the emitter's
+        // own BATCH bounds it.
+        batch: EmitterBatchLegality::Required { maximum: None },
         requires_batch_transformation: false,
         publishing_modes,
+        // One export request is applied whole or not at all.
+        lost_in_flight: crate::LostInFlightDeclaration::Refused,
         locator: None,
         options,
         envelope: &[],

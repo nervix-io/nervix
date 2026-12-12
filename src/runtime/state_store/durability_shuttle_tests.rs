@@ -107,7 +107,7 @@ impl BarrierRecord {
     }
 }
 
-/// Runs `round` the way the storage workers run a synchronization: as a job of its own that the
+/// Runs `round` the way a blocking call runs a synchronization: as a job of its own that the
 /// writer awaits, and that keeps running to its end when the writer is abandoned.
 async fn detached_round(
     record: StdArc<BarrierRecord>,
@@ -127,8 +127,8 @@ async fn detached_round(
         .assured("a job reports its outcome before it ends")
 }
 
-/// A synchronization queued behind the storage workers that has not started. Nothing runs it, so it
-/// ends only when the writer awaiting it is abandoned, which drops the job with its round.
+/// A synchronization still waiting for a blocking thread, so it has not started. Nothing runs it,
+/// so it ends only when the writer awaiting it is abandoned, which drops the job with its round.
 async fn queued_round(round: DurabilityRound) -> error_stack::Result<(), RuntimePersistenceError> {
     let _queued = round;
     std::future::pending().await
@@ -245,7 +245,7 @@ fn a_failed_synchronization_refuses_every_uncovered_writer() {
 }
 
 /// Apply one write, then ask the barrier for durability with every synchronization this writer
-/// starts still queued behind the storage workers, as if they never reached a worker.
+/// starts still waiting for a blocking thread, as if none ever took it.
 async fn write_with_queued_rounds(barrier: Arc<DurabilityBarrier>, record: StdArc<BarrierRecord>) {
     let written = record
         .applied
@@ -261,7 +261,7 @@ async fn write_with_queued_rounds(barrier: Arc<DurabilityBarrier>, record: StdAr
     }
 }
 
-/// A writer abandoned while the synchronization it started still waits for the storage workers
+/// A writer abandoned while the synchronization it started still waits for a blocking thread
 /// frees the barrier: the queued job is dropped with its round before the round starts, and the
 /// writers waiting on it elect another runner instead of waiting for a synchronization nobody will
 /// run. The writer is abandoned the way a cancelled caller abandons it: its synchronization future

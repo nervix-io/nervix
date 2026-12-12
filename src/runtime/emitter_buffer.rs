@@ -222,6 +222,22 @@ impl Clone for HoldingCounts {
     }
 }
 
+/// What a buffered batch carries, in the node's line for emitters, for as long as the buffer that
+/// was given the batch holds it.
+#[derive(Debug, Default)]
+struct BufferHeld {
+    /// Gives the batch's bytes back when the batch leaves the buffer.
+    _held: Option<nervix_execution::HeldBytes>,
+}
+
+impl Clone for BufferHeld {
+    /// As with [`HoldingCounts`], a buffer holds the batch it was given and no copy of it, so a
+    /// copy counts nowhere.
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
 impl HoldingCounts {
     /// One row of the batch is delivered or rejected.
     fn resolve_row(&self) {
@@ -250,9 +266,9 @@ pub(super) struct EmitterPublishBatch {
     ordering_groups: Option<OrderingGroups>,
     /// The envelope of every row, absent when the emitter writes none.
     envelopes: Option<RowEnvelopes>,
-    /// The request every row was admitted with, present only for an emitter that publishes through
-    /// an HTTP emitter.
-    http_requests: Option<AdmittedHttpRequests>,
+    /// Whether the rows are published without a body, as an emitter declared `WITHOUT BODY`
+    /// publishes them, so a delivered row carries no payload bytes.
+    without_body: bool,
     /// What the error arms read of every row once the row fails after the emitter's route ran,
     /// present only for an emitter whose arms read rows and whose rows need more than they hold
     /// themselves.
@@ -261,6 +277,8 @@ pub(super) struct EmitterPublishBatch {
     rows: Vec<BufferedRow>,
     /// The counts of the buffer this batch is in, which its rows leave as they resolve.
     holding: HoldingCounts,
+    /// What the batch carries, in the node's line for emitters, while the buffer holds it.
+    held: BufferHeld,
     /// When the emitter's `GIVE UP AFTER` stops retrying this batch.
     give_up: GiveUpClock,
 }
@@ -315,6 +333,57 @@ const BYTES_IN_MEMORY: &str =
 /// order, and a batch of some of its rows rebuilds from its own columns under its own schema.
 const DELIVERED_ROWS: &str =
     "delivered rows are distinct rows of their batch, read from its states one per row";
+
+/// The source records of one batch, kept while its route runs so that the envelope of each record
+/// the route keeps reads the original input, and then, where the emitter's error arms read rows,
+/// with the records it admitted until they complete, so that a later failure reports it as well.
+#[derive(Clone)]
+pub(in crate::runtime) struct SourceRecords {
+    batch: Arc<RuntimeRecordBatch>,
+    metadata: RecordMetadataColumns,
+}
+
+impl SourceRecords {
+    pub(in crate::runtime) fn of(batch: &RelayRecordBatch) -> Self {
+        Self {
+            batch: batch.batch.clone(),
+            metadata: batch.metadata.clone(),
+        }
+    }
+
+    /// Row `row`, without copying its values.
+    pub(in crate::runtime) fn row(
+        &self,
+        row: usize,
+    ) -> error_stack::Result<RuntimeRow, RuntimeSchemaError> {
+        let Some(metadata) = self.metadata.row(row) else {
+            return Err(Report::new(RuntimeSchemaError::RowOutOfBounds {
+                row,
+                rows: self.metadata.len(),
+            }));
+        };
+        RuntimeRow::new(self.batch.clone(), row, metadata)
+    }
+
+    /// The logical Arrow bytes of the whole source batch, which these records keep alive however
+    /// few of its rows a caller reads.
+    pub(in crate::runtime) fn estimated_bytes(&self) -> u64 {
+        self.batch.estimated_bytes()
+    }
+
+    /// The rows `rows` names, in that order. Rows that are every row in order share this batch's
+    /// columns.
+    pub(in crate::runtime) fn selected(
+        &self,
+        rows: &[usize],
+    ) -> error_stack::Result<Arc<RuntimeRecordBatch>, RuntimeSchemaError> {
+        let row_count = self.batch.batch().num_rows();
+        if rows.len() == row_count && rows.iter().copied().eq(0..row_count) {
+            return Ok(self.batch.clone());
+        }
+        Ok(Arc::new(self.batch.take(rows)?))
+    }
+}
 
 /// The source rows a route built the published rows of one batch from, one for each published row
 /// in row order. They share the source batch's columns rather than copying them.
@@ -461,10 +530,11 @@ impl EmitterPublishBatch {
             headers: None,
             ordering_groups: None,
             envelopes: None,
-            http_requests: None,
+            without_body: false,
             error_route_inputs: None,
             rows: vec![BufferedRow::Pending; row_count],
             holding: HoldingCounts::default(),
+            held: BufferHeld::default(),
             give_up: GiveUpClock::NotStarted,
         }
     }
@@ -491,10 +561,11 @@ impl EmitterPublishBatch {
             headers,
             ordering_groups: None,
             envelopes: None,
-            http_requests: None,
+            without_body: false,
             error_route_inputs: None,
             rows: vec![BufferedRow::Pending; row_count],
             holding: HoldingCounts::default(),
+            held: BufferHeld::default(),
             give_up: GiveUpClock::NotStarted,
         })
     }
@@ -574,34 +645,10 @@ impl EmitterPublishBatch {
         self
     }
 
-    /// This batch with the request each of its rows was admitted with.
-    pub(super) fn with_http_requests(
-        mut self,
-        requests: AdmittedHttpRequests,
-    ) -> EmitterRuntimeResult<Self> {
-        let row_count = self.batch.batch.batch().num_rows();
-        let request_count = requests.request_count();
-        if request_count != row_count {
-            return Err(Report::new(EmitterRuntimeError::HttpRequestCountMismatch {
-                request_count,
-                row_count,
-            }));
-        }
-        self.http_requests = Some(requests);
-        Ok(self)
-    }
-
-    /// The request fields row `row` was admitted with.
-    pub(super) fn http_request(&self, row: usize) -> EmitterRuntimeResult<&HttpRequestFields> {
-        let requests = match &self.http_requests {
-            Some(requests) => requests,
-            None => {
-                return Err(Report::new(EmitterRuntimeError::MissingHttpRequest { row }));
-            }
-        };
-        requests
-            .request(row)
-            .ok_or_else(|| Report::new(EmitterRuntimeError::MissingHttpRequest { row }))
+    /// This batch with its rows published without a body.
+    pub(super) fn published_without_body(mut self) -> Self {
+        self.without_body = true;
+        self
     }
 
     /// This batch with what the error route of each of its rows reads once the row fails after the
@@ -732,10 +779,6 @@ impl EmitterPublishBatch {
             Some(envelopes) => envelopes.estimated_bytes(),
             None => 0,
         };
-        let request_bytes = match &self.http_requests {
-            Some(requests) => requests.estimated_bytes(),
-            None => 0,
-        };
         self.batch
             .estimated_bytes()
             .checked_add(header_bytes)
@@ -743,8 +786,6 @@ impl EmitterPublishBatch {
             .checked_add(group_bytes)
             .assured(BYTES_IN_MEMORY)
             .checked_add(envelope_bytes)
-            .assured(BYTES_IN_MEMORY)
-            .checked_add(request_bytes)
             .assured(BYTES_IN_MEMORY)
     }
 
@@ -804,13 +845,11 @@ impl EmitterPublishBatch {
     /// their records with the headers, ordering groups and envelopes they were published with,
     /// which is how the buffer measures the whole batch.
     ///
-    /// An HTTP request's method, target and headers are request metadata rather than payload, so
-    /// only the record a codec body encodes counts, and a request without a body carries none.
+    /// A row published without a body carries none: an HTTP request's head is request metadata
+    /// rather than payload.
     fn delivered_payload_bytes(&self, delivered: &[usize]) -> u64 {
-        if let Some(requests) = &self.http_requests {
-            return requests
-                .body_bytes(&self.batch, delivered)
-                .assured(DELIVERED_ROWS);
+        if self.without_body {
+            return 0;
         }
         if delivered.len() == self.rows.len() {
             return self.estimated_bytes();
@@ -1125,7 +1164,6 @@ impl PublishReport {
 ///
 /// The emitter keeps cadence, ACK accounting and its four payload shapes beside the shared
 /// host that retains pending work across attempts.
-#[derive(Default)]
 pub(super) struct EmitterBatchBuffer {
     flush_policy: Option<RuntimeFlushPolicy>,
     host: InternalBatchHost<EmitterBatchRole>,
@@ -1137,6 +1175,28 @@ pub(super) struct EmitterBatchBuffer {
     cadence: BranchBufferTimer,
     buffered_messages: Arc<EmitterBufferedMessages>,
     observations: Option<EmitterWork>,
+    /// The node's line for emitters, resolved when the buffer was opened.
+    held: super::held_batches::HeldBatchLine,
+}
+
+/// A buffer that reports to no node's held memory, for a test that builds one on its own.
+#[cfg(test)]
+impl Default for EmitterBatchBuffer {
+    fn default() -> Self {
+        Self {
+            flush_policy: None,
+            host: InternalBatchHost::default(),
+            pending_messages: 0,
+            pending_bytes: 0,
+            retained_bytes: 0,
+            cadence: BranchBufferTimer::default(),
+            buffered_messages: Arc::default(),
+            observations: None,
+            held: super::held_batches::HeldBatchLine::detached(
+                nervix_models::HeldMemoryHolder::Emitters,
+            ),
+        }
+    }
 }
 
 /// The emitter supplies ACK-bearing carriers and its existing four payload shapes.
@@ -1154,16 +1214,21 @@ pub(super) struct EmitterPreparedPayloads {
     records: PreparedPayloads<EncodedPayload>,
     client: PreparedPayloads<ClientPayload>,
     http: PreparedPayloads<PreparedHttpRequest>,
-    row_requests: PreparedPayloads<RowRequestBody>,
+    row_requests: RowRequestStore,
 }
 
 impl EmitterPreparedPayloads {
     fn observed(context: &EmitterConnectorContext) -> Self {
+        let held = context
+            .runtime
+            .executor()
+            .held_memory()
+            .line(nervix_models::HeldMemoryHolder::Emitters);
         Self {
-            records: PreparedPayloads::observed(&context.interactions),
-            client: PreparedPayloads::observed(&context.interactions),
-            http: PreparedPayloads::observed(&context.interactions),
-            row_requests: PreparedPayloads::observed(&context.interactions),
+            records: PreparedPayloads::observed(&context.interactions).held_in(&held),
+            client: PreparedPayloads::observed(&context.interactions).held_in(&held),
+            http: PreparedPayloads::observed(&context.interactions).held_in(&held),
+            row_requests: RowRequestStore::observed(context).held_in(&held),
         }
     }
 
@@ -1199,7 +1264,7 @@ pub(super) struct EmitterPublication<'a> {
     pub(super) payloads: &'a mut PreparedPayloads<EncodedPayload>,
     pub(super) client_payloads: &'a mut PreparedPayloads<ClientPayload>,
     pub(super) requests: &'a mut PreparedPayloads<PreparedHttpRequest>,
-    pub(super) row_requests: &'a mut PreparedPayloads<RowRequestBody>,
+    pub(super) row_requests: &'a mut RowRequestStore,
 }
 
 impl EmitterBatchBuffer {
@@ -1217,6 +1282,10 @@ impl EmitterBatchBuffer {
             cadence: BranchBufferTimer::default(),
             buffered_messages,
             observations: Some(context.interactions.work()),
+            held: super::held_batches::HeldBatchLine::of(
+                context.runtime.executor(),
+                nervix_models::HeldMemoryHolder::Emitters,
+            ),
         }
     }
 
@@ -1320,6 +1389,9 @@ impl EmitterBatchBuffer {
             cadence: BranchBufferTimer::default(),
             buffered_messages,
             observations: None,
+            held: super::held_batches::HeldBatchLine::detached(
+                nervix_models::HeldMemoryHolder::Emitters,
+            ),
         }
     }
 
@@ -1365,6 +1437,11 @@ impl EmitterBatchBuffer {
         self.buffered_messages
             .add_unresolved(batch.unresolved_messages().arch_into());
         batch.holding = HoldingCounts(Some(self.buffered_messages.clone()));
+        // A route's output is new here; the buffer claims it, and counts what the batch carries
+        // until the batch leaves the buffer, whatever way it leaves.
+        batch.held = BufferHeld {
+            _held: Some(self.held.hold(&mut batch.batch)),
+        };
         self.pending_messages = self
             .pending_messages
             .checked_add(batch.message_count())
@@ -1485,6 +1562,7 @@ impl EmitterBatchBuffer {
             cadence,
             buffered_messages,
             observations,
+            held: _,
         } = self;
         let InternalBatchHost { pending, payloads } = host;
         let mut positions = (0..first).map(Some).collect::<Vec<_>>();
@@ -1555,6 +1633,12 @@ impl EmitterBatchBuffer {
 
     pub(super) fn start_give_up_clocks(&mut self, clock: GiveUpClock) {
         self.host.start_give_up_clocks(clock);
+    }
+
+    pub(super) fn exclude_client_wait(&mut self, waited: Duration) {
+        if !waited.is_zero() {
+            self.host.exclude_client_wait(waited);
+        }
     }
 
     pub(super) fn next_give_up(&self) -> Option<PhysicalDeadline> {

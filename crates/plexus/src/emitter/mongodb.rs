@@ -39,7 +39,7 @@ fn mongodb_conflict_clause<'src>()
 pub(super) fn mode<'src>()
 -> impl Parser<'src, &'src [Token], MongoDbCollectionPublishingMode, extra::Err<ParseError<'src>>>
 + Clone {
-    request_mode!(MongoDbCollectionPublishingMode)
+    request_mode!(MongoDbCollectionPublishingMode, MongoDbCollectionEmitter)
 }
 pub(super) fn collection_body<'src>() -> impl Parser<
     'src,
@@ -118,7 +118,7 @@ mod tests {
                 "CREATE MONGODB COLLECTION EMITTER output FROM events TO mongo_client COLLECTION \
                  'Orders café' MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s VALUES {{ 'id' = \
                  input.id, 'value' = input.value }} {action} BATCH MAX MESSAGES 2 MAX SIZE 1MiB \
-                 FLUSH IMMEDIATE ON GENERAL ERROR LOG;"
+                 FLUSH IMMEDIATE;"
             );
             let parsed =
                 parse_create_emitter(&source).assured("the declared collection body parses");
@@ -142,7 +142,7 @@ mod tests {
             let source = format!(
                 "CREATE MONGODB COLLECTION EMITTER output FROM events TO mongo_client COLLECTION \
                  'Orders' MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s VALUES {{ 'id' = input.id }} \
-                 {action} BATCH MAX MESSAGES 2 MAX SIZE 1MiB FLUSH IMMEDIATE ON GENERAL ERROR LOG;"
+                 {action} BATCH MAX MESSAGES 2 MAX SIZE 1MiB FLUSH IMMEDIATE;"
             );
             assert!(parse_create_emitter(&source).is_err(), "{source}");
         }

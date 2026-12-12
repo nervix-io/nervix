@@ -66,7 +66,7 @@ CREATE SCHEMA chaos_correlate_branch_key (
   branch_name STRING
 );
 
-CREATE PARAMETRIZER chaos_correlate_branch SCHEMA chaos_correlate_branch_key TTL 1h;
+CREATE PARAMETRIZER chaos_correlate_branch SCHEMA chaos_correlate_branch_key TTL 1h MAX BRANCHES 1024 EVICT LRU;
 
 CREATE RELAY chaos_correlate_orders SCHEMA chaos_correlate_order PARAMETRIZED BY chaos_correlate_branch CAPACITY 64;
 CREATE RELAY chaos_correlate_payments SCHEMA chaos_correlate_payment PARAMETRIZED BY chaos_correlate_branch CAPACITY 64;
@@ -89,8 +89,7 @@ CREATE KAFKA TOPIC INGESTOR chaos_correlate_orders_acked
   TO chaos_correlate_orders
     INHERIT ALL
     PARAMETRIZED BY chaos_correlate_branch SET branch_name = message.branch_name
-    FLUSH IMMEDIATE
-  ON GENERAL ERROR LOG;
+    FLUSH IMMEDIATE;
 
 CREATE KAFKA TOPIC INGESTOR chaos_correlate_orders_unacked
   FROM chaos_correlate_source TOPIC 'chaos_correlate_unacked_orders_input' OFFSET BY CONSUMER GROUP 'chaos_correlate_orders_unacked' START AT EARLIEST MODE NO ACK ON QUIESCE SUSPEND
@@ -98,8 +97,7 @@ CREATE KAFKA TOPIC INGESTOR chaos_correlate_orders_unacked
   TO chaos_correlate_orders
     INHERIT ALL
     PARAMETRIZED BY chaos_correlate_branch SET branch_name = message.branch_name
-    FLUSH IMMEDIATE
-  ON GENERAL ERROR LOG;
+    FLUSH IMMEDIATE;
 
 CREATE KAFKA TOPIC INGESTOR chaos_correlate_payments_unacked
   FROM chaos_correlate_source TOPIC 'chaos_correlate_payments_input' OFFSET BY CONSUMER GROUP 'chaos_correlate_payments_unacked' START AT EARLIEST MODE NO ACK ON QUIESCE SUSPEND
@@ -107,8 +105,7 @@ CREATE KAFKA TOPIC INGESTOR chaos_correlate_payments_unacked
   TO chaos_correlate_payments
     INHERIT ALL
     PARAMETRIZED BY chaos_correlate_branch SET branch_name = message.branch_name
-    FLUSH IMMEDIATE
-  ON GENERAL ERROR LOG;
+    FLUSH IMMEDIATE;
 
 CREATE CORRELATOR chaos_correlate_settle
   LEFT FROM chaos_correlate_orders
@@ -133,7 +130,6 @@ CREATE KAFKA TOPIC EMITTER chaos_correlate_output
     MODE ACK PARALLEL MAX 16 ACK TIMEOUT 5m RETRY POLICY BACKOFF 200ms MAX 5s
     ENCODE USING chaos_correlate_pair_json
   INHERIT ALL
-  FLUSH IMMEDIATE
-  ON GENERAL ERROR LOG;
+  FLUSH IMMEDIATE;
 
 COMMIT;

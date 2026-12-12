@@ -28,7 +28,7 @@ use super::{
     WindowProcessorStateSnapshot,
     published_generation::Generation,
     snapshot_staging::SnapshotStaging,
-    window_state::{WindowCheckpointPieces, WindowPublishedSnapshot},
+    window_state::{WindowCheckpointPieces, WindowCopy, WindowPublishedSnapshot},
 };
 use crate::runtime_schema::{RuntimeRecordBatch, RuntimeRecordMetadata, RuntimeRow};
 
@@ -160,6 +160,13 @@ impl CapturedWindowState {
             OpenedWindowSource::Stored(window) => window.incarnation(),
         }
     }
+    /// Whether the captured copy holds every row its window confirmed.
+    pub(crate) fn copy(&self) -> WindowCopy {
+        match &self.source {
+            OpenedWindowSource::Live(window) => window.snapshot.copy,
+            OpenedWindowSource::Stored(window) => window.copy(),
+        }
+    }
     pub(crate) fn next_sequence(&self) -> u64 {
         match &self.source {
             OpenedWindowSource::Live(window) => window.next_sequence(),
@@ -231,10 +238,12 @@ impl LiveWindowState {
         let mut argument_records = Vec::with_capacity(snapshot.entries.len());
         for entry in &snapshot.entries {
             input_records.push(MaterializedGenerationRecord {
+                _identity: None,
                 branch: entry.key.clone(),
                 row: entry.record.clone(),
             });
             argument_records.push(MaterializedGenerationRecord {
+                _identity: None,
                 branch: None,
                 row: entry.arguments.clone(),
             });
@@ -394,6 +403,8 @@ pub(crate) struct ArchivedWindow {
     pub(crate) next_sequence: u64,
     pub(crate) rows: Vec<RemoteRuntimeRecordMetadata>,
     pub(crate) accumulators: Vec<WindowAccumulatorState>,
+    /// Whether the archived copy holds every row its window confirmed.
+    pub(crate) copy: WindowCopy,
 }
 
 /// One archived Arrow section of window rows and the batch it decoded into under its exact schema.
@@ -507,6 +518,7 @@ impl WindowCheckpointBuilder {
             let record = RuntimeRow::new(Arc::clone(&batch), row, metadata)
                 .change_context(WindowArchiveError::GroupRows)?;
             records.push(MaterializedGenerationRecord {
+                _identity: None,
                 branch: self.window.branch.clone(),
                 row: record,
             });
@@ -546,6 +558,7 @@ impl WindowCheckpointBuilder {
             let record = RuntimeRow::new(Arc::clone(&batch), row, metadata)
                 .change_context(WindowArchiveError::GroupRows)?;
             records.push(MaterializedGenerationRecord {
+                _identity: None,
                 branch: None,
                 row: record,
             });
@@ -599,7 +612,12 @@ impl WindowCheckpointBuilder {
             accumulators.push(snapshot);
         }
         self.pieces
-            .finish(executor, self.window.next_sequence, &accumulators)
+            .finish(
+                executor,
+                self.window.next_sequence,
+                &accumulators,
+                self.window.copy,
+            )
             .await
             .change_context(WindowArchiveError::Checkpoint)
     }
@@ -871,6 +889,8 @@ mod tests {
         let input = window.input_schema.arrow_schema();
         let arguments = WindowArgumentColumns::snapshot_schema(&window.plan);
         let generation = Generation {
+            owner_bytes: 0,
+            _private: None,
             revision,
             value: Some(WindowPublishedSnapshot::Live(published.clone())),
         };
@@ -1001,6 +1021,7 @@ mod tests {
                 accumulators: opened
                     .accumulators()
                     .assured("a bounded window's buckets fit 64 bits"),
+                copy: opened.copy(),
             },
         );
         for group in &groups {
@@ -1129,7 +1150,7 @@ mod tests {
         fill(&mut window, &mut Entropy::new(&[]), 1).await;
         let mut published = window
             .state
-            .to_snapshot()
+            .to_snapshot(WindowCopy::Final, crate::runtime::WindowSavePace::Interval)
             .assured("one admitted row publishes");
         let key = |float, at| {
             let fields = [
@@ -1194,7 +1215,7 @@ mod tests {
                     let before = emitted_if_retained(&window).await;
                     let mut published = window
                         .state
-                        .to_snapshot()
+                        .to_snapshot(WindowCopy::Final, crate::runtime::WindowSavePace::Interval)
                         .assured("a bounded window publishes");
                     for entry in &mut published.entries {
                         entry.key = case.branch.clone();
@@ -1318,7 +1339,7 @@ mod tests {
         let executor = Executor::default();
         let published = window
             .state
-            .to_snapshot()
+            .to_snapshot(WindowCopy::Final, crate::runtime::WindowSavePace::Interval)
             .assured("the sketch window publishes");
         let restored =
             archived_and_restored(&executor, &window, published.clone(), 3, 64, &None).await;
@@ -1344,10 +1365,12 @@ mod tests {
         let window = window();
         let mut never_admitted = window
             .state
-            .to_snapshot()
+            .to_snapshot(WindowCopy::Final, crate::runtime::WindowSavePace::Interval)
             .assured("an empty window publishes");
         never_admitted.incarnation = None;
         let generation = Generation {
+            owner_bytes: 0,
+            _private: None,
             revision: 4,
             value: Some(WindowPublishedSnapshot::Live(never_admitted)),
         };
@@ -1359,6 +1382,8 @@ mod tests {
             "an empty forced-recovery window restores empty"
         );
         let unpublished = Generation {
+            owner_bytes: 0,
+            _private: None,
             revision: 0,
             value: None,
         };
@@ -1396,10 +1421,15 @@ mod tests {
                 .admit(vec![latencies, labels, healthy, values], &[1, 2])
                 .await;
             assert!(refused.is_empty(), "both rows fit the window: {refused:?}");
-            let published = window.state.to_snapshot().assured("the window publishes");
+            let published = window
+                .state
+                .to_snapshot(WindowCopy::Final, crate::runtime::WindowSavePace::Interval)
+                .assured("the window publishes");
             let input = window.input_schema.arrow_schema();
             let arguments = WindowArgumentColumns::snapshot_schema(&window.plan);
             let generation = Generation {
+                owner_bytes: 0,
+                _private: None,
                 revision: 2,
                 value: Some(WindowPublishedSnapshot::Live(published)),
             };
@@ -1424,6 +1454,7 @@ mod tests {
                 next_sequence: self.opened.next_sequence(),
                 rows: self.opened.row_watermarks(),
                 accumulators: self.opened.accumulators().assured("bounded buckets fit"),
+                copy: self.opened.copy(),
             }
         }
 
@@ -1569,7 +1600,6 @@ mod tests {
             executor.clone(),
             SnapshotStagingLimits {
                 staging_bytes: 16 * MEBIBYTE,
-                snapshot_bytes: 16 * MEBIBYTE,
             },
         );
         let mut refused = WindowCheckpointBuilder::new(&staging, window.archived());

@@ -30,7 +30,7 @@ Feature: Stateful inferencer state follows its branches across owners
       CREATE WIRE JSON SCHEMA features_wire MODE STRICT ( tenant string, vector array );
       CREATE WIRE JSON CODEC features_codec FROM WIRE SCHEMA features_wire TO SCHEMA features;
       CREATE SCHEMA tenant_branch ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY features SCHEMA features PARAMETRIZED BY by_tenant;
       CREATE RELAY scored SCHEMA scored PARAMETRIZED BY by_tenant;
       CREATE VHOST edge infer-relocate-{{test_id}}.example.com;
@@ -39,7 +39,7 @@ Feature: Stateful inferencer state follows its branches across owners
         FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING features_codec
         TO features INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE INFERENCER running FROM features
         USING RESOURCE inference VERSION 1 FILE 'models/running_sum.onnx' WORKING MEMORY RELEASED
         INPUTS { 'features' DENSE TENSOR<F32>[2] = input.vector }
@@ -86,6 +86,12 @@ Feature: Stateful inferencer state follows its branches across owners
       key={"tenant":"acme"} | "score":[33.0]
       key={"tenant":"beta"} | "score":[3300.0]
       """
+    And node "node-1" observability metric "nervix_graph_node_private_state_bytes" with labels eventually equals 16
+      """
+      domain="{{domain}}"
+      kind="inferencer"
+      node="running"
+      """
     When these Plexus commands are executed on the leader node
       """
       DELETE SUBSCRIPTION scores_before;
@@ -106,6 +112,18 @@ Feature: Stateful inferencer state follows its branches across owners
     Then the last command output contains
       """
       - domain={{domain}} kind=inferencer name=running owner=node-2 replicas=- transition_from=node-1 state_recovery=complete
+      """
+    And node "node-2" observability metric "nervix_graph_node_private_state_bytes" with labels eventually equals 16
+      """
+      domain="{{domain}}"
+      kind="inferencer"
+      node="running"
+      """
+    And node "node-1" observability metric "nervix_graph_node_private_state_bytes" with labels is eventually absent
+      """
+      domain="{{domain}}"
+      kind="inferencer"
+      node="running"
       """
     When these Plexus commands are executed on the leader node
       """
@@ -152,7 +170,7 @@ Feature: Stateful inferencer state follows its branches across owners
       CREATE WIRE JSON SCHEMA features_wire MODE STRICT ( tenant string, vector array );
       CREATE WIRE JSON CODEC features_codec FROM WIRE SCHEMA features_wire TO SCHEMA features;
       CREATE SCHEMA tenant_branch ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY features SCHEMA features PARAMETRIZED BY by_tenant;
       CREATE RELAY scored SCHEMA scored PARAMETRIZED BY by_tenant;
       CREATE VHOST edge infer-drain-{{test_id}}.example.com;
@@ -161,7 +179,7 @@ Feature: Stateful inferencer state follows its branches across owners
         FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING features_codec
         TO features INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE INFERENCER running FROM features
         USING RESOURCE inference VERSION 1 FILE 'models/running_sum.onnx' WORKING MEMORY RELEASED
         INPUTS { 'features' DENSE TENSOR<F32>[2] = input.vector }
@@ -249,7 +267,7 @@ Feature: Stateful inferencer state follows its branches across owners
       CREATE WIRE JSON SCHEMA features_wire MODE STRICT ( tenant string, vector array );
       CREATE WIRE JSON CODEC features_codec FROM WIRE SCHEMA features_wire TO SCHEMA features;
       CREATE SCHEMA tenant_branch ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY features SCHEMA features PARAMETRIZED BY by_tenant;
       CREATE RELAY scored SCHEMA scored PARAMETRIZED BY by_tenant;
       CREATE VHOST edge infer-quiesce-{{test_id}}.example.com;
@@ -258,7 +276,7 @@ Feature: Stateful inferencer state follows its branches across owners
         FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING features_codec
         TO features INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE INFERENCER running FROM features
         USING RESOURCE inference VERSION 1 FILE 'models/running_sum.onnx' WORKING MEMORY RELEASED
         INPUTS { 'features' <tensor_type>[2] = input.vector }
@@ -338,7 +356,7 @@ Feature: Stateful inferencer state follows its branches across owners
       CREATE WIRE JSON SCHEMA features_wire MODE STRICT ( tenant string, vector array );
       CREATE WIRE JSON CODEC features_codec FROM WIRE SCHEMA features_wire TO SCHEMA features;
       CREATE SCHEMA tenant_branch ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY features SCHEMA features PARAMETRIZED BY by_tenant;
       CREATE RELAY scored SCHEMA scored PARAMETRIZED BY by_tenant;
       CREATE VHOST edge infer-lost-{{test_id}}.example.com;
@@ -347,7 +365,7 @@ Feature: Stateful inferencer state follows its branches across owners
         FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING features_codec
         TO features INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE INFERENCER running FROM features
         USING RESOURCE inference VERSION 1 FILE 'models/running_sum.onnx' WORKING MEMORY RELEASED
         INPUTS { 'features' DENSE TENSOR<F32>[2] = input.vector }
@@ -444,7 +462,7 @@ Feature: Stateful inferencer state follows its branches across owners
       CREATE WIRE JSON SCHEMA features_wire MODE STRICT ( tenant string, vector array );
       CREATE WIRE JSON CODEC features_codec FROM WIRE SCHEMA features_wire TO SCHEMA features;
       CREATE SCHEMA tenant_branch ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY features SCHEMA features PARAMETRIZED BY by_tenant;
       CREATE RELAY scored SCHEMA scored PARAMETRIZED BY by_tenant;
       CREATE VHOST edge infer-fence-{{test_id}}.example.com;
@@ -453,7 +471,7 @@ Feature: Stateful inferencer state follows its branches across owners
         FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING features_codec
         TO features INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE INFERENCER running FROM features
         USING RESOURCE inference VERSION 1 FILE 'models/running_sum.onnx' WORKING MEMORY RELEASED
         INPUTS { 'features' DENSE TENSOR<F32>[2] = input.vector }
@@ -587,7 +605,7 @@ Feature: Stateful inferencer state follows its branches across owners
       CREATE WIRE JSON SCHEMA features_wire MODE STRICT ( tenant string, vector array );
       CREATE WIRE JSON CODEC features_codec FROM WIRE SCHEMA features_wire TO SCHEMA features;
       CREATE SCHEMA tenant_branch ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY features SCHEMA features PARAMETRIZED BY by_tenant;
       CREATE RELAY scored SCHEMA scored PARAMETRIZED BY by_tenant;
       CREATE VHOST edge infer-stop-{{test_id}}.example.com;
@@ -596,7 +614,7 @@ Feature: Stateful inferencer state follows its branches across owners
         FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING features_codec
         TO features INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE INFERENCER running FROM features
         USING RESOURCE inference VERSION 1 FILE 'models/running_sum.onnx' WORKING MEMORY RELEASED
         INPUTS { 'features' <tensor_type>[2] = input.vector }

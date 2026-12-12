@@ -1356,6 +1356,53 @@ fn shuttle_a_wait_for_a_runs_end_is_never_missed_when_membership_retires_its_pee
     });
 }
 
+/// A retained binding wakes once a relay needs a fresh binding and membership lists the peer
+/// again, whichever comes first, even while its socket remains open.
+#[cfg(feature = "shuttle")]
+#[test]
+fn shuttle_a_requested_relay_rebind_waits_for_the_peer_to_return() {
+    use nervix_model_harness::shuttle::check_interleavings;
+
+    check_interleavings(|| {
+        shuttle::future::block_on(async {
+            const MODEL_TASK_JOINS: &str =
+                "Shuttle fails the whole execution when a model task panics";
+            let relay_rebind = CancellationToken::new();
+            let returned = CancellationToken::new();
+
+            let binding_request = relay_rebind.clone();
+            let observed_return = returned.clone();
+            let connection = nervix_primitives::task::spawn(async move {
+                let slot_retired = CancellationToken::new();
+                let admission_closed = CancellationToken::new();
+                let connection_closed = CancellationToken::new();
+                wait_for_outbound_connection_end(
+                    &binding_request,
+                    observed_return.cancelled(),
+                    &slot_retired,
+                    &admission_closed,
+                    &connection_closed,
+                )
+                .await;
+                assert!(
+                    binding_request.is_cancelled() && observed_return.is_cancelled(),
+                    "the outbound wait ended before a rebind request and the peer's return"
+                );
+            });
+            let relay = nervix_primitives::task::spawn(async move {
+                relay_rebind.cancel();
+            });
+            let peer = nervix_primitives::task::spawn(async move {
+                returned.cancel();
+            });
+
+            relay.await.assured(MODEL_TASK_JOINS);
+            peer.await.assured(MODEL_TASK_JOINS);
+            connection.await.assured(MODEL_TASK_JOINS);
+        });
+    });
+}
+
 /// The return of an admitted attempt's terminal outcome delivery races the grant for its channel's
 /// next position, which asks for its place, reserves the peer's only capacity and registers as the
 /// receiver's grant path does. In every order the grant takes the next position with the capacity

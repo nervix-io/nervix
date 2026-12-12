@@ -18,18 +18,17 @@ use error_stack::{Report, ResultExt as _};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_jaq::StatefulJaqProgram;
 use nervix_models::{
-    Assignment, AssignmentTarget, ClientConfigEntry, ClientConfigSide, ClientDeadline,
-    ClientIngestMode, CodecBatchContainer, CreateClientHttp, CreateCodec, CreateEmitter,
-    CreateIngestor, CreateSchema, CreateSignalingProtocol, DomainName, EmitterEntity,
-    EmitterEntityModel, EmitterEnvelope, EndpointName, EnvelopeClauseForm, EnvelopeClauseKind,
-    EnvelopeValueType, Expression, FieldName, FieldScope, HttpBodyMode, HttpEmitter,
-    HttpHeaderName, HttpHeaderValue, HttpMethod, HttpOrigin, HttpRequestEmitter,
-    IcebergCatalogProperties, IcebergStorageBackend, IcebergTableEmitter, IngestTimestampSource,
-    IngestorEntity, IngestorInput, IngestorMetadataType, LiteralHeaderWrite, Model, ModelIndex,
-    ModelKind, ModelName, NodeRef, OtelEmitter, OtelMappings, OtelMetricKind, OtelMetricsEmitter,
-    ParseAsType, ProcessorOutput, PropertyType, RelayName, RouteConstruction, SQS_DELAY_MAXIMUM,
-    SchemaField, SchemaName, SignalingWireFormat, SqsEmitter, SqsQueueEmitter, SqsQueueName,
-    VhostName, parse_duration_text,
+    Assignment, AssignmentTarget, ClientConfigBlock, ClientConfigEntity, ClientConfigEntry,
+    ClientDeadline, ClientIngestMode, CodecBatchContainer, CreateClientHttp, CreateCodec,
+    CreateEmitter, CreateIngestor, CreateSchema, CreateSignalingProtocol, DomainName,
+    EmitterEntity, EmitterEntityModel, EmitterEnvelope, EndpointName, EnvelopeClauseForm,
+    EnvelopeClauseKind, EnvelopeValueType, Expression, FieldName, FieldScope, HttpBodyMode,
+    HttpEmitter, HttpMethod, HttpOrigin, IcebergCatalogProperties, IcebergStorageBackend,
+    IcebergTableEmitter, IngestTimestampSource, IngestorEntity, IngestorInput,
+    IngestorMetadataType, LiteralHeaderWrite, Model, ModelIndex, ModelKind, ModelName, NodeRef,
+    OtelEmitter, OtelMappings, OtelMetricKind, OtelMetricsEmitter, ParseAsType, ProcessorOutput,
+    PropertyType, RelayName, RouteConstruction, SQS_DELAY_MAXIMUM, SchemaField, SchemaName,
+    SignalingWireFormat, SqsEmitter, SqsQueueEmitter, SqsQueueName, VhostName, parse_duration_text,
 };
 use nervix_primitives::sync::StdArc;
 use nervix_vm::{
@@ -230,9 +229,7 @@ fn validate_client_ingest_mode(
     Ok(())
 }
 
-/// Holds the client an ingestor reads through to the keys its side reads and to what its entity
-/// demands. The client alone cannot know its side, so this runs wherever a graph binds it, which
-/// is every `CREATE` and every alteration.
+/// Holds an ingestor's shared and receive settings to the entity's requirements on each change.
 pub(in crate::registry) fn validate_ingestor_client(
     domain: &DomainName,
     identifier: &ModelName,
@@ -248,11 +245,17 @@ pub(in crate::registry) fn validate_ingestor_client(
         kind: source.kind(),
         client: client.name.clone(),
     };
-    client
-        .validate_side(ClientConfigSide::Ingestor)
+    let entity = ClientConfigEntity::Ingestor(source.kind());
+    let entries = client.config.entries_for(entity.block());
+    let schema = client.schema();
+    schema
+        .validate_entity_readers(&entries, entity)
         .change_context_lazy(context)?;
     source
-        .validate_client_config(client.config)
+        .validate_client_config(&entries)
+        .change_context_lazy(context)?;
+    schema
+        .validate_entity_requirements(&entries, entity)
         .change_context_lazy(context)
 }
 
@@ -267,14 +270,41 @@ pub(in crate::registry) fn validate_emitter_client(
     let client = client.configured_client().verified(
         "the caller resolved this Model as a client, and every client Model is configured",
     );
-    client
-        .validate_side(ClientConfigSide::Emitter)
-        .change_context_lazy(|| RegistryError::EmitterClientConfig {
-            domain: domain.clone(),
-            emitter: identifier.clone(),
-            kind: emitter.connector.kind(),
-            client: client.name.clone(),
-        })
+    let context = || RegistryError::EmitterClientConfig {
+        domain: domain.clone(),
+        emitter: identifier.clone(),
+        kind: emitter.connector.kind(),
+        client: client.name.clone(),
+    };
+    let kind = emitter.connector.kind();
+    let entity = ClientConfigEntity::Emitter(kind);
+    let entries = client.config.entries_for(entity.block());
+    let schema = client.schema();
+    schema
+        .validate_entity_readers(&entries, entity)
+        .change_context_lazy(context)?;
+    // Whether a write over the client's transport can break partway decides whether the emitter
+    // must say what happens to the messages it wrote, and is judged on the complete result of
+    // every change, a SET CLIENT or a client replaced in the same transaction included.
+    let publishing = emitter.connector.publishing();
+    let chosen = |key: &str| -> Option<String> {
+        let entry = entries.iter().find(|entry| entry.key == key)?;
+        if entry.value.contains("{{") {
+            return None;
+        }
+        Some(entry.value.clone())
+    };
+    match kind.capabilities().lost_in_flight.check(
+        kind,
+        publishing.kind(),
+        publishing.retry_policy().lost_in_flight,
+        &chosen,
+    ) {
+        Ok(()) => schema
+            .validate_entity_requirements(&entries, entity)
+            .change_context_lazy(context),
+        Err(refusal) => Err(Report::new(refusal).change_context(context())),
+    }
 }
 
 pub(in crate::registry) fn validate_emitter_publishing_contract(
@@ -314,6 +344,27 @@ pub(in crate::registry) fn validate_emitter_publishing_contract(
                 identifier.clone(),
             ),
             issue: ConnectorDeclarationIssue::Publishing(unmet),
+        }));
+    }
+
+    // The client's transport is judged where the emitter binds its client; here the entity and the
+    // publishing mode alone decide whether the clause is refused, or required over every transport.
+    let kind = emitter.connector.kind();
+    let publishing = emitter.connector.publishing();
+    let unwritten = |_: &str| -> Option<String> { None };
+    if let Err(refusal) = kind.capabilities().lost_in_flight.check(
+        kind,
+        publishing.kind(),
+        publishing.retry_policy().lost_in_flight,
+        &unwritten,
+    ) {
+        return Err(Report::new(RegistryError::InvalidConnectorDeclaration {
+            domain: domain.clone(),
+            node: nervix_models::NodeRef::new(
+                nervix_models::ModelKind::Emitter,
+                identifier.clone(),
+            ),
+            issue: ConnectorDeclarationIssue::LostInFlight(refusal),
         }));
     }
 
@@ -589,11 +640,16 @@ pub(in crate::registry) fn validate_direct_value_mappings(
                     key: mapping.mapping.column.clone(),
                 })
             })?;
-        if expected.declares_rejected(&field.data_type) {
-            return Err(invalid(ConnectorDeclarationIssue::RejectedDuration {
+        if let nervix_models::MappedValueTypes::Columns(encodings) = types
+            && let Some(position) = nervix_models::StoreScalar::innermost_of(&field.data_type)
+            && let nervix_models::StoreEncoding::Rejected { reason } = encodings.at(position)
+        {
+            return Err(invalid(ConnectorDeclarationIssue::RejectedType {
                 section: mapping.section,
                 key: mapping.mapping.column.clone(),
+                position,
                 entity: emitter.connector.kind(),
+                reason,
             }));
         }
         if !expected.admits(&field.data_type) {
@@ -892,130 +948,6 @@ fn validate_sqs_fifo_group_value(
                     reason: format!(
                         "SQS FIFO GROUP expression requires an exact non-sensitive STRING value: \
                          {}",
-                        message
-                    ),
-                })
-            }),
-        }
-    }?;
-
-    Ok(())
-}
-
-/// Checks that an HTTP emitter's `METHOD` and `PATH` are exact, non-null and non-sensitive `STRING`
-/// expressions over the scopes its body selection gives them.
-pub(in crate::registry) fn validate_http_request_expressions(
-    domain: &DomainName,
-    identifier: &ModelName,
-    models: &ModelIndex,
-    emitter: &CreateEmitter,
-    input_schema: &CreateSchema,
-    payload_schema: &CreateSchema,
-) -> Result<(), Report<RegistryError>> {
-    let EmitterEntity::Http(HttpEmitter::Request(HttpRequestEmitter { method, path, .. })) =
-        emitter.connector.as_ref()
-    else {
-        return Ok(());
-    };
-
-    let request_expressions = [("method", method), ("path", path)];
-    let mut fields = Vec::with_capacity(request_expressions.len());
-    let mut assignments = Vec::with_capacity(request_expressions.len());
-    for (name, expression) in request_expressions {
-        let target = FieldName::parse(name).assured("HTTP request field names are valid literals");
-        fields.push(SchemaField {
-            name: target.clone(),
-            ty: ParseAsType::String,
-            optional: false,
-            sensitive: false,
-        });
-        assignments.push(Assignment {
-            target: AssignmentTarget::bare(target),
-            value: expression.clone(),
-        });
-    }
-    let output_schema = CreateSchema {
-        labels: Default::default(),
-        name: SchemaName::parse("http_request")
-            .assured("HTTP request schema name is a valid literal"),
-        fields,
-    };
-    let output_arrow_schema = arrow_schema_for_internal_schema(&output_schema);
-    let parsed = lower_route_construction(
-        &RouteConstruction {
-            assignments,
-            ..RouteConstruction::default()
-        },
-        SemanticScopePolicy::read_write("message", "http_request"),
-    )
-    .map_err(|reason| {
-        Report::new(RegistryError::InvalidModel {
-            domain: domain.as_str().to_string(),
-            identifier: identifier.as_str().to_string(),
-            reason: format!("HTTP METHOD or PATH expression is invalid: {reason}"),
-        })
-    })?;
-    let original_parsed = parsed.clone();
-    let LookupHashMapRewriteResult {
-        program: parsed,
-        fields: lookup_fields,
-    } = rewrite_lookup_hash_map_program(domain, identifier, models, &parsed)?;
-    let mut bindings = vec![
-        readonly_binding_for_internal_schema("input", input_schema),
-        writable_binding_for_internal_schema("http_request", &output_schema),
-    ];
-    let working_schema = if emitter.body.codec().is_some() {
-        bindings.push(readonly_binding_for_internal_schema(
-            "output",
-            payload_schema,
-        ));
-        payload_schema
-    } else {
-        input_schema
-    };
-    bindings.push(readonly_binding_for_internal_schema(
-        "message",
-        working_schema,
-    ));
-    let local_namespaces = HashSet::from_iter([
-        "input".to_string(),
-        "message".to_string(),
-        "output".to_string(),
-        "http_request".to_string(),
-    ]);
-    bindings.extend(referenced_materialized_stream_bindings(
-        domain,
-        identifier,
-        models,
-        &original_parsed,
-        &local_namespaces,
-        "HTTP request expression",
-    )?);
-    bindings.extend(lookup_hash_map_bindings(lookup_fields));
-    {
-        let mapping_input = compile_program_with_options_for_bindings_with_sensitivity(
-            &parsed,
-            output_arrow_schema,
-            schema_sensitivity_for_internal_schema(&output_schema),
-            bindings,
-            udf_compile_options(
-                models,
-                CompileOptions {
-                    output_mode: OutputMode::ExplicitOnly,
-                    allow_sensitive_output: false,
-                    ..CompileOptions::default()
-                },
-            ),
-        );
-        match mapping_input {
-            Ok(mapped_value) => Ok(mapped_value),
-            Err(error) => Err({
-                let message = error.current_context().message.clone();
-                error.change_context(RegistryError::InvalidModel {
-                    domain: domain.as_str().to_string(),
-                    identifier: identifier.as_str().to_string(),
-                    reason: format!(
-                        "HTTP METHOD and PATH require exact non-sensitive STRING values: {}",
                         message
                     ),
                 })
@@ -1370,6 +1302,7 @@ pub(in crate::registry) fn validate_http_emitter_client(
     let entry = |key: &str| {
         client
             .config
+            .global
             .iter()
             .find(|entry| entry.key.eq_ignore_ascii_case(key))
             .map(|entry| entry.value.as_str())
@@ -1401,87 +1334,49 @@ pub(in crate::registry) fn validate_http_emitter_client(
     Ok(origin)
 }
 
-pub(in crate::registry) fn validate_http_literal_request_fields(
+/// Holds an HTTP emitter's fixed request head to what every request it sends can carry: its
+/// `METHOD` for the body it selects, its `PATH` on `origin`, the origin of its `client`, and its
+/// `HEADERS`, each client secret read from `client`.
+pub(in crate::registry) fn validate_http_request_head(
     domain: &DomainName,
     identifier: &ModelName,
     origin: &HttpOrigin,
+    client: &CreateClientHttp,
     emitter: &CreateEmitter,
 ) -> Result<(), Report<RegistryError>> {
-    let EmitterEntity::Http(HttpEmitter::Request(HttpRequestEmitter { method, path, .. })) =
-        emitter.connector.as_ref()
-    else {
+    let EmitterEntity::Http(HttpEmitter::Request(request)) = emitter.connector.as_ref() else {
         return Ok(());
     };
-    let invalid = |reason: String| {
-        Report::new(RegistryError::InvalidModel {
-            domain: domain.as_str().to_string(),
-            identifier: identifier.as_str().to_string(),
-            reason,
-        })
+    let invalid = |reason: &str| RegistryError::InvalidModel {
+        domain: domain.as_str().to_string(),
+        identifier: identifier.as_str().to_string(),
+        reason: reason.to_string(),
     };
-
-    if let Expression::Literal(nervix_models::Literal::String(value)) = method {
-        let body = match emitter.body {
-            nervix_models::EmitterBody::Codec { .. } => HttpBodyMode::Codec,
-            nervix_models::EmitterBody::WithoutBody => HttpBodyMode::WithoutBody,
-            nervix_models::EmitterBody::Values => {
-                return Err(invalid(
-                    "HTTP publish method requires ENCODE USING or WITHOUT BODY".to_string(),
-                ));
-            }
-            nervix_models::EmitterBody::Client => {
-                return Err(invalid(
-                    "HTTP publish method cannot use native CLIENT output".to_string(),
-                ));
-            }
-        };
-        HttpMethod::parse(value, body).map_err(|cause| {
-            cause.change_context(RegistryError::InvalidModel {
-                domain: domain.as_str().to_string(),
-                identifier: identifier.as_str().to_string(),
-                reason: "HTTP publish method is invalid".to_string(),
-            })
-        })?;
-    }
-
-    if let Expression::Literal(nervix_models::Literal::String(value)) = path {
-        origin.target(value).map_err(|cause| {
-            cause.change_context(RegistryError::InvalidModel {
-                domain: domain.as_str().to_string(),
-                identifier: identifier.as_str().to_string(),
-                reason: "HTTP publish path is invalid".to_string(),
-            })
-        })?;
-    }
-
-    for (index, invocation) in emitter.construction.invocations.iter().enumerate() {
-        let invocation_index = index
-            .checked_add(1)
-            .assured("an index into an in-memory invocation vector is below isize::MAX");
-        let [name, value] = invocation.arguments.as_slice() else {
-            continue;
-        };
-        if let Expression::Literal(nervix_models::Literal::String(name)) = name {
-            HttpHeaderName::parse(name).map_err(|cause| {
-                cause.change_context(RegistryError::InvalidModel {
-                    domain: domain.as_str().to_string(),
-                    identifier: identifier.as_str().to_string(),
-                    reason: format!(
-                        "HTTP invoke #{invocation_index} header name is invalid or reserved"
-                    ),
-                })
-            })?;
+    let body = match emitter.body {
+        nervix_models::EmitterBody::Codec { .. } => HttpBodyMode::Codec,
+        nervix_models::EmitterBody::WithoutBody => HttpBodyMode::WithoutBody,
+        nervix_models::EmitterBody::Values => {
+            return Err(Report::new(invalid(
+                "HTTP publish method requires ENCODE USING or WITHOUT BODY",
+            )));
         }
-        if let Expression::Literal(nervix_models::Literal::String(value)) = value {
-            HttpHeaderValue::parse(value).map_err(|cause| {
-                cause.change_context(RegistryError::InvalidModel {
-                    domain: domain.as_str().to_string(),
-                    identifier: identifier.as_str().to_string(),
-                    reason: format!("HTTP invoke #{invocation_index} header value is invalid"),
-                })
-            })?;
+        nervix_models::EmitterBody::Client => {
+            return Err(Report::new(invalid(
+                "HTTP publish method cannot use native CLIENT output",
+            )));
         }
-    }
+    };
+    HttpMethod::parse(&request.method, body)
+        .map_err(|cause| cause.change_context(invalid("HTTP publish method is invalid")))?;
+    origin
+        .target(&request.path)
+        .map_err(|cause| cause.change_context(invalid("HTTP publish path is invalid")))?;
+    request.validate_headers(client).change_context_lazy(|| {
+        RegistryError::InvalidHttpEmitterHeaders {
+            domain: domain.clone(),
+            emitter: identifier.clone(),
+        }
+    })?;
     Ok(())
 }
 
@@ -1686,6 +1581,7 @@ pub(in crate::registry) fn validate_ingestor_rate_limit_measures(
         refuse_undeclared_payload_reads(
             domain,
             identifier,
+            models,
             input,
             IngestorPayloadReadSite::RateLimit(position),
             &program.inner,
@@ -1749,22 +1645,47 @@ fn measure_schema() -> CreateSchema {
     }
 }
 
+/// Refuses a read of a payload fact the input's entity does not declare, or one its codec
+/// withholds because it decodes each payload value by value as it arrives.
 fn refuse_undeclared_payload_reads(
     domain: &DomainName,
     identifier: &ModelName,
+    models: &ModelIndex,
     input: &IngestorInput,
     site: IngestorPayloadReadSite,
     program: &Program,
 ) -> Result<(), Report<RegistryError>> {
     let kind = input.entity_kind();
+    let declared = kind.capabilities().payload;
     for (namespace, field) in collect_program_field_refs(program) {
-        if namespace == "payload" && kind.capabilities().payload.position(&field).is_none() {
+        if namespace != "payload" {
+            continue;
+        }
+        let Some(fact) = declared.field(&field) else {
             return Err(Report::new(RegistryError::UndeclaredIngestorPayload {
                 domain: domain.clone(),
                 ingestor: identifier.clone(),
                 field: FieldName::parse(&field)
                     .assured("lowered field references carry valid field names"),
                 kind,
+                site,
+            }));
+        };
+        // A client ingestor names no codec. A codec this domain does not hold is refused where the
+        // ingestor's references are resolved.
+        let Some(codec) = input.codec() else {
+            continue;
+        };
+        let Some(codec_model) = models.configured::<CreateCodec>(ModelName::from(codec)) else {
+            continue;
+        };
+        if !declared.offers_with(fact, codec_model.wire_format.decodes_value_by_value()) {
+            return Err(Report::new(RegistryError::WithheldIngestorPayload {
+                domain: domain.clone(),
+                ingestor: identifier.clone(),
+                field: FieldName::parse(&field)
+                    .assured("lowered field references carry valid field names"),
+                codec: codec.clone(),
                 site,
             }));
         }
@@ -1866,6 +1787,7 @@ pub(in crate::registry) fn validate_ingestor_filter_where_for_internal_schemas(
     refuse_undeclared_payload_reads(
         domain,
         identifier,
+        models,
         input,
         IngestorPayloadReadSite::FilterWhere,
         &parsed.inner,
@@ -1943,6 +1865,7 @@ pub(in crate::registry) fn effective_ingestor_output_filter_map_schema(
     refuse_undeclared_payload_reads(
         domain,
         identifier,
+        models,
         &ingestor.input,
         IngestorPayloadReadSite::Route(output.relay.clone()),
         &parsed.inner,
@@ -2297,7 +2220,8 @@ pub(in crate::registry) fn validate_iceberg_client_pairing(
     else {
         return Ok(());
     };
-    IcebergCatalogProperties::pair(backend, storage, &catalog_model.config).change_context_lazy(
+    let catalog_settings = catalog_model.config.entries_for(ClientConfigBlock::Emitter);
+    IcebergCatalogProperties::pair(backend, storage, &catalog_settings).change_context_lazy(
         || RegistryError::EmitterClientPairing {
             domain: domain.clone(),
             identifier: identifier.clone(),
@@ -2318,5 +2242,13 @@ mod tests;
 mod pulsar_tests;
 
 #[cfg(test)]
+#[path = "connector_lost_in_flight_tests.rs"]
+mod lost_in_flight_tests;
+
+#[cfg(test)]
 #[path = "connector_syslog_tests.rs"]
 mod syslog_tests;
+
+#[cfg(test)]
+#[path = "connector_http_tests.rs"]
+mod http_tests;

@@ -36,7 +36,7 @@ Feature: Branch namespace
 
       CREATE IF NOT EXISTS SCHEMA tenant_branch ( tenant STRING );
 
-      CREATE IF NOT EXISTS PARAMETRIZER by_mqtt_notifications SCHEMA tenant_branch TTL 5m;
+      CREATE IF NOT EXISTS PARAMETRIZER by_mqtt_notifications SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY notifications SCHEMA notification_in PARAMETRIZED BY by_mqtt_notifications;
       CREATE RELAY projected_notifications SCHEMA notification_out PARAMETRIZED BY by_mqtt_notifications;
 
@@ -54,8 +54,7 @@ Feature: Branch namespace
           INHERIT ALL
           PARAMETRIZED BY by_mqtt_notifications
           SET tenant = message.tenant
-          FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+          FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
 
       CREATE DEDUPLICATOR project_notifications
         FROM notifications
@@ -144,7 +143,7 @@ Feature: Branch namespace
           FLUSH IMMEDIATE;
       """
 
-  Scenario Outline: Reingestor branch mapping reads the current branch key
+  Scenario Outline: Reingestor parametrization reads the current branch key
     Given runtime replication is configured with replica count <replica_count> and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus commands
@@ -169,10 +168,10 @@ Feature: Branch namespace
 
       CREATE IF NOT EXISTS SCHEMA tenant_branch ( tenant STRING );
 
-      CREATE IF NOT EXISTS PARAMETRIZER by_http_notifications SCHEMA tenant_branch TTL 5m;
+      CREATE IF NOT EXISTS PARAMETRIZER by_http_notifications SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_http_notifications;
 
-      CREATE IF NOT EXISTS PARAMETRIZER by_copy_notifications SCHEMA tenant_branch TTL 5m;
+      CREATE IF NOT EXISTS PARAMETRIZER by_copy_notifications SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY copied_notifications SCHEMA notification PARAMETRIZED BY by_copy_notifications;
 
       CREATE VHOST edge http-{{test_id}}.example.com;
@@ -186,8 +185,7 @@ Feature: Branch namespace
         INHERIT ALL
         PARAMETRIZED BY by_http_notifications
         SET tenant = message.tenant
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG; CREATE REINGESTOR copy_notifications FROM notifications
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB; CREATE REINGESTOR copy_notifications FROM notifications
         TO copied_notifications
         INHERIT ALL
         PARAMETRIZED BY by_copy_notifications

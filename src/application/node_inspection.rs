@@ -1,8 +1,8 @@
 //! Cluster node inspection from the answering node's local observations.
 //!
 //! Layer: control plane.
-//! - **Owns.** Capturing observed membership and committed facts, applying a node selector and
-//!   reporting the answer in its requested presentation.
+//! - **Owns.** Capturing observed membership, committed facts and the held memory each live node
+//!   reports, applying a node selector and reporting the answer in its requested presentation.
 //! - **Depends on.** The consensus observer, cluster availability and the pure selector decision.
 //! - **Must not know.** Transport framing, the membership planner or placement decisions.
 
@@ -15,10 +15,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use error_stack::{Report, ResultExt as _};
 use nervix_consensus::{CommittedNodeObservations, GossipState};
-use nervix_execution::{CpuClass, MemoryClass};
+use nervix_execution::{CpuForm, MemoryClass};
 use nervix_models::{
-    ClusterNodeName, CommittedNodeRecord, InspectionFormat, NodeInspection, NodeInspectionRow,
-    NodeLoss, ShowNodes,
+    ClusterNodeName, CommittedNodeRecord, InspectionFormat, NodeHeldMemory, NodeInspection,
+    NodeInspectionRow, NodeLoss, ShowNodes,
 };
 use thiserror::Error;
 
@@ -26,6 +26,7 @@ use super::{
     SessionServiceImpl,
     cluster_description::{loss_line, property_lines, tag_lines},
     command_result::{CommandDiagnostic, CommandResult},
+    held_memory::{held_memory_line, held_memory_of},
     model_mutation::{command_error, command_ok},
 };
 use crate::registry::node_selector::NodeSelector;
@@ -39,6 +40,8 @@ struct NodeObservations {
     terminating: BTreeSet<ClusterNodeName>,
     losses: BTreeMap<ClusterNodeName, NodeLoss>,
     records: BTreeMap<ClusterNodeName, CommittedNodeRecord>,
+    /// What each live node's graphs held when the answering node asked it.
+    held: BTreeMap<ClusterNodeName, NodeHeldMemory>,
 }
 
 #[derive(Debug, Error)]
@@ -74,6 +77,16 @@ impl NodeObservations {
         service: &SessionServiceImpl,
         show: ShowNodes,
     ) -> Result<CommandResult, Report<NodeInspectionError>> {
+        // Every live node is asked for its figures before the inspection takes its charge, so the
+        // charge is never held while a node's answer is awaited.
+        let availability = service.inner.cluster.availability_state().await;
+        let held = held_memory_of(
+            availability.live_node_ids(),
+            service.inner.consensus.local_node_id(),
+            &service.inner.interconnect,
+            &service.inner.runtime,
+        )
+        .await;
         let executor = service.inner.runtime.executor();
         let reservation = executor
             .reserve(
@@ -83,9 +96,8 @@ impl NodeObservations {
             .await
             .change_context(NodeInspectionError::Admission)?;
         let consensus = service.inner.consensus.clone();
-        let availability = service.inner.cluster.availability_state().await;
         executor
-            .run_cpu(CpuClass::Bulk, reservation, move |_, cancellation| {
+            .run(CpuForm::Inline, reservation, move |_, cancellation| {
                 let selector = show
                     .selector
                     .as_ref()
@@ -96,14 +108,18 @@ impl NodeObservations {
                     return Err(Report::new(NodeInspectionError::Cancelled));
                 }
                 let observations =
-                    Self::capture(availability, consensus.committed_node_observations());
+                    Self::capture(availability, consensus.committed_node_observations(), held);
                 observations.render(selector.as_ref(), show.format)
             })
             .await
             .change_context(NodeInspectionError::Admission)?
     }
 
-    fn capture(availability: GossipState, committed: CommittedNodeObservations) -> Self {
+    fn capture(
+        availability: GossipState,
+        committed: CommittedNodeObservations,
+        held: BTreeMap<ClusterNodeName, NodeHeldMemory>,
+    ) -> Self {
         let CommittedNodeObservations {
             members: mut names,
             voters,
@@ -128,6 +144,7 @@ impl NodeObservations {
             terminating,
             losses,
             records,
+            held,
         }
     }
 
@@ -162,6 +179,7 @@ impl NodeObservations {
                 cordoned: self.cordoned.contains(&name),
                 terminating: self.terminating.contains(&name),
                 lost: self.losses.get(&name).copied(),
+                held_memory: self.held.remove(&name),
                 name,
                 record,
             });
@@ -194,6 +212,9 @@ impl NodeObservations {
             ));
             if let Some(loss) = &node.lost {
                 lines.push(loss_line(loss));
+            }
+            if let Some(held) = &node.held_memory {
+                lines.push(held_memory_line(held));
             }
             let Some(record) = &node.record else {
                 lines.push("  record: not announced".to_string());

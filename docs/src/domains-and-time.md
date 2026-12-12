@@ -179,15 +179,17 @@ A `STOP` is graceful and has no time limit of its own. It runs in this order:
    holds until their time or their partner, and work queued behind any of them. Until each kind
    has a saved form, the stop cuts it as stopping always has: its sources hear "not processed", so
    an acknowledged source delivers it again after `START` and a `MODE NO ACK` source loses it. The
-   rows a window retains stay in its saved state, but their pending acknowledgements are cut the
-   same way, so an acknowledged source delivers those rows again. An ingestor's pause buffer,
-   retained for a pause still open at the stop, is discarded.
+   rows a window retains are not held work: the window confirmed each as it admitted it, so they
+   stay in its saved state, nothing about them is cut and no source sends them again. An
+   ingestor's pause buffer, retained for a pause still open at the stop, is discarded.
 4. **The domain's tasks end** and the final snapshot is written. Apart from what step 3 cuts, a
    graceful stop negatively acknowledges nothing and drops nothing.
 
 `STOP ENFORCE AFTER <duration>;` ends the domain's tasks at once once its time has passed: work
 still in motion is answered "not processed", the last snapshot of every processor's branch state is
-left as it was, and the answer says the stop was enforced and lists what it cut. A zero duration
+left as it was, and the answer says the stop was enforced and lists what it cut. A window branch
+continues from that snapshot after `START`, without the rows it confirmed after it ([Window
+Acknowledgements And Recovery](processors.md#window-acknowledgements-and-recovery)). A zero duration
 enforces at once. `STOP CANCEL AFTER <duration>;` withdraws its request once its time has passed: a
 domain left with no request runs on, intake resumes, its endpoints are published again, and nothing
 is cut. The answer of a cancelled request fails, says it was cancelled and names what the stop was

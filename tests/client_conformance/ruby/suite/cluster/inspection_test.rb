@@ -13,6 +13,7 @@ module RubySuite
       assert_equal ['node-1'], nodes.names
       assert_includes nodes.json, '"architecture":'
       assert_includes nodes.json, '"lost":null'
+      assert_includes nodes.json, '"held_memory":{"Reported":{"total_bytes":'
       # ANCHOR_END: node_inspection
       assert_nil execute('DESCRIBE LICENSE;').node_inspection
     end
@@ -24,7 +25,7 @@ module RubySuite
       completed("CREATE CLIENT PRODUCER INGESTOR #{ingestor} FROM SCHEMA suite_row " \
                 "MODE ACK SEQUENTIAL ACK TIMEOUT 60s RETRY POLICY BACKOFF 100ms MAX 1s " \
                 "ON QUIESCE SUSPEND TIMESTAMP NOW TO #{relay} INHERIT ALL UNPARAMETRIZED " \
-                'FLUSH IMMEDIATE ON GENERAL ERROR LOG;')
+                'FLUSH IMMEDIATE;')
       writing = producer(session, ingestor)
       begin
         submission = writing.submit(build(writing.schema, 71), cancel: RubySuite.deadline)
@@ -42,6 +43,8 @@ module RubySuite
         assert_equal 'LICENSE', license_inspection.entity_kind
         assert_nil license_inspection.rejection
         assert_equal 3, license_inspection.counts.rows
+        assert_nil license_inspection.counts.private_state_bytes
+        assert_nil license_inspection.counts.shared_state_input_bytes
         summary, _, transitions = license_inspection.units.fetch(0).sections
         facts = (summary.schema.fields + transitions.schema.fields).to_h { |field| [field.name, field.type] }
         assert_equal NX::FieldType::STRING, facts.fetch('policy')
@@ -57,6 +60,8 @@ module RubySuite
         assert_instance_of NX::InspectionCounts, counts
         assert_equal [0, 1], [counts.branches, counts.rows]
         assert_operator counts.bytes, :>, 0
+        assert_operator counts.private_state_bytes, :>, 0
+        assert_operator counts.shared_state_input_bytes, :>, 0
         assert_equal 1, inspection.unit_count
         assert_equal [cluster.domain, 'RELAY', relay], [inspection.domain, inspection.entity_kind, inspection.entity_name]
         assert_nil inspection.continuation
@@ -73,6 +78,8 @@ module RubySuite
         assert_operator unit.origin_revision, :>=, 0
         assert_equal NX::InspectionStage::LIVE, unit.origin_stage
         assert_equal 1, unit.counts.rows
+        assert_equal counts.private_state_bytes, unit.counts.private_state_bytes
+        assert_equal counts.shared_state_input_bytes, unit.counts.shared_state_input_bytes
         section = unit.sections.fetch(0)
         assert_instance_of NX::InspectionSection, section
         refute_empty section.name

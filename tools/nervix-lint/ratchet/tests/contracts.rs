@@ -148,6 +148,7 @@ fn branch_inversions_point_to_each_resolved_collection_declaration() {
             "Lookup<BranchIncarnation, u32>",
             "Lookup<Option<BranchKeyWrapper>, u32>",
             "Vec<(BranchTask, PayloadRow)>",
+            "Vec<(BranchTask, StoredPayload)>",
             "Vec<BranchTask>",
             "lifetime",
         ]
@@ -194,6 +195,26 @@ fn fixed_contract_diagnostics_keep_cardinality_and_primary_lines() {
         }
     }
     assert_eq!(lines, BTreeSet::from([3, 6, 9, 12, 13]));
+}
+
+#[test]
+fn duration_ratios_are_diagnosed_once_at_their_outermost_operation() {
+    assert_eq!(
+        Case::new("tunables_ratio_rejected").snippets("nervix::hidden_tunable"),
+        [
+            "*",
+            "*",
+            "/",
+            "/",
+            "/",
+            "/=",
+            "checked_div",
+            "checked_mul",
+            "div_f32",
+            "mul_f64",
+            "saturating_mul"
+        ]
+    );
 }
 
 #[test]

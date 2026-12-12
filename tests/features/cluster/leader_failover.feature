@@ -97,8 +97,8 @@ Feature: Cluster leader failover
       CREATE IF NOT EXISTS SCHEMA tenant_branch ( tenant STRING );
       CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
       CREATE IF NOT EXISTS SCHEMA transaction_id_branch ( transaction_id STRING );
-      CREATE IF NOT EXISTS PARAMETRIZER by_tenant_partition SCHEMA tenant_branch TTL 5m;
-      CREATE IF NOT EXISTS PARAMETRIZER by_notification_source SCHEMA tenant_branch TTL 5m;
+      CREATE IF NOT EXISTS PARAMETRIZER by_tenant_partition SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
+      CREATE IF NOT EXISTS PARAMETRIZER by_notification_source SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_notification_source WITH MATERIALIZED STATE LAST BY TIMESTAMP;
       CREATE RELAY source_only SCHEMA notification UNPARAMETRIZED;
       CREATE RELAY generated_notifications SCHEMA notification PARAMETRIZED BY by_notification_source;
@@ -106,17 +106,17 @@ Feature: Cluster leader failover
       CREATE RELAY errors_ss SCHEMA notification PARAMETRIZED BY by_notification_source;
       CREATE RELAY info_ss SCHEMA notification PARAMETRIZED BY by_notification_source;
       CREATE RELAY forwarded_notifications SCHEMA notification PARAMETRIZED BY by_notification_source;
-      CREATE IF NOT EXISTS PARAMETRIZER by_notifications_a_source SCHEMA user_id_branch TTL 5m;
+      CREATE IF NOT EXISTS PARAMETRIZER by_notifications_a_source SCHEMA user_id_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY notifications_a SCHEMA notification PARAMETRIZED BY by_notifications_a_source;
       CREATE RELAY notifications_b SCHEMA notification PARAMETRIZED BY by_notifications_a_source;
       CREATE RELAY notifications_all SCHEMA notification PARAMETRIZED BY by_notifications_a_source;
-      CREATE IF NOT EXISTS PARAMETRIZER by_transaction_source SCHEMA transaction_id_branch TTL 5m;
+      CREATE IF NOT EXISTS PARAMETRIZER by_transaction_source SCHEMA transaction_id_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY inbound SCHEMA transaction PARAMETRIZED BY by_transaction_source;
       CREATE RELAY deduped SCHEMA transaction PARAMETRIZED BY by_transaction_source;
-      CREATE IF NOT EXISTS PARAMETRIZER by_metric_source SCHEMA tenant_branch TTL 5m;
+      CREATE IF NOT EXISTS PARAMETRIZER by_metric_source SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY metrics SCHEMA metric PARAMETRIZED BY by_metric_source;
       CREATE RELAY metric_summaries SCHEMA metric_summary PARAMETRIZED BY by_metric_source;
-      CREATE IF NOT EXISTS PARAMETRIZER by_feature_source SCHEMA tenant_branch TTL 5m;
+      CREATE IF NOT EXISTS PARAMETRIZER by_feature_source SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY features SCHEMA features PARAMETRIZED BY by_feature_source;
       CREATE RELAY scored SCHEMA scored PARAMETRIZED BY by_feature_source;
       CREATE VHOST edge http-{{test_id}}.example.com;
@@ -134,8 +134,7 @@ Feature: Cluster leader failover
         INHERIT ALL
         PARAMETRIZED BY by_notification_source
         SET tenant = message.tenant
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       CREATE HTTP ENDPOINT INGESTOR notifications_a_ingestor
         FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
@@ -143,8 +142,7 @@ Feature: Cluster leader failover
         INHERIT ALL
         PARAMETRIZED BY by_notifications_a_source
         SET user_id = message.user_id
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       CREATE HTTP ENDPOINT INGESTOR notifications_b_ingestor
         FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
@@ -152,8 +150,7 @@ Feature: Cluster leader failover
         INHERIT ALL
         PARAMETRIZED BY by_notifications_a_source
         SET user_id = message.user_id
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       CREATE HTTP ENDPOINT INGESTOR transaction_ingestor
         FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING transaction_codec
@@ -161,8 +158,7 @@ Feature: Cluster leader failover
         INHERIT ALL
         PARAMETRIZED BY by_transaction_source
         SET transaction_id = message.transaction_id
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       CREATE HTTP ENDPOINT INGESTOR metric_ingestor
         FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING metric_codec
@@ -170,8 +166,7 @@ Feature: Cluster leader failover
         INHERIT ALL
         PARAMETRIZED BY by_metric_source
         SET tenant = message.tenant
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       CREATE HTTP ENDPOINT INGESTOR feature_ingestor
         FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING features_codec
@@ -179,8 +174,7 @@ Feature: Cluster leader failover
         INHERIT ALL
         PARAMETRIZED BY by_feature_source
         SET tenant = message.tenant
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       <create_statement>;
       COMMIT;
       SHOW CLUSTER STATUS;
@@ -192,15 +186,15 @@ Feature: Cluster leader failover
     And within "20s" node "{{expected_promoted_replica}}" eventually reports scheduled "<node_kind>" "<node_name>" owner equals placeholder "expected_promoted_replica"
 
     Examples:
-      | node_kind        | node_name           | vector_type   | score_type    | create_statement                                                                                                                                                                                                                                                                                                                                                                             |
-      | ingestor         | ingestor            | ARRAY<F32, 2> | ARRAY<F32, 1> | CREATE KAFKA TOPIC INGESTOR ingestor FROM kafka_main TOPIC 'notifications_{{test_id}}' OFFSET BY CONSUMER GROUP 'nervix_cucumber_{{test_id}}' START AT EARLIEST MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 5s ON QUIESCE SUSPEND DECODE USING notification_codec TO source_only INHERIT ALL UNPARAMETRIZED FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON GENERAL ERROR LOG |
-      | reingestor       | tenant_partition    | ARRAY<F32, 2> | ARRAY<F32, 1> | CREATE REINGESTOR tenant_partition FROM notifications TO tenant_notifications INHERIT ALL PARAMETRIZED BY by_tenant_partition SET tenant = message.tenant FLUSH EACH 100ms MAX BATCH SIZE 1MiB                                                                                                                                                                                               |
-      | junction         | join_streams        | ARRAY<F32, 2> | ARRAY<F32, 1> | CREATE JUNCTION join_streams FROM notifications_a, notifications_b PARAMETRIZED BY by_notifications_a_source TO notifications_all INHERIT ALL FLUSH EACH 100ms MAX BATCH SIZE 1MiB                                                                                                                                                                                                           |
-      | deduplicator     | dedup_txns          | ARRAY<F32, 2> | ARRAY<F32, 1> | CREATE DEDUPLICATOR dedup_txns FROM inbound DEDUPLICATE ON input.transaction_id MAX TIME 10m PARAMETRIZED BY by_transaction_source TO deduped INHERIT ALL FLUSH EACH 100ms MAX BATCH SIZE 1MiB                                                                                                                                                                                               |
-      | window_processor | latency_window      | ARRAY<F32, 2> | ARRAY<F32, 1> | CREATE WINDOW PROCESSOR latency_window FROM metrics WIDTH 10s DURATION STEP 5s DURATION PARAMETRIZED BY by_metric_source TO metric_summaries SET tenant = FIRST(input.tenant), total_latency = SUM(input.latency)                                                                                                                                                                            |
-      | generator        | synth_notifications | ARRAY<F32, 2> | ARRAY<F32, 1> | CREATE GENERATOR synth_notifications USING MATERIALIZED STATE notifications EACH 100ms PARAMETRIZED BY by_notification_source TO generated_notifications SET user_id = relay_state.notifications.user_id, tenant = relay_state.notifications.tenant, level = relay_state.notifications.level FLUSH IMMEDIATE                                                                                 |
-      | inferencer       | score_model         | ARRAY<F32, 2> | ARRAY<F32, 1> | CREATE INFERENCER score_model FROM features USING RESOURCE fraud_model VERSION 1 FILE 'models/simple_score.onnx' WORKING MEMORY RELEASED INPUTS { "features" DENSE TENSOR<F32>[2] = input.vector } OUTPUT SCHEMA { "score" DENSE TENSOR<F32>[1] } PARAMETRIZED BY by_feature_source TO scored SET score = score FLUSH IMMEDIATE                                                              |
-      | emitter          | kafka_emit          | ARRAY<F32, 2> | ARRAY<F32, 1> | CREATE KAFKA TOPIC EMITTER kafka_emit FROM notifications TO kafka_main TOPIC 'notifications_out' MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING notification_codec INHERIT ALL FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON GENERAL ERROR LOG                                                                                                                                        |
+      | node_kind        | node_name           | vector_type   | score_type    | create_statement                                                                                                                                                                                                                                                                                                                                                        |
+      | ingestor         | ingestor            | ARRAY<F32, 2> | ARRAY<F32, 1> | CREATE KAFKA TOPIC INGESTOR ingestor FROM kafka_main TOPIC 'notifications_{{test_id}}' OFFSET BY CONSUMER GROUP 'nervix_cucumber_{{test_id}}' START AT EARLIEST MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 5s ON QUIESCE SUSPEND DECODE USING notification_codec TO source_only INHERIT ALL UNPARAMETRIZED FLUSH EACH 100ms MAX BATCH SIZE 1MiB |
+      | reingestor       | tenant_partition    | ARRAY<F32, 2> | ARRAY<F32, 1> | CREATE REINGESTOR tenant_partition FROM notifications TO tenant_notifications INHERIT ALL PARAMETRIZED BY by_tenant_partition SET tenant = message.tenant FLUSH EACH 100ms MAX BATCH SIZE 1MiB                                                                                                                                                                          |
+      | junction         | join_streams        | ARRAY<F32, 2> | ARRAY<F32, 1> | CREATE JUNCTION join_streams FROM notifications_a, notifications_b PARAMETRIZED BY by_notifications_a_source TO notifications_all INHERIT ALL FLUSH EACH 100ms MAX BATCH SIZE 1MiB                                                                                                                                                                                      |
+      | deduplicator     | dedup_txns          | ARRAY<F32, 2> | ARRAY<F32, 1> | CREATE DEDUPLICATOR dedup_txns FROM inbound DEDUPLICATE ON input.transaction_id MAX TIME 10m PARAMETRIZED BY by_transaction_source TO deduped INHERIT ALL FLUSH EACH 100ms MAX BATCH SIZE 1MiB                                                                                                                                                                          |
+      | window_processor | latency_window      | ARRAY<F32, 2> | ARRAY<F32, 1> | CREATE WINDOW PROCESSOR latency_window FROM metrics WIDTH 10s DURATION STEP 5s DURATION PARAMETRIZED BY by_metric_source TO metric_summaries SET tenant = FIRST(input.tenant), total_latency = SUM(input.latency)                                                                                                                                                       |
+      | generator        | synth_notifications | ARRAY<F32, 2> | ARRAY<F32, 1> | CREATE GENERATOR synth_notifications USING MATERIALIZED STATE notifications EACH 100ms PARAMETRIZED BY by_notification_source TO generated_notifications SET user_id = relay_state.notifications.user_id, tenant = relay_state.notifications.tenant, level = relay_state.notifications.level FLUSH IMMEDIATE                                                            |
+      | inferencer       | score_model         | ARRAY<F32, 2> | ARRAY<F32, 1> | CREATE INFERENCER score_model FROM features USING RESOURCE fraud_model VERSION 1 FILE 'models/simple_score.onnx' WORKING MEMORY RELEASED INPUTS { "features" DENSE TENSOR<F32>[2] = input.vector } OUTPUT SCHEMA { "score" DENSE TENSOR<F32>[1] } PARAMETRIZED BY by_feature_source TO scored SET score = score FLUSH IMMEDIATE                                         |
+      | emitter          | kafka_emit          | ARRAY<F32, 2> | ARRAY<F32, 1> | CREATE KAFKA TOPIC EMITTER kafka_emit FROM notifications TO kafka_main TOPIC 'notifications_out' MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING notification_codec INHERIT ALL FLUSH EACH 100ms MAX BATCH SIZE 1MiB                                                                                                                                        |
 
   Scenario Outline: Dead scheduled node primary failover falls back to another live node without a replica
     Given Kafka is running
@@ -270,8 +264,8 @@ Feature: Cluster leader failover
       CREATE IF NOT EXISTS SCHEMA tenant_branch ( tenant STRING );
       CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
       CREATE IF NOT EXISTS SCHEMA transaction_id_branch ( transaction_id STRING );
-      CREATE IF NOT EXISTS PARAMETRIZER by_tenant_partition SCHEMA tenant_branch TTL 5m;
-      CREATE IF NOT EXISTS PARAMETRIZER by_notification_source SCHEMA tenant_branch TTL 5m;
+      CREATE IF NOT EXISTS PARAMETRIZER by_tenant_partition SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
+      CREATE IF NOT EXISTS PARAMETRIZER by_notification_source SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_notification_source WITH MATERIALIZED STATE LAST BY TIMESTAMP;
       CREATE RELAY source_only SCHEMA notification UNPARAMETRIZED;
       CREATE RELAY generated_notifications SCHEMA notification PARAMETRIZED BY by_notification_source;
@@ -279,17 +273,17 @@ Feature: Cluster leader failover
       CREATE RELAY errors_ss SCHEMA notification PARAMETRIZED BY by_notification_source;
       CREATE RELAY info_ss SCHEMA notification PARAMETRIZED BY by_notification_source;
       CREATE RELAY forwarded_notifications SCHEMA notification PARAMETRIZED BY by_notification_source;
-      CREATE IF NOT EXISTS PARAMETRIZER by_notifications_a_source SCHEMA user_id_branch TTL 5m;
+      CREATE IF NOT EXISTS PARAMETRIZER by_notifications_a_source SCHEMA user_id_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY notifications_a SCHEMA notification PARAMETRIZED BY by_notifications_a_source;
       CREATE RELAY notifications_b SCHEMA notification PARAMETRIZED BY by_notifications_a_source;
       CREATE RELAY notifications_all SCHEMA notification PARAMETRIZED BY by_notifications_a_source;
-      CREATE IF NOT EXISTS PARAMETRIZER by_transaction_source SCHEMA transaction_id_branch TTL 5m;
+      CREATE IF NOT EXISTS PARAMETRIZER by_transaction_source SCHEMA transaction_id_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY inbound SCHEMA transaction PARAMETRIZED BY by_transaction_source;
       CREATE RELAY deduped SCHEMA transaction PARAMETRIZED BY by_transaction_source;
-      CREATE IF NOT EXISTS PARAMETRIZER by_metric_source SCHEMA tenant_branch TTL 5m;
+      CREATE IF NOT EXISTS PARAMETRIZER by_metric_source SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY metrics SCHEMA metric PARAMETRIZED BY by_metric_source;
       CREATE RELAY metric_summaries SCHEMA metric_summary PARAMETRIZED BY by_metric_source;
-      CREATE IF NOT EXISTS PARAMETRIZER by_feature_source SCHEMA tenant_branch TTL 5m;
+      CREATE IF NOT EXISTS PARAMETRIZER by_feature_source SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY features SCHEMA features PARAMETRIZED BY by_feature_source;
       CREATE RELAY scored SCHEMA scored PARAMETRIZED BY by_feature_source;
       CREATE VHOST edge http-{{test_id}}.example.com;
@@ -307,8 +301,7 @@ Feature: Cluster leader failover
         INHERIT ALL
         PARAMETRIZED BY by_notification_source
         SET tenant = message.tenant
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       CREATE HTTP ENDPOINT INGESTOR notifications_a_ingestor
         FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
@@ -316,8 +309,7 @@ Feature: Cluster leader failover
         INHERIT ALL
         PARAMETRIZED BY by_notifications_a_source
         SET user_id = message.user_id
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       CREATE HTTP ENDPOINT INGESTOR notifications_b_ingestor
         FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
@@ -325,8 +317,7 @@ Feature: Cluster leader failover
         INHERIT ALL
         PARAMETRIZED BY by_notifications_a_source
         SET user_id = message.user_id
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       CREATE HTTP ENDPOINT INGESTOR transaction_ingestor
         FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING transaction_codec
@@ -334,8 +325,7 @@ Feature: Cluster leader failover
         INHERIT ALL
         PARAMETRIZED BY by_transaction_source
         SET transaction_id = message.transaction_id
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       CREATE HTTP ENDPOINT INGESTOR metric_ingestor
         FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING metric_codec
@@ -343,8 +333,7 @@ Feature: Cluster leader failover
         INHERIT ALL
         PARAMETRIZED BY by_metric_source
         SET tenant = message.tenant
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       CREATE HTTP ENDPOINT INGESTOR feature_ingestor
         FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING features_codec
@@ -352,8 +341,7 @@ Feature: Cluster leader failover
         INHERIT ALL
         PARAMETRIZED BY by_feature_source
         SET tenant = message.tenant
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       <create_statement>;
       COMMIT;
       SHOW CLUSTER STATUS;
@@ -365,12 +353,12 @@ Feature: Cluster leader failover
     And within "20s" node "{{query_node}}" eventually reports scheduled "<node_kind>" "<node_name>" owner different from placeholder "failed_primary_node"
 
     Examples:
-      | node_kind        | node_name           | vector_type   | score_type    | create_statement                                                                                                                                                                                                                                                                                                                                                                             |
-      | ingestor         | ingestor            | ARRAY<F32, 2> | ARRAY<F32, 1> | CREATE KAFKA TOPIC INGESTOR ingestor FROM kafka_main TOPIC 'notifications_{{test_id}}' OFFSET BY CONSUMER GROUP 'nervix_cucumber_{{test_id}}' START AT EARLIEST MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 5s ON QUIESCE SUSPEND DECODE USING notification_codec TO source_only INHERIT ALL UNPARAMETRIZED FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON GENERAL ERROR LOG |
-      | reingestor       | tenant_partition    | ARRAY<F32, 2> | ARRAY<F32, 1> | CREATE REINGESTOR tenant_partition FROM notifications TO tenant_notifications INHERIT ALL PARAMETRIZED BY by_tenant_partition SET tenant = message.tenant FLUSH EACH 100ms MAX BATCH SIZE 1MiB                                                                                                                                                                                               |
-      | junction         | join_streams        | ARRAY<F32, 2> | ARRAY<F32, 1> | CREATE JUNCTION join_streams FROM notifications_a, notifications_b PARAMETRIZED BY by_notifications_a_source TO notifications_all INHERIT ALL FLUSH EACH 100ms MAX BATCH SIZE 1MiB                                                                                                                                                                                                           |
-      | deduplicator     | dedup_txns          | ARRAY<F32, 2> | ARRAY<F32, 1> | CREATE DEDUPLICATOR dedup_txns FROM inbound DEDUPLICATE ON input.transaction_id MAX TIME 10m PARAMETRIZED BY by_transaction_source TO deduped INHERIT ALL FLUSH EACH 100ms MAX BATCH SIZE 1MiB                                                                                                                                                                                               |
-      | window_processor | latency_window      | ARRAY<F32, 2> | ARRAY<F32, 1> | CREATE WINDOW PROCESSOR latency_window FROM metrics WIDTH 10s DURATION STEP 5s DURATION PARAMETRIZED BY by_metric_source TO metric_summaries SET tenant = FIRST(input.tenant), total_latency = SUM(input.latency)                                                                                                                                                                            |
-      | generator        | synth_notifications | ARRAY<F32, 2> | ARRAY<F32, 1> | CREATE GENERATOR synth_notifications USING MATERIALIZED STATE notifications EACH 100ms PARAMETRIZED BY by_notification_source TO generated_notifications SET user_id = relay_state.notifications.user_id, tenant = relay_state.notifications.tenant, level = relay_state.notifications.level FLUSH IMMEDIATE                                                                                 |
-      | inferencer       | score_model         | ARRAY<F32, 2> | ARRAY<F32, 1> | CREATE INFERENCER score_model FROM features USING RESOURCE fraud_model VERSION 1 FILE 'models/simple_score.onnx' WORKING MEMORY RELEASED INPUTS { "features" DENSE TENSOR<F32>[2] = input.vector } OUTPUT SCHEMA { "score" DENSE TENSOR<F32>[1] } PARAMETRIZED BY by_feature_source TO scored SET score = score FLUSH IMMEDIATE                                                              |
-      | emitter          | kafka_emit          | ARRAY<F32, 2> | ARRAY<F32, 1> | CREATE KAFKA TOPIC EMITTER kafka_emit FROM notifications TO kafka_main TOPIC 'notifications_out' MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING notification_codec INHERIT ALL FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON GENERAL ERROR LOG                                                                                                                                        |
+      | node_kind        | node_name           | vector_type   | score_type    | create_statement                                                                                                                                                                                                                                                                                                                                                        |
+      | ingestor         | ingestor            | ARRAY<F32, 2> | ARRAY<F32, 1> | CREATE KAFKA TOPIC INGESTOR ingestor FROM kafka_main TOPIC 'notifications_{{test_id}}' OFFSET BY CONSUMER GROUP 'nervix_cucumber_{{test_id}}' START AT EARLIEST MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 5s ON QUIESCE SUSPEND DECODE USING notification_codec TO source_only INHERIT ALL UNPARAMETRIZED FLUSH EACH 100ms MAX BATCH SIZE 1MiB |
+      | reingestor       | tenant_partition    | ARRAY<F32, 2> | ARRAY<F32, 1> | CREATE REINGESTOR tenant_partition FROM notifications TO tenant_notifications INHERIT ALL PARAMETRIZED BY by_tenant_partition SET tenant = message.tenant FLUSH EACH 100ms MAX BATCH SIZE 1MiB                                                                                                                                                                          |
+      | junction         | join_streams        | ARRAY<F32, 2> | ARRAY<F32, 1> | CREATE JUNCTION join_streams FROM notifications_a, notifications_b PARAMETRIZED BY by_notifications_a_source TO notifications_all INHERIT ALL FLUSH EACH 100ms MAX BATCH SIZE 1MiB                                                                                                                                                                                      |
+      | deduplicator     | dedup_txns          | ARRAY<F32, 2> | ARRAY<F32, 1> | CREATE DEDUPLICATOR dedup_txns FROM inbound DEDUPLICATE ON input.transaction_id MAX TIME 10m PARAMETRIZED BY by_transaction_source TO deduped INHERIT ALL FLUSH EACH 100ms MAX BATCH SIZE 1MiB                                                                                                                                                                          |
+      | window_processor | latency_window      | ARRAY<F32, 2> | ARRAY<F32, 1> | CREATE WINDOW PROCESSOR latency_window FROM metrics WIDTH 10s DURATION STEP 5s DURATION PARAMETRIZED BY by_metric_source TO metric_summaries SET tenant = FIRST(input.tenant), total_latency = SUM(input.latency)                                                                                                                                                       |
+      | generator        | synth_notifications | ARRAY<F32, 2> | ARRAY<F32, 1> | CREATE GENERATOR synth_notifications USING MATERIALIZED STATE notifications EACH 100ms PARAMETRIZED BY by_notification_source TO generated_notifications SET user_id = relay_state.notifications.user_id, tenant = relay_state.notifications.tenant, level = relay_state.notifications.level FLUSH IMMEDIATE                                                            |
+      | inferencer       | score_model         | ARRAY<F32, 2> | ARRAY<F32, 1> | CREATE INFERENCER score_model FROM features USING RESOURCE fraud_model VERSION 1 FILE 'models/simple_score.onnx' WORKING MEMORY RELEASED INPUTS { "features" DENSE TENSOR<F32>[2] = input.vector } OUTPUT SCHEMA { "score" DENSE TENSOR<F32>[1] } PARAMETRIZED BY by_feature_source TO scored SET score = score FLUSH IMMEDIATE                                         |
+      | emitter          | kafka_emit          | ARRAY<F32, 2> | ARRAY<F32, 1> | CREATE KAFKA TOPIC EMITTER kafka_emit FROM notifications TO kafka_main TOPIC 'notifications_out' MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING notification_codec INHERIT ALL FLUSH EACH 100ms MAX BATCH SIZE 1MiB                                                                                                                                        |

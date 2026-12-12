@@ -15,7 +15,7 @@ use super::*;
 pub(super) fn mode<'src>()
 -> impl Parser<'src, &'src [Token], SentryEventPublishingMode, extra::Err<ParseError<'src>>> + Clone
 {
-    request_mode!(SentryEventPublishingMode)
+    request_mode!(SentryEventPublishingMode, SentryEventEmitter)
 }
 
 pub(super) fn event_body<'src>(
@@ -69,8 +69,7 @@ mod tests {
     fn statement(option: &str) -> String {
         format!(
             "CREATE SENTRY EVENT EMITTER outgoing FROM errors TO client {option} MODE ACK RETRY \
-             POLICY BACKOFF 100ms MAX 1s ENCODE USING event_codec INHERIT ALL FLUSH IMMEDIATE ON \
-             GENERAL ERROR LOG;"
+             POLICY BACKOFF 100ms MAX 1s ENCODE USING event_codec INHERIT ALL FLUSH IMMEDIATE;"
         )
     }
 

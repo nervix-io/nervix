@@ -10,6 +10,7 @@
     nervix::layer(harness, reason = "owns the test harness boundary declared above")
 )]
 
+use meticulous::ResultExt as _;
 use nervix_arbitrary::{Arbitrary, Domain, Entropy};
 use nervix_models::{
     ClientConfigEntry, CreateClientZeroMq, EmitterEntity, EmitterEntityKind, Model, ZeroMqEmitter,
@@ -32,10 +33,20 @@ fn client_entries(entropy: &mut Entropy<'_>) -> Vec<ClientConfigEntry> {
         2 => format!("tcp://broker.example.invalid:{port}"),
         _ => format!("ipc:///tmp/nervix-{port}.sock"),
     };
-    let mut entries = vec![ClientConfigEntry {
-        key: "addr".to_owned(),
-        value: address,
-    }];
+    // Every client states the largest message its sockets admit, at most one allocation's bytes.
+    let largest_message = u64::try_from(isize::MAX)
+        .assured("isize::MAX is positive and fits u64 on every supported target");
+    let max_message_size = entropy.boundary_biased(1..=largest_message);
+    let mut entries = vec![
+        ClientConfigEntry {
+            key: "addr".to_owned(),
+            value: address,
+        },
+        ClientConfigEntry {
+            key: "max_message_size".to_owned(),
+            value: max_message_size.to_string(),
+        },
+    ];
     if let Some(bind) = entropy.pick([None, Some("TRUE"), Some("False")]) {
         entries.push(ClientConfigEntry {
             key: "bind".to_owned(),
@@ -77,7 +88,7 @@ fn bolero_zeromq_push_plan_keeps_socket_settings_in_order() {
                 labels: Default::default(),
                 name: declared.client.clone(),
                 mount: None,
-                config: entries.clone(),
+                config: entries.clone().into(),
             });
             let EmitterConnectorPlan::ZeroMq(ZeroMqEmitterPlan::Push(plan)) =
                 planned(&emitter, &client)

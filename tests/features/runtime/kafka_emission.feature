@@ -1,6 +1,6 @@
 Feature: Kafka emission
   @kafka_emitter_topic_verification
-  Scenario Outline: Kafka emitter reports a missing topic and sends the waiting record after the operator creates it
+  Scenario Outline: Kafka emitter lets its broker create a missing topic before delivering a record
     Given Kafka is running
     And runtime replication is configured with replica count 0 and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
@@ -20,7 +20,7 @@ Feature: Kafka emission
         FROM events_endpoint MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO events INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE KAFKA CLIENT kafka_main CONFIG {
         'bootstrap.servers' = '{{kafka_addr}}',
         'socket.timeout.ms' = '5000'
@@ -28,20 +28,14 @@ Feature: Kafka emission
       CREATE KAFKA TOPIC EMITTER publishing FROM events
         TO kafka_main TOPIC 'missing_output_{{test_id}}'
           MODE <mode> RETRY POLICY BACKOFF 200ms MAX 1s
-        ENCODE USING event_codec INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        ENCODE USING event_codec INHERIT ALL FLUSH IMMEDIATE;
       START;
       """
-    Then within "30s" DESCRIBE EMITTER "publishing" on the leader node contains
-      """
-      misconfigured: topic 'missing_output_{{test_id}}' does not exist
-      """
-    And Kafka topic "missing_output_{{test_id}}" does not exist
     When http payload is posted to host "kafka-missing-{{test_id}}.example.com" path "/events"
       """
       {"seq":42}
       """
-    Then Kafka topic "missing_output_{{test_id}}" does not exist
-    When the operator provisions Kafka topic "missing_output_{{test_id}}" with 1 partitions
+    Then within "30s" Kafka topic "missing_output_{{test_id}}" exists
     Given Kafka topic "missing_output_{{test_id}}" is observed
     Then within "30s" the observed broker receives exactly these payloads
       """
@@ -53,6 +47,182 @@ Feature: Kafka emission
       | cluster_size | mode                           |
       | 1            | NO ACK                         |
       | 3            | ACK SEQUENTIAL ACK TIMEOUT 30s |
+
+  @kafka_emitter_topic_verification
+  Scenario Outline: Kafka emitter reports a missing topic when its broker refuses to create it
+    Given a scenario-owned Kafka broker with topic auto-creation disabled is running
+    And runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE SCHEMA event ( seq I64 );
+      CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( seq integer );
+      CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
+      CREATE VHOST edge kafka-no-create-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT events_endpoint ON edge PATH '/events';
+      CREATE HTTP ENDPOINT INGESTOR http_events
+        FROM events_endpoint MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
+        TO events INHERIT ALL UNPARAMETRIZED
+        FLUSH IMMEDIATE;
+      CREATE KAFKA CLIENT kafka_main CONFIG {
+        'bootstrap.servers' = '{{owned_kafka_addr}}',
+        'socket.timeout.ms' = '2000',
+        'allow.auto.create.topics' = 'true'
+      };
+      CREATE KAFKA TOPIC EMITTER publishing FROM events
+        TO kafka_main TOPIC 'missing_output_{{test_id}}'
+          MODE <mode> RETRY POLICY BACKOFF 200ms MAX 1s
+        ENCODE USING event_codec INHERIT ALL FLUSH IMMEDIATE;
+      START;
+      """
+    Then within "30s" DESCRIBE EMITTER "publishing" on the leader node contains
+      """
+      misconfigured: topic 'missing_output_{{test_id}}' does not exist
+      """
+    And scenario-owned Kafka topic "missing_output_{{test_id}}" does not exist
+    When http payload is posted to host "kafka-no-create-{{test_id}}.example.com" path "/events"
+      """
+      {"seq":42}
+      """
+    Then within "30s" DESCRIBE EMITTER "publishing" on the leader node contains
+      """
+      misconfigured: topic 'missing_output_{{test_id}}' does not exist
+      """
+    And scenario-owned Kafka topic "missing_output_{{test_id}}" does not exist
+
+    Examples:
+      | cluster_size | mode                           |
+      | 1            | NO ACK                         |
+      | 3            | ACK SEQUENTIAL ACK TIMEOUT 30s |
+
+  @kafka_emitter_topic_verification
+  Scenario Outline: Kafka client setting controls whether an emitter asks its broker to create a topic
+    Given Kafka is running
+    And runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE SCHEMA event ( seq I64 );
+      CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( seq integer );
+      CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
+      CREATE VHOST edge kafka-config-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT events_endpoint ON edge PATH '/events';
+      CREATE HTTP ENDPOINT INGESTOR http_events
+        FROM events_endpoint MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
+        TO events INHERIT ALL UNPARAMETRIZED
+        FLUSH IMMEDIATE;
+      CREATE KAFKA CLIENT kafka_main CONFIG {
+        'bootstrap.servers' = '{{kafka_addr}}',
+        'allow.auto.create.topics' = 'false'
+      };
+      CREATE KAFKA TOPIC EMITTER publishing FROM events
+        TO kafka_main TOPIC 'configured_output_{{test_id}}'
+          MODE <mode> RETRY POLICY BACKOFF 200ms MAX 1s
+        ENCODE USING event_codec INHERIT ALL FLUSH IMMEDIATE;
+      START;
+      """
+    Then within "30s" DESCRIBE EMITTER "publishing" on the leader node contains
+      """
+      misconfigured: topic 'configured_output_{{test_id}}' does not exist
+      """
+    And Kafka topic "configured_output_{{test_id}}" does not exist
+    When these Plexus commands are executed on the leader node
+      """
+      ALTER CLIENT kafka_main SET CONFIG {
+        'bootstrap.servers' = '{{kafka_addr}}',
+        'allow.auto.create.topics' = 'true'
+      };
+      """
+    And http payload is posted to host "kafka-config-{{test_id}}.example.com" path "/events"
+      """
+      {"seq":42}
+      """
+    Then within "30s" Kafka topic "configured_output_{{test_id}}" exists
+    Given Kafka topic "configured_output_{{test_id}}" is observed
+    Then within "30s" the observed broker receives exactly these payloads
+      """
+      {"seq":42}
+      """
+
+    Examples:
+      | cluster_size | mode                           |
+      | 1            | NO ACK                         |
+      | 3            | ACK SEQUENTIAL ACK TIMEOUT 30s |
+
+  # A topic deleted while an emitter writes to it fails the write that reaches it with the driver's
+  # own answer. Before its next attempt the emitter looks the topic up again, as it does before it
+  # first publishes, and reports the missing topic by name. The broker creates no topic, so neither
+  # the producer nor that lookup brings the deleted one back.
+  @kafka_emitter_topic_verification
+  Scenario Outline: Kafka emitter reports a topic deleted while it writes to it as missing
+    Given a scenario-owned Kafka broker with topic auto-creation disabled is running
+    And the scenario-owned Kafka broker has topic "vanishing_{{test_id}}"
+    And runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    And client "observer" is connected to the leader node
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE SCHEMA event ( seq I64 );
+      CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( seq integer );
+      CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
+      CREATE VHOST edge kafka-vanishing-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT events_endpoint ON edge PATH '/events';
+      CREATE HTTP ENDPOINT INGESTOR http_events
+        FROM events_endpoint MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
+        TO events INHERIT ALL UNPARAMETRIZED
+        FLUSH IMMEDIATE;
+      CREATE KAFKA CLIENT kafka_main CONFIG {
+        'bootstrap.servers' = '{{owned_kafka_addr}}',
+        'socket.timeout.ms' = '2000'
+      };
+      CREATE KAFKA TOPIC EMITTER publishing FROM events
+        TO kafka_main TOPIC 'vanishing_{{test_id}}'
+          MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 1s
+        ENCODE USING event_codec INHERIT ALL FLUSH IMMEDIATE;
+      START;
+      """
+    And http payload is posted to host "kafka-vanishing-{{test_id}}.example.com" path "/events"
+      """
+      {"seq":1}
+      """
+    Then within "30s" the scenario-owned Kafka broker has stored these payloads of topic "vanishing_{{test_id}}", each at least once
+      """
+      {"seq":1}
+      """
+    When the scenario-owned Kafka broker deletes topic "vanishing_{{test_id}}"
+    And http payload is posted to host "kafka-vanishing-{{test_id}}.example.com" path "/events"
+      """
+      {"seq":2}
+      """
+    Then within "120s" DESCRIBE EMITTER "publishing" on the leader node contains
+      """
+      misconfigured: topic 'vanishing_{{test_id}}' does not exist
+      """
+    And within "60s" client "observer" receives a runtime error containing "failed to flush KAFKA rows for emitter 'publishing'"
+    And scenario-owned Kafka topic "vanishing_{{test_id}}" does not exist
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
 
   @kafka_client_authentication
   Scenario Outline: Kafka connectors report a refused password and recover when the operator changes just the password
@@ -84,11 +254,11 @@ Feature: Kafka emission
         FROM kafka_main TOPIC 'authenticated_input_{{test_id}}'
         OFFSET BY CONSUMER GROUP 'authentication_{{test_id}}' START AT EARLIEST
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING event_codec
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE KAFKA TOPIC EMITTER publishing FROM events
         TO kafka_main TOPIC 'authenticated_output_{{test_id}}'
           MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 1s
-        ENCODE USING event_codec INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        ENCODE USING event_codec INHERIT ALL FLUSH IMMEDIATE;
       START;
       """
     Then within "30s" DESCRIBE INGESTOR "reading" on the leader node contains
@@ -103,12 +273,12 @@ Feature: Kafka emission
       """
       {"seq":42}
       """
-    And these Plexus commands fail with "client config key 'allow.auto.create.topics' is reserved for Nervix"
+    And these Plexus commands fail with "client config key 'delivery.report.only.error' is reserved for Nervix"
       """
       ALTER CLIENT kafka_main SET CONFIG {
         'sasl.password' = 'kafka-fixture-password',
         'client.id' = 'rejected-edit',
-        'allow.auto.create.topics' = 'true'
+        'delivery.report.only.error' = 'true'
       };
       """
     And these Plexus commands are executed on the leader node
@@ -182,18 +352,16 @@ Feature: Kafka emission
         FROM queue_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING queue_ingest_codec
         TO queue_events INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE KAFKA CLIENT small_queue CONFIG {
-        'bootstrap.servers' = '{{kafka_addr}}',
-        'queue.buffering.max.messages' = '2',
-        'linger.ms' = '200'
-      };
+        'bootstrap.servers' = '{{kafka_addr}}'
+      } EMITTER { 'queue.buffering.max.messages' = '2', 'linger.ms' = '200' };
       CREATE KAFKA TOPIC EMITTER queue_output FROM queue_events
         TO small_queue TOPIC 'small_queue_{{test_id}}'
           MODE ACK PARALLEL MAX 8 ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
         ENCODE USING queue_codec
         INHERIT ALL
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     When http payload is posted to node "node-1" with host "small-queue-{{test_id}}.example.com" path "/events"
@@ -270,13 +438,13 @@ Feature: Kafka emission
         FROM events_endpoint MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING incoming_codec
         TO events INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE KAFKA CLIENT kafka_main CONFIG { 'bootstrap.servers' = '{{kafka_addr}}' };
       CREATE KAFKA TOPIC EMITTER kafka_events FROM events
         TO kafka_main TOPIC 'columnar_json_out_{{test_id}}'
           MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING outgoing_codec
         INHERIT ALL EXCEPT secret
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     And http payload is posted to host "http-{{test_id}}.example.com" path "/events"
@@ -346,7 +514,7 @@ Feature: Kafka emission
 
       CREATE IF NOT EXISTS SCHEMA tenant_branch ( tenant STRING );
 
-      CREATE IF NOT EXISTS PARAMETRIZER by_mqtt_notifications SCHEMA tenant_branch TTL 5m;
+      CREATE IF NOT EXISTS PARAMETRIZER by_mqtt_notifications SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_mqtt_notifications;
 
       CREATE MQTT CLIENT mqtt_ingress
@@ -363,8 +531,7 @@ Feature: Kafka emission
           INHERIT ALL
           PARAMETRIZED BY by_mqtt_notifications
           SET tenant = message.tenant
-          FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+          FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
 
       CREATE KAFKA CLIENT kafka_main
         CONFIG {
@@ -381,8 +548,7 @@ Feature: Kafka emission
         INVOKE write_header(lower("TENANT"), output.tenant),
                write_header(lower("ROUTE"), "primary"),
                write_header(lower("ROUTE"), output.normalized)
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       START;
       """
     And MQTT message is published to topic "notifications_headers_in_{{test_id}}"
@@ -427,7 +593,7 @@ Feature: Kafka emission
         FROM WIRE SCHEMA notification_wire
         TO SCHEMA notification;
         CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
-        CREATE IF NOT EXISTS PARAMETRIZER by_mqtt_notifications SCHEMA user_id_branch TTL 5m;
+        CREATE IF NOT EXISTS PARAMETRIZER by_mqtt_notifications SCHEMA user_id_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
         CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_mqtt_notifications;
         CREATE MQTT CLIENT mqtt_ingress
         CONFIG {
@@ -441,16 +607,14 @@ Feature: Kafka emission
         INHERIT ALL
         PARAMETRIZED BY by_mqtt_notifications
         SET user_id = message.user_id
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE KAFKA CLIENT kafka_main
         CONFIG {
           'bootstrap.servers' = '{{kafka_addr}}'
         };
         CREATE KAFKA TOPIC EMITTER kafka_notifications FROM notifications TO kafka_main TOPIC 'notifications_out_{{test_id}}' MODE ACK PARALLEL MAX 2 ACK TIMEOUT 5s RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING notification_codec
         INHERIT ALL
-        FLUSH EACH 2s MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 2s MAX BATCH SIZE 1MiB;
         START;
       """
     And emitter "kafka_notifications" enters stall mode
@@ -499,7 +663,7 @@ Feature: Kafka emission
         FROM WIRE SCHEMA notification_wire
         TO SCHEMA notification;
       CREATE SCHEMA user_id_branch ( user_id I64 );
-      CREATE PARAMETRIZER by_kafka_notifications SCHEMA user_id_branch TTL 5m;
+      CREATE PARAMETRIZER by_kafka_notifications SCHEMA user_id_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_kafka_notifications;
       CREATE KAFKA CLIENT kafka_ingress CONFIG {
         'bootstrap.servers' = '{{kafka_addr}}'
@@ -518,16 +682,14 @@ Feature: Kafka emission
           INHERIT ALL
           PARAMETRIZED BY by_kafka_notifications
           SET user_id = message.user_id
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE KAFKA TOPIC EMITTER kafka_mode_boundary FROM notifications
         ATTACHED
         TO kafka_sink TOPIC 'mode_boundary_out_{{test_id}}'
           MODE <publishing_mode>
           ENCODE USING notification_codec
         INHERIT ALL
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     Then Kafka consumer group "mode_boundary_group_{{test_id}}" eventually has 1 consumers
@@ -587,8 +749,7 @@ Feature: Kafka emission
       TO notifications
       INHERIT ALL
       UNPARAMETRIZED
-      FLUSH IMMEDIATE
-      ON GENERAL ERROR LOG;
+      FLUSH IMMEDIATE;
       CREATE KAFKA TOPIC EMITTER kafka_detached_confirming
       FROM notifications
       DETACHED
@@ -596,8 +757,7 @@ Feature: Kafka emission
         MODE ACK SEQUENTIAL ACK TIMEOUT 300ms RETRY POLICY BACKOFF 100ms MAX 200ms
         ENCODE USING notification_codec
       INHERIT ALL
-      FLUSH IMMEDIATE
-      ON GENERAL ERROR LOG;
+      FLUSH IMMEDIATE;
       START;
       """
     Then Kafka consumer group "detached_confirming_group_{{test_id}}" eventually has 1 consumers
@@ -648,9 +808,8 @@ Feature: Kafka emission
         'bootstrap.servers' = '{{kafka_addr}}'
       };
       CREATE KAFKA CLIENT kafka_sink CONFIG {
-        'bootstrap.servers' = '{{mock_kafka_addr}}',
-        'queue.buffering.max.messages' = '1'
-      };
+        'bootstrap.servers' = '{{mock_kafka_addr}}'
+      } EMITTER { 'queue.buffering.max.messages' = '1' };
       CREATE KAFKA TOPIC INGESTOR kafka_notifications
       FROM kafka_ingress TOPIC 'stale_copy_in_{{test_id}}'
         OFFSET BY CONSUMER GROUP 'stale_copy_group_{{test_id}}' START AT EARLIEST
@@ -659,8 +818,7 @@ Feature: Kafka emission
       TO notifications
       INHERIT ALL
       UNPARAMETRIZED
-      FLUSH IMMEDIATE
-      ON GENERAL ERROR LOG;
+      FLUSH IMMEDIATE;
       CREATE KAFKA TOPIC EMITTER kafka_stale_copy
       FROM notifications
       DETACHED
@@ -668,8 +826,7 @@ Feature: Kafka emission
         MODE ACK SEQUENTIAL ACK TIMEOUT 5s RETRY POLICY BACKOFF 10s MAX 10s
         ENCODE USING notification_codec
       INHERIT ALL
-      FLUSH IMMEDIATE
-      ON GENERAL ERROR LOG;
+      FLUSH IMMEDIATE;
       START;
       """
     Then Kafka consumer group "stale_copy_group_{{test_id}}" eventually has 1 consumers
@@ -731,8 +888,7 @@ Feature: Kafka emission
         TO events
         INHERIT ALL
         UNPARAMETRIZED
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE KAFKA CLIENT kafka_sink CONFIG {
         'bootstrap.servers' = '{{mock_kafka_addr}}',
         'retry.backoff.ms' = '10',
@@ -743,8 +899,7 @@ Feature: Kafka emission
           MODE ACK SEQUENTIAL ACK TIMEOUT 2s RETRY POLICY BACKOFF 5s MAX 5s
           ENCODE USING event_codec
         INHERIT ALL
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     And http payload is posted to host "given-up-{{test_id}}.example.com" path "/events"
@@ -801,19 +956,16 @@ Feature: Kafka emission
         TO held_events
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE KAFKA CLIENT lingering_kafka CONFIG {
-        'bootstrap.servers' = '{{kafka_addr}}',
-        'linger.ms' = '120000'
-      };
+        'bootstrap.servers' = '{{kafka_addr}}'
+      } EMITTER { 'linger.ms' = '120000' };
       CREATE KAFKA TOPIC EMITTER held_output FROM held_events
         TO lingering_kafka TOPIC 'held_out_{{test_id}}' MODE NO ACK
           RETRY POLICY BACKOFF 100ms MAX 5s
         ENCODE USING held_event_codec
         INHERIT ALL
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     And http payload is posted to node "node-1" with host "held-stop-{{test_id}}.example.com" path "/events"
@@ -869,11 +1021,9 @@ Feature: Kafka emission
     And mock Kafka topic "flowing_out_{{test_id}}" is observed
     And a nervix-server process is started with these command-line options
       | option                                 | value |
-      | --execution-control-cpu-workers        | 1     |
-      | --execution-data-cpu-workers           | 1     |
-      | --execution-bulk-cpu-workers           | 1     |
       | --execution-data-path-permits          | 1     |
       | --execution-password-permits           | 1     |
+      | --execution-control-permits            | 1     |
       | --execution-connector-blocking-permits | 1     |
       | --domain-drain-timeout                 | 60s   |
     And the server process is configured with these Plexus commands
@@ -896,13 +1046,12 @@ Feature: Kafka emission
         TO flowing_events
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE KAFKA CLIENT flowing_kafka CONFIG { 'bootstrap.servers' = '{{mock_kafka_addr}}' };
       CREATE KAFKA TOPIC EMITTER flowing_output FROM flowing_events
         TO flowing_kafka TOPIC 'flowing_out_{{test_id}}' MODE ACK SEQUENTIAL ACK TIMEOUT 30s
           RETRY POLICY BACKOFF 100ms MAX 1s
-        ENCODE USING flowing_event_codec INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        ENCODE USING flowing_event_codec INHERIT ALL FLUSH IMMEDIATE;
       START;
       """
     And client "waiting" is connected to the server process
@@ -922,36 +1071,35 @@ Feature: Kafka emission
         TO waiting_events
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE KAFKA CLIENT waiting_kafka CONFIG { 'bootstrap.servers' = '{{mock_kafka_addr}}' };
       CREATE KAFKA TOPIC EMITTER waiting_1 FROM waiting_events
         TO waiting_kafka TOPIC 'waiting_out_{{test_id}}' MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 5s
-        ENCODE USING waiting_event_codec INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        ENCODE USING waiting_event_codec INHERIT ALL FLUSH IMMEDIATE;
       CREATE KAFKA TOPIC EMITTER waiting_2 FROM waiting_events
         TO waiting_kafka TOPIC 'waiting_out_{{test_id}}' MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 5s
-        ENCODE USING waiting_event_codec INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        ENCODE USING waiting_event_codec INHERIT ALL FLUSH IMMEDIATE;
       CREATE KAFKA TOPIC EMITTER waiting_3 FROM waiting_events
         TO waiting_kafka TOPIC 'waiting_out_{{test_id}}' MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 5s
-        ENCODE USING waiting_event_codec INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        ENCODE USING waiting_event_codec INHERIT ALL FLUSH IMMEDIATE;
       CREATE KAFKA TOPIC EMITTER waiting_4 FROM waiting_events
         TO waiting_kafka TOPIC 'waiting_out_{{test_id}}' MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 5s
-        ENCODE USING waiting_event_codec INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        ENCODE USING waiting_event_codec INHERIT ALL FLUSH IMMEDIATE;
       CREATE KAFKA TOPIC EMITTER waiting_5 FROM waiting_events
         TO waiting_kafka TOPIC 'waiting_out_{{test_id}}' MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 5s
-        ENCODE USING waiting_event_codec INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        ENCODE USING waiting_event_codec INHERIT ALL FLUSH IMMEDIATE;
       CREATE KAFKA TOPIC EMITTER waiting_6 FROM waiting_events
         TO waiting_kafka TOPIC 'waiting_out_{{test_id}}' MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 5s
-        ENCODE USING waiting_event_codec INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        ENCODE USING waiting_event_codec INHERIT ALL FLUSH IMMEDIATE;
       CREATE KAFKA TOPIC EMITTER waiting_7 FROM waiting_events
         TO waiting_kafka TOPIC 'waiting_out_{{test_id}}' MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 5s
-        ENCODE USING waiting_event_codec INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        ENCODE USING waiting_event_codec INHERIT ALL FLUSH IMMEDIATE;
       CREATE KAFKA TOPIC EMITTER waiting_8 FROM waiting_events
         TO waiting_kafka TOPIC 'waiting_out_{{test_id}}' MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 5s
-        ENCODE USING waiting_event_codec INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        ENCODE USING waiting_event_codec INHERIT ALL FLUSH IMMEDIATE;
       CREATE KAFKA TOPIC EMITTER waiting_9 FROM waiting_events
         TO waiting_kafka TOPIC 'waiting_out_{{test_id}}' MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 5s
-        ENCODE USING waiting_event_codec INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        ENCODE USING waiting_event_codec INHERIT ALL FLUSH IMMEDIATE;
       START;
       """
     And mock Kafka topic "waiting_out_{{test_id}}" loses its leader
@@ -1023,8 +1171,7 @@ Feature: Kafka emission
         TO unsent_events
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE KAFKA CLIENT refusing_kafka CONFIG {
         'bootstrap.servers' = '{{mock_kafka_addr}}'
       };
@@ -1033,8 +1180,7 @@ Feature: Kafka emission
           RETRY POLICY BACKOFF 100ms MAX 5s
         ENCODE USING unsent_event_codec
         INHERIT ALL
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     And http payload is posted to node "node-1" with host "unsent-stop-{{test_id}}.example.com" path "/events"
@@ -1067,7 +1213,7 @@ Feature: Kafka emission
       """
     Then within "30s" the active session observes a server error containing
       """
-      kafka emitter's transport client still held 3 records when its finish deadline passed
+      KAFKA emitter's transport client still held 3 records when its finish deadline passed
       """
 
     And node "{{unsent_owner}}" observability metric "nervix_emitter_finishes_total" with labels eventually equals 1
@@ -1114,8 +1260,7 @@ Feature: Kafka emission
         FROM swap_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING swap_codec
         TIMESTAMP NOW
-        TO swap_events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        TO swap_events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE KAFKA CLIENT refusing_kafka CONFIG {
         'bootstrap.servers' = '{{mock_kafka_addr}}'
       };
@@ -1126,7 +1271,7 @@ Feature: Kafka emission
         TO refusing_kafka TOPIC 'swap_out_{{test_id}}' MODE NO ACK
           RETRY POLICY BACKOFF 100ms MAX 5s
         ENCODE USING swap_codec INHERIT ALL
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     Then the current leader node is saved as placeholder "swap_leader"
@@ -1165,7 +1310,7 @@ Feature: Kafka emission
     When client "owner" attempts to commit its transaction
     Then the last command error contains
       """
-      kafka emitter's transport client still held 3 records when its finish deadline passed
+      KAFKA emitter's transport client still held 3 records when its finish deadline passed
       """
     And transaction "{{swap_transaction}}" eventually has state "FAILED"
     Examples:
@@ -1173,9 +1318,10 @@ Feature: Kafka emission
       | 1            |
       | 3            |
 
-  # Topic verification uses one connector call. After its one acknowledged record, the producer is
-  # empty and the finish returns at once. Destroying the producer while the broker holds its answers
-  # adds one connector call on the emitter's owner. The HTTP ingestor continues delivering.
+  # Opening the producer and verifying the topic each use one connector call. After its one
+  # acknowledged record, the producer is empty and the finish returns at once. Destroying the
+  # producer while the broker holds its answers adds one connector call on the emitter's owner.
+  # The HTTP ingestor continues delivering.
   @kafka_producer_retirement
   Scenario Outline: A Kafka emitter dropped on <cluster_size> nodes retires its producer on a connector worker while another ingestor delivers
     Given a mock Kafka broker serves topic "retired_out_{{test_id}}"
@@ -1194,7 +1340,7 @@ Feature: Kafka emission
       CREATE HTTP ENDPOINT INGESTOR healthy_ingestor
         FROM intake MODE NO ACK ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING retired_event_codec
         TO retired_events INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE KAFKA CLIENT retiring_kafka CONFIG {
         'bootstrap.servers' = '{{mock_kafka_addr}}'
       };
@@ -1202,7 +1348,7 @@ Feature: Kafka emission
         TO retiring_kafka TOPIC 'retired_out_{{test_id}}' MODE ACK SEQUENTIAL ACK TIMEOUT 30s
           RETRY POLICY BACKOFF 100ms MAX 1s
         ENCODE USING retired_event_codec INHERIT ALL
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION retirement_subscription TO retired_events;
       START;
       """
@@ -1223,7 +1369,7 @@ Feature: Kafka emission
       """
       messages_total sent relay=retired_events physical_node={{kafka_owner}} total=1
       """
-    And within "30s" node "{{kafka_owner}}" sees exactly 1 connector calls submitted
+    And within "30s" node "{{kafka_owner}}" sees exactly 2 connector calls submitted
     Given the mock Kafka broker holds every answer
     When these Plexus statements are executed on the leader node
       """
@@ -1237,7 +1383,7 @@ Feature: Kafka emission
       """
       "seq":42
       """
-    And within "120s" node "{{kafka_owner}}" sees exactly 2 connector calls completed
+    And within "120s" node "{{kafka_owner}}" sees exactly 3 connector calls completed
     When the mock Kafka broker releases its answers
     Then within "60s" node "{{kafka_owner}}" sees exactly 0 connector calls waiting
     And within "60s" node "{{kafka_owner}}" sees exactly 0 connector calls running
@@ -1284,8 +1430,7 @@ Feature: Kafka emission
         TO events
         INHERIT ALL
         UNPARAMETRIZED
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE KAFKA CLIENT kafka_main CONFIG { 'bootstrap.servers' = '{{kafka_addr}}' };
       CREATE KAFKA TOPIC EMITTER timestamped FROM events
         TO kafka_main TOPIC 'timestamped_{{test_id}}'
@@ -1298,8 +1443,7 @@ Feature: Kafka emission
           SET seq = input.seq,
               error_code = error.class,
               operation = error.operation,
-              error_message = error.message
-        ON GENERAL ERROR LOG;
+              error_message = error.message;
       CREATE SUBSCRIPTION rejected_events_subscription TO rejected_events;
       START;
       """
@@ -1325,8 +1469,8 @@ Feature: Kafka emission
       """
     Then within "30s" the relay subscription receives exactly one payload for each fragment set
       """
-      "seq":4 | "error_code":"validation" | "operation":"publish" | "error_message":"kafka record timestamp 1970-01-01T00:00:00.000999999Z precedes 1970-01-01T00:00:00.001Z
-      "seq":5 | "error_code":"validation" | "operation":"publish" | "error_message":"kafka record timestamp 1969-12-31T23:59:59.999Z precedes 1970-01-01T00:00:00.001Z
+      "seq":4 | "error_code":"validation" | "operation":"publish" | "error_message":"KAFKA record timestamp 1970-01-01T00:00:00.000999999Z precedes 1970-01-01T00:00:00.001Z
+      "seq":5 | "error_code":"validation" | "operation":"publish" | "error_message":"KAFKA record timestamp 1969-12-31T23:59:59.999Z precedes 1970-01-01T00:00:00.001Z
       """
     And within "30s" the observed broker receives exactly these timed messages
       | payload                                                    | created at               |
@@ -1381,8 +1525,7 @@ Feature: Kafka emission
         TO events
         INHERIT ALL
         UNPARAMETRIZED
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE KAFKA CLIENT kafka_sink CONFIG { 'bootstrap.servers' = '{{mock_kafka_addr}}' };
       CREATE KAFKA TOPIC EMITTER timestamped FROM events
         TO kafka_sink TOPIC 'timestamp_retry_{{test_id}}'
@@ -1390,8 +1533,7 @@ Feature: Kafka emission
           ENCODE USING event_codec
           TIMESTAMP input.event_at
         INHERIT ALL
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     And http payload is posted to host "timestamp-retry-{{test_id}}.example.com" path "/events"
@@ -1446,8 +1588,7 @@ Feature: Kafka emission
         TO events
         INHERIT ALL
         UNPARAMETRIZED
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE KAFKA CLIENT kafka_main CONFIG { 'bootstrap.servers' = '{{kafka_addr}}' };
       CREATE KAFKA TOPIC EMITTER timestamped FROM events
         TO kafka_main TOPIC 'timestamp_altered_{{test_id}}'
@@ -1455,8 +1596,7 @@ Feature: Kafka emission
           ENCODE USING event_codec
           TIMESTAMP input.event_at
         INHERIT ALL
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     And http payload is posted to host "timestamp-altered-{{test_id}}.example.com" path "/events"
@@ -1526,8 +1666,7 @@ Feature: Kafka emission
         TO events
         INHERIT ALL
         UNPARAMETRIZED
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE KAFKA CLIENT kafka_main CONFIG { 'bootstrap.servers' = '{{kafka_addr}}' };
       CREATE KAFKA TOPIC EMITTER limited FROM events
         TO kafka_main TOPIC 'limited_{{test_id}}'
@@ -1540,8 +1679,7 @@ Feature: Kafka emission
           SET seq = input.seq,
               error_code = error.class,
               operation = error.operation,
-              external_code = error.external_code
-        ON GENERAL ERROR LOG;
+              external_code = error.external_code;
       CREATE SUBSCRIPTION rejected_events_subscription TO rejected_events;
       START;
       """
@@ -1597,8 +1735,7 @@ Feature: Kafka emission
         TO events
         INHERIT ALL
         UNPARAMETRIZED
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE KAFKA CLIENT restarting_kafka CONFIG {
         'bootstrap.servers' = '{{owned_kafka_addr}}',
         'enable.idempotence' = 'true',
@@ -1610,8 +1747,7 @@ Feature: Kafka emission
           MODE <mode>
         ENCODE USING event_codec
         INHERIT ALL
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     And http payload is posted to host "restarted-{{test_id}}.example.com" path "/events"
@@ -1688,8 +1824,7 @@ Feature: Kafka emission
         TO events
         INHERIT ALL
         UNPARAMETRIZED
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE KAFKA CLIENT ending_kafka CONFIG {
         'bootstrap.servers' = '{{mock_kafka_addr}}',
         'enable.idempotence' = 'true'
@@ -1699,8 +1834,7 @@ Feature: Kafka emission
           MODE <mode>
         ENCODE USING event_codec
         INHERIT ALL
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     And http payload is posted to host "ended-{{test_id}}.example.com" path "/events"
@@ -1718,7 +1852,7 @@ Feature: Kafka emission
       """
     Then within "60s" DESCRIBE EMITTER "ended" on the leader node contains
       """
-      transient error: kafka producer ended for good: ProduceRequest for ended_{{test_id}} [0]
+      transient error: KAFKA producer ended for good: ProduceRequest for ended_{{test_id}} [0]
       """
     And the last command output owner is saved as placeholder "kafka_owner"
     When http payload is posted to host "ended-{{test_id}}.example.com" path "/events"
@@ -1778,8 +1912,7 @@ Feature: Kafka emission
         TO events
         INHERIT ALL
         UNPARAMETRIZED
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE KAFKA CLIENT refused_kafka CONFIG {
         'bootstrap.servers' = '{{mock_kafka_addr}}',
         'enable.idempotence' = 'true'
@@ -1789,8 +1922,7 @@ Feature: Kafka emission
           MODE <mode>
         ENCODE USING event_codec
         INHERIT ALL
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     And http payload is posted to host "refused-{{test_id}}.example.com" path "/events"
@@ -1803,7 +1935,7 @@ Feature: Kafka emission
       """
     Then within "60s" DESCRIBE EMITTER "refused" on the leader node contains
       """
-      misconfigured: kafka producer ended for good: Failed to acquire idempotence PID from broker
+      misconfigured: KAFKA producer ended for good: Failed to acquire idempotence PID from broker
       """
     And the last command output contains
       """
@@ -1869,8 +2001,7 @@ Feature: Kafka emission
         TO events
         INHERIT ALL
         UNPARAMETRIZED
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE KAFKA CLIENT untrusted_kafka CONFIG {
         'bootstrap.servers' = '{{mock_kafka_addr}}',
         'enable.idempotence' = 'true'
@@ -1880,8 +2011,7 @@ Feature: Kafka emission
           MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 500ms
         ENCODE USING event_codec
         INHERIT ALL
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     And http payloads are posted to host "untrusted-{{test_id}}.example.com" path "/events" until DESCRIBE EMITTER "untrusted" on the leader node reports it misconfigured
@@ -1898,7 +2028,7 @@ Feature: Kafka emission
       """
     Then the last command output contains
       """
-      misconfigured: kafka producer ended for good: Failed to acquire idempotence PID from broker
+      misconfigured: KAFKA producer ended for good: Failed to acquire idempotence PID from broker
       """
     And the last command output contains
       """

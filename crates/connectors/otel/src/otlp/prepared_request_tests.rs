@@ -1,19 +1,24 @@
-//! Preparing Export requests from mapped rows, and sending prepared requests unchanged over both
-//! OTLP transports.
+//! Preparing Export requests from mapped rows, sending prepared requests unchanged over both OTLP
+//! transports, and reading their answers within the Export response bound.
 
 use std::{collections::VecDeque, num::NonZeroUsize};
 
 use async_trait::async_trait;
 use nervix_connector::{
     EmitterConnector as _, EmitterRecordId, PerRecordOutcomeParts, RowRequestDivision,
-    RowRequestOutcomeParts,
+    RowRequestOutcomeParts, RowRequestWriteEnd,
 };
-use nervix_models::{ConnectorOutcome, ExternalErrorCode, RejectedErrorClass};
+use nervix_models::{
+    ConnectorOutcome, ExternalErrorCode, FailedErrorClass, MessageErrorOperation,
+    OTEL_EXPORT_RESPONSE_BYTES, RejectedErrorClass,
+};
 use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsPartialSuccess;
-use otel_tonic::Code as GrpcCode;
+use otel_tonic::{
+    Code as GrpcCode, Request as GrpcRequest, Status as GrpcStatus, codec::CompressionEncoding,
+};
 use reqwest::StatusCode;
 
-use super::*;
+use super::{grpc_response::CollectorStatus, refusal::OtlpStatus, transport::HttpAnswerError, *};
 
 fn config(entries: &[(&str, &str)]) -> Vec<ClientConfigEntry> {
     entries
@@ -33,7 +38,7 @@ async fn logs_emitter(
     endpoint: &str,
     protocol: &str,
     compression: Option<&str>,
-    batch: Option<EmitterBatchPolicy>,
+    batch: EmitterBatchPolicy,
 ) -> OtlpEncoder {
     let mut entries = vec![("endpoint", endpoint), ("protocol", protocol)];
     if let Some(compression) = compression {
@@ -184,12 +189,53 @@ fn bodies(records: &[LogRecord]) -> Vec<String> {
 }
 
 #[nervix_primitives::test]
+async fn a_yielding_export_preparation_counts_the_request_until_handover() {
+    use std::{
+        future::{Future as _, poll_fn},
+        pin::pin,
+    };
+
+    let mut connector = logs_emitter(
+        "http://127.0.0.1:9",
+        "http/protobuf",
+        None,
+        batch_limits(1024, 1024 * 1024),
+    )
+    .await;
+    let host = nervix_connector_fake::FakeEmitterHost::on(Default::default()).host();
+    let memory = host.executor().held_memory().clone();
+    connector.buffer_memory = host.held_buffer_line();
+    let batch = mapped_logs(&vec![Some("one log record"); 1024]);
+    nervix_primitives::task::spawn(async move {
+        let mut observed = false;
+        let mut prepare = pin!(prepare_all(&mut connector, &batch));
+        let requests = poll_fn(|context| {
+            let prepared = prepare.as_mut().poll(context);
+            if prepared.is_pending() && memory.report().total_bytes > 0 {
+                observed = true;
+            }
+            prepared
+        })
+        .await;
+        assert!(
+            observed,
+            "the request owns storage while its builder yields"
+        );
+        assert_eq!(requests.requests.len(), 1);
+        drop(requests);
+        assert_eq!(memory.report().total_bytes, 0);
+    })
+    .await
+    .assured("the preparation task completes");
+}
+
+#[nervix_primitives::test]
 async fn prepared_requests_divide_records_by_count_and_share_one_observed_time() {
     let mut connector = logs_emitter(
         "http://127.0.0.1:9",
         "http/protobuf",
         None,
-        Some(batch_limits(2, 1024 * 1024)),
+        batch_limits(2, 1024 * 1024),
     )
     .await;
     let batch = mapped_logs(&[Some("a"), Some("b"), Some("c"), Some("d"), Some("e")]);
@@ -227,27 +273,12 @@ async fn prepared_requests_divide_records_by_count_and_share_one_observed_time()
 }
 
 #[nervix_primitives::test]
-async fn a_request_prepared_without_batch_carries_every_record_of_the_batch() {
-    let mut connector = logs_emitter("http://127.0.0.1:9", "http/protobuf", None, None).await;
-    let batch = mapped_logs(&[Some("a"), Some("b"), Some("c")]);
-
-    let preparation = prepare_all(&mut connector, &batch).await;
-
-    assert!(preparation.rejected.is_empty());
-    let [request] = preparation.requests.as_slice() else {
-        panic!("without BATCH one Arrow batch is one Export request");
-    };
-    assert_eq!(members(request), vec![0, 1, 2]);
-    assert_eq!(bodies(&log_records(&request.body)), vec!["a", "b", "c"]);
-}
-
-#[nervix_primitives::test]
 async fn preparation_halves_a_candidate_above_max_size_and_refuses_an_oversized_record() {
     let mut unbounded = logs_emitter(
         "http://127.0.0.1:9",
         "http/protobuf",
         None,
-        Some(batch_limits(3, 1024 * 1024)),
+        batch_limits(3, 1024 * 1024),
     )
     .await;
     let short = mapped_logs(&[Some("aaaa"), Some("bbbb")]);
@@ -267,7 +298,7 @@ async fn preparation_halves_a_candidate_above_max_size_and_refuses_an_oversized_
         "http://127.0.0.1:9",
         "http/protobuf",
         None,
-        Some(batch_limits(3, pair_size - 1)),
+        batch_limits(3, pair_size - 1),
     )
     .await;
     let oversized = "x".repeat(usize::try_from(pair_size).assured("small"));
@@ -318,7 +349,7 @@ async fn preparation_refuses_a_record_whose_values_are_invalid_and_carries_the_r
         "http://127.0.0.1:9",
         "http/protobuf",
         None,
-        Some(batch_limits(10, 1024 * 1024)),
+        batch_limits(10, 1024 * 1024),
     )
     .await;
     let batch = mapped_logs(&[Some("a"), None, Some("c")]);
@@ -391,7 +422,13 @@ async fn numeric_metrics_require_a_start_time_only_for_delta_sums() {
             ..entity_metric()
         };
         let exported = mapped
-            .metric(&metric, &carrier, &mut positions, &mut rejected)
+            .metric(
+                &metric,
+                &carrier,
+                &mut positions,
+                &mut rejected,
+                &mut RequestMemory::new(None),
+            )
             .await;
         let points = match (aggregation, exported.data) {
             (None, Some(metric::Data::Gauge(gauge))) => gauge.data_points,
@@ -438,6 +475,70 @@ struct ReceivedHttpExport {
     body: Vec<u8>,
 }
 
+/// Reads the next request on `stream` whole, keeping in `buffer` what arrived after it, or `None`
+/// when the client closed the connection before it began another request.
+async fn read_http_request(
+    stream: &mut nervix_primitives::net::TcpStream,
+    buffer: &mut Vec<u8>,
+) -> Option<ReceivedHttpExport> {
+    use tokio::io::AsyncReadExt as _;
+
+    let head_end = loop {
+        if let Some(end) = buffer.windows(4).position(|window| window == b"\r\n\r\n") {
+            break end + 4;
+        }
+        let mut chunk = [0_u8; 4096];
+        let read = stream
+            .read(&mut chunk)
+            .await
+            .assured("the test client writes");
+        if read == 0 {
+            assert!(
+                buffer.is_empty(),
+                "the client closed before its request ended"
+            );
+            return None;
+        }
+        buffer.extend_from_slice(&chunk[..read]);
+    };
+    let head = String::from_utf8(buffer[..head_end].to_vec()).assured("ASCII head");
+    let mut lines = head.split("\r\n");
+    let target = lines
+        .next()
+        .and_then(|line| line.split(' ').nth(1))
+        .assured("a request line names its target")
+        .to_string();
+    let mut length = 0;
+    let mut content_encoding = None;
+    for line in lines {
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        if name.eq_ignore_ascii_case("content-length") {
+            length = value.trim().parse::<usize>().assured("a length");
+        }
+        if name.eq_ignore_ascii_case("content-encoding") {
+            content_encoding = Some(value.trim().to_string());
+        }
+    }
+    buffer.drain(..head_end);
+    while buffer.len() < length {
+        let mut chunk = [0_u8; 4096];
+        let read = stream
+            .read(&mut chunk)
+            .await
+            .assured("the test client writes");
+        assert!(read > 0, "the client closed before its body ended");
+        buffer.extend_from_slice(&chunk[..read]);
+    }
+    let body = buffer.drain(..length).collect::<Vec<_>>();
+    Some(ReceivedHttpExport {
+        target,
+        content_encoding,
+        body,
+    })
+}
+
 /// An HTTP/1.1 receiver on one loopback connection that captures every request and answers each
 /// with the next of `answers`: a status and a body.
 async fn http_receiver(
@@ -446,7 +547,7 @@ async fn http_receiver(
     String,
     StdArc<nervix_primitives::sync::blocking::Mutex<Vec<ReceivedHttpExport>>>,
 ) {
-    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::io::AsyncWriteExt as _;
 
     let listener = nervix_primitives::net::TcpListener::bind("127.0.0.1:0")
         .await
@@ -466,54 +567,10 @@ async fn http_receiver(
             .assured("the emitter under test connects once");
         let mut buffer = Vec::new();
         for (status, answer) in answers {
-            let head_end = loop {
-                if let Some(end) = buffer.windows(4).position(|window| window == b"\r\n\r\n") {
-                    break end + 4;
-                }
-                let mut chunk = [0_u8; 4096];
-                let read = stream
-                    .read(&mut chunk)
-                    .await
-                    .assured("the test client writes");
-                assert!(read > 0, "the client closed before its request ended");
-                buffer.extend_from_slice(&chunk[..read]);
-            };
-            let head = String::from_utf8(buffer[..head_end].to_vec()).assured("ASCII head");
-            let mut lines = head.split("\r\n");
-            let target = lines
-                .next()
-                .and_then(|line| line.split(' ').nth(1))
-                .assured("a request line names its target")
-                .to_string();
-            let mut length = 0;
-            let mut content_encoding = None;
-            for line in lines {
-                let Some((name, value)) = line.split_once(':') else {
-                    continue;
-                };
-                if name.eq_ignore_ascii_case("content-length") {
-                    length = value.trim().parse::<usize>().assured("a length");
-                }
-                if name.eq_ignore_ascii_case("content-encoding") {
-                    content_encoding = Some(value.trim().to_string());
-                }
-            }
-            buffer.drain(..head_end);
-            while buffer.len() < length {
-                let mut chunk = [0_u8; 4096];
-                let read = stream
-                    .read(&mut chunk)
-                    .await
-                    .assured("the test client writes");
-                assert!(read > 0, "the client closed before its body ended");
-                buffer.extend_from_slice(&chunk[..read]);
-            }
-            let body = buffer.drain(..length).collect::<Vec<_>>();
-            captured.lock().push(ReceivedHttpExport {
-                target,
-                content_encoding,
-                body,
-            });
+            let request = read_http_request(&mut stream, &mut buffer)
+                .await
+                .assured("the client sends each request it is answered for");
+            captured.lock().push(request);
             let mut response = format!(
                 "HTTP/1.1 {status} Test\r\ncontent-type: \
                  application/x-protobuf\r\ncontent-length: {}\r\n\r\n",
@@ -558,8 +615,8 @@ fn handed_over(preparation: &RowRequestPreparation) -> Vec<EmitterRowRequest> {
 
 /// The answers of a write that divided no request.
 fn undivided(outcome: RowRequestOutcome) -> PerRecordOutcomeParts<EmitterRecordId> {
-    let RowRequestOutcomeParts { answers, division } = outcome.into_parts();
-    assert!(division.is_none(), "the write divided {division:?}");
+    let RowRequestOutcomeParts { answers, end } = outcome.into_parts();
+    assert!(end.is_none(), "the write ended at {end:?}");
     answers.into_parts()
 }
 
@@ -582,7 +639,7 @@ async fn publish_sends_each_prepared_request_unchanged_over_http_and_answers_for
         &endpoint,
         "http/protobuf",
         Some("gzip"),
-        Some(batch_limits(1, 1024 * 1024)),
+        batch_limits(1, 1024 * 1024),
     )
     .await;
     let batch = mapped_logs(&[Some("a"), Some("b"), Some("c"), Some("d")]);
@@ -707,13 +764,8 @@ async fn publish_sends_each_prepared_request_unchanged_over_grpc_and_answers_for
             Err(GrpcStatus::unavailable("try again")),
         ])
         .await;
-        let mut connector = logs_emitter(
-            &endpoint,
-            "grpc",
-            compression,
-            Some(batch_limits(1, 1024 * 1024)),
-        )
-        .await;
+        let mut connector =
+            logs_emitter(&endpoint, "grpc", compression, batch_limits(1, 1024 * 1024)).await;
         let batch = mapped_logs(&[Some("a"), Some("b"), Some("c"), Some("d")]);
         let preparation = prepare_all(&mut connector, &batch).await;
 
@@ -747,6 +799,495 @@ async fn publish_sends_each_prepared_request_unchanged_over_grpc_and_answers_for
     }
 }
 
+#[nervix_primitives::test]
+async fn an_oversized_grpc_export_response_does_not_leave_the_request_for_retry() {
+    let response = ExportLogsServiceResponse {
+        partial_success: Some(ExportLogsPartialSuccess {
+            rejected_log_records: 0,
+            error_message: "x".repeat(4 * 1024 * 1024),
+        }),
+    };
+    let (endpoint, received) = grpc_receiver(vec![Ok(response)]).await;
+    let mut connector = logs_emitter(&endpoint, "grpc", None, batch_limits(1, 1024 * 1024)).await;
+    let batch = mapped_logs(&[
+        Some("accepted with an oversized reply"),
+        Some("next export"),
+    ]);
+    let preparation = prepare_all(&mut connector, &batch).await;
+
+    let RowRequestOutcomeParts { answers, end } = connector
+        .publish(handed_over(&preparation))
+        .await
+        .into_parts();
+    let Some(RowRequestWriteEnd::Unavailable(unavailable)) = end else {
+        panic!("the unreadable response must end its export without a resend");
+    };
+    assert_eq!(unavailable.id, EmitterRecordId::new(0));
+    let error = (*unavailable).into_error();
+    assert_eq!(error.class, FailedErrorClass::Unavailable);
+    assert_eq!(error.operation, MessageErrorOperation::Publish);
+    assert!(error.external_code.is_none());
+    let answers = answers.into_parts();
+    assert!(answers.infrastructure_error.is_none());
+    assert!(answers.rejected.is_empty());
+    assert!(answers.delivered.is_empty());
+
+    let next = handed_over(&preparation).into_iter().skip(1).collect();
+    let next_outcome = undivided(connector.publish(next).await);
+    assert_eq!(next_outcome.delivered, [EmitterRecordId::new(1)]);
+    let received = received.lock();
+    assert_eq!(received.len(), 2);
+    for (request, original) in received.iter().zip(&preparation.requests) {
+        assert_eq!(request.encode_to_vec(), original.body);
+    }
+}
+
+/// How the scripted receiver writes the body of one `200` answer.
+enum ScriptedHttpBody {
+    /// Exactly these bytes, after a head that declares their length and, when given, the
+    /// `content-encoding` they are compressed with.
+    Exact {
+        bytes: Vec<u8>,
+        encoding: Option<&'static str>,
+    },
+    /// This many generated bytes, after a head that declares them.
+    Declared(usize),
+    /// This many generated bytes in chunked transfer coding, which declares no length.
+    Chunked(usize),
+}
+
+/// Whether the scripted receiver wrote an answer whole before the client closed its connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WrittenAnswer {
+    Whole,
+    CutShort,
+}
+
+/// The bytes a generated body is written from, one piece at a time, so the receiver never holds
+/// a body it generates.
+static GENERATED_PIECE: [u8; 64 * 1024] = [b'x'; 64 * 1024];
+
+impl ScriptedHttpBody {
+    /// Writes this answer on `stream`, as far as the client reads it.
+    async fn write_to(self, stream: &mut nervix_primitives::net::TcpStream) -> WrittenAnswer {
+        let head = "HTTP/1.1 200 OK\r\ncontent-type: application/x-protobuf\r\n";
+        let whole = match self {
+            Self::Exact { bytes, encoding } => {
+                let encoding = match encoding {
+                    Some(encoding) => format!("content-encoding: {encoding}\r\n"),
+                    None => String::new(),
+                };
+                let length = bytes.len();
+                let head = format!("{head}{encoding}content-length: {length}\r\n\r\n");
+                Self::write(stream, head.as_bytes()).await && Self::write(stream, &bytes).await
+            }
+            Self::Declared(length) => {
+                let head = format!("{head}content-length: {length}\r\n\r\n");
+                Self::write(stream, head.as_bytes()).await
+                    && Self::generate(stream, length, false).await
+            }
+            Self::Chunked(length) => {
+                let head = format!("{head}transfer-encoding: chunked\r\n\r\n");
+                Self::write(stream, head.as_bytes()).await
+                    && Self::generate(stream, length, true).await
+                    && Self::write(stream, b"0\r\n\r\n").await
+            }
+        };
+        match whole {
+            true => WrittenAnswer::Whole,
+            false => WrittenAnswer::CutShort,
+        }
+    }
+
+    /// Writes `length` generated bytes, each piece framed as a chunk when `chunked`, or stops at
+    /// the first write the closed connection refuses.
+    async fn generate(
+        stream: &mut nervix_primitives::net::TcpStream,
+        length: usize,
+        chunked: bool,
+    ) -> bool {
+        let mut remaining = length;
+        while remaining > 0 {
+            let piece = &GENERATED_PIECE[..remaining.min(GENERATED_PIECE.len())];
+            let framed = match chunked {
+                true => {
+                    Self::write(stream, format!("{:x}\r\n", piece.len()).as_bytes()).await
+                        && Self::write(stream, piece).await
+                        && Self::write(stream, b"\r\n").await
+                }
+                false => Self::write(stream, piece).await,
+            };
+            if !framed {
+                return false;
+            }
+            remaining -= piece.len();
+        }
+        true
+    }
+
+    async fn write(stream: &mut nervix_primitives::net::TcpStream, bytes: &[u8]) -> bool {
+        use tokio::io::AsyncWriteExt as _;
+
+        stream.write_all(bytes).await.is_ok()
+    }
+}
+
+/// An HTTP/1.1 receiver on loopback that reads each request whole and answers it `200` with the
+/// next of `script`, or with an empty Export response once the script has ended. A client that
+/// stops reading an answer closes its connection, so the receiver serves one connection after
+/// another, and it records whether it wrote each answer whole.
+async fn scripted_http_receiver(
+    script: Vec<ScriptedHttpBody>,
+) -> (
+    String,
+    StdArc<nervix_primitives::sync::blocking::Mutex<Vec<WrittenAnswer>>>,
+) {
+    let listener = nervix_primitives::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .assured("the loopback interface accepts a test listener");
+    let endpoint = format!(
+        "http://{}",
+        listener
+            .local_addr()
+            .assured("a bound listener has an address")
+    );
+    let written = StdArc::new(nervix_primitives::sync::blocking::Mutex::new(Vec::new()));
+    let recorded = written.clone();
+    nervix_primitives::task::spawn(async move {
+        let mut script = VecDeque::from(script);
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let mut buffer = Vec::new();
+            while read_http_request(&mut stream, &mut buffer).await.is_some() {
+                let answer = script.pop_front().unwrap_or(ScriptedHttpBody::Exact {
+                    bytes: Vec::new(),
+                    encoding: None,
+                });
+                let written = answer.write_to(&mut stream).await;
+                recorded.lock().push(written);
+                if written == WrittenAnswer::CutShort {
+                    break;
+                }
+            }
+        }
+    });
+    (endpoint, written)
+}
+
+fn gzip(bytes: &[u8]) -> Vec<u8> {
+    use std::io::Write as _;
+
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    encoder
+        .write_all(bytes)
+        .assured("a gzip stream into memory takes every byte");
+    encoder
+        .finish()
+        .assured("a gzip stream into memory finishes")
+}
+
+/// The Export response bound as a length in memory.
+fn response_bound() -> usize {
+    usize::try_from(OTEL_EXPORT_RESPONSE_BYTES).assured("the 4 MiB bound fits usize")
+}
+
+/// A logs Export response of exactly the bound's protobuf bytes: a partial success whose message
+/// fills it, after the two tags and two four-byte lengths that frame the message.
+fn logs_export_response_of_the_bound() -> Vec<u8> {
+    let response = ExportLogsServiceResponse {
+        partial_success: Some(ExportLogsPartialSuccess {
+            rejected_log_records: 0,
+            error_message: "x".repeat(response_bound() - 10),
+        }),
+    };
+    assert_eq!(response.encoded_len(), response_bound());
+    response.encode_to_vec()
+}
+
+/// What one write did, and every total the emitter's held memory showed whenever the write waited.
+struct ObservedPublish {
+    outcome: RowRequestOutcome,
+    held_totals: Vec<u64>,
+}
+
+/// Publishes `requests` through `connector`, sampling `held_total`, the total of the held memory
+/// the connector counts on, each time the write waits: for the answer's next bytes, or for its
+/// turn on the task's budget.
+async fn publish_observing_held_memory(
+    connector: &mut OtlpEncoder,
+    requests: Vec<EmitterRowRequest>,
+    held_total: impl Fn() -> u64,
+) -> ObservedPublish {
+    use std::{
+        future::{Future as _, poll_fn},
+        pin::pin,
+    };
+
+    let mut held_totals = Vec::new();
+    let mut publish = pin!(connector.publish(requests));
+    let outcome = poll_fn(|context| {
+        let published = publish.as_mut().poll(context);
+        if published.is_pending() {
+            held_totals.push(held_total());
+        }
+        published
+    })
+    .await;
+    ObservedPublish {
+        outcome,
+        held_totals,
+    }
+}
+
+/// The OTLP specification makes a client limit an Export response, including after decompression,
+/// and recommends 4 MiB: an answer of exactly the bound is read whole and acknowledges its export,
+/// compressed or not, and the emitter counts what it holds of it while it reads it.
+#[nervix_primitives::test]
+async fn an_http_export_response_of_exactly_the_bound_is_read_whole_compressed_or_not() {
+    let response = logs_export_response_of_the_bound();
+    for encoding in [None, Some("gzip")] {
+        let bytes = match encoding {
+            Some(_) => gzip(&response),
+            None => response.clone(),
+        };
+        let (endpoint, written) =
+            scripted_http_receiver(vec![ScriptedHttpBody::Exact { bytes, encoding }]).await;
+        let mut connector = logs_emitter(
+            &endpoint,
+            "http/protobuf",
+            None,
+            batch_limits(1, 1024 * 1024),
+        )
+        .await;
+        let host = nervix_connector_fake::FakeEmitterHost::on(Default::default()).host();
+        let memory = host.executor().held_memory().clone();
+        connector.buffer_memory = host.held_buffer_line();
+        let batch = mapped_logs(&[Some("answered at the bound")]);
+        let preparation = prepare_all(&mut connector, &batch).await;
+        let request_bytes = u64::try_from(preparation.requests[0].body.capacity())
+            .assured("a request allocation fits u64");
+
+        let observed =
+            publish_observing_held_memory(&mut connector, handed_over(&preparation), || {
+                memory.report().total_bytes
+            })
+            .await;
+
+        let outcome = undivided(observed.outcome);
+        assert_eq!(
+            outcome.delivered,
+            [EmitterRecordId::new(0)],
+            "a {encoding:?} answer of exactly the bound acknowledges its export"
+        );
+        assert!(
+            observed
+                .held_totals
+                .iter()
+                .any(|total| *total > request_bytes),
+            "the emitter counts the answer while it reads it: {:?}",
+            observed.held_totals
+        );
+        assert!(
+            observed
+                .held_totals
+                .iter()
+                .all(|total| *total <= request_bytes + OTEL_EXPORT_RESPONSE_BYTES),
+            "the emitter never holds more of an answer than the bound: {:?}",
+            observed.held_totals
+        );
+        assert_eq!(memory.report().total_bytes, 0);
+        assert_eq!(*written.lock(), [WrittenAnswer::Whole]);
+    }
+}
+
+/// An answer past the bound followed an export the collector may have accepted. Whether its body
+/// declares a longer length, grows past the bound without declaring one, or passes it only once
+/// decompressed, the emitter stops reading it, reports its records as unavailable and does not
+/// send the export again; the next export goes on.
+#[nervix_primitives::test]
+async fn an_http_export_response_past_the_bound_fails_its_export_without_a_resend() {
+    /// One way an answer passes the bound, and whether the receiver must see it cut short.
+    struct Oversized {
+        answer: ScriptedHttpBody,
+        cut_short: bool,
+    }
+
+    let generated = 64 * 1024 * 1024;
+    let past_the_bound = response_bound() + 1;
+    let cases = [
+        Oversized {
+            answer: ScriptedHttpBody::Declared(generated),
+            cut_short: true,
+        },
+        Oversized {
+            answer: ScriptedHttpBody::Chunked(generated),
+            cut_short: true,
+        },
+        Oversized {
+            answer: ScriptedHttpBody::Exact {
+                bytes: gzip(&vec![b'x'; past_the_bound]),
+                encoding: Some("gzip"),
+            },
+            // A gzip body this repetitive is a few kilobytes, which the connection takes whole.
+            cut_short: false,
+        },
+    ];
+    for Oversized { answer, cut_short } in cases {
+        let (endpoint, written) = scripted_http_receiver(vec![answer]).await;
+        let mut connector = logs_emitter(
+            &endpoint,
+            "http/protobuf",
+            None,
+            batch_limits(1, 1024 * 1024),
+        )
+        .await;
+        let host = nervix_connector_fake::FakeEmitterHost::on(Default::default()).host();
+        let memory = host.executor().held_memory().clone();
+        connector.buffer_memory = host.held_buffer_line();
+        let batch = mapped_logs(&[Some("accepted with an oversized answer"), Some("next")]);
+        let preparation = prepare_all(&mut connector, &batch).await;
+        let request_bytes = preparation
+            .requests
+            .iter()
+            .map(|request| request.body.capacity())
+            .sum::<usize>();
+        let request_bytes = u64::try_from(request_bytes).assured("the requests fit u64");
+
+        let observed =
+            publish_observing_held_memory(&mut connector, handed_over(&preparation), || {
+                memory.report().total_bytes
+            })
+            .await;
+
+        let RowRequestOutcomeParts { answers, end } = observed.outcome.into_parts();
+        let Some(RowRequestWriteEnd::Unavailable(unavailable)) = end else {
+            panic!("an answer past the bound must end its export without a resend: {end:?}");
+        };
+        assert_eq!(unavailable.id, EmitterRecordId::new(0));
+        let error = (*unavailable).into_error();
+        assert_eq!(error.class, FailedErrorClass::Unavailable);
+        assert_eq!(error.operation, MessageErrorOperation::Publish);
+        assert!(error.external_code.is_none());
+        assert!(
+            error
+                .message
+                .contains("OTEL HTTP export response exceeded Nervix's 4 MiB receive limit"),
+            "{}",
+            error.message
+        );
+        let answers = answers.into_parts();
+        assert!(answers.infrastructure_error.is_none());
+        assert!(answers.rejected.is_empty());
+        assert!(answers.delivered.is_empty());
+        assert!(
+            observed
+                .held_totals
+                .iter()
+                .all(|total| *total <= request_bytes + OTEL_EXPORT_RESPONSE_BYTES),
+            "the emitter never holds more of an answer than the bound: {:?}",
+            observed.held_totals
+        );
+
+        let next = handed_over(&preparation).into_iter().skip(1).collect();
+        let next_outcome = undivided(connector.publish(next).await);
+        assert_eq!(next_outcome.delivered, [EmitterRecordId::new(1)]);
+        assert_eq!(memory.report().total_bytes, 0);
+        let written = written.lock();
+        assert_eq!(
+            written.len(),
+            2,
+            "the export the oversized answer followed is never sent again: {written:?}"
+        );
+        if cut_short {
+            assert_eq!(
+                written[0],
+                WrittenAnswer::CutShort,
+                "the emitter stops reading an answer once it passes the bound"
+            );
+        }
+    }
+}
+
+/// An answer whose body cannot be read, here a body its `content-encoding` calls gzip that is no
+/// gzip stream, says nothing about the export: the write fails as the host's retry expects, with
+/// the read's typed cause, holds nothing afterwards, and the export is delivered when it is sent
+/// again.
+#[nervix_primitives::test]
+async fn an_http_export_response_that_cannot_be_read_leaves_its_export_for_a_retry() {
+    let (endpoint, written) = scripted_http_receiver(vec![ScriptedHttpBody::Exact {
+        bytes: b"this is no gzip stream".to_vec(),
+        encoding: Some("gzip"),
+    }])
+    .await;
+    let mut connector = logs_emitter(
+        &endpoint,
+        "http/protobuf",
+        None,
+        batch_limits(1, 1024 * 1024),
+    )
+    .await;
+    let host = nervix_connector_fake::FakeEmitterHost::on(Default::default()).host();
+    let memory = host.executor().held_memory().clone();
+    connector.buffer_memory = host.held_buffer_line();
+    let batch = mapped_logs(&[Some("answered with an unreadable body")]);
+    let preparation = prepare_all(&mut connector, &batch).await;
+
+    let outcome = undivided(connector.publish(handed_over(&preparation)).await);
+
+    assert!(outcome.delivered.is_empty());
+    assert!(outcome.rejected.is_empty());
+    let failure = outcome
+        .infrastructure_error
+        .expect("an unreadable answer leaves the export unanswered for a retry");
+    assert_eq!(
+        failure.current_context(),
+        &EmitterWriteError::Publish { connector: OTEL }
+    );
+    assert!(
+        matches!(
+            failure.downcast_ref::<HttpAnswerError>(),
+            Some(HttpAnswerError::Read)
+        ),
+        "the failure keeps the read's typed cause: {failure:?}"
+    );
+    assert_eq!(memory.report().total_bytes, 0);
+
+    let retried = undivided(connector.publish(handed_over(&preparation)).await);
+    assert_eq!(retried.delivered, [EmitterRecordId::new(0)]);
+    assert_eq!(
+        *written.lock(),
+        [WrittenAnswer::Whole, WrittenAnswer::Whole],
+        "the export is sent again once, and its second answer is read"
+    );
+}
+
+#[nervix_primitives::test]
+async fn a_collector_out_of_range_answer_keeps_its_code_and_can_be_retried() {
+    let (endpoint, received) = grpc_receiver(vec![Err(GrpcStatus::out_of_range(
+        "the collector asked the sender to retry",
+    ))])
+    .await;
+    let mut connector = logs_emitter(&endpoint, "grpc", None, batch_limits(1, 1024 * 1024)).await;
+    let batch = mapped_logs(&[Some("send again when the collector answers OUT_OF_RANGE")]);
+    let preparation = prepare_all(&mut connector, &batch).await;
+
+    let outcome = undivided(connector.publish(handed_over(&preparation)).await);
+
+    let failure = outcome
+        .infrastructure_error
+        .assured("an OUT_OF_RANGE answer from the collector is transient");
+    assert_eq!(
+        failure.downcast_ref::<ExternalErrorCode>(),
+        ExternalErrorCode::new("11").as_ref()
+    );
+    assert!(outcome.delivered.is_empty());
+    assert!(outcome.rejected.is_empty());
+    let retried = undivided(connector.publish(handed_over(&preparation)).await);
+    assert_eq!(retried.delivered, [EmitterRecordId::new(0)]);
+    let received = received.lock();
+    assert_eq!(received.len(), 2);
+    assert_eq!(received[0], received[1]);
+}
+
 /// Asserts that `division` divides request `id` of `prepared` into one request for each record
 /// it carries, in its order, each with the resource and scope of the request and its record
 /// exactly as the request carried it, observed time included.
@@ -771,19 +1312,25 @@ async fn a_request_of_several_records_refused_over_http_is_divided_one_record_at
         &endpoint,
         "http/protobuf",
         Some("gzip"),
-        Some(batch_limits(3, 1024 * 1024)),
+        batch_limits(3, 1024 * 1024),
     )
     .await;
+    let host = nervix_connector_fake::FakeEmitterHost::on(Default::default()).host();
+    let executor = host.executor();
+    connector.buffer_memory = host.held_buffer_line();
     let batch = mapped_logs(&[Some("a"), Some("b"), Some("c"), Some("d")]);
     let preparation = prepare_all(&mut connector, &batch).await;
     assert_eq!(preparation.requests.len(), 2);
 
-    let RowRequestOutcomeParts { answers, division } = connector
+    let RowRequestOutcomeParts { answers, end } = connector
         .publish(handed_over(&preparation))
         .await
         .into_parts();
+    assert_eq!(executor.held_memory().report().total_bytes, 0);
 
-    let division = division.expect("a refused request of three records is divided");
+    let Some(RowRequestWriteEnd::Divide(division)) = end else {
+        panic!("a refused request of three records is divided");
+    };
     assert_divided_one_record_at_a_time(
         &division,
         EmitterRecordId::new(0),
@@ -807,17 +1354,18 @@ async fn a_request_of_several_records_refused_over_http_is_divided_one_record_at
 async fn a_request_of_several_records_refused_over_grpc_is_divided_one_record_at_a_time() {
     let (endpoint, received) =
         grpc_receiver(vec![Err(GrpcStatus::invalid_argument("refused"))]).await;
-    let mut connector =
-        logs_emitter(&endpoint, "grpc", None, Some(batch_limits(3, 1024 * 1024))).await;
+    let mut connector = logs_emitter(&endpoint, "grpc", None, batch_limits(3, 1024 * 1024)).await;
     let batch = mapped_logs(&[Some("a"), Some("b"), Some("c"), Some("d")]);
     let preparation = prepare_all(&mut connector, &batch).await;
 
-    let RowRequestOutcomeParts { answers, division } = connector
+    let RowRequestOutcomeParts { answers, end } = connector
         .publish(handed_over(&preparation))
         .await
         .into_parts();
 
-    let division = division.expect("a refused request of three records is divided");
+    let Some(RowRequestWriteEnd::Divide(division)) = end else {
+        panic!("a refused request of three records is divided");
+    };
     assert_divided_one_record_at_a_time(
         &division,
         EmitterRecordId::new(0),
@@ -837,7 +1385,7 @@ async fn a_413_rejects_a_request_of_one_record_as_over_the_receivers_limit_and_t
         &endpoint,
         "http/protobuf",
         None,
-        Some(batch_limits(1, 1024 * 1024)),
+        batch_limits(1, 1024 * 1024),
     )
     .await;
     let batch = mapped_logs(&[Some("large"), Some("small")]);
@@ -858,19 +1406,11 @@ async fn a_413_rejects_a_request_of_one_record_as_over_the_receivers_limit_and_t
 
 #[nervix_primitives::test]
 async fn a_413_for_a_request_of_several_records_misconfigures_the_emitter_by_its_batch_bound() {
-    for (batch, reason) in [
-        (
-            Some(batch_limits(2, 1024 * 1024)),
-            "OTEL HTTP export of 2 records returned non-retryable status 413 Payload Too Large: \
-             the receiver takes less than BATCH MAX SIZE 1048576B in one request",
-        ),
-        (
-            None,
-            "OTEL HTTP export of 3 records returned non-retryable status 413 Payload Too Large: \
-             the receiver takes less than the one request an emitter without BATCH sends; declare \
-             BATCH with a MAX SIZE the receiver takes",
-        ),
-    ] {
+    for (batch, reason) in [(
+        batch_limits(2, 1024 * 1024),
+        "OTEL HTTP export of 2 records returned non-retryable status 413 Payload Too Large: the \
+         receiver takes less than BATCH MAX SIZE 1048576B in one request",
+    )] {
         let (endpoint, received) = http_receiver(vec![(413, Vec::new())]).await;
         let mut connector = logs_emitter(&endpoint, "http/protobuf", None, batch).await;
         let rows = mapped_logs(&[Some("a"), Some("b"), Some("c")]);
@@ -909,7 +1449,7 @@ async fn refused_credentials_misconfigure_the_emitter_and_leave_every_request_un
         &endpoint,
         "http/protobuf",
         None,
-        Some(batch_limits(1, 1024 * 1024)),
+        batch_limits(1, 1024 * 1024),
     )
     .await;
     let preparation = prepare_all(&mut connector, &mapped_logs(&[Some("a"), Some("b")])).await;
@@ -942,8 +1482,7 @@ async fn refused_credentials_misconfigure_the_emitter_and_leave_every_request_un
 
     let (endpoint, received) =
         grpc_receiver(vec![Err(GrpcStatus::unauthenticated("no token"))]).await;
-    let mut connector =
-        logs_emitter(&endpoint, "grpc", None, Some(batch_limits(1, 1024 * 1024))).await;
+    let mut connector = logs_emitter(&endpoint, "grpc", None, batch_limits(1, 1024 * 1024)).await;
     let preparation = prepare_all(&mut connector, &mapped_logs(&[Some("a"), Some("b")])).await;
 
     let outcome = undivided(connector.publish(handed_over(&preparation)).await);
@@ -1009,7 +1548,7 @@ async fn a_prepared_grpc_export_reaches_its_receiver_after_a_negative_dns_answer
     .await
     .assured("the fixture DNS configuration is valid");
     let named_endpoint = endpoint.replacen("127.0.0.1", name, 1);
-    let mut connector = logs_emitter(&endpoint, "grpc", None, None).await;
+    let mut connector = logs_emitter(&endpoint, "grpc", None, batch_limits(100, 1024 * 1024)).await;
     connector.client.transport = OtlpEncoder::transport_from_config(
         &config(&[
             ("endpoint", &named_endpoint),
@@ -1069,14 +1608,11 @@ fn a_grpc_export_without_an_answer_is_retried_whatever_code_tonic_reports() {
     assert_eq!(lost_connection.code(), GrpcCode::Unknown);
     let timed_out = GrpcStatus::from_error(Box::new(otel_tonic::TimeoutExpired(())));
     assert_eq!(timed_out.code(), GrpcCode::Cancelled);
-    let unreadable_answer = ExportResponseDecoder {
-        service: OtelExportService::Logs,
-    }
-    .service
-    .decode_response(&b"\xff"[..])
-    .map(|_| ())
-    .map_err(|error| GrpcStatus::from_error(Box::new(error)))
-    .expect_err("one 0xff byte is not a protobuf message");
+    let unreadable_answer = OtelExportService::Logs
+        .decode_response(&b"\xff"[..])
+        .map(|_| ())
+        .map_err(|error| GrpcStatus::from_error(Box::new(error)))
+        .expect_err("one 0xff byte is not a protobuf message");
     for status in [lost_connection, timed_out, unreadable_answer] {
         let OtelTransportOutcome::Failed(error) = OtelTransport::grpc_failure(status) else {
             panic!("an export without an answer is a failure the host retries");
@@ -1119,9 +1655,12 @@ fn an_answered_grpc_status_keeps_its_code_and_the_outcome_the_otel_emitters_decl
         (GrpcCode::AlreadyExists, ConnectorOutcome::Misconfiguration),
     ];
     for (code, outcome) in expected {
-        let OtelTransportOutcome::Answered(answer) =
-            OtelTransport::grpc_failure(GrpcStatus::new(code, "answered"))
-        else {
+        let status = GrpcStatus::new(code, "answered");
+        let status = match code {
+            GrpcCode::OutOfRange | GrpcCode::ResourceExhausted => CollectorStatus::marked(status),
+            _ => status,
+        };
+        let OtelTransportOutcome::Answered(answer) = OtelTransport::grpc_failure(status) else {
             panic!("{code:?} the receiver answered with is an answer");
         };
         assert_eq!(answer.status, OtlpStatus::Grpc(code));
@@ -1189,7 +1728,7 @@ fn entity_export() -> crate::OtelExportConfig {
             ("protocol", "http/protobuf"),
             ("timeout_ms", "5000"),
         ]),
-        batch: None,
+        batch: batch_limits(100, 1024 * 1024),
         values: Vec::new(),
         attributes: Vec::new(),
         resource: Vec::new(),

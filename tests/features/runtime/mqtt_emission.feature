@@ -20,7 +20,7 @@ Feature: MQTT emission
         FROM WIRE SCHEMA notification_wire
         TO SCHEMA notification;
         CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
-        CREATE IF NOT EXISTS PARAMETRIZER by_mqtt_notifications SCHEMA user_id_branch TTL 5m;
+        CREATE IF NOT EXISTS PARAMETRIZER by_mqtt_notifications SCHEMA user_id_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
         CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_mqtt_notifications;
         CREATE MQTT CLIENT mqtt_ingress
         CONFIG {
@@ -34,8 +34,7 @@ Feature: MQTT emission
         INHERIT ALL
         PARAMETRIZED BY by_mqtt_notifications
         SET user_id = message.user_id
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE MQTT CLIENT mqtt_main
         CONFIG {
           'addr' = '{{mqtt_addr}}',
@@ -43,8 +42,7 @@ Feature: MQTT emission
         };
         CREATE MQTT TOPIC EMITTER mqtt_notifications_out FROM notifications TO mqtt_main TOPIC 'notifications_out_{{test_id}}' QOS 1 MODE ACK PARALLEL MAX 2 ACK TIMEOUT 5s RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING notification_codec
         INHERIT ALL
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         START;
       """
     And emitter "mqtt_notifications_out" enters stall mode
@@ -100,7 +98,7 @@ Feature: MQTT emission
         source_user_id I64
       );
       CREATE SCHEMA user_id_branch ( user_id I64 );
-      CREATE PARAMETRIZER by_kafka_notifications SCHEMA user_id_branch TTL 5m;
+      CREATE PARAMETRIZER by_kafka_notifications SCHEMA user_id_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_kafka_notifications;
       CREATE RELAY emitter_errors SCHEMA emitter_error PARAMETRIZED BY by_kafka_notifications;
       CREATE KAFKA CLIENT kafka_ingress CONFIG {
@@ -116,8 +114,7 @@ Feature: MQTT emission
           INHERIT ALL
           PARAMETRIZED BY by_kafka_notifications
           SET user_id = message.user_id
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE MQTT CLIENT mqtt_sink CONFIG {
         'addr' = '{{mqtt_stallable_addr}}',
         'client_id' = 'nervix-mqtt-boundary-{{test_id}}'
@@ -132,8 +129,7 @@ Feature: MQTT emission
         FLUSH IMMEDIATE
         ON ANY ERROR SEND TO emitter_errors
           SET error_code = error.class,
-              source_user_id = input.user_id
-        ON GENERAL ERROR LOG;
+              source_user_id = input.user_id;
       CREATE SUBSCRIPTION emitter_errors_subscription TO emitter_errors;
       START;
       """
@@ -200,8 +196,7 @@ Feature: MQTT emission
         TO notifications
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE MQTT CLIENT mqtt_sink CONFIG {
         'addr' = '{{mqtt_filtered_addr}}',
         'client_id' = 'nervix-pubcomp-{{test_id}}'
@@ -213,8 +208,7 @@ Feature: MQTT emission
             RETRY POLICY BACKOFF 100ms MAX 200ms
           ENCODE USING notification_codec
         INHERIT ALL
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     Then Kafka consumer group "pubcomp_group_{{test_id}}" eventually has 1 consumers
@@ -270,8 +264,7 @@ Feature: MQTT emission
         TO notifications
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE MQTT CLIENT mqtt_sink CONFIG {
         'addr' = '{{mqtt_addr}}',
         'client_id' = 'nervix-pairing-emitter-{{test_id}}'
@@ -281,8 +274,7 @@ Feature: MQTT emission
           <qos> MODE <mode>
           ENCODE USING notification_codec
         INHERIT ALL
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     And MQTT message is published to topic "pairing_in_{{test_id}}"
@@ -347,8 +339,7 @@ Feature: MQTT emission
         TO notifications
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE MQTT CLIENT mqtt_sink CONFIG {
         'addr' = '{{mqtt_filtered_addr}}',
         'client_id' = 'nervix-window-emitter-{{test_id}}'
@@ -359,8 +350,7 @@ Feature: MQTT emission
             RETRY POLICY BACKOFF 100ms MAX 1s
           ENCODE USING notification_codec
         INHERIT ALL
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     And the MQTT endpoint drops every publish carrying
@@ -430,8 +420,7 @@ Feature: MQTT emission
         TO held_events
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE MQTT CLIENT mqtt_held CONFIG {
         'addr' = '{{mqtt_stallable_addr}}',
         'client_id' = 'nervix-cucumber-held-{{test_id}}'
@@ -441,8 +430,7 @@ Feature: MQTT emission
           QOS 0 MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 1s
         ENCODE USING held_codec
         INHERIT ALL
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     And http payload is posted to node "node-1" with host "mqtt-held-{{test_id}}.example.com" path "/events"
@@ -503,8 +491,7 @@ Feature: MQTT emission
         TO events
         INHERIT ALL
         UNPARAMETRIZED
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE MQTT CLIENT mqtt_main CONFIG {
         'addr' = '{{mqtt_addr}}', 'client_id' = 'refused_publisher_{{test_id}}'
       };
@@ -518,8 +505,7 @@ Feature: MQTT emission
           SET seq = input.seq,
               error_code = error.class,
               operation = error.operation,
-              external_code = error.external_code
-        ON GENERAL ERROR LOG;
+              external_code = error.external_code;
       CREATE SUBSCRIPTION rejected_events_subscription TO rejected_events;
       START;
       """

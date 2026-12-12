@@ -104,7 +104,9 @@ async fn processor_input_for_a_branch_task_that_stopped_fails_as_an_internal_err
     let (input_tx, input_rx) = mpsc::channel(1);
     drop(input_rx);
     let (commands, _command_rx) = mpsc::channel(1);
-    let task = nervix_primitives::task::spawn(std::future::pending::<()>());
+    // A branch task holds its input until it ends, so a branch whose input closed has ended, and
+    // the dispatch that finds it waits for nothing more of it.
+    let task = nervix_primitives::task::spawn(async {});
     let mut instances = ProcessorBranches::new();
     instances.insert_restored(
         None,

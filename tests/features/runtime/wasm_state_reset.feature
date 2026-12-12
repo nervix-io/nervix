@@ -73,7 +73,9 @@ Feature: Coordinated WASM processor state reset
       | 3            | 1             |
 
   # A reset prepares one branch's fresh guest on the data side of the processor's unit, so the
-  # unit keeps taking the input of its other branches while the preparation is under way.
+  # unit keeps taking the input of its other branches while the preparation is under way. The unit
+  # takes no branch-lifecycle snapshot of its own while a reset prepares, so the preparation stays
+  # held for longer than the 100ms snapshot interval before the sibling's input arrives.
   Scenario Outline: A branch reset that is still preparing keeps its sibling branch running
     Given runtime replication is configured with replica count <replica_count> and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
@@ -93,7 +95,8 @@ Feature: Coordinated WASM processor state reset
       RESET WASM PROCESSOR counting_guest STATE FOR BRANCH KEY { tenant = 'alpha' };
       """
     Then within "60s" the reset preparation of WASM processor "counting_guest" reaches its hold
-    When http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
+    When physical time passes for "1s"
+    And http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
       """
       {"tenant":"beta","sequence":2}
       """
@@ -1284,7 +1287,7 @@ Feature: Coordinated WASM processor state reset
       CREATE WIRE JSON SCHEMA metric_wire MODE STRICT ( value integer, tenant string );
       CREATE WIRE JSON CODEC metric_codec FROM WIRE SCHEMA metric_wire TO SCHEMA metric;
       CREATE SCHEMA tenant_branch ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY raw_metrics SCHEMA metric PARAMETRIZED BY by_tenant;
       CREATE RELAY filtered_metrics SCHEMA metric PARAMETRIZED BY by_tenant;
       CREATE VHOST edge guest-reset-{{test_id}}.example.com;
@@ -1296,8 +1299,7 @@ Feature: Coordinated WASM processor state reset
         INHERIT ALL
         PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE WASM PROCESSOR filter_even_rows FROM raw_metrics
         USING RESOURCE wasm_guest_reset_filter VERSION 1
         FILE 'processors/filter_even.wasm'
@@ -1306,8 +1308,7 @@ Feature: Coordinated WASM processor state reset
         MAX TABLE ELEMENTS 4096
         PARAMETRIZED BY by_tenant
         TO filtered_metrics
-        SET value = value, tenant = tenant
-        ON GLOBAL ERROR LOG;
+        SET value = value, tenant = tenant;
       CREATE SUBSCRIPTION filtered_metrics_subscription TO filtered_metrics;
       START;
       """
@@ -1396,7 +1397,7 @@ Feature: Coordinated WASM processor state reset
       CREATE WIRE JSON SCHEMA metric_wire MODE STRICT ( value integer, tenant string );
       CREATE WIRE JSON CODEC metric_codec FROM WIRE SCHEMA metric_wire TO SCHEMA metric;
       CREATE SCHEMA tenant_branch ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY raw_metrics SCHEMA metric PARAMETRIZED BY by_tenant;
       CREATE RELAY filtered_metrics SCHEMA metric PARAMETRIZED BY by_tenant;
       CREATE VHOST edge guest-reset-{{test_id}}.example.com;
@@ -1408,8 +1409,7 @@ Feature: Coordinated WASM processor state reset
         INHERIT ALL
         PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE WASM PROCESSOR filter_even_rows FROM raw_metrics
         USING RESOURCE wasm_guest_reset_filter VERSION 1
         FILE 'processors/filter_even.wasm'
@@ -1418,8 +1418,7 @@ Feature: Coordinated WASM processor state reset
         MAX TABLE ELEMENTS 4096
         PARAMETRIZED BY by_tenant
         TO filtered_metrics
-        SET value = value, tenant = tenant
-        ON GLOBAL ERROR LOG;
+        SET value = value, tenant = tenant;
       CREATE SUBSCRIPTION filtered_metrics_subscription TO filtered_metrics;
       START;
       """

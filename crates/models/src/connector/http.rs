@@ -3,10 +3,10 @@
 //! Layer: vocabulary.
 //!
 //! - **Owns.** The HTTP client Model and transport declaration, the polled request ingestor with its delivery mode, the ingestor
-//!   that reads an HTTP endpoint this cluster serves, the request emitter Model, and what each entity
-//!   declares.
-//!   Client declarations also own public configuration keys, types and confidentiality, and a polled
-//!   request owns how its headers read them.
+//!   that reads an HTTP endpoint this cluster serves, the request emitter Model with the request it
+//!   fixes, and what each entity declares.
+//!   Client declarations also own public configuration keys, types and confidentiality, and a
+//!   request's declared headers own how they read them.
 //! - **Depends on.** The shared ingestor and emitter declarations, expressions, the domain clock's
 //!   period and the names a body references.
 //! - **Must not know.** The HTTP client library, how a request is built,
@@ -37,16 +37,15 @@ use crate::{
     DeclaredDelivery, DeclaredPolls, DeclaredQuiesce, DomainClockPeriod, EmitterBatchLegality,
     EmitterBodyForm, EmitterClientReference, EmitterDeclaration, EmitterEntityBody,
     EmitterEntityCapabilities, EmitterReference, EmitterReferenceKind, EndpointIngestMode,
-    EndpointName, EndpointType, Expression, FirstPoll, HeaderLayout, HeaderModel,
-    HttpApplicationHeaders, HttpHeaderName, HttpHeaderValue, IngestAcknowledgement,
-    IngestQuiesceMode, IngestorDeclaration, IngestorDrive, IngestorEntityBody,
-    IngestorEntityCapabilities, IngestorExecution, IngestorHostPolicy, IngestorMetadataDeclaration,
-    IngestorMetadataField, IngestorMetadataType, IngestorReference, IngestorReferenceKind,
-    NodeResolverUse, OptionDeclaration, OptionForm, OptionPresence, OptionValue, PayloadSizeLimit,
-    PollIntakeBatch, PositionClass,
+    EndpointName, EndpointType, FirstPoll, HeaderLayout, HeaderModel, HttpApplicationHeaders,
+    HttpHeaderName, HttpHeaderValue, IngestAcknowledgement, IngestQuiesceMode, IngestorDeclaration,
+    IngestorDrive, IngestorEntityBody, IngestorEntityCapabilities, IngestorExecution,
+    IngestorHostPolicy, IngestorMetadataDeclaration, IngestorMetadataField, IngestorMetadataType,
+    IngestorReference, IngestorReferenceKind, NodeResolverUse, OptionDeclaration, OptionForm,
+    OptionPresence, OptionValue, PayloadSizeLimit, PollIntakeBatch, PositionClass,
 };
 
-configured_client!(Http: unpooled, config CLIENT_CONFIG, CreateClientHttp => HttpConfigEntry);
+configured_client!(Http: request_limit, config CLIENT_CONFIG, CreateClientHttp => HttpConfigEntry);
 
 /// The HTTP client's declared transport rules. The CONFIG schema below names the settings that
 /// opt into redirects or a proxy.
@@ -77,11 +76,24 @@ pub const HTTP_CLIENT_SECRET_KEY_PREFIX: &str = "secret.";
 
 /// The current keys this connector reads, shared by validation, completion and inspection.
 const CLIENT_CONFIG: crate::ClientConfigSchema = {
-    use crate::{ClientConfigKey as K, ClientConfigSchema, ClientConfigValue as V};
+    use crate::{
+        ClientConfigBlock, ClientConfigEntity, ClientConfigKey as K, ClientConfigReaders,
+        ClientConfigSchema, ClientConfigValue as V, IngestorEntityKind,
+    };
     ClientConfigSchema::new(
         &[
             K::required("endpoint", V::Url(&["http", "https"])),
             K::optional("follow_redirects", V::Boolean),
+            K::HTTP2_CONNECTION_WINDOW,
+            K::HTTP2_STREAM_WINDOW,
+            // A poll whose codec reads its answer value by value waits at most this long for each
+            // next bytes of the answer, and requires it.
+            K::IDLE_TIMEOUT.in_block(
+                ClientConfigBlock::Ingestor,
+                ClientConfigReaders::Only(&[ClientConfigEntity::Ingestor(
+                    IngestorEntityKind::Http(HttpIngestorEntity::Request),
+                )]),
+            ),
             K::optional("proxy", V::Url(&["http", "https"])),
             K::required("timeout_ms", V::Milliseconds),
             K::TLS_CA,
@@ -94,6 +106,9 @@ const CLIENT_CONFIG: crate::ClientConfigSchema = {
     .with_secret_keys(HTTP_CLIENT_SECRET_KEY_PREFIX)
 };
 
+/// The clause that bounds what a polling request reads of its response body.
+pub const HTTP_MAX_BODY_SIZE_CLAUSE: &str = "MAX BODY SIZE";
+
 /// The most bytes a polling request reads when its statement omits `MAX BODY SIZE`.
 pub const HTTP_DEFAULT_MAX_BODY_SIZE: PayloadSizeLimit =
     match PayloadSizeLimit::new(nonzero_ext::nonzero!(16u64), ByteSizeUnit::MiB) {
@@ -101,7 +116,7 @@ pub const HTTP_DEFAULT_MAX_BODY_SIZE: PayloadSizeLimit =
         None => panic!("16 MiB fits in a 64-bit byte count"),
     };
 
-/// One request header, in the polling statement's written order.
+/// One request header, in the statement's written order.
 #[derive(
     Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
 )]
@@ -110,25 +125,25 @@ pub struct HttpRequestHeader {
     pub value: HttpRequestHeaderValue,
 }
 
-/// Where a polled request's header takes its value from.
+/// Where a request header takes its value from.
 #[derive(
     Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
 )]
 pub enum HttpRequestHeaderValue {
     /// The value itself, which the statement states and so every inspection prints.
     Literal(String),
-    /// The whole key of a secret on the ingestor's client. The statement holds only this name, so
+    /// The whole key of a secret on the statement's client. The statement holds only this name, so
     /// inspection prints the name and never the value.
     ClientSecret(String),
 }
 
-/// Why a polling ingestor cannot send the `HEADERS` its statement declares.
+/// Why a request cannot carry the `HEADERS` its statement declares.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 #[cfg_attr(
     nervix_lint,
     nervix::error_boundary(
         outcome,
-        reason = "pure validation of a polled request's headers against its client's keys"
+        reason = "pure validation of a request's declared headers against its client's keys"
     )
 )]
 pub enum HttpRequestHeadersError {
@@ -154,6 +169,27 @@ pub enum HttpRequestHeadersError {
     InvalidSecret { name: String, key: String },
 }
 
+/// Why a polling ingestor cannot read its answers the way its codec reads them.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[cfg_attr(
+    nervix_lint,
+    nervix::error_boundary(
+        outcome,
+        reason = "pure validation of a polled request's client against the codec that reads its \
+                  answers"
+    )
+)]
+pub enum HttpRequestAnswerError {
+    #[error(
+        "codec '{codec}' reads each answer value by value, but client '{client}' does not set \
+         idle_timeout_ms, which bounds each silence while such an answer is read"
+    )]
+    IdleTimeoutRequired {
+        client: ClientName,
+        codec: crate::CodecName,
+    },
+}
+
 /// The request an HTTP client sends on a cadence of domain time, whose response is the payload.
 #[derive(
     Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
@@ -168,46 +204,126 @@ pub struct HttpRequestIngestor {
     pub quiesce: IngestQuiesceMode,
 }
 
+/// How a polling request reads its response body, which its codec decides, and so what its
+/// `MAX BODY SIZE` bounds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HttpBodyReading {
+    /// The codec reads the body whole, so a poll reads all of it first: `MAX BODY SIZE` bounds the
+    /// whole response.
+    Whole { max_body_size: PayloadSizeLimit },
+    /// The codec reads the body value by value as it arrives: `MAX BODY SIZE` bounds each value.
+    ValueByValue { max_value_size: PayloadSizeLimit },
+}
+
+impl HttpBodyReading {
+    /// How a body bounded by `max_body_size` is read by a codec that reads its payloads value by
+    /// value when `decodes_value_by_value` says so.
+    pub fn of(max_body_size: PayloadSizeLimit, decodes_value_by_value: bool) -> Self {
+        if decodes_value_by_value {
+            return Self::ValueByValue {
+                max_value_size: max_body_size,
+            };
+        }
+        Self::Whole { max_body_size }
+    }
+}
+
+impl std::fmt::Display for HttpBodyReading {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Whole { max_body_size } => write!(
+                formatter,
+                "read whole, {HTTP_MAX_BODY_SIZE_CLAUSE} {max_body_size} for the whole response"
+            ),
+            Self::ValueByValue { max_value_size } => write!(
+                formatter,
+                "read value by value, {HTTP_MAX_BODY_SIZE_CLAUSE} {max_value_size} for each value"
+            ),
+        }
+    }
+}
+
 impl HttpRequestIngestor {
     pub fn max_body_size_in_effect(&self) -> PayloadSizeLimit {
         self.max_body_size.unwrap_or(HTTP_DEFAULT_MAX_BODY_SIZE)
     }
 
+    /// How this request reads its response body through `codec`.
+    pub fn body_reading(&self, codec: &crate::CreateCodec) -> HttpBodyReading {
+        HttpBodyReading::of(
+            self.max_body_size_in_effect(),
+            codec.wire_format.decodes_value_by_value(),
+        )
+    }
+
+    /// Holds a polled request whose `codec` reads each answer value by value to a `client` that
+    /// bounds each silence of such an answer, which its `idle_timeout_ms` does. A codec that reads
+    /// an answer whole reads no idle deadline.
+    pub fn validate_answer_reading(
+        &self,
+        client: &CreateClientHttp,
+        codec: &crate::CreateCodec,
+    ) -> error_stack::Result<(), HttpRequestAnswerError> {
+        if !codec.wire_format.decodes_value_by_value() {
+            return Ok(());
+        }
+        // A client configuration holds a few keys, each of them written in its statement.
+        let idle = DeadlineKey::IdleTimeout.key();
+        if let Some(entries) = client.config.ingestor.as_deref()
+            && entries.iter().any(|entry| entry.key == idle)
+        {
+            return Ok(());
+        }
+        Err(Report::new(HttpRequestAnswerError::IdleTimeoutRequired {
+            client: client.name.clone(),
+            codec: codec.name.clone(),
+        }))
+    }
+
     /// Holds `HEADERS` to the fields a request can carry, reading each client secret from `client`.
-    ///
-    /// A refusal names keys and headers and never quotes a secret's value. A secret that keeps a
-    /// mount or instance template has its value only where the ingestor opens, so here it is held
-    /// only to being declared, and the connector refuses at open what it renders to.
     pub fn validate_headers(
         &self,
         client: &CreateClientHttp,
     ) -> error_stack::Result<(), HttpRequestHeadersError> {
-        let mut names = BTreeSet::new();
-        let mut validated =
-            HttpApplicationHeaders::with_limits(crate::HttpHeaderLimits::representable());
-        for header in &self.headers {
-            let name = HttpHeaderName::parse(&header.name).change_context_lazy(|| {
-                HttpRequestHeadersError::InvalidName {
-                    name: header.name.clone(),
-                }
-            })?;
-            if !names.insert(name.clone()) {
-                return Err(Report::new(HttpRequestHeadersError::RepeatedName {
-                    name: header.name.clone(),
-                }));
-            }
-            let Some(value) = header.value_from(client)? else {
-                continue;
-            };
-            validated
-                .insert(name, value)
-                .change_context(HttpRequestHeadersError::Limit)?;
-        }
-        validated
-            .validate_total()
-            .change_context(HttpRequestHeadersError::Limit)?;
-        Ok(())
+        validate_request_headers(&self.headers, client)
     }
+}
+
+/// Holds `headers`, a statement's `HEADERS`, to the fields a request can carry, reading each
+/// client secret from `client`.
+///
+/// A refusal names keys and headers and never quotes a secret's value. A secret that keeps a mount
+/// or instance template has its value only where the connector opens, so here it is held only to
+/// being declared, and the connector refuses at open what it renders to.
+fn validate_request_headers(
+    headers: &[HttpRequestHeader],
+    client: &CreateClientHttp,
+) -> error_stack::Result<(), HttpRequestHeadersError> {
+    let mut names = BTreeSet::new();
+    let mut validated =
+        HttpApplicationHeaders::with_limits(crate::HttpHeaderLimits::representable());
+    for header in headers {
+        let name = HttpHeaderName::parse(&header.name).change_context_lazy(|| {
+            HttpRequestHeadersError::InvalidName {
+                name: header.name.clone(),
+            }
+        })?;
+        if !names.insert(name.clone()) {
+            return Err(Report::new(HttpRequestHeadersError::RepeatedName {
+                name: header.name.clone(),
+            }));
+        }
+        let Some(value) = header.value_from(client)? else {
+            continue;
+        };
+        validated
+            .insert(name, value)
+            .change_context(HttpRequestHeadersError::Limit)?;
+    }
+    validated
+        .validate_total()
+        .change_context(HttpRequestHeadersError::Limit)?;
+    Ok(())
 }
 
 impl HttpRequestHeader {
@@ -221,14 +337,19 @@ impl HttpRequestHeader {
                 if !CLIENT_CONFIG.is_secret(key) {
                     return None;
                 }
-                let value = &client?.config.iter().find(|entry| entry.key == *key)?.value;
+                let value = &client?
+                    .config
+                    .global
+                    .iter()
+                    .find(|entry| entry.key == *key)?
+                    .value;
                 (!value.contains("{{")).then_some(value.as_str())
             }
         }
     }
 
     /// The value this header sends through `client`, or `None` for a client secret whose value
-    /// keeps a template until the ingestor opens.
+    /// keeps a template until the connector opens.
     fn value_from(
         &self,
         client: &CreateClientHttp,
@@ -245,7 +366,7 @@ impl HttpRequestHeader {
             HttpRequestHeaderValue::ClientSecret(key) => key,
         };
         // A client configuration holds a few keys, each of them written in its statement.
-        let Some(entry) = client.config.iter().find(|entry| entry.key == *key) else {
+        let Some(entry) = client.config.global.iter().find(|entry| entry.key == *key) else {
             return Err(Report::new(HttpRequestHeadersError::UndeclaredSecret {
                 name: self.name.clone(),
                 key: key.clone(),
@@ -272,22 +393,55 @@ impl HttpRequestHeader {
 }
 
 /// What the connector of a HTTP REQUEST ingestor holds and how long it waits.
+///
+/// A codec that reads the response whole, and one that reads it value by value as it arrives
+/// (`JAQ JSON` or `JAQ CBOR`), read it differently, so each declares its own buffer and wait.
 const HTTP_REQUEST_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
-    buffers: &[DeclaredBuffer {
-        holds: "the response body",
-        bound: BufferBound::Bounded {
-            capacity: BufferCapacity::Setting("MAX BODY SIZE"),
-            overflow: BufferOverflow::FailPoll,
+    buffers: &[
+        super::bounds::HTTP2_RESPONSE_WINDOW,
+        DeclaredBuffer {
+            holds: "the response body, with a codec that reads it whole",
+            bound: BufferBound::Bounded {
+                capacity: BufferCapacity::Setting(HTTP_MAX_BODY_SIZE_CLAUSE),
+                overflow: BufferOverflow::FailPoll,
+            },
         },
-    }],
-    waits: &[DeclaredWait {
-        wait: "a request and the redirects it follows: name resolution, connection, TLS and each \
-               response",
-        bound: WaitBound::Key {
-            key: DeadlineKey::Timeout,
-            omitted: OmittedDeadline::Required,
+        DeclaredBuffer {
+            holds: "one value of the response body and the bytes the transport delivered after \
+                    it, with a codec that reads it value by value",
+            bound: BufferBound::Bounded {
+                capacity: BufferCapacity::Setting(HTTP_MAX_BODY_SIZE_CLAUSE),
+                overflow: BufferOverflow::RejectValue,
+            },
         },
-    }],
+        DeclaredBuffer {
+            holds: "response bodies retained during a BUFFER pause, per node and ingestor, a body \
+                    read value by value read whole while it fits",
+            bound: BufferBound::Bounded {
+                capacity: BufferCapacity::Setting("ON QUIESCE BUFFER MAX SIZE"),
+                overflow: BufferOverflow::DropAndCount,
+            },
+        },
+    ],
+    waits: &[
+        DeclaredWait {
+            wait: "a request and the redirects it follows: name resolution, connection, TLS and \
+                   each response, up to the final response's head with a codec that reads the \
+                   body value by value, and the whole body with one that reads it whole",
+            bound: WaitBound::Key {
+                key: DeadlineKey::Timeout,
+                omitted: OmittedDeadline::Required,
+            },
+        },
+        DeclaredWait {
+            wait: "each next bytes of a body read value by value, not counting time Nervix is not \
+                   reading",
+            bound: WaitBound::Key {
+                key: DeadlineKey::IdleTimeout,
+                omitted: OmittedDeadline::Required,
+            },
+        },
+    ],
     driver_limits: &[
         "HTTP/1.1 response heads above 100 fields or 417,792 bytes, and HTTP/2 header lists of \
          16,384 bytes or more as HTTP/2 counts them, are refused.",
@@ -375,17 +529,35 @@ const HTTP_ENDPOINT_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
 
 /// What the connector of a HTTP REQUEST emitter holds and how long it waits.
 const HTTP_REQUEST_EMITTER_BOUNDS: DeclaredBounds = DeclaredBounds {
-    buffers: &[],
-    waits: &[DeclaredWait {
-        wait: "a request and the redirects it follows: for each, name resolution within half of \
-               what is left, each address's connection within an equal share of what is left \
-               after it, the proxy's TLS and tunnel, TLS, writing it and its final response \
-               headers",
-        bound: WaitBound::Key {
-            key: DeadlineKey::Timeout,
-            omitted: OmittedDeadline::Required,
+    buffers: &[
+        DeclaredBuffer {
+            holds: "the request of one record, held whole while it is sent",
+            bound: BufferBound::Bounded {
+                capacity: BufferCapacity::Items {
+                    count: 1,
+                    unit: "record's request per attempt",
+                },
+                overflow: BufferOverflow::Backpressure,
+            },
         },
-    }],
+        super::bounds::HTTP2_RESPONSE_WINDOW,
+    ],
+    waits: &[
+        DeclaredWait {
+            wait: "room to run a request when the client sets MAX REQUESTS",
+            bound: WaitBound::Unbounded,
+        },
+        DeclaredWait {
+            wait: "a request and the redirects it follows: for each, name resolution within half \
+                   of what is left, each address's connection within an equal share of what is \
+                   left after it, the proxy's TLS and tunnel, TLS, writing it and its final \
+                   response headers",
+            bound: WaitBound::Key {
+                key: DeadlineKey::Timeout,
+                omitted: OmittedDeadline::Required,
+            },
+        },
+    ],
     driver_limits: &[
         "HTTP/1.1 response heads above 100 fields or 417,792 bytes, and HTTP/2 header lists of \
          16,384 bytes or more as HTTP/2 counts them, are refused.",
@@ -408,7 +580,8 @@ impl IngestorDeclaration for HttpRequestIngestor {
         // value of a repeated field together under its name.
         headers: Some(HeaderModel::lowercase(HeaderLayout::RepeatsByName)),
         metadata: HTTP_REQUEST_METADATA,
-        payload: crate::IngestorPayloadDeclaration::BYTES,
+        // A codec that reads value by value decodes the response as it arrives.
+        payload: crate::IngestorPayloadDeclaration::ARRIVING_BYTES,
         host: IngestorHostPolicy {
             execution: IngestorExecution::ScheduledNode,
             drive: IngestorDrive::Polls(DeclaredPolls {
@@ -443,7 +616,7 @@ impl IngestorDeclaration for HttpRequestIngestor {
                 },
             },
             OptionDeclaration {
-                keywords: "MAX BODY SIZE",
+                keywords: HTTP_MAX_BODY_SIZE_CLAUSE,
                 presence: OptionPresence::Optional {
                     default: Some("16MiB"),
                 },
@@ -619,7 +792,7 @@ impl crate::IngestorEntityChange for HttpRequestIngestorChange {
             Self::MaxBodySize(limit) => entity.max_body_size = Some(*limit),
             Self::DropMaxBodySize => {
                 if entity.max_body_size.take().is_none() {
-                    return Err(Self::not_written("MAX BODY SIZE"));
+                    return Err(Self::not_written(HTTP_MAX_BODY_SIZE_CLAUSE));
                 }
             }
             Self::Every(every) => entity.every = *every,
@@ -695,25 +868,36 @@ connector_ingestors! {
     }
 }
 
-/// The request an HTTP client sends for every published payload, with the method and path each
-/// one computes.
+/// The request an HTTP client sends for every published payload. The statement fixes its method,
+/// its path and its headers, so every request the emitter sends has the same head and only its
+/// body comes from what the emitter publishes.
 #[derive(
     Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
 )]
 pub struct HttpRequestEmitter {
     pub mode: HttpRequestPublishingMode,
     pub client: ClientName,
-    pub method: Expression,
-    pub path: Expression,
+    pub method: String,
+    pub path: String,
+    pub headers: Vec<HttpRequestHeader>,
+}
+
+impl HttpRequestEmitter {
+    /// Holds `HEADERS` to the fields a request can carry, reading each client secret from `client`.
+    pub fn validate_headers(
+        &self,
+        client: &CreateClientHttp,
+    ) -> error_stack::Result<(), HttpRequestHeadersError> {
+        validate_request_headers(&self.headers, client)
+    }
 }
 
 impl EmitterDeclaration for HttpRequestEmitter {
     const CAPABILITIES: EmitterEntityCapabilities = EmitterEntityCapabilities {
         events: crate::DeclaredEvents::NONE,
         instancing: crate::EmitterInstancingCapability::Instances,
-        // A request's application fields: names in lowercase, a later write of a name replacing the
-        // earlier one, written in ascending order of name.
-        headers: Some(HeaderModel::lowercase(HeaderLayout::SortedByName)),
+        // The statement's `HEADERS` fix every request's fields, so no record writes one.
+        headers: None,
         reference: EmitterReferenceKind::Client(ConnectorKind::Http),
         body: EmitterBodyForm::CodecOrWithoutBody,
         payload: super::EmitterPayloadFormat::Codec,
@@ -722,13 +906,14 @@ impl EmitterDeclaration for HttpRequestEmitter {
         },
         requires_batch_transformation: false,
         publishing_modes: HttpRequestPublishingMode::KINDS,
+        lost_in_flight: crate::LostInFlightDeclaration::Refused,
         locator: None,
         options: &[
             OptionDeclaration {
                 keywords: "METHOD",
                 presence: OptionPresence::Required,
                 form: OptionForm::Value {
-                    value: OptionValue::Expression,
+                    value: OptionValue::Text,
                     example: "METHOD 'POST'",
                 },
             },
@@ -736,8 +921,16 @@ impl EmitterDeclaration for HttpRequestEmitter {
                 keywords: "PATH",
                 presence: OptionPresence::Required,
                 form: OptionForm::Value {
-                    value: OptionValue::Expression,
+                    value: OptionValue::Text,
                     example: "PATH '/events'",
+                },
+            },
+            OptionDeclaration {
+                keywords: "HEADERS",
+                presence: OptionPresence::Optional { default: None },
+                form: OptionForm::Value {
+                    value: OptionValue::RequestHeaders,
+                    example: "HEADERS { 'content-type' = 'application/json' }",
                 },
             },
         ],
@@ -774,10 +967,14 @@ impl EmitterEntityBody for HttpRequestEmitter {
     Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
 )]
 pub enum HttpRequestEmitterChange {
-    /// `SET METHOD <expression>`.
-    Method(Expression),
-    /// `SET PATH <expression>`.
-    Path(Expression),
+    /// `SET METHOD '<method>'`.
+    Method(String),
+    /// `SET PATH '<path>'`.
+    Path(String),
+    /// `SET HEADERS { … }`.
+    Headers(Vec<HttpRequestHeader>),
+    /// `DROP HEADERS`: every request sends no header of the application's.
+    DropHeaders,
     /// `SET MODE <mode>`.
     Mode(HttpRequestPublishingMode),
 }
@@ -792,6 +989,16 @@ impl crate::EmitterEntityChange for HttpRequestEmitterChange {
         match self {
             Self::Method(method) => entity.method = method.clone(),
             Self::Path(path) => entity.path = path.clone(),
+            Self::Headers(headers) => entity.headers = headers.clone(),
+            Self::DropHeaders => {
+                if entity.headers.is_empty() {
+                    return Err(Report::new(crate::AlterEmitterError::OptionNotWritten {
+                        entity: <HttpRequestEmitter as crate::EmitterEntityModel>::KIND,
+                        option: "HEADERS",
+                    }));
+                }
+                entity.headers.clear();
+            }
             Self::Mode(mode) => entity.mode = mode.clone(),
         }
         Ok(())
@@ -799,8 +1006,13 @@ impl crate::EmitterEntityChange for HttpRequestEmitterChange {
 
     fn to_canonical_plexus(&self) -> error_stack::Result<String, crate::CanonicalPlexusError> {
         let text = match self {
-            Self::Method(method) => format!("SET METHOD {}", crate::expression_to_plexus(method)?),
-            Self::Path(path) => format!("SET PATH {}", crate::expression_to_plexus(path)?),
+            Self::Method(method) => format!("SET METHOD {}", crate::string_literal(method)),
+            Self::Path(path) => format!("SET PATH {}", crate::string_literal(path)),
+            Self::Headers(headers) => format!(
+                "SET HEADERS {}",
+                crate::canonical::request_headers_to_plexus(headers)
+            ),
+            Self::DropHeaders => "DROP HEADERS".to_owned(),
             Self::Mode(mode) => format!("SET MODE {}", mode.publishing().to_canonical_plexus()),
         };
         Ok(text)
@@ -853,9 +1065,10 @@ mod tests {
         }
         CreateClientHttp {
             labels: Default::default(),
+            max_requests: None,
             name: ClientName::parse("source").assured("a valid client name"),
             mount: None,
-            config,
+            config: config.into(),
         }
     }
 
@@ -894,6 +1107,44 @@ mod tests {
             .expect_err("the headers are refused")
             .current_context()
             .clone()
+    }
+
+    /// An emitter's fixed `HEADERS` are held to the rules a polled request's are, through the same
+    /// validation.
+    #[test]
+    fn an_emitters_headers_are_held_to_the_rules_of_a_polled_requests() {
+        let emitter = |headers| HttpRequestEmitter {
+            mode: HttpRequestPublishingMode::Ack {
+                retry_policy: crate::EmitterRetryPolicy {
+                    pacing: crate::RetryPolicy {
+                        backoff: "250ms".to_string(),
+                        max_backoff: "30s".to_string(),
+                    },
+                    give_up_after: None,
+                    lost_in_flight: None,
+                },
+            },
+            client: ClientName::parse("source").assured("a valid client name"),
+            method: "POST".to_string(),
+            path: "/events".to_string(),
+            headers,
+        };
+        let declared = client(&[("secret.api_token", "Bearer fixture-token")]);
+        emitter(vec![
+            literal("accept", "application/json"),
+            secret("authorization", "secret.api_token"),
+        ])
+        .validate_headers(&declared)
+        .assured("a literal and a declared secret are valid");
+        let refused = emitter(vec![literal("x-route", "a"), literal("X-Route", "b")])
+            .validate_headers(&declared)
+            .expect_err("a name written twice is refused");
+        assert_eq!(
+            refused.current_context(),
+            &HttpRequestHeadersError::RepeatedName {
+                name: "X-Route".to_string(),
+            }
+        );
     }
 
     #[test]
@@ -1121,5 +1372,82 @@ mod tests {
             WaitBound::Clause("resume, client disconnect, or intake ending")
         );
         assert_eq!(bounds.deadline_keys(), Vec::new());
+    }
+
+    /// A codec over a one-field schema that reads `format`, with an `ON INGESTION` program when
+    /// `transforms` says so.
+    fn jaq_codec(format: crate::CodecJaqFormat, transforms: bool) -> crate::CreateCodec {
+        crate::CreateCodec {
+            labels: Default::default(),
+            name: crate::CodecName::parse("events_codec").assured("a valid codec name"),
+            wire_format: crate::CodecWireFormat::JaqNative {
+                format,
+                transformations: crate::CodecJaqTransformations {
+                    on_ingestion: transforms.then(|| ".".to_string()),
+                    on_emitting: (!transforms).then(|| ".".to_string()),
+                    on_emitting_batch: None,
+                },
+            },
+            schema: crate::SchemaName::parse("events").assured("a valid schema name"),
+            encoding_rules: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_codec_that_reads_value_by_value_needs_its_clients_idle_timeout_ms() {
+        let streaming = jaq_codec(crate::CodecJaqFormat::Json, true);
+        let refused = polling(Vec::new())
+            .validate_answer_reading(&client(&[]), &streaming)
+            .expect_err("a silence of the answer has no bound");
+        assert!(matches!(
+            refused.current_context(),
+            HttpRequestAnswerError::IdleTimeoutRequired { client, codec }
+                if client.as_str() == "source" && codec.as_str() == "events_codec"
+        ));
+        assert!(
+            refused
+                .to_string()
+                .contains("client 'source' does not set idle_timeout_ms"),
+            "{refused}"
+        );
+
+        let mut bounded = client(&[]);
+        bounded.config.ingestor = Some(vec![ClientConfigEntry {
+            key: "idle_timeout_ms".to_string(),
+            value: "1000".to_string(),
+        }]);
+        polling(Vec::new())
+            .validate_answer_reading(&bounded, &streaming)
+            .assured("the client bounds each silence");
+        for whole in [
+            jaq_codec(crate::CodecJaqFormat::Yaml, true),
+            jaq_codec(crate::CodecJaqFormat::Json, false),
+        ] {
+            polling(Vec::new())
+                .validate_answer_reading(&client(&[]), &whole)
+                .assured("a codec that reads the answer whole reads no idle deadline");
+        }
+    }
+
+    #[test]
+    fn max_body_size_bounds_each_value_only_for_a_codec_that_reads_value_by_value() {
+        let mut ingestor = polling(Vec::new());
+        ingestor.max_body_size = Some("64KiB".parse().assured("a valid size"));
+        let streaming = ingestor.body_reading(&jaq_codec(crate::CodecJaqFormat::Cbor, true));
+        assert_eq!(
+            streaming.to_string(),
+            "read value by value, MAX BODY SIZE 64KiB for each value"
+        );
+        let whole = ingestor.body_reading(&jaq_codec(crate::CodecJaqFormat::Toml, true));
+        assert_eq!(
+            whole.to_string(),
+            "read whole, MAX BODY SIZE 64KiB for the whole response"
+        );
+        assert_eq!(
+            polling(Vec::new())
+                .body_reading(&jaq_codec(crate::CodecJaqFormat::Json, true))
+                .to_string(),
+            "read value by value, MAX BODY SIZE 16MiB for each value"
+        );
     }
 }

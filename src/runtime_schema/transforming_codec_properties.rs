@@ -38,8 +38,8 @@ use prost_types::{
 use rstest::rstest;
 
 use super::{
-    CompiledCodec, JsonDecoder, ProtobufCodecDescriptors, ProtobufDescriptorPool,
-    compile_codec_spec_with_protobuf, decode_with_codec,
+    CompiledCodec, PayloadDecoding, ProtobufCodecDescriptors, ProtobufDescriptorPool,
+    compile_codec_spec_with_protobuf,
 };
 use crate::runtime_schema::generated_batches::{
     BatchRows, GeneratedDomain, GeneratedSchema, LogicalValue,
@@ -293,7 +293,7 @@ impl Numbers {
 /// every float with its bits.
 fn assert_round_trip(
     format: TransformingFormat,
-    codec: &CompiledCodec,
+    codec: &Arc<CompiledCodec>,
     numbers: &Numbers,
     rows: &RecordBatch,
 ) {
@@ -302,21 +302,13 @@ fn assert_round_trip(
         .batch_encoder(&batch)
         .assured("a batch of the codec's schema opens an encoder");
     let mut builder = codec.schema().batch_builder(rows.num_rows());
-    let mut decoder = JsonDecoder::default();
     for row in 0..rows.num_rows() {
         let mut payload = encoder.next_payload();
         encoder
             .encode_row_into(row, &mut payload)
             .assured("every number of the codec's domain encodes");
-        let messages = decode_with_codec(
-            codec,
-            &payload,
-            &mut decoder,
-            &mut builder,
-            usize::try_from(nervix_models::PayloadUnfoldLimit::DEFAULT)
-                .assured("the current default fits usize"),
-        )
-        .assured("a payload the codec wrote decodes");
+        let messages = PayloadDecoding::decode_all_for_tests(codec, &payload, &mut builder)
+            .assured("a payload the codec wrote decodes");
         assert_eq!(messages, 1, "one payload decodes into one message");
     }
     let decoded = builder

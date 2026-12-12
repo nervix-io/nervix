@@ -2,8 +2,8 @@
 //!
 //! Layer: engines and infrastructure.
 //! - **Owns.** Bounded driver metadata lookup and its typed outcomes.
-//! - **Depends on.** The shared Pulsar client, the host handle through which the inspector takes
-//!   its node's outward TLS policy, and vocabulary coordinates.
+//! - **Depends on.** The shared Pulsar client builder, vocabulary coordinates and the outward
+//!   TLS policy the inspector reads through its host handle.
 //! - **Must not know.** Branches, schedules, placement, leadership or runtime records.
 
 #![cfg_attr(

@@ -936,6 +936,7 @@ fn branch_scope_change_keeps_the_draft_and_requires_reselecting_its_schema() {
             drafts.parametrizer.name = "by_tenant".to_string();
             drafts.parametrizer.schema = Some(SelectedReference::chosen(schema.clone()));
             drafts.parametrizer.ttl = "5m".to_string();
+            drafts.parametrizer.max_branches = "1024".to_string();
         });
         signals.change_scope(Some(first.clone()));
         assert!(
@@ -1548,6 +1549,7 @@ fn creation_components_render_each_typed_draft_and_accessible_status() {
                 SchemaName::parse("visual_record").assured("valid name"),
             ));
             drafts.parametrizer.ttl = "5m".to_string();
+            drafts.parametrizer.max_branches = "1024".to_string();
         });
         signals.open(
             CreateKind::Model(ModelKind::Parametrizer),
@@ -1557,10 +1559,10 @@ fn creation_components_render_each_typed_draft_and_accessible_status() {
         let parametrizer_markup = render();
         assert!(parametrizer_markup.contains("Create parametrizer"));
         assert!(parametrizer_markup.contains("Selected schema: visual_record"));
-        assert!(
-            parametrizer_markup
-                .contains("CREATE PARAMETRIZER by_tenant SCHEMA visual_record TTL 5m;")
-        );
+        assert!(parametrizer_markup.contains(
+            "CREATE PARAMETRIZER by_tenant SCHEMA visual_record TTL 5m MAX BRANCHES 1024 EVICT \
+             LRU;"
+        ));
 
         signals.relay.update(|draft| {
             draft.name = "visual_orders".to_string();

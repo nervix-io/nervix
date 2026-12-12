@@ -81,6 +81,7 @@ fn schedule() -> ClusterSchedule {
                 mode: AckMode::Attached,
                 filter_where: None,
                 materialized_state: Vec::new(),
+                error_arms: nervix_models::ErrorArms::NONE,
             })),
         ],
         Vec::new(),
@@ -401,12 +402,6 @@ fn a_teardown_cuts_each_kind_of_work_by_how_its_stop_ended() {
             ModelKind::Correlator,
             Some(StopCutKind::CorrelatorRecords),
             Some(StopCutKind::CorrelatorRecords),
-        ),
-        case(
-            StopWaitKind::ProcessorHeld,
-            ModelKind::WindowProcessor,
-            Some(StopCutKind::WindowAcknowledgements),
-            Some(StopCutKind::WindowAcknowledgements),
         ),
         case(
             StopWaitKind::ProcessorHeld,

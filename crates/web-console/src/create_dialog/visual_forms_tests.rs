@@ -258,7 +258,7 @@ fn junction_and_reingestor_render_ordered_route_and_state_controls() {
             "create-processor-route-parametrization",
             "create-processor-route-parametrizer",
             "create-processor-branch-fields",
-            "create-processor-branch-assignments",
+            "create-processor-key-assignments",
             "create-processor-route-list",
         ] {
             assert!(reingestor.contains(control), "{control} must render");
@@ -322,7 +322,10 @@ fn processor_choices_follow_branch_schema_and_incoming_state_context() {
         let output = signals
             .choice_query(ChoiceControl::ProcessorRouteRelay)
             .assured("incoming branch selected");
-        assert_eq!(output.target, ChoiceTarget::ProcessorInputBranchRelay);
+        assert_eq!(
+            output.target,
+            ChoiceTarget::ProcessorInputParametrizationRelay
+        );
 
         signals.open(
             CreateKind::Model(ModelKind::Reingestor),
@@ -377,9 +380,9 @@ fn processor_choices_update_each_selected_ordered_section() {
         let signals = CreateSignals::new();
         signals.open(CreateKind::Model(ModelKind::Junction), Some(domain.clone()), "global-create-button");
         signals.junction.update(|draft| draft.choose_parametrized());
-        let junction_branch = ChoiceValue::Model(node(ModelKind::Parametrizer, "by_tenant"));
-        select_choice(signals, ChoiceControl::ProcessorParametrizer, junction_branch.clone());
-        assert!(selected_choice(signals, ChoiceControl::ProcessorParametrizer, &junction_branch));
+        let junction_parametrizer = ChoiceValue::Model(node(ModelKind::Parametrizer, "by_tenant"));
+        select_choice(signals, ChoiceControl::ProcessorParametrizer, junction_parametrizer.clone());
+        assert!(selected_choice(signals, ChoiceControl::ProcessorParametrizer, &junction_parametrizer));
 
         signals.open(CreateKind::Model(ModelKind::Reingestor), Some(domain), "global-create-button");
         assert_eq!(
@@ -417,13 +420,13 @@ fn processor_choices_update_each_selected_ordered_section() {
         assert!(selected_choice(signals, ChoiceControl::ProcessorRouteParametrizer, &parametrizer));
         let branch_fields = signals
             .choice_query(ChoiceControl::ProcessorBranchField)
-            .assured("route branch selected");
+            .assured("route parametrizer selected");
         assert_eq!(branch_fields.target, ChoiceTarget::BranchField);
         assert_eq!(branch_fields.dependencies[1].value, parametrizer);
         assert_eq!(
             signals
                 .choice_query(ChoiceControl::ProcessorRouteRelay)
-                .assured("route branch selected")
+                .assured("route parametrizer selected")
                 .target,
             ChoiceTarget::IngestParametrizedRelay
         );
@@ -459,7 +462,7 @@ fn processor_choices_update_each_selected_ordered_section() {
         let error_relays = signals
             .choice_query(ChoiceControl::ProcessorErrorRelay)
             .assured("input selected");
-        assert_eq!(error_relays.target, ChoiceTarget::ProcessorInputBranchRelay);
+        assert_eq!(error_relays.target, ChoiceTarget::ProcessorInputParametrizationRelay);
         assert_eq!(error_relays.dependencies[1].value, input);
         select_choice(signals, ChoiceControl::ProcessorErrorRelay, errors.clone());
         assert!(selected_choice(signals, ChoiceControl::ProcessorErrorRelay, &errors));
@@ -597,7 +600,7 @@ fn ingestor_form_renders_every_source_and_keeps_its_typed_references_in_scope() 
             "create-ingestor-relay",
             "create-ingestor-flush",
             "create-error-arm-add",
-            "create-ingestor-general-error",
+            "create-error-arms-list",
         ] {
             assert!(html.contains(control), "{control} must render");
         }
@@ -1012,6 +1015,7 @@ fn client_vhost_and_endpoint_forms_render_every_transport_and_typed_reference_co
         assert!(pooled.contains("create-client-version"));
         signals.client.update(|draft| {
             draft.config.push(ClientConfigDraft {
+                block: Default::default(),
                 key: "password".to_string(),
                 value: "hidden-value".to_string(),
                 secret: false,
@@ -1074,6 +1078,7 @@ fn client_vhost_and_endpoint_submissions_use_current_models_and_mask_secrets() {
             draft.name = "external_http".to_string();
             draft.set_transport(ClientTransport::Http);
             draft.config.push(ClientConfigDraft {
+                block: Default::default(),
                 key: "password".to_string(),
                 value: "private-value".to_string(),
                 secret: false,
@@ -1801,7 +1806,7 @@ fn deduplicator_and_reorderer_forms_edit_ordered_keys_after_their_node_branch() 
             assert_eq!(
                 signals
                     .choice_query(ChoiceControl::ProcessorInputRelay)
-                    .assured("an unparametrized processor needs no branch choice")
+                    .assured("an unparametrized processor needs no parametrizer choice")
                     .target,
                 ChoiceTarget::IngestUnparametrizedRelay
             );
@@ -1828,7 +1833,7 @@ fn deduplicator_and_reorderer_forms_edit_ordered_keys_after_their_node_branch() 
             );
             let input = signals
                 .choice_query(ChoiceControl::ProcessorInputRelay)
-                .assured("the node branch is selected");
+                .assured("the node parametrizer is selected");
             assert_eq!(input.target, ChoiceTarget::IngestParametrizedRelay);
             assert_eq!(input.dependencies[1].value, parametrizer);
             select_choice(
@@ -1839,7 +1844,10 @@ fn deduplicator_and_reorderer_forms_edit_ordered_keys_after_their_node_branch() 
             let output = signals
                 .choice_query(ChoiceControl::ProcessorRouteRelay)
                 .assured("the first input is selected");
-            assert_eq!(output.target, ChoiceTarget::ProcessorInputBranchRelay);
+            assert_eq!(
+                output.target,
+                ChoiceTarget::ProcessorInputParametrizationRelay
+            );
             assert_eq!(
                 output.dependencies[1].value,
                 ChoiceValue::Model(node(ModelKind::Relay, "orders"))

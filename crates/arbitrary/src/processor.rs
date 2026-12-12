@@ -16,7 +16,7 @@ use nervix_models::{
 
 use crate::{
     Arbitrary, Domain,
-    route::{RouteBranch, RouteFlush, RouteShape},
+    route::{ParametrizationScope, RouteFlush, RouteShape},
 };
 
 /// The most items a generated key list, tensor list or tensor shape holds.
@@ -33,15 +33,16 @@ impl Arbitrary<'_> {
     /// A junction merging its inputs into transforming routes.
     pub fn create_junction(&mut self) -> CreateJunction {
         CreateJunction {
+            error_arms: self.error_arms(),
             labels: Default::default(),
             name: self.name(),
             from: self.processor_inputs(true),
             output_routes: self.processor_outputs(
                 RouteShape::Transforming,
                 RouteFlush::Required,
-                RouteBranch::NodeWide,
+                ParametrizationScope::NodeWide,
             ),
-            parametrized_by: self.branch_selection(),
+            parametrized_by: self.node_parametrization(),
             mode: self.ack_mode(),
             filter_where: self.optional_expression(),
             materialized_state: self.materialized_state(),
@@ -51,15 +52,16 @@ impl Arbitrary<'_> {
     /// A deduplicator keyed by one or more expressions.
     pub fn create_deduplicator(&mut self) -> CreateDeduplicator {
         CreateDeduplicator {
+            error_arms: self.error_arms(),
             labels: Default::default(),
             name: self.name(),
             from: self.processor_inputs(true),
             output_routes: self.processor_outputs(
                 RouteShape::Transforming,
                 RouteFlush::Required,
-                RouteBranch::NodeWide,
+                ParametrizationScope::NodeWide,
             ),
-            parametrized_by: self.branch_selection(),
+            parametrized_by: self.node_parametrization(),
             deduplicate_on: self.key_expressions(),
             max_time: self.duration(),
             mode: self.ack_mode(),
@@ -71,13 +73,14 @@ impl Arbitrary<'_> {
     /// A reingestor, whose every route constructs its own outgoing branch.
     pub fn create_reingestor(&mut self) -> CreateReingestor {
         CreateReingestor {
+            error_arms: self.error_arms(),
             labels: Default::default(),
             name: self.name(),
             from: self.processor_inputs(true),
             output_routes: self.processor_outputs(
                 RouteShape::Transforming,
                 RouteFlush::Required,
-                RouteBranch::PerRoute,
+                ParametrizationScope::PerRoute,
             ),
             mode: self.ack_mode(),
             materialized_state: self.materialized_state(),
@@ -88,6 +91,7 @@ impl Arbitrary<'_> {
     /// A correlator matching its left and right inputs by a condition.
     pub fn create_correlator(&mut self) -> CreateCorrelator {
         CreateCorrelator {
+            error_arms: self.error_arms(),
             labels: Default::default(),
             name: self.name(),
             left: self.processor_inputs(true),
@@ -95,9 +99,9 @@ impl Arbitrary<'_> {
             output_routes: self.processor_outputs(
                 RouteShape::SetOnly,
                 RouteFlush::Required,
-                RouteBranch::NodeWide,
+                ParametrizationScope::NodeWide,
             ),
-            parametrized_by: self.branch_selection(),
+            parametrized_by: self.node_parametrization(),
             correlate_where: self.expression(),
             match_policy: self.entropy.pick([
                 CorrelatorMatchPolicy::Earliest,
@@ -134,15 +138,16 @@ impl Arbitrary<'_> {
     /// A reorderer ordering by one or more expressions.
     pub fn create_reorderer(&mut self) -> CreateReorderer {
         CreateReorderer {
+            error_arms: self.error_arms(),
             labels: Default::default(),
             name: self.name(),
             from: self.processor_inputs(true),
             output_routes: self.processor_outputs(
                 RouteShape::Transforming,
                 RouteFlush::Required,
-                RouteBranch::NodeWide,
+                ParametrizationScope::NodeWide,
             ),
-            parametrized_by: self.branch_selection(),
+            parametrized_by: self.node_parametrization(),
             order_by: self.key_expressions(),
             max_time: self.duration(),
             mode: self.ack_mode(),
@@ -166,15 +171,16 @@ impl Arbitrary<'_> {
     pub fn create_window_processor(&mut self) -> CreateWindowProcessor {
         let bounds = self.window_bounds();
         CreateWindowProcessor {
+            error_arms: self.error_arms(),
             labels: Default::default(),
             name: self.name(),
             from: self.processor_inputs(true),
             output_routes: self.processor_outputs(
                 RouteShape::SetOnly,
                 RouteFlush::Absent,
-                RouteBranch::NodeWide,
+                ParametrizationScope::NodeWide,
             ),
-            parametrized_by: self.branch_selection(),
+            parametrized_by: self.node_parametrization(),
             width: bounds.width,
             step: bounds.step,
             state_limit: if self.entropy.flag() {
@@ -275,15 +281,16 @@ impl Arbitrary<'_> {
             }
         }
         CreateInferencer {
+            error_arms: self.error_arms(),
             labels: Default::default(),
             name: self.name(),
             from: self.processor_inputs(true),
             output_routes: self.processor_outputs(
                 RouteShape::SetOnly,
                 RouteFlush::Required,
-                RouteBranch::NodeWide,
+                ParametrizationScope::NodeWide,
             ),
-            parametrized_by: self.branch_selection(),
+            parametrized_by: self.node_parametrization(),
             resource: self.name(),
             resource_version: self.requested_version(),
             file: self.string(),
@@ -331,15 +338,16 @@ impl Arbitrary<'_> {
     /// A WASM processor, whose guest owns its emission cadence, so no route flushes.
     pub fn create_wasm_processor(&mut self) -> CreateWasmProcessor<RequestedResourceVersion> {
         CreateWasmProcessor {
+            error_arms: self.error_arms(),
             labels: Default::default(),
             name: self.name(),
             from: self.processor_inputs(true),
             output_routes: self.processor_outputs(
                 RouteShape::SetOnly,
                 RouteFlush::Absent,
-                RouteBranch::NodeWide,
+                ParametrizationScope::NodeWide,
             ),
-            parametrized_by: self.branch_selection(),
+            parametrized_by: self.node_parametrization(),
             resource: self.name(),
             resource_version: self.requested_version(),
             file: self.string(),
@@ -348,7 +356,6 @@ impl Arbitrary<'_> {
                 max_memory_bytes: self.positive_u64(),
                 max_table_elements: self.entropy.any_u64(),
             },
-            global_error_policy: self.general_error_policy(),
             rejected_state_policy: self.entropy.pick([
                 WasmRejectedStatePolicy::Preserve,
                 WasmRejectedStatePolicy::Reset,
@@ -365,12 +372,12 @@ impl Arbitrary<'_> {
             labels: Default::default(),
             name: self.name(),
             materialized_relay: self.name(),
-            parametrized_by: self.branch_selection(),
+            parametrized_by: self.node_parametrization(),
             each: self.clock_period(),
             output_routes: self.processor_outputs(
                 RouteShape::SetOnly,
                 RouteFlush::Required,
-                RouteBranch::NodeWide,
+                ParametrizationScope::NodeWide,
             ),
         }
     }

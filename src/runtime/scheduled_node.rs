@@ -112,12 +112,12 @@ pub(super) struct ScheduledNodePlacement {
 /// The background tasks a scheduled node's assignment runs on one cluster node.
 #[derive(Default)]
 pub(super) struct PlacementTasks {
-    /// The tasks that replicate the node's state or poll its owner for it. A domain's stop ends
-    /// each of them within its stop grace.
+    /// The tasks that replicate the node's state or poll its owner for it. A domain's stop waits
+    /// for each of them to end, or ends them at once when it is enforced.
     pub(super) replication: Vec<JoinHandle<()>>,
     /// The writers of the checkpoints of the node's state. The runtime owns them, so a domain's
     /// stop tells each to make its last write once every task that changes that state has ended,
-    /// and waits for it with no grace.
+    /// and waits for it with no limit of its own.
     pub(super) checkpoints: Vec<CheckpointWriter>,
 }
 
@@ -180,7 +180,7 @@ impl ScheduledNodeTask {
     }
 
     /// Asks the task to hand its branches over and waits until it has: the task stops every branch
-    /// it holds, each under that branch's own stop grace, answers with what they hand over, and
+    /// it holds, waiting for each until it has handed over, answers with what they hand over, and
     /// ends. A handover is waited for however many branches it takes, because a limit belongs to
     /// one operation, never to a batch of them. Only a task that can no longer answer fails it,
     /// and it is aborted then.
@@ -235,8 +235,8 @@ impl ScheduledNodeTask {
 )]
 mod tests {
     use nervix_models::{
-        CreateClientKafka, CreateIngestor, FlushPolicy, GeneralErrorPolicy, IngestQuiesceMode,
-        IngestorEntity, KafkaConsumerGroupName, KafkaIngestMode, KafkaIngestor, KafkaOffsetMode,
+        CreateClientKafka, CreateIngestor, FlushPolicy, IngestQuiesceMode, IngestorEntity,
+        KafkaConsumerGroupName, KafkaIngestMode, KafkaIngestor, KafkaOffsetMode,
         KafkaTopicIngestor, Model, ParseAsType, ProcessorOutputs, RouteParametrization,
     };
     use nonzero_ext::nonzero;
@@ -263,7 +263,7 @@ mod tests {
                 codec: named("payload_codec"),
             }),
             timestamp_source: None,
-            general_error_policy: GeneralErrorPolicy::Log,
+            error_arms: nervix_models::ErrorArms::NONE,
             filter_where: None,
         })
     }
@@ -281,7 +281,7 @@ mod tests {
                 labels: Default::default(),
                 name: named("kafka"),
                 mount: None,
-                config: Vec::new(),
+                config: Default::default(),
             })
         };
         let mut plans = fixture.plans(

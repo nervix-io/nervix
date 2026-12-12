@@ -19,8 +19,8 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     bounds::{
-        BufferBound, DEFAULT_CONNECT_TIMEOUT, DeadlineKey, DeclaredBounds, DeclaredBuffer,
-        DeclaredWait, OmittedDeadline, WaitBound,
+        BufferBound, BufferCapacity, BufferOverflow, DEFAULT_CONNECT_TIMEOUT, DeadlineKey,
+        DeclaredBounds, DeclaredBuffer, DeclaredWait, OmittedDeadline, WaitBound,
     },
     configured_client::configured_client,
     entity_union::{connector_emitters, connector_ingestors},
@@ -38,6 +38,11 @@ use crate::{
 configured_client!(ZeroMq: unpooled, config CLIENT_CONFIG, CreateClientZeroMq => ZeroMqConfigEntry);
 
 /// The current keys this connector reads, shared by validation, completion and inspection.
+///
+/// `max_message_size` holds every message a peer sends to one of the client's sockets, and each
+/// frame of its opening handshake: a PULL ingestor's peers send messages, and a PUSH emitter's
+/// peers send only their handshake. It has no default, so every client states the largest message
+/// it admits.
 const CLIENT_CONFIG: crate::ClientConfigSchema = {
     use crate::{ClientConfigKey as K, ClientConfigSchema, ClientConfigValue as V};
     ClientConfigSchema::new(
@@ -45,6 +50,7 @@ const CLIENT_CONFIG: crate::ClientConfigSchema = {
             K::required("addr", V::String),
             K::optional("bind", V::Boolean),
             K::CONNECT_TIMEOUT,
+            K::required("max_message_size", V::PositiveInteger),
             K::TIMEOUT,
         ],
         &[],
@@ -66,10 +72,20 @@ pub struct ZeroMqPullIngestor {
 
 /// What the connector of a ZEROMQ PULL holds and how long it waits.
 const ZEROMQ_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
-    buffers: &[DeclaredBuffer {
-        holds: "the frame a peer is sending",
-        bound: BufferBound::Unbounded,
-    }],
+    buffers: &[
+        DeclaredBuffer {
+            holds: "the message a peer is sending, every frame of it with the driver's handle for \
+                    each frame, per connection",
+            bound: BufferBound::Bounded {
+                capacity: BufferCapacity::Setting("max_message_size"),
+                overflow: BufferOverflow::CloseSession,
+            },
+        },
+        DeclaredBuffer {
+            holds: "one message from each connected peer, across unlimited connections",
+            bound: BufferBound::Unbounded,
+        },
+    ],
     waits: &[
         DeclaredWait {
             wait: "connecting, retried without limit",
@@ -85,7 +101,7 @@ const ZEROMQ_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
         },
     ],
     driver_limits: &[
-        "The driver has no high-water mark, maximum message size or heartbeat.",
+        "The driver has no high-water mark or heartbeat.",
         "The driver retries a refused connection by itself, without limit and with no setting to \
          turn it off: about 1.4 s after the first refusal, then at most about 5.4 s apart. Any \
          other failure to connect ends the attempt.",
@@ -94,10 +110,25 @@ const ZEROMQ_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
 
 /// What the connector of a ZEROMQ PUSH holds and how long it waits.
 const ZEROMQ_EMITTER_BOUNDS: DeclaredBounds = DeclaredBounds {
-    buffers: &[DeclaredBuffer {
-        holds: "bytes queued for a peer",
-        bound: BufferBound::Unbounded,
-    }],
+    buffers: &[
+        DeclaredBuffer {
+            holds: "bytes queued for a peer: about one message and the codec's 128 KiB write \
+                    mark, since each send waits for its flush; no option bounds it",
+            bound: BufferBound::Unbounded,
+        },
+        DeclaredBuffer {
+            holds: "the READY command a peer sends in its handshake, per connection",
+            bound: BufferBound::Bounded {
+                capacity: BufferCapacity::Setting("max_message_size"),
+                overflow: BufferOverflow::CloseSession,
+            },
+        },
+        DeclaredBuffer {
+            holds: "one READY command from each peer connecting to a bound socket, across \
+                    unlimited connections",
+            bound: BufferBound::Unbounded,
+        },
+    ],
     waits: &[
         DeclaredWait {
             wait: "connecting and the ZMTP handshake",
@@ -115,7 +146,7 @@ const ZEROMQ_EMITTER_BOUNDS: DeclaredBounds = DeclaredBounds {
         },
     ],
     driver_limits: &[
-        "The driver has no high-water mark, maximum message size or heartbeat.",
+        "The driver has no high-water mark or heartbeat.",
         "Within `connect_timeout_ms` the driver retries a refused connection by itself, with no \
          setting to turn it off: about 1.4 s after the first refusal, then at most about 5.4 s \
          apart. Any other failure to connect ends the attempt.",
@@ -269,6 +300,7 @@ impl EmitterDeclaration for ZeroMqPushEmitter {
         batch: EmitterBatchLegality::Optional { maximum: None },
         requires_batch_transformation: false,
         publishing_modes: ZeroMqPushPublishingMode::KINDS,
+        lost_in_flight: crate::LostInFlightDeclaration::Refused,
         locator: None,
         options: &[],
         envelope: &[],

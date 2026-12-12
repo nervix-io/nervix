@@ -19,7 +19,6 @@
 )]
 
 use std::{
-    borrow::Cow,
     collections::{BTreeMap, BTreeSet},
     env,
     ffi::OsString,
@@ -43,8 +42,7 @@ use testcontainers::{
         Docker, errors::Error as DockerError, query_parameters::RemoveContainerOptionsBuilder,
     },
     core::{
-        BuildImageOptions, CmdWaitFor, ContainerPort, ContainerState, ExecCommand,
-        IntoContainerPort, WaitFor,
+        BuildImageOptions, CmdWaitFor, ContainerPort, ExecCommand, IntoContainerPort, WaitFor,
         client::ClientError,
         wait::{HttpWaitStrategy, LogWaitStrategy},
     },
@@ -54,8 +52,11 @@ use thiserror::Error;
 
 pub mod collector_exports;
 pub mod collector_output;
+pub mod counting_redis;
 pub mod dns_authority;
 mod http_readiness;
+mod kafka_broker;
+mod kafka_token_server;
 mod postgres_clients;
 mod pulsar_auth;
 mod reaper;
@@ -66,9 +67,9 @@ pub mod restartable_rabbitmq;
 
 use collector_output::{CollectorFollower, CollectorOutput};
 use http_readiness::HttpReadiness;
+use kafka_broker::KafkaImage;
 pub use postgres_clients::PostgresClients;
 use reaper::ResourceReaper;
-use restartable_kafka::KafkaRun;
 
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(120);
 const REUSABLE_READY_TIMEOUT: Duration = Duration::from_secs(30);
@@ -78,16 +79,15 @@ const TESTCONTAINERS_COMMAND_ENV: &str = "TESTCONTAINERS_COMMAND";
 const TESTCONTAINERS_CONFIG_LABEL: &str = "com.nervix.testcontainers.config-hash";
 const TESTCONTAINERS_ROLE_LABEL: &str = "com.nervix.testcontainers.role";
 const TESTCONTAINERS_REUSABLE_LABEL: &str = "com.nervix.testcontainers.reusable";
-const KAFKA_PLAINTEXT_PORT: ContainerPort = ContainerPort::Tcp(9092);
-const KAFKA_TLS_PORT: ContainerPort = ContainerPort::Tcp(9094);
-const KAFKA_SASL_PORT: ContainerPort = ContainerPort::Tcp(9096);
-const KAFKA_START_SCRIPT: &str = "/opt/kafka/nervix_testcontainers_start.sh";
 const KAFKA_KEYSTORE_PASSWORD: &str = "nervix-test-kafka";
 const OTEL_COLLECTOR_CONFIG: &[u8] =
     include_bytes!("../../../docker/opentelemetry-collector/config.yaml");
 const DEPENDENCY_CONFIGURATION_SOURCE: &[u8] = include_bytes!("lib.rs");
 const DEPENDENCY_CONFIGURATION_FILES: &[&[u8]] = &[
     include_bytes!("http_readiness.rs"),
+    include_bytes!("kafka_broker.rs"),
+    include_bytes!("kafka_token_server.rs"),
+    include_bytes!("pulsar_auth.rs"),
     include_bytes!("redis.rs"),
     include_bytes!("../../../docker/clickhouse/https.xml"),
     include_bytes!("../../../docker/mock-server/Dockerfile"),
@@ -168,6 +168,27 @@ pub fn workspace_root() -> PathBuf {
 pub const KAFKA_ADDR: &str = "kafka_addr";
 pub const KAFKA_TLS_ADDR: &str = "kafka_tls_addr";
 pub const KAFKA_SASL_ADDR: &str = "kafka_sasl_addr";
+/// The broker's listener that signs a client in with SCRAM-SHA-512 over TLS. It presents the
+/// scenario certificate authority's certificate for `localhost` and accepts the users a scenario
+/// creates with [`DependencyEnvironment::create_kafka_scram_user`].
+pub const KAFKA_SCRAM_ADDR: &str = "kafka_scram_addr";
+/// The broker's listener that signs a client in with an OAUTHBEARER token over TLS. It presents the
+/// scenario certificate authority's certificate for `localhost` and accepts only a token that the
+/// token server at [`KAFKA_TOKEN_URL`] signed for the audience [`KAFKA_TOKEN_SCOPE`] names.
+pub const KAFKA_OAUTH_ADDR: &str = "kafka_oauth_addr";
+/// The token endpoint the OAUTH listener's tokens come from, over HTTPS with the scenario
+/// certificate authority's certificate for `localhost`. It issues a token only to a client a
+/// scenario admitted with its secret through [`DependencyEnvironment::admit_kafka_token_client`],
+/// authenticated as RFC 6749 `client_secret_basic`.
+pub const KAFKA_TOKEN_URL: &str = "kafka_token_url";
+/// A second token endpoint of the same token server, for the same admitted clients, whose refusal
+/// gives no reason: it refuses a client it has not admitted with an error body whose text is empty.
+/// A token it issues to an admitted client is one [`KAFKA_TOKEN_URL`] would issue.
+pub const KAFKA_UNEXPLAINED_TOKEN_URL: &str = "kafka_unexplained_token_url";
+/// The scope a client asks [`KAFKA_TOKEN_URL`] for to get a token the OAUTH listener accepts: the
+/// token server issues the token for the audience of that name. A token for any other scope is
+/// refused by the broker.
+pub const KAFKA_TOKEN_SCOPE: &str = "kafka_token_scope";
 pub const KAFKA_DOCKER_ADDR: &str = "kafka_docker_addr";
 pub const KAFKA_DOCKER_NETWORK: &str = "kafka_docker_network";
 pub const PULSAR_ADDR: &str = "pulsar_addr";
@@ -186,6 +207,9 @@ pub const PULSAR_AUTH_TLS_ADDR: &str = "pulsar_auth_tls_addr";
 pub const PULSAR_AUTH_TOKEN: &str = "pulsar_auth_token";
 /// A well-formed token signed by a key the broker at [`PULSAR_AUTH_ADDR`] does not hold.
 pub const PULSAR_AUTH_FORGED_TOKEN: &str = "pulsar_auth_forged_token";
+/// A token the broker at [`PULSAR_AUTH_ADDR`] accepts for a role it grants nothing, so it refuses
+/// that role every topic.
+pub const PULSAR_AUTH_UNAUTHORIZED_TOKEN: &str = "pulsar_auth_unauthorized_token";
 pub const RABBITMQ_ADDR: &str = "rabbitmq_addr";
 pub const RABBITMQ_MANAGEMENT_ADDR: &str = "rabbitmq_management_addr";
 pub const RABBITMQ_TLS_ADDR: &str = "rabbitmq_tls_addr";
@@ -507,62 +531,6 @@ impl DependencyEnvironment {
         Ok(info)
     }
 
-    pub async fn start_kafka(&mut self) -> io::Result<()> {
-        self.start_kafka_running(KafkaRun::Once).await
-    }
-
-    async fn start_kafka_running(&mut self, run: KafkaRun) -> io::Result<()> {
-        if !self.mark_starting("kafka").await? {
-            return Ok(());
-        }
-        let tls = self.ensure_tls()?.clone();
-        let network = self.network_name("kafka-stack");
-        let container_name = self.container_name("kafka");
-        let container = self
-            .start_container("kafka", KAFKA_PLAINTEXT_PORT, "Kafka", || {
-                let request = KafkaImage::new(container_name.clone(), run)
-                    .with_container_name(&container_name)
-                    .with_copy_to(
-                        "/etc/kafka/secrets/kafka.keystore.p12",
-                        tls.kafka_keystore.clone(),
-                    )
-                    .with_copy_to(
-                        "/etc/kafka/secrets/kafka_keystore_creds",
-                        KAFKA_KEYSTORE_PASSWORD.as_bytes().to_vec(),
-                    )
-                    .with_copy_to(
-                        "/etc/kafka/secrets/kafka_key_creds",
-                        KAFKA_KEYSTORE_PASSWORD.as_bytes().to_vec(),
-                    )
-                    .with_startup_timeout(STARTUP_TIMEOUT);
-                run.resolve_itself(request, &container_name, &network)
-            })
-            .await?;
-        let plaintext_port = container
-            .get_host_port_ipv4(KAFKA_PLAINTEXT_PORT)
-            .await
-            .map_err(testcontainers_error("Kafka plaintext port"))?;
-        let tls_port = container
-            .get_host_port_ipv4(KAFKA_TLS_PORT)
-            .await
-            .map_err(testcontainers_error("Kafka TLS port"))?;
-        let sasl_port = container
-            .get_host_port_ipv4(KAFKA_SASL_PORT)
-            .await
-            .map_err(testcontainers_error("Kafka SASL port"))?;
-        self.endpoints
-            .insert(KAFKA_ADDR, format!("127.0.0.1:{plaintext_port}"));
-        self.endpoints
-            .insert(KAFKA_TLS_ADDR, format!("localhost:{tls_port}"));
-        self.endpoints
-            .insert(KAFKA_SASL_ADDR, format!("127.0.0.1:{sasl_port}"));
-        self.endpoints
-            .insert(KAFKA_DOCKER_ADDR, format!("{container_name}:9093"));
-        self.endpoints.insert(KAFKA_DOCKER_NETWORK, network);
-        self.containers.push(RunningContainer::Kafka(container));
-        Ok(())
-    }
-
     pub async fn start_pulsar(&mut self) -> io::Result<()> {
         if !self.mark_starting("pulsar").await? {
             return Ok(());
@@ -858,6 +826,9 @@ exec /pulsar/bin/pulsar standalone --no-functions-worker --no-stream-storage -c 
                     .with_env_var("CLICKHOUSE_USER", "default")
                     .with_env_var("CLICKHOUSE_PASSWORD", "nervix")
                     .with_env_var("CLICKHOUSE_DB", "default")
+                    // Scenarios create the users an emitter's client logs in as, and grant them
+                    // the privileges a scenario needs.
+                    .with_env_var("CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT", "1")
                     .with_copy_to(
                         "/etc/clickhouse-server/config.d/https.xml",
                         include_bytes!("../../../docker/clickhouse/https.xml").to_vec(),
@@ -2496,10 +2467,28 @@ fn run_openssl(arguments: Vec<OsString>, operation: &str) -> io::Result<()> {
 enum RunningContainer {
     Generic(ContainerAsync<GenericImage>),
     Kafka(ContainerAsync<KafkaImage>),
+    /// The front of the Kafka token server, which holds the clients it admits.
+    KafkaTokenGate(ContainerAsync<GenericImage>),
     Sentry(ContainerAsync<GenericImage>),
 }
 
 impl RunningContainer {
+    fn kafka(&self) -> Option<&ContainerAsync<KafkaImage>> {
+        if let Self::Kafka(container) = self {
+            Some(container)
+        } else {
+            None
+        }
+    }
+
+    fn kafka_token_gate(&self) -> Option<&ContainerAsync<GenericImage>> {
+        if let Self::KafkaTokenGate(container) = self {
+            Some(container)
+        } else {
+            None
+        }
+    }
+
     fn sentry(&self) -> Option<&ContainerAsync<GenericImage>> {
         if let Self::Sentry(container) = self {
             Some(container)
@@ -2510,17 +2499,54 @@ impl RunningContainer {
 
     fn id(&self) -> String {
         match self {
-            Self::Generic(container) | Self::Sentry(container) => container.id().to_string(),
+            Self::Generic(container)
+            | Self::KafkaTokenGate(container)
+            | Self::Sentry(container) => container.id().to_string(),
             Self::Kafka(container) => container.id().to_string(),
         }
     }
 
     async fn stop_and_remove(self) -> error_stack::Result<(), ContainerTeardownError> {
         match self {
-            Self::Generic(container) | Self::Sentry(container) => stop_and_remove(container).await,
+            Self::Generic(container)
+            | Self::KafkaTokenGate(container)
+            | Self::Sentry(container) => stop_and_remove(container).await,
             Self::Kafka(container) => stop_and_remove(container).await,
         }
     }
+}
+
+/// Runs `command` in `container` and hands over what it printed. A command that exits with any
+/// status but zero fails with everything it printed.
+async fn execute_in<I: Image>(
+    container: &ContainerAsync<I>,
+    operation: &'static str,
+    command: Vec<String>,
+) -> io::Result<String> {
+    let mut executed = container
+        .exec(ExecCommand::new(command).with_cmd_ready_condition(CmdWaitFor::exit()))
+        .await
+        .map_err(testcontainers_error(operation))?;
+    let output = executed
+        .stdout_to_vec()
+        .await
+        .map_err(testcontainers_error(operation))?;
+    let exit_code = executed
+        .exit_code()
+        .await
+        .map_err(testcontainers_error(operation))?;
+    if exit_code == Some(0) {
+        return String::from_utf8(output).map_err(io::Error::other);
+    }
+    let failure = executed
+        .stderr_to_vec()
+        .await
+        .map_err(testcontainers_error(operation))?;
+    Err(io::Error::other(format!(
+        "{operation} exited with {exit_code:?}: {}{}",
+        String::from_utf8_lossy(&output),
+        String::from_utf8_lossy(&failure)
+    )))
 }
 
 /// Why a test container could not be torn down. Removal is attempted even when the stop fails, so
@@ -2735,132 +2761,6 @@ fn testcontainers_error(operation: &'static str) -> impl FnOnce(TestcontainersEr
     move |error| io::Error::other(format!("{operation} test container failed: {error}"))
 }
 
-#[derive(Clone, Debug)]
-struct KafkaImage {
-    env: BTreeMap<String, String>,
-    docker_host: String,
-    run: KafkaRun,
-}
-
-impl KafkaImage {
-    fn new(docker_host: String, run: KafkaRun) -> Self {
-        let env = [
-            ("KAFKA_NODE_ID", "1"),
-            ("KAFKA_PROCESS_ROLES", "broker,controller"),
-            (
-                "KAFKA_LISTENERS",
-                "PLAINTEXT://0.0.0.0:9092,BROKER://0.0.0.0:9093,SSL://0.0.0.0:9094,\
-                 CONTROLLER://0.0.0.0:9095,AUTH://0.0.0.0:9096",
-            ),
-            (
-                "KAFKA_LISTENER_SECURITY_PROTOCOL_MAP",
-                "PLAINTEXT:PLAINTEXT,BROKER:PLAINTEXT,SSL:SSL,CONTROLLER:PLAINTEXT,\
-                 AUTH:SASL_PLAINTEXT",
-            ),
-            ("KAFKA_SASL_ENABLED_MECHANISMS", "PLAIN"),
-            (
-                "KAFKA_LISTENER_NAME_AUTH_PLAIN_SASL_JAAS_CONFIG",
-                r#"org.apache.kafka.common.security.plain.PlainLoginModule required user_scenario="kafka-fixture-password";"#,
-            ),
-            ("KAFKA_INTER_BROKER_LISTENER_NAME", "BROKER"),
-            ("KAFKA_CONTROLLER_LISTENER_NAMES", "CONTROLLER"),
-            ("KAFKA_CONTROLLER_QUORUM_VOTERS", "1@localhost:9095"),
-            ("KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR", "1"),
-            ("KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR", "1"),
-            ("KAFKA_TRANSACTION_STATE_LOG_MIN_ISR", "1"),
-            ("KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS", "0"),
-            ("KAFKA_SSL_KEYSTORE_FILENAME", "kafka.keystore.p12"),
-            ("KAFKA_SSL_KEYSTORE_CREDENTIALS", "kafka_keystore_creds"),
-            ("KAFKA_SSL_KEY_CREDENTIALS", "kafka_key_creds"),
-            ("KAFKA_SSL_KEYSTORE_TYPE", "PKCS12"),
-        ]
-        .into_iter()
-        .chain(run.heap())
-        .map(|(key, value)| (key.to_string(), value.to_string()))
-        .collect();
-        Self {
-            env,
-            docker_host,
-            run,
-        }
-    }
-
-    fn advertised_listeners(&self, plaintext_port: u16, tls_port: u16, sasl_port: u16) -> String {
-        format!(
-            "PLAINTEXT://127.0.0.1:{plaintext_port},BROKER://{}:9093,SSL://localhost:{tls_port},\
-             AUTH://127.0.0.1:{sasl_port}",
-            self.docker_host
-        )
-    }
-}
-
-impl Image for KafkaImage {
-    fn name(&self) -> &str {
-        "apache/kafka"
-    }
-
-    fn tag(&self) -> &str {
-        "3.9.1"
-    }
-
-    fn ready_conditions(&self) -> Vec<WaitFor> {
-        Vec::new()
-    }
-
-    fn entrypoint(&self) -> Option<&str> {
-        Some("bash")
-    }
-
-    fn env_vars(
-        &self,
-    ) -> impl IntoIterator<Item = (impl Into<Cow<'_, str>>, impl Into<Cow<'_, str>>)> {
-        &self.env
-    }
-
-    fn cmd(&self) -> impl IntoIterator<Item = impl Into<Cow<'_, str>>> {
-        [
-            "-c".to_string(),
-            format!(
-                "while [ ! -f {KAFKA_START_SCRIPT} ]; do sleep 0.1; done; chmod 755 \
-                 {KAFKA_START_SCRIPT}; exec {KAFKA_START_SCRIPT}"
-            ),
-        ]
-    }
-
-    fn expose_ports(&self) -> &[ContainerPort] {
-        &[KAFKA_PLAINTEXT_PORT, KAFKA_TLS_PORT, KAFKA_SASL_PORT]
-    }
-
-    fn exec_after_start(
-        &self,
-        state: ContainerState,
-    ) -> Result<Vec<ExecCommand>, TestcontainersError> {
-        let plaintext_port = state.host_port_ipv4(KAFKA_PLAINTEXT_PORT)?;
-        let tls_port = state.host_port_ipv4(KAFKA_TLS_PORT)?;
-        let sasl_port = state.host_port_ipv4(KAFKA_SASL_PORT)?;
-        let advertised_listeners = self.advertised_listeners(plaintext_port, tls_port, sasl_port);
-        let script = format!(
-            "#!/usr/bin/env bash\nset -eu\nexport \
-             KAFKA_ADVERTISED_LISTENERS={advertised_listeners}\n{}",
-            self.run.launch()
-        );
-        Ok(vec![
-            ExecCommand::new(vec![
-                "sh".to_string(),
-                "-c".to_string(),
-                format!(
-                    "printf '%s' '{}' > {KAFKA_START_SCRIPT}.tmp && chmod 755 \
-                     {KAFKA_START_SCRIPT}.tmp && mv {KAFKA_START_SCRIPT}.tmp {KAFKA_START_SCRIPT}",
-                    script.replace('\'', "'\\''")
-                ),
-            ])
-            .with_container_ready_conditions(vec![WaitFor::message_on_stdout(
-                "Kafka Server started",
-            )]),
-        ])
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::{ffi::OsStr, num::NonZeroUsize};
@@ -2869,9 +2769,9 @@ mod tests {
     use error_stack::Report;
 
     use super::{
-        ClientError, ContainerTeardownError, DockerError, KafkaImage, KafkaRun,
-        TEST_CONCURRENCY_FACTOR_ENV, TeardownFailures, TestParallelism, TestParallelismArgs,
-        TestcontainersError, host_port_bind_conflict,
+        ClientError, ContainerTeardownError, DockerError, TEST_CONCURRENCY_FACTOR_ENV,
+        TeardownFailures, TestParallelism, TestParallelismArgs, TestcontainersError,
+        host_port_bind_conflict,
     };
 
     #[derive(clap::Parser)]
@@ -2957,17 +2857,6 @@ mod tests {
             36
         );
         assert_eq!(parallelism.tokio_worker_threads(), 12);
-    }
-
-    #[test]
-    fn kafka_advertises_separate_host_and_docker_listeners() {
-        let image = KafkaImage::new("nervix-kafka-run".to_string(), KafkaRun::Once);
-
-        assert_eq!(
-            image.advertised_listeners(32_001, 32_002, 32_003),
-            "PLAINTEXT://127.0.0.1:32001,BROKER://nervix-kafka-run:9093,SSL://localhost:32002,\
-             AUTH://127.0.0.1:32003"
-        );
     }
 
     #[test]

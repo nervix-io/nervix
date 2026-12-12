@@ -735,12 +735,11 @@ mod tests {
 
     use super::*;
     use crate::{
-        AckMode, CreateRelay, CreateWasmProcessor, GeneralErrorPolicy, Model, NodeParametrization,
-        NodeSchedule, ProcessorInputs, ProcessorOutputs, SchemaFingerprint,
-        StateInspectionBranchSelection, WasmBranchStateInspection, WasmCheckpointCounts,
-        WasmCheckpointInspection, WasmCheckpointStage, WasmCheckpointState, WasmProcessorLimits,
-        WasmRecoveryCounts, WasmRecoveryInspection, WasmStateEntryKey, WasmStateResetReadiness,
-        WasmUnitStateSelection,
+        AckMode, CreateRelay, CreateWasmProcessor, Model, NodeParametrization, NodeSchedule,
+        ProcessorInputs, ProcessorOutputs, SchemaFingerprint, StateInspectionBranchSelection,
+        WasmBranchStateInspection, WasmCheckpointCounts, WasmCheckpointInspection,
+        WasmCheckpointStage, WasmCheckpointState, WasmProcessorLimits, WasmRecoveryCounts,
+        WasmRecoveryInspection, WasmStateEntryKey, WasmStateResetReadiness, WasmUnitStateSelection,
     };
 
     fn branch(byte: u8) -> BranchKeyFingerprint {
@@ -765,7 +764,7 @@ mod tests {
                     max_memory_bytes: nonzero!(67_108_864u64),
                     max_table_elements: 4_096,
                 },
-                global_error_policy: GeneralErrorPolicy::Log,
+                error_arms: crate::ErrorArms::NONE,
                 rejected_state_policy: Default::default(),
                 mode: AckMode::Attached,
                 filter_where: None,
@@ -784,9 +783,9 @@ mod tests {
         let Model::WasmProcessor(processor) = node.node.config.as_mut() else {
             unreachable!("the fixture constructs a WASM processor");
         };
-        let branch =
+        let parametrizer =
             crate::ParametrizerName::try_from("tenants").assured("tenants is a valid name");
-        processor.parametrized_by = NodeParametrization::parametrized_by(branch.clone());
+        processor.parametrized_by = NodeParametrization::parametrized_by(parametrizer.clone());
         let schema = crate::CreateSchema {
             labels: Default::default(),
             name: "tenant_key"
@@ -801,7 +800,7 @@ mod tests {
         };
         let partitions = crate::ResolvedParametrizerPartitions::Direct(nonzero!(2u16));
         let node = node.with_resolved_parametrization(Some(
-            crate::ResolvedParametrization::parametrized(branch, schema, partitions),
+            crate::ResolvedParametrization::parametrized(parametrizer, schema, partitions),
         ));
         assert!(node.placed().units_match_declaration(&[]));
         node

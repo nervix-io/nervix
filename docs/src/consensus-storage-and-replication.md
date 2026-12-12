@@ -613,16 +613,17 @@ admission is fenced.
 
 The current emitter Models carry explicit key expressions, source-partition routing and
 expression-only SQS FIFO groups. The dedicated database owns exactly four current keyspaces:
-`raft_072c680a1e8fe09f_logs`, `raft_072c680a1e8fe09f_meta`, `raft_072c680a1e8fe09f_state` and
-`raft_072c680a1e8fe09f_snapshots`, named by the stored-shape marker `072c680a1e8fe09f` ([Keyspace
+`raft_f5600827419870d0_logs`, `raft_f5600827419870d0_meta`, `raft_f5600827419870d0_state` and
+`raft_f5600827419870d0_snapshots`, named by the stored-shape marker `f5600827419870d0` ([Keyspace
 Names And The Stored-Shape Marker](#keyspace-names-and-the-stored-shape-marker)). Opening it
 validates the complete keyspace namespace before reading any records. The committed
 cluster-parameter record stores ordered typed TLS cipher suites and key-exchange groups. Recovery
 validates their complete pair before returning the record. The parameters also carry the coherent remote acknowledgement
 group, payload unfold policy and UDF compile budget. Their durations use validated, lossless seconds
 and nanoseconds projections so ordinary Raft records keep their inline footprint bound. Admitted node
-capabilities carry runtime capacities and the local relay and replica cadences. They also carry
-the UDF watchdog among the engine capabilities, local shutdown budgets, listener bounds and the
+capabilities carry runtime capacities, the local relay and replica cadences and the threshold at
+which a stop still under way is reported. They also carry the control-plane cadences, among
+them the domain clock's authority retry, the UDF watchdog among the engine capabilities, local shutdown budgets, listener bounds and the
 size of the volume that holds the node's database directory.
 This namespace also includes durable cluster identity rotation and activation release operations.
 It identifies the current Model and stored transaction statement layouts, including
@@ -640,9 +641,9 @@ an ingestor body writes, an emitter's `INSTANCES` declaration, the error arms ea
 writes, the `DURATION` type with the duration literals expressions, subscription bindings and branch
 selections hold,
 whether a polled HTTP request's header holds a literal or names a client secret, the endpoint kind
-whose signaling data exists only on its WebSockets variant, the branch partition count every
+whose signaling data exists only on its WebSockets variant, the parametrizer partition count every
 resolved parametrization of the committed Models carries, and the partition epoch the
-committed Models record for every branch whose count changed. It identifies
+committed Models record for every parametrizer whose count changed. It identifies
 the current statement shape as well, which the statements a transaction keeps are stored in:
 `ALTER PARAMETRIZER` and `DESCRIBE INFERENCER` among those statements, a `SET LABELS` whose one edit
 sets and removes keys, an `ALTER INGESTOR` or `ALTER EMITTER` operation that
@@ -652,7 +653,7 @@ construction where it stands, or a list of error arms, including the typed `payl
 the transaction, as the step effect and commit plan step keep it too. The database also stores
 committed node records under record-family tag `C`, each with the revision that committed it, its
 incarnation-bound capacity claim, including transport, DNS, database (each database's open-file limit included), consensus, engine, connector
-host, membership, runtime, shutdown, operational (trace export and web console pacing included) and listener capacities, its detected properties and its tags. The boxed node record
+host, membership, CPU permit, runtime, shutdown, operational (trace export and web console pacing included) and listener capacities, its detected properties and its tags. The boxed node record
 announcement keeps unrelated command variants within the inline payload-size bound. Record-family tag
 `g` holds the verdict about each lost run under its node's name: the run, the time it was recorded
 and the leader term that recorded it. Record-family tags `s` and `U` hold [each domain's Models and
@@ -660,13 +661,13 @@ the record of each of its units](#domain-schedule-records). Record-family tag `M
 MQTT session retirements a write of its Models left owed: each owing ingestor instance with the
 generation of the Models write the debt arose at, which a `PayMqttSessionRetirement` command naming
 that generation clears. Its state metadata
-requires the current `ClusterState` encoding, 74. The state carries the outcome a `CANCEL` or
+requires the current `ClusterState` encoding, 83. The state carries the outcome a `CANCEL` or
 `ENFORCE` by id records with its command and the withdrawal a `STOP` records with its own, the runtime publication
 revision and effective targets of a completed drop step, the drop report and the stop report a
 command's stored result keeps, the endpoint pause response
 choice, domain, resource and user labels, placement node rules, the label edit an administrative label command records, the cluster identity reference, committed cluster
 parameters, the durable restore installation gate and the committed schedule, in which a relay of a
-partitioned branch is scheduled as one unit per partition.
+partitioned parametrizer is scheduled as one unit per partition.
 The current shape also requires inferencer state bindings and their initial expressions, each inferencer's working memory,
 the `DURATION` type with the duration literals its Models hold,
 typed ingestor and emitter instancing, exact-unit placement-group members

@@ -14,7 +14,7 @@ Feature: OTEL declarations
       CREATE OTEL LOGS EMITTER outgoing FROM events TO destination
         MODE ACK RETRY POLICY BACKOFF 10ms MAX 1s
         VALUES { 'time' = input.event_ts, 'body' = input.body }
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        BATCH MAX MESSAGES 100 MAX SIZE 1MiB FLUSH IMMEDIATE;
       """
     When these Plexus statements fail with "VALUES key '<key>' requires <constraint>"
       """
@@ -25,15 +25,51 @@ Feature: OTEL declarations
       """
 
     Examples:
-      | nodes | statement                                    | flush                                | key             | value              | constraint                              |
-      | 1     | CREATE OTEL LOGS EMITTER invalid FROM events | FLUSH IMMEDIATE ON GENERAL ERROR LOG | severity_number | (25 AS I32)        | 0..=24                                  |
-      | 3     | CREATE OTEL LOGS EMITTER invalid FROM events | FLUSH IMMEDIATE ON GENERAL ERROR LOG | severity_number | (25 AS I32)        | 0..=24                                  |
-      | 1     | ALTER OTEL LOGS EMITTER outgoing SET         |                                      | severity_number | (-1 AS I32)        | 0..=24                                  |
-      | 3     | ALTER OTEL LOGS EMITTER outgoing SET         |                                      | severity_number | (-1 AS I32)        | 0..=24                                  |
-      | 1     | CREATE OTEL LOGS EMITTER invalid FROM events | FLUSH IMMEDIATE ON GENERAL ERROR LOG | trace_id        | '0123456789abcdef' | 32 hexadecimal characters; not all zero |
-      | 3     | CREATE OTEL LOGS EMITTER invalid FROM events | FLUSH IMMEDIATE ON GENERAL ERROR LOG | trace_id        | '0123456789abcdef' | 32 hexadecimal characters; not all zero |
-      | 1     | ALTER OTEL LOGS EMITTER outgoing SET         |                                      | span_id         | '0000000000000000' | 16 hexadecimal characters; not all zero |
-      | 3     | ALTER OTEL LOGS EMITTER outgoing SET         |                                      | span_id         | '0000000000000000' | 16 hexadecimal characters; not all zero |
+      | nodes | statement                                    | flush                                                | key             | value              | constraint                              |
+      | 1     | CREATE OTEL LOGS EMITTER invalid FROM events | BATCH MAX MESSAGES 100 MAX SIZE 1MiB FLUSH IMMEDIATE | severity_number | (25 AS I32)        | 0..=24                                  |
+      | 3     | CREATE OTEL LOGS EMITTER invalid FROM events | BATCH MAX MESSAGES 100 MAX SIZE 1MiB FLUSH IMMEDIATE | severity_number | (25 AS I32)        | 0..=24                                  |
+      | 1     | ALTER OTEL LOGS EMITTER outgoing SET         |                                                      | severity_number | (-1 AS I32)        | 0..=24                                  |
+      | 3     | ALTER OTEL LOGS EMITTER outgoing SET         |                                                      | severity_number | (-1 AS I32)        | 0..=24                                  |
+      | 1     | CREATE OTEL LOGS EMITTER invalid FROM events | BATCH MAX MESSAGES 100 MAX SIZE 1MiB FLUSH IMMEDIATE | trace_id        | '0123456789abcdef' | 32 hexadecimal characters; not all zero |
+      | 3     | CREATE OTEL LOGS EMITTER invalid FROM events | BATCH MAX MESSAGES 100 MAX SIZE 1MiB FLUSH IMMEDIATE | trace_id        | '0123456789abcdef' | 32 hexadecimal characters; not all zero |
+      | 1     | ALTER OTEL LOGS EMITTER outgoing SET         |                                                      | span_id         | '0000000000000000' | 16 hexadecimal characters; not all zero |
+      | 3     | ALTER OTEL LOGS EMITTER outgoing SET         |                                                      | span_id         | '0000000000000000' | 16 hexadecimal characters; not all zero |
+
+  Scenario Outline: An OTEL <signal> emitter without BATCH is refused at CREATE on <nodes> nodes
+    Given a <nodes> node nervix cluster is started
+    And the leader node is configured with these Plexus statements
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA event (event_ts DATETIME, body STRING, value F64);
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
+      CREATE OTEL CLIENT destination CONFIG {
+        'endpoint' = 'http://127.0.0.1:1', 'protocol' = 'grpc', 'timeout_ms' = 5000
+      };
+      """
+    When these Plexus statements fail with "BATCH MAX MESSAGES, found FLUSH"
+      """
+      CREATE OTEL <signal> EMITTER outgoing FROM events TO destination <metric>
+        MODE ACK RETRY POLICY BACKOFF 10ms MAX 1s
+        VALUES { <values> }
+        FLUSH IMMEDIATE;
+      """
+    And these Plexus statements are executed on the leader node
+      """
+      CREATE OTEL <signal> EMITTER outgoing FROM events TO destination <metric>
+        MODE ACK RETRY POLICY BACKOFF 10ms MAX 1s
+        VALUES { <values> }
+        BATCH MAX MESSAGES 100 MAX SIZE 1MiB
+        FLUSH IMMEDIATE;
+      """
+
+    Examples:
+      | nodes | signal  | metric                           | values                                                                                                                           |
+      | 1     | LOGS    |                                  | 'time' = input.event_ts, 'body' = input.body                                                                                     |
+      | 3     | LOGS    |                                  | 'time' = input.event_ts, 'body' = input.body                                                                                     |
+      | 1     | TRACES  |                                  | 'trace_id' = input.body, 'span_id' = input.body, 'name' = input.body, 'start_time' = input.event_ts, 'end_time' = input.event_ts |
+      | 3     | TRACES  |                                  | 'trace_id' = input.body, 'span_id' = input.body, 'name' = input.body, 'start_time' = input.event_ts, 'end_time' = input.event_ts |
+      | 1     | METRICS | METRIC 'requests' UNIT '1' GAUGE | 'time' = input.event_ts, 'value' = input.value                                                                                   |
+      | 3     | METRICS | METRIC 'requests' UNIT '1' GAUGE | 'time' = input.event_ts, 'value' = input.value                                                                                   |
 
   Scenario Outline: OTEL requires the declared severity type at CREATE on <nodes> nodes
     Given a <nodes> node nervix cluster is started
@@ -51,7 +87,7 @@ Feature: OTEL declarations
       CREATE OTEL LOGS EMITTER outgoing FROM events TO destination
         MODE ACK RETRY POLICY BACKOFF 10ms MAX 1s
         VALUES { 'time' = input.event_ts, 'body' = input.body, 'severity_number' = 9 }
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        BATCH MAX MESSAGES 100 MAX SIZE 1MiB FLUSH IMMEDIATE;
       """
 
     Examples:
@@ -96,7 +132,7 @@ Feature: OTEL declarations
       CREATE OTEL <signal> EMITTER outgoing FROM events TO destination <metric>
         MODE ACK RETRY POLICY BACKOFF 10ms MAX 1s
         VALUES { <values> }
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        BATCH MAX MESSAGES 100 MAX SIZE 1MiB FLUSH IMMEDIATE;
       """
 
     Examples:
@@ -129,7 +165,7 @@ Feature: OTEL declarations
         MODE ACK RETRY POLICY BACKOFF 10ms MAX 1s
         VALUES { 'time' = input.event_ts, 'body' = input.body }
         <mapping>
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        BATCH MAX MESSAGES 100 MAX SIZE 1MiB FLUSH IMMEDIATE;
       """
 
     Examples:
@@ -159,7 +195,7 @@ Feature: OTEL declarations
         MODE ACK RETRY POLICY BACKOFF 10ms MAX 1s
         VALUES { 'time' = input.event_ts, 'count' = <count>,
           'bucket_counts' = input.buckets, 'explicit_bounds' = input.bounds <extra> }
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        BATCH MAX MESSAGES 100 MAX SIZE 1MiB FLUSH IMMEDIATE;
       """
 
     Examples:
@@ -203,7 +239,7 @@ Feature: OTEL declarations
       """
       CREATE OTEL <signal> EMITTER outgoing FROM events TO destination <metric>
         MODE NO ACK VALUES { 'time' = now(), 'body' = 'event' }
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        BATCH MAX MESSAGES 100 MAX SIZE 1MiB FLUSH IMMEDIATE;
       """
 
     Examples:

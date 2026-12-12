@@ -1608,8 +1608,11 @@ impl SessionServiceImpl {
             .collect::<Vec<_>>();
         let started_at = nervix_primitives::time::Instant::now();
         let phase_budget = self.inner.runtime.entity_gate_deadline();
+        // A stopping node's move has, as a whole, the budget its node's shutdown timeout leaves it:
+        // its preparation may take all of it, within the gate's own deadline, and its activation
+        // ends with it. Neither phase keeps a share of that budget for the other.
         let preparation_budget = match shutdown_budget {
-            Some(budget) => (budget - budget / 5).min(phase_budget),
+            Some(budget) => budget.min(phase_budget),
             None => phase_budget,
         };
         let preparation_deadline = started_at.checked_add(preparation_budget).ok_or_else(|| {
@@ -1620,9 +1623,7 @@ impl SessionServiceImpl {
                     .to_string(),
             })
         })?;
-        let activation_budget = shutdown_budget
-            .map(|budget| budget.min(phase_budget.checked_mul(2).unwrap_or(Duration::MAX)));
-        let activation_deadline = match activation_budget {
+        let activation_deadline = match shutdown_budget {
             Some(budget) => started_at.checked_add(budget),
             None => preparation_deadline.checked_add(phase_budget),
         }
@@ -2625,8 +2626,12 @@ impl SessionServiceImpl {
                         Ok(()) => {
                             observed = Some(observation);
                             if changed {
-                                let followup_delay =
-                                    self.inner.runtime.entity_gate_deadline().checked_mul(2);
+                                let followup_delay = nervix_primitives::expect_lint!(
+                                    nervix::hidden_tunable,
+                                    "the follow-up stays two entity gate deadlines until its repair task gives it to \
+                                     AUTOMATIC_CHANGE_TIMEOUT's owner https://app.clickup.com/t/86bd1knym",
+                                    self.inner.runtime.entity_gate_deadline().checked_mul(2)
+                                );
                                 followup_at = match followup_delay {
                                     Some(delay) => {
                                         nervix_primitives::time::Instant::now().checked_add(delay)

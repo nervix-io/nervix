@@ -18,12 +18,13 @@ Feature: ZeroMQ ingestion
         FROM WIRE SCHEMA notification_wire
         TO SCHEMA notification;
         CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
-        CREATE IF NOT EXISTS PARAMETRIZER by_zeromq_notifications SCHEMA user_id_branch TTL 5m;
+        CREATE IF NOT EXISTS PARAMETRIZER by_zeromq_notifications SCHEMA user_id_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
         CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_zeromq_notifications;
         CREATE ZEROMQ CLIENT zeromq_main
         CONFIG {
           'addr' = '{{zeromq_ingest_addr}}',
-          'bind' = 'true'
+          'bind' = 'true',
+          'max_message_size' = '16777216'
         };
         CREATE ZEROMQ PULL INGESTOR zeromq_notifications
         FROM zeromq_main MODE NO ACK
@@ -33,8 +34,7 @@ Feature: ZeroMQ ingestion
         INHERIT ALL
         PARAMETRIZED BY by_zeromq_notifications
         SET user_id = message.user_id
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE SUBSCRIPTION notifications_subscription TO notifications;
         START;
       """
@@ -74,12 +74,13 @@ Feature: ZeroMQ ingestion
         FROM WIRE SCHEMA notification_wire
         TO SCHEMA notification;
         CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
-        CREATE IF NOT EXISTS PARAMETRIZER by_zeromq_notifications SCHEMA user_id_branch TTL 5m;
+        CREATE IF NOT EXISTS PARAMETRIZER by_zeromq_notifications SCHEMA user_id_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
         CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_zeromq_notifications;
         CREATE ZEROMQ CLIENT zeromq_main
         CONFIG {
           'addr' = '{{zeromq_ingest_addr}}',
-          'bind' = 'true'
+          'bind' = 'true',
+          'max_message_size' = '16777216'
         };
         CREATE ZEROMQ PULL INGESTOR zeromq_notifications
         FROM zeromq_main MODE NO ACK
@@ -88,8 +89,7 @@ Feature: ZeroMQ ingestion
         INHERIT ALL
         PARAMETRIZED BY by_zeromq_notifications
         SET user_id = message.user_id
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE SUBSCRIPTION notifications_subscription TO notifications;
         START;
       """
@@ -152,13 +152,14 @@ Feature: ZeroMQ ingestion
         FROM WIRE SCHEMA notification_wire
         TO SCHEMA notification;
         CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
-        CREATE IF NOT EXISTS PARAMETRIZER by_zeromq_notifications SCHEMA user_id_branch TTL 5m;
+        CREATE IF NOT EXISTS PARAMETRIZER by_zeromq_notifications SCHEMA user_id_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
         CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_zeromq_notifications;
         CREATE ZEROMQ CLIENT zeromq_main
         MOUNT zeromq_feed VERSION 1
         CONFIG {
           'addr' = '{% if zeromq_feed %}{{zeromq_ingest_addr}}{% endif %}',
-          'bind' = 'true'
+          'bind' = 'true',
+          'max_message_size' = '16777216'
         };
         CREATE ZEROMQ PULL INGESTOR zeromq_notifications
         FROM zeromq_main MODE NO ACK
@@ -167,8 +168,7 @@ Feature: ZeroMQ ingestion
         INHERIT ALL
         PARAMETRIZED BY by_zeromq_notifications
         SET user_id = message.user_id
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE SUBSCRIPTION notifications_subscription TO notifications;
         START;
       """
@@ -223,12 +223,13 @@ Feature: ZeroMQ ingestion
         FROM WIRE SCHEMA notification_wire
         TO SCHEMA notification;
         CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
-        CREATE IF NOT EXISTS PARAMETRIZER by_zeromq_notifications SCHEMA user_id_branch TTL 5m;
+        CREATE IF NOT EXISTS PARAMETRIZER by_zeromq_notifications SCHEMA user_id_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
         CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_zeromq_notifications;
         CREATE ZEROMQ CLIENT zeromq_main
         CONFIG {
           'addr' = '{{zeromq_ingest_addr}}',
-          'bind' = 'true'
+          'bind' = 'true',
+          'max_message_size' = '16777216'
         };
         CREATE ZEROMQ PULL INGESTOR zeromq_notifications
         FROM zeromq_main MODE NO ACK
@@ -237,8 +238,7 @@ Feature: ZeroMQ ingestion
         INHERIT ALL
         PARAMETRIZED BY by_zeromq_notifications
         SET user_id = message.user_id
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE SUBSCRIPTION notifications_subscription TO notifications;
         START;
       """
@@ -279,14 +279,14 @@ Feature: ZeroMQ ingestion
       CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE ZEROMQ CLIENT zeromq_main CONFIG {
         'addr' = 'ipc:///nonexistent-{{test_id}}/pull.sock',
-        'bind' = 'true'
+        'bind' = 'true',
+        'max_message_size' = '16777216'
       };
       CREATE ZEROMQ PULL INGESTOR zeromq_notifications
         FROM zeromq_main MODE NO ACK
         ON QUIESCE SUSPEND DECODE USING notification_codec
         TO notifications INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     Then within "20s" DESCRIBE INGESTOR "zeromq_notifications" on the leader node contains
@@ -298,3 +298,93 @@ Feature: ZeroMQ ingestion
       | cluster_size |
       | 1            |
       | 3            |
+
+  # A peer that announces a frame taking its message past the client's max_message_size loses its
+  # connection before anything is reserved for the frame: the terabyte this peer announces in a
+  # nine-byte header would abort the node if it were reserved. The ingestor keeps reading its other
+  # peers.
+  Scenario Outline: A ZeroMQ ingestor drops a peer that announces more than max_message_size and keeps receiving from its other peers
+    Given a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    When these Plexus commands are executed
+      """
+      CREATE SCHEMA notification (user_id I64);
+      CREATE WIRE JSON SCHEMA notification_wire MODE STRICT (user_id integer);
+      CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
+      CREATE ZEROMQ CLIENT zeromq_main CONFIG {
+        'addr' = '{{zeromq_ingest_addr}}',
+        'bind' = 'true',
+        'max_message_size' = '1024'
+      };
+      CREATE ZEROMQ PULL INGESTOR zeromq_notifications FROM zeromq_main MODE NO ACK
+        ON QUIESCE SUSPEND DECODE USING notification_codec
+        TO notifications INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
+      CREATE SUBSCRIPTION notifications_subscription TO notifications;
+      START;
+      """
+    And a scripted ZeroMQ PUSH peer connects to the ingest endpoint and announces a message of 1099511627776 bytes
+    Then the ingest endpoint closes the scripted ZeroMQ peer's connection within "30s"
+    When ZeroMQ message is published
+      """
+      {"user_id":44}
+      """
+    Then the relay subscription receives a payload
+      """
+      "user_id":44
+      """
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
+  # A peer that breaks the protocol once its handshake is done loses its connection: a second
+  # READY, an empty command the socket cannot parse, or more empty frames than max_message_size
+  # admits, thousands of them in one write, which the socket decodes one after another. Nothing
+  # panics the ingestor's task or overflows its stack, and it keeps reading its other peers.
+  Scenario Outline: A ZeroMQ ingestor drops a peer that breaks the protocol after its handshake and keeps receiving from its other peers
+    Given a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    When these Plexus commands are executed
+      """
+      CREATE SCHEMA notification (user_id I64);
+      CREATE WIRE JSON SCHEMA notification_wire MODE STRICT (user_id integer);
+      CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
+      CREATE ZEROMQ CLIENT zeromq_main CONFIG {
+        'addr' = '{{zeromq_ingest_addr}}',
+        'bind' = 'true',
+        'max_message_size' = '262144'
+      };
+      CREATE ZEROMQ PULL INGESTOR zeromq_notifications FROM zeromq_main MODE NO ACK
+        ON QUIESCE SUSPEND DECODE USING notification_codec
+        TO notifications INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
+      CREATE SUBSCRIPTION notifications_subscription TO notifications;
+      START;
+      """
+    And a scripted ZeroMQ PUSH peer connects to the ingest endpoint and sends <frames>
+    Then the ingest endpoint closes the scripted ZeroMQ peer's connection within "30s"
+    When ZeroMQ message is published
+      """
+      {"user_id":45}
+      """
+    Then the relay subscription receives a payload
+      """
+      "user_id":45
+      """
+
+    Examples:
+      | cluster_size | frames                          |
+      | 1            | a second READY                  |
+      | 1            | an empty command                |
+      | 1            | 16384 empty frames in one write |
+      | 3            | a second READY                  |
+      | 3            | an empty command                |
+      | 3            | 16384 empty frames in one write |

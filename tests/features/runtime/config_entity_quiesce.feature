@@ -21,7 +21,8 @@ Feature: Config entity quiesce classification
       CREATE ZEROMQ CLIENT config_sink
         CONFIG {
           'addr' = '{{zeromq_emit_addr}}',
-          'bind' = 'false'
+          'bind' = 'false',
+          'max_message_size' = '16777216'
         };
 
       CREATE VHOST config_edge http-{{test_id}}-config.example.com;
@@ -33,15 +34,13 @@ Feature: Config entity quiesce classification
         TO config_events
         INHERIT ALL
         UNPARAMETRIZED
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
 
       CREATE ZEROMQ PUSH EMITTER config_out
         FROM config_events
         TO config_sink MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING config_event_codec
         INHERIT ALL
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     And http payload is posted to node "node-1" with host "http-{{test_id}}-config.example.com" path "/config-quiesce"
@@ -101,14 +100,14 @@ Feature: Config entity quiesce classification
         CONFIG {
           'addr' = '{{zeromq_emit_addr}}',
           'bind' = 'false',
-          'timeout_ms' = 5000
+          'timeout_ms' = 5000,
+          'max_message_size' = '16777216'
         };
       CREATE ZEROMQ PUSH EMITTER config_out
         FROM config_events
         TO config_sink MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING config_event_codec
         INHERIT ALL
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       COMMIT;
       """
     Then node "node-1" eventually reports status containing "{{domain}} status=Paused"

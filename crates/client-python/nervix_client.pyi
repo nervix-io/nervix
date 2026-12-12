@@ -976,6 +976,10 @@ class Inspection:
 @final
 class InspectionCounts:
     @property
+    def private_state_bytes(self) -> int | None: ...
+    @property
+    def shared_state_input_bytes(self) -> int | None: ...
+    @property
     def branches(self) -> int: ...
     @property
     def rows(self) -> int: ...
@@ -1047,7 +1051,6 @@ class EntityLabelViewKind:
 class DiscardedWorkKind:
     UNDELIVERED_RECORDS: ClassVar[DiscardedWorkKind]
     HELD_ROWS: ClassVar[DiscardedWorkKind]
-    WINDOW_ROWS: ClassVar[DiscardedWorkKind]
     WAITING_RECORDS: ClassVar[DiscardedWorkKind]
     WAITING_MESSAGES: ClassVar[DiscardedWorkKind]
     RETAINED_PAYLOADS: ClassVar[DiscardedWorkKind]
@@ -1073,7 +1076,6 @@ class StopCutKind:
     RELAY_ADMITTING: ClassVar[StopCutKind]
     EMITTER_RECORDS_IN_MOTION: ClassVar[StopCutKind]
     PUBLISH_ON_THE_WIRE: ClassVar[StopCutKind]
-    WINDOW_ACKNOWLEDGEMENTS: ClassVar[StopCutKind]
     REORDERER_ROWS: ClassVar[StopCutKind]
     CORRELATOR_RECORDS: ClassVar[StopCutKind]
     REQUIRED_WAIT_MESSAGES: ClassVar[StopCutKind]

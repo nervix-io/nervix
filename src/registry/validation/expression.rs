@@ -16,9 +16,8 @@ use ahash::{HashMap, HashSet};
 use arrow_schema::{DataType as ArrowDataType, Field as ArrowField, Schema as ArrowSchema};
 use error_stack::{Report, ResultExt};
 use nervix_models::{
-    DomainName, EmitterEntity, ErrorArmAction, ErrorArms, Expression, FieldName, HttpEmitter,
-    HttpRequestEmitter, LookupName, MaterializedStatePolicy, Model, ModelIndex, ModelKind,
-    ModelName, NodeRef, ProcessorOutputs,
+    DomainName, ErrorArmAction, ErrorArms, Expression, FieldName, LookupName,
+    MaterializedStatePolicy, Model, ModelIndex, ModelKind, ModelName, NodeRef, ProcessorOutputs,
 };
 use nervix_primitives::sync::StdArc;
 use nervix_vm::{
@@ -69,8 +68,8 @@ pub(in crate::registry) fn visit_model_expressions(
     }
     fn visit_outputs(outputs: &ProcessorOutputs, visitor: &mut impl FnMut(&Expression)) {
         for output in outputs.outputs() {
-            if let Some(branch) = &output.parametrization {
-                for assignment in branch.assignments() {
+            if let Some(route_parametrization) = &output.parametrization {
+                for assignment in route_parametrization.assignments() {
                     visitor(&assignment.value);
                 }
             }
@@ -173,15 +172,6 @@ pub(in crate::registry) fn visit_model_expressions(
                 for argument in &invocation.arguments {
                     visitor(argument);
                 }
-            }
-            if let EmitterEntity::Http(HttpEmitter::Request(HttpRequestEmitter {
-                method,
-                path,
-                ..
-            })) = model.connector.as_ref()
-            {
-                visitor(method);
-                visitor(path);
             }
             for value in model.connector.direct_value_mappings() {
                 visitor(&value.expression);

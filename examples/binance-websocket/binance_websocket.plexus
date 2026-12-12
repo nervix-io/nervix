@@ -49,7 +49,7 @@ CREATE JAQ JSON CODEC binance_ws_event_codec
     ask_count: (if .e == "depthUpdate" then (.a | length) else null end)
   }$s$;
 
-CREATE PARAMETRIZER by_symbol SCHEMA symbol_branch TTL 5m;
+CREATE PARAMETRIZER by_symbol SCHEMA symbol_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
 
 CREATE RELAY binance_ws_events SCHEMA binance_ws_event PARAMETRIZED BY by_symbol CAPACITY 1;
 
@@ -79,8 +79,7 @@ CREATE WEBSOCKETS CONNECTION INGESTOR ingest_binance_ws
   TO binance_ws_events
     INHERIT ALL
     PARAMETRIZED BY by_symbol SET symbol = message.symbol
-    FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-  ON GENERAL ERROR LOG;
+    FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
 
 CREATE SUBSCRIPTION binance_ws_events_subscription TO binance_ws_events;
 COMMIT;

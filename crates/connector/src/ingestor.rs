@@ -33,9 +33,10 @@ use std::{
 };
 
 use async_trait::async_trait;
+use bytes::Bytes;
 use error_stack::Report;
 use nervix_dns::DnsResolver;
-use nervix_execution::Executor;
+use nervix_execution::{Executor, HeldLine};
 use nervix_models::{ConnectorOutcome, PositionClass, Timestamp};
 use nervix_primitives::{
     sync::{Arc, CancellationToken, StdArc},
@@ -45,8 +46,9 @@ use nervix_tls::OutwardTlsPolicy;
 use thiserror::Error;
 
 use crate::{
-    DomainOffsets, EntityVerification, HostServiceError, IngestMessageHeaders, IngestMetadataRow,
-    ParsedRetryPolicy, RetainedIngestHeaders, RetainedIngestMetadata, SessionRetirement,
+    ArrivingIngestMetadata, DomainOffsets, EntityVerification, HostServiceError,
+    IngestMessageHeaders, IngestMetadataRow, ParsedRetryPolicy, RetainedIngestHeaders,
+    RetainedIngestMetadata, SessionRetirement,
 };
 
 /// The acknowledgement behavior an ingestor transport supports for the selected plan.
@@ -191,6 +193,9 @@ pub enum IngestorBatch<M> {
     Oversized {
         payloads: NonZeroUsize,
     },
+    /// The connector permanently settled one oversized delivery. The host counts it and reports it,
+    /// as a failure that names no row, before reading again.
+    OversizedRejection(Report<IngestorError>),
     ResumeRequired,
     Closed,
 }
@@ -287,6 +292,8 @@ pub enum IngestorError {
     /// whose value is not a number.
     #[error("{connector} ingestor could not decode one message it read")]
     Decode { connector: &'static str },
+    #[error("{connector} ingestor skipped one oversized message")]
+    Oversized { connector: &'static str },
     #[error("failed to acknowledge {connector} ingestor positions")]
     Acknowledge { connector: &'static str },
     #[error("failed to reject {connector} ingestor positions")]
@@ -308,7 +315,7 @@ pub enum IngestorError {
 impl IngestorError {
     pub fn outcome(&self) -> ConnectorOutcome {
         match self {
-            Self::Decode { .. } => ConnectorOutcome::RecordRejection,
+            Self::Decode { .. } | Self::Oversized { .. } => ConnectorOutcome::RecordRejection,
             Self::Misconfigured { .. } => ConnectorOutcome::Misconfiguration,
             Self::Open { .. }
             | Self::Read { .. }
@@ -481,17 +488,73 @@ pub struct IngestorPollMessage {
     pub metadata: RetainedIngestMetadata,
 }
 
+/// The one message of a paced poll whose payload is still arriving when the poll returns: its
+/// transport headers, the values of the metadata fields its entity declares, in declared order,
+/// and the payload's body, which the host reads to its end.
+pub struct ArrivingPollMessage {
+    pub headers: RetainedIngestHeaders,
+    pub metadata: ArrivingIngestMetadata,
+    pub body: Box<dyn IngestorPollBody>,
+}
+
+/// The body of a payload that arrives after its poll returned, read by the host as it arrives.
+#[async_trait]
+#[cfg_attr(
+    nervix_lint,
+    nervix::context(
+        recurring,
+        reason = "the host reads a polled payload's body for as long as it arrives"
+    )
+)]
+pub trait IngestorPollBody: Send {
+    /// The next bytes of the payload, or `None` once it ended.
+    ///
+    /// The wait for them is bounded by the deadline the entity declares for a silent peer, and
+    /// only the time spent awaiting this counts: time the host spends between two calls, such as
+    /// while its graph applies backpressure, never does. Dropping the future loses no bytes, so
+    /// the host may stop awaiting it and call it again later. A failure ends the body: the
+    /// transfer broke or its peer fell silent, and the bytes that had not arrived are lost.
+    async fn next_bytes(&mut self) -> IngestorResult<Option<Bytes>>;
+}
+
+/// What one paced poll answered.
+pub enum IngestorPollAnswer {
+    /// Messages read whole, in the order the transport returned them.
+    Messages(Vec<IngestorPollMessage>),
+    /// One message whose payload is still arriving, for a codec that reads it as it arrives.
+    Arriving(ArrivingPollMessage),
+}
+
+impl IngestorPollAnswer {
+    /// Whether the poll answered nothing to take in.
+    pub fn is_empty(&self) -> bool {
+        match self {
+            Self::Messages(messages) => messages.is_empty(),
+            Self::Arriving(_) => false,
+        }
+    }
+
+    /// Whether the answer is still arriving, so the poll's outcome is known only once the host
+    /// read it.
+    pub fn arrives(&self) -> bool {
+        match self {
+            Self::Messages(_) => false,
+            Self::Arriving(_) => true,
+        }
+    }
+}
+
 /// The result of one host-scheduled ingestor poll.
 ///
 /// `undecodable` holds, for each message of the external response the connector could not decode
 /// into a payload, the typed cause it refused the message with, under an
 /// [`IngestorError::Decode`] context, while the other messages of the same response continue
 /// through intake. Polling again would read the same message the same way, so the host consumes
-/// each as a decode rejection under the ingestor's `ON GENERAL ERROR`, never as a failed poll.
+/// each as a decode rejection offered to the ingestor's own error arms, never as a failed poll.
 /// `dropped_header_values` counts header values the connector skipped because they were not
 /// valid UTF-8, without discarding their message or treating the header as a record failure.
 pub struct IngestorPoll {
-    pub messages: Vec<IngestorPollMessage>,
+    pub answer: IngestorPollAnswer,
     pub undecodable: Vec<Report<IngestorError>>,
     pub dropped_header_values: usize,
     pub observed_at: Timestamp,
@@ -707,6 +770,11 @@ pub trait IngestorLoopServices: Send + 'static {
     fn record_read(&self, outcome: IngestorReadOutcome);
     /// Counts raw transport payloads before decoding or graph admission, never internal replay.
     fn record_read_payloads(&self, payloads: usize, bytes: u64);
+    /// Counts `bytes` of raw payloads the loop holds before decoding in its node's held memory,
+    /// for as long as the returned guard lives. A host that reports to no node counts nothing.
+    fn hold_read_payloads(&self, _bytes: u64) -> Option<nervix_execution::HeldBytes> {
+        None
+    }
     /// Takes in a batch whose positions nothing downstream acknowledges.
     async fn intake_unacknowledged(
         &mut self,
@@ -752,6 +820,10 @@ pub trait IngestorLoopServices: Send + 'static {
     fn record_transport_redeliveries(&self, positions: usize);
     /// Counts payloads the ingestor dropped because they exceed the size bound of its client.
     fn record_oversized_payloads(&self, payloads: NonZeroUsize);
+    /// Reports a broker delivery the connector settled as permanently over its size limit.
+    fn report_oversized_rejection(&self, error: &Report<IngestorError>) {
+        self.report_error(format!("{error:#}"));
+    }
     /// Reports that the ingestor stopped before its transport confirmed `positions` it had read,
     /// which the transport presents again by its own redelivery contract.
     fn record_unconfirmed_stop(&self, positions: usize);
@@ -802,6 +874,11 @@ impl IngestorLoopHost {
 
     pub fn record_read_payloads(&self, payloads: usize, bytes: u64) {
         self.services.record_read_payloads(payloads, bytes);
+    }
+
+    /// Counts `bytes` of raw payloads the loop holds before decoding, until the guard is dropped.
+    pub fn hold_read_payloads(&self, bytes: u64) -> Option<nervix_execution::HeldBytes> {
+        self.services.hold_read_payloads(bytes)
     }
     pub fn new(services: impl IngestorLoopServices) -> Self {
         Self {
@@ -907,6 +984,10 @@ impl IngestorLoopHost {
         self.services.record_oversized_payloads(payloads);
     }
 
+    pub fn report_oversized_rejection(&self, error: &Report<IngestorError>) {
+        self.services.report_oversized_rejection(error);
+    }
+
     pub fn read_budget(&mut self, window: NonZeroUsize) -> IngestorReadBudget {
         self.services.read_budget(window)
     }
@@ -942,6 +1023,10 @@ pub trait IngestorHostServices: crate::ConnectorEventProvider + Send + Sync + 's
     fn report_error(&self, message: String);
     /// The node's bounded executor.
     fn executor(&self) -> Executor;
+    /// The ingest figure that counts buffers owned by this connector while it holds them.
+    fn held_buffer_line(&self) -> Option<HeldLine> {
+        None
+    }
     /// The node's resolver, or `None` on a node that runs without one.
     fn dns(&self) -> Option<DnsResolver>;
     /// The node's committed outward TLS policy.
@@ -1094,6 +1179,15 @@ impl IngestorHost {
     )]
     pub fn executor(&self) -> Executor {
         self.inner.services.executor()
+    }
+
+    /// Resolve a handle to count the connector's buffers for the lifetime of this instance.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::host_service(executor, reason = "reports owned buffers through the node executor")
+    )]
+    pub fn held_buffer_line(&self) -> Option<HeldLine> {
+        self.inner.services.held_buffer_line()
     }
 
     /// The node's resolver, through which a connector dials every host it names.

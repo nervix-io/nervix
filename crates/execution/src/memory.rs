@@ -7,11 +7,11 @@ use error_stack::Report;
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_primitives::sync::{
     Arc, OwnedSemaphorePermit, Semaphore, StdArc, TryAcquireError,
-    atomic::{AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
 };
 use thiserror::Error;
 
-use crate::{CapacityWaits, MemoryClass, executor::SemaphoreRef};
+use crate::{CapacityWaits, HeldBytes, HeldLine, MemoryClass, executor::SemaphoreRef};
 
 /// The smallest charge an incremental writer takes. Charging every byte would put a semaphore
 /// acquisition in the middle of a serializer's inner loop; charging at least this much keeps the
@@ -366,6 +366,8 @@ impl MemoryBudget {
             permits: StdArc::clone(&self.permits),
             permit,
             allowance: self.allowance.clone(),
+            growth_ceiling: None,
+            held: None,
         }
     }
 }
@@ -384,9 +386,54 @@ pub struct Reservation {
     /// The permits of the class these bytes took. A charge of no bytes takes none.
     permit: Option<OwnedSemaphorePermit>,
     allowance: Option<StdArc<AllowanceHold>>,
+    /// Present while the charge belongs to a growing job's inline attempt: growth beyond it is a
+    /// shortfall, so the job runs again behind its semaphore rather than on the async worker.
+    growth_ceiling: Option<StdArc<GrowthCeiling>>,
+    /// The line of the node's held memory that counts this charge's bytes too, when the charge
+    /// stands for bytes a graph holds. It follows the charge through every split, merge, growth
+    /// and narrowing, so the line and the class never measure the same bytes twice. Boxed, since
+    /// few charges show in a line and every charge carries the field.
+    held: Option<Box<HeldBytes>>,
+}
+
+/// The most a charge may grow to while the inline attempt it belongs to runs.
+///
+/// A growing job whose first charge is small enough to run inline may find it needs far more than
+/// that while it runs; growing in place would keep the async worker for as long as the large job
+/// takes. While the attempt runs, growth beyond the ceiling is refused as a [`Shortfall`] of the
+/// whole target, so the job gives everything back and its next attempt, larger than an inline job,
+/// runs behind its semaphore. Once the attempt has returned, the ceiling no longer applies to any
+/// charge the job handed back.
+#[derive(Debug)]
+pub(crate) struct GrowthCeiling {
+    bytes: u32,
+    active: AtomicBool,
+}
+
+impl GrowthCeiling {
+    pub(crate) fn new(bytes: u64) -> StdArc<Self> {
+        StdArc::new(Self {
+            bytes: u32::try_from(bytes).unwrap_or(u32::MAX),
+            active: AtomicBool::new(true),
+        })
+    }
+
+    /// End the inline attempt: the ceiling no longer bounds any charge it was set on.
+    pub(crate) fn end(&self) {
+        self.active.store(false, Ordering::Release);
+    }
+
+    fn bounds(&self, target: u32) -> bool {
+        self.active.load(Ordering::Acquire) && target > self.bytes
+    }
 }
 
 impl Reservation {
+    /// Bound this charge's growth by `ceiling` while the inline attempt it belongs to runs.
+    pub(crate) fn bound_growth(&mut self, ceiling: &StdArc<GrowthCeiling>) {
+        self.growth_ceiling = Some(StdArc::clone(ceiling));
+    }
+
     pub fn class(&self) -> MemoryClass {
         self.class
     }
@@ -423,6 +470,8 @@ impl Reservation {
             permits,
             mut permit,
             allowance,
+            growth_ceiling,
+            mut held,
         } = self;
         let first_permit = permit.as_mut().map(|permit| {
             permit
@@ -432,6 +481,9 @@ impl Reservation {
         let second = bytes
             .checked_sub(first)
             .verified("the requested first part was checked against the reservation");
+        let first_held = held
+            .as_mut()
+            .map(|held| Box::new(held.split_off(first.into())));
         Ok((
             Self {
                 class,
@@ -440,6 +492,8 @@ impl Reservation {
                 permits: StdArc::clone(&permits),
                 permit: first_permit,
                 allowance: allowance.clone(),
+                growth_ceiling: growth_ceiling.clone(),
+                held: first_held,
             },
             Self {
                 class,
@@ -448,6 +502,8 @@ impl Reservation {
                 permits,
                 permit,
                 allowance,
+                growth_ceiling,
+                held,
             },
         ))
     }
@@ -474,11 +530,45 @@ impl Reservation {
                 capacity: self.capacity.into(),
             })
         })?;
-        if let Some(permit) = other.permit {
+        let mut other = other;
+        if let Some(permit) = other.permit.take() {
             self.take(permit);
+        }
+        // What the other charge's line counted is now this charge's to give back; bytes the other
+        // charge did not show in a line join this charge's line, as part of what it stands for.
+        match (&mut self.held, other.held.take()) {
+            (Some(held), Some(other_held)) => {
+                // A part another line counted leaves that line as it joins this one.
+                if let Err(apart) = held.absorb(*other_held) {
+                    drop(apart);
+                }
+                held.resize(u64::from(bytes));
+            }
+            (Some(held), None) => held.resize(u64::from(bytes)),
+            (None, Some(mut other_held)) => {
+                other_held.resize(u64::from(bytes));
+                self.held = Some(other_held);
+            }
+            (None, None) => {}
         }
         self.bytes = bytes;
         Ok(self)
+    }
+
+    /// Show this charge's bytes in `line` of the node's held memory, beside the class that bounds
+    /// them, for as long as the charge lives and at whatever size it grows or narrows to. A charge
+    /// that already shows in a line moves to `line`.
+    ///
+    /// For a charge that stands for bytes a graph holds, such as a delivery's encoded body and the
+    /// room to decode it: the node's total then sees the bytes the class bounds without a second
+    /// measurement that could disagree with it.
+    pub fn held_as(mut self, line: &HeldLine) -> Self {
+        self.hold_as(line);
+        self
+    }
+
+    fn hold_as(&mut self, line: &HeldLine) {
+        self.held = Some(Box::new(line.hold(self.bytes.into())));
     }
 
     /// Hold `permit` beside the permits this charge holds already.
@@ -530,6 +620,22 @@ impl Reservation {
                 capacity,
             }));
         }
+        if let Some(ceiling) = &self.growth_ceiling
+            && ceiling.bounds(target)
+        {
+            return Err(Report::new(AdmissionError::BudgetExhausted {
+                class: self.class.as_str(),
+                requested: u64::from(
+                    target
+                        .checked_sub(self.bytes)
+                        .verified("a target at or below the charge returned above"),
+                ),
+            })
+            .attach(Shortfall {
+                class: self.class,
+                needed: target.into(),
+            }));
+        }
         let additional = target.checked_sub(self.bytes).ok_or_else(|| {
             Report::new(AdmissionError::ExceedsBudget {
                 class: self.class.as_str(),
@@ -541,6 +647,9 @@ impl Reservation {
             Ok(extra) => {
                 self.take(extra);
                 self.bytes = target;
+                if let Some(held) = &mut self.held {
+                    held.resize(target.into());
+                }
                 if let Some(hold) = &self.allowance {
                     hold.drawn(self.drawn());
                 }
@@ -619,6 +728,9 @@ impl Reservation {
             && permit.split(excess.arch_into()).is_some()
         {
             self.bytes = target;
+            if let Some(held) = &mut self.held {
+                held.resize(target.into());
+            }
         }
     }
 }
@@ -766,7 +878,7 @@ impl GrowthRefusal {
 /// A synchronous writer cannot wait for room. When its class has none for the growth it needs, the
 /// buffer refuses the write and records the charge it needed as its [`Self::shortfall`], so the
 /// job's owner can give back everything the job held, wait for that charge, and run the job again
-/// under it (see [`crate::Executor::run_cpu_growing`]).
+/// under it (see [`crate::Executor::run_growing`]).
 #[derive(Debug)]
 pub struct BudgetedBuffer {
     reservation: Reservation,
@@ -968,6 +1080,16 @@ impl ChargedBytes {
             return;
         };
         allocation.reservation.shrink_to(kept);
+    }
+
+    /// Show this allocation's charge in `line` of the node's held memory for as long as the
+    /// allocation lives, when this handle is its only one; a shared allocation keeps showing
+    /// wherever its first holder put it. See [`Reservation::held_as`].
+    pub fn held_as(mut self, line: &HeldLine) -> Self {
+        if let Some(allocation) = Arc::get_mut(&mut self.allocation) {
+            allocation.reservation.hold_as(line);
+        }
+        self
     }
 
     /// Freeze what an incremental writer produced. The writer's unused room, and the charge that

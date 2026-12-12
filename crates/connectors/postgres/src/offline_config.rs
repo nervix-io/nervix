@@ -16,25 +16,20 @@
 
 use error_stack::ResultExt as _;
 use nervix_connector::{ClientConfigError, OfflineClientConfigError, client_config_value};
-use nervix_models::{ClientConfigEntry, ConnectorKind};
+use nervix_models::{ClientConfigEntry, ConnectorKind, POSTGRES_ADDRESS_KEY};
 
 /// Parse the current address without opening a connection or resolving its host.
 pub fn validate_client_configuration(
     config: &[ClientConfigEntry],
 ) -> error_stack::Result<(), OfflineClientConfigError> {
-    let address = client_config_value(config, "addr", ConnectorKind::Postgres)
-        .change_context(OfflineClientConfigError::key("addr"))?;
-    // Keep sqlx's typed URL refusal beneath the public key context before applying the
-    // connector's stricter TLS policy through its existing options builder.
-    address
-        .parse::<sqlx::postgres::PgConnectOptions>()
-        .change_context(OfflineClientConfigError::key("addr"))?;
+    let address = client_config_value(config, POSTGRES_ADDRESS_KEY, ConnectorKind::Postgres)
+        .change_context(OfflineClientConfigError::key(POSTGRES_ADDRESS_KEY))?;
     match crate::table::connect_options(&address, config) {
         Ok(_) => Ok(()),
         Err(report) => {
             let key = match report.downcast_ref::<ClientConfigError>() {
                 Some(ClientConfigError::InvalidDeadline { key }) => *key,
-                _ => "addr",
+                _ => POSTGRES_ADDRESS_KEY,
             };
             Err(report.change_context(OfflineClientConfigError::key(key)))
         }
@@ -63,6 +58,26 @@ mod tests {
             matches!(refusal.current_context(), OfflineClientConfigError::InvalidKey { key } if key == "addr")
         );
         assert_eq!(refusal.to_string(), "invalid client config key 'addr'");
+    }
+
+    #[test]
+    fn offline_driver_refusal_keeps_the_configuration_error_beneath_the_key() {
+        let config = [ClientConfigEntry {
+            key: POSTGRES_ADDRESS_KEY.to_string(),
+            value: "postgresql://user:fixture-secret@localhost/events?sslmode=disable&port=invalid"
+                .to_string(),
+        }];
+        let refusal = validate_client_configuration(&config)
+            .expect_err("the driver refuses a nonnumeric port");
+        assert_eq!(
+            refusal.current_context().to_string(),
+            "invalid client config key 'addr'"
+        );
+        assert!(matches!(
+            refusal.downcast_ref::<sqlx::Error>(),
+            Some(sqlx::Error::Configuration(cause)) if cause.is::<std::num::ParseIntError>()
+        ));
+        assert!(!format!("{refusal:#}").contains("fixture-secret"));
     }
 
     #[test]

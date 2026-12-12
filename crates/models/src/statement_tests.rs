@@ -9,10 +9,10 @@ use crate::{
     ClientProducerIngestor, CodecBatchContainer, CodecEncoding, CodecJaqFormat,
     CodecJaqTransformations, CodecProtobufConfig, CodecWireFormat, CreateGenerator, CreateIngestor,
     CreatePlacement, CreateRelay, DurationRounding, EndpointIngestMode, Expression, FlushPolicy,
-    GeneralErrorPolicy, HttpEndpointIngestor, HttpIngestorEntity, IngestQuiesceMode,
-    IngestorAlteration, IngestorEntityKind, KafkaIngestorEntity, KafkaTopicIngestor, Literal,
-    MaterializedRelayState, ModelKind, NodeParametrization, PlacementPolicy, ProcessorOutput,
-    ProcessorOutputs, RelayParametrization, RetryPolicy,
+    HttpEndpointIngestor, HttpIngestorEntity, IngestQuiesceMode, IngestorAlteration,
+    IngestorEntityKind, KafkaIngestorEntity, KafkaTopicIngestor, Literal, MaterializedRelayState,
+    ModelKind, NodeParametrization, PlacementPolicy, ProcessorOutput, ProcessorOutputs,
+    RelayParametrization, RetryPolicy,
 };
 
 fn named<N>(raw: &str) -> N
@@ -43,7 +43,7 @@ fn http_endpoint_alteration(
 }
 
 #[test]
-fn branch_selection_displays_its_named_or_unparametrized_declaration() {
+fn parametrization_displays_its_named_or_unparametrized_declaration() {
     let name = crate::ParametrizerName::parse("by_tenant")
         .assured("by_tenant is a valid branch identifier");
     assert_eq!(
@@ -264,7 +264,7 @@ fn ingestor_alter_applies_operations_in_order_and_is_atomic() {
             codec: named("event_codec"),
         }),
         timestamp_source: None,
-        general_error_policy: GeneralErrorPolicy::Log,
+        error_arms: crate::ErrorArms::NONE,
         filter_where: None,
     };
     ingestor
@@ -301,8 +301,8 @@ fn ingestor_alter_applies_operations_in_order_and_is_atomic() {
                     },
                 }
                 .into(),
-                AlterIngestorOperation::SetGeneralError {
-                    policy: GeneralErrorPolicy::Ignore,
+                AlterIngestorOperation::AlterErrorArms {
+                    alteration: add_any_error_drop(),
                 }
                 .into(),
             ]),
@@ -321,7 +321,7 @@ fn ingestor_alter_applies_operations_in_order_and_is_atomic() {
         Some(super::IngestTimestampSource::Now)
     );
     assert_eq!(ingestor.output_routes.routes.len(), 2);
-    assert_eq!(ingestor.general_error_policy, GeneralErrorPolicy::Ignore);
+    assert_eq!(ingestor.error_arms.len(), 1);
 
     let before = ingestor.clone();
     let error = ingestor
@@ -359,7 +359,7 @@ fn ingestor_alter_reports_name_ambiguity_and_last_route_errors() {
             codec: named("event_codec"),
         }),
         timestamp_source: None,
-        general_error_policy: GeneralErrorPolicy::Log,
+        error_arms: crate::ErrorArms::NONE,
         filter_where: None,
     };
 
@@ -431,13 +431,13 @@ fn ingestor_alter_applies_only_under_the_head_of_the_stored_pair() {
             codec: named("event_codec"),
         }),
         timestamp_source: None,
-        general_error_policy: GeneralErrorPolicy::Log,
+        error_arms: crate::ErrorArms::NONE,
         filter_where: None,
     };
     let kafka_alteration: IngestorAlteration =
         vec![AlterTransportIngestorOperation::<KafkaTopicIngestor>::from(
-            AlterIngestorOperation::SetGeneralError {
-                policy: GeneralErrorPolicy::Ignore,
+            AlterIngestorOperation::AlterErrorArms {
+                alteration: add_any_error_drop(),
             },
         )]
         .into();
@@ -522,7 +522,7 @@ fn client_producer_alter_sets_its_source_and_honors_only_suspension() {
             rate_limits: crate::RateLimits::NONE,
         }),
         timestamp_source: None,
-        general_error_policy: GeneralErrorPolicy::Log,
+        error_arms: crate::ErrorArms::NONE,
         filter_where: None,
     };
     let replacement = ClientProducerIngestor {
@@ -1090,5 +1090,18 @@ fn an_endpoint_type_names_the_connector_of_its_transport() {
             endpoint_type.connector().to_string(),
             endpoint_type.to_string()
         );
+    }
+}
+
+/// `ADD ON ANY ERROR DROP`: the alteration that appends one arm to a node's own list.
+fn add_any_error_drop() -> crate::ErrorArmsAlteration {
+    crate::ErrorArmsAlteration::Add {
+        arm: crate::ErrorArm {
+            class: crate::ErrorClassSelector::Any,
+            where_clause: None,
+            body: crate::ErrorArmBody::new(vec![crate::ErrorArmAction::Drop], false)
+                .expect("one action makes an arm body"),
+        },
+        position: None,
     }
 }

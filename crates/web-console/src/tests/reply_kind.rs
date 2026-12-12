@@ -10,9 +10,9 @@ use nervix_client_wire::{
     CancelOutcome, CancelState, ClientRequestKind, CloseEmitterOutcome, CloseIngestorDisposition,
     CloseIngestorOutcome, EmitterCloseDisposition, EmitterOpenRefusal, EmitterSettlement,
     OpenEmitterDisposition, OpenEmitterOutcome, OpenIngestorDisposition, OpenIngestorOutcome,
-    ReadEmitterBatchOutcome, ReadEmitterDisposition, ReplyBodyKind, RequestRejected,
-    RequestRejection, SettleEmitterBatchOutcome, SubmissionOutcome, SuggestOutcome,
-    WasmStateBinding,
+    ProducerCreditDisposition, ProducerCreditOutcome, ReadEmitterBatchOutcome,
+    ReadEmitterDisposition, ReplyBodyKind, RequestRejected, RequestRejection,
+    SettleEmitterBatchOutcome, SubmissionOutcome, SuggestOutcome, WasmStateBinding,
 };
 use nervix_models::{
     ClientProducerRefusal, ClientSubmissionOutcome, DomainNodeRef, ModelKind, ModelName,
@@ -175,6 +175,15 @@ fn reply_of(kind: ReplyBodyKind, answering: &ClientRequest) -> ReplyBody {
                 format: WasmStateInspectionFormat::Jsonl,
             }))
         }
+        ReplyBodyKind::DescribeRecord => {
+            let name = ModelName::parse("held").assured("the reorderer name is valid");
+            ReplyBody::DescribeRecord(Box::new(nervix_client_wire::DescribeRecord::Started {
+                entity: DomainNodeRef::node_in(tenant, ModelKind::Reorderer, name),
+                statement: 0,
+                unit_count: 1,
+                lines: vec!["reorderer: held".to_string()],
+            }))
+        }
         ReplyBodyKind::Attach => attached(),
         ReplyBodyKind::Suggest => ReplyBody::Suggest(SuggestOutcome {
             status: SuggestionStatus::Ready,
@@ -257,6 +266,10 @@ fn reply_of(kind: ReplyBodyKind, answering: &ClientRequest) -> ReplyBody {
         ReplyBodyKind::OpenIngestor => ReplyBody::OpenIngestor(OpenIngestorOutcome {
             disposition: OpenIngestorDisposition::Refused(ClientProducerRefusal::IngestorNotFound),
             message: "ingestor not found".to_string(),
+        }),
+        ReplyBodyKind::ProducerCredit => ReplyBody::ProducerCredit(ProducerCreditOutcome {
+            disposition: ProducerCreditDisposition::Granted,
+            message: String::new(),
         }),
         ReplyBodyKind::Submission => ReplyBody::Submission(SubmissionOutcome {
             outcome: ClientSubmissionOutcome::Completed,
@@ -369,6 +382,19 @@ fn answer_sample(sample: Sample, reply: ReplyBodyKind) -> ClientRequestKind {
             );
             return kind;
         }
+        if kind == ClientRequestKind::Command
+            && let ReplyBody::DescribeRecord(record) = reply_message.body
+        {
+            assert!(matches!(step, SessionStep::Continue));
+            assert!(requests.in_flight[&message.request_id].awaited.is_some());
+            let lines = terminal_text(signals);
+            assert_eq!(
+                &lines[lines_before..],
+                record.lines(),
+                "the console writes a DESCRIBE part as soon as it arrives"
+            );
+            return kind;
+        }
         if kind.is_answered_by(reply) {
             assert!(
                 !matches!(step, SessionStep::Abandon),
@@ -443,6 +469,7 @@ fn a_reply_answers_a_console_request_only_when_the_contract_says_its_kind_does()
         vec![
             ClientRequestKind::Cancel,
             ClientRequestKind::OpenIngestor,
+            ClientRequestKind::ProducerCredit,
             ClientRequestKind::SubmitBatch,
             ClientRequestKind::CloseIngestor,
             ClientRequestKind::OpenEmitter,

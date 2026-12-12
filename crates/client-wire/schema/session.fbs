@@ -178,11 +178,11 @@ enum ChoiceTarget : ubyte {
   IngestParametrizedRelay,
   /// Fields of the key schema selected by one parametrizer reference.
   BranchField,
-  /// Relays with the same declared schema and exact branch as one selected input relay.
+  /// Relays with the same declared schema and exact parametrization as one selected input relay.
   ProcessorCompatibleInputRelay,
-  /// Relays with the same exact branch as one selected input relay.
-  ProcessorInputBranchRelay,
-  /// Materialized relays with the same exact branch as one selected input relay.
+  /// Relays with the same exact parametrization as one selected input relay.
+  ProcessorInputParametrizationRelay,
+  /// Materialized relays with the same exact parametrization as one selected input relay.
   ProcessorMaterializedRelay,
   /// The configured NATS clients a NATS STREAM source reads a durable consumer through.
   IngestNatsStreamSource,
@@ -586,7 +586,7 @@ enum ModelChangeAspect : ubyte {
   IngestorTimestamp,
   IngestorFilter,
   IngestorRoutes,
-  IngestorGeneralError,
+  IngestorErrorArms,
   ReingestorInputs,
   ReingestorRoutes,
   ReingestorMode,
@@ -605,7 +605,6 @@ enum ModelChangeAspect : ubyte {
   InferencerTensors,
   WasmBinding,
   WasmLimits,
-  WasmGlobalError,
   WasmRejectedState,
   SchemaDefinition,
   WireSchemaDefinition,
@@ -627,7 +626,7 @@ enum ModelChangeAspect : ubyte {
   ParametrizerPartitions,
   EmitterInstances,
   EntityLabels,
-  EmitterGeneralError
+  ReingestorErrorArms
 }
 
 table ConfigurationReason {
@@ -744,7 +743,7 @@ table ResourceBindingImpact {
 /// The one unit of a node that is divided into neither partitions nor instances.
 table SingleUnit {}
 
-/// One partition of a relay whose branch declares several partitions.
+/// One partition of a relay whose parametrizer declares several partitions.
 table PartitionUnit {
   partition: uint;
 }
@@ -1072,7 +1071,7 @@ table RowParametrization {
 table RowSchema {
   fields: [RowField] (required);
   /// Absent exactly when the relay is unparametrized.
-  branch: RowParametrization;
+  parametrization: RowParametrization;
 }
 
 /// The field holds no value. Valid only for a nullable field, never as a list element.
@@ -1790,7 +1789,8 @@ table WasmUnitStateFacts { default_generation: ulong; reset: WasmResetFacts; ent
 /// The captured state a read was served from.
 enum StateInspectionStage : ubyte { Live, Stored }
 enum StateInspectionRejection : ubyte { UnknownEntity, NotMaterialized, InvalidSelection, InvalidLimit, StaleContinuation, OwnerUnavailable, NotReady, Deadline, ReplyTooLarge }
-table StateInspectionCounts { branches: ulong; rows: ulong; bytes: ulong; }
+table ResidentStateMemory { private_bytes: ulong; shared_input_bytes: ulong; }
+table StateInspectionCounts { branches: ulong; rows: ulong; bytes: ulong; resident_memory: ResidentStateMemory; }
 table StateInspectionOrigin { node: string (required); incarnation: ulong; fingerprint: [ubyte] (required); generation: ulong; revision: ulong; stage: StateInspectionStage = null; }
 /// Independently verified NXRB RowBatch frame, sharing its enclosing reply's backing bytes.
 table StateRowFrame { data: [ubyte] (required); }
@@ -1833,6 +1833,53 @@ union WasmStateRecordBody { WasmStateReadStarted, WasmStateUnitRecord, WasmState
 /// follows the last record, including when the read's deadline stopped the records early.
 table WasmStateRecord { body: WasmStateRecordBody (required); }
 
+/// One scheduled replica of an inferencer unit and the newest revision it reported.
+table InferencerReplicaFacts { node: string (required); replicated_revision: ulong = null; }
+/// What an inferencer unit's owner reports of the state the unit carries.
+table InferencerUnitFacts { branches: ulong; state_bytes: ulong; published_revision: ulong = null; persisted_revision: ulong = null; replicas: [InferencerReplicaFacts] (required); }
+/// A unit's state summary: its counts, an inferencer unit's facts, or the typed refusal that takes
+/// their place when the unit's owner cannot answer.
+union DescribeUnitResult { StateInspectionCounts, InferencerUnitFacts, StateInspectionRefused }
+/// The first record of a streamed DESCRIBE: the entity, its statement's zero-based index, how many
+/// units will report, and the lines of the description that need no owner.
+table DescribeStarted { entity: DomainNodeInspectionEntity (required); statement: ulong; unit_count: ulong; lines: [string] (required); }
+/// One unit's summary, sent as soon as its owner answers, with the lines a reader prints for it.
+table DescribeUnitRecord { unit: PlacementUnit (required); owner: string; result: DescribeUnitResult (required); lines: [string] (required); }
+/// The metrics lines the entity's owners reported.
+table DescribeMetricsRecord { lines: [string] (required); }
+/// Further description lines when the whole description needs more than one record.
+table DescribeDetailsRecord { lines: [string] (required); }
+/// The facts reported by one unit during a change to the parametrizer's partition count.
+table ParametrizerUnitCounts { held: ulong; claiming: ulong; waiting: ulong; claimed: ulong; }
+union ParametrizerUnitResult { ParametrizerUnitCounts, StateInspectionRefused }
+table DescribeParametrizerUnit { node: NodeRef (required); unit: PlacementUnit (required); result: ParametrizerUnitResult (required); }
+/// A node's answer, or one consecutive piece of it. An absent owner reports unassigned units.
+table DescribeParametrizerOwner {
+  owner: string;
+  units: [DescribeParametrizerUnit] (required);
+  lines: [string] (required);
+}
+table ParametrizerKeyTotals { pending: ulong; claimed: ulong; }
+union ParametrizerTotalsResult { ParametrizerKeyTotals, StateInspectionRefused }
+/// The totals, or their refusal, once every unit has reported.
+table DescribeParametrizerTotals {
+  result: ParametrizerTotalsResult (required);
+  pending_line: string (required);
+  claimed_line: string (required);
+}
+union DescribeRecordBody {
+  DescribeStarted,
+  DescribeUnitRecord,
+  DescribeMetricsRecord,
+  DescribeDetailsRecord,
+  DescribeParametrizerOwner,
+  DescribeParametrizerTotals
+}
+/// One independently readable part of an outstanding DESCRIBE, in the order its parts became
+/// ready. Its terminal CommandOutcome follows the last record and carries the complete
+/// description, units in unit order.
+table DescribeRecord { body: DescribeRecordBody (required); }
+
 enum NodeUndetectedReason : ubyte { NotReported, LibraryUnavailable, DriverUnavailable, QueryFailed, DeadlineExpired, DetectionFailed, ExceedsRecordBound }
 enum NodeCudaRegistration : ubyte { Registered, NotInLibrary, RegistrationFailed }
 table NodeUndetected { reason: NodeUndetectedReason = null; }
@@ -1871,6 +1918,21 @@ table NodeLoss {
   /// The term of the leader that recorded it.
   term: ulong = null;
 }
+/// A kind of holder of the batches a node's graphs hold. Each has one line of the node's held
+/// memory.
+enum NodeHeldMemoryHolder : ubyte { Ingest, Buffers, Relays, WaitingForRoom, Deliveries, Emitters, Generators, State }
+/// What holders of one kind hold on a node now, in bytes.
+table NodeHeldMemoryLine { holder: NodeHeldMemoryHolder = null; bytes: ulong = null; }
+/// What a node's graphs held when the node that answered asked it: the total, every buffer that
+/// batches share counted once, and one line for each kind of holder. A batch that two kinds hold
+/// counts in both lines, so the lines need not add up to the total.
+table NodeHeldMemoryReport { total: ulong = null; lines: [NodeHeldMemoryLine] (required); }
+/// The node that answered asked a live node for its figures and obtained none.
+table NodeHeldMemoryUnavailable {
+  /// Why, as the node that answered describes it. Display text only.
+  reason: string (required);
+}
+union NodeHeldMemory { NodeHeldMemoryReport, NodeHeldMemoryUnavailable }
 table NodeInspectionRow {
   name: string (required);
   live: bool = null;
@@ -1880,6 +1942,9 @@ table NodeInspectionRow {
   /// Present while the node's recorded run is recorded lost.
   lost: NodeLoss;
   record: NodeInspectionRecord;
+  /// What the node's graphs held when the node that answered asked it, or why it has no figures.
+  /// Absent for a node that was not live, which nobody asks.
+  held_memory: NodeHeldMemory;
 }
 table NodeInspection { nodes: [NodeInspectionRow] (required); }
 
@@ -1908,8 +1973,6 @@ enum DiscardedWorkKind : ubyte {
   UndeliveredRecords,
   /// Rows a reorderer held until their release time.
   HeldRows,
-  /// Rows resting in a window.
-  WindowRows,
   /// Records a correlator held until their partner arrived.
   WaitingRecords,
   /// Messages a REQUIRED WAIT retained until their materialized state was present.
@@ -1995,8 +2058,6 @@ enum StopCutKind : ubyte {
   EmitterRecordsInMotion,
   /// Publish attempts of an emitter that were on the wire.
   PublishOnTheWire,
-  /// The acknowledgements still pending for rows resting in a window.
-  WindowAcknowledgements,
   /// Rows a reorderer holds until their release time.
   ReordererRows,
   /// Records a correlator holds until their partner arrives.
@@ -2784,6 +2845,7 @@ union ReplyBody {
   CloseEmitterOutcome,
   RequestProgress,
   WasmStateRecord,
+  DescribeRecord,
   ProducerCreditOutcome
 }
 

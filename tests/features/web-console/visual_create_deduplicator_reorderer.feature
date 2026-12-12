@@ -9,7 +9,7 @@ Feature: Web console visual deduplicator and reorderer creation
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA visual_dedup_event (tenant STRING, event_id STRING, message STRING, note STRING);
       CREATE SCHEMA visual_dedup_key (tenant STRING);
-      CREATE PARAMETRIZER visual_dedup_tenant SCHEMA visual_dedup_key TTL 5m;
+      CREATE PARAMETRIZER visual_dedup_tenant SCHEMA visual_dedup_key TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE WIRE JSON SCHEMA visual_dedup_wire MODE STRICT (tenant string, event_id string, message string, note string);
       CREATE WIRE JSON CODEC visual_dedup_codec FROM WIRE SCHEMA visual_dedup_wire TO SCHEMA visual_dedup_event;
       CREATE RELAY visual_dedup_input SCHEMA visual_dedup_event PARAMETRIZED BY visual_dedup_tenant;
@@ -19,8 +19,7 @@ Feature: Web console visual deduplicator and reorderer creation
       CREATE HTTP ENDPOINT INGESTOR visual_dedup_ingestor FROM visual_dedup_endpoint MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING visual_dedup_codec
         TO visual_dedup_input INHERIT ALL PARAMETRIZED BY visual_dedup_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       """
     And the web console is opened on the leader node
     Then selector ".domain-menu [data-domain='{{domain}}'].active" exists
@@ -101,7 +100,7 @@ Feature: Web console visual deduplicator and reorderer creation
       CREATE JAQ JSON CODEC visual_reorder_codec TO SCHEMA visual_reorder_event
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
       CREATE SCHEMA visual_reorder_key (tenant STRING);
-      CREATE PARAMETRIZER visual_reorder_tenant SCHEMA visual_reorder_key TTL 5m;
+      CREATE PARAMETRIZER visual_reorder_tenant SCHEMA visual_reorder_key TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY visual_reorder_input SCHEMA visual_reorder_event PARAMETRIZED BY visual_reorder_tenant;
       CREATE RELAY visual_reorder_output SCHEMA visual_reorder_event PARAMETRIZED BY visual_reorder_tenant;
       CREATE VHOST visual_reorder_host reorder-{{test_id}}.example.com;
@@ -109,8 +108,7 @@ Feature: Web console visual deduplicator and reorderer creation
       CREATE HTTP ENDPOINT INGESTOR visual_reorder_ingestor FROM visual_reorder_endpoint MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING visual_reorder_codec
         TO visual_reorder_input INHERIT ALL PARAMETRIZED BY visual_reorder_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       """
     And the web console is opened on the leader node
     Then selector ".domain-menu [data-domain='{{domain}}'].active" exists
@@ -176,7 +174,7 @@ Feature: Web console visual deduplicator and reorderer creation
       CREATE SCHEMA visual_check_event (tenant STRING, event_id STRING, message STRING);
       CREATE SCHEMA visual_check_other (tenant STRING, message STRING);
       CREATE SCHEMA visual_check_key (tenant STRING);
-      CREATE PARAMETRIZER visual_check_tenant SCHEMA visual_check_key TTL 5m;
+      CREATE PARAMETRIZER visual_check_tenant SCHEMA visual_check_key TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY visual_check_input SCHEMA visual_check_event PARAMETRIZED BY visual_check_tenant;
       CREATE RELAY visual_check_second SCHEMA visual_check_event PARAMETRIZED BY visual_check_tenant;
       CREATE RELAY visual_check_wrong_schema SCHEMA visual_check_other PARAMETRIZED BY visual_check_tenant;

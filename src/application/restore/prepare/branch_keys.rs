@@ -27,7 +27,6 @@ use ahash::HashMap;
 use error_stack::{Report, ResultExt as _};
 use meticulous::OptionExt as _;
 use nervix_backup::{DescribedRuntimeState, DescribedSection, StateField};
-use nervix_execution::{Cancellation, CpuClass, MemoryClass};
 use nervix_models::{
     DomainName, DomainSchedule, Model, ModelKind, ModelName, NodeRef, NodeUnitRef,
     ParametrizerName, PlacedNode, ProcessorOutput, ResolvedParametrization, ScheduledDomain,
@@ -37,10 +36,7 @@ use nervix_primitives::sync::Arc;
 use thiserror::Error;
 
 use super::{RestoreRefusal, VerifiedArchive};
-use crate::{
-    application::restore::steps::remote_branch_key,
-    runtime::{BranchKey, Runtime},
-};
+use crate::{application::restore::steps::remote_branch_key, runtime::BranchKey};
 
 /// The parametrizations the archived branch keys of one restored entity may belong to.
 ///
@@ -214,8 +210,8 @@ impl RestoredParametrizations {
     }
 
     /// The typed key `archived` names, when it is a key one of these declarations admits: absent
-    /// where the entity runs unparametrized, or holding exactly the fields of one of its branches,
-    /// each with a value of the field's declared type.
+    /// where the entity runs unparametrized, or holding exactly the fields of one of its
+    /// parametrizers, each with a value of the field's declared type.
     pub(in crate::application) fn admit(
         &self,
         archived: &nervix_models::BranchKeyFields<StateField>,
@@ -271,19 +267,18 @@ struct ArchivedKeyCheck {
 }
 
 impl ArchivedKeyCheck {
-    /// Admits every branch key `archived`, the state this check names, holds.
-    fn admit(
+    /// Admits every branch key `archived`, the state this check names, holds, counting each
+    /// lifecycle entry as one item of the caller's cooperative units.
+    async fn admit(
         &self,
         domain: &DomainName,
         archived: &DescribedRuntimeState,
-        cancellation: &Cancellation,
+        cooperative: &mut nervix_execution::CooperativeUnits,
     ) -> Result<(), Report<RestoreRefusal>> {
         match archived {
             DescribedRuntimeState::BranchLifecycle { lifecycle, record } => {
                 for (index, entry) in lifecycle.branches.iter().enumerate() {
-                    cancellation
-                        .check()
-                        .change_context(RestoreRefusal::Unreadable)?;
+                    cooperative.item().await;
                     let entry_number = index
                         .checked_add(1)
                         .assured("an entry's index is below the length of the list that holds it");
@@ -352,11 +347,11 @@ impl VerifiedArchive {
     /// WASM, deduplicator and window descriptor names. State whose entity the schedule does not hold,
     /// or holds under another schema fingerprint, is skipped by installation and is not checked.
     ///
-    /// The keys are checked as one admitted job off the async workers. The description they belong
-    /// to, and each key's conversion, are already charged to the archive's preparation reservation.
+    /// The keys are checked on the calling task in cooperative units of entries, yielding between
+    /// them. The description they belong to, and each key's conversion, are already charged to the
+    /// archive's preparation reservation.
     pub(in crate::application) async fn validate_branch_keys(
         &self,
-        runtime: &Runtime,
         domain: &DomainName,
         scheduled: &ScheduledDomain,
     ) -> Result<(), Report<RestoreRefusal>> {
@@ -409,8 +404,9 @@ impl VerifiedArchive {
             let Some(PlacedNode { node, placement }) = scheduled.node(&entity) else {
                 continue;
             };
-            // A branch's partitions place an archived key in the unit the restored count gives it,
-            // whichever unit archived it, so every archived unit of such an entity is restored.
+            // A parametrizer's partitions place an archived key in the unit the restored count
+            // gives it, whichever unit archived it, so every archived unit of such an entity is
+            // restored.
             if node.schema_fingerprint != schema
                 || (placement.unit(unit).is_none() && node.partition_parametrizer().is_none())
             {
@@ -440,18 +436,15 @@ impl VerifiedArchive {
         }
         let data = self.data.clone();
         let domain = domain.clone();
-        let executor = runtime.executor();
-        let charge = executor.charge_nothing(MemoryClass::Bulk);
-        executor
-            .run_cpu(CpuClass::Bulk, charge, move |_charge, cancellation| {
-                let states = &data.contents.description.domains[domain_index].state;
-                for check in &checks {
-                    check.admit(&domain, &states[check.index], cancellation)?;
-                }
-                Ok::<_, Report<RestoreRefusal>>(())
-            })
-            .await
-            .change_context(RestoreRefusal::Unreadable)?
+        // The check runs on this task in cooperative units of entries, yielding between them.
+        let mut cooperative = nervix_execution::CooperativeUnits::new();
+        let states = &data.contents.description.domains[domain_index].state;
+        for check in &checks {
+            check
+                .admit(&domain, &states[check.index], &mut cooperative)
+                .await?;
+        }
+        Ok(())
     }
 }
 
@@ -683,7 +676,7 @@ mod tests {
                     PARAMETRIZED BY by_tenant_shard SET tenant = message.tenant, shard = \
                     message.shard FLUSH IMMEDIATE TO regions INHERIT ALL PARAMETRIZED BY \
                     by_region SET region = message.tenant FLUSH IMMEDIATE TO audit INHERIT ALL \
-                    UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;\n";
+                    UNPARAMETRIZED FLUSH IMMEDIATE;\n";
         let schedule = schedule(
             text,
             &[
@@ -696,19 +689,19 @@ mod tests {
 
         source
             .admit(&tenant(StateValue::I32(4)))
-            .assured("a key of the first route's branch is admitted");
+            .assured("a key of the first route\'s parametrization is admitted");
         source
             .admit(&archived(&[(
                 "region",
                 StateValue::String("west".to_string()),
             )]))
-            .assured("a key of the second route's branch is admitted");
+            .assured("a key of the second route\'s parametrization is admitted");
         source
             .admit(&nervix_models::BranchKeyFields::Unparametrized)
             .assured("the unparametrized route's absent key is admitted");
         let foreign = source
             .admit(&archived(&[("zone", StateValue::I32(1))]))
-            .expect_err("a key of no route's branch is refused");
+            .expect_err("a key of no route\'s parametrization is refused");
         assert_eq!(
             foreign.to_string(),
             "it is a key of none of parametrizers 'by_region', 'by_tenant_shard'"

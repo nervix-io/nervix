@@ -10,7 +10,7 @@ use nervix_models::{ClusterNodeIdentity, ClusterNodeIncarnation, DomainNodeRef, 
 use super::*;
 use crate::{
     nx_inspection_counts, nx_inspection_free, nx_inspection_json, nx_inspection_row_frame,
-    nx_inspection_schema, nx_outcome_inspection,
+    nx_inspection_schema, nx_inspection_state_memory, nx_outcome_inspection,
 };
 
 fn inspected() -> CommandOutcome {
@@ -24,6 +24,10 @@ fn inspected() -> CommandOutcome {
         branches: 1,
         rows: 1,
         bytes: 8,
+        resident_memory: Some(nervix_models::ResidentStateMemory {
+            private_bytes: 96,
+            shared_input_bytes: 8 * 1024 * 1024,
+        }),
     };
     let mut outcome = command_outcome(
         CommandDisposition::Completed {
@@ -58,7 +62,7 @@ fn inspected() -> CommandOutcome {
                     name: "records".to_string(),
                     schema: RowSchema {
                         fields: vec![field("value", ParseAsType::U64)],
-                        branch: None,
+                        parametrization: None,
                     },
                     frames: vec![frame],
                     omitted_rows: 0,
@@ -88,6 +92,13 @@ fn inspection_keeps_exact_rows_after_the_original_outcome_is_freed() {
             &mut bytes
         ));
         assert_eq!((branches, rows, bytes), (1, 1, 8));
+        let (mut private, mut shared) = (0, 0);
+        assert!(nx_inspection_state_memory(
+            inspection,
+            &mut private,
+            &mut shared
+        ));
+        assert_eq!((private, shared), (96, 8 * 1024 * 1024));
         let (mut data, mut len) = (ptr::null(), 0);
         nx_inspection_json(inspection, &mut data, &mut len);
         assert!(

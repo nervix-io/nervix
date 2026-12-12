@@ -20,16 +20,26 @@ use nervix_primitives::{
 use nonzero_ext::nonzero;
 
 use super::*;
-use crate::runtime_ack::AckOutcome;
+use crate::{
+    runtime::{
+        branch_buffering::RuntimeWake,
+        processor_branch_task::ProcessorNodeCommand,
+        relay_interaction::{RelayInteraction, RelayInteractionEvent, RelayInteractionInput},
+    },
+    runtime_ack::AckOutcome,
+};
 
 #[test]
 fn shuttle_drop_captures_a_consumer_departure_racing_relay_destruction() {
     check_dfs(
         || {
             shuttle::future::block_on(async {
-                let held = Arc::new(RelayHeldMessages::new());
+                let held = Arc::new(RelayHeldMessages::new(
+                    &super::relay_boundary::test_held_memory(),
+                ));
                 held.capture_departures();
-                let hold = RelayHeldMessages::admit_local(&held, 3).expect("the relay is active");
+                let hold =
+                    RelayHeldMessages::admit_local(&held, 3, 0).expect("the relay is active");
                 let expected = hold.first().span(3).expect("the test span fits");
                 let consumer = nervix_primitives::task::spawn(async move {
                     hold.record_departure();
@@ -687,6 +697,80 @@ fn received_batches(consumer: &mut RelayRuntimeFanIn) -> usize {
     received
 }
 
+/// Sends the production handover command to a restoring processor's relay interaction. The
+/// model releases the restore's capacity after the first poll so the already captured cut must
+/// survive dropping that poll's wait. An empty cut can hand over while the restore still waits.
+async fn drain_restoring_processor(consumer: RelayRuntimeFanIn) -> usize {
+    let (shutdown, shutdown_rx) = watch::channel(false);
+    let (commands, commands_rx) = nervix_primitives::sync::mpsc::channel(1);
+    let (response, _handover) = oneshot::channel();
+    let queued = consumer.pending_len();
+    commands
+        .send(ProcessorNodeCommand::Handoff { response })
+        .await
+        .assured("the processor accepts its one handover command");
+    let mut interaction = RelayInteraction::with_commands(
+        vec![RelayInteractionInput::immediate(named("orders"), consumer)],
+        shutdown_rx,
+        None,
+        None,
+        commands_rx,
+    )
+    .assured("one input is a valid processor interaction");
+
+    {
+        let deferred =
+            interaction.next_with_command_drain(RuntimeWake::never(), false, |command| {
+                command.input_drain(true)
+            });
+        let mut deferred = std::pin::pin!(deferred);
+        if let std::task::Poll::Ready(result) = futures_util::poll!(&mut deferred) {
+            let (event, _) = result
+                .assured("the drain reports its next event")
+                .into_parts();
+            assert_eq!(
+                queued, 0,
+                "input waits for the processor's restored branches"
+            );
+            assert!(matches!(
+                event,
+                RelayInteractionEvent::Command(ProcessorNodeCommand::Handoff { .. })
+            ));
+            return 0;
+        }
+    }
+
+    // The unit's restore can make progress in its own select arm. Its next call allows the
+    // interaction to finish handing over the cut it already owns.
+    let mut deliveries = 0_usize;
+    loop {
+        nervix_primitives::task::consume_budget().await;
+        let (event, _) = interaction
+            .next_with_command_drain(RuntimeWake::never(), true, |command| {
+                command.input_drain(false)
+            })
+            .await
+            .assured("restored input can be drained")
+            .into_parts();
+        match event {
+            RelayInteractionEvent::Batch { batch, .. } => {
+                batch.ack_success();
+                deliveries = deliveries
+                    .checked_add(1)
+                    .assured("the model sends one batch");
+            }
+            RelayInteractionEvent::Command(ProcessorNodeCommand::Handoff { .. }) => break,
+            _ => panic!("a handover drain delivers its input and its command"),
+        }
+    }
+    drop(shutdown);
+    assert_eq!(
+        deliveries, queued,
+        "the handover drains its original cut exactly once"
+    );
+    deliveries
+}
+
 /// A batch the owner publishes across a failed entity swap's hold reaches the unit's consumer
 /// exactly once and is acknowledged: the previous consumer before the fence, or the restored one
 /// after the hold, for which the batch waits. The swap stops the unit's previous task after the
@@ -740,7 +824,7 @@ fn shuttle_a_batch_held_through_a_failed_swap_reaches_the_restored_consumer_once
                                 .unit_dispatch_gate(unit)
                                 .assured("a partition has a dispatch gate"),
                         };
-                        let mut previous =
+                        let previous =
                             services.add_local_unit_runtime_consumer(AckMode::Attached, unit);
                         let publishing = services.clone();
                         let (owner_runs, owner_stop) = watch::channel(false);
@@ -763,10 +847,9 @@ fn shuttle_a_batch_held_through_a_failed_swap_reaches_the_restored_consumer_once
                             "failed entity swap",
                         );
                         assert!(lease.wait_quiescent().await);
-                        // The previous task handles what reached it before it hands its branches
-                        // over, and its receiver ends with it.
-                        let mut deliveries = received_batches(&mut previous);
-                        drop(previous);
+                        // The previous task may still be restoring. Its real interaction keeps
+                        // the cut at the receiver until the branch lifetimes can take it.
+                        let mut deliveries = drain_restoring_processor(previous).await;
                         let mut restored = if replacement_attached {
                             services.remove_local_unit_runtime_consumer(AckMode::Attached, unit);
                             let replacement =

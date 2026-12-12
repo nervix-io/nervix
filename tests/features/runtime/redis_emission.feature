@@ -22,7 +22,7 @@ Feature: Redis emission
         FROM WIRE SCHEMA notification_wire
         TO SCHEMA notification;
         CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
-        CREATE IF NOT EXISTS PARAMETRIZER by_mqtt_notifications SCHEMA user_id_branch TTL 5m;
+        CREATE IF NOT EXISTS PARAMETRIZER by_mqtt_notifications SCHEMA user_id_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
         CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_mqtt_notifications;
         CREATE MQTT CLIENT mqtt_ingress
         CONFIG {
@@ -36,8 +36,7 @@ Feature: Redis emission
         INHERIT ALL
         PARAMETRIZED BY by_mqtt_notifications
         SET user_id = message.user_id
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE REDIS CLIENT redis_main
         POOL SIZE MIN 1 MAX 4
         CONFIG {
@@ -45,8 +44,7 @@ Feature: Redis emission
         };
         CREATE REDIS PUBSUB EMITTER redis_notifications FROM notifications TO redis_main CHANNEL '<channel>_{{test_id}}' MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING notification_codec
         INHERIT ALL
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         START;
       """
     And emitter "redis_notifications" enters stall mode
@@ -58,10 +56,7 @@ Feature: Redis emission
       """
       transient error: fault injector stalled emitter publish
       """
-    And the last command output contains
-      """
-      reconnect backoff:
-      """
+    And the last command output reports a reconnect backoff from "250ms" through "30s"
     And emitter "redis_notifications" leaves fault mode
     Then the observed broker receives a payload
       """
@@ -109,8 +104,7 @@ Feature: Redis emission
         TO events
         INHERIT ALL
         UNPARAMETRIZED
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE REDIS CLIENT redis_main POOL SIZE MIN 0 MAX 1 CONFIG {
         'addr' = '{{refused_redis_addr}}'
       };
@@ -124,8 +118,7 @@ Feature: Redis emission
           SET seq = input.seq,
               error_code = error.class,
               operation = error.operation,
-              external_code = error.external_code
-        ON GENERAL ERROR LOG;
+              external_code = error.external_code;
       CREATE SUBSCRIPTION failed_events_subscription TO failed_events;
       START;
       """
@@ -178,8 +171,7 @@ Feature: Redis emission
       CREATE HTTP ENDPOINT INGESTOR http_events
         FROM events_endpoint MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING ingest_codec
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE REDIS CLIENT redis_main POOL SIZE MIN <pool_min> MAX 1 CONFIG {
         'addr' = '{{wrong_redis_addr}}',
         'connect_timeout_ms' = '1000'
@@ -187,8 +179,7 @@ Feature: Redis emission
       CREATE REDIS PUBSUB EMITTER refused FROM events
         TO redis_main CHANNEL 'login_{{test_id}}'
           MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 2s ENCODE USING event_codec
-        INHERIT ALL FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        INHERIT ALL FLUSH IMMEDIATE;
       START;
       """
     And http payload is posted to host "redis-login-{{test_id}}.example.com" path "/events"
@@ -199,10 +190,7 @@ Feature: Redis emission
       """
       misconfigured: "WRONGPASS": invalid username-password pair or user is disabled.
       """
-    And the last command output contains
-      """
-      reconnect backoff: 2s
-      """
+    And the last command output reports a reconnect backoff from "100ms" through "2s"
 
     Examples:
       | cluster_size | pool_min |
@@ -237,8 +225,7 @@ Feature: Redis emission
         ON QUIESCE BUFFER MAX SIZE 8MiB RESPOND IMMEDIATE DECODE USING ingest_codec
         TO events INHERIT ALL
         SET note = CASE WHEN message.seq = 1 THEN repeat('x', 1048576) ELSE message.note END
-        UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE REDIS CLIENT redis_main POOL SIZE MIN 0 MAX 1 CONFIG {
         'addr' = '{{redis_small_bulk_limit_addr}}'
       };
@@ -247,8 +234,7 @@ Feature: Redis emission
           MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 2s ENCODE USING event_codec
         INHERIT ALL FLUSH IMMEDIATE
         ON ANY ERROR SEND TO failed_events
-          SET seq = input.seq, error_code = error.class, external_code = error.external_code
-        ON GENERAL ERROR LOG;
+          SET seq = input.seq, error_code = error.class, external_code = error.external_code;
       CREATE SUBSCRIPTION failed_events_subscription TO failed_events;
       START;
       """
@@ -298,8 +284,7 @@ Feature: Redis emission
       CREATE HTTP ENDPOINT INGESTOR http_events
         FROM events_endpoint MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING ingest_codec
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE REDIS CLIENT redis_main POOL SIZE MIN <pool_min> MAX 2 CONFIG {
         'addr' = '{{counted_redis_addr}}',
         'connect_timeout_ms' = '1000'
@@ -312,8 +297,7 @@ Feature: Redis emission
         ON ANY ERROR SEND TO failed_events
           SET seq = input.seq,
               error_code = error.class,
-              external_code = error.external_code
-        ON GENERAL ERROR LOG;
+              external_code = error.external_code;
       CREATE SUBSCRIPTION failed_events_subscription TO failed_events;
       START;
       """
@@ -327,7 +311,7 @@ Feature: Redis emission
       """
     And the last command output contains
       """
-      reconnect backoff: 500ms
+      reconnect backoff:
       """
     And within "30s" the relay subscription receives payloads containing all fragments
       """

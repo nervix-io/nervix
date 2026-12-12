@@ -1,11 +1,12 @@
-//! The keys each unit of a branch-keyed entity holds outside their partition while its branch's
-//! partition count changes, as the unit's owner publishes them for claimants and observers.
+//! The keys each unit of a branch-keyed entity holds outside their partition while its
+//! parametrizer's partition count changes, as the unit's owner publishes them for claimants and
+//! observers.
 //!
 //! Layer: data plane.
 //!
-//! - **Owns.** Each local unit's published holdings in its branch's current epoch (every key it
-//!   holds that the current count places in another unit, with that unit; the keys it claimed; the
-//!   claims it has in flight), the registry claimants and observers read them through, and the
+//! - **Owns.** Each local unit's published holdings in its parametrizer's current epoch (every key
+//!   it holds that the current count places in another unit, with that unit; the keys it claimed;
+//!   the claims it has in flight), the registry claimants and observers read them through, and the
 //!   catalog pages and holdings answers built from them.
 //! - **Depends on.** Branch-key fingerprints, units, epochs and the interconnect answer shapes.
 //! - **Must not know.** How a unit parks input, moves state, or when a transition retires.
@@ -19,8 +20,9 @@
     nervix::context(
         lifecycle,
         reason = "a unit publishes its holdings when it starts and whenever a key it holds \
-                  outside its partition is released, forgotten, expires or is claimed; no record \
-                  path reaches this registry"
+                  outside its partition is released, forgotten, expires or is claimed, and when a \
+                  key's first input parks or its parked input is released; no record path reaches \
+                  this registry"
     )
 )]
 
@@ -33,7 +35,7 @@ use nervix_interconnect::{
 };
 use nervix_models::{
     BranchKeyFingerprint, DomainName, DomainNodeRef, DomainNodeUnitRef, ModelKind, NodeUnitRef,
-    ParametrizerName, PartitionEpochNumber, RelayName, Unit,
+    ParametrizerName, PartitionEpochNumber, RelayName, Unit, UnitPartitionCounts,
 };
 use nervix_primitives::{
     collections::DashMap,
@@ -63,7 +65,7 @@ pub(super) struct MisplacedKey {
     pub(super) target: KeyPartitionTarget,
 }
 
-/// What one unit of a branch-keyed entity holds in its branch's current epoch.
+/// What one unit of a branch-keyed entity holds in its parametrizer's current epoch.
 #[derive(Debug, Clone)]
 pub(super) struct UnitHoldings {
     pub(super) parametrizer: ParametrizerName,
@@ -82,16 +84,28 @@ pub(super) struct UnitHoldings {
     pub(super) claimed: u64,
     /// The keys whose claim the unit has in flight: each still has its state in another unit.
     pub(super) claiming: u64,
+    /// The keys whose input the unit parks while it finds or claims them.
+    pub(super) waiting: u64,
 }
 
 impl UnitHoldings {
     /// The keys this unit's part of the transition still has to move: those it holds outside
     /// their partition and those it is claiming.
     fn pending(&self) -> u64 {
-        let held = u64::try_from(self.misplaced.len())
-            .assured("a unit holds fewer keys than its address space has bytes");
-        held.checked_add(self.claiming)
+        self.counts()
+            .pending()
             .assured("a unit holds and claims fewer than 2^64 keys at once")
+    }
+
+    /// How far the unit has come with its part of the transition.
+    fn counts(&self) -> UnitPartitionCounts {
+        UnitPartitionCounts {
+            held: u64::try_from(self.misplaced.len())
+                .assured("a unit holds fewer keys than its address space has bytes"),
+            claiming: self.claiming,
+            waiting: self.waiting,
+            claimed: self.claimed,
+        }
     }
 }
 
@@ -128,7 +142,7 @@ impl PartitionHoldingsRegistry {
         Some(published.value().load_full())
     }
 
-    /// The holdings every unit of `branch`'s entities in `domain` publishes in `epoch`.
+    /// The holdings every unit of `parametrizer`'s entities in `domain` publishes in `epoch`.
     fn holdings_in(
         &self,
         domain: &DomainName,
@@ -148,8 +162,7 @@ impl PartitionHoldingsRegistry {
             answered.push(UnitPartitionHoldings {
                 entity: unit.entity.node.clone(),
                 unit: unit.unit,
-                pending: holdings.pending(),
-                claimed: holdings.claimed,
+                counts: holdings.counts(),
             });
         }
         answered
@@ -202,13 +215,13 @@ impl UnitHoldingsPublication {
         self.published.store(StdArc::new(holdings));
     }
 
-    /// Counts one key claimed into the unit in the node's claimed counter of its branch.
+    /// Counts one key claimed into the unit in the node's claimed counter of its parametrizer.
     fn observe_claimed(&self, parametrizer: &ParametrizerName) {
         let dispatcher = self.runtime.inner.remote_dispatcher.load();
         self.runtime
             .inner
             .metrics
-            .observe_branch_partition_key_claimed(
+            .observe_parametrizer_partition_key_claimed(
                 &self.unit.entity.domain,
                 parametrizer,
                 dispatcher
@@ -255,7 +268,7 @@ impl Runtime {
             .checked_sub(before)
             .assured("two counts below 2^63 differ by less than 2^63");
         let dispatcher = self.inner.remote_dispatcher.load();
-        self.inner.metrics.add_branch_partition_keys_pending(
+        self.inner.metrics.add_parametrizer_partition_keys_pending(
             domain,
             parametrizer,
             dispatcher
@@ -265,7 +278,7 @@ impl Runtime {
         );
     }
 
-    /// Records the partition epoch every branch of `revision` executes in on this node.
+    /// Records the partition epoch every parametrizer of `revision` executes in on this node.
     pub(super) fn observe_partition_epochs(
         &self,
         domain: &DomainName,
@@ -275,26 +288,26 @@ impl Runtime {
         let node = dispatcher
             .as_deref()
             .map(super::RemoteDispatcher::local_node_id);
-        let mut branches = std::collections::BTreeSet::new();
+        let mut parametrizers = std::collections::BTreeSet::new();
         for relay in revision.activation.relays.values() {
-            if let Some(branch) = relay.parametrization.parametrizer() {
-                branches.insert(branch);
+            if let Some(parametrizer) = relay.parametrization.parametrizer() {
+                parametrizers.insert(parametrizer);
             }
         }
-        for branch in branches {
-            let epoch = match revision.partition_epochs.get(branch) {
+        for parametrizer in parametrizers {
+            let epoch = match revision.partition_epochs.get(parametrizer) {
                 Some(epoch) => epoch.number,
                 None => PartitionEpochNumber::FIRST,
             };
             self.inner
                 .metrics
-                .set_branch_partition_epoch(domain, branch, node, epoch);
+                .set_parametrizer_partition_epoch(domain, parametrizer, node, epoch);
         }
     }
 }
 
-/// The holdings one unit keeps and publishes while its branch moves keys between units: the keys
-/// it holds outside their partition and the keys it claimed in the epoch.
+/// The holdings one unit keeps and publishes while its parametrizer moves keys between units: the
+/// keys it holds outside their partition and the keys it claimed in the epoch.
 pub(super) struct HoldingsTracker {
     parametrizer: ParametrizerName,
     epoch: PartitionEpochNumber,
@@ -349,6 +362,7 @@ impl HoldingsTracker {
                 misplaced: misplaced.clone(),
                 claimed: 0,
                 claiming: 0,
+                waiting: 0,
             },
         );
         Self {
@@ -408,22 +422,26 @@ impl HoldingsTracker {
         !gone.is_empty()
     }
 
-    /// Publishes the unit's holdings with `claiming` claims in flight.
-    pub(super) fn publish(&self, claiming: usize) {
+    /// Publishes the unit's holdings with `claiming` claims in flight and `waiting` keys whose input
+    /// it parks.
+    pub(super) fn publish(&self, claiming: usize, waiting: usize) {
         let claiming =
             u64::try_from(claiming).assured("a unit claims fewer keys at once than it can address");
+        let waiting =
+            u64::try_from(waiting).assured("a unit parks fewer keys at once than it can address");
         self.publication.publish(UnitHoldings {
             parametrizer: self.parametrizer.clone(),
             epoch: self.epoch,
             misplaced: self.misplaced.clone(),
             claimed: self.claimed,
             claiming,
+            waiting,
         });
     }
 }
 
 impl Runtime {
-    /// The holdings every unit of `branch`'s entities this node owns publishes in `epoch`.
+    /// The holdings every unit of `parametrizer`'s entities this node owns publishes in `epoch`.
     pub(crate) fn partition_transition_holdings(
         &self,
         domain: &DomainName,

@@ -330,14 +330,18 @@ fn both_entities_declare_ordered_headers_and_their_complete_metadata() {
 fn subject_ingestion_declares_the_drivers_read_ahead_and_unkeyed_waits() {
     let ingest = IngestorEntityKind::Nats(NatsIngestorEntity::Subject).capabilities();
 
-    assert_eq!(ingest.bounds.buffers.len(), 1);
+    let buffers: Vec<BufferBound> = ingest.bounds.buffers.iter().map(|b| b.bound).collect();
     assert_eq!(
-        ingest.bounds.buffers[0].bound,
-        BufferBound::Bounded {
-            capacity: BufferCapacity::Driver("65,536 messages"),
-            overflow: BufferOverflow::DropUncounted,
-        }
+        buffers,
+        vec![
+            BufferBound::Unbounded,
+            BufferBound::Bounded {
+                capacity: BufferCapacity::Driver("65,536 messages"),
+                overflow: BufferOverflow::DropUncounted,
+            },
+        ]
     );
+    assert!(ingest.bounds.buffers[0].holds.contains("max_payload"));
     let waits: Vec<WaitBound> = ingest.bounds.waits.iter().map(|wait| wait.bound).collect();
     assert_eq!(
         waits,
@@ -419,6 +423,7 @@ fn client_declaration_keeps_the_address_at_the_driver_boundary() {
         vec![
             "addr",
             "credentials_file",
+            NATS_MAX_PULL_BYTES_KEY,
             "nkey_seed",
             "timeout_ms",
             "tls_ca_file",
@@ -441,6 +446,26 @@ fn client_declaration_keeps_the_address_at_the_driver_boundary() {
         .assured("the NATS client declares its server address");
     assert_eq!(address.presence, ClientConfigPresence::Required);
     assert_eq!(address.value, ClientConfigValue::DriverAddress);
+    let pull_bytes = config
+        .key(NATS_MAX_PULL_BYTES_KEY)
+        .assured("a NATS STREAM ingestor requires a pull byte limit");
+    assert_eq!(pull_bytes.block, crate::ClientConfigBlock::Ingestor);
+    assert_eq!(pull_bytes.presence, ClientConfigPresence::Required);
+    assert_eq!(pull_bytes.value, ClientConfigValue::PositiveInteger);
+    assert!(
+        pull_bytes
+            .readers
+            .reads(crate::ClientConfigEntity::Ingestor(
+                IngestorEntityKind::Nats(NatsIngestorEntity::Stream),
+            ))
+    );
+    assert!(
+        !pull_bytes
+            .readers
+            .reads(crate::ClientConfigEntity::Ingestor(
+                IngestorEntityKind::Nats(NatsIngestorEntity::Subject),
+            ))
+    );
     for (name, value) in [
         (
             "credentials_file",
@@ -852,13 +877,28 @@ fn stream_ingestion_requires_its_consumer_and_names_no_instance_count() {
 fn stream_ingestion_declares_the_pull_window_and_release_waits() {
     let ingest = IngestorEntityKind::Nats(NatsIngestorEntity::Stream).capabilities();
 
-    assert_eq!(ingest.bounds.buffers.len(), 1);
+    let buffers: Vec<BufferBound> = ingest.bounds.buffers.iter().map(|b| b.bound).collect();
     assert_eq!(
-        ingest.bounds.buffers[0].bound,
-        BufferBound::Bounded {
-            capacity: BufferCapacity::Setting("ACK PARALLEL MAX, 1 under ACK SEQUENTIAL"),
-            overflow: BufferOverflow::Backpressure,
-        }
+        buffers,
+        vec![
+            BufferBound::Unbounded,
+            BufferBound::Bounded {
+                capacity: BufferCapacity::Setting(NATS_MAX_PULL_BYTES_KEY),
+                overflow: BufferOverflow::Backpressure,
+            },
+            BufferBound::Bounded {
+                capacity: BufferCapacity::Setting(
+                    "ACK PARALLEL MAX plus 2, 3 under ACK SEQUENTIAL"
+                ),
+                overflow: BufferOverflow::Backpressure,
+            },
+        ]
+    );
+    assert!(
+        ingest.bounds.buffers[2]
+            .holds
+            .contains("one request's deliveries and two completion statuses"),
+        "the inbox holds a whole pull"
     );
     let waits: Vec<WaitBound> = ingest.bounds.waits.iter().map(|wait| wait.bound).collect();
     let release_bound = WaitBound::Key {
@@ -880,7 +920,11 @@ fn stream_ingestion_declares_the_pull_window_and_release_waits() {
         ]
     );
     assert_eq!(ingest.bounds.deadline_keys(), vec![DeadlineKey::Timeout]);
-    assert_eq!(ingest.bounds.driver_limits.len(), 2);
+    assert_eq!(ingest.bounds.driver_limits.len(), 4);
+    assert!(
+        ingest.bounds.driver_limits[2].contains("a pull request asks for at most"),
+        "the declaration states the most one pull request asks for"
+    );
 }
 
 #[test]

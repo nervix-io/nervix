@@ -271,7 +271,7 @@ impl ComposingNode {
                         labels: Default::default(),
                         name: named("upstream"),
                         mount: None,
-                        config: Vec::new(),
+                        config: Default::default(),
                     }),
                     Model::Ingestor(CreateIngestor {
                         labels: Default::default(),
@@ -293,7 +293,7 @@ impl ComposingNode {
                             },
                         ),
                         timestamp_source: None,
-                        general_error_policy: GeneralErrorPolicy::Log,
+                        error_arms: nervix_models::ErrorArms::NONE,
                         filter_where: None,
                     }),
                 ],
@@ -382,6 +382,46 @@ impl ComposingNode {
         test_ingestor_quiesce_control(&self.runtime, &self.domain, &self.ingestor().name, mode)
     }
 
+    /// Holds the domain's clock at the instant it reads now, and returns that instant. From then on
+    /// the clock reads only the instants [`Self::hold_clock_at`] holds it at, so a busy host can
+    /// delay a unit's cadence but never move the instant one of its beats falls due.
+    pub(super) fn hold_clock(&self) -> Timestamp {
+        let clock = self.clock();
+        let now = clock
+            .execution_snapshot()
+            .assured("the fixture installs its domain's clock")
+            .now();
+        clock.hold(now);
+        now
+    }
+
+    /// Holds the domain's clock at `instant`, which wakes every task waiting on it.
+    pub(super) fn hold_clock_at(&self, instant: Timestamp) {
+        self.clock().hold(instant);
+    }
+
+    /// Waits until a task waits for the domain's held clock to reach an instant it has not reached,
+    /// as a paced unit's cadence waits for its next beat. Nothing else of the fixture waits on the
+    /// clock, so its one waiter shows that the unit polled every beat the clock reached, which a
+    /// window of silence cannot show.
+    pub(super) async fn clock_waiter(&self) {
+        let clock = self.clock();
+        nervix_primitives::time::timeout(Duration::from_secs(10), async {
+            while clock.notification_receivers() != 1 {
+                nervix_primitives::task::consume_budget().await;
+                nervix_primitives::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("a unit waits for a beat its held clock has not reached");
+    }
+
+    fn clock(&self) -> DomainClockLifecycle {
+        self.runtime
+            .domain_clock_lifecycle(&self.domain)
+            .assured("the fixture installs its domain")
+    }
+
     /// Composes `plan` for the fixture's unit, as a node that starts it does.
     pub(super) async fn compose<P>(&self, plan: P) -> IngestorStart
     where
@@ -415,6 +455,10 @@ impl ComposingNode {
         let ingestor = self.ingestor();
         let host = RuntimeIngestorHost::new(RuntimeIngestorHostSpec {
             kind: P::Connector::KIND,
+            routing: self
+                .runtime
+                .domain_routing(&self.domain)
+                .assured("the fixture publishes its domain's routing when it installs the domain"),
             handles: self
                 .runtime
                 .ingest_task_handles(&self.domain, &ingestor.name, ingestor.unit)
@@ -452,7 +496,6 @@ impl ComposingNode {
                 retry,
                 nervix_connector::RetryBackoffSettings::default(),
             ),
-            general_error_policy: GeneralErrorPolicy::Log,
             rate_limit: None,
             connector_host,
         });

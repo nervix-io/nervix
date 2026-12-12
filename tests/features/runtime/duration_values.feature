@@ -38,7 +38,7 @@ Feature: Duration values
       CREATE SCHEMA quick_plan (tenant STRING, id STRING, quick_wait DURATION);
       CREATE JAQ JSON CODEC job_codec TO SCHEMA job WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
       CREATE SCHEMA tenant_branch (tenant STRING);
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY jobs SCHEMA job PARAMETRIZED BY by_tenant;
       CREATE RELAY job_plans SCHEMA job_plan PARAMETRIZED BY by_tenant;
       CREATE RELAY quick_plans SCHEMA quick_plan PARAMETRIZED BY by_tenant;
@@ -48,7 +48,7 @@ Feature: Duration values
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING job_codec
         TO jobs INHERIT ALL PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       CREATE JUNCTION plan_jobs FROM jobs PARAMETRIZED BY by_tenant
         TO job_plans
           SET tenant = input.tenant,
@@ -120,7 +120,7 @@ Feature: Duration values
       CREATE SCHEMA window_count (window DURATION, samples I64, first_id STRING);
       CREATE JAQ JSON CODEC sample_codec TO SCHEMA sample WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
       CREATE SCHEMA window_branch (window DURATION);
-      CREATE PARAMETRIZER by_window SCHEMA window_branch TTL 5m;
+      CREATE PARAMETRIZER by_window SCHEMA window_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY timed_samples SCHEMA timed_sample PARAMETRIZED BY by_window;
       CREATE RELAY window_counts SCHEMA window_count PARAMETRIZED BY by_window;
       CREATE VHOST edge duration-branches-{{test_id}}.example.com;
@@ -132,8 +132,7 @@ Feature: Duration values
               window = CASE WHEN input.priority > 5 THEN 5m ELSE 1h END
           PARAMETRIZED BY by_window
           SET window = message.window
-          FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+          FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       CREATE WINDOW PROCESSOR count_windows FROM timed_samples WIDTH 2 MESSAGES STEP 2 MESSAGES
         PARAMETRIZED BY by_window TO window_counts
         SET window = FIRST(input.window),
@@ -179,7 +178,7 @@ Feature: Duration values
       CREATE SCHEMA first_wait (tenant STRING, id STRING, wait DURATION);
       CREATE JAQ JSON CODEC request_codec TO SCHEMA request WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
       CREATE SCHEMA tenant_branch (tenant STRING);
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY timed_requests SCHEMA timed_request PARAMETRIZED BY by_tenant;
       CREATE RELAY first_waits SCHEMA first_wait PARAMETRIZED BY by_tenant;
       CREATE RELAY ordered_waits SCHEMA first_wait PARAMETRIZED BY by_tenant;
@@ -193,8 +192,7 @@ Feature: Duration values
               wait = CASE WHEN input.priority > 5 THEN 30s ELSE 2m END
           PARAMETRIZED BY by_tenant
           SET tenant = message.tenant
-          FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+          FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       CREATE DEDUPLICATOR first_per_wait FROM timed_requests
         DEDUPLICATE ON input.wait
         MAX TIME 10m
@@ -270,8 +268,7 @@ Feature: Duration values
               wait = CASE input.priority WHEN 1 THEN 2m WHEN 2 THEN 750ms ELSE 45s END
           PARAMETRIZED BY by_tenant
           SET tenant = message.tenant
-          FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+          FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       CREATE WINDOW PROCESSOR summarize_waits FROM timed_attempts WIDTH 3 MESSAGES STEP 3 MESSAGES
         PARAMETRIZED BY by_tenant TO wait_summaries
         SET tenant = FIRST(input.tenant),
@@ -325,7 +322,7 @@ Feature: Duration values
       CREATE JAQ JSON CODEC policy_codec TO SCHEMA policy_update WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
       CREATE JAQ JSON CODEC call_codec TO SCHEMA call WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
       CREATE SCHEMA tenant_branch (tenant STRING);
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY policies SCHEMA policy PARAMETRIZED BY by_tenant WITH MATERIALIZED STATE LAST BY TIMESTAMP;
       CREATE RELAY calls SCHEMA call PARAMETRIZED BY by_tenant;
       CREATE RELAY judged_calls SCHEMA judged_call PARAMETRIZED BY by_tenant;
@@ -339,13 +336,12 @@ Feature: Duration values
               timeout = IF input.level > 1 THEN 1m 30s ELSE 10s END
           PARAMETRIZED BY by_tenant
           SET tenant = message.tenant
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE HTTP ENDPOINT INGESTOR call_ingestor FROM call_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING call_codec
         TO calls INHERIT ALL PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE JUNCTION judge_calls FROM calls PARAMETRIZED BY by_tenant
         USING MATERIALIZED STATE policies REQUIRED WAIT
         TO judged_calls
@@ -394,18 +390,18 @@ Feature: Duration values
     When these Plexus commands fail with "VALUES key 'wait' is a DURATION, which <phrase> declares rejected"
       """
       CREATE <phrase> EMITTER outgoing FROM timed_events TO <client> TABLE 'Orders'
-        MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
+        MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s <lost_in_flight>
         VALUES { 'id' = input.id, 'wait' = input.wait }
         BATCH MAX MESSAGES 10 MAX SIZE 64KiB
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       """
 
     Examples:
-      | cluster_size | phrase           | client          |
-      | 1            | POSTGRES TABLE   | postgres_main   |
-      | 3            | POSTGRES TABLE   | postgres_main   |
-      | 1            | MYSQL TABLE      | mysql_main      |
-      | 1            | CLICKHOUSE TABLE | clickhouse_main |
+      | cluster_size | phrase           | client          | lost_in_flight           |
+      | 1            | POSTGRES TABLE   | postgres_main   |                          |
+      | 3            | POSTGRES TABLE   | postgres_main   |                          |
+      | 1            | MYSQL TABLE      | mysql_main      |                          |
+      | 1            | CLICKHOUSE TABLE | clickhouse_main | ON LOST IN FLIGHT RESEND |
 
   Scenario Outline: A DURATION literal names only units of a fixed length and converts to no other type
     Given a <cluster_size> node nervix cluster is started

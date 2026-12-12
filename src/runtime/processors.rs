@@ -1,7 +1,7 @@
 //! Prepared processor programs and branch execution.
 //!
 //! Layer: data plane.
-//! - **Owns.** Shared compiled processor artifacts and the state of one concrete processor branch.
+//! - **Owns.** Shared compiled processor artifacts and the state of one processor branch.
 //! - **Depends on.** Typed processor plans, execution units, Arrow and the execution engines.
 //! - **Must not know.** Semantic Models, Plexus parsing or control-plane placement decisions.
 
@@ -12,7 +12,7 @@ use error_stack::{Report, ResultExt as _};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_models::{
     Assignment, AssignmentTarget, CorrelationTimeoutAction, CorrelationTimeoutPolicy,
-    CorrelatorMatchPolicy, FieldName, FieldPath, GeneralErrorPolicy, InferencerExecutionMode,
+    CorrelatorMatchPolicy, FieldName, FieldPath, InferencerExecutionMode,
     InferencerTensorDeclaration, InferencerTensorMapping, MessageErrorClass, MessageErrorOperation,
     ModelKind, ModelName, NodeUnitRef, ParametrizerName, RaisedMessageError, RelayName,
     ResourceName, RouteConstruction, Timestamp,
@@ -33,18 +33,18 @@ use sorted_vec::SortedSet;
 
 use super::{
     BranchBufferDeadline, BranchBufferTimer, BranchBufferTimingResult, BranchRuntime, BranchScope,
-    BranchStateReadError, CompiledDeduplicatorKeyProgram, CompiledProgramWithMaterializedInterest,
-    DeduplicatorKeyspace, DomainClock, DomainExecutionSnapshot, HeldReordererRow, HeldRowsBudget,
-    KeyPartErrors, PendingMaterializedBatch, RelayBoundaryServices, RelayMessage, RelayRecordBatch,
-    ReplicatedWasmProcessorState, ReplicatedWindowProcessorState, RuntimeFlushPolicy,
-    RuntimeInputCollectPolicy, RuntimeInputCollector, SharedRemoteAckTiming,
-    WasmGuestStateResetFence, WasmLiveInstance, WindowAccumulatorPlan, WindowProcessorState,
-    held_row_bytes,
+    CompiledDeduplicatorKeyProgram, CompiledProgramWithMaterializedInterest, CorrelatorBranchState,
+    DeduplicatorKeyspace, DomainClock, DomainExecutionSnapshot, HeldReordererBatch,
+    HeldRowsJournal, HeldRowsSnapshot, KeyPartErrors, PendingMaterializedBatch,
+    RelayBoundaryServices, RelayMessage, RelayRecordBatch, ReplicatedWasmProcessorState,
+    ReplicatedWindowProcessorState, RuntimeFlushPolicy, RuntimeInputCollectPolicy,
+    RuntimeInputCollector, SharedRemoteAckTiming, WasmGuestStateResetFence, WasmLiveInstance,
+    WindowAccumulatorPlan, WindowProcessorState,
     inferencer::{InferenceSession, PreparedInference},
 };
 use crate::{
     registry::{BranchAckBoundary, ParametrizedProcessorNodeSpec},
-    runtime_ack::AckSet,
+    runtime_ack::{AckRootTracker, AckSet},
     runtime_schema::{CompiledSchema, RuntimeRecordBatch, RuntimeRecordMetadata, RuntimeValue},
 };
 
@@ -132,6 +132,95 @@ pub(super) struct WasmAckContext {
     pub(super) input_row: usize,
 }
 
+/// Where a branch's new rows start their acknowledgement roots: the domain's root tracker, which
+/// the branch resolves once, when it is created, and never per row.
+///
+/// A new row carries no share of the rows it was computed from, as a window's result carries none
+/// of the rows the window answered as it took them in. Its root counts on the domain's tracker
+/// while the row is in motion, so a drain waits for it, and nobody waits for its outcome, as
+/// nobody waits for a generator's row.
+#[derive(Debug, Clone)]
+pub(super) struct NewRowRoots {
+    tracker: Arc<AckRootTracker>,
+}
+
+impl NewRowRoots {
+    pub(super) fn new(tracker: Arc<AckRootTracker>) -> Self {
+        Self { tracker }
+    }
+
+    /// The acknowledgement set of one new row.
+    pub(super) fn start(&self) -> AckSet {
+        let (acks, _unobserved) = AckSet::tracked_root(Arc::clone(&self.tracker));
+        acks
+    }
+}
+
+/// Why a WASM branch answered an input its guest still held as not processed: the branch ended,
+/// and with it the guest instance that alone could decide the input.
+#[derive(Debug, Clone, thiserror::Error)]
+#[error(
+    "wasm processor '{}' {branch} ended while its guest still held the input",
+    .processor.as_str()
+)]
+pub(super) struct WasmBranchEnded {
+    processor: ModelName,
+    branch: BranchScope,
+}
+
+/// The inputs a WASM branch's guest holds, by the token the host handed the guest with each:
+/// every input the guest received and has not decided yet.
+///
+/// The guest decides an input by carrying it into an output row, listing it as acknowledged or
+/// refused, or reporting an error for it, and a failed callback or checkpoint or the guest's request
+/// for a new state lifetime decides every input the branch holds. Until then only the branch's guest
+/// instance can decide an input, and that instance ends with the branch: once the branch is
+/// evicted, stopped, handed to another node, rebuilt or replaced, nothing will ever decide an input
+/// still held here. Dropping the held inputs therefore answers each one as not processed, at once
+/// and with the reason, so its source sends it again rather than hearing so only when the last copy
+/// of its acknowledgement happens to go away. A branch that keeps running, paused or refreshed,
+/// keeps them.
+#[derive(Debug)]
+pub(super) struct WasmHeldInputs {
+    inputs: WasmAckMap,
+    ending: WasmBranchEnded,
+}
+
+impl WasmHeldInputs {
+    pub(super) fn new(processor: ModelName, branch: BranchScope) -> Self {
+        Self {
+            inputs: WasmAckMap::default(),
+            ending: WasmBranchEnded { processor, branch },
+        }
+    }
+}
+
+impl std::ops::Deref for WasmHeldInputs {
+    type Target = WasmAckMap;
+
+    fn deref(&self) -> &Self::Target {
+        &self.inputs
+    }
+}
+
+impl std::ops::DerefMut for WasmHeldInputs {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.inputs
+    }
+}
+
+impl Drop for WasmHeldInputs {
+    fn drop(&mut self) {
+        if self.inputs.is_empty() {
+            return;
+        }
+        let reason = self.ending.to_string();
+        for (_, held) in self.inputs.drain() {
+            held.acks.no_ack(reason.clone());
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(super) struct BranchTemplate {
     pub(super) revision: ProcessorPlanRevision,
@@ -140,11 +229,10 @@ pub(super) struct BranchTemplate {
     pub(super) parametrizer: Option<ParametrizerName>,
     pub(super) branch_ttl: Option<Duration>,
     pub(super) branch_max_branches: Option<NonZeroUsize>,
-    pub(super) general_error_policy: GeneralErrorPolicy,
     pub(super) relays: HashMap<RelayName, RelayProcessorRelayTemplate>,
     pub(super) processors: HashMap<ModelName, RelayProcessorTemplate>,
     pub(super) wasm_state_reset: Option<nervix_models::WasmStateReset>,
-    /// The partition transition this unit's branch is in while keys placed under its previous
+    /// The partition transition this unit's parametrizer is in while keys placed under its previous
     /// count may lie outside their partition; absent for an entity without state per key.
     pub(super) partition_transition: Option<super::partition_claims::UnitPartitionTransition>,
 }
@@ -167,7 +255,6 @@ pub(super) struct RelayProcessorTemplate {
     pub(super) processor: ModelName,
     pub(super) input_relays: Vec<RelayName>,
     pub(super) input_collect_policies: HashMap<RelayName, RuntimeInputCollectPolicy>,
-    pub(super) general_error_policy: GeneralErrorPolicy,
     pub(super) from_where: HashMap<RelayName, nervix_models::Expression>,
     pub(super) compiled_from_where: HashMap<RelayName, CompiledProgramWithMaterializedInterest>,
     pub(super) filter_where: Option<nervix_models::Expression>,
@@ -267,7 +354,6 @@ pub(super) struct RelayProcessorNode {
     pub(super) processor: ModelName,
     pub(super) input_relays: Vec<RelayName>,
     pub(super) input_collectors: HashMap<RelayName, RuntimeInputCollector>,
-    pub(super) general_error_policy: GeneralErrorPolicy,
     pub(super) from_where: HashMap<RelayName, nervix_models::Expression>,
     pub(super) compiled_from_where: HashMap<RelayName, CompiledProgramWithMaterializedInterest>,
     pub(super) filter_where: Option<nervix_models::Expression>,
@@ -280,6 +366,9 @@ pub(super) struct RelayProcessorNode {
     /// processor reads its committed alive interval here once work it holds waits. It is the
     /// processor's own handle because its correlator dispatch borrows the whole branch meanwhile.
     pub(super) remote_ack_timing: SharedRemoteAckTiming,
+    /// The node's line for route and collect buffers, resolved when the processor was bound, which
+    /// its input collectors and output routes report what they hold to.
+    pub(super) held_buffers: nervix_execution::HeldLine,
 }
 
 #[derive(Debug)]
@@ -302,6 +391,10 @@ pub(super) enum RelayProcessorOperationNode {
         compiled_aggregates: Vec<CompiledWindowAggregateProgram>,
         state: WindowProcessorState,
         replicated_state: Arc<ReplicatedWindowProcessorState>,
+        result_roots: NewRowRoots,
+        /// When the branch continued from a running copy, the domain time it was published at,
+        /// until the restore that built the branch takes it to report the recovery.
+        continued_from: Option<Timestamp>,
     },
     Reorderer {
         output_routes: RelayProcessorOutputsNode,
@@ -347,9 +440,12 @@ pub(super) enum RelayProcessorOperationNode {
         compiled: Option<WasmCompiledBranchProcessor>,
         instance: Option<Box<WasmLiveInstance>>,
         replicated_state: Arc<ReplicatedWasmProcessorState>,
-        ack_map: WasmAckMap,
+        /// The inputs the guest holds undecided, which the branch's end answers as not processed.
+        ack_map: WasmHeldInputs,
         next_ack_token: u64,
         pending: Vec<RelayRecordBatch>,
+        /// Where the rows the guest builds without carrying any input start their roots.
+        result_roots: NewRowRoots,
         /// Closed once this branch's guest asks for a new state lifetime, and open for as long as
         /// the branch runs in the one it has.
         state_reset: WasmGuestStateResetFence,
@@ -551,9 +647,9 @@ impl CompiledInferencerInputProgram {
 }
 
 impl RelayProcessorOperationNode {
-    /// Rows a reorderer holds until their release time, records a correlator holds until their
-    /// partner arrives, or rows a window retains whose acknowledgements stay pending until further
-    /// input fills it; other operations hold none this way.
+    /// Rows a reorderer holds until their release time, or records a correlator holds until their
+    /// partner arrives; other operations hold none this way. A window's rows are state it
+    /// confirmed as it took them in.
     pub(super) fn held_rows(&self) -> usize {
         match self {
             Self::Reorderer { output_buffers, .. } => {
@@ -567,13 +663,9 @@ impl RelayProcessorOperationNode {
                 }
                 rows
             }
-            Self::Correlator { state, .. } => state
-                .pending_left
-                .len()
-                .checked_add(state.pending_right.len())
-                .assured("records a node holds in memory are fewer than usize::MAX"),
-            Self::WindowProcessor { state, .. } => state.rows_with_pending_acknowledgements(),
+            Self::Correlator { state, .. } => state.waiting_records(),
             Self::Deduplicator { .. }
+            | Self::WindowProcessor { .. }
             | Self::Junction { .. }
             | Self::Inferencer { .. }
             | Self::WasmProcessor { .. } => 0,
@@ -719,6 +811,8 @@ pub(super) struct RelayProcessorOutputNode {
     pub(super) pending: Vec<RelayRecordBatch>,
     pub(super) flush_timer: BranchBufferTimer,
     pub(super) compiled_program: Option<CompiledProgramWithMaterializedInterest>,
+    /// What `pending` carries, in the node's line for route and collect buffers.
+    pub(super) held: super::held_batches::HeldBatches,
 }
 
 impl RelayProcessorOutputNode {
@@ -752,10 +846,13 @@ impl RelayProcessorOutputNode {
 
     pub(super) fn enqueue(
         &mut self,
-        batch: RelayRecordBatch,
+        mut batch: RelayRecordBatch,
         clock: &DomainClock,
         snapshot: &DomainExecutionSnapshot,
     ) -> BranchBufferTimingResult<bool> {
+        // The route's output is new: its buffers count in the node's total from here, and its
+        // bytes in the buffers' line until the route flushes it.
+        self.held.take(&mut batch);
         self.pending.push(batch);
         let Some(policy) = self.flush_policy else {
             return Ok(true);
@@ -783,6 +880,7 @@ impl RelayProcessorOutputNode {
 
     pub(super) fn take_pending(&mut self) -> Vec<RelayRecordBatch> {
         self.flush_timer.clear();
+        self.held.release_all();
         std::mem::take(&mut self.pending)
     }
 }
@@ -817,10 +915,52 @@ pub(super) struct ReordererRowOrder {
     pub(super) arrival_sequence: u64,
 }
 
+/// One set of ordering keys, shared by every output route for the incoming batch and by
+/// immutable pending-row views. The allocation is charged once until its last reader drops it.
+#[derive(Debug)]
+pub(super) struct ReordererOrdering {
+    rows: Vec<ReordererRowOrder>,
+    private_bytes: u64,
+    _held: Option<nervix_execution::HeldBytes>,
+}
+
+impl ReordererOrdering {
+    pub(super) fn new(
+        rows: Vec<ReordererRowOrder>,
+        line: Option<&nervix_execution::HeldLine>,
+    ) -> Self {
+        use super::state_memory::slots;
+        let mut bytes = slots::<ReordererRowOrder>(rows.capacity());
+        for row in &rows {
+            bytes += slots::<ReorderKeyPart>(row.key.capacity());
+            for part in &row.key {
+                bytes += part.private_heap_bytes();
+            }
+        }
+        Self {
+            rows,
+            private_bytes: bytes,
+            _held: line.map(|line| line.hold(bytes)),
+        }
+    }
+
+    pub(super) fn private_bytes(&self) -> u64 {
+        self.private_bytes
+    }
+}
+
+impl std::ops::Deref for ReordererOrdering {
+    type Target = [ReordererRowOrder];
+
+    fn deref(&self) -> &Self::Target {
+        &self.rows
+    }
+}
+
 #[derive(Debug)]
 struct ReordererPendingBatch {
     pub(super) received_at: Timestamp,
-    pub(super) row_order: Arc<Vec<ReordererRowOrder>>,
+    pub(super) row_order: Arc<ReordererOrdering>,
     pub(super) batch: RelayRecordBatch,
 }
 
@@ -869,13 +1009,27 @@ pub(super) struct ReordererOutputBuffer {
     /// The rows of every batch the route holds, kept as batches arrive and leave, so the branch
     /// reports them without walking its batches.
     held_rows: u64,
+    /// What an inspection reads of the batches the route holds, kept in step with `pending`, so
+    /// the branch answers one with a copy taken in constant time at any event boundary.
+    held: HeldRowsJournal<HeldReordererBatch>,
 }
 
 impl ReordererOutputBuffer {
+    pub(super) fn counted(line: &nervix_execution::HeldLine) -> Self {
+        Self {
+            held: HeldRowsJournal::counted(line),
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn private_state_bytes(&self) -> u64 {
+        super::state_memory::slots::<ReordererPendingBatch>(self.pending.capacity())
+    }
+
     pub(super) fn push(
         &mut self,
         batch: RelayRecordBatch,
-        row_order: Arc<Vec<ReordererRowOrder>>,
+        row_order: Arc<ReordererOrdering>,
         received_at: Timestamp,
     ) {
         self.estimated_bytes = self
@@ -888,6 +1042,8 @@ impl ReordererOutputBuffer {
             .held_rows
             .checked_add(batch_rows)
             .assured("rows a node holds in memory are fewer than 2^64");
+        self.held
+            .hold(HeldReordererBatch::of(&batch, &row_order, received_at));
         self.pending.push(ReordererPendingBatch {
             received_at,
             row_order,
@@ -912,43 +1068,10 @@ impl ReordererOutputBuffer {
         self.held_rows
     }
 
-    /// Copies the rows this route holds in arrival order, within `budget`: each row after those the
-    /// budget still skips, with its order key, its arrival time and the route's `release_at`. The
-    /// copies are views over the held batches; no value is rebuilt.
-    pub(super) fn copy_held(
-        &self,
-        output: u32,
-        release_at: Timestamp,
-        budget: &mut HeldRowsBudget,
-        copied: &mut Vec<HeldReordererRow>,
-    ) -> error_stack::Result<(), BranchStateReadError> {
-        for pending in &self.pending {
-            if budget.is_full() {
-                break;
-            }
-            let rows = pending.batch.record_batch().num_rows();
-            let skipped = budget.skip(rows);
-            for index in skipped..rows {
-                let Some(order) = pending.row_order.get(index) else {
-                    return Err(Report::new(BranchStateReadError::OrderKey));
-                };
-                let row = pending
-                    .batch
-                    .runtime_row(index)
-                    .change_context(BranchStateReadError::Row)?;
-                if !budget.admit(held_row_bytes(&row)) {
-                    break;
-                }
-                copied.push(HeldReordererRow {
-                    row,
-                    output,
-                    key: order.key.clone(),
-                    received_at: pending.received_at,
-                    release_at,
-                });
-            }
-        }
-        Ok(())
+    /// The batches this route holds now, as an inspection reads them; later changes of the route
+    /// never reach it.
+    pub(super) fn held_snapshot(&mut self) -> HeldRowsSnapshot<HeldReordererBatch> {
+        self.held.snapshot()
     }
 
     pub(super) fn acks(&self) -> impl Iterator<Item = &AckSet> {
@@ -975,6 +1098,7 @@ impl ReordererOutputBuffer {
         self.pending.clear();
         self.estimated_bytes = 0;
         self.held_rows = 0;
+        self.held.clear();
     }
 
     pub(super) fn take_ordered_batch(
@@ -984,6 +1108,7 @@ impl ReordererOutputBuffer {
         // the drained batches back and their ACKs stay owned by exactly one place.
         self.estimated_bytes = 0;
         self.held_rows = 0;
+        self.held.clear();
         let pending = std::mem::take(&mut self.pending);
 
         // Every buffered batch must carry one ordering key per Arrow row. Walking the buffer in
@@ -1109,6 +1234,15 @@ pub(super) enum ReorderKeyPart {
 impl ReorderKeyPart {
     /// The bytes of the text or byte value this part owns on the heap, and nothing for a part held
     /// inline.
+    pub(super) fn private_heap_bytes(&self) -> u64 {
+        let capacity = match self {
+            Self::Utf8(value) => value.capacity(),
+            Self::Bytes(value) => value.capacity(),
+            _ => 0,
+        };
+        super::state_memory::slots::<u8>(capacity)
+    }
+
     pub(super) fn value_bytes(&self) -> u64 {
         match self {
             Self::Utf8(value) => {
@@ -1127,19 +1261,6 @@ impl ReorderKeyPart {
     }
 }
 
-#[derive(Debug, Default)]
-pub(super) struct CorrelatorBranchState {
-    pub(super) pending_left: Vec<CorrelatorPendingMessage>,
-    pub(super) pending_right: Vec<CorrelatorPendingMessage>,
-}
-
-#[derive(Debug)]
-pub(super) struct CorrelatorPendingMessage {
-    pub(super) received_at: Timestamp,
-    pub(super) message: RelayMessage,
-    pub(super) materialized_state: Arc<HashMap<String, RuntimeValue>>,
-}
-
 #[derive(Debug, Clone, Copy)]
 pub(super) struct WindowBounds {
     pub(super) width_messages: Option<usize>,
@@ -1151,10 +1272,10 @@ pub(super) struct WindowBounds {
 pub(super) struct WindowFlushContext<'a> {
     pub(super) node_kind: ModelKind,
     pub(super) processor: &'a ModelName,
-    pub(super) general_error_policy: &'a GeneralErrorPolicy,
     pub(super) branch: &'a mut BranchRuntime,
     pub(super) output_routes: &'a mut RelayProcessorOutputsNode,
     pub(super) materialized_state: &'a [nervix_models::MaterializedStateDependency],
+    pub(super) result_roots: &'a NewRowRoots,
     pub(super) execution_now: Timestamp,
 }
 
@@ -1162,7 +1283,6 @@ pub(super) struct JunctionFlushContext<'a> {
     pub(super) branch: &'a mut BranchRuntime,
     pub(super) node_kind: ModelKind,
     pub(super) processor: &'a ModelName,
-    pub(super) general_error_policy: &'a GeneralErrorPolicy,
     pub(super) output_routes: &'a mut RelayProcessorOutputsNode,
     /// Resolved when the junction admitted this batch; a junction flushes within the same
     /// execution, so its routes read that snapshot rather than resolving again.
@@ -1174,7 +1294,6 @@ pub(super) struct WasmFlushContext<'a> {
     pub(super) branch: &'a mut BranchRuntime,
     pub(super) node_kind: ModelKind,
     pub(super) processor: &'a ModelName,
-    pub(super) general_error_policy: &'a GeneralErrorPolicy,
     pub(super) input_relays: &'a [RelayName],
     pub(super) output_routes: &'a mut RelayProcessorOutputsNode,
     pub(super) resource: &'a ResourceName,
@@ -1183,6 +1302,7 @@ pub(super) struct WasmFlushContext<'a> {
     pub(super) limits: nervix_models::WasmProcessorLimits,
     pub(super) rejected_state_policy: nervix_models::WasmRejectedStatePolicy,
     pub(super) replicated_state: &'a ReplicatedWasmProcessorState,
+    pub(super) result_roots: &'a NewRowRoots,
     pub(super) execution_now: Timestamp,
 }
 
@@ -1283,8 +1403,6 @@ pub(super) enum PlannedGeneralError {
     OrderingGroupType { data_type: arrow_schema::DataType },
     #[error("ordering group expression referenced missing input row {row}")]
     OrderingGroupRow { row: usize },
-    #[error("failed to prepare the HTTP requests of the batch")]
-    HttpRequests,
     #[error("failed to evaluate the envelopes of the batch")]
     Envelope,
 }
@@ -1320,7 +1438,6 @@ impl PlannedGeneralError {
             | Self::OrderingGroupColumn
             | Self::OrderingGroupType { .. }
             | Self::OrderingGroupRow { .. }
-            | Self::HttpRequests
             | Self::Envelope => MessageErrorClass::INTERNAL,
         }
     }

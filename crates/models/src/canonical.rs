@@ -25,18 +25,18 @@ use meticulous::OptionExt as _;
 use thiserror::Error;
 
 use crate::{
-    AckWindow, AlterDeduplicator, AlterDeduplicatorOperation, AlterEmitter, AlterEmitterOperation,
-    AlterGenerator, AlterGeneratorOperation, AlterIngestor, AlterIngestorOperation, AlterJunction,
-    AlterParametrizer, AlterParametrizerOperation, AlterPlacement, AlterPlacementOperation,
-    AlterProcessorOperation, AlterReingestor, AlterRelay, AlterRelayOperation, AlterReorderer,
-    AlterReordererOperation, AlterSchema, AlterSchemaOperation, AlterWireSchema,
-    AlterWireSchemaOperation, Assignment, AssignmentTarget, AssignmentTargetScope, AvroType,
-    Backup, BackupCapture, BackupResources, BackupScope, BinaryOperator, CborType,
-    ClientConfigEntry, ClientIngestMode, ClientResourceMount, CodecEncodingRule,
-    CodecJaqTransformations, CodecName, CodecWireFormat, CorrelationTimeoutAction,
-    CreateClientAzureBlob, CreateClientClickHouse, CreateClientGcs, CreateClientHttp,
-    CreateClientIcebergRest, CreateClientKafka, CreateClientMongoDb, CreateClientMqtt,
-    CreateClientMySql, CreateClientNats, CreateClientOtel, CreateClientPostgres,
+    AckWindow, AlterClient, AlterClientOperation, AlterDeduplicator, AlterDeduplicatorOperation,
+    AlterEmitter, AlterEmitterOperation, AlterGenerator, AlterGeneratorOperation, AlterIngestor,
+    AlterIngestorOperation, AlterJunction, AlterParametrizer, AlterParametrizerOperation,
+    AlterPlacement, AlterPlacementOperation, AlterProcessorOperation, AlterReingestor, AlterRelay,
+    AlterRelayOperation, AlterReorderer, AlterReordererOperation, AlterSchema,
+    AlterSchemaOperation, AlterWireSchema, AlterWireSchemaOperation, Assignment, AssignmentTarget,
+    AssignmentTargetScope, AvroType, Backup, BackupCapture, BackupResources, BackupScope,
+    BinaryOperator, CborType, ClientConfigEntry, ClientIngestMode, ClientResourceMount,
+    CodecEncodingRule, CodecJaqTransformations, CodecName, CodecWireFormat,
+    CorrelationTimeoutAction, CreateClientAzureBlob, CreateClientClickHouse, CreateClientGcs,
+    CreateClientHttp, CreateClientIcebergRest, CreateClientKafka, CreateClientMongoDb,
+    CreateClientMqtt, CreateClientMySql, CreateClientNats, CreateClientOtel, CreateClientPostgres,
     CreateClientPrometheus, CreateClientPulsar, CreateClientRabbitMq, CreateClientRedis,
     CreateClientS3, CreateClientSentry, CreateClientSqs, CreateClientSyslog,
     CreateClientWebsockets, CreateClientZeroMq, CreateCodec, CreateCorrelator, CreateDeduplicator,
@@ -47,18 +47,18 @@ use crate::{
     DescribeTransaction, DomainPace, DomainStartPoint, EmitterBatchPolicy, EmitterBody,
     EmitterEntity, EmitterEnvelope, EmitterPublishing, EmitterRetryPolicy, EmitterValueMapping,
     EnvelopeClause, ExistingUserPolicy, Expression, FieldScope, Float64Literal, FlushPolicy,
-    GeneralErrorPolicy, InferencerStateBinding, InferencerStateInitial,
-    InferencerTensorDeclaration, InferencerTensorDimension, InferencerTensorMapping,
-    InferencerTensorSchema, IngestTimestampSource, IngestorInput, Inheritance, InputCollectPolicy,
-    InspectionFormat, Invocation, JsonType, Literal, MaterializedStateDependency,
-    MaterializedStatePolicy, MembershipOperator, Model, ModelName, MongoDbConflictAction,
-    MySqlConflictAction, NamePosition, NodeParametrization, ParametrizerEviction, ParametrizerName,
-    ParametrizerPartitions, ParseAsType, PostgresConflictAction, ProcessorInputWhere,
-    ProcessorInputs, ProcessorOutputs, RangeOperator, RelayName, RelayParametrization, Restore,
-    RestoreLifecycle, RestoreMode, RestoreScope, RestoreState, RetryPolicy, RouteConstruction,
-    RouteParametrization, SchemaField, SignalingProtocolName, SignalingStep, SignalingWaitStep,
-    SignalingWireFormat, Statement, SubscriptionLiteral, TransactionInspectionTarget,
-    UnaryOperator, WindowBound, WindowStateLimit, WireSchemaField,
+    InferencerStateBinding, InferencerStateInitial, InferencerTensorDeclaration,
+    InferencerTensorDimension, InferencerTensorMapping, InferencerTensorSchema,
+    IngestTimestampSource, IngestorInput, Inheritance, InputCollectPolicy, InspectionFormat,
+    Invocation, JsonType, Literal, MaterializedStateDependency, MaterializedStatePolicy,
+    MembershipOperator, Model, ModelName, MongoDbConflictAction, MySqlConflictAction, NamePosition,
+    NodeParametrization, ParametrizerName, ParametrizerPartitions, ParseAsType,
+    PostgresConflictAction, ProcessorInputWhere, ProcessorInputs, ProcessorOutputs, RangeOperator,
+    RelayName, RelayParametrization, Restore, RestoreLifecycle, RestoreMode, RestoreScope,
+    RestoreState, RetryPolicy, RouteConstruction, RouteParametrization, SchemaField,
+    SignalingProtocolName, SignalingStep, SignalingWaitStep, SignalingWireFormat, Statement,
+    SubscriptionLiteral, TransactionInspectionTarget, UnaryOperator, WindowBound, WindowStateLimit,
+    WireSchemaField,
 };
 
 /// The Plexus release canonical rendering writes.
@@ -990,13 +990,11 @@ impl Statement {
             Self::AlterIngestor(alter) => alter.to_canonical_plexus(),
             Self::AlterReingestor(alter) => alter.to_canonical_plexus(),
             Self::AlterGenerator(alter) => alter.to_canonical_plexus(),
-            Self::AlterClient(alter) => Ok(clause_statement(
-                format!("ALTER CLIENT {}", alter.client.as_str()),
-                vec![Clause::braced(
-                    "SET CONFIG",
-                    config_entry_items(&alter.config)?,
-                )],
-            )),
+            Self::AlterWindowProcessor(alter) => alter.to_canonical_plexus(),
+            Self::AlterCorrelator(alter) => alter.to_canonical_plexus(),
+            Self::AlterInferencer(alter) => alter.to_canonical_plexus(),
+            Self::AlterWasmProcessor(alter) => alter.to_canonical_plexus(),
+            Self::AlterClient(alter) => alter.to_canonical_plexus(),
             Self::AlterPlacement(alter) => alter.to_canonical_plexus(),
             Self::AlterParametrizer(alter) => alter.to_canonical_plexus(),
             Self::Drop(drop) => Ok(format!(
@@ -1342,10 +1340,12 @@ impl<Version: Display + Clone> Model<Version> {
                 .connector
                 .client()
                 .assured("a configured client has a declaration on its connector");
-            *presented
+            let redacted = presented
                 .client_config_mut()
-                .assured("the cloned configured client has the same variant") =
-                declaration.config.inspection_entries(client.config);
+                .assured("the cloned configured client has the same variant");
+            for (block, entries) in client.config.blocks() {
+                *redacted.block_mut(block) = declaration.config.inspection_entries(entries);
+            }
         }
         presented.to_canonical_plexus()
     }
@@ -1710,10 +1710,25 @@ pub fn alter_avro_wire_schema_to_canonical_plexus(
     alter_wire_schema_to_plexus("AVRO", alter)
 }
 
-/// Pool clauses after a connector-headed client name, before its mount and configuration.
+impl AlterClient {
+    fn to_canonical_plexus(&self) -> error_stack::Result<String, CanonicalPlexusError> {
+        let clauses = match &self.operation {
+            AlterClientOperation::SetConfig(config) => client_config_clauses(config, true)?,
+            AlterClientOperation::SetMaxRequests(maximum) => {
+                vec![Clause::line(format!("SET MAX REQUESTS {maximum}"))]
+            }
+        };
+        Ok(clause_statement(
+            format!("ALTER CLIENT {}", self.client.as_str()),
+            clauses,
+        ))
+    }
+}
+
+/// Capacity clauses after a connector-headed client name, before its mount and configuration.
 ///
 /// A pool-capable client always declares both bounds in the order its grammar accepts.
-macro_rules! client_pool_clauses {
+macro_rules! client_capacity_clauses {
     ($client:expr, unpooled) => {
         Vec::new()
     };
@@ -1723,6 +1738,12 @@ macro_rules! client_pool_clauses {
             $client.pool.minimum(),
             $client.pool.maximum(),
         ))]
+    };
+    ($client:expr, request_limit) => {
+        match $client.max_requests {
+            Some(maximum) => vec![Clause::line(format!("MAX REQUESTS {maximum}"))],
+            None => Vec::new(),
+        }
     };
 }
 
@@ -1734,7 +1755,7 @@ macro_rules! impl_standard_client_canonical {
                     Ok(entity_labels::append_labels(self.configuration_to_canonical_plexus()?, &self.labels))
                 }
                 fn configuration_to_canonical_plexus(&self) -> error_stack::Result<String, CanonicalPlexusError> {
-                    let mut clauses = client_pool_clauses!(self, $pooling);
+                    let mut clauses = client_capacity_clauses!(self, $pooling);
                     if let Some(mount) = self.mount.as_ref() {
                         clauses.push(Clause::line(format!(
                             "MOUNT {} VERSION {}",
@@ -1742,7 +1763,7 @@ macro_rules! impl_standard_client_canonical {
                             mount.version,
                         )));
                     }
-                    clauses.push(Clause::braced("CONFIG", config_entry_items(&self.config)?));
+                    clauses.extend(client_config_clauses(&self.config, false)?);
 
                     Ok(clause_statement(
                         format!("CREATE {} CLIENT {}", Self::CONNECTOR.keyword(), self.name.as_str()),
@@ -1757,7 +1778,7 @@ macro_rules! impl_standard_client_canonical {
 impl_standard_client_canonical! {
     CreateClientKafka => unpooled;
     CreateClientPulsar => unpooled;
-    CreateClientHttp => unpooled;
+    CreateClientHttp => request_limit;
     CreateClientSentry => unpooled;
     CreateClientOtel => unpooled;
     CreateClientPrometheus => unpooled;
@@ -1770,7 +1791,7 @@ impl_standard_client_canonical! {
     CreateClientAzureBlob => unpooled;
     CreateClientIcebergRest => unpooled;
     CreateClientSyslog => unpooled;
-    CreateClientClickHouse => unpooled;
+    CreateClientClickHouse => request_limit;
     CreateClientRedis => pooled;
     CreateClientPostgres => pooled;
     CreateClientMySql => pooled;
@@ -1788,15 +1809,23 @@ impl<Version: Display> CreateClientS3<Version> {
     pub(crate) fn configuration_to_canonical_plexus(
         &self,
     ) -> error_stack::Result<String, CanonicalPlexusError> {
-        let config = config_entry_items(&self.config)?.join(", ");
+        let config = config_entry_items(&self.config.global)?.join(", ");
 
-        Ok(format!(
-            "CREATE {} CLIENT {}{} CONFIG {{{}}};",
+        let mut statement = format!(
+            "CREATE {} CLIENT {}{} CONFIG {{{}}}",
             Self::CONNECTOR.keyword(),
             self.name.as_str(),
             client_mount_clause(self.mount.as_ref()),
             config
-        ))
+        );
+        for (block, entries) in self.config.blocks() {
+            if block != crate::ClientConfigBlock::Global {
+                let items = config_entry_items(entries)?.join(", ");
+                statement.push_str(&format!(" {block} {{{items}}}"));
+            }
+        }
+        statement.push(';');
+        Ok(statement)
     }
 }
 
@@ -1825,7 +1854,7 @@ impl<Version: Display> CreateClientWebsockets<Version> {
                 mount.version,
             )));
         }
-        clauses.push(Clause::braced("CONFIG", config_entry_items(&self.config)?));
+        clauses.extend(client_config_clauses(&self.config, false)?);
         Ok(clause_statement(
             format!(
                 "CREATE {} CLIENT {}",
@@ -2106,6 +2135,25 @@ fn config_entry_items(
         .collect()
 }
 
+fn client_config_clauses(
+    config: &crate::ClientConfig,
+    patch: bool,
+) -> error_stack::Result<Vec<Clause>, CanonicalPlexusError> {
+    let mut clauses = Vec::new();
+    for (block, entries) in config.blocks() {
+        if patch && entries.is_empty() {
+            continue;
+        }
+        let head = if patch && clauses.is_empty() {
+            format!("SET {block}")
+        } else {
+            block.keyword().to_string()
+        };
+        clauses.push(Clause::braced(head, config_entry_items(entries)?));
+    }
+    Ok(clauses)
+}
+
 /// Renders the JAQ programs a codec runs; `codec` names the codec a refusal reports.
 fn codec_jaq_transformations_to_plexus(
     codec: &CodecName,
@@ -2160,14 +2208,7 @@ impl CreateParametrizer {
         if self.partitions != ParametrizerPartitions::ONE {
             rendered.push_str(&format!(" PARTITIONS {}", self.partitions));
         }
-        if let Some(eviction) = &self.eviction {
-            match eviction {
-                ParametrizerEviction::Lru { max_branches } => {
-                    rendered.push_str(&format!(" MAX BRANCHES {max_branches} EVICT LRU"));
-                }
-            }
-        }
-        rendered.push(';');
+        rendered.push_str(&format!(" MAX BRANCHES {} EVICT LRU;", self.max_branches));
         Ok(rendered)
     }
 }
@@ -2203,10 +2244,8 @@ impl CreateIngestor {
             clauses.push(Clause::line(timestamp.trim_start().to_string()));
         }
         clauses.extend(filter_where_clause(&self.filter_where)?);
+        clauses.extend(self.error_arms.clauses()?);
         clauses.extend(processor_outputs_clauses(&self.output_routes)?);
-        clauses.push(Clause::line(general_error_policy_to_plexus(
-            &self.general_error_policy,
-        )));
 
         Ok(clause_statement(
             format!(
@@ -2328,21 +2367,6 @@ fn collect_policy_to_plexus(policy: &InputCollectPolicy) -> String {
     format!("COLLECT FOR {}{max_batch_size}", policy.collect_for)
 }
 
-impl GeneralErrorPolicy {
-    /// The general failure clause shared by canonical Plexus and inspection.
-    pub fn to_canonical_plexus(&self) -> &'static str {
-        general_error_policy_to_plexus(self)
-    }
-
-    /// The word that names this policy after `GENERAL ERROR`.
-    fn keyword(&self) -> &'static str {
-        match self {
-            Self::Ignore => "IGNORE",
-            Self::Log => "LOG",
-        }
-    }
-}
-
 /// The comma-separated assignments of a `SET` that constructs a record, in their written order.
 fn assignments_to_plexus(
     assignments: &[Assignment],
@@ -2368,13 +2392,6 @@ fn materialized_state_policy_to_plexus(
             "DEFAULT {{ {} }}",
             assignments_to_plexus(assignments)?
         )),
-    }
-}
-
-fn general_error_policy_to_plexus(policy: &GeneralErrorPolicy) -> &'static str {
-    match policy {
-        GeneralErrorPolicy::Ignore => "ON GENERAL ERROR IGNORE",
-        GeneralErrorPolicy::Log => "ON GENERAL ERROR LOG",
     }
 }
 
@@ -2405,6 +2422,7 @@ impl CreateJunction {
         clauses.extend(processor_tail_clauses(
             &self.parametrized_by,
             &self.materialized_state,
+            &self.error_arms,
             &self.output_routes,
         )?);
 
@@ -2440,6 +2458,7 @@ impl CreateDeduplicator {
         clauses.extend(processor_tail_clauses(
             &self.parametrized_by,
             &self.materialized_state,
+            &self.error_arms,
             &self.output_routes,
         )?);
 
@@ -2480,6 +2499,7 @@ impl CreateCorrelator {
         clauses.extend(processor_tail_clauses(
             &self.parametrized_by,
             &self.materialized_state,
+            &self.error_arms,
             &self.output_routes,
         )?);
 
@@ -2522,6 +2542,7 @@ impl CreateReorderer {
         clauses.extend(processor_tail_clauses(
             &self.parametrized_by,
             &self.materialized_state,
+            &self.error_arms,
             &self.output_routes,
         )?);
 
@@ -2559,6 +2580,7 @@ impl CreateWindowProcessor {
         clauses.extend(processor_tail_clauses(
             &self.parametrized_by,
             &self.materialized_state,
+            &self.error_arms,
             &self.output_routes,
         )?);
 
@@ -2604,9 +2626,6 @@ impl CreateEmitter {
         }
         clauses.push(Clause::line(self.flush_policy.to_canonical_plexus()));
         clauses.extend(self.error_arms.clauses()?);
-        clauses.push(Clause::line(general_error_policy_to_plexus(
-            &self.general_error_policy,
-        )));
         Ok(clause_statement(
             format!(
                 "CREATE {} EMITTER {}",
@@ -2648,6 +2667,7 @@ impl CreateReingestor {
         let mut clauses = processor_input_clauses(&self.from, self.mode)?;
         clauses.extend(filter_where_clause(&self.filter_where)?);
         clauses.extend(materialized_state_clauses(&self.materialized_state)?);
+        clauses.extend(self.error_arms.clauses()?);
         clauses.extend(processor_outputs_clauses(&self.output_routes)?);
 
         Ok(clause_statement(
@@ -2694,6 +2714,7 @@ impl<Version: Display> CreateInferencer<Version> {
         clauses.extend(processor_tail_clauses(
             &self.parametrized_by,
             &self.materialized_state,
+            &self.error_arms,
             &self.output_routes,
         )?);
 
@@ -2735,15 +2756,13 @@ impl<Version: Display> CreateWasmProcessor<Version> {
         clauses.extend(processor_tail_clauses(
             &self.parametrized_by,
             &self.materialized_state,
+            &self.error_arms,
             &self.output_routes,
         )?);
         clauses.push(Clause::line(format!(
             "ON REJECTED STATE {}",
             self.rejected_state_policy.as_ref()
         )));
-        clauses.push(Clause::line(
-            general_error_policy_to_plexus(&self.global_error_policy).replace("GENERAL", "GLOBAL"),
-        ));
 
         Ok(clause_statement(
             format!("CREATE WASM PROCESSOR {}", self.name.as_str()),
@@ -2895,16 +2914,19 @@ fn materialized_state_clauses(
         .collect()
 }
 
-/// The clauses every processor writes after its own: branch, state, then routes.
+/// The clauses every processor writes after its own: branch, state, the node's own error arms,
+/// then routes.
 fn processor_tail_clauses(
     parametrized_by: &NodeParametrization,
     materialized_state: &[MaterializedStateDependency],
+    error_arms: &crate::ErrorArms,
     outputs: &ProcessorOutputs,
 ) -> error_stack::Result<Vec<Clause>, CanonicalPlexusError> {
     let mut clauses = vec![Clause::line(node_parametrization_to_plexus(
         parametrized_by,
     ))];
     clauses.extend(materialized_state_clauses(materialized_state)?);
+    clauses.extend(error_arms.clauses()?);
     clauses.extend(processor_outputs_clauses(outputs)?);
     Ok(clauses)
 }
@@ -2922,8 +2944,10 @@ fn processor_output_clause(
 ) -> error_stack::Result<Clause, CanonicalPlexusError> {
     let mut nested = route_construction_clauses(&output.construction)?;
 
-    if let Some(branch) = &output.parametrization {
-        nested.push(Clause::line(route_parametrization_to_plexus(branch)?));
+    if let Some(parametrization) = &output.parametrization {
+        nested.push(Clause::line(route_parametrization_to_plexus(
+            parametrization,
+        )?));
     }
     if let Some(policy) = &output.flush_policy {
         nested.push(Clause::line(policy.to_canonical_plexus()));
@@ -2949,15 +2973,15 @@ fn processor_output_to_plexus(
     } else {
         format!(" {construction}")
     };
-    let branch = match &output.parametrization {
-        Some(branch) => format!(" {}", route_parametrization_to_plexus(branch)?),
+    let parametrization = match &output.parametrization {
+        Some(parametrization) => format!(" {}", route_parametrization_to_plexus(parametrization)?),
         None => String::new(),
     };
     Ok(format!(
         "TO {}{}{}{}{}",
         output.relay.as_str(),
         construction,
-        branch,
+        parametrization,
         flush,
         output.error_arms.inline_suffix()?
     ))
@@ -3115,6 +3139,76 @@ fn alter_processor_operation_to_plexus(
             relay.as_str(),
             alteration.to_canonical_plexus()?
         )),
+        AlterProcessorOperation::AlterErrorArms { alteration } => alteration.to_canonical_plexus(),
+    }
+}
+
+/// One operation of an `ALTER` that changes only a processor's error arms.
+fn alter_error_arms_operation_to_plexus(
+    operation: &crate::AlterErrorArmsOperation,
+) -> error_stack::Result<String, CanonicalPlexusError> {
+    match operation {
+        crate::AlterErrorArmsOperation::AlterErrorArms { alteration } => {
+            alteration.to_canonical_plexus()
+        }
+        crate::AlterErrorArmsOperation::AlterRouteErrorArms { relay, alteration } => Ok(format!(
+            "ALTER ROUTE TO {} {}",
+            relay.as_str(),
+            alteration.to_canonical_plexus()?
+        )),
+    }
+}
+
+/// `<head> <operation>, …;` for an `ALTER` that changes only a processor's error arms.
+fn alter_error_arms_to_plexus(
+    head: &str,
+    name: &str,
+    operations: &[crate::AlterErrorArmsOperation],
+) -> error_stack::Result<String, CanonicalPlexusError> {
+    let mut texts = Vec::with_capacity(operations.len());
+    for operation in operations {
+        texts.push(alter_error_arms_operation_to_plexus(operation)?);
+    }
+    Ok(format!("{head} {name} {};", texts.join(", ")))
+}
+
+impl crate::AlterWindowProcessor {
+    pub fn to_canonical_plexus(&self) -> error_stack::Result<String, CanonicalPlexusError> {
+        alter_error_arms_to_plexus(
+            "ALTER WINDOW PROCESSOR",
+            self.window_processor.as_str(),
+            &self.operations,
+        )
+    }
+}
+
+impl crate::AlterCorrelator {
+    pub fn to_canonical_plexus(&self) -> error_stack::Result<String, CanonicalPlexusError> {
+        alter_error_arms_to_plexus(
+            "ALTER CORRELATOR",
+            self.correlator.as_str(),
+            &self.operations,
+        )
+    }
+}
+
+impl crate::AlterInferencer {
+    pub fn to_canonical_plexus(&self) -> error_stack::Result<String, CanonicalPlexusError> {
+        alter_error_arms_to_plexus(
+            "ALTER INFERENCER",
+            self.inferencer.as_str(),
+            &self.operations,
+        )
+    }
+}
+
+impl crate::AlterWasmProcessor {
+    pub fn to_canonical_plexus(&self) -> error_stack::Result<String, CanonicalPlexusError> {
+        alter_error_arms_to_plexus(
+            "ALTER WASM PROCESSOR",
+            self.wasm_processor.as_str(),
+            &self.operations,
+        )
     }
 }
 
@@ -3173,15 +3267,15 @@ fn alter_emitter_operation_to_plexus(
         AlterEmitterOperation::SetInstances { instances } => {
             Ok(format!("SET INSTANCES {instances}"))
         }
+        AlterEmitterOperation::SetLostInFlight { action } => {
+            Ok(format!("SET {}", lost_in_flight_to_plexus(*action)))
+        }
         AlterEmitterOperation::SetBatch { policy } => {
             Ok(format!("SET {}", emitter_batch_policy_to_plexus(policy)))
         }
         AlterEmitterOperation::DropBatch => Ok("DROP BATCH".to_string()),
         AlterEmitterOperation::SetFlush { flush_policy } => {
             Ok(format!("SET {}", flush_policy.to_canonical_plexus()))
-        }
-        AlterEmitterOperation::SetGeneralError { policy } => {
-            Ok(format!("SET GENERAL ERROR {}", policy.keyword()))
         }
         AlterEmitterOperation::AlterEnvelope { alteration } => alteration.to_canonical_plexus(),
     }
@@ -3284,9 +3378,7 @@ pub(crate) fn alter_ingestor_operation_to_plexus<
             relay.as_str(),
             alteration.to_canonical_plexus()?
         )),
-        AlterIngestorOperation::SetGeneralError { policy } => {
-            Ok(format!("SET GENERAL ERROR {}", policy.keyword()))
-        }
+        AlterIngestorOperation::AlterErrorArms { alteration } => alteration.to_canonical_plexus(),
     }
 }
 
@@ -3505,13 +3597,23 @@ fn retry_policy_to_plexus(policy: &RetryPolicy) -> String {
 }
 
 /// An emitter's policy after its `RETRY POLICY` keywords: the shared pacing, then `GIVE UP AFTER`
-/// when the emitter stops retrying a unit at all.
+/// when the emitter stops retrying a unit at all, then `ON LOST IN FLIGHT` where the emitter says
+/// what happens to the messages of a transfer that broke partway.
 fn emitter_retry_policy_to_plexus(policy: &EmitterRetryPolicy) -> String {
     let pacing = retry_policy_to_plexus(&policy.pacing);
-    match &policy.give_up_after {
+    let limited = match &policy.give_up_after {
         Some(give_up_after) => format!("{pacing} GIVE UP AFTER {give_up_after}"),
         None => pacing,
+    };
+    match policy.lost_in_flight {
+        Some(action) => format!("{limited} {}", lost_in_flight_to_plexus(action)),
+        None => limited,
     }
+}
+
+/// `ON LOST IN FLIGHT <action>`, as a policy and its alteration write it.
+fn lost_in_flight_to_plexus(action: crate::LostInFlightAction) -> String {
+    format!("ON LOST IN FLIGHT {}", action.keywords())
 }
 
 fn ack_window_to_plexus(window: &AckWindow) -> String {
@@ -3973,25 +4075,24 @@ mod tests {
         CreateEndpoint, CreateIngestor, CreateJunction, CreatePlacement, CreateReingestor,
         CreateRelay, CreateSchema, CreateSignalingProtocol, CreateUdf, CreateVhost,
         CreateWindowProcessor, CreateWireSchema, EmitterBody, EmitterEntity, EndpointIngestMode,
-        EndpointKind, ErrorArms, Expression, FieldScope, FlushPolicy, GeneralErrorPolicy,
-        HttpConfigEntry, HttpEndpointIngestor, HttpRequestIngestMode, HttpRequestIngestor,
-        IngestorEntity, JsonType, KafkaConfigEntry, KafkaEmitter, KafkaIngestMode, KafkaOffsetMode,
-        KafkaTopicEmitter, KafkaTopicIngestor, Literal, Model, MongoDbCollectionEmitter,
-        MongoDbConflictAction, MongoDbEmitter, MongoDbValueMapping, MqttEmitter, MqttIngestMode,
-        MqttQos, MqttSession, MqttTopicEmitter, MqttTopicIngestor, MySqlConflictAction,
-        MySqlEmitter, MySqlTableEmitter, MySqlValueMapping, NatsEmitter, NatsIngestMode,
-        NatsSubjectEmitter, NatsSubjectIngestor, NodeParametrization, ParseAsType, PlacementPolicy,
-        PostgresConflictAction, PostgresEmitter, PostgresTableEmitter, PostgresValueMapping,
-        ProcessorInputs, ProcessorOutput, ProcessorOutputs, PrometheusConfigEntry,
-        PrometheusIngestMode, PrometheusQueryIngestor, PulsarEmitter, PulsarIngestMode,
-        PulsarSubscription, PulsarSubscriptionOwnership, PulsarSubscriptionType,
-        PulsarTopicEmitter, PulsarTopicIngestor, RabbitMqEmitter, RabbitMqExchangeEmitter,
-        RabbitMqIngestMode, RabbitMqQueueEmitter, RabbitMqQueueIngestor, RedisEmitter,
-        RedisPubSubEmitter, RedisPubSubIngestMode, RedisPubSubIngestor, RelayParametrization,
-        RetryPolicy, RouteConstruction, RouteParametrization, SchemaField, SentryConfigEntry,
-        SentryEmitter, SentryEventEmitter, SignalingProtobufConfig, SignalingStep,
-        SignalingWaitStep, SignalingWireFormat, SqsEmitter, SqsIngestMode, SqsQueueEmitter,
-        SqsQueueIngestor, SyslogCollectorEmitter, SyslogEmitter, SyslogIngestMode,
+        EndpointKind, ErrorArms, Expression, FieldScope, FlushPolicy, HttpConfigEntry,
+        HttpEndpointIngestor, HttpRequestIngestMode, HttpRequestIngestor, IngestorEntity, JsonType,
+        KafkaConfigEntry, KafkaEmitter, KafkaIngestMode, KafkaOffsetMode, KafkaTopicEmitter,
+        KafkaTopicIngestor, Literal, Model, MongoDbCollectionEmitter, MongoDbConflictAction,
+        MongoDbEmitter, MongoDbValueMapping, MqttEmitter, MqttIngestMode, MqttQos, MqttSession,
+        MqttTopicEmitter, MqttTopicIngestor, MySqlConflictAction, MySqlEmitter, MySqlTableEmitter,
+        MySqlValueMapping, NatsEmitter, NatsIngestMode, NatsSubjectEmitter, NatsSubjectIngestor,
+        NodeParametrization, ParseAsType, PlacementPolicy, PostgresConflictAction, PostgresEmitter,
+        PostgresTableEmitter, PostgresValueMapping, ProcessorInputs, ProcessorOutput,
+        ProcessorOutputs, PrometheusConfigEntry, PrometheusIngestMode, PrometheusQueryIngestor,
+        PulsarEmitter, PulsarIngestMode, PulsarSubscription, PulsarSubscriptionOwnership,
+        PulsarSubscriptionType, PulsarTopicEmitter, PulsarTopicIngestor, RabbitMqEmitter,
+        RabbitMqExchangeEmitter, RabbitMqIngestMode, RabbitMqQueueEmitter, RabbitMqQueueIngestor,
+        RedisEmitter, RedisPubSubEmitter, RedisPubSubIngestMode, RedisPubSubIngestor,
+        RelayParametrization, RetryPolicy, RouteConstruction, RouteParametrization, SchemaField,
+        SentryConfigEntry, SentryEmitter, SentryEventEmitter, SignalingProtobufConfig,
+        SignalingStep, SignalingWaitStep, SignalingWireFormat, SqsEmitter, SqsIngestMode,
+        SqsQueueEmitter, SqsQueueIngestor, SyslogCollectorEmitter, SyslogEmitter, SyslogIngestMode,
         SyslogListenerIngestor, UdfArgument, UdfLanguage, UdfReturn, WebsocketsConnectionIngestor,
         WebsocketsEndpointIngestor, WebsocketsIngestMode, WindowBound, WindowStateLimit,
         WireSchemaField, ZeroMqEmitter, ZeroMqIngestMode, ZeroMqPullIngestor, ZeroMqPushEmitter,
@@ -4226,7 +4327,8 @@ mod tests {
             config: vec![
                 config_entry("bootstrap.servers", "host1:9092"),
                 config_entry("enable.auto.commit", "true"),
-            ],
+            ]
+            .into(),
         };
 
         let plexus = model.to_canonical_plexus().expect("must render");
@@ -4246,7 +4348,8 @@ mod tests {
             config: vec![KafkaConfigEntry {
                 key: "quoted".to_string(),
                 value: "both ' and \"".to_string(),
-            }],
+            }]
+            .into(),
         };
 
         assert_eq!(
@@ -4352,6 +4455,7 @@ mod tests {
                     labels: Default::default(),
                     name: named("http_main"),
                     mount: None,
+                    max_requests: None,
                     config: vec![
                         HttpConfigEntry {
                             key: "endpoint".to_string(),
@@ -4361,7 +4465,7 @@ mod tests {
                             key: "timeout_ms".to_string(),
                             value: "5000".to_string(),
                         },
-                    ],
+                    ].into(),
                 }
                 .to_canonical_plexus()
                 .expect("must render"),
@@ -4375,7 +4479,7 @@ mod tests {
                     config: vec![SentryConfigEntry {
                         key: "dsn".to_string(),
                         value: "https://key@sentry.example/42".to_string(),
-                    }],
+                    }].into(),
                 }
                 .to_canonical_plexus()
                 .expect("must render"),
@@ -4386,7 +4490,7 @@ mod tests {
                     labels: Default::default(),
                     name: named("mqtt_main"),
                     mount: None,
-                    config: vec![config_entry("host", "mqtt.internal")],
+                    config: vec![config_entry("host", "mqtt.internal")].into(),
                 }
                 .to_canonical_plexus()
                 .expect("must render"),
@@ -4397,7 +4501,7 @@ mod tests {
                     labels: Default::default(),
                     name: named("nats_main"),
                     mount: None,
-                    config: vec![config_entry("servers", "nats://localhost:4222")],
+                    config: vec![config_entry("servers", "nats://localhost:4222")].into(),
                 }
                 .to_canonical_plexus()
                 .expect("must render"),
@@ -4411,7 +4515,7 @@ mod tests {
                     config: vec![PrometheusConfigEntry {
                         key: "url".to_string(),
                         value: "http://prometheus:9090".to_string(),
-                    }],
+                    }].into(),
                 }
                 .to_canonical_plexus()
                 .expect("must render"),
@@ -4422,7 +4526,7 @@ mod tests {
                     labels: Default::default(),
                     name: named("rmq_main"),
                     mount: None,
-                    config: vec![config_entry("uri", "amqp://guest:guest@localhost:5672")],
+                    config: vec![config_entry("uri", "amqp://guest:guest@localhost:5672")].into(),
                 }
                 .to_canonical_plexus()
                 .expect("must render"),
@@ -4434,7 +4538,7 @@ mod tests {
                     name: named("redis_main"),
                     pool: pool_bounds(1, 4),
                     mount: None,
-                    config: vec![config_entry("url", "redis://localhost:6379")],
+                    config: vec![config_entry("url", "redis://localhost:6379")].into(),
                 }
                 .to_canonical_plexus()
                 .expect("must render"),
@@ -4455,7 +4559,7 @@ mod tests {
                             "postgresql://db.example.com/nervix?sslmode=verify-full",
                         ),
                         config_entry("tls_ca_file", "{{ dev_tls }}/ca.pem"),
-                    ],
+                    ].into(),
                 }
                 .to_canonical_plexus()
                 .expect("must render"),
@@ -4466,7 +4570,7 @@ mod tests {
                     labels: Default::default(),
                     name: named("zmq_main"),
                     mount: None,
-                    config: vec![config_entry("bind", "tcp://*:5555")],
+                    config: vec![config_entry("bind", "tcp://*:5555")].into(),
                 }
                 .to_canonical_plexus()
                 .expect("must render"),
@@ -4484,7 +4588,7 @@ mod tests {
                         config_entry("protocol", "tls"),
                         config_entry("addr", "logs.example.com:6514"),
                         config_entry("tls_ca_file", "{{ syslog_tls }}/ca.pem"),
-                    ],
+                    ].into(),
                 }
                 .to_canonical_plexus()
                 .expect("must render"),
@@ -4495,7 +4599,7 @@ mod tests {
                     labels: Default::default(),
                     name: named("sqs_main"),
                     mount: None,
-                    config: vec![config_entry("region", "us-east-1")],
+                    config: vec![config_entry("region", "us-east-1")].into(),
                 }
                 .to_canonical_plexus()
                 .expect("must render"),
@@ -4507,7 +4611,7 @@ mod tests {
                     name: named("ws_main"),
                     mount: None,
                     signaling_protocol: None,
-                    config: vec![config_entry("url", "wss://example.com/socket")],
+                    config: vec![config_entry("url", "wss://example.com/socket")].into(),
                 }
                 .to_canonical_plexus()
                 .expect("must render"),
@@ -4519,7 +4623,7 @@ mod tests {
                     name: named("ws_main"),
                     mount: None,
                     signaling_protocol: Some(named("binance_ws")),
-                    config: vec![config_entry("url", "wss://example.com/socket")],
+                    config: vec![config_entry("url", "wss://example.com/socket")].into(),
                 }
                 .to_canonical_plexus()
                 .expect("must render"),
@@ -4851,6 +4955,7 @@ mod tests {
             mode: AckMode::Attached,
             filter_where: None,
             materialized_state: Vec::new(),
+            error_arms: crate::ErrorArms::NONE,
         };
         assert_eq!(
             junction.to_canonical_plexus().expect("must render"),
@@ -4870,6 +4975,7 @@ mod tests {
             mode: AckMode::Detached,
             filter_where: None,
             materialized_state: Vec::new(),
+            error_arms: crate::ErrorArms::NONE,
         };
         assert_eq!(
             deduplicator.to_canonical_plexus().expect("must render"),
@@ -4909,6 +5015,7 @@ mod tests {
             mode: AckMode::Attached,
             filter_where: None,
             materialized_state: Vec::new(),
+            error_arms: crate::ErrorArms::NONE,
         };
         assert_eq!(
             correlator.to_canonical_plexus().expect("must render"),
@@ -4956,6 +5063,7 @@ mod tests {
             mode: AckMode::Attached,
             filter_where: None,
             materialized_state: Vec::new(),
+            error_arms: crate::ErrorArms::NONE,
         };
         assert_eq!(
             window_processor.to_canonical_plexus().expect("must render"),
@@ -4974,6 +5082,7 @@ mod tests {
             mode: AckMode::Attached,
             filter_where: None,
             materialized_state: Vec::new(),
+            error_arms: crate::ErrorArms::NONE,
         };
         assert_eq!(
             reingestor.to_canonical_plexus().expect("must render"),
@@ -5007,6 +5116,7 @@ mod tests {
             mode: AckMode::Detached,
             filter_where: Some(bare_field("active")),
             materialized_state: Vec::new(),
+            error_arms: crate::ErrorArms::NONE,
         };
         assert_eq!(
             route_reingestor.to_canonical_plexus().expect("must render"),
@@ -5030,6 +5140,7 @@ mod tests {
                                 max_backoff: "30s".to_string(),
                             },
                             give_up_after: None,
+                            lost_in_flight: None,
                         },
                     },
                     client: named("kafka_main"),
@@ -5046,6 +5157,7 @@ mod tests {
                                 max_backoff: "30s".to_string(),
                             },
                             give_up_after: None,
+                            lost_in_flight: None,
                         },
                     },
                     client: named("pulsar_main"),
@@ -5062,6 +5174,7 @@ mod tests {
                                 max_backoff: "30s".to_string(),
                             },
                             give_up_after: None,
+                            lost_in_flight: Some(crate::LostInFlightAction::Resend),
                         },
                     },
                     client: named("rmq_main"),
@@ -5078,6 +5191,7 @@ mod tests {
                                 max_backoff: "30s".to_string(),
                             },
                             give_up_after: None,
+                            lost_in_flight: Some(crate::LostInFlightAction::Resend),
                         },
                     },
                     client: named("rmq_main"),
@@ -5095,6 +5209,7 @@ mod tests {
                                 max_backoff: "30s".to_string(),
                             },
                             give_up_after: None,
+                            lost_in_flight: None,
                         },
                     },
                     client: named("redis_main"),
@@ -5111,6 +5226,7 @@ mod tests {
                                 max_backoff: "30s".to_string(),
                             },
                             give_up_after: None,
+                            lost_in_flight: None,
                         },
                     },
                     client: named("mqtt_main"),
@@ -5128,6 +5244,7 @@ mod tests {
                                 max_backoff: "30s".to_string(),
                             },
                             give_up_after: None,
+                            lost_in_flight: Some(crate::LostInFlightAction::Resend),
                         },
                     },
                     client: named("nats_main"),
@@ -5144,6 +5261,7 @@ mod tests {
                                 max_backoff: "30s".to_string(),
                             },
                             give_up_after: None,
+                            lost_in_flight: None,
                         },
                     },
                     client: named("zmq_main"),
@@ -5159,6 +5277,7 @@ mod tests {
                                 max_backoff: "30s".to_string(),
                             },
                             give_up_after: None,
+                            lost_in_flight: None,
                         },
                     },
                     client: named("sqs_main"),
@@ -5177,6 +5296,7 @@ mod tests {
                                 max_backoff: "30s".to_string(),
                             },
                             give_up_after: None,
+                            lost_in_flight: None,
                         },
                     },
                     client: named("sentry_main"),
@@ -5193,6 +5313,7 @@ mod tests {
                                 max_backoff: "30s".to_string(),
                             },
                             give_up_after: None,
+                            lost_in_flight: None,
                         },
                     },
                     client: named("syslog_main"),
@@ -5222,7 +5343,6 @@ mod tests {
                 },
                 mode: AckMode::Attached,
                 error_arms: ErrorArms::NONE,
-                general_error_policy: GeneralErrorPolicy::Log,
 
                 construction: RouteConstruction::default(),
                 materialized_state: Vec::new(),
@@ -5233,7 +5353,7 @@ mod tests {
                     "CREATE {rendered_kind} EMITTER emit_orders\n  FROM orders_stream COLLECT FOR \
                      50ms MAX BATCH SIZE 4MiB\n  ATTACHED\n  TO {rendered_emitter}\n    MODE \
                      {rendered_mode}\n    ENCODE USING orders_codec\n  FLUSH EACH 100ms MAX BATCH \
-                     SIZE 1MiB\n  ON GENERAL ERROR LOG;"
+                     SIZE 1MiB;"
                 )
             );
 
@@ -5248,7 +5368,7 @@ mod tests {
                     "CREATE {rendered_kind} EMITTER emit_orders\n  FROM orders_stream COLLECT FOR \
                      50ms MAX BATCH SIZE 4MiB\n  ATTACHED\n  TO {rendered_emitter}\n    MODE \
                      {rendered_mode}\n    ENCODE USING orders_codec\n  BATCH MAX MESSAGES 500 MAX \
-                     SIZE 1MiB\n  FLUSH EACH 100ms MAX BATCH SIZE 1MiB\n  ON GENERAL ERROR LOG;"
+                     SIZE 1MiB\n  FLUSH EACH 100ms MAX BATCH SIZE 1MiB;"
                 )
             );
         }
@@ -5281,6 +5401,7 @@ mod tests {
                             max_backoff: "30s".to_string(),
                         },
                         give_up_after: None,
+                        lost_in_flight: None,
                     },
                 },
                 client: named("sqs_main"),
@@ -5305,6 +5426,7 @@ mod tests {
                         max_backoff: "30s".to_string(),
                     },
                     give_up_after: None,
+                    lost_in_flight: None,
                 },
             },
             client: named("otel_main"),
@@ -5373,6 +5495,7 @@ mod tests {
                                 max_backoff: "30s".to_string(),
                             },
                             give_up_after: None,
+                            lost_in_flight: None,
                         },
                     },
                     client: named("postgres_main"),
@@ -5402,7 +5525,6 @@ mod tests {
             },
             mode: AckMode::Attached,
             error_arms: ErrorArms::NONE,
-            general_error_policy: GeneralErrorPolicy::Log,
 
             construction: RouteConstruction::default(),
             materialized_state: Vec::new(),
@@ -5415,7 +5537,7 @@ mod tests {
              MAX 30s\n    VALUES {\n      'postgres_user_id' = input.user_id,\n      \
              'postgres_action' = lower(input.action)\n    }\n    ON CONFLICT ('postgres_user_id') \
              DO UPDATE\n  BATCH MAX MESSAGES 500 MAX SIZE 8MiB\n  FLUSH EACH 10s MAX BATCH SIZE \
-             1MiB\n  ON GENERAL ERROR LOG;"
+             1MiB;"
         );
     }
 
@@ -5437,6 +5559,7 @@ mod tests {
                                 max_backoff: "30s".to_string(),
                             },
                             give_up_after: None,
+                            lost_in_flight: None,
                         },
                     },
                     client: named("mysql_main"),
@@ -5464,7 +5587,6 @@ mod tests {
             },
             mode: AckMode::Attached,
             error_arms: ErrorArms::NONE,
-            general_error_policy: GeneralErrorPolicy::Log,
 
             construction: RouteConstruction::default(),
             materialized_state: Vec::new(),
@@ -5476,7 +5598,7 @@ mod tests {
              TO mysql_main TABLE 'notification_rows'\n    MODE ACK RETRY POLICY BACKOFF 250ms MAX \
              30s\n    VALUES {\n      'mysql_user_id' = input.user_id,\n      'mysql_action' = \
              lower(input.action)\n    }\n    ON CONFLICT DO NOTHING\n  BATCH MAX MESSAGES 500 MAX \
-             SIZE 8MiB\n  FLUSH EACH 10s MAX BATCH SIZE 1MiB\n  ON GENERAL ERROR LOG;"
+             SIZE 8MiB\n  FLUSH EACH 10s MAX BATCH SIZE 1MiB;"
         );
     }
 
@@ -5498,6 +5620,7 @@ mod tests {
                                 max_backoff: "30s".to_string(),
                             },
                             give_up_after: None,
+                            lost_in_flight: None,
                         },
                     },
                     client: named("mongodb_main"),
@@ -5527,7 +5650,6 @@ mod tests {
             },
             mode: AckMode::Attached,
             error_arms: ErrorArms::NONE,
-            general_error_policy: GeneralErrorPolicy::Log,
 
             construction: RouteConstruction::default(),
             materialized_state: Vec::new(),
@@ -5540,7 +5662,7 @@ mod tests {
              POLICY BACKOFF 250ms MAX 30s\n    VALUES {\n      'mongodb_user_id' = \
              input.user_id,\n      'mongodb_action' = lower(input.action)\n    }\n    ON CONFLICT \
              ('mongodb_user_id') DO UPDATE\n  BATCH MAX MESSAGES 500 MAX SIZE 8MiB\n  FLUSH EACH \
-             10s MAX BATCH SIZE 1MiB\n  ON GENERAL ERROR LOG;"
+             10s MAX BATCH SIZE 1MiB;"
         );
     }
 
@@ -5552,7 +5674,7 @@ mod tests {
             output_routes: flushed_ingestor_outputs("orders"),
             input,
             timestamp_source: None,
-            general_error_policy: GeneralErrorPolicy::Log,
+            error_arms: crate::ErrorArms::NONE,
             filter_where: None,
         }
     }
@@ -5576,7 +5698,7 @@ mod tests {
                 .assured("the fixture cadence is a positive duration")
         };
         let tail = "\n  DECODE USING orders_codec\n  TO orders\n    UNPARAMETRIZED\n    FLUSH \
-                    EACH 100ms MAX BATCH SIZE 1MiB\n  ON GENERAL ERROR LOG;";
+                    EACH 100ms MAX BATCH SIZE 1MiB;";
         let expectations = [
             (
                 orders_ingestor(
@@ -5877,8 +5999,7 @@ mod tests {
             ingestor.to_canonical_plexus().expect("must render"),
             "CREATE CLIENT PRODUCER INGESTOR orders_in\n  FROM SCHEMA order MODE ACK PARALLEL MAX \
              64 ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 5s ON QUIESCE SUSPEND\n  TO \
-             orders\n    UNPARAMETRIZED\n    FLUSH EACH 100ms MAX BATCH SIZE 1MiB\n  ON GENERAL \
-             ERROR LOG;"
+             orders\n    UNPARAMETRIZED\n    FLUSH EACH 100ms MAX BATCH SIZE 1MiB;"
         );
     }
 
@@ -5888,7 +6009,7 @@ mod tests {
             labels: Default::default(),
             name: named("kafka_main"),
             mount: None,
-            config: vec![config_entry("bootstrap.servers", "localhost:9092")],
+            config: vec![config_entry("bootstrap.servers", "localhost:9092")].into(),
         });
 
         assert_eq!(
@@ -6067,6 +6188,7 @@ mod tests {
                 right: Box::new(float_value(f64::NEG_INFINITY)),
             }),
             materialized_state: Vec::new(),
+            error_arms: crate::ErrorArms::NONE,
         };
         let statement = crate::Statement::Create(crate::CreateStatement::new(
             Box::new(Model::Junction(junction)),

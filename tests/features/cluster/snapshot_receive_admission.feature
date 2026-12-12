@@ -16,7 +16,7 @@ Feature: Snapshot receive decoding under overlapping bulk memory
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( tenant string, value integer, source string );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE SCHEMA tenant_key ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 30m;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 30m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY events SCHEMA event PARAMETRIZED BY by_tenant;
       CREATE RELAY accepted SCHEMA event PARAMETRIZED BY by_tenant;
       CREATE VHOST edge snapshot-receive-{{test_id}}.example.com;
@@ -24,8 +24,7 @@ Feature: Snapshot receive decoding under overlapping bulk memory
       CREATE HTTP ENDPOINT INGESTOR ingestor FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO events INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE DEDUPLICATOR unique_events FROM events DEDUPLICATE ON input.value, input.source
         MAX TIME 30m PARAMETRIZED BY by_tenant
         TO accepted INHERIT ALL FLUSH IMMEDIATE;

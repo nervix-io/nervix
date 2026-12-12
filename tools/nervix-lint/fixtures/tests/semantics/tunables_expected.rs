@@ -9,3 +9,12 @@ pub fn reserved() -> Vec<u8> {
         Vec::with_capacity(16)
     )
 }
+
+/// A retained ratio states, on that one operation, why it stays a ratio until its repair.
+pub fn retained_ratio(drain: std::time::Duration) -> std::time::Duration {
+    nervix_lint_fixtures::expect_lint!(
+        nervix::hidden_tunable,
+        "the fixture retains one ratio of a setting until its repair task",
+        drain / 15
+    )
+}

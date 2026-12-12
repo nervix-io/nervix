@@ -120,9 +120,9 @@ families for ingestors and emitters. Nervix also records these raw metric famili
 - `nervix_branch_evictions_total`: total branches evicted on the physical node, split by
   `reason="lru"` or `reason="ttl"`
 - `nervix_message_errors_total{domain,node_kind,node,class,operation}`: total message errors each
-  graph node handled, every record offered to a route's error arms and every payload an ingestor's
-  codec, connector or `RATE LIMIT` rejected, whatever was done with them. A failure
-  that ends a node's work without a record, which only `ON GENERAL ERROR` reports, is not counted
+  graph node handled, every record offered to a route's or a node's own error arms and every
+  payload an ingestor's codec, connector or `RATE LIMIT` rejected, whatever was done with them. A
+  batch failure, which ends a node's work without a record and is always reported, is not counted
   here. `class` is one of the eleven [error
   classes](./errors-and-diagnostics.md#the-message-error-record) (`codec`, `validation`,
   `evaluation`, `limit`, `destination_limit`, `refused`, `unavailable`, `throttled`, `timeout`,
@@ -137,11 +137,11 @@ families for ingestors and emitters. Nervix also records these raw metric famili
   node records
 - `nervix_placement_waiting_units{domain}`: units of the domain with no live owner their node rules
   admit and no cluster node that satisfies them, as the physical node observes them
-- `nervix_branch_partition_epoch`: the partition epoch a parametrizer executes in on the physical
-  node
-- `nervix_branch_partition_keys_pending`: concrete keys the physical node's units still have to move
-  while their parametrizer changes its partition count
-- `nervix_branch_partition_keys_claimed_total`: total concrete keys the physical node's units claimed
+- `nervix_parametrizer_partition_epoch`: the partition epoch a parametrizer executes in on the
+  physical node
+- `nervix_parametrizer_partition_keys_pending`: concrete keys the physical node's units still have
+  to move while their parametrizer changes its partition count
+- `nervix_parametrizer_partition_keys_claimed_total`: total concrete keys the physical node's units claimed
   from the unit a previous partition count placed them in
 - `nervix_inferencer_state_bytes`: declared native tensor bytes held by active stateful branches
 - `nervix_inferencer_snapshot_failures_total`: failed inferencer snapshot publication or persistence
@@ -150,6 +150,9 @@ families for ingestors and emitters. Nervix also records these raw metric famili
   tensor generation
 - `nervix_inferencer_reset_branches_total`: branches initialized from their declared `INITIAL`,
   including their first start
+- `nervix_window_state_recoveries_total{domain,window,physical_node_id}`: restores of a window
+  processor's branches in which some continued from a running copy and lost the rows the window
+  confirmed after it, described under [Window State Recoveries](#window-state-recoveries)
 - `nervix_session_subscriptions`: open session subscriptions the node delivers from a relay. The
   node advertises interest in the relay to the cluster exactly while this is above zero, and the
   series stays at `0` once the relay's last subscription on the node closes
@@ -322,6 +325,14 @@ refusals and transport failures use the existing `events.subscribe` outcome coun
 stream admission is observed by the gauge, without claiming a decision was committed.
 
 
+## Storage Key Metrics
+
+`nervix_storage_keys_state`, `nervix_storage_keys_entries`, `nervix_storage_keys_generations`,
+`nervix_storage_keys_reload_failures_total` and
+`nervix_storage_keys_last_adoption_timestamp_seconds` report what a node's storage key source
+provides and how its checks went, with fixed label sets and no key name.
+[Storage Keys](storage-keys.md#what-a-node-reports) owns their meaning.
+
 ## Client Ingestors
 
 The six client-ingestor families describe the node that executes the ingestor and use `domain` and
@@ -403,8 +414,8 @@ identifier.
 
 `class` is the traffic class on transport series — `management`, `commands`, `replication`, `relay`,
 or `bulk` — and the execution class on admission series — `management`, `commands`, `relay`, `bulk`,
-`state_read`, `state_read_cache`, `bulk_window`, `restore_metadata`, `credentials` for memory, and `control_cpu`, `data_cpu` and
-`bulk_cpu` for CPU workers. `semaphore` names a CPU semaphore: `data_path` or `password`. Execution byte-limit
+`state_read`, `state_read_cache`, `bulk_window`, `restore_metadata` and `credentials` for memory.
+`semaphore` names a CPU semaphore: `data_path`, `password` or `control`. Execution byte-limit
 series use `operation` values `relay_encoded`, `relay_decoded`, `relay_scratch` and `bulk_chunk`.
 On transport series, `operation` is the reserved request subquota: `shared`, `append`, `resource`, `snapshot`,
 `discovery`, `liveness`, `progress`, `admission`, `cancellation`, or `terminal`.
@@ -423,9 +434,6 @@ Transport pools:
   differs, or a timing is outside the bound two nodes may hold apart
 - `nervix_interconnect_stream_resets_total`: streams that ended without a result, by `class` and
   `reason`, where `reason` is `deadline`, `capacity`, `peer`, `shutdown`, or `malformed`
-- `nervix_interconnect_quota_failures_total`: requests refused because every place of the shared
-  admission queue was held, by `direction` and `operation`; a request of a reserved subquota waits
-  for a stream slot instead, so only `operation="shared"` counts refusals
 - `nervix_interconnect_requests_total` and `nervix_interconnect_request_seconds_total`: typed
   requests completed and the round trip they took, by `operation`. Divide the seconds by the count
   for average latency; `operation="liveness"` is the peer health probe, so that ratio is health
@@ -470,6 +478,31 @@ blocking-thread ceiling. Connector interaction metrics describe the outcomes of 
 See [Kafka client retirement](./connector-contract.md#kafka-client-retirement) for the native
 lifetimes when a broker stops answering.
 
+- `nervix_held_memory_bytes`: the bytes this node's graphs hold, in motion and at rest, with
+  every Arrow buffer that batches share counted once: the batches in relays, route and collect
+  buffers, ingest groups and their payloads before decoding (for an answer read as it arrives,
+  the bytes it has not decoded yet), batches waiting for room in a relay
+  and a forwarder's pending batch, deliveries between nodes (the sender's encoded body, and on the
+  receiver the body, the room to decode it and the decoded batch), emitters' buffered records and
+  what they prepared from them, and generators' output. A buffer counts from the moment its batch
+  is made or reaches its first counted holder until the buffer is freed, so memory that work
+  outside these holders still keeps alive, such as a processor working on a batch, stays in it.
+  The total also covers resident state and the temporary reservation for a lookup's long line.
+- `nervix_held_memory_by_holder_bytes`: what the holders of one kind hold now, by `holder`
+  (`ingest`, `buffers`, `relays`, `waiting_for_room`, `deliveries`, `emitters`, `generators`,
+  `state`). A line counts the bytes a batch's columns carry, the visible part of each column and its
+  watermark columns; a delivery counts the memory charge it holds. A batch that two kinds hold
+  counts in both lines, and memory only other work keeps alive counts in none, so the lines need
+  not add up to `nervix_held_memory_bytes`. No label names a branch.
+  The `state` holder covers stateful processors, materialized relay records, retained
+  publications and loaded lookup tables. It includes distinct Arrow backing allocations held by
+  state on this server and a lookup reader's long-line reservation while the reader holds it.
+- `nervix_graph_node_private_state_bytes` and `nervix_graph_node_shared_state_input_bytes`:
+  resident state of a graph node on this server, with `domain`, `kind` and `node` labels.
+  Shared input includes the full capacity of each backing allocation once across the live
+  units of that graph node on the server. Each graph node retaining part of the same input
+  reports that allocation independently. The server reports its physical bytes once in
+  `nervix_held_memory_bytes`.
 - `nervix_execution_memory_capacity_bytes` and `nervix_execution_memory_reserved_bytes`: the
   transient memory reserved for one class, and what it is currently holding
 - `nervix_execution_memory_reservations_total` and `nervix_execution_memory_rejections_total`:
@@ -477,29 +510,21 @@ lifetimes when a broker stops answering.
   class was closed. A charge that waits for room is not refused, and an optional charge that finds
   no room, such as a retained read view, is not counted.
 - `nervix_execution_operation_limit_bytes` and `nervix_execution_resident_replication_batches`: resolved relay/bulk byte ceilings and replication window.
-- `nervix_execution_workers` and `nervix_execution_jobs_running`: how many jobs one class may have
-  on the blocking pool at once, and how many it holds. Workers and memory capacities report the
-  actual [resolved execution settings](node-settings.md#execution-capabilities).
-- `nervix_execution_jobs_waiting`: jobs that found every worker of their class busy and wait for
-  one. Every job waits this way, requests included, and nothing bounds how many wait, so a nonzero
-  value is backpressure, never loss: workers take the waiting jobs in the order they asked, and a
-  caller that stops waiting gives up its turn
-- `nervix_execution_jobs_total` and `nervix_execution_jobs_completed_total`: jobs admitted and jobs
-  that left a worker. No job is refused for busy workers
 
 For `state_read_cache`, an optional retained view that finds no room is not retained, and the
 generator still returns a complete uncached read using `state_read` admission. Active decoded
 snapshots hold that class until a state is built from them, or through source evaluation and
 dispatch, and a reopened window until its rows are the running window's. Both read
 classes default to the relay budget, accept independent overrides and count separately in the startup total.
-- `nervix_execution_job_queue_seconds_total` and `nervix_execution_job_work_seconds_total`: time
-  admitted jobs spent waiting for a worker, and time completed jobs spent holding one
+
 - `nervix_execution_permits` and `nervix_execution_permit_jobs_running`: how many jobs one CPU
   semaphore lets run on the blocking pool at once, and how many permits are held now, by running
-  jobs or by jobs granted one that their task has not taken yet. The permits report the actual
-  [resolved execution settings](node-settings.md#execution-capabilities).
+  jobs or by jobs granted one that their task has not taken yet. The permits and memory capacities
+  report the actual [resolved execution settings](node-settings.md#execution-capabilities), such as
+  `nervix_execution_permits{semaphore="control"}`, one by default.
 - `nervix_execution_permit_jobs_waiting`: jobs that found every permit of their semaphore held and
-  wait for one, until their task takes the permit granted to them. Every job waits this way, and nothing bounds how many wait, so a nonzero value is
+  wait for one, until their task takes the permit granted to them. Every job waits this way,
+  requests included, and nothing bounds how many wait, so a nonzero value is
   backpressure, never loss: permits go to the waiting jobs in the order they asked, and a caller
   that stops waiting gives up its place
 - `nervix_execution_permit_jobs_total` and `nervix_execution_permit_jobs_completed_total`: jobs a
@@ -559,7 +584,7 @@ Every node publishes its restore checkpoint maintenance after each sweep that co
 `nervix_restore_staging_limit_bytes` are gauges of the unpublished restored checkpoint key and
 value bytes, their key count and the allowance the node configured or derived from its database
 volume; `nervix_restore_staging_reclaimed_bytes_total` and `nervix_restore_staging_sweeps_total`
-count the bytes completed sweeps removed and the sweeps themselves; and `nervix_restore_keyspaces_disk_bytes` is the disk allocation of the shared
+count the bytes completed sweeps removed, together with the chunk sets a newer checkpoint replaced since the previous sweep, and the sweeps themselves; and `nervix_restore_keyspaces_disk_bytes` is the disk allocation of the shared
 checkpoint keyspaces. They read zero until the node's first sweep completes. Backups have no metric
 family of their own: their transfers appear in the interconnection series and their conversions in
 the `bulk` and `restore_metadata` memory classes. [Backup And
@@ -650,8 +675,8 @@ due staged commit, including each retry. It never counts one attempt per record.
 - `transient`: an existing retryable publish failure, a stop deadline or shutdown while stalled,
   or cancellation of an attempt before it has a definitive answer
 - `misconfigured`: the destination refused the write as the emitter is configured, which the host
-  retries at the emitter's retry maximum while `DESCRIBE EMITTER` shows the refusal on its
-  `misconfigured:` line
+  retries from the emitter's `BACKOFF`, growing to `MAX`, while `DESCRIBE EMITTER` shows the
+  refusal on its `misconfigured:` line
 - `violation`: a terminal preparation or connector-contract failure, including an unknown or
   repeated record answer
 
@@ -681,7 +706,8 @@ The two wait counters preserve fractional seconds.
 | Family | Additional label | Meaning |
 | --- | --- | --- |
 | `nervix_emitter_records_rejected_total` | `code="refused\|limit\|destination_limit\|validation\|evaluation\|codec"` | Source rows definitively rejected: refused by the destination, over a limit Nervix declares such as `MAX SIZE`, larger than the destination can take, holding a value that does not fit, whose expression could not be computed, or that the codec could not encode. `code` is the [error class](./errors-and-diagnostics.md#the-message-error-record) of the row's own message error, the one its error route reads as `error.class`, so the two never disagree; a rejection is always of the `REJECTED` group. The host counts a row when its message-error handling settles its rejection. |
-| `nervix_emitter_records_failed_total` | None | Previously unresolved source rows whose message-error handling completed after a terminal publish failure or after the emitter gave them up. Delivered, rejected and connector-staged rows are excluded. |
+| `nervix_emitter_records_failed_total` | None | Previously unresolved source rows whose message-error handling completed after a terminal publish failure, after the emitter gave them up, or after a broken transfer that had written them under `ON LOST IN FLIGHT FAIL`. Delivered, rejected and connector-staged rows are excluded. |
+| `nervix_emitter_records_lost_in_flight_total` | `action="resend\|assume_delivered\|fail"` | Source rows a transfer that broke had at least partly written, counted once per occurrence under the [`ON LOST IN FLIGHT`](./emitters.md#lost-in-flight) action the host settled them with. A row `RESEND` keeps counts again each time a later transfer that wrote it breaks. |
 | `nervix_emitter_records_retried_total` | None | Unresolved source rows selected by each retried host publish attempt, after transport acquisition. Drain retries count too. A staged commit alone presents no source rows again. |
 | `nervix_emitter_retries_total` | `cause="publish\|connect\|commit"` | Successfully scheduled retry deferrals and inline retry waits, classified by the typed operation being retried. |
 | `nervix_emitter_retry_wait_seconds_total` | None | Sum of the delays actually scheduled for those retries, rather than elapsed time or a suggested backoff. |
@@ -693,6 +719,12 @@ The two wait counters preserve fractional seconds.
 | `nervix_emitter_finishes_total` | `outcome="nothing_held\|flushed\|unsent\|failed"` | Each transport finish's typed outcome. Cancellation before an answer counts as failed. |
 | `nervix_emitter_unsent_records_total` | None | Exact record counts reported by `EmitterFinishError::Unsent`, summed across finishes. |
 | `nervix_emitter_transient_failure` | None | `1` while the current task has a published host or connector failure, otherwise `0`. Ending the task resets the observation to `0`; an ending predecessor cannot clear its replacement. |
+
+Beside the lost-in-flight counts, `DESCRIBE EMITTER` shows the latest occurrence on a
+`lost_in_flight_last{<selector>}` line: `action=<action> messages=<rows> at=<time>`, where `at` is
+the execution time of the batch the first of those rows came from, in RFC 3339, or `-` before the
+first occurrence. Like the counters, it keeps its process-local history across task restarts, and
+each occurrence is also logged at `debug` with the emitter, the action and the number of rows.
 
 These counters describe host attempts and source membership. Retrying an unresolved record can
 duplicate its external delivery. Once its outcome is resolved, its retry count stops increasing.
@@ -845,7 +877,7 @@ decode rejection is also available separately as a diagnostic.
 | `nervix_ingestor_quiesce_dropped_total` | Counter | Payloads discarded by `DROP`, buffer overflow, memory-pressure zero capacity or an interrupting termination. |
 | `nervix_ingestor_quiesce_rejected_total` | Counter | Endpoint requests or connections quiesce refused, once per request for each refusing ingestor. |
 | `nervix_ingestor_transport_redeliveries_total` | Counter | Pending settlement positions discarded after a RabbitMQ, SQS or MQTT ingestor reconnects because its broker will redeliver the unconfirmed positions. |
-| `nervix_ingestor_decode_rejections_total` | Counter | Payloads consumed after the codec refused them, and messages of a paced poll its connector could not decode, each reported under `ON GENERAL ERROR`. |
+| `nervix_ingestor_decode_rejections_total` | Counter | Payloads consumed after the codec refused them, and messages of a paced poll its connector could not decode, each offered to the ingestor's own error arms. |
 | `nervix_ingestor_oversized_payloads_total` | Counter | Payloads dropped because they exceeded the entity's message-size bound, such as a Syslog UDP datagram above `max_message_size`. |
 
 These three additional counters are available in `/metrics`:
@@ -912,7 +944,7 @@ whose ingestor writes no `RATE LIMIT` has none of them.
 | --- | --- | --- |
 | `nervix_ingestor_rate_limit_held_total` | Counter | Every time the unit held its source back because its allowance had no room: before a read, or for a payload already read whose measured cost did not fit yet. A hold counts as it starts, so a long one is visible while it lasts. |
 | `nervix_ingestor_rate_limit_hold_seconds_total` | Counter | The seconds those holds lasted on the node's physical clock, added as each ends, a hold that a quiesce change or a stop ended included. |
-| `nervix_ingestor_rate_limit_rejected_total` | Counter | Payloads consumed because they cost more than a clause's `BURST`, each reported with operation `rate_limit` under the ingestor's `ON GENERAL ERROR` policy. |
+| `nervix_ingestor_rate_limit_rejected_total` | Counter | Payloads consumed because they cost more than a clause's `BURST`, each offered with operation `rate_limit` to the ingestor's own error arms. |
 | `nervix_ingestor_rate_limit_program_rejections_total` | Counter | Payloads consumed because a clause's measure failed on them, reported the same way. |
 
 `DESCRIBE INGESTOR` writes each of the unit's clauses as a `rate limit:` line after its `mode:`
@@ -962,10 +994,10 @@ Below it, `transient error:` shows the failure the emitter is retrying, and `rec
 the destination asked for with that failure and the field it stated it in, such as
 `Retry-After 1h` or `gRPC RetryInfo 2s`, or `-`; the retry waits it only up to its `MAX`, so
 `reconnect backoff:` can read shorter. `misconfigured:` shows why the external setup prevents
-the operation. The emitter retries that failure at its policy's maximum. The status line that
-does not apply reads `-`. `give up in:` shows how long remains before the
-emitter's [`GIVE UP AFTER`](./emitters.md#giving-up) gives up the oldest unit it retries, in
-milliseconds, or `-` when no unit's clock runs.
+the operation. The first retry waits `BACKOFF`. Further failures grow the delay up to `MAX`, and
+success resets it to `BACKOFF`. The status line that does not apply reads `-`. `give up in:` shows
+how many milliseconds remain before the emitter's [`GIVE UP AFTER`](./emitters.md#giving-up) gives up
+the oldest unit it retries, or `-` when no unit's clock runs.
 
 `DESCRIBE INGESTOR` reports transient transport errors and setup refusals on the corresponding
 `transient error:` and `misconfigured:` lines. `reconnect backoff:` shows the length of the wait
@@ -1035,6 +1067,22 @@ readiness verdict. Replica progress is the owner's latest confirmed observation;
 progress stays unavailable, and a known revision zero stays zero. No tensor or branch-key value
 is read to produce the summary.
 
+## Window State Recoveries
+
+A window confirms each row as it admits it, so a window branch that continues from a running copy
+of its window, after a crash, a forced recovery, an enforced stop, a power loss or a restore from a
+`WITHOUT PAUSE` backup, has lost the rows it confirmed after that copy, and no source sends them
+again ([Window Acknowledgements And
+Recovery](processors.md#window-acknowledgements-and-recovery)).
+`nervix_window_state_recoveries_total{domain,window,physical_node_id}` counts such restores on the
+physical node: one increment for each restore of a window processor's branches, and for each branch
+a partition move installs, in which a branch continued from a running copy. Each increment matches
+one `info` event, `window branches continued from running copies; rows the window confirmed after a
+copy are lost`, whose `branches`, `oldest_copy_published_at` and `oldest_copy_age` fields say how
+many branches continued from a running copy and how old the oldest copy was in domain time. No label
+or field carries a branch key. A restore whose every branch continues from a final copy, the copy a
+planned ending or a quiesced backup cut leaves, counts nothing.
+
 ## Branch Lifecycle Signals
 
 Prometheus exposes branch lifecycle state without a branch-key label:
@@ -1046,17 +1094,17 @@ Prometheus exposes branch lifecycle state without a branch-key label:
   once when branch eviction begins on that physical node, even if multiple local graph nodes hold
   the key. `reason="lru"` is a `MAX BRANCHES ... EVICT LRU` capacity eviction; `reason="ttl"` is
   idle expiration.
-- `nervix_branch_partition_epoch{domain,parametrizer,physical_node_id}` is the partition epoch the
-  parametrizer executes in on that physical node: `1` until its first partition count change, then one more for
-  each committed change.
-- `nervix_branch_partition_keys_pending{domain,parametrizer,physical_node_id}` is a gauge of the concrete
+- `nervix_parametrizer_partition_epoch{domain,parametrizer,physical_node_id}` is the partition epoch
+  the parametrizer executes in on that physical node: `1` until its first partition count change,
+  then one more for each committed change.
+- `nervix_parametrizer_partition_keys_pending{domain,parametrizer,physical_node_id}` is a gauge of the concrete
   keys the physical node's units of the parametrizer's deduplicators, window and WASM processors,
   inferencers that declare state and materialized relays still have to move while the parametrizer
   changes its partition count: the keys
   each holds that the current count places in another unit, and the keys each is claiming. It is
   `0` once every key lies in its partition; the summed value across the cluster is what
   `DESCRIBE PARAMETRIZER` reports as `keys pending`.
-- `nervix_branch_partition_keys_claimed_total{domain,parametrizer,physical_node_id}` counts each key the
+- `nervix_parametrizer_partition_keys_claimed_total{domain,parametrizer,physical_node_id}` counts each key the
   physical node's units claimed from the unit the previous count placed it in; within one epoch,
   the summed value across the cluster is what `DESCRIBE PARAMETRIZER` reports as `keys claimed`.
 
@@ -1125,7 +1173,7 @@ the last naming branch-local state whose branch lifecycle no surviving node held
 [When The Former Owner Is Gone](shutdown.md#when-the-former-owner-is-gone).
 
 Prometheus export is a separate, live process-local registry. Traffic metrics ignore branch
-identity, while lifecycle metrics retain only the bounded declared branch name. Prometheus
+identity, while lifecycle metrics retain only the bounded parametrizer name. Prometheus
 registry values are not snapshotted into Nervix internal metric state and do not migrate during a
 planned handoff or failover.
 

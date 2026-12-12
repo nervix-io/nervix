@@ -31,7 +31,7 @@ Feature: A change in flight is refused only by the nodes it uses
         FROM WIRE SCHEMA transaction_wire
         TO SCHEMA transaction;
       CREATE SCHEMA tenant_branch ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY received SCHEMA transaction UNPARAMETRIZED;
       CREATE RELAY inbound SCHEMA transaction PARAMETRIZED BY by_tenant;
       CREATE RELAY deduped SCHEMA transaction PARAMETRIZED BY by_tenant;
@@ -41,7 +41,7 @@ Feature: A change in flight is refused only by the nodes it uses
         FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING transaction_codec
         TO received INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE REINGESTOR route_by_tenant FROM received
         TO inbound INHERIT ALL PARAMETRIZED BY by_tenant
         SET tenant = message.tenant

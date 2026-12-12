@@ -39,7 +39,8 @@ Feature: Emitter batching configuration
       CREATE NATS CLIENT nats_main CONFIG { 'addr' = 'nats://127.0.0.1:4222' };
       CREATE ZEROMQ CLIENT zeromq_main CONFIG {
         'addr' = 'tcp://127.0.0.1:63002',
-        'bind' = 'false'
+        'bind' = 'false',
+        'max_message_size' = '16777216'
       };
       CREATE SQS CLIENT sqs_main CONFIG {
         'endpoint' = 'http://127.0.0.1:9324',
@@ -93,104 +94,104 @@ Feature: Emitter batching configuration
           MODE NO ACK RETRY POLICY BACKOFF 10ms MAX 1s
           ENCODE USING event_codec
         INHERIT ALL
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE KAFKA TOPIC EMITTER kafka_batched FROM outgoing
         TO kafka_main TOPIC 'kafka_batched'
           MODE ACK PARALLEL MAX 4 ACK TIMEOUT 2s RETRY POLICY BACKOFF 10ms MAX 1s
           ENCODE USING event_codec
         INHERIT ALL WHERE input.seq > 0
         BATCH MAX MESSAGES 500 MAX SIZE 1MiB
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       CREATE PULSAR TOPIC EMITTER pulsar_batched FROM outgoing
         TO pulsar_main TOPIC 'pulsar_batched'
           MODE NO ACK RETRY POLICY BACKOFF 10ms MAX 1s
           ENCODE USING event_codec
         INHERIT ALL
         BATCH MAX MESSAGES 1 MAX SIZE 1B
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE RABBITMQ QUEUE EMITTER rabbit_batched FROM outgoing
         TO rabbit_main QUEUE 'rabbit_batched'
-          MODE NO ACK RETRY POLICY BACKOFF 10ms MAX 1s
+          MODE NO ACK RETRY POLICY BACKOFF 10ms MAX 1s ON LOST IN FLIGHT RESEND
           ENCODE USING event_codec
         INHERIT ALL
         BATCH MAX MESSAGES 65536 MAX SIZE 16MiB
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE REDIS PUBSUB EMITTER redis_batched FROM outgoing
         TO redis_main CHANNEL 'redis_batched'
           MODE NO ACK RETRY POLICY BACKOFF 10ms MAX 1s
           ENCODE USING event_codec
         INHERIT ALL
         BATCH MAX MESSAGES 100 MAX SIZE 1048576B
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE MQTT TOPIC EMITTER mqtt_batched FROM outgoing
         TO mqtt_main TOPIC 'mqtt_batched'
           QOS 1 MODE ACK SEQUENTIAL ACK TIMEOUT 2s RETRY POLICY BACKOFF 10ms MAX 1s
           ENCODE USING event_codec
         INHERIT ALL
         BATCH MAX MESSAGES 100 MAX SIZE 256KB
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE NATS STREAM EMITTER nats_batched FROM outgoing
         TO nats_main STREAM 'nats_batched' SUBJECT 'nats_batched'
           MODE ACK SEQUENTIAL ACK TIMEOUT 2s RETRY POLICY BACKOFF 10ms MAX 1s
           ENCODE USING event_codec
         INHERIT ALL
         BATCH MAX MESSAGES 100 MAX SIZE 1MiB
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE ZEROMQ PUSH EMITTER zeromq_batched FROM outgoing
         TO zeromq_main
           MODE NO ACK RETRY POLICY BACKOFF 10ms MAX 1s
           ENCODE USING event_codec
         INHERIT ALL
         BATCH MAX MESSAGES 100 MAX SIZE 1MiB
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE SQS QUEUE EMITTER sqs_batched FROM outgoing
         TO sqs_main QUEUE 'sqs_batched'
           SEND BATCH MODE ACK RETRY POLICY BACKOFF 10ms MAX 1s
           ENCODE USING event_codec
         INHERIT ALL
         BATCH MAX MESSAGES 100 MAX SIZE 256KiB
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE SENTRY EVENT EMITTER sentry_batched FROM outgoing
         TO sentry_main
           MODE ACK RETRY POLICY BACKOFF 10ms MAX 1s
           ENCODE USING sentry_codec
         INHERIT ALL
         BATCH MAX MESSAGES 50 MAX SIZE 900KB
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE SYSLOG COLLECTOR EMITTER syslog_batched FROM outgoing
         TO syslog_main
           MODE NO ACK RETRY POLICY BACKOFF 10ms MAX 1s
           ENCODE USING event_codec
         INHERIT ALL
         BATCH MAX MESSAGES 20 MAX SIZE 60KiB
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE OTEL LOGS EMITTER otel_batched FROM outgoing
         TO otel_main
           MODE ACK RETRY POLICY BACKOFF 10ms MAX 1s VALUES { 'time' = NOW(), 'body' = 'batched' } BATCH MAX MESSAGES 1000 MAX SIZE 3MiB
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE CLICKHOUSE TABLE EMITTER clickhouse_rows FROM outgoing
         TO clickhouse_main TABLE 'clickhouse_events'
-          MODE ACK RETRY POLICY BACKOFF 10ms MAX 1s VALUES { 'seq' = input.seq } BATCH MAX MESSAGES 500 MAX SIZE 8MiB
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+          MODE ACK RETRY POLICY BACKOFF 10ms MAX 1s ON LOST IN FLIGHT RESEND VALUES { 'seq' = input.seq } BATCH MAX MESSAGES 500 MAX SIZE 8MiB
+        FLUSH IMMEDIATE;
       CREATE POSTGRES TABLE EMITTER postgres_rows FROM outgoing
         TO postgres_main TABLE 'postgres_events'
           MODE ACK RETRY POLICY BACKOFF 10ms MAX 1s VALUES { 'seq' = input.seq }
           ON CONFLICT ('seq') DO NOTHING WHERE input.seq > 0
         BATCH MAX MESSAGES 250 MAX SIZE 4MiB
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE MYSQL TABLE EMITTER mysql_rows FROM outgoing
         TO mysql_main TABLE 'mysql_events'
           MODE ACK RETRY POLICY BACKOFF 10ms MAX 1s VALUES { 'seq' = input.seq } BATCH MAX MESSAGES 100 MAX SIZE 1MiB
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE MONGODB COLLECTION EMITTER mongodb_rows FROM outgoing
         TO mongodb_main COLLECTION 'mongodb_events'
           MODE ACK RETRY POLICY BACKOFF 10ms MAX 1s VALUES { 'seq' = input.seq } BATCH MAX MESSAGES 100 MAX SIZE 16MiB
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE ICEBERG TABLE EMITTER iceberg_files FROM outgoing
         TO object_store TABLE 'iceberg_events' NAMESPACE '{{domain}}'
           LOCATION 's3://nervix-iceberg/tables/emitter-batching-{{test_id}}'
           CATALOG iceberg_catalog COMMIT EACH 1m MAX SIZE 512MiB MODE ACK RETRY POLICY BACKOFF 10ms MAX 1s VALUES { 'seq' = input.seq } BATCH MAX MESSAGES 65536 MAX SIZE 128MiB
-        FLUSH EACH 10s MAX BATCH SIZE 1MiB ON GENERAL ERROR LOG;
+        FLUSH EACH 10s MAX BATCH SIZE 1MiB;
       """
     Then SHOW CREATE EMITTER on the leader node renders these clauses
       | emitter         | clause                                   |
@@ -225,8 +226,7 @@ Feature: Emitter batching configuration
         INHERIT ALL
         WHERE input.seq > 0
         BATCH MAX MESSAGES 500 MAX SIZE 1MiB
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       """
     When these Plexus commands are executed on the leader node
       """
@@ -251,7 +251,6 @@ Feature: Emitter batching configuration
       batch container: binary-array insert
       flush: FLUSH IMMEDIATE
       error arms: none
-      errors: ON GENERAL ERROR LOG
       """
     When these Plexus commands are executed on the leader node
       """
@@ -285,12 +284,13 @@ Feature: Emitter batching configuration
       CREATE RELAY outgoing SCHEMA event UNPARAMETRIZED;
       CREATE ZEROMQ CLIENT emitter CONFIG {
         'addr' = '{{zeromq_emit_addr}}',
-        'bind' = 'false'
+        'bind' = 'false',
+        'max_message_size' = '16777216'
       };
       CREATE ZEROMQ PUSH EMITTER event_emitter FROM outgoing
         TO emitter MODE NO ACK RETRY POLICY BACKOFF 10ms MAX 100ms
           ENCODE USING event_codec
-        INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        INHERIT ALL FLUSH IMMEDIATE;
       START;
       """
     When these Plexus commands are executed on the leader node
@@ -315,8 +315,7 @@ Feature: Emitter batching configuration
           ENCODE USING event_codec
         INHERIT ALL
         BATCH MAX MESSAGES 500 MAX SIZE 1MiB
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       """
     When these Plexus commands are executed on the leader node
       """
@@ -385,10 +384,10 @@ Feature: Emitter batching configuration
       CREATE MONGODB COLLECTION EMITTER row_emitter FROM outgoing
         TO mongodb_main COLLECTION 'batching_rows'
           MODE ACK RETRY POLICY BACKOFF 10ms MAX 100ms VALUES { 'seq' = input.seq } BATCH MAX MESSAGES 100 MAX SIZE 1MiB
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE OTEL LOGS EMITTER record_emitter FROM outgoing
         TO otel_main
-          MODE ACK RETRY POLICY BACKOFF 10ms MAX 100ms VALUES { 'time' = NOW(), 'body' = 'record' } FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+          MODE ACK RETRY POLICY BACKOFF 10ms MAX 100ms VALUES { 'time' = NOW(), 'body' = 'record' } BATCH MAX MESSAGES 100 MAX SIZE 1MiB FLUSH IMMEDIATE;
       """
     When these Plexus commands fail with "MONGODB COLLECTION emitters require BATCH MAX MESSAGES"
       """
@@ -399,7 +398,7 @@ Feature: Emitter batching configuration
       CREATE MONGODB COLLECTION EMITTER incomplete_replacement FROM outgoing
         TO mongodb_main COLLECTION 'records'
           MODE ACK RETRY POLICY BACKOFF 10ms MAX 100ms VALUES { 'seq' = input.seq }
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       """
     When these Plexus commands are executed on the leader node
       """
@@ -410,7 +409,7 @@ Feature: Emitter batching configuration
         TO mongodb_main COLLECTION 'records'
           MODE ACK RETRY POLICY BACKOFF 10ms MAX 100ms VALUES { 'seq' = input.seq }
         BATCH MAX MESSAGES 25 MAX SIZE 4MiB
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       COMMIT;
       """
     Then SHOW CREATE EMITTER on the leader node renders these clauses
@@ -456,7 +455,7 @@ Feature: Emitter batching configuration
       CREATE <emitter_kind> EMITTER rejected FROM outgoing
         TO <connector_body>
         <batch>
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       """
 
     Examples:
@@ -520,8 +519,7 @@ Feature: Emitter batching configuration
         TO events
         INHERIT ALL
         UNPARAMETRIZED
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE KAFKA CLIENT kafka_main CONFIG {
         'bootstrap.servers' = '{{kafka_addr}}'
       };
@@ -536,8 +534,7 @@ Feature: Emitter batching configuration
           SET seq = input.seq,
               error_code = error.class,
               error_message = error.message,
-              operation = error.operation
-        ON GENERAL ERROR LOG;
+              operation = error.operation;
       CREATE SUBSCRIPTION rejected_events_subscription TO rejected_events;
       START;
       """

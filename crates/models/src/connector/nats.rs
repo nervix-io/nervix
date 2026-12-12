@@ -54,15 +54,25 @@ use crate::{
 
 configured_client!(Nats: unpooled, config CLIENT_CONFIG, CreateClientNats => NatsConfigEntry);
 
+/// The required byte limit of a NATS STREAM pull.
+pub const NATS_MAX_PULL_BYTES_KEY: &str = "max_pull_bytes";
+
 /// The current keys this connector reads, shared by validation, completion and inspection.
 const CLIENT_CONFIG: crate::ClientConfigSchema = {
     use crate::{
-        ClientConfigFile as F, ClientConfigKey as K, ClientConfigSchema, ClientConfigValue as V,
+        ClientConfigBlock, ClientConfigEntity, ClientConfigFile as F, ClientConfigKey as K,
+        ClientConfigReaders, ClientConfigSchema, ClientConfigValue as V, IngestorEntityKind,
     };
     ClientConfigSchema::new(
         &[
             K::required("addr", V::DriverAddress),
             K::optional("credentials_file", V::File(F::MountedFile)).secret(),
+            K::required(NATS_MAX_PULL_BYTES_KEY, V::PositiveInteger).in_block(
+                ClientConfigBlock::Ingestor,
+                ClientConfigReaders::Only(&[ClientConfigEntity::Ingestor(
+                    IngestorEntityKind::Nats(NatsIngestorEntity::Stream),
+                )]),
+            ),
             K::optional("nkey_seed", V::String).secret(),
             K::TIMEOUT,
             K::TLS_CA,
@@ -175,13 +185,20 @@ pub struct NatsSubjectIngestor {
 
 /// What the connector of a NATS SUBJECT ingestor holds and how long it waits.
 const NATS_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
-    buffers: &[DeclaredBuffer {
-        holds: "messages the subscription holds ahead of the host",
-        bound: BufferBound::Bounded {
-            capacity: BufferCapacity::Driver("65,536 messages"),
-            overflow: BufferOverflow::DropUncounted,
+    buffers: &[
+        DeclaredBuffer {
+            holds: "the connection's read buffer, grown to hold a whole message; only the \
+                    server's max_payload bounds it",
+            bound: BufferBound::Unbounded,
         },
-    }],
+        DeclaredBuffer {
+            holds: "messages the subscription holds ahead of the host",
+            bound: BufferBound::Bounded {
+                capacity: BufferCapacity::Driver("65,536 messages"),
+                overflow: BufferOverflow::DropUncounted,
+            },
+        },
+    ],
     waits: &[
         DeclaredWait {
             wait: "name resolution",
@@ -433,13 +450,32 @@ const NATS_STREAM_RELEASE_BOUND: WaitBound = WaitBound::Key {
 
 /// What the connector of a NATS STREAM ingestor holds and how long it waits.
 const NATS_STREAM_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
-    buffers: &[DeclaredBuffer {
-        holds: "deliveries a pull request brought ahead of the host",
-        bound: BufferBound::Bounded {
-            capacity: BufferCapacity::Setting("ACK PARALLEL MAX, 1 under ACK SEQUENTIAL"),
-            overflow: BufferOverflow::Backpressure,
+    buffers: &[
+        DeclaredBuffer {
+            holds: "the shared connection read buffer; the driver discards an oversized JetStream \
+                    body as it arrives while control responses use the connection's ordinary \
+                    reader",
+            bound: BufferBound::Unbounded,
         },
-    }],
+        DeclaredBuffer {
+            holds: "deliveries a pull request brought ahead of the host, including the original \
+                    subject, acknowledgement subject, serialized headers and payload",
+            bound: BufferBound::Bounded {
+                capacity: BufferCapacity::Setting(NATS_MAX_PULL_BYTES_KEY),
+                overflow: BufferOverflow::Backpressure,
+            },
+        },
+        DeclaredBuffer {
+            holds: "the pull's inbox subscription, which holds one request's deliveries and two \
+                    completion statuses",
+            bound: BufferBound::Bounded {
+                capacity: BufferCapacity::Setting(
+                    "ACK PARALLEL MAX plus 2, 3 under ACK SEQUENTIAL",
+                ),
+                overflow: BufferOverflow::Backpressure,
+            },
+        },
+    ],
     waits: &[
         DeclaredWait {
             wait: "name resolution",
@@ -454,7 +490,8 @@ const NATS_STREAM_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
             bound: WaitBound::Driver("5 s request timeout"),
         },
         DeclaredWait {
-            wait: "the answer to an acknowledgement or a negative acknowledgement",
+            wait: "the answer to an acknowledgement, negative acknowledgement or terminal \
+                   acknowledgement",
             bound: WaitBound::Driver("10 s request timeout"),
         },
         DeclaredWait {
@@ -483,6 +520,9 @@ const NATS_STREAM_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
     driver_limits: &[
         "A pull request asks for at most the consumer's MaxRequestBatch and waits at most its \
          MaxRequestExpires, where its operator set them.",
+        "The consumer's MaxRequestMaxBytes must be at least max_pull_bytes when it is set.",
+        "The driver holds at most 2^61 - 1 messages on a 64-bit node, including two completion \
+         statuses, so a pull request asks for at most 2^61 - 3 deliveries.",
         "The release waits share one timeout_ms if set. Loss of the original connection also ends \
          the release.",
     ],
@@ -691,6 +731,16 @@ pub struct NatsSubjectEmitter {
     pub subject: NatsPublishSubjectName,
 }
 
+/// A Core NATS write hands records to its client before one connection flushes them. A replaced
+/// connection or an expired write deadline leaves the outcome of those records unknown, since the
+/// server sends no acknowledgement for any of them.
+const NATS_SUBJECT_LOST_IN_FLIGHT: crate::LostInFlightDeclaration =
+    crate::LostInFlightDeclaration::Partial(crate::PartialTransfers {
+        unit: crate::TransferUnit::CoreNatsWriteRecords,
+        modes: &[crate::EmitterPublishingModeKind::NoAck],
+        transports: crate::LostInFlightTransports::Any,
+    });
+
 impl EmitterDeclaration for NatsSubjectEmitter {
     const CAPABILITIES: EmitterEntityCapabilities = EmitterEntityCapabilities {
         events: crate::DeclaredEvents::NONE,
@@ -704,6 +754,7 @@ impl EmitterDeclaration for NatsSubjectEmitter {
         batch: EmitterBatchLegality::Optional { maximum: None },
         requires_batch_transformation: false,
         publishing_modes: NatsSubjectPublishingMode::KINDS,
+        lost_in_flight: NATS_SUBJECT_LOST_IN_FLIGHT,
         locator: Some(LocatorDeclaration {
             keywords: "SUBJECT",
             name: LocatorName::External(NatsPublishSubjectName::DECLARATION),
@@ -743,6 +794,7 @@ impl EmitterDeclaration for NatsStreamEmitter {
         batch: EmitterBatchLegality::Optional { maximum: None },
         requires_batch_transformation: false,
         publishing_modes: NatsStreamPublishingMode::KINDS,
+        lost_in_flight: crate::LostInFlightDeclaration::Refused,
         locator: Some(LocatorDeclaration {
             keywords: "STREAM",
             name: LocatorName::External(NatsStreamName::DECLARATION),

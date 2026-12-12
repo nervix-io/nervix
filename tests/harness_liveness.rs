@@ -6180,6 +6180,35 @@ mod http_receiver_tests {
         response
     }
 
+    #[test]
+    fn the_receiver_answers_while_the_scenario_runtime_is_stalled() {
+        let scenario = nervix_primitives::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .assured("the scenario runtime starts");
+        let receiver = scenario.block_on(start(ReceiverTransport::Plain));
+        receiver.script(script("respond 204"));
+
+        // Only the client runtime is driven during this exchange. A receiver on the scenario
+        // runtime cannot accept the connection, read the request or answer it.
+        let client = nervix_primitives::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .assured("the client runtime starts");
+        let response = client.block_on(exchange(
+            &receiver,
+            b"POST /events HTTP/1.1\r\nhost: receiver\r\nconnection: close\r\ncontent-length: 0\r\n\r\n",
+        ));
+        assert!(
+            response.starts_with(b"HTTP/1.1 204 No Content\r\n"),
+            "{}",
+            String::from_utf8_lossy(&response)
+        );
+        assert_eq!(receiver.captured().len(), 1);
+        let stopped = scenario.block_on(receiver.stop());
+        assert!(!stopped.was_forced(), "{stopped}");
+    }
+
     #[nervix_primitives::test]
     async fn a_strict_receiver_refuses_a_content_method_that_declares_no_length() {
         let receiver = HttpReceiver::start(
@@ -6397,11 +6426,11 @@ mod http_receiver_tests {
             "nothing answers a held request before the release"
         );
 
-        receiver.release_held_responses(
+        receiver.set_held_response(Some(
             "respond 202; body released"
                 .parse()
                 .assured("the released response is valid"),
-        );
+        ));
         let released = nervix_primitives::time::timeout(WITHIN, held)
             .await
             .assured("the release answers the held request")
@@ -6552,6 +6581,44 @@ mod http_receiver_tests {
         assert!(body.is_err(), "a stalled body never completes");
     }
 
+    /// A body written in parts declares every part's bytes in its head, delivers the parts before a
+    /// `hold body` step while it holds, and the rest once the scenario lets held bodies continue.
+    #[nervix_primitives::test]
+    async fn a_body_written_in_parts_holds_after_its_first_parts_until_bodies_continue() {
+        let receiver = start(ReceiverTransport::Plain).await;
+        receiver.script(script(
+            "respond 200; part first\\n; pause 50ms; part second\\n; hold body; part third\\n",
+        ));
+        let mut response = reqwest::Client::new()
+            .get(format!("{}/parts", receiver.origin()))
+            .send()
+            .await
+            .assured("the head arrives before any part");
+        assert_eq!(response.status(), 200);
+        // The head declares the bytes of every part: "first\n", "second\n" and "third\n".
+        assert_eq!(response.content_length(), Some(19));
+        let mut received = Vec::new();
+        while received.len() < b"first\nsecond\n".len() {
+            let chunk = nervix_primitives::time::timeout(WITHIN, response.chunk())
+                .await
+                .assured("the parts before the hold arrive while it holds")
+                .assured("reading the body succeeds")
+                .assured("the body goes on past the parts received so far");
+            received.extend_from_slice(&chunk);
+        }
+        assert_eq!(received, b"first\nsecond\n");
+        let held = nervix_primitives::time::timeout(Duration::from_millis(300), response.chunk());
+        assert!(held.await.is_err(), "the part after the hold waits for it");
+
+        receiver.continue_held_bodies();
+        let rest = nervix_primitives::time::timeout(WITHIN, response.bytes())
+            .await
+            .assured("the rest arrives once bodies continue")
+            .assured("the body ends with its declared length");
+        assert_eq!(&rest[..], b"third\n");
+        assert!(!receiver.stop().await.was_forced());
+    }
+
     #[nervix_primitives::test]
     async fn requests_awaiting_a_response_are_counted_until_their_final_head_begins() {
         let concurrent = start(ReceiverTransport::Plain).await;
@@ -6696,6 +6763,44 @@ mod http_receiver_tests {
             stop.faults, 0,
             "abandoning a response is not a fault: {stop}"
         );
+    }
+
+    #[nervix_primitives::test]
+    async fn a_body_answer_takes_precedence_over_the_script_for_the_requests_carrying_its_text() {
+        let receiver = start(ReceiverTransport::Plain).await;
+        receiver.script(script("respond 201"));
+        receiver.answer_requests_with_body_containing(
+            "\"id\":2".to_string(),
+            "respond 503"
+                .parse()
+                .assured("the answer is a valid receiver response"),
+        );
+        let client = reqwest::Client::new();
+        let mut statuses = Vec::new();
+        for body in [r#"{"id":1}"#, r#"{"id":2}"#, r#"{"id":2,"retry":true}"#] {
+            let response = client
+                .post(format!("{}/events", receiver.origin()))
+                .body(body)
+                .send()
+                .await
+                .assured("the receiver answers every request");
+            statuses.push(response.status().as_u16());
+        }
+        assert_eq!(
+            statuses,
+            [201, 503, 503],
+            "the script answers only the request whose body carries no answered text"
+        );
+        let captured = receiver
+            .wait_for_request(
+                "carrying the retry",
+                |request| request.body == br#"{"id":2,"retry":true}"#,
+                WITHIN,
+            )
+            .await
+            .assured("the retry was captured");
+        assert_eq!(captured.len(), 3);
+        assert!(!receiver.stop().await.was_forced());
     }
 
     #[nervix_primitives::test]
@@ -6941,7 +7046,9 @@ mod http_receiver_tests {
             "respond 200",
             "respond 204; header X-A: b; body text; interim 100; after 250ms; extra headers 129",
             "respond 200; stall body",
+            "respond 200; part {\"a\":1}\\n; pause 100ms; hold body; part {\"a\":2}\\n; stall body",
             "respond 200; body bytes 67108864",
+            "respond 200; gzip body bytes 67108864",
             "respond 429; retry after date in 3s",
             "lose response",
             "hold response",
@@ -6961,7 +7068,13 @@ mod http_receiver_tests {
             ("respond 503; retry after date in 2days", "RetryAfterDelay"),
             ("respond 200; extra headers many", "Count"),
             ("respond 200; body bytes 67108865", "BodySize"),
+            ("respond 200; gzip body bytes 67108865", "BodySize"),
             ("respond 200; teapot", "UnknownClause"),
+            ("respond 200; body whole; part more", "MixedBody"),
+            ("respond 200; body bytes 3; hold body", "MixedBody"),
+            ("respond 200; gzip body bytes 3; part more", "MixedBody"),
+            ("respond 200; pause soon", "Duration"),
+            ("respond 200; part bad\\q", "Escape"),
             ("raw trailing\\", "Escape"),
         ];
         for (line, variant) in refused {
@@ -6973,6 +7086,41 @@ mod http_receiver_tests {
                 "{line}: {error:?}"
             );
         }
+    }
+
+    #[nervix_primitives::test]
+    async fn a_gzip_body_is_one_gzip_stream_of_the_generated_bytes_its_head_declares() {
+        use std::io::Read as _;
+
+        let receiver = start(ReceiverTransport::Plain).await;
+        receiver.script(script("respond 200; gzip body bytes 100000"));
+
+        let response = exchange(
+            &receiver,
+            b"GET /gzip HTTP/1.1\r\nHost: receiver\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+
+        let head_end = response
+            .windows(4)
+            .position(|window| window == b"\r\n\r\n")
+            .assured("the receiver writes a whole head")
+            + 4;
+        let head =
+            String::from_utf8(response[..head_end].to_vec()).assured("the response head is ASCII");
+        let body = &response[head_end..];
+        assert!(head.contains("content-encoding: gzip\r\n"), "{head}");
+        assert!(
+            head.contains(&format!("content-length: {}\r\n", body.len())),
+            "the head declares the compressed length: {head}"
+        );
+        let mut decoded = Vec::new();
+        flate2::read::GzDecoder::new(body)
+            .read_to_end(&mut decoded)
+            .assured("the body is one gzip stream");
+        assert_eq!(decoded.len(), 100_000);
+        assert!(decoded.iter().all(|byte| *byte == b'x'));
+        assert!(!receiver.stop().await.was_forced());
     }
 }
 
@@ -7150,6 +7298,43 @@ mod grpc_receiver_tests {
         let stop = receiver.stop().await;
         assert!(!stop.was_forced(), "{stop}");
         assert_eq!((stop.captured, stop.faults), (3, 0));
+    }
+
+    #[nervix_primitives::test]
+    async fn an_oversized_grpc_reply_exceeds_the_clients_receive_limit() {
+        let receiver = start().await;
+        receiver.script([GrpcAnswer::OversizedLogExportResponse]);
+        let mut connection = connect(&receiver).await;
+        let response = answer_head(&mut connection, message(0, b"export"))
+            .await
+            .assured("the receiver answers the scripted call");
+        let mut body = response.into_body();
+        let mut bytes = 0_usize;
+        while let Some(chunk) = nervix_primitives::time::timeout(WITHIN, body.data())
+            .await
+            .assured("the receiver makes progress while its client reads")
+        {
+            let chunk = chunk.assured("the scripted response body completes");
+            bytes = bytes
+                .checked_add(chunk.len())
+                .assured("the fixture's body fits in the test process");
+            body.flow_control()
+                .release_capacity(chunk.len())
+                .assured("the client releases exactly the bytes it read");
+        }
+        let trailers = body
+            .trailers()
+            .await
+            .assured("the scripted response ends with trailers")
+            .assured("the scripted response includes gRPC status trailers");
+        assert_eq!(
+            trailers.get("grpc-status"),
+            Some(&http::HeaderValue::from_static("0"))
+        );
+        assert!(bytes > 4 * 1024 * 1024 + 5, "{bytes} response bytes");
+        let stop = receiver.stop().await;
+        assert!(!stop.was_forced(), "{stop}");
+        assert_eq!((stop.captured, stop.faults), (1, 0));
     }
 
     #[nervix_primitives::test]

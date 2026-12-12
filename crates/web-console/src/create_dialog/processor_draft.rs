@@ -3,10 +3,10 @@
 //!
 //! Layer: edges.
 //!
-//! - **Owns.** Browser drafts for processor key expressions, node branches, state dependencies,
-//!   routes, and branch-boundary choices, composed with their ordered input lists and family
-//!   stages, the scoped references their pickers insert, and their conversion to current semantic
-//!   Models.
+//! - **Owns.** Browser drafts for processor key expressions, node parametrizations, state
+//!   dependencies, routes, and parametrization choices, composed with their ordered input lists and
+//!   family stages, the scoped references their pickers insert, and their conversion to current
+//!   semantic Models.
 //! - **Depends on.** Typed vocabulary, expression parsing, and the shared input list, window,
 //!   correlator, generator, inferencer, WASM processor and route drafts.
 //! - **Must not know.** Registry state, runtime execution, or session transport.
@@ -22,8 +22,8 @@ use error_stack::{Report, ResultExt as _};
 use nervix_models::{
     AckMode, CorrelatorName, CreateCorrelator, CreateDeduplicator, CreateGenerator,
     CreateInferencer, CreateJunction, CreateReingestor, CreateReorderer, CreateWasmProcessor,
-    CreateWindowProcessor, DeduplicatorName, Expression, FieldName, FieldReference, FieldScope,
-    GeneratorName, InferencerName, JunctionName, MaterializedStateDependency,
+    CreateWindowProcessor, DeduplicatorName, ErrorArms, Expression, FieldName, FieldReference,
+    FieldScope, GeneratorName, InferencerName, JunctionName, MaterializedStateDependency,
     MaterializedStatePolicy, Model, ModelKind, NodeParametrization, NodeRef, ParametrizerName,
     ProcessorInputs, ProcessorOutputs, ReingestorName, RelayName, ReordererName,
     RequestedResourceVersion, WasmProcessorName, WindowProcessorName,
@@ -34,6 +34,7 @@ use thiserror::Error;
 
 use super::{
     SelectedReference,
+    error_arms_draft::{ErrorArmsDraft, ErrorArmsList},
     ingestor_route_draft::{
         AssignmentDraft, IngestRouteDraft, IngestRouteDraftError, SetOnlyEmission,
     },
@@ -66,6 +67,22 @@ pub(super) enum ProcessorFamily {
 }
 
 impl ProcessorFamily {
+    /// Whether the family writes error arms of its own, which handle the failures before its
+    /// routes. A generator reads no input whose failure such an arm could handle.
+    pub(super) fn has_node_error_arms(self) -> bool {
+        match self {
+            Self::Junction
+            | Self::Deduplicator
+            | Self::Reorderer
+            | Self::Window
+            | Self::Correlator
+            | Self::Reingestor
+            | Self::Inferencer
+            | Self::Wasm => true,
+            Self::Generator => false,
+        }
+    }
+
     /// Whether one node-wide `PARAMETRIZED BY` or `UNPARAMETRIZED` declaration governs every input and
     /// route. Each reingestor route chooses an unparametrized or named destination.
     pub(super) fn declares_node_parametrization(self) -> bool {
@@ -148,7 +165,7 @@ impl ProcessorFamily {
         }
     }
 
-    /// The label of the node-wide branch choice, for the families that declare one.
+    /// The label of the node-wide parametrizer choice, for the families that declare one.
     pub(super) fn node_parametrization_label(self) -> Option<&'static str> {
         match self {
             Self::Junction => Some("Junction parametrization"),
@@ -557,6 +574,10 @@ pub(super) struct ProcessorDraft {
     pub(super) active_state: usize,
     pub(super) routes: Vec<IngestRouteDraft>,
     pub(super) active_route: usize,
+    /// The arms of the node itself, which handle the failures before its routes.
+    pub(super) node_error_arms: ErrorArmsDraft,
+    /// Which list of error arms the form edits.
+    pub(super) arms_list: ErrorArmsList,
     stage: ProcessorStage,
 }
 
@@ -573,6 +594,8 @@ impl ProcessorDraft {
             active_state: 0,
             routes: vec![IngestRouteDraft::default()],
             active_route: 0,
+            node_error_arms: ErrorArmsDraft::default(),
+            arms_list: ErrorArmsList::default(),
             stage: ProcessorStage::new(family),
         }
     }
@@ -913,7 +936,7 @@ impl ProcessorDraft {
         }
     }
 
-    /// Requires every reference the draft selected again: the branch, the relays, and the
+    /// Requires every reference the draft selected again: the parametrizer, the relays, and the
     /// resource and version an inferencer or WASM processor binds.
     pub(super) fn invalidate_references(&mut self) {
         self.parametrization.invalidate();
@@ -937,6 +960,33 @@ impl ProcessorDraft {
 
     pub(super) fn active_route_mut(&mut self) -> Option<&mut IngestRouteDraft> {
         self.routes.get_mut(self.active_route)
+    }
+
+    /// The list of error arms the form edits: the node's own, or the active route's. A generator
+    /// writes none of its own, so its form edits only its routes' arms.
+    pub(super) fn edited_error_arms(&self) -> Option<&ErrorArmsDraft> {
+        match self.arms_list {
+            ErrorArmsList::Node if self.family().has_node_error_arms() => {
+                Some(&self.node_error_arms)
+            }
+            ErrorArmsList::Node | ErrorArmsList::Route => match self.active_route() {
+                Some(route) => Some(&route.error_arms),
+                None => None,
+            },
+        }
+    }
+
+    /// The list of error arms the form edits, to change it.
+    pub(super) fn edited_error_arms_mut(&mut self) -> Option<&mut ErrorArmsDraft> {
+        match self.arms_list {
+            ErrorArmsList::Node if self.family().has_node_error_arms() => {
+                Some(&mut self.node_error_arms)
+            }
+            ErrorArmsList::Node | ErrorArmsList::Route => match self.active_route_mut() {
+                Some(route) => Some(&mut route.error_arms),
+                None => None,
+            },
+        }
     }
 
     pub(super) fn add_state(&mut self) {
@@ -1039,6 +1089,7 @@ impl ProcessorDraft {
             mode: self.mode,
             filter_where: input.filter,
             materialized_state: output.state,
+            error_arms: output.error_arms,
         })
     }
 
@@ -1063,6 +1114,7 @@ impl ProcessorDraft {
             mode: self.mode,
             filter_where: input.filter,
             materialized_state: output.state,
+            error_arms: output.error_arms,
         })
     }
 
@@ -1087,6 +1139,7 @@ impl ProcessorDraft {
             mode: self.mode,
             filter_where: input.filter,
             materialized_state: output.state,
+            error_arms: output.error_arms,
         })
     }
 
@@ -1112,6 +1165,7 @@ impl ProcessorDraft {
             mode: self.mode,
             filter_where: input.filter,
             materialized_state: output.state,
+            error_arms: output.error_arms,
         })
     }
 
@@ -1141,6 +1195,7 @@ impl ProcessorDraft {
             mode: self.mode,
             filter_where: None,
             materialized_state: output.state,
+            error_arms: output.error_arms,
         })
     }
 
@@ -1157,11 +1212,12 @@ impl ProcessorDraft {
             mode: self.mode,
             filter_where: input.filter,
             materialized_state: output.state,
+            error_arms: output.error_arms,
         })
     }
 
     /// A generator, whose source is one materialized relay rather than inputs, and whose routes
-    /// keep that relay's branch.
+    /// keep that relay's parametrization.
     fn build_generator(
         &self,
         generator: &GeneratorDraft,
@@ -1207,6 +1263,7 @@ impl ProcessorDraft {
             mode: self.mode,
             filter_where: input.filter,
             materialized_state: output.state,
+            error_arms: output.error_arms,
         })
     }
 
@@ -1221,7 +1278,6 @@ impl ProcessorDraft {
         let input = self.build_input()?;
         let guest = wasm.build()?;
         let output = self.build_output()?;
-        let global_error_policy = wasm.global_error_policy()?;
         Ok(CreateWasmProcessor {
             labels: Default::default(),
             name,
@@ -1232,11 +1288,11 @@ impl ProcessorDraft {
             resource_version: guest.binding.version,
             file: guest.binding.file,
             limits: guest.limits,
-            global_error_policy,
             rejected_state_policy: wasm.rejected_state,
             mode: self.mode,
             filter_where: input.filter,
             materialized_state: output.state,
+            error_arms: output.error_arms,
         })
     }
 
@@ -1295,9 +1351,18 @@ impl ProcessorDraft {
                 }
             }?);
         }
+        let error_arms = match self.node_error_arms.build() {
+            Ok(error_arms) => error_arms,
+            Err(error) => {
+                // The console shows a draft's outermost context, so it names the arms' own cause.
+                let cause = error.current_context().clone();
+                return Err(error.change_context(ProcessorDraftError::NodeErrorArms { cause }));
+            }
+        };
         Ok(ProcessorOutputParts {
             state,
             routes: ProcessorOutputs::new(routes),
+            error_arms,
         })
     }
 }
@@ -1330,10 +1395,14 @@ struct ProcessorInputParts {
 struct ProcessorOutputParts {
     state: Vec<MaterializedStateDependency>,
     routes: ProcessorOutputs,
+    /// The arms of the node itself.
+    error_arms: ErrorArms,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub(super) enum ProcessorDraftError {
+    #[error("Error arms of the node itself: {cause}")]
+    NodeErrorArms { cause: IngestRouteDraftError },
     #[error("Junction name is invalid")]
     JunctionName,
     #[error("Deduplicator name is invalid")]
@@ -1435,8 +1504,6 @@ pub(super) enum ProcessorDraftError {
     MaxMemoryZero,
     #[error("Enter MAX TABLE ELEMENTS as a whole number of table slots")]
     MaxTableElements,
-    #[error("Choose ON GLOBAL ERROR LOG or IGNORE")]
-    GlobalError,
     #[error("Materialized dependency {index}: choose a relay")]
     StateRelay { index: usize },
     #[error(

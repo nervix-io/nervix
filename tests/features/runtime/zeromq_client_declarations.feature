@@ -11,7 +11,8 @@ Feature: ZeroMQ client declarations
       """
       CREATE ZEROMQ CLIENT checked CONFIG {
         'addr' = '<address>',
-        'bind' = '<bind>'
+        'bind' = '<bind>',
+        'max_message_size' = '16777216'
       };
       """
 
@@ -26,6 +27,39 @@ Feature: ZeroMQ client declarations
       | 1            | tcp://127.0.0.1       | false | addr |
       | 3            | tcp://127.0.0.1       | false | addr |
 
+  # Every socket of a client holds what its peers send to the client's max_message_size, which has
+  # no default: a client without it, or with a size no socket can honor, is refused before it is
+  # stored.
+  Scenario Outline: ZeroMQ clients refuse a missing or unusable max_message_size at CREATE
+    Given a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    When these Plexus commands fail with "missing required client config key 'max_message_size'"
+      """
+      CREATE ZEROMQ CLIENT checked CONFIG {
+        'addr' = 'tcp://127.0.0.1:5555',
+        'bind' = 'true'
+      };
+      """
+    And these Plexus commands fail with "<refusal>"
+      """
+      CREATE ZEROMQ CLIENT checked CONFIG {
+        'addr' = 'tcp://127.0.0.1:5555',
+        'max_message_size' = '<size>'
+      };
+      """
+
+    Examples:
+      | cluster_size | size                | refusal                                                                 |
+      | 1            | 0                   | invalid client config key 'max_message_size': expected positive integer |
+      | 3            | 0                   | invalid client config key 'max_message_size': expected positive integer |
+      | 1            | 16MiB               | invalid client config key 'max_message_size': expected positive integer |
+      | 3            | 16MiB               | invalid client config key 'max_message_size': expected positive integer |
+      | 1            | 9223372036854775808 | invalid client config key 'max_message_size'                            |
+      | 3            | 9223372036854775808 | invalid client config key 'max_message_size'                            |
+
   Scenario Outline: ZeroMQ clients preserve their socket settings through SHOW CREATE
     Given a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus commands
@@ -36,7 +70,8 @@ Feature: ZeroMQ client declarations
       """
       CREATE ZEROMQ CLIENT checked CONFIG {
         'addr' = '<address>',
-        'bind' = '<bind>'
+        'bind' = '<bind>',
+        'max_message_size' = '16777216'
       };
       SHOW CREATE CLIENT checked;
       """
@@ -47,6 +82,10 @@ Feature: ZeroMQ client declarations
     And the last command output contains
       """
       'bind' = '<bind>'
+      """
+    And the last command output contains
+      """
+      'max_message_size' = '16777216'
       """
 
     Examples:
@@ -71,18 +110,20 @@ Feature: ZeroMQ client declarations
       CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE ZEROMQ CLIENT incoming CONFIG {
         'addr' = '{{zeromq_ingest_addr}}',
-        'bind' = 'true'
+        'bind' = 'true',
+        'max_message_size' = '16777216'
       };
       CREATE ZEROMQ PULL INGESTOR receive FROM incoming MODE NO ACK
         ON QUIESCE SUSPEND DECODE USING notification_codec
-        TO notifications INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO notifications INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE ZEROMQ CLIENT outgoing CONFIG {
         'addr' = '{{zeromq_emit_addr}}',
-        'bind' = 'false'
+        'bind' = 'false',
+        'max_message_size' = '16777216'
       };
       CREATE ZEROMQ PUSH EMITTER send FROM notifications TO outgoing
         MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s
-        ENCODE USING notification_codec INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        ENCODE USING notification_codec INHERIT ALL FLUSH IMMEDIATE;
       START;
       """
     And ZeroMQ message is published

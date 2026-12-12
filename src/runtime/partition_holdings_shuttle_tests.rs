@@ -39,11 +39,12 @@ fn unit() -> DomainNodeUnitRef {
 fn holdings(claimed: u64) -> UnitHoldings {
     UnitHoldings {
         parametrizer: ParametrizerName::parse("by_tenant")
-            .assured("the model branch name is valid"),
+            .assured("the model parametrizer name is valid"),
         epoch: PartitionEpochNumber::FIRST.next(),
         misplaced: MisplacedKeys::new(),
         claimed,
         claiming: 0,
+        waiting: 0,
     }
 }
 

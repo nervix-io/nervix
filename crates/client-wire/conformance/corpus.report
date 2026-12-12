@@ -137,12 +137,11 @@ DROPPED entity=Deduplicator/dedup_txns
 DROPPED entity=Reorderer/held
 DISCARDED kind=UndeliveredRecords items=18446744073709551615
 DISCARDED kind=HeldRows items=18446744073709551614
-DISCARDED kind=WindowRows items=18446744073709551613
-DISCARDED kind=WaitingRecords items=18446744073709551612
-DISCARDED kind=WaitingMessages items=18446744073709551611
-DISCARDED kind=RetainedPayloads items=18446744073709551610
-DISCARDED kind=RelayMessages items=18446744073709551609
-DISCARDED kind=UnprocessedMessages items=18446744073709551608
+DISCARDED kind=WaitingRecords items=18446744073709551613
+DISCARDED kind=WaitingMessages items=18446744073709551612
+DISCARDED kind=RetainedPayloads items=18446744073709551611
+DISCARDED kind=RelayMessages items=18446744073709551610
+DISCARDED kind=UnprocessedMessages items=18446744073709551609
 FRAME server_command_failed.nxsm
 REPLY 1 COMMAND failed reference=0192d4e4-7b36-7c3e-9f00-5b2d8c3a1e44 origin=Recovered message=str:636f6d6d6974746564207472616e73616374696f6e3b2071756965736365206c6576656c3a20454e544954595f5041555345
 DIAGNOSTIC span=7..12 message=str:756e657870656374656420746f6b656e202752454c415927
@@ -247,10 +246,19 @@ DIAGNOSTIC span=7..12 message=str:756e657870656374656420746f6b656e202752454c4159
 DIAGNOSTIC span=4294967295..4294967295 message=str:616e20656d707479207370616e206d61726b73206120706f736974696f6e
 DIAGNOSTIC span=none message=str:
 NODE name=node-1 live=true voter=true cordoned=false terminating=false
+NODE_HELD_MEMORY total=18446744073709551615
+NODE_HELD_LINE holder=0 bytes=0
+NODE_HELD_LINE holder=1 bytes=1
+NODE_HELD_LINE holder=2 bytes=18446744073709551615
+NODE_HELD_LINE holder=3 bytes=3
+NODE_HELD_LINE holder=4 bytes=4
+NODE_HELD_LINE holder=5 bytes=5
+NODE_HELD_LINE holder=6 bytes=6
 NODE_RECORD revision=18446744073709551615 cpu_count=24 memory_limit=none architecture=str:7838365f3634
 NODE_TAG key=str:6f776e6572 value=str:4461746120ce943d4f7073
 NODE_TAG key=str:7a6f6e65 value=str:6575
 NODE name=node-2 live=true voter=false cordoned=true terminating=true
+NODE_HELD_MEMORY unavailable=str:746865206e6f6465206c656674206265666f726520697420616e737765726564
 NODE_RECORD none
 NODE name=node-3 live=false voter=true cordoned=false terminating=false
 NODE_LOSS incarnation=18446744073709551615 since=1790000000123456789 term=5
@@ -321,13 +329,12 @@ DIAGNOSTIC span=7..12 message=str:756e657870656374656420746f6b656e202752454c4159
 DIAGNOSTIC span=4294967295..4294967295 message=str:616e20656d707479207370616e206d61726b73206120706f736974696f6e
 DIAGNOSTIC span=none message=str:
 STOP domain=tenant ending=completed
-STOP_NODE name=node-1 cuts=14
+STOP_NODE name=node-1 cuts=13
 STOP_CUT entity=WindowProcessor/collection_window kind=NodeWorkInMotion items=18446744073709551615
 STOP_CUT entity=WindowProcessor/collection_window kind=RelayBatchesInMotion items=18446744073709551615
 STOP_CUT entity=WindowProcessor/collection_window kind=RelayAdmitting items=18446744073709551615
 STOP_CUT entity=WindowProcessor/collection_window kind=EmitterRecordsInMotion items=18446744073709551615
 STOP_CUT entity=WindowProcessor/collection_window kind=PublishOnTheWire items=18446744073709551615
-STOP_CUT entity=WindowProcessor/collection_window kind=WindowAcknowledgements items=18446744073709551615
 STOP_CUT entity=WindowProcessor/collection_window kind=ReordererRows items=18446744073709551615
 STOP_CUT entity=WindowProcessor/collection_window kind=CorrelatorRecords items=18446744073709551615
 STOP_CUT entity=WindowProcessor/collection_window kind=RequiredWaitMessages items=18446744073709551615
@@ -344,13 +351,12 @@ DIAGNOSTIC span=7..12 message=str:756e657870656374656420746f6b656e202752454c4159
 DIAGNOSTIC span=4294967295..4294967295 message=str:616e20656d707479207370616e206d61726b73206120706f736974696f6e
 DIAGNOSTIC span=none message=str:
 STOP domain=tenant ending=enforced by=operator:0192d4e4-7b36-7c3e-9f00-5b2d8c3a1e44
-STOP_NODE name=node-1 cuts=14
+STOP_NODE name=node-1 cuts=13
 STOP_CUT entity=WindowProcessor/collection_window kind=NodeWorkInMotion items=18446744073709551615
 STOP_CUT entity=WindowProcessor/collection_window kind=RelayBatchesInMotion items=18446744073709551615
 STOP_CUT entity=WindowProcessor/collection_window kind=RelayAdmitting items=18446744073709551615
 STOP_CUT entity=WindowProcessor/collection_window kind=EmitterRecordsInMotion items=18446744073709551615
 STOP_CUT entity=WindowProcessor/collection_window kind=PublishOnTheWire items=18446744073709551615
-STOP_CUT entity=WindowProcessor/collection_window kind=WindowAcknowledgements items=18446744073709551615
 STOP_CUT entity=WindowProcessor/collection_window kind=ReordererRows items=18446744073709551615
 STOP_CUT entity=WindowProcessor/collection_window kind=CorrelatorRecords items=18446744073709551615
 STOP_CUT entity=WindowProcessor/collection_window kind=RequiredWaitMessages items=18446744073709551615
@@ -367,13 +373,12 @@ DIAGNOSTIC span=7..12 message=str:756e657870656374656420746f6b656e202752454c4159
 DIAGNOSTIC span=4294967295..4294967295 message=str:616e20656d707479207370616e206d61726b73206120706f736974696f6e
 DIAGNOSTIC span=none message=str:
 STOP domain=tenant ending=enforced by=licensing
-STOP_NODE name=node-1 cuts=14
+STOP_NODE name=node-1 cuts=13
 STOP_CUT entity=WindowProcessor/collection_window kind=NodeWorkInMotion items=18446744073709551615
 STOP_CUT entity=WindowProcessor/collection_window kind=RelayBatchesInMotion items=18446744073709551615
 STOP_CUT entity=WindowProcessor/collection_window kind=RelayAdmitting items=18446744073709551615
 STOP_CUT entity=WindowProcessor/collection_window kind=EmitterRecordsInMotion items=18446744073709551615
 STOP_CUT entity=WindowProcessor/collection_window kind=PublishOnTheWire items=18446744073709551615
-STOP_CUT entity=WindowProcessor/collection_window kind=WindowAcknowledgements items=18446744073709551615
 STOP_CUT entity=WindowProcessor/collection_window kind=ReordererRows items=18446744073709551615
 STOP_CUT entity=WindowProcessor/collection_window kind=CorrelatorRecords items=18446744073709551615
 STOP_CUT entity=WindowProcessor/collection_window kind=RequiredWaitMessages items=18446744073709551615
@@ -479,7 +484,7 @@ EVENT NOTICE level=Warning kind=Licensing message=str:726566726573685f6f76657264
 FRAME server_notice_membership.nxsm
 EVENT NOTICE level=Info kind=Membership message=str:6e6f646520276e6f64652d3227207265737461727465642028696e6361726e6174696f6e203137393338343536323731313436333036353629
 FRAME server_notice_runtime.nxsm
-EVENT NOTICE level=Error kind=Runtime message=str:696e676573746f7220276f72646572735f696e272067656e6572616c206572726f7220696e20646f6d61696e202774656e616e74273a206465636f64652072656a656374696f6e error=Codec node=Ingestor/orders_in
+EVENT NOTICE level=Error kind=Runtime message=str:696e676573746f7220276f72646572735f696e27206d657373616765206572726f7220696e20646f6d61696e202774656e616e74273a206465636f64652072656a656374696f6e error=Codec node=Ingestor/orders_in
 FRAME server_producer_admission.nxsm
 EVENT PRODUCER_ADMISSION producer=19 admission=Suspended
 FRAME server_producer_credit_granted.nxsm

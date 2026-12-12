@@ -34,7 +34,7 @@ fn mysql_conflict_clause<'src>()
 pub(super) fn mode<'src>()
 -> impl Parser<'src, &'src [Token], MySqlTablePublishingMode, extra::Err<ParseError<'src>>> + Clone
 {
-    request_mode!(MySqlTablePublishingMode)
+    request_mode!(MySqlTablePublishingMode, MySqlTableEmitter)
 }
 pub(super) fn table_body<'src>()
 -> impl Parser<'src, &'src [Token], ParsedDestination<MySqlTableEmitter>, extra::Err<ParseError<'src>>>
@@ -100,7 +100,7 @@ mod tests {
             let source = format!(
                 "CREATE MYSQL TABLE EMITTER outgoing FROM events TO db TABLE '{table}' MODE ACK \
                  RETRY POLICY BACKOFF 10ms MAX 1s VALUES {{ 'seq' = input.seq }} ON CONFLICT DO \
-                 UPDATE BATCH MAX MESSAGES 2 MAX SIZE 1MiB FLUSH IMMEDIATE ON GENERAL ERROR LOG;"
+                 UPDATE BATCH MAX MESSAGES 2 MAX SIZE 1MiB FLUSH IMMEDIATE;"
             );
             let model = parse_create_emitter(&source).expect("a current table path parses");
             let canonical = model.to_canonical_plexus().expect("the emitter formats");
@@ -118,7 +118,7 @@ mod tests {
             let source = format!(
                 "CREATE MYSQL TABLE EMITTER outgoing FROM events TO db TABLE '{table}' MODE ACK \
                  RETRY POLICY BACKOFF 10ms MAX 1s VALUES {{ 'seq' = input.seq }} BATCH MAX \
-                 MESSAGES 2 MAX SIZE 1MiB FLUSH IMMEDIATE ON GENERAL ERROR LOG;"
+                 MESSAGES 2 MAX SIZE 1MiB FLUSH IMMEDIATE;"
             );
             assert!(parse_create_emitter(&source).is_err(), "{table}");
         }

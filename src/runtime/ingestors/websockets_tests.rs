@@ -62,7 +62,8 @@ fn planned_connection(
                 config: vec![ClientConfigEntry {
                     key: "endpoint".to_string(),
                     value: "ws://127.0.0.1:9".to_string(),
-                }],
+                }]
+                .into(),
             }),
             Model::Ingestor(CreateIngestor {
                 labels: Default::default(),
@@ -84,7 +85,7 @@ fn planned_connection(
                     },
                 ),
                 timestamp_source: None,
-                general_error_policy: GeneralErrorPolicy::Log,
+                error_arms: nervix_models::ErrorArms::NONE,
                 filter_where: None,
             }),
         ],

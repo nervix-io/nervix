@@ -105,8 +105,8 @@ Feature: Typed error qualification through public streams
       CREATE SCHEMA calculation (tenant STRING, id STRING);
       CREATE SCHEMA calculation_error (source_id STRING);
       CREATE SCHEMA tenant_branch (tenant STRING);
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m;
-      CREATE PARAMETRIZER by_other_tenant SCHEMA tenant_branch TTL 5m;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
+      CREATE PARAMETRIZER by_other_tenant SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY calculations SCHEMA calculation PARAMETRIZED BY by_tenant;
       CREATE RELAY calculation_results SCHEMA calculation PARAMETRIZED BY by_tenant;
       CREATE RELAY calculation_errors SCHEMA calculation_error PARAMETRIZED BY by_other_tenant;
@@ -191,16 +191,14 @@ Feature: Typed error qualification through public streams
       CREATE POSTGRES TABLE EMITTER direct_values FROM secret_events
         TO database TABLE 'existing_events'
         MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s VALUES { "id" = input.id, "secret" = input.secret } BATCH MAX MESSAGES 64 MAX SIZE 1MiB
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       """
     When these Plexus commands are executed on the leader node
       """
       CREATE POSTGRES TABLE EMITTER direct_values_allowed FROM secret_events
         TO database TABLE 'existing_events'
         MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s VALUES { "id" = input.id, "secret" = leak_sensitive(input.secret) } BATCH MAX MESSAGES 64 MAX SIZE 1MiB
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       """
 
     Examples:
@@ -242,7 +240,7 @@ Feature: Typed error qualification through public streams
         FROM WIRE SCHEMA calculation_wire
         TO SCHEMA calculation;
       CREATE SCHEMA tenant_branch (tenant STRING);
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY calculations SCHEMA calculation PARAMETRIZED BY by_tenant;
       CREATE RELAY calculation_results SCHEMA calculation_result PARAMETRIZED BY by_tenant;
       CREATE RELAY calculation_errors SCHEMA calculation_error PARAMETRIZED BY by_tenant;
@@ -254,8 +252,7 @@ Feature: Typed error qualification through public streams
         TO calculations
           INHERIT ALL
           PARAMETRIZED BY by_tenant SET tenant = message.tenant
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE JUNCTION calculate
         FROM calculations
         PARAMETRIZED BY by_tenant

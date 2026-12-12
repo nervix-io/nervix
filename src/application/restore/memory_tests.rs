@@ -140,8 +140,11 @@ impl Keyspace {
             .assured("the test key columns have the key schema");
         let encoded = RuntimeRecordBatch::encode_arrow_snapshot_projection(
             &Executor::default(),
-            4 * 1024 * 1024,
-            4 * 1024 * 1024,
+            crate::runtime_schema::SectionEncoding {
+                projection: 4 * 1024 * 1024,
+                writer: 0,
+                encoded: 4 * 1024 * 1024,
+            },
             move || {
                 RuntimeRecordBatch::from_record_batch(StdArc::clone(&schema), batch.clone())
                     .map_err(|error| {

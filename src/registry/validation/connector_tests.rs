@@ -17,19 +17,19 @@ use std::fs;
 use nervix_models::{
     AckMode, AckWindow, ClientConfigEntry, ClientConfigSchemaError, ClientName, CodecName,
     CodecWireFormat, CreateClientHttp, CreateClientPrometheus, CreateClientS3, CreateClientSqs,
-    CreateWireSchema, EmitterEntityKind, ErrorArms, FlushPolicy, GeneralErrorPolicy,
-    HttpEmitterEntity, HttpEndpointIngestor, HttpIngestor, HttpRequestFieldError,
-    HttpRequestIngestMode, HttpRequestIngestor, IcebergCatalog, IcebergTableEmitter,
-    IngestorEntity, IngestorName, JsonType, KafkaConsumerGroupName, KafkaEmitter, KafkaIngestMode,
-    KafkaIngestor, KafkaOffsetMode, KafkaTopicEmitter, KafkaTopicIngestor, MaterializedRelayState,
+    CreateWireSchema, EmitterEntityKind, ErrorArms, FlushPolicy, HttpEndpointIngestor,
+    HttpIngestor, HttpRequestFieldError, HttpRequestIngestMode, HttpRequestIngestor,
+    IcebergCatalog, IcebergTableEmitter, IngestorEntity, IngestorName, JsonType,
+    KafkaConsumerGroupName, KafkaEmitter, KafkaIngestMode, KafkaIngestor, KafkaOffsetMode,
+    KafkaTopicEmitter, KafkaTopicIngestor, LostInFlightAction::Resend, MaterializedRelayState,
     MqttIngestMode, MqttIngestor, MqttQos, MqttSession, MqttTopicIngestor, NatsEmitter,
     NatsSubjectEmitter, OtelAggregationTemporality, OtelLogsEmitter, OtelMetric, OtelValueMapping,
     PostgresEmitter, PostgresTableEmitter, ProcessorInputs, ProcessorOutputs,
     PrometheusApiRootError, PulsarEmitter, PulsarEmitterEntity, PulsarTopicEmitter,
     RabbitMqEmitter, RabbitMqEmitterEntity, RabbitMqQueueEmitter, RetryPolicy,
     RouteParametrization, SentryEmitter, SentryEventEmitter, SignalingProtobufConfig,
-    SqsEmitterEntity, SyslogCollectorEmitter, SyslogEmitter, SyslogListenerIngestor,
-    WireSchemaField, WireSchemaName, ZeroMqEmitter, ZeroMqPushEmitter,
+    SqsEmitterEntity, SyslogCollectorEmitter, SyslogEmitter, WireSchemaField, WireSchemaName,
+    ZeroMqEmitter, ZeroMqPushEmitter,
 };
 use nonzero_ext::nonzero;
 
@@ -37,11 +37,12 @@ use super::*;
 use crate::registry::{
     storage::Registry,
     test_fixtures::{
-        TOO_LONG_DURATION_TEXT, branch, branch_for_relay, branch_schema, branch_schema_with_types,
-        client_model, codec, emitter, endpoint, explicitly_unparametrized_relay,
-        ingestor_statement, jaq_native_codec, named, parametrized_by, protobuf_codec, relay,
-        relay_parametrized_by, relay_parametrized_by_relay_branch, schema, signaling_protocol,
-        temp_db_path, unparametrized_transforming_outputs, vhost, wire_schema,
+        TOO_LONG_DURATION_TEXT, branch_schema, branch_schema_with_types, client_model, codec,
+        emitter, emitter_retry_policy, endpoint, explicitly_unparametrized_relay,
+        ingestor_statement, jaq_native_codec, named, parametrized_by, parametrizer,
+        parametrizer_for_relay, protobuf_codec, relay, relay_parametrized_by,
+        relay_parametrized_by_relay_parametrizer, schema, signaling_protocol, temp_db_path,
+        unparametrized_transforming_outputs, vhost, wire_schema,
     },
 };
 
@@ -50,7 +51,15 @@ fn without_limit(pacing: nervix_models::RetryPolicy) -> nervix_models::EmitterRe
     nervix_models::EmitterRetryPolicy {
         pacing,
         give_up_after: None,
+        lost_in_flight: None,
     }
+}
+
+/// NATS SUBJECT requires a declared action even in fixtures whose assertion concerns another rule.
+fn nats_subject_without_limit(pacing: RetryPolicy) -> nervix_models::EmitterRetryPolicy {
+    let mut retry = without_limit(pacing);
+    retry.lost_in_flight = Some(nervix_models::LostInFlightAction::Resend);
+    retry
 }
 
 #[test]
@@ -650,56 +659,6 @@ fn direct_values_type_failure_keeps_the_vm_compile_cause() {
 }
 
 #[test]
-fn http_request_type_failure_keeps_the_vm_compile_cause() {
-    let domain: DomainName = named("default");
-    let Model::Emitter(mut emitter) = emitter("emit", "events", "event_codec", "broker_out") else {
-        panic!("the emitter fixture constructs an emitter model");
-    };
-    let identifier = ModelName::from(&emitter.name);
-    emitter.body = nervix_models::EmitterBody::WithoutBody;
-    *emitter.connector = EmitterEntity::Http(HttpEmitter::Request(HttpRequestEmitter {
-        mode: nervix_models::HttpRequestPublishingMode::Ack {
-            retry_policy: without_limit(nervix_models::RetryPolicy {
-                backoff: "250ms".to_string(),
-                max_backoff: "30s".to_string(),
-            }),
-        },
-        client: named("api"),
-        method: nervix_plexus::parse_expression("input.value")
-            .expect("a field reference is a valid expression"),
-        path: nervix_plexus::parse_expression("'/events'")
-            .expect("a string literal is a valid expression"),
-    }));
-    let schema = CreateSchema {
-        labels: Default::default(),
-        name: named("event"),
-        fields: vec![SchemaField {
-            name: named("value"),
-            ty: ParseAsType::I64,
-            optional: false,
-            sensitive: false,
-        }],
-    };
-    let error = validate_http_request_expressions(
-        &domain,
-        &identifier,
-        &ModelIndex::new(),
-        &emitter,
-        &schema,
-        &schema,
-    )
-    .expect_err("HTTP METHOD must be an exact STRING");
-    assert!(matches!(
-        error.current_context(),
-        RegistryError::InvalidModel { domain, identifier, reason }
-            if domain == "default"
-                && identifier == "emit"
-                && reason.contains("HTTP METHOD and PATH require exact non-sensitive STRING")
-    ));
-    assert!(error.contains::<nervix_vm::CompileError>());
-}
-
-#[test]
 fn otel_literal_domains_are_admitted_by_the_registry_with_typed_refusals() {
     let domain = DomainName::parse("default").expect("valid domain");
     let identifier: ModelName = named("outgoing");
@@ -761,6 +720,8 @@ fn otel_mapping_contract_validates_signal_keys_before_runtime() {
     };
     let identifier = ModelName::from(&emitter.name);
     emitter.body = nervix_models::EmitterBody::Values;
+    // An OTEL emitter requires BATCH, so the mapping contract is checked on a batched one.
+    emitter.batch = Some(batch_policy(100, "1MiB"));
 
     let models = ModelIndex::new();
 
@@ -868,7 +829,7 @@ fn sqs_fifo_group_is_validated_at_emitter_creation() {
                     "tenant_branch_schema",
                     &[("tenant", ParseAsType::String)],
                 ),
-                branch("tenant_branch", "tenant_branch_schema"),
+                parametrizer("tenant_branch", "tenant_branch_schema"),
                 relay_parametrized_by("tenant_events", "event_schema", "tenant_branch"),
                 Model::ClientSqs(CreateClientSqs {
                     labels: Default::default(),
@@ -891,7 +852,8 @@ fn sqs_fifo_group_is_validated_at_emitter_creation() {
                             key: "secret_access_key".to_string(),
                             value: "fixture-secret".to_string(),
                         },
-                    ],
+                    ]
+                    .into(),
                 }),
             ],
         )
@@ -975,7 +937,6 @@ fn emitter_header_invocations_are_rejected_for_unsupported_emitters() {
         },
         mode: AckMode::Attached,
         error_arms: nervix_models::ErrorArms::NONE,
-        general_error_policy: GeneralErrorPolicy::Log,
         construction: nervix_plexus::parse_route_construction(
             "INHERIT ALL INVOKE write_header(\"tenant\", input.tenant)",
         )
@@ -1081,7 +1042,6 @@ fn a_repeated_literal_header_write_is_refused_where_the_emitter_keeps_one_value_
         },
         mode: AckMode::Attached,
         error_arms: nervix_models::ErrorArms::NONE,
-        general_error_policy: GeneralErrorPolicy::Log,
         construction: nervix_plexus::parse_route_construction(
             "INHERIT ALL INVOKE write_header('route', 'a'), write_header('tenant', input.tenant), \
              write_header('route', 'b')",
@@ -1149,10 +1109,7 @@ fn a_repeated_literal_header_write_is_refused_where_the_emitter_keeps_one_value_
 
     *emitter.connector = EmitterEntity::RabbitMq(RabbitMqEmitter::Queue(RabbitMqQueueEmitter {
         mode: nervix_models::RabbitMqQueuePublishingMode::NoAck {
-            retry_policy: without_limit(nervix_models::RetryPolicy {
-                backoff: "250ms".to_string(),
-                max_backoff: "30s".to_string(),
-            }),
+            retry_policy: emitter_retry_policy("250ms", "30s", Some(Resend)),
         },
         client: named("rabbitmq_main"),
         queue: named("events_out"),
@@ -1163,30 +1120,12 @@ fn a_repeated_literal_header_write_is_refused_where_the_emitter_keeps_one_value_
         "route",
     );
 
-    // HTTP records field names in lowercase, so two spellings of one name are one name.
-    *emitter.connector = EmitterEntity::Http(HttpEmitter::Request(HttpRequestEmitter {
-        mode: nervix_models::HttpRequestPublishingMode::Ack {
-            retry_policy: without_limit(nervix_models::RetryPolicy {
-                backoff: "250ms".to_string(),
-                max_backoff: "30s".to_string(),
-            }),
-        },
-        client: named("api"),
-        method: Expression::Literal(nervix_models::Literal::String("POST".to_string())),
-        path: Expression::Literal(nervix_models::Literal::String("/events".to_string())),
-    }));
+    // Names that differ in letter case are two names where an emitter keeps them exactly.
     emitter.construction = nervix_plexus::parse_route_construction(
         "INHERIT ALL INVOKE write_header('X-Route', 'a'), write_header('Tenant', input.tenant), \
          write_header('x-route', 'b')",
     )
     .expect("valid construction");
-    refused(
-        &emitter,
-        EmitterEntityKind::Http(HttpEmitterEntity::Request),
-        "x-route",
-    );
-
-    // Names that differ in letter case are two names where an emitter keeps them exactly.
     *emitter.connector = EmitterEntity::Pulsar(PulsarEmitter::Topic(PulsarTopicEmitter {
         mode: nervix_models::PulsarTopicPublishingMode::NoAck {
             retry_policy: without_limit(nervix_models::RetryPolicy {
@@ -1217,7 +1156,7 @@ fn a_repeated_literal_header_write_is_refused_where_the_emitter_keeps_one_value_
     validate(&emitter).expect("a Kafka record keeps both headers");
     *emitter.connector = EmitterEntity::Nats(NatsEmitter::Subject(NatsSubjectEmitter {
         mode: nervix_models::NatsSubjectPublishingMode::NoAck {
-            retry_policy: without_limit(nervix_models::RetryPolicy {
+            retry_policy: nats_subject_without_limit(nervix_models::RetryPolicy {
                 backoff: "250ms".to_string(),
                 max_backoff: "30s".to_string(),
             }),
@@ -1264,7 +1203,8 @@ fn mqtt_instances_greater_than_one_are_valid() {
                 config: vec![nervix_models::MqttConfigEntry {
                     key: "addr".to_string(),
                     value: "mqtt://localhost:1883".to_string(),
-                }],
+                }]
+                .into(),
             }),
             relay("notifications", "event_schema"),
             Model::Ingestor(CreateIngestor {
@@ -1288,7 +1228,7 @@ fn mqtt_instances_greater_than_one_are_valid() {
                     },
                 ),
                 timestamp_source: None,
-                general_error_policy: GeneralErrorPolicy::Log,
+                error_arms: nervix_models::ErrorArms::NONE,
                 filter_where: None,
             }),
         ],
@@ -1372,7 +1312,7 @@ fn ingestor_timestamp_field_must_use_rfc3339_schema_type() {
                 timestamp_source: Some(IngestTimestampSource::At(
                     FieldName::parse("occurred_at").expect("valid field name"),
                 )),
-                general_error_policy: GeneralErrorPolicy::Log,
+                error_arms: nervix_models::ErrorArms::NONE,
 
                 filter_where: None,
             }),
@@ -1400,7 +1340,7 @@ fn client_ingestor(mode: nervix_models::ClientIngestMode) -> Model {
             rate_limits: nervix_models::RateLimits::NONE,
         }),
         timestamp_source: None,
-        general_error_policy: GeneralErrorPolicy::Log,
+        error_arms: nervix_models::ErrorArms::NONE,
         filter_where: None,
     })
 }
@@ -1844,9 +1784,9 @@ fn ingestor_route_validation_accepts_explicit_projection() {
                 }),
                 codec("event_codec", "event_schema"),
                 client_model("broker"),
-                relay_parametrized_by_relay_branch("notifications", "transformed_schema"),
+                relay_parametrized_by_relay_parametrizer("notifications", "transformed_schema"),
                 branch_schema("tenant_branch", &["tenant"]),
-                branch_for_relay("notifications", "tenant_branch"),
+                parametrizer_for_relay("notifications", "tenant_branch"),
                 Model::Ingestor(CreateIngestor {
                     labels: Default::default(),
                     name: IngestorName::parse("ing").expect("valid identifier"),
@@ -1888,7 +1828,7 @@ fn ingestor_route_validation_accepts_explicit_projection() {
                         },
                     ),
                     timestamp_source: None,
-                    general_error_policy: GeneralErrorPolicy::Log,
+                    error_arms: nervix_models::ErrorArms::NONE,
                     filter_where: None,
                 }),
             ],
@@ -1977,7 +1917,7 @@ fn ingestor_filter_map_compile_errors_are_reported_on_leader() {
                     },
                 ),
                 timestamp_source: None,
-                general_error_policy: GeneralErrorPolicy::Log,
+                error_arms: nervix_models::ErrorArms::NONE,
 
                 filter_where: None,
             }),
@@ -2077,7 +2017,7 @@ fn ingestor_inherit_all_except_rejects_required_uninitialized_field() {
                     },
                 ),
                 timestamp_source: None,
-                general_error_policy: GeneralErrorPolicy::Log,
+                error_arms: nervix_models::ErrorArms::NONE,
 
                 filter_where: None,
             }),
@@ -2129,12 +2069,12 @@ fn emitter_accepts_same_schema_inputs_from_different_named_branches() {
                 relay_parametrized_by("source_a", "event_schema", "branch_a"),
                 relay_parametrized_by("source_b", "event_schema", "branch_b"),
                 branch_schema("value_branch", &["value"]),
-                branch("branch_a", "value_branch"),
-                branch("branch_b", "value_branch"),
+                parametrizer("branch_a", "value_branch"),
+                parametrizer("branch_b", "value_branch"),
                 Model::Emitter(emitter),
             ],
         )
-        .expect("emitters may consume different named branches of one declared schema");
+        .expect("emitters may consume different named parametrizations of one declared schema");
 
     let dataflow = registry
         .active_graph(&domain)
@@ -2235,17 +2175,17 @@ fn emitter_materialized_state_must_match_every_input_branch() {
                 relay_parametrized_by("source_b", "event_schema", "branch_b"),
                 Model::Relay(profiles),
                 branch_schema("value_branch", &["value"]),
-                branch("branch_a", "value_branch"),
-                branch("branch_b", "value_branch"),
+                parametrizer("branch_a", "value_branch"),
+                parametrizer("branch_b", "value_branch"),
                 Model::Emitter(emitter),
             ],
         )
-        .expect_err("materialized state must match every emitter input branch");
+        .expect_err("materialized state must match every emitter input's parametrization");
 
     assert!(
         format!("{error:#}").contains(
             "emitter materialized state requires relay 'source_b' and materialized relay \
-             'profiles' to use the same exact branch"
+             'profiles' to use the same exact parametrization"
         ),
         "unexpected error: {error:#}"
     );
@@ -2285,6 +2225,7 @@ fn sentry_emitter_rejects_http_client() {
                 codec("event_codec", "event_schema"),
                 Model::ClientHttp(CreateClientHttp {
                     labels: Default::default(),
+                    max_requests: None,
                     name: named("sentry_main"),
                     mount: None,
                     config: vec![
@@ -2296,7 +2237,8 @@ fn sentry_emitter_rejects_http_client() {
                             key: "timeout_ms".to_string(),
                             value: "5000".to_string(),
                         },
-                    ],
+                    ]
+                    .into(),
                 }),
                 relay("notifications", "event_schema"),
                 Model::Emitter(sentry_emitter),
@@ -2309,66 +2251,6 @@ fn sentry_emitter_rejects_http_client() {
             "SENTRY EVENT emitter requires a SENTRY client, found HTTP client 'sentry_main'"
         ),
         "unexpected error: {error:#}"
-    );
-
-    let _ = fs::remove_dir_all(path);
-}
-
-#[test]
-fn a_syslog_ingestor_rejects_a_client_of_another_connector() {
-    let path = temp_db_path();
-    let registry = Registry::open(&path).expect("registry should open");
-    let domain = DomainName::parse("default").expect("valid domain");
-
-    let error = registry
-        .apply_batch(
-            &domain,
-            vec![
-                schema("event_schema"),
-                wire_schema("event_wire"),
-                codec("event_codec", "event_schema"),
-                client_model("collector"),
-                relay("notifications", "event_schema"),
-                Model::Ingestor(CreateIngestor {
-                    labels: Default::default(),
-                    name: named("syslog_ing"),
-                    output_routes: unparametrized_transforming_outputs("notifications"),
-                    input: nervix_models::IngestorInput::Transport(
-                        nervix_models::TransportIngestorInput {
-                            source: IngestorEntity::from(SyslogListenerIngestor {
-                                client: named("collector"),
-                                mode: nervix_models::SyslogIngestMode::NoAck,
-                                rate_limits: nervix_models::RateLimits::NONE,
-                                quiesce: nervix_models::IngestQuiesceMode::Drop,
-                            }),
-                            codec: named("event_codec"),
-                        },
-                    ),
-                    timestamp_source: None,
-                    general_error_policy: GeneralErrorPolicy::Log,
-                    filter_where: None,
-                }),
-            ],
-        )
-        .expect_err("a SYSLOG LISTENER ingestor must reject a KAFKA client");
-
-    assert_eq!(
-        error.current_context(),
-        &RegistryError::IngestorClientConnectorMismatch {
-            domain: domain.clone(),
-            ingestor: named("syslog_ing"),
-            kind: nervix_models::IngestorEntityKind::Syslog(
-                nervix_models::SyslogIngestorEntity::Listener
-            ),
-            client: named("collector"),
-            required: nervix_models::ConnectorKind::Syslog,
-            found: nervix_models::ConnectorKind::Kafka,
-        }
-    );
-    assert_eq!(
-        error.current_context().to_string(),
-        "SYSLOG LISTENER ingestor 'syslog_ing' in domain 'default' requires a SYSLOG client, but \
-         client 'collector' is a KAFKA client"
     );
 
     let _ = fs::remove_dir_all(path);
@@ -2415,7 +2297,7 @@ fn an_endpoint_ingestor_rejects_an_endpoint_of_the_other_type() {
                         },
                     ),
                     timestamp_source: None,
-                    general_error_policy: GeneralErrorPolicy::Log,
+                    error_arms: nervix_models::ErrorArms::NONE,
                     filter_where: None,
                 }),
             ],
@@ -2488,7 +2370,7 @@ fn an_iceberg_emitter_rejects_a_catalog_client_of_another_connector() {
                     labels: Default::default(),
                     name: named("lake"),
                     mount: None,
-                    config: Vec::new(),
+                    config: Default::default(),
                 }),
                 client_model("catalog"),
                 relay("notifications", "event_schema"),
@@ -2550,7 +2432,8 @@ fn a_prometheus_client_is_created_only_with_a_config_its_source_can_use() {
                     key: (*key).to_string(),
                     value: (*value).to_string(),
                 })
-                .collect(),
+                .collect::<Vec<_>>()
+                .into(),
         })
     };
 
@@ -2637,7 +2520,7 @@ fn literal_nats_reply_subjects_are_validated_before_execution() {
         client: named("nats_main"),
         subject: named("requests"),
         mode: nervix_models::NatsSubjectPublishingMode::NoAck {
-            retry_policy: without_limit(RetryPolicy {
+            retry_policy: nats_subject_without_limit(RetryPolicy {
                 backoff: "250ms".to_string(),
                 max_backoff: "30s".to_string(),
             }),
@@ -2945,10 +2828,7 @@ fn a_routing_key_is_an_exact_non_null_non_sensitive_string() {
         emitter.connector = Box::new(EmitterEntity::RabbitMq(
             nervix_models::RabbitMqEmitter::Exchange(nervix_models::RabbitMqExchangeEmitter {
                 mode: nervix_models::RabbitMqExchangePublishingMode::NoAck {
-                    retry_policy: without_limit(RetryPolicy {
-                        backoff: "1s".to_string(),
-                        max_backoff: "30s".to_string(),
-                    }),
+                    retry_policy: emitter_retry_policy("1s", "30s", Some(Resend)),
                 },
                 client: named("rabbit_main"),
                 exchange: nervix_models::RabbitMqExchangeName::parse("events")

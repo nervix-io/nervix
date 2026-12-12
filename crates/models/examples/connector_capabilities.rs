@@ -14,15 +14,16 @@
 )]
 
 use nervix_models::{
-    BufferBound, BufferCapacity, BufferOverflow, ChoiceRequirement, ClientConfigFile,
-    ClientConfigKey, ClientConfigNamespace, ClientConfigOwner, ClientConfigPresence,
-    ClientConfigValue, ClientDeclaration, ClientPooling, ConnectorKind, DeclaredBounds,
-    DeclaredPolls, EmitterBatchLegality, EmitterBodyForm, EmitterEntityCapabilities,
-    EmitterEntityKind, EmitterInstancingCapability, EmitterReferenceKind, ExternalAnswers,
-    ExternalCodeDeclaration, ExternalOutcomeDeclaration, HeaderModel, IngestorDrive,
-    IngestorEntityCapabilities, IngestorEntityKind, IngestorHostPolicy, IngestorReferenceKind,
-    LocatorDeclaration, LocatorName, OmittedDeadline, OptionDeclaration, OptionForm,
-    OptionPresence, OptionValue, OtelEmitterEntity, OtelValueField, PollIntakeBatch,
+    BufferBound, BufferCapacity, BufferOverflow, ChoiceRequirement, ClientConfigEntity,
+    ClientConfigFile, ClientConfigKey, ClientConfigNamespace, ClientConfigOwner,
+    ClientConfigPresence, ClientConfigReaders, ClientConfigValue, ClientDeclaration, ClientPooling,
+    ConnectorKind, DeclaredBounds, DeclaredPolls, EmitterBatchLegality, EmitterBodyForm,
+    EmitterEntityCapabilities, EmitterEntityKind, EmitterInstancingCapability,
+    EmitterReferenceKind, ExternalAnswers, ExternalCodeDeclaration, ExternalOutcomeDeclaration,
+    HeaderModel, IngestorDrive, IngestorEntityCapabilities, IngestorEntityKind, IngestorHostPolicy,
+    IngestorReferenceKind, LocatorDeclaration, LocatorName, LostInFlightAction,
+    LostInFlightDeclaration, LostInFlightTransports, OmittedDeadline, OptionDeclaration,
+    OptionForm, OptionPresence, OptionValue, OtelEmitterEntity, OtelValueField, PollIntakeBatch,
     RateLimitDeclaration, SYSLOG_FRAME_LIMITS, SyslogEmitterEntity, WaitBound,
 };
 use serde_json::{Value, json};
@@ -172,6 +173,11 @@ fn ingestor(kind: IngestorEntityKind) -> Value {
         IngestorReferenceKind::Endpoint(endpoint) => format!("{endpoint:?} endpoint"),
         IngestorReferenceKind::Schema => "SCHEMA <schema>".to_owned(),
     };
+    // The client kind the entity's statements reference, which reads the client's keys.
+    let client = match source_reference {
+        IngestorReferenceKind::Client(connector) => json!(connector.keyword()),
+        IngestorReferenceKind::Endpoint(_) | IngestorReferenceKind::Schema => Value::Null,
+    };
     let declared_locators = kind.locators();
     let modes: Vec<_> = delivery
         .iter()
@@ -200,11 +206,20 @@ fn ingestor(kind: IngestorEntityKind) -> Value {
         "held": held.iter().map(|mode| mode.phrase()).collect::<Vec<_>>(),
         "refused": refused.iter().map(|mode| mode.phrase()).collect::<Vec<_>>(),
     });
-    let payload: Vec<_> = payload
-        .fields()
-        .iter()
-        .map(|field| format!("payload.{}: {}", field.name(), field.ty()))
-        .collect();
+    let mut payload_facts = Vec::new();
+    for field in payload.fields() {
+        let fact = format!("payload.{}: {}", field.name(), field.ty());
+        // A fact the entity offers with every codec reads alone; one a codec reading the payload
+        // value by value withholds says so.
+        if payload.offers_with(*field, true) {
+            payload_facts.push(fact);
+        } else {
+            payload_facts.push(format!(
+                "{fact}; refused with a codec that reads the payload value by value"
+            ));
+        }
+    }
+    let payload = payload_facts;
     let from = match source_reference {
         IngestorReferenceKind::Schema => "SCHEMA <schema>",
         IngestorReferenceKind::Client(_) => "<client>",
@@ -219,7 +234,7 @@ fn ingestor(kind: IngestorEntityKind) -> Value {
     let location = locator_template(&declared_locators);
     let template = format!(
         "CREATE {} INGESTOR <name>\n  FROM {from}{location}{}\n  MODE <mode>\n  ON QUIESCE \
-         <quiesce>{decode}\n  TO <relay> UNPARAMETRIZED FLUSH IMMEDIATE\n  ON GENERAL ERROR LOG;",
+         <quiesce>{decode}\n  TO <relay> UNPARAMETRIZED FLUSH IMMEDIATE;",
         kind.phrase(),
         option_template(declared_options),
     );
@@ -227,7 +242,8 @@ fn ingestor(kind: IngestorEntityKind) -> Value {
         "entity": kind.phrase(), "connector": kind.connector().keyword(), "events": events,
         "instancing": instancing.as_ref(), "external_partitions": external_partitions,
         "payload": payload,
-        "reference": reference, "locator": locators(&declared_locators), "options": options,
+        "reference": reference, "client": client, "locator": locators(&declared_locators),
+        "options": options,
         "modes": modes, "quiesce": quiesce, "rate_limit": rate_limit, "metadata": metadata,
         "headers": header_model(headers), "host": host_policy(kind, host),
         "position": position_class.as_ref(),
@@ -280,6 +296,7 @@ fn header_model(model: Option<HeaderModel>) -> Value {
         layout,
         names,
         values,
+        value_reading,
     }) = model
     else {
         return Value::Null;
@@ -287,7 +304,7 @@ fn header_model(model: Option<HeaderModel>) -> Value {
     json!({
         "layout": layout.as_ref(), "names": names.as_ref(),
         "layout_meaning": layout.meaning(), "names_meaning": names.meaning(),
-        "values": values.carried(),
+        "values": values.carried(), "value_reading": value_reading,
     })
 }
 
@@ -335,6 +352,9 @@ fn buffer_bound(bound: BufferBound) -> String {
         BufferOverflow::DropAndCount => "when full, drops and counts what does not fit",
         BufferOverflow::DropUncounted => "when full, drops what does not fit without counting it",
         BufferOverflow::FailPublish => "when full, fails the publish for the host to retry",
+        BufferOverflow::FailExport => {
+            "when exceeded, reports the export's records as unavailable without resending them"
+        }
         BufferOverflow::PeerDiscards => {
             "when full, its peer, told this capacity, discards what does not fit instead of \
              sending it"
@@ -347,6 +367,10 @@ fn buffer_bound(bound: BufferBound) -> String {
              refused again"
         }
         BufferOverflow::FailPoll => "when exceeded, fails the poll; the next poll reads again",
+        BufferOverflow::RejectValue => {
+            "when exceeded, ends the payload at that value as a decode rejection; the values \
+             before it stay sent and nothing after it is read"
+        }
         BufferOverflow::FailRead => {
             "when exceeded, fails the read and reconnects on the retry policy"
         }
@@ -403,6 +427,7 @@ fn emitter(kind: EmitterEntityKind) -> Value {
         batch,
         requires_batch_transformation,
         publishing_modes,
+        lost_in_flight,
         locator: declared_locator,
         options,
         envelope,
@@ -410,6 +435,11 @@ fn emitter(kind: EmitterEntityKind) -> Value {
         external_code,
         bounds: declared_bounds,
     } = kind.capabilities();
+    // The client kind the entity's statements reference, which reads the client's keys.
+    let client = match reference {
+        EmitterReferenceKind::Client(connector) => json!(connector.keyword()),
+        EmitterReferenceKind::Schema | EmitterReferenceKind::StorageClient(_) => Value::Null,
+    };
     let reference = match reference {
         EmitterReferenceKind::Client(connector) => format!("{connector} client"),
         EmitterReferenceKind::Schema => "SCHEMA <schema>".to_owned(),
@@ -430,10 +460,15 @@ fn emitter(kind: EmitterEntityKind) -> Value {
         }
         EmitterInstancingCapability::Single { reason } => format!("single: {reason}"),
     };
-    let modes: Vec<_> = publishing_modes
-        .iter()
-        .map(|mode| format!("{}{}", mode.kind.example(), requirements(mode.requires)))
-        .collect();
+    let mut modes = Vec::with_capacity(publishing_modes.len());
+    for mode in publishing_modes {
+        let mut example = format!("{}{}", mode.kind.example(), requirements(mode.requires));
+        if lost_in_flight.requires_in_every_transport(mode.kind) {
+            let action = LostInFlightAction::Resend.keywords();
+            example = format!("{example} ON LOST IN FLIGHT {action}");
+        }
+        modes.push(example);
+    }
     let options: Vec<_> = options.iter().map(option).collect();
     let envelope: Vec<_> = envelope.iter().map(|clause| clause.example()).collect();
     let properties: Vec<_> = properties
@@ -448,7 +483,8 @@ fn emitter(kind: EmitterEntityKind) -> Value {
     };
     json!({
         "entity": kind.phrase(), "connector": kind.connector().keyword(), "events": events,
-        "reference": reference, "locator": locator(declared_locator), "options": options,
+        "reference": reference, "client": client, "locator": locator(declared_locator),
+        "options": options,
         "modes": modes, "headers": header_model(headers),
         "instancing": instancing,
         "batch": batch, "batch_maximum": maximum, "body": body,
@@ -456,9 +492,70 @@ fn emitter(kind: EmitterEntityKind) -> Value {
         "envelope": envelope, "properties": properties,
         "external_code": external_code.map(external_code_declaration),
         "external_outcomes": external_outcomes(kind.external_outcomes()),
+        "lost_in_flight": lost_in_flight_declaration(lost_in_flight),
         "answers": external_answers(kind.external_answers()),
         "bounds": bounds(declared_bounds), "template": emitter_template(kind, body),
         "value_contract": otel_value_contract(kind), "frame_limits": frame_limits(kind),
+        "store_encodings": kind.store_encodings().map(store_encodings),
+    })
+}
+
+/// How a row store holds each mapped value: every scalar type at the top level and as a list
+/// element, successive types with the same encoding stated once.
+fn store_encodings(declaration: &'static nervix_models::StoreEncodings) -> Value {
+    json!({
+        "top_level": scalar_encodings(declaration.top_levels()),
+        "list": declaration.list(),
+        "elements": scalar_encodings(declaration.elements()),
+    })
+}
+
+fn scalar_encodings(table: &[nervix_models::ScalarEncoding]) -> Vec<String> {
+    let mut lines: Vec<(Vec<String>, nervix_models::StoreEncoding)> = Vec::new();
+    for entry in table {
+        if let Some((scalars, encoding)) = lines.last_mut()
+            && *encoding == entry.encoding
+        {
+            scalars.push(format!("`{}`", entry.scalar));
+            continue;
+        }
+        lines.push((vec![format!("`{}`", entry.scalar)], entry.encoding));
+    }
+    let mut rendered = Vec::with_capacity(lines.len());
+    for (scalars, encoding) in lines {
+        let held = match encoding {
+            nervix_models::StoreEncoding::Native {
+                representation,
+                precision,
+            } => format!("{representation}; {}", precision.description()),
+            nervix_models::StoreEncoding::Rejected { reason } => {
+                format!("refused when the statement is created: {reason}")
+            }
+        };
+        rendered.push(format!("{}: {held}", scalars.join(", ")));
+    }
+    rendered
+}
+
+/// Where an emitter entity's transfers can break partway, so that its statements say with `ON LOST
+/// IN FLIGHT` what happens to the messages they wrote, or nothing where they take no clause.
+fn lost_in_flight_declaration(declared: LostInFlightDeclaration) -> Value {
+    let partial = match declared {
+        LostInFlightDeclaration::Refused => return Value::Null,
+        LostInFlightDeclaration::Partial(partial) => partial,
+    };
+    let modes: Vec<_> = partial.modes.iter().map(|mode| mode.label()).collect();
+    let transports = match partial.transports {
+        LostInFlightTransports::Any => Value::Null,
+        LostInFlightTransports::Choice { key, choices } => json!({"key": key, "choices": choices}),
+    };
+    let actions: Vec<_> = LostInFlightAction::ALL
+        .iter()
+        .map(|action| action.keywords())
+        .collect();
+    json!({
+        "unit": partial.unit.description(), "modes": modes, "transports": transports,
+        "actions": actions,
     })
 }
 
@@ -591,9 +688,23 @@ fn emitter_template(kind: EmitterEntityKind, body: &str) -> String {
         }
         EmitterBatchLegality::Unavailable { .. } => "",
     };
+    let lost_in_flight = match declared.lost_in_flight {
+        LostInFlightDeclaration::Refused => "",
+        LostInFlightDeclaration::Partial(partial) => {
+            let every_mode = declared
+                .publishing_modes
+                .iter()
+                .all(|mode| partial.modes.contains(&mode.kind));
+            if every_mode && partial.transports == LostInFlightTransports::Any {
+                "\n    ON LOST IN FLIGHT <action>"
+            } else {
+                "\n    [ON LOST IN FLIGHT <action>]"
+            }
+        }
+    };
     format!(
         "CREATE {} EMITTER <name>\n  FROM <relay>\n  TO {destination}\n    MODE \
-         <mode>{body_clause}\n  <construction>{batch}\n  FLUSH IMMEDIATE\n  ON GENERAL ERROR LOG;",
+         <mode>{lost_in_flight}{body_clause}\n  <construction>{batch}\n  FLUSH IMMEDIATE;",
         kind.phrase()
     )
 }
@@ -667,7 +778,9 @@ fn client_key(key: &ClientConfigKey) -> Value {
         value: declared_value,
         owner,
         confidential,
+        block,
         readers,
+        choice,
     } = *key;
     let presence = match presence {
         ClientConfigPresence::Required => "required".to_owned(),
@@ -687,12 +800,15 @@ fn client_key(key: &ClientConfigKey) -> Value {
             option,
             value,
         } => format!("optional; requires `{address}` to set `{option}={value}`"),
-        ClientConfigPresence::OptionalForChoice { selector, choices } => {
-            format!(
-                "optional; requires `{selector}` to be {}",
-                choices.join(" or ")
-            )
-        }
+    };
+    let presence = if let Some(choice) = choice {
+        format!(
+            "{presence} when `{}` is {}",
+            choice.selector,
+            choice.choices.join(" or ")
+        )
+    } else {
+        presence
     };
     let owner = match owner {
         ClientConfigOwner::Nervix => "Nervix; strict",
@@ -722,7 +838,22 @@ fn client_key(key: &ClientConfigKey) -> Value {
         ClientConfigValue::Choice(choices) => choices.join(" or "),
         value => value.label().to_owned(),
     };
-    let readers = readers.to_string();
+    let readers = match readers {
+        ClientConfigReaders::All => None,
+        ClientConfigReaders::Only(entities) => Some(
+            entities
+                .iter()
+                .map(|entity| match entity {
+                    ClientConfigEntity::Ingestor(kind) => {
+                        json!({"side": "ingest", "entity": kind.to_string()})
+                    }
+                    ClientConfigEntity::Emitter(kind) => {
+                        json!({"side": "emit", "entity": kind.to_string()})
+                    }
+                })
+                .collect::<Vec<_>>(),
+        ),
+    };
     let file = match declared_value {
         ClientConfigValue::File(ClientConfigFile::CertificateAuthority) => {
             "TLS trust; follows the connector's documented root policy"
@@ -737,5 +868,5 @@ fn client_key(key: &ClientConfigKey) -> Value {
         _ => "none",
     };
     json!({ "name": name, "presence": presence, "type": value, "owner": owner,
-        "confidential": confidential, "file": file, "readers": readers })
+        "confidential": confidential, "file": file, "block": block.keyword(), "readers": readers })
 }

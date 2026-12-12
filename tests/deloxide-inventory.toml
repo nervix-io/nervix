@@ -18,6 +18,64 @@
 # longer acquires one is removed.
 
 [[invocation]]
+bound_seconds = 120
+evidence = true
+features = ["testing"]
+id = "relay-body-interruption"
+kind = "libtest-each"
+marker = "runtime::remote_dispatch::receiver_restart_tests::a_body_broken_after_grant_is_resent_once_at_the_next_position"
+package = "nervix-server"
+selections = [
+  "deloxide",
+  "deloxide-order",
+  "deloxide-stress",
+  "deloxide-stress-restore",
+]
+target = "lib"
+
+[[workload]]
+coverage = "A real loopback relay body resets after the receiver grants it. The test arms the transport's tracked fault lock, sends through its tracked fault check, and verifies one replacement admission. HTTP/2 stream handling and async waits are outside tracked-lock evidence."
+id = "owner.relay-body-interruption"
+invariant = "An interrupted pre-admission body is retried at the next position and admitted once without a tracked lock cycle."
+invocation = "relay-body-interruption"
+selections = [
+  "deloxide",
+  "deloxide-order",
+  "deloxide-stress",
+  "deloxide-stress-restore",
+]
+test = "runtime::remote_dispatch::receiver_restart_tests::a_body_broken_after_grant_is_resent_once_at_the_next_position"
+
+[[invocation]]
+bound_seconds = 120
+evidence = true
+features = ["testing"]
+id = "relay-body-cancellation"
+kind = "libtest-each"
+marker = "runtime::remote_dispatch::receiver_restart_tests::a_grant_cancelled_before_its_body_is_resent_once_at_the_next_position"
+package = "nervix-server"
+selections = [
+  "deloxide",
+  "deloxide-order",
+  "deloxide-stress",
+  "deloxide-stress-restore",
+]
+target = "lib"
+
+[[workload]]
+coverage = "A real loopback relay grant is cancelled before its body is sent. The test arms the transport's tracked fault lock, sends through its tracked fault check, and verifies one replacement admission. HTTP/2 stream handling and async waits are outside tracked-lock evidence."
+id = "owner.relay-body-cancellation"
+invariant = "A cancelled pre-admission grant is retried at the next position and admitted once without a tracked lock cycle."
+invocation = "relay-body-cancellation"
+selections = [
+  "deloxide",
+  "deloxide-order",
+  "deloxide-stress",
+  "deloxide-stress-restore",
+]
+test = "runtime::remote_dispatch::receiver_restart_tests::a_grant_cancelled_before_its_body_is_resent_once_at_the_next_position"
+
+[[invocation]]
 bound_seconds = 600
 concurrency = 1
 evidence = true
@@ -463,9 +521,9 @@ coverage = "Production partition supervisors, scoped relay registrations, dispat
 examples = 2
 feature = "tests/features/runtime/processor_partitions.feature"
 id = "scenario.processor-partitions-deduplicator"
-invariant = "A deduplicator runs each branch partition on its scheduled owner."
+invariant = "A deduplicator runs each parametrizer partition on its scheduled owner."
 invocation = "scenarios"
-scenario = "A deduplicator runs each branch partition on its scheduled owner"
+scenario = "A deduplicator runs each parametrizer partition on its scheduled owner"
 selections = ["deloxide", "deloxide-order"]
 
 [[workload]]
@@ -473,9 +531,9 @@ coverage = "Under scheduling stress: Production partition supervisors, scoped re
 examples = 2
 feature = "tests/features/runtime/processor_partitions.feature"
 id = "stress.processor-partitions-deduplicator"
-invariant = "A deduplicator runs each branch partition on its scheduled owner."
+invariant = "A deduplicator runs each parametrizer partition on its scheduled owner."
 invocation = "stress-scenarios"
-scenario = "A deduplicator runs each branch partition on its scheduled owner"
+scenario = "A deduplicator runs each parametrizer partition on its scheduled owner"
 selections = ["deloxide-stress"]
 
 [[workload]]
@@ -927,7 +985,7 @@ tags = [
   "@rabbitmq_metadata",
   "@restore_client_inspection",
   "@runtime_installation_retry",
-  "@execution_class_drain",
+  "@saturated_execution",
   "@kafka_start_generation",
   "@kafka_start_generation_restore",
   "@kafka_allowance_rebalance",
@@ -997,6 +1055,7 @@ tags = [
   "@pulsar_source_retirement",
   "@pulsar_ingestor_reconnect",
   "@pulsar_subscription_conflict",
+  "@pulsar_offline_start",
   "@forced_failover_delivery",
   "@relay_partition_failover",
   "@mqtt_parallel_gather_at_quiesce",
@@ -2125,13 +2184,13 @@ scenario = "A stopped materialized capture waits for bulk memory other work hold
 selections = ["deloxide-stress-restore"]
 
 [[workload]]
-coverage = "A domain stop that tells each materialized relay checkpoint writer to make its last write once its tasks have ended, holds that write past every task's stop grace and waits for it before the stopped cut reads it. The writers' signal and the snapshot task owner's map are outside the detector; the sealed-generation lock the write takes is tracked."
+coverage = "A domain stop that tells each materialized relay checkpoint writer to make its last write once its tasks have ended, holds that write long after every task has ended and waits for it before the stopped cut reads it. The writers' signal and the snapshot task owner's map are outside the detector; the sealed-generation lock the write takes is tracked."
 examples = 2
 feature = "tests/features/cluster/backup_materialized.feature"
 id = "scenario.materialized-stopped-checkpoint"
-invariant = "STOP waits past the stop grace for a materialized relay's last checkpoint, written once the tasks that change its records have ended, so a stopped cut taken as soon as STOP returns holds the generation a quiesced cut held just before it, on one node and on three nodes with a replica."
+invariant = "STOP waits however long it takes for a materialized relay's last checkpoint, written once the tasks that change its records have ended, so a stopped cut taken as soon as STOP returns holds the generation a quiesced cut held just before it, on one node and on three nodes with a replica."
 invocation = "scenarios"
-scenario = "A stopped cut taken as soon as STOP returns holds the materialized relay whose last write outlasts the stop grace"
+scenario = "A stopped cut taken as soon as STOP returns holds the materialized relay whose last write is slow"
 selections = ["deloxide", "deloxide-order"]
 
 [[workload]]
@@ -2445,13 +2504,13 @@ scenario = "Batched inferencer isolates interleaved branches"
 selections = ["deloxide", "deloxide-order"]
 
 [[workload]]
-coverage = "Control-plane ONNX inspection that waits for a place in the saturated bulk queue and creates the inferencer once the bulk workers are released, on diagnostic nodes. Dependency-owned ONNX threads and async queue waits remain untracked."
+coverage = "Control-plane ONNX inspection that waits for a control permit while every one is held and creates the inferencer once they are released, on diagnostic nodes. Dependency-owned ONNX threads and async queue waits remain untracked."
 examples = 2
 feature = "tests/features/runtime/inferencer.feature"
 id = "scenario.inferencer-inspection-admission"
-invariant = "A full bulk queue holds model inspection back, so the command does not complete while the queue is saturated; once the queue is released, the same command validates and creates the inferencer on one and three nodes and leaves no bulk memory reserved."
+invariant = "A held control semaphore holds model inspection back, so the command does not complete while every control permit is held; once they are released, the same command validates and creates the inferencer on one and three nodes and leaves no bulk memory reserved."
 invocation = "scenarios"
-scenario = "Inferencer model inspection waits for a full bulk queue and completes once it frees"
+scenario = "Inferencer model inspection waits for a control permit and completes once one frees"
 selections = ["deloxide", "deloxide-order"]
 
 [[workload]]
@@ -2665,7 +2724,7 @@ scenario = "A node whose heartbeat is outside the compatibility bound is refused
 selections = ["deloxide", "deloxide-order"]
 
 [[workload]]
-coverage = "A node whose memory limit cannot hold its memory budgets is refused by the startup preflight before any store opens or listener binds, then starts with a sufficient limit and rejoins. The preflight's filesystem probes run on the executor's storage workers."
+coverage = "A node whose memory limit cannot hold its memory budgets is refused by the startup preflight before any store opens or listener binds, then starts with a sufficient limit and rejoins. The preflight's capacity detection, and on the accepted start its directory probes, run as ordinary blocking calls, which hand each job to a blocking thread through the tracked queued-work lock in crates/execution/src/blocking.rs."
 examples = 2
 feature = "tests/features/cluster/node_prerequisites.feature"
 id = "scenario.prerequisite-preflight-refusal"
@@ -2995,13 +3054,13 @@ scenario = "Batched inferencer isolates interleaved branches"
 selections = ["deloxide-stress"]
 
 [[workload]]
-coverage = "Under scheduling stress: control-plane ONNX inspection that waits for a place in the saturated bulk queue and creates the inferencer once the bulk workers are released. Dependency-owned ONNX threads and async queue waits remain untracked."
+coverage = "Under scheduling stress: control-plane ONNX inspection that waits for a control permit while every one is held and creates the inferencer once they are released. Dependency-owned ONNX threads and async queue waits remain untracked."
 examples = 2
 feature = "tests/features/runtime/inferencer.feature"
 id = "stress.inferencer-inspection-admission"
-invariant = "A full bulk queue holds model inspection back, so the command does not complete while the queue is saturated; once the queue is released, the same command validates and creates the inferencer on one and three nodes and leaves no bulk memory reserved."
+invariant = "A held control semaphore holds model inspection back, so the command does not complete while every control permit is held; once they are released, the same command validates and creates the inferencer on one and three nodes and leaves no bulk memory reserved."
 invocation = "stress-scenarios"
-scenario = "Inferencer model inspection waits for a full bulk queue and completes once it frees"
+scenario = "Inferencer model inspection waits for a control permit and completes once one frees"
 selections = ["deloxide-stress"]
 
 [[workload]]
@@ -3015,7 +3074,7 @@ scenario = "A node whose heartbeat is outside the compatibility bound is refused
 selections = ["deloxide-stress"]
 
 [[workload]]
-coverage = "Under scheduling stress: a node whose memory limit cannot hold its memory budgets is refused by the startup preflight before any store opens or listener binds, then starts with a sufficient limit and rejoins. The preflight's filesystem probes run on the executor's storage workers."
+coverage = "Under scheduling stress: a node whose memory limit cannot hold its memory budgets is refused by the startup preflight before any store opens or listener binds, then starts with a sufficient limit and rejoins. The preflight's capacity detection, and on the accepted start its directory probes, run as ordinary blocking calls, which hand each job to a blocking thread through the tracked queued-work lock in crates/execution/src/blocking.rs."
 examples = 2
 feature = "tests/features/cluster/node_prerequisites.feature"
 id = "stress.prerequisite-preflight-refusal"
@@ -3215,13 +3274,13 @@ scenario = "A resumed materialized cut preserves interleaved branches and genera
 selections = ["deloxide-stress-restore"]
 
 [[workload]]
-coverage = "Under scheduling stress: a domain stop that tells each materialized relay checkpoint writer to make its last write once its tasks have ended, holds that write past every task's stop grace and waits for it before the stopped cut reads it. The writers' signal and the snapshot task owner's map are outside the detector; the sealed-generation lock the write takes is tracked."
+coverage = "Under scheduling stress: a domain stop that tells each materialized relay checkpoint writer to make its last write once its tasks have ended, holds that write long after every task has ended and waits for it before the stopped cut reads it. The writers' signal and the snapshot task owner's map are outside the detector; the sealed-generation lock the write takes is tracked."
 examples = 2
 feature = "tests/features/cluster/backup_materialized.feature"
 id = "stress.materialized-stopped-checkpoint"
-invariant = "STOP waits past the stop grace for a materialized relay's last checkpoint, written once the tasks that change its records have ended, so a stopped cut taken as soon as STOP returns holds the generation a quiesced cut held just before it, on one node and on three nodes with a replica."
+invariant = "STOP waits however long it takes for a materialized relay's last checkpoint, written once the tasks that change its records have ended, so a stopped cut taken as soon as STOP returns holds the generation a quiesced cut held just before it, on one node and on three nodes with a replica."
 invocation = "stress-restore-scenarios"
-scenario = "A stopped cut taken as soon as STOP returns holds the materialized relay whose last write outlasts the stop grace"
+scenario = "A stopped cut taken as soon as STOP returns holds the materialized relay whose last write is slow"
 selections = ["deloxide-stress-restore"]
 
 [[workload]]
@@ -3935,6 +3994,46 @@ scenario = "A relocated MQTT input retires the session its altered topic still o
 selections = ["deloxide-stress"]
 
 [[workload]]
+coverage = "Starts a graph, publishes a failed initial connection on the ingestor and starts reading when Pulsar returns. The graph lifecycle and ingestor status paths use tracked locks. The Pulsar driver and its async connection and subscribe waits are outside tracked-lock detection."
+examples = 2
+feature = "tests/features/runtime/pulsar_client_authentication.feature"
+id = "scenario.pulsar-ingestor-offline-start"
+invariant = "START succeeds while the broker cannot answer, and a new LATEST subscription reads the message sent after it joins, on one and three nodes."
+invocation = "scenarios"
+scenario = "START succeeds while a new Pulsar subscription waits for its broker"
+selections = ["deloxide", "deloxide-order"]
+
+[[workload]]
+coverage = "Under scheduling stress: the graph starts and publishes the connection error before the Pulsar consumer joins. Graph lifecycle and ingestor status locks are tracked. The driver's async waits are outside tracked-lock detection."
+examples = 2
+feature = "tests/features/runtime/pulsar_client_authentication.feature"
+id = "stress.pulsar-ingestor-offline-start"
+invariant = "START succeeds while the broker cannot answer, and a new LATEST subscription reads the message sent after it joins, on one and three nodes."
+invocation = "stress-scenarios"
+scenario = "START succeeds while a new Pulsar subscription waits for its broker"
+selections = ["deloxide-stress"]
+
+[[workload]]
+coverage = "Adds an ingestor to a running graph, observes its connection error and reads the retained message after the broker returns. The graph update and ingestor statuses reach tracked locks. Driver and broker waits are async."
+examples = 2
+feature = "tests/features/runtime/pulsar_ingestion.feature"
+id = "scenario.pulsar-ingestor-offline-create"
+invariant = "CREATE INGESTOR succeeds before Pulsar answers and the installed ingestor later reads from its EARLIEST subscription, on one and three nodes."
+invocation = "scenarios"
+scenario = "A Pulsar ingestor can be added to a running graph while its broker is unreachable"
+selections = ["deloxide", "deloxide-order"]
+
+[[workload]]
+coverage = "Under scheduling stress: the graph adds an ingestor, publishes its connection error and reads a retained message when Pulsar returns. The graph update and ingestor statuses reach tracked locks. Driver and broker waits are async."
+examples = 2
+feature = "tests/features/runtime/pulsar_ingestion.feature"
+id = "stress.pulsar-ingestor-offline-create"
+invariant = "CREATE INGESTOR succeeds before Pulsar answers and the installed ingestor later reads from its EARLIEST subscription, on one and three nodes."
+invocation = "stress-scenarios"
+scenario = "A Pulsar ingestor can be added to a running graph while its broker is unreachable"
+selections = ["deloxide-stress"]
+
+[[workload]]
 coverage = "The ingestor loop's failed read, its resume on the declared retry policy and the consumer it opens again, with no driver retry between a lost broker and the host. Broker I/O, TLS and async waits are outside tracked-lock detection."
 examples = 2
 feature = "tests/features/runtime/pulsar_client_authentication.feature"
@@ -3975,7 +4074,7 @@ scenario = "Dropping a Pulsar ingestor removes the subscription it owns"
 selections = ["deloxide-stress"]
 
 [[workload]]
-coverage = "An owned EXCLUSIVE Pulsar join the broker refuses at open, on one and three nodes: the source host starts the ingestor with no consumer, publishes the refusal through its tracked status and resume paths, and retries until the other consumer leaves. The connector holds no tracked lock; broker I/O and async waits are outside tracked-lock detection."
+coverage = "The first resume of an owned EXCLUSIVE Pulsar consumer is refused on one and three nodes. The host publishes the refusal through its tracked status and resume paths and retries until the other consumer leaves. Broker I/O and async waits are outside tracked-lock detection."
 examples = 2
 feature = "tests/features/runtime/pulsar_subscription_types.feature"
 id = "scenario.pulsar-subscription-join-refused"
@@ -3985,7 +4084,7 @@ scenario = "A subscription another consumer holds is the ingestor's transient st
 selections = ["deloxide", "deloxide-order"]
 
 [[workload]]
-coverage = "Under scheduling stress: an owned EXCLUSIVE Pulsar join the broker refuses at open, on one and three nodes, with the source host publishing the refusal through its tracked status and resume paths until the other consumer leaves. The connector holds no tracked lock; broker I/O and async waits are outside tracked-lock detection."
+coverage = "Under scheduling stress: the first resume of an owned EXCLUSIVE Pulsar consumer is refused on one and three nodes. The host publishes the refusal through its tracked status and resume paths until the other consumer leaves. Broker I/O and async waits are outside tracked-lock detection."
 examples = 2
 feature = "tests/features/runtime/pulsar_subscription_types.feature"
 id = "stress.pulsar-subscription-join-refused"
@@ -4255,7 +4354,7 @@ scenario = "A restarted node retries refused installations of its committed runt
 selections = ["deloxide-stress"]
 
 [[workload]]
-coverage = "Accepted restore model application reaches a full real filesystem queue before its first-poll observation; after capacity is released every step and the configured client are preserved. Queue submission and draining reach the executor class-local tracked FIFO fence; async capacity waits and test worker parking are untracked."
+coverage = "An accepted restore reads its archive as an ordinary blocking call and parses and plans it behind the control semaphore; its model application holds client inspection at the inspection's blocking dispatch, and after the release every step is applied and the configured client is preserved. The blocking dispatches take the tracked queued-work lock of crates/execution/src/blocking.rs, and control-semaphore jobs take the tracked hand-off lock of crates/execution/src/cpu_semaphore.rs; async memory admission, the command-pause barrier and test parking are untracked."
 examples = 2
 feature = "tests/features/cluster/restore_client_inspection.feature"
 id = "scenario.restore-client-inspection"
@@ -4265,7 +4364,7 @@ scenario = "An accepted restore waits for client inspection capacity on <cluster
 selections = ["deloxide", "deloxide-order"]
 
 [[workload]]
-coverage = "Under scheduling stress: Accepted restore model application reaches a full real filesystem queue before its first-poll observation; after capacity is released every step and the configured client are preserved. Queue submission and draining reach the executor class-local tracked FIFO fence; async capacity waits and test worker parking are untracked."
+coverage = "Under scheduling stress: an accepted restore reads its archive as an ordinary blocking call and parses and plans it behind the control semaphore; its model application holds client inspection at the inspection's blocking dispatch, and after the release every step is applied and the configured client is preserved. The blocking dispatches take the tracked queued-work lock of crates/execution/src/blocking.rs, and control-semaphore jobs take the tracked hand-off lock of crates/execution/src/cpu_semaphore.rs; async memory admission, the command-pause barrier and test parking are untracked."
 examples = 2
 feature = "tests/features/cluster/restore_client_inspection.feature"
 id = "stress.restore-client-inspection"
@@ -4275,23 +4374,23 @@ scenario = "An accepted restore waits for client inspection capacity on <cluster
 selections = ["deloxide-stress-restore"]
 
 [[workload]]
-coverage = "Class-local executor FIFO admission and drain fences while every node's bulk workers are held and a prepared production client completes six sequential management mutations on one and three nodes. Cleanup releases the tracked holds before diagnostics and node stop. Callbacks execute outside the fence; async admission and network waits remain untracked."
+coverage = "Semaphore FIFO admission while every node's data-path and control permits are held and a prepared production client completes six sequential management mutations on one and three nodes. Cleanup releases the tracked holds before diagnostics and node stop. Callbacks execute outside the fence; async admission and network waits remain untracked."
 examples = 2
 feature = "tests/features/cluster/bounded_execution.feature"
-id = "scenario.execution-class-drain"
-invariant = "Occupied bulk workers on every node do not prevent management command batches or a stable leader; cleanup releases retained holds before stopping the nodes."
+id = "scenario.saturated-execution"
+invariant = "Held data-path and control permits on every node do not prevent management command batches or a stable leader; cleanup releases retained holds before stopping the nodes."
 invocation = "scenarios"
-scenario = "Occupied bulk execution leaves management work responsive"
+scenario = "Saturated data-path and control execution leave management work responsive"
 selections = ["deloxide", "deloxide-order"]
 
 [[workload]]
-coverage = "Under scheduling stress: class-local executor FIFO admission and drain fences during all-node bulk saturation, prepared-client sequential management mutations and cleanup's tracked hold release."
+coverage = "Under scheduling stress: semaphore FIFO admission during all-node data-path and control saturation, prepared-client sequential management mutations and cleanup's tracked hold release."
 examples = 2
 feature = "tests/features/cluster/bounded_execution.feature"
-id = "stress.execution-class-drain"
-invariant = "Occupied bulk workers on every node do not prevent management command batches or a stable leader; cleanup releases retained holds before stopping the nodes."
+id = "stress.saturated-execution"
+invariant = "Held data-path and control permits on every node do not prevent management command batches or a stable leader; cleanup releases retained holds before stopping the nodes."
 invocation = "stress-scenarios"
-scenario = "Occupied bulk execution leaves management work responsive"
+scenario = "Saturated data-path and control execution leave management work responsive"
 selections = ["deloxide-stress"]
 
 
@@ -4349,6 +4448,10 @@ workloads = [
   "stress.mongodb-pool-wait",
   "scenario.materialized-bulk-generations",
   "stress.materialized-bulk-generations",
+  "scenario.prerequisite-preflight-refusal",
+  "stress.prerequisite-preflight-refusal",
+  "scenario.restore-client-inspection",
+  "stress.restore-client-inspection",
 ]
 
 [[owner]]
@@ -4364,7 +4467,7 @@ workloads = [
 ]
 
 [[owner]]
-gap = "CPU-worker interruption between simulated callbacks belongs to the mutually exclusive Turmoil mode. Native blocking-task teardown before its first callback is not deterministically reached by these public scenarios, nor is a carrying job withdrawn as a worker frees to take it, whose race the Shuttle check shuttle_a_withdrawn_carrying_job_racing_its_worker_runs_or_hands_its_state_back covers. Native workloads reach normal FIFO admission, cancellation and draining; the ordinary interrupted-worker regression covers selected and waiting destructor cleanup without claiming tracked-lock interleavings."
+gap = "Interruption of the consensus lane's worker between simulated callbacks belongs to the mutually exclusive Turmoil mode. Native blocking-task teardown before its first callback is not deterministically reached by these public scenarios. Native workloads reach the lane's normal FIFO admission, cancellation and draining; the ordinary interrupted-worker regression covers selected and waiting destructor cleanup without claiming tracked-lock interleavings."
 path = "crates/execution/src/workers.rs"
 workloads = [
   "scenario.password-credentials",
@@ -4373,8 +4476,8 @@ workloads = [
   "stress.snapshot-receive-admission",
   "scenario.restore-client-inspection",
   "stress.restore-client-inspection",
-  "scenario.execution-class-drain",
-  "stress.execution-class-drain",
+  "scenario.saturated-execution",
+  "stress.saturated-execution",
   "scenario.materialized-bulk-generations",
   "stress.materialized-bulk-generations",
   "scenario.mongodb-client-identity",
@@ -4706,6 +4809,10 @@ workloads = [
 ]
 
 [[owner]]
+path = "crates/interconnect/src/connection/relay.rs"
+workloads = ["owner.relay-body-interruption", "owner.relay-body-cancellation"]
+
+[[owner]]
 gap = "The listed workloads reach the peer protocol guard through grants, registrations, cancellations and outcome retirements. They retire an attempt through its channel's next grant or cancellation only when that request overtakes the return of the attempt's terminal outcome delivery, which they leave to scheduling, so that retirement is driven directly only by the interconnect's owner and real-transport tests and the Shuttle check shuttle_the_next_grant_racing_the_outcome_return_before_it_takes_the_next_position, outside the lane."
 path = "crates/interconnect/src/connection/relay_owner.rs"
 workloads = [
@@ -4716,6 +4823,10 @@ workloads = [
   "stress.remote-ack-loss",
   "stress.remote-ack-restart",
 ]
+
+[[owner]]
+path = "crates/interconnect/src/lib.rs"
+workloads = ["owner.relay-body-interruption", "owner.relay-body-cancellation"]
 
 [[owner]]
 path = "crates/nervix-roto/src/lib.rs"
@@ -4980,9 +5091,9 @@ workloads = [
 [[owner]]
 path = "src/fault_injection/execution.rs"
 workloads = [
-  "scenario.execution-class-drain",
+  "scenario.saturated-execution",
   "scenario.inferencer-inspection-admission",
-  "stress.execution-class-drain",
+  "stress.saturated-execution",
   "stress.inferencer-inspection-admission",
 ]
 
@@ -5386,6 +5497,10 @@ workloads = [
   "stress.pulsar-subscription-replacement",
   "scenario.pulsar-subscription-retention",
   "stress.pulsar-subscription-retention",
+  "scenario.pulsar-ingestor-offline-start",
+  "stress.pulsar-ingestor-offline-start",
+  "scenario.pulsar-ingestor-offline-create",
+  "stress.pulsar-ingestor-offline-create",
   "scenario.pulsar-ingestor-reconnect",
   "stress.pulsar-ingestor-reconnect",
   "scenario.pulsar-subscription-join-refused",
@@ -6436,13 +6551,13 @@ selections = [
 ]
 
 [[workload]]
-coverage = "Lowered header cardinality and byte limits are validated against known HTTP header names even when their values are dynamic."
+coverage = "Lowered header cardinality and byte limits are validated against the HEADERS an HTTP request emitter fixes for every request, for a stored emitter and for a new one."
 examples = 4
 feature = "tests/features/cluster/cluster_parameters.feature"
 id = "parameters.header-cap"
-invariant = "A parameter transition cannot invalidate a model's known HTTP header names or their byte requirement."
+invariant = "A parameter transition cannot invalidate a model's declared HTTP request headers or their byte requirement."
 invocation = "cluster-parameters"
-scenario = "A lower HTTP header <parameter> cap refuses known names with dynamic values on a cluster of <cluster_size>"
+scenario = "A lower HTTP request header <parameter> cap protects stored and new emitters on a cluster of <cluster_size>"
 selections = [
   "deloxide",
   "deloxide-order",
@@ -6745,7 +6860,7 @@ feature = "tests/features/runtime/ingestor_instances.feature"
 id = "scenario.ingestor-instance-14"
 invariant = "Each global instance runs on its selected owner beside its relay partition, holds a consumer on exactly the partition topics dealt to it, and every record reaches its relay once."
 invocation = "scenarios"
-scenario = "Pulsar <subscription_type> readers deal the partition topics of a hashed branch on <nodes> nodes"
+scenario = "Pulsar <subscription_type> readers deal the partition topics of a hashed parametrizer on <nodes> nodes"
 selections = ["deloxide", "deloxide-order"]
 
 [[workload]]
@@ -6755,7 +6870,7 @@ feature = "tests/features/runtime/ingestor_instances.feature"
 id = "stress.ingestor-instance-14"
 invariant = "Each global instance runs on its selected owner beside its relay partition, holds a consumer on exactly the partition topics dealt to it, and every record reaches its relay once."
 invocation = "stress-scenarios"
-scenario = "Pulsar <subscription_type> readers deal the partition topics of a hashed branch on <nodes> nodes"
+scenario = "Pulsar <subscription_type> readers deal the partition topics of a hashed parametrizer on <nodes> nodes"
 selections = ["deloxide-stress"]
 
 [[workload]]
@@ -6839,7 +6954,7 @@ scenario = "NATS ingestors and emitters authenticate with <method>"
 selections = ["deloxide-stress"]
 
 [[workload]]
-coverage = "A missing token, nkey or JWT identity on one and three nodes reports the refused login as misconfigured on the SUBJECT and STREAM ingestors and emitters while their host retries at its slowest and subsequently tears down. The broker and client I/O are async and untracked; host lifecycle locks are tracked."
+coverage = "On one and three nodes, the SUBJECT and STREAM ingestors and emitters report a refused login as misconfigured when a token, nkey or JWT identity is missing. The STREAM emitter's reported delay is within its configured BACKOFF-to-MAX range. The broker and client I/O are async and untracked. Host lifecycle locks are tracked through teardown."
 examples = 6
 feature = "tests/features/runtime/nats_authentication.feature"
 id = "scenario.nats-client-authentication-refusal"
@@ -7477,9 +7592,9 @@ coverage = "Archive capture and streamed restore reach the state store installat
 examples = 2
 feature = "tests/features/cluster/inferencer_backup.feature"
 id = "scenario.inferencer-backup-branch"
-invariant = "A descriptor with a foreign branch field is refused before installation and names its declared branch."
+invariant = "A descriptor with a foreign branch field is refused before installation and names its parametrizer."
 invocation = "scenarios"
-scenario = "An inferencer descriptor with a foreign branch field is refused by branch name on <cluster_size> nodes"
+scenario = "An inferencer descriptor with a foreign branch field is refused by parametrizer name on <cluster_size> nodes"
 selections = ["deloxide", "deloxide-order"]
 
 [[workload]]
@@ -7487,9 +7602,9 @@ coverage = "Under scheduling stress: Archive capture and streamed restore reach 
 examples = 2
 feature = "tests/features/cluster/inferencer_backup.feature"
 id = "stress.inferencer-backup-branch"
-invariant = "A descriptor with a foreign branch field is refused before installation and names its declared branch."
+invariant = "A descriptor with a foreign branch field is refused before installation and names its parametrizer."
 invocation = "stress-scenarios"
-scenario = "An inferencer descriptor with a foreign branch field is refused by branch name on <cluster_size> nodes"
+scenario = "An inferencer descriptor with a foreign branch field is refused by parametrizer name on <cluster_size> nodes"
 selections = ["deloxide-stress"]
 
 [[workload]]
@@ -7497,9 +7612,9 @@ coverage = "Under scheduling stress: Archive capture and streamed restore reach 
 examples = 2
 feature = "tests/features/cluster/inferencer_backup.feature"
 id = "stress.inferencer-backup-branch-restore"
-invariant = "A descriptor with a foreign branch field is refused before installation and names its declared branch."
+invariant = "A descriptor with a foreign branch field is refused before installation and names its parametrizer."
 invocation = "stress-restore-scenarios"
-scenario = "An inferencer descriptor with a foreign branch field is refused by branch name on <cluster_size> nodes"
+scenario = "An inferencer descriptor with a foreign branch field is refused by parametrizer name on <cluster_size> nodes"
 selections = ["deloxide-stress-restore"]
 
 [[owner]]
@@ -7566,6 +7681,26 @@ id = "stress.runtime-settings-cadence-overrides"
 invariant = "A node commits and describes all three explicit relay and replica cadences."
 invocation = "stress-scenarios"
 scenario = "A node publishes its relay and replica cadence overrides on <cluster_size> nodes"
+selections = ["deloxide-stress"]
+
+[[workload]]
+coverage = "Node capability publication and teardown reach tracked control-plane and lifecycle locks. CLI duration parsing is untracked."
+examples = 2
+feature = "tests/features/cluster/runtime_settings.feature"
+id = "scenario.runtime-settings-stop-report-after"
+invariant = "A node commits and describes its explicit threshold for reporting a stop still under way."
+invocation = "scenarios"
+scenario = "A node publishes when it reports a stop still under way on <cluster_size> nodes"
+selections = ["deloxide", "deloxide-order"]
+
+[[workload]]
+coverage = "Under scheduling stress: Capability publication and teardown reach tracked control-plane and lifecycle locks. CLI duration parsing is untracked."
+examples = 2
+feature = "tests/features/cluster/runtime_settings.feature"
+id = "stress.runtime-settings-stop-report-after"
+invariant = "A node commits and describes its explicit threshold for reporting a stop still under way."
+invocation = "stress-scenarios"
+scenario = "A node publishes when it reports a stop still under way on <cluster_size> nodes"
 selections = ["deloxide-stress"]
 
 [[workload]]
@@ -7829,7 +7964,7 @@ scenario = "An inherited topology archive restores epochs, exact key origins and
 selections = ["deloxide-stress-restore"]
 
 [[workload]]
-coverage = "Inference inspection captures replica confirmations through the existing checkpoint replication progress lock while retaining immutable native publications. Tensor publication, Arrow copying, async admission and transport are outside Deloxide; this workload claims only the progress lock acquisition and the state-store installation locks."
+coverage = "Inference inspection captures replica confirmations through the checkpoint progress lock and reaches the state-store installation locks. Starting branches and releasing their carried state acquire the lock for shared initial tensors. Native publication, Arrow copying, async admission and transport are outside Deloxide."
 examples = 6
 feature = "tests/features/runtime/inferencer_state_inspection.feature"
 id = "scenario.inferencer-inspection"
@@ -7839,7 +7974,7 @@ scenario = "Stateful inference publishes typed tensor inspection pages"
 selections = ["deloxide", "deloxide-order"]
 
 [[workload]]
-coverage = "Under scheduling stress: inference inspection captures replica confirmations through the existing checkpoint replication progress lock. Native publication, Arrow copying, async admission and transport are outside Deloxide."
+coverage = "Under scheduling stress: inference inspection captures replica confirmations through the checkpoint progress lock. Starting branches and releasing their carried state acquire the lock for shared initial tensors. Native publication, Arrow copying, async admission and transport are outside Deloxide."
 examples = 6
 feature = "tests/features/runtime/inferencer_state_inspection.feature"
 id = "stress.inferencer-inspection"
@@ -8071,3 +8206,23 @@ package = "nervix-scenarios"
 selections = ["deloxide-stress", "deloxide-stress-restore"]
 tags = ["@entity_labels_publication", "@entity_labels_restore"]
 target = "test:scenarios"
+
+[[owner]]
+gap = "The live Task Execution Template suspends the diagnostic campaigns. Inference branch startup and teardown register and retire observations, and the materialized capacity workloads also build retained captures. The registry releases its guard before it reads a publication or drops a callback."
+path = "src/runtime/state_memory.rs"
+workloads = [
+  "scenario.inferencer-inspection",
+  "stress.inferencer-inspection",
+  "scenario.runtime-settings-materialized-capacity",
+  "stress.runtime-settings-materialized-capacity",
+]
+
+[[owner]]
+gap = "The current campaign pause leaves runtime acquisition evidence pending. The guard covers the count of branches and captures using one prepared initial tensor backing and is released before model execution or publication."
+path = "src/runtime/inferencer/stateful.rs"
+workloads = [
+  "scenario.inferencer-inspection",
+  "stress.inferencer-inspection",
+  "scenario.inferencer-relocation",
+  "stress.inferencer-relocation",
+]

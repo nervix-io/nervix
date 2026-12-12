@@ -28,6 +28,7 @@ const TIME_COLUMNS: [&str; 4] = ["received_at", "release_at", "timeout_at", "see
 #[derive(Debug, Default)]
 pub(crate) struct Observations {
     continuation: Option<String>,
+    resident: Option<nervix_models::ResidentStateMemory>,
     inference_publications: BTreeMap<(String, String), u64>,
 }
 
@@ -61,6 +62,53 @@ fn last_state(world: &ScenarioWorld) -> &StateInspection {
         .state
         .as_deref()
         .assured("the command returned typed state")
+}
+
+fn resident(world: &ScenarioWorld) -> nervix_models::ResidentStateMemory {
+    let StateInspectionResult::Page(page) = &last_state(world).result else {
+        panic!("the fixture must return a state page");
+    };
+    page.counts
+        .resident_memory
+        .assured("the state page measures resident memory")
+}
+
+#[then(expr = "the last state page reports private bytes and shared input")]
+fn state_page_reports_private_and_shared(world: &mut ScenarioWorld) {
+    let memory = resident(world);
+    assert!(
+        memory.private_bytes > 0,
+        "the fixture keeps private state: {memory:?}"
+    );
+    assert!(
+        memory.shared_input_bytes > 0,
+        "the fixture retains Arrow input: {memory:?}"
+    );
+    world.processor_state_observations.resident = Some(memory);
+}
+
+#[then(expr = "the last state page reports less shared input")]
+fn state_page_reports_less_shared(world: &mut ScenarioWorld) {
+    let before = world
+        .processor_state_observations
+        .resident
+        .assured("the scenario recorded the initial state reading");
+    let after = resident(world);
+    assert!(
+        after.shared_input_bytes < before.shared_input_bytes,
+        "before {before:?}, after {after:?}"
+    );
+}
+
+#[then(expr = "the last state page reports {int} private state bytes and {int} shared input bytes")]
+fn state_page_exact_resident(world: &mut ScenarioWorld, private: u64, shared: u64) {
+    assert_eq!(
+        resident(world),
+        nervix_models::ResidentStateMemory {
+            private_bytes: private,
+            shared_input_bytes: shared,
+        }
+    );
 }
 
 fn processor_kind(state: &StateInspection) -> nervix_models::ModelKind {
@@ -471,7 +519,7 @@ fn redacted(world: &mut ScenarioWorld, first: String, second: String, third: Str
                     for index in 0..key.len() {
                         let branch_field = section
                             .schema
-                            .branch
+                            .parametrization
                             .as_ref()
                             .assured("a keyed frame belongs to a parametrized section")
                             .fields()[index]

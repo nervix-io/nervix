@@ -109,7 +109,7 @@ use nervix_connector::{
 };
 use nervix_dns::DnsResolver;
 use nervix_execution::{
-    AdmissionError, Cancellation, CpuClass, Executor, MemoryClass, Reservation,
+    AdmissionError, Cancellation, CpuForm, CpuSemaphore, Executor, MemoryClass, Reservation,
 };
 use nervix_models::{
     ClientConfigEntry, EmitterBatchPolicy, IcebergCatalogProperties, IcebergStorageBackend,
@@ -119,7 +119,7 @@ use nervix_primitives::{sync::StdArc, time::Instant};
 pub use offline_config::{validate_catalog_configuration, validate_client_configuration};
 use parquet::file::properties::WriterProperties;
 use parquet_bounds::measured_file_size;
-use storage::DnsStorageFactory;
+use storage::{DnsStorageFactory, ObjectStoreOperation};
 use table_projection::{IcebergColumnError, IcebergTableProjection};
 use tempfile::TempDir;
 use tracing::{debug, trace, warn};
@@ -520,6 +520,60 @@ struct IcebergLoadedGroup {
     charge: Reservation,
 }
 
+/// The operation that failed inside the Iceberg emitter. Its driver or filesystem cause is
+/// carried beneath this context, including when Iceberg's storage trait needs a standard error.
+#[derive(Debug, thiserror::Error)]
+enum IcebergEmitterError {
+    #[error("{operation}")]
+    ObjectStore {
+        operation: ObjectStoreOperation,
+        #[source]
+        source: opendal::Error,
+    },
+    #[error("failed to build the Iceberg object-store client")]
+    ObjectStoreClient,
+    #[error("failed to create Iceberg staging directory under '{}'", .root.display())]
+    StagingDirectory { root: PathBuf },
+    #[error("failed to stage Iceberg batches")]
+    StageBatches,
+    #[error("failed to read staged Iceberg batches")]
+    ReadStagedBatches,
+    #[error("failed to initialize Iceberg catalog '{name}'")]
+    OpenCatalog { name: String },
+    #[error("Iceberg catalog lookup failed")]
+    LookupCatalog,
+    #[error("the Iceberg append attempt failed")]
+    CatalogCommit,
+    #[error("failed to commit Iceberg staged batches")]
+    Commit,
+    #[error("failed to write Iceberg data files")]
+    WriteDataFiles,
+    #[error("Iceberg staged batch has {rows} rows, above BATCH MAX MESSAGES {limit}")]
+    TooManyStagedRows { rows: usize, limit: usize },
+    #[error("Iceberg wrote {count} data files for one staged BATCH segment")]
+    DataFileCount { count: usize },
+    #[error(
+        "Iceberg data file has {rows} rows and {bytes} bytes, above BATCH MAX MESSAGES {messages} \
+         or MAX SIZE {size}",
+        messages = .policy.max_messages,
+        size = .policy.max_size,
+    )]
+    DataFileBounds {
+        rows: u64,
+        bytes: u64,
+        policy: EmitterBatchPolicy,
+    },
+}
+
+impl IcebergEmitterError {
+    /// Open, resume and write failures give the host a diagnostic to show alongside its
+    /// retry classification. The report still holds the operation and its original causes.
+    fn host_report<C: error_stack::Context>(report: Report<Self>, context: C) -> Report<C> {
+        let description = format!("{report:#}");
+        report.change_context(context).attach_printable(description)
+    }
+}
+
 /// Which of an Iceberg emitter's two HTTP clients could not be configured from its TLS files.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub(crate) enum IcebergClientTlsError {
@@ -602,7 +656,7 @@ impl IcebergTableEmitter {
             .change_context(EmitterOpenError::Initialize { connector: ICEBERG })?;
         let tls_policy = host.tls_policy();
         let staged_schema = Self::staged_arrow_schema(&mapped_schema)?;
-        let staging_dir = Self::create_staging_dir(&host)?;
+        let staging_dir = Self::create_staging_dir(host.staging_directory())?;
         let executor = host.executor();
         let storage_root = Self::validate_blob_location(backend, "table", &location)?;
         let storage_deadline = ConfiguredDeadline::timeout(&storage_config)
@@ -616,17 +670,14 @@ impl IcebergTableEmitter {
             IcebergClientTlsError::Catalog.client_config(&catalog_config, &tls_policy)?;
         let storage_tls =
             IcebergClientTlsError::ObjectStore.client_config(&storage_config, &tls_policy)?;
-        let initialize_catalog = |error: IcebergError| {
-            let report = Report::new(error);
-            let description =
-                format!("failed to initialize Iceberg catalog '{catalog_name}': {report:#}");
-            report
-                .change_context(EmitterOpenError::Initialize { connector: ICEBERG })
-                .attach_printable(description)
-        };
         let storage =
             DnsStorageFactory::new(backend, &dns, &storage_root, storage_deadline, &storage_tls)
-                .map_err(initialize_catalog)?;
+                .map_err(|report| {
+                    IcebergEmitterError::host_report(
+                        report,
+                        EmitterOpenError::Initialize { connector: ICEBERG },
+                    )
+                })?;
         let prepared = IcebergConnectionPreparation {
             catalog_name,
             properties,
@@ -742,24 +793,17 @@ impl IcebergTableEmitter {
         }
     }
 
-    fn create_staging_dir(host: &EmitterHost) -> EmitterStartResult<TempDir> {
-        let root = host.staging_directory();
-        std::fs::create_dir_all(&root).map_err(|error| {
-            Report::new(EmitterOpenError::Initialize { connector: ICEBERG }).attach_printable(
-                format!(
-                    "failed to create Iceberg staging directory under '{}': {error}",
-                    root.display()
-                ),
+    fn create_staging_dir(root: PathBuf) -> EmitterStartResult<TempDir> {
+        let staging_failure = |error| {
+            let context = IcebergEmitterError::StagingDirectory { root: root.clone() };
+            let report = Report::new(error).change_context(context);
+            IcebergEmitterError::host_report(
+                report,
+                EmitterOpenError::Initialize { connector: ICEBERG },
             )
-        })?;
-        TempDir::new_in(&root).map_err(|error| {
-            Report::new(EmitterOpenError::Initialize { connector: ICEBERG }).attach_printable(
-                format!(
-                    "failed to create Iceberg staging directory under '{}': {error}",
-                    root.display()
-                ),
-            )
-        })
+        };
+        std::fs::create_dir_all(&root).map_err(staging_failure)?;
+        TempDir::new_in(&root).map_err(staging_failure)
     }
 
     fn validate_blob_location(
@@ -1027,6 +1071,7 @@ impl IcebergTableEmitter {
             .run_blocking(reservation, move |_charge, cancellation: &Cancellation| {
                 target
                     .append(&schema, &batches, || cancellation.check())
+                    .change_context(IcebergEmitterError::StageBatches)
                     .change_context(EmitterWriteError::Publish { connector: ICEBERG })
             })
             .await
@@ -1074,9 +1119,11 @@ impl IcebergTableEmitter {
                 for span in spans {
                     cancellation
                         .check()
+                        .change_context(IcebergEmitterError::ReadStagedBatches)
                         .change_context(EmitterWriteError::Commit { connector: ICEBERG })?;
                     let read = span
                         .read(schema.as_ref())
+                        .change_context(IcebergEmitterError::ReadStagedBatches)
                         .change_context(EmitterWriteError::Commit { connector: ICEBERG })?;
                     batches.extend(read);
                 }
@@ -1171,14 +1218,14 @@ impl EmitterLifecycle for IcebergTableEmitter {
             let catalog = match catalog {
                 Ok(catalog) => catalog,
                 Err(error) => {
-                    let report = Report::new(error);
-                    let description = format!(
-                        "failed to initialize Iceberg catalog '{}': {report:#}",
-                        prepared.catalog_name
-                    );
-                    return Err(report
-                        .change_context(EmitterLifecycleError::Resume { connector: ICEBERG })
-                        .attach_printable(description));
+                    let context = IcebergEmitterError::OpenCatalog {
+                        name: prepared.catalog_name.clone(),
+                    };
+                    let report = Report::new(error).change_context(context);
+                    return Err(IcebergEmitterError::host_report(
+                        report,
+                        EmitterLifecycleError::Resume { connector: ICEBERG },
+                    ));
                 }
             };
             prepared.catalog = Some(StdArc::new(catalog));
@@ -1375,8 +1422,8 @@ impl IcebergTableEmitter {
             .await
             .change_context(EmitterWriteError::Publish { connector: ICEBERG })?;
         self.executor
-            .run_cpu(
-                CpuClass::Bulk,
+            .run(
+                CpuForm::Behind(CpuSemaphore::DataPath),
                 reservation,
                 move |_reservation, cancellation| {
                     RowRequestLimits::from(policy).try_divide(projected.num_rows(), |members| {
@@ -1731,7 +1778,9 @@ impl IcebergTableEmitterClient {
             .catalog
             .load_table(&table_ident)
             .await
-            .map_err(|error| self.catalog_commit_failure(error))?;
+            .map_err(|error| {
+                self.catalog_commit_failure(error, IcebergEmitterError::LookupCatalog)
+            })?;
         self.install_table(table)?;
         self.refuse_encrypted_table()
     }
@@ -1751,9 +1800,13 @@ impl IcebergTableEmitterClient {
         }
     }
 
-    fn catalog_commit_failure(&mut self, error: IcebergError) -> Report<EmitterWriteError> {
+    fn catalog_commit_failure(
+        &mut self,
+        error: IcebergError,
+        operation: IcebergEmitterError,
+    ) -> Report<EmitterWriteError> {
         let missing = self.missing_catalog_entity(&error);
-        let report = outcomes::commit_failure(error);
+        let report = outcomes::commit_operation_failure(error, operation);
         if let Some(missing) = missing {
             self.needs_verification = true;
             report.attach(missing)
@@ -1791,10 +1844,6 @@ impl IcebergTableEmitterClient {
         batches: Vec<RecordBatch>,
         batch_policy: Option<EmitterBatchPolicy>,
     ) -> EmitterWriteResult<Vec<DataFile>> {
-        let commit_failure = |error: &dyn std::fmt::Display| {
-            Report::new(EmitterWriteError::Commit { connector: ICEBERG })
-                .attach_printable(format!("failed to commit Iceberg staged batches: {error}"))
-        };
         self.refresh_table().await?;
         let projection =
             IcebergTableProjection::plan(staged, self.table.metadata().current_schema())
@@ -1810,14 +1859,16 @@ impl IcebergTableEmitterClient {
                     continue;
                 }
                 let max_rows: usize = policy.max_messages.get().get().arch_into();
-                if projected.num_rows() > max_rows {
-                    return Err(commit_failure(&format!(
-                        "Iceberg staged batch has {} rows, above BATCH MAX MESSAGES {max_rows}",
-                        projected.num_rows()
-                    )));
+                let rows = projected.num_rows();
+                if rows > max_rows {
+                    let error = IcebergEmitterError::TooManyStagedRows {
+                        rows,
+                        limit: max_rows,
+                    };
+                    return Err(outcomes::local_commit_failure(error));
                 }
                 let location_generator = DefaultLocationGenerator::new(self.table.metadata())
-                    .map_err(outcomes::commit_failure)?;
+                    .map_err(outcomes::data_file_failure)?;
                 self.data_file_sequence = self
                     .data_file_sequence
                     .checked_add(1)
@@ -1844,17 +1895,15 @@ impl IcebergTableEmitterClient {
                 let mut writer = DataFileWriterBuilder::new(rolling_writer)
                     .build(None)
                     .await
-                    .map_err(outcomes::commit_failure)?;
+                    .map_err(outcomes::data_file_failure)?;
                 writer
                     .write(projected)
                     .await
-                    .map_err(outcomes::commit_failure)?;
-                let files = writer.close().await.map_err(outcomes::commit_failure)?;
+                    .map_err(outcomes::data_file_failure)?;
+                let files = writer.close().await.map_err(outcomes::data_file_failure)?;
                 if files.len() != 1 {
-                    return Err(commit_failure(&format!(
-                        "Iceberg wrote {} data files for one staged BATCH segment",
-                        files.len()
-                    )));
+                    let error = IcebergEmitterError::DataFileCount { count: files.len() };
+                    return Err(outcomes::local_commit_failure(error));
                 }
                 let file = files
                     .into_iter()
@@ -1864,29 +1913,28 @@ impl IcebergTableEmitterClient {
                 if file.record_count() > max_rows_u64
                     || file.file_size_in_bytes() > policy.max_size.bytes().get()
                 {
-                    let reason = format!(
-                        "Iceberg data file has {} rows and {} bytes, above BATCH MAX MESSAGES \
-                         {max_rows} or MAX SIZE {}",
-                        file.record_count(),
-                        file.file_size_in_bytes(),
-                        policy.max_size
-                    );
+                    let error = IcebergEmitterError::DataFileBounds {
+                        rows: file.record_count(),
+                        bytes: file.file_size_in_bytes(),
+                        policy,
+                    };
                     if let Err(cleanup_error) = self.table.file_io().delete(file.file_path()).await
                     {
+                        let cleanup_report = Report::new(cleanup_error);
                         warn!(
                             path = file.file_path(),
-                            error = %cleanup_error,
+                            error = %format_args!("{cleanup_report:#}"),
                             "failed to remove Iceberg data file rejected by BATCH bounds"
                         );
                     }
-                    return Err(commit_failure(&reason));
+                    return Err(outcomes::local_commit_failure(error));
                 }
                 written.push(file);
             }
             return Ok(written);
         }
         let location_generator = DefaultLocationGenerator::new(self.table.metadata())
-            .map_err(outcomes::commit_failure)?;
+            .map_err(outcomes::data_file_failure)?;
         self.data_file_sequence = self
             .data_file_sequence
             .checked_add(1)
@@ -1913,7 +1961,7 @@ impl IcebergTableEmitterClient {
         let mut writer = DataFileWriterBuilder::new(rolling_writer)
             .build(None)
             .await
-            .map_err(outcomes::commit_failure)?;
+            .map_err(outcomes::data_file_failure)?;
         for batch in batches {
             nervix_primitives::task::consume_budget().await;
             let projected = projection
@@ -1922,9 +1970,9 @@ impl IcebergTableEmitterClient {
             writer
                 .write(projected)
                 .await
-                .map_err(outcomes::commit_failure)?;
+                .map_err(outcomes::data_file_failure)?;
         }
-        writer.close().await.map_err(outcomes::commit_failure)
+        writer.close().await.map_err(outcomes::data_file_failure)
     }
 
     #[cfg_attr(
@@ -1953,7 +2001,8 @@ impl IcebergTableEmitterClient {
                 Ok(())
             }
             Err(error) => {
-                let commit_error = self.catalog_commit_failure(error);
+                let commit_error =
+                    self.catalog_commit_failure(error, IcebergEmitterError::CatalogCommit);
                 let table_ident = self.table.identifier().clone();
                 match self.catalog.load_table(&table_ident).await {
                     Ok(refreshed) => {

@@ -22,7 +22,7 @@ Feature: Domain metrics
         FROM WIRE SCHEMA transaction_wire
         TO SCHEMA transaction;
         CREATE IF NOT EXISTS SCHEMA tenant_branch ( tenant STRING );
-        CREATE IF NOT EXISTS PARAMETRIZER by_domain_metrics_source SCHEMA tenant_branch TTL 5m;
+        CREATE IF NOT EXISTS PARAMETRIZER by_domain_metrics_source SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
         CREATE RELAY domain_metrics_raw SCHEMA transaction PARAMETRIZED BY by_domain_metrics_source;
         CREATE RELAY domain_metrics_deduped SCHEMA transaction PARAMETRIZED BY by_domain_metrics_source;
         CREATE VHOST edge http-{{test_id}}.example.com;
@@ -34,8 +34,7 @@ Feature: Domain metrics
         INHERIT ALL
         PARAMETRIZED BY by_domain_metrics_source
         SET tenant = message.tenant
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE DEDUPLICATOR domain_metrics_dedup FROM domain_metrics_raw
         DEDUPLICATE ON input.transaction_id
         MAX TIME 10m
@@ -46,12 +45,12 @@ Feature: Domain metrics
         CREATE ZEROMQ CLIENT zeromq_main
         CONFIG {
           'addr' = '{{zeromq_emit_addr}}',
-          'bind' = 'false'
+          'bind' = 'false',
+          'max_message_size' = '16777216'
         };
         CREATE ZEROMQ PUSH EMITTER domain_metrics_emitter FROM domain_metrics_deduped TO zeromq_main MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING transaction_codec
         INHERIT ALL
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         START;
       """
     And http payload is posted to host "http-{{test_id}}.example.com" path "/domain-metrics"

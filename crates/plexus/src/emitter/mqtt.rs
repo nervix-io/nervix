@@ -14,7 +14,7 @@ use super::*;
 
 pub(super) fn mode<'src>()
 -> impl Parser<'src, &'src [Token], MqttTopicPublishingMode, extra::Err<ParseError<'src>>> + Clone {
-    broker_mode!(MqttTopicPublishingMode)
+    broker_mode!(MqttTopicPublishingMode, MqttTopicEmitter)
 }
 
 type MqttModeExtra<'src> = extra::Full<ParseError<'src>, (), MqttQos>;
@@ -56,8 +56,13 @@ fn opened_mode(token: Option<&Token>) -> Option<EmitterPublishingModeKind> {
 /// and a statement that follows completion never reaches that refusal.
 fn paired_mode<'src>()
 -> impl Parser<'src, &'src [Token], MqttTopicPublishingMode, MqttModeExtra<'src>> + Clone {
-    let unacknowledged = with_qos_context(unconfirmed_mode!(MqttTopicPublishingMode));
-    let acknowledged = with_qos_context(consumer_mode!(MqttTopicPublishingMode));
+    let unacknowledged =
+        with_qos_context(unconfirmed_mode!(MqttTopicPublishingMode, MqttTopicEmitter));
+    let acknowledged = with_qos_context(consumer_mode!(
+        MqttTopicPublishingMode,
+        MqttTopicEmitter,
+        BrokerAck
+    ));
     let refused = with_qos_context(mode()).try_map_with(|mode: MqttTopicPublishingMode, extra| {
         let qos: MqttQos = *extra.ctx();
         match unmet_pairing(mode.publishing().kind(), qos) {
@@ -202,8 +207,7 @@ mod tests {
     fn statement(topic: &str, publication: &str) -> String {
         format!(
             "CREATE MQTT TOPIC EMITTER publishing FROM events TO mqtt_main TOPIC '{topic}' \
-             {publication} ENCODE USING event_codec INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR \
-             LOG;"
+             {publication} ENCODE USING event_codec INHERIT ALL FLUSH IMMEDIATE;"
         )
     }
 

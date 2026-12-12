@@ -24,6 +24,7 @@ use nervix_primitives::{
 };
 
 use super::*;
+use crate::application::command_result::CommandDisposition;
 
 /// How long a test waits for work that nothing it left held can keep from finishing.
 const PROGRESS: Duration = Duration::from_secs(30);
@@ -403,8 +404,8 @@ async fn appended_columns_remain_addressable_after_dense_name_collisions() {
         .try_reserve(MemoryClass::Bulk, 4096)
         .assured("fixture admission");
     executor
-        .run_cpu(
-            nervix_execution::CpuClass::Bulk,
+        .run(
+            nervix_execution::CpuForm::Inline,
             charge,
             move |_charge, cancellation| {
                 let appended = distinct_field(
@@ -473,5 +474,79 @@ mod shuttle_checks {
     #[test]
     fn shuttle_a_census_read_and_a_state_read_holder_that_needs_bulk_both_end() {
         check_random_and_pct(census_read_beside_a_state_read_holder);
+    }
+}
+
+/// A deduplicator's page whose continuation token is `token_bytes` long: one string field the
+/// read's projection carries whole, so the test controls how long that projection is.
+fn page_with_token(token_bytes: usize) -> StateInspection {
+    let entity = nervix_models::DomainNodeRef::node_in(
+        nervix_models::DomainName::parse("payments").assured("the fixture domain name is valid"),
+        nervix_models::ModelKind::Deduplicator,
+        nervix_models::ModelName::parse("distinct_events")
+            .assured("the fixture entity name is valid"),
+    );
+    StateInspection {
+        entity: entity.into(),
+        result: StateInspectionResult::Page(nervix_client_wire::StateInspectionPage {
+            counts: StateInspectionCounts::default(),
+            unit_count: 0,
+            units: Vec::new(),
+            continuation: Some("c".repeat(token_bytes)),
+            wasm_binding: None,
+        }),
+    }
+}
+
+/// The smallest limits a session can have, whose message bound is one kilobyte.
+const SMALL: SessionLimits = SessionLimits::OPENING;
+
+/// A read whose projection does not fit the session's string limit is answered with the typed
+/// refusal `reply_too_large`, in the format it asked for, instead of carrying a message the reply
+/// could not encode; the projection is never built past the limit.
+#[test]
+fn a_projection_past_the_session_limit_answers_reply_too_large_in_its_format() {
+    for format in [InspectionFormat::Text, InspectionFormat::Json] {
+        let state = page_with_token(SMALL.string_bytes());
+        let answered = rendered_inspection(state.clone(), format, &SMALL);
+        assert_eq!(
+            answered.disposition,
+            CommandDisposition::Failed,
+            "{format:?}"
+        );
+        let rendered = answered.state.assured("a read carries its envelope");
+        let refused = StateInspection {
+            entity: state.entity.clone(),
+            result: StateInspectionResult::Rejected(StateInspectionRejection::ReplyTooLarge),
+        };
+        assert_eq!(rendered.inspection, refused, "{format:?}");
+        assert_eq!(rendered.format, format);
+        let expected = match format {
+            InspectionFormat::Json => refused.to_json(),
+            InspectionFormat::Text => refused.display_text().assured("a refusal renders"),
+        };
+        assert_eq!(answered.message, expected, "{format:?}");
+        assert!(answered.message.len() <= SMALL.string_bytes());
+    }
+}
+
+/// A read whose projection fits the session's string limit keeps its page and carries exactly the
+/// projection an unbounded rendering writes.
+#[test]
+fn a_projection_within_the_session_limit_carries_the_whole_page() {
+    for format in [InspectionFormat::Text, InspectionFormat::Json] {
+        let state = page_with_token(16);
+        let answered = rendered_inspection(state.clone(), format, &SMALL);
+        let expected = match format {
+            InspectionFormat::Json => state.to_json(),
+            InspectionFormat::Text => state.display_text().assured("the page renders"),
+        };
+        assert_eq!(answered.message, expected, "{format:?}");
+        assert!(
+            matches!(answered.disposition, CommandDisposition::Completed { .. }),
+            "{format:?}"
+        );
+        let rendered = answered.state.assured("a read carries its envelope");
+        assert_eq!(rendered.inspection, state);
     }
 }

@@ -81,7 +81,10 @@ fn the_table_names_every_request_and_gives_every_outcome_to_exactly_one_of_them(
         }
         let owns_outcome = !matches!(
             reply,
-            ReplyBodyKind::Cancelled | ReplyBodyKind::Rejected | ReplyBodyKind::WasmStateRecord
+            ReplyBodyKind::Cancelled
+                | ReplyBodyKind::Rejected
+                | ReplyBodyKind::WasmStateRecord
+                | ReplyBodyKind::DescribeRecord
         );
         assert_eq!(
             answered.len(),

@@ -14,7 +14,7 @@ Feature: Composed sequence values
       """
       CREATE SCHEMA reading (tenant STRING, sample_id I64, value F64);
       CREATE SCHEMA tenant_key (tenant STRING);
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE SCHEMA history (
         values <pair_type>,
         neighborhoods <window_type>,
@@ -47,8 +47,7 @@ Feature: Composed sequence values
       CREATE HTTP ENDPOINT INGESTOR read_samples FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING reading_codec TIMESTAMP NOW
         TO readings INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE GENERATOR sample_readings USING MATERIALIZED STATE readings EACH 100ms
         PARAMETRIZED BY by_tenant TO samples
           SET tenant = relay_state.readings.tenant,

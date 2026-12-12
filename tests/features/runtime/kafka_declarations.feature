@@ -19,7 +19,7 @@ Feature: Kafka topic declarations
         'client.id' = 'first-reader'
       } LABELS { 'owner' = 'Operations' };
       BEGIN;
-      ALTER CLIENT kafka_main SET CONFIG { 'client.id' = 'second-reader', 'linger.ms' = 5 };
+      ALTER CLIENT kafka_main SET CONFIG { 'client.id' = 'second-reader' } EMITTER { 'linger.ms' = 5 };
       """
     And these Plexus commands are executed on the leader node
       """
@@ -47,7 +47,11 @@ Feature: Kafka topic declarations
       """
     And the last command output contains
       """
-      'client.id' = 'second-reader',
+      'client.id' = 'second-reader'
+      """
+    And the last command output contains
+      """
+      EMITTER {
       """
     And the last command output contains
       """
@@ -75,7 +79,7 @@ Feature: Kafka topic declarations
       """
     Then the last command output contains
       """
-      'client.id' = 'second-reader',
+      'client.id' = 'second-reader'
       """
 
     Examples:
@@ -102,7 +106,7 @@ Feature: Kafka topic declarations
         ON QUIESCE SUSPEND DECODE USING event_codec
         TO events INHERIT ALL
         SET tenant = coalesce(read_header('tenant'), 'absent')
-        UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        UNPARAMETRIZED FLUSH IMMEDIATE;
       SHOW CREATE INGESTOR intake;
       """
     Then the last command output contains
@@ -117,7 +121,7 @@ Feature: Kafka topic declarations
         ENCODE USING event_codec INHERIT ALL
         INVOKE write_header('tenant', input.tenant)
         <batch>
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       SHOW CREATE EMITTER publishing;
       """
     Then the last command output contains
@@ -159,8 +163,7 @@ Feature: Kafka topic declarations
         FROM kafka_main TOPIC 'orders' <offsets>
         MODE ACK SEQUENTIAL ACK TIMEOUT 5s RETRY POLICY BACKOFF 1s MAX 30s
         ON QUIESCE <quiesce> DECODE USING event_codec
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       """
     Then the last command error contains
       """
@@ -193,7 +196,7 @@ Feature: Kafka topic declarations
       """
       CREATE KAFKA TOPIC EMITTER refused FROM events TO kafka_main TOPIC 'orders'
         MODE <mode> ENCODE USING event_codec INHERIT ALL
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       """
     Then the last command error contains
       """
@@ -223,8 +226,7 @@ Feature: Kafka topic declarations
       CREATE KAFKA TOPIC INGESTOR refused_intake
         FROM kafka_main TOPIC '<topic>' OFFSET BY CONSUMER GROUP 'readers' START AT LATEST
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING event_codec
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       """
     Then the last command error contains
       """
@@ -236,7 +238,7 @@ Feature: Kafka topic declarations
         TO kafka_main TOPIC '<topic>'
         MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s
         ENCODE USING event_codec INHERIT ALL
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       """
     Then the last command error contains
       """
@@ -260,9 +262,7 @@ Feature: Kafka topic declarations
       """
     When these Plexus commands fail
       """
-      CREATE KAFKA CLIENT refused_client CONFIG {
-        <config>
-      };
+      CREATE KAFKA CLIENT refused_client CONFIG <config>;
       """
     Then the last command error contains
       """
@@ -270,15 +270,15 @@ Feature: Kafka topic declarations
       """
 
     Examples:
-      | cluster_size | config                                                            | expected                                               |
-      | 1            | 'client.id' = 'nervix'                                            | missing required client config key 'bootstrap.servers' |
-      | 3            | 'client.id' = 'nervix'                                            | missing required client config key 'bootstrap.servers' |
-      | 1            | 'bootstrap.servers' = '127.0.0.1:1', 'group.id' = 'readers'       | client config key 'group.id' is reserved for Nervix    |
-      | 3            | 'bootstrap.servers' = '127.0.0.1:1', 'group.id' = 'readers'       | client config key 'group.id' is reserved for Nervix    |
-      | 1            | 'bootstrap.servers' = '127.0.0.1:1', 'nervix.unknown' = 'value'   | invalid client config key 'nervix.unknown'             |
-      | 3            | 'bootstrap.servers' = '127.0.0.1:1', 'nervix.unknown' = 'value'   | invalid client config key 'nervix.unknown'             |
-      | 1            | 'bootstrap.servers' = '127.0.0.1:1', 'fetch.wait.max.ms' = 'soon' | invalid client config key 'fetch.wait.max.ms'          |
-      | 3            | 'bootstrap.servers' = '127.0.0.1:1', 'fetch.wait.max.ms' = 'soon' | invalid client config key 'fetch.wait.max.ms'          |
+      | cluster_size | config                                                                            | expected                                               |
+      | 1            | { 'client.id' = 'nervix' }                                                        | missing required client config key 'bootstrap.servers' |
+      | 3            | { 'client.id' = 'nervix' }                                                        | missing required client config key 'bootstrap.servers' |
+      | 1            | { 'bootstrap.servers' = '127.0.0.1:1', 'group.id' = 'readers' }                   | client config key 'group.id' is reserved for Nervix    |
+      | 3            | { 'bootstrap.servers' = '127.0.0.1:1', 'group.id' = 'readers' }                   | client config key 'group.id' is reserved for Nervix    |
+      | 1            | { 'bootstrap.servers' = '127.0.0.1:1', 'nervix.unknown' = 'value' }               | invalid client config key 'nervix.unknown'             |
+      | 3            | { 'bootstrap.servers' = '127.0.0.1:1', 'nervix.unknown' = 'value' }               | invalid client config key 'nervix.unknown'             |
+      | 1            | { 'bootstrap.servers' = '127.0.0.1:1' } INGESTOR { 'fetch.wait.max.ms' = 'soon' } | invalid client config key 'fetch.wait.max.ms'          |
+      | 3            | { 'bootstrap.servers' = '127.0.0.1:1' } INGESTOR { 'fetch.wait.max.ms' = 'soon' } | invalid client config key 'fetch.wait.max.ms'          |
 
   @kafka_client_property_names
   Scenario Outline: Kafka clients refuse every other name librdkafka reads for a property on <cluster_size> nodes
@@ -289,9 +289,7 @@ Feature: Kafka topic declarations
       """
     When these Plexus commands fail
       """
-      CREATE KAFKA CLIENT refused_client CONFIG {
-        'bootstrap.servers' = '127.0.0.1:1', <config>
-      };
+      CREATE KAFKA CLIENT refused_client CONFIG <config>;
       """
     Then the last command error contains
       """
@@ -299,15 +297,15 @@ Feature: Kafka topic declarations
       """
 
     Examples:
-      | cluster_size | config                                                              | expected                                                                                                                |
-      | 1            | 'metadata.broker.list' = '127.0.0.2:1'                              | client config key 'metadata.broker.list' is the driver's other name for 'bootstrap.servers'; write 'bootstrap.servers'  |
-      | 3            | 'metadata.broker.list' = '127.0.0.2:1'                              | client config key 'metadata.broker.list' is the driver's other name for 'bootstrap.servers'; write 'bootstrap.servers'  |
-      | 1            | 'acks' = 'all', 'request.required.acks' = '1'                       | client config key 'request.required.acks' is the driver's other name for 'acks'; write 'acks'                           |
-      | 3            | 'acks' = 'all', 'request.required.acks' = '1'                       | client config key 'request.required.acks' is the driver's other name for 'acks'; write 'acks'                           |
-      | 1            | 'sasl.mechanisms' = 'PLAIN'                                         | client config key 'sasl.mechanisms' is the driver's other name for 'sasl.mechanism'; write 'sasl.mechanism'             |
-      | 3            | 'sasl.mechanisms' = 'PLAIN'                                         | client config key 'sasl.mechanisms' is the driver's other name for 'sasl.mechanism'; write 'sasl.mechanism'             |
-      | 1            | 'delivery.timeout.ms' = '5000', 'topic.message.timeout.ms' = '9000' | client config key 'topic.message.timeout.ms' is written under the driver's 'topic.' prefix; write it without the prefix |
-      | 3            | 'delivery.timeout.ms' = '5000', 'topic.message.timeout.ms' = '9000' | client config key 'topic.message.timeout.ms' is written under the driver's 'topic.' prefix; write it without the prefix |
+      | cluster_size | config                                                                                                                  | expected                                                                                                                |
+      | 1            | { 'bootstrap.servers' = '127.0.0.1:1', 'metadata.broker.list' = '127.0.0.2:1' }                                         | client config key 'metadata.broker.list' is the driver's other name for 'bootstrap.servers'; write 'bootstrap.servers'  |
+      | 3            | { 'bootstrap.servers' = '127.0.0.1:1', 'metadata.broker.list' = '127.0.0.2:1' }                                         | client config key 'metadata.broker.list' is the driver's other name for 'bootstrap.servers'; write 'bootstrap.servers'  |
+      | 1            | { 'bootstrap.servers' = '127.0.0.1:1', 'acks' = 'all', 'request.required.acks' = '1' }                                  | client config key 'request.required.acks' is the driver's other name for 'acks'; write 'acks'                           |
+      | 3            | { 'bootstrap.servers' = '127.0.0.1:1', 'acks' = 'all', 'request.required.acks' = '1' }                                  | client config key 'request.required.acks' is the driver's other name for 'acks'; write 'acks'                           |
+      | 1            | { 'bootstrap.servers' = '127.0.0.1:1', 'sasl.mechanisms' = 'PLAIN' }                                                    | client config key 'sasl.mechanisms' is the driver's other name for 'sasl.mechanism'; write 'sasl.mechanism'             |
+      | 3            | { 'bootstrap.servers' = '127.0.0.1:1', 'sasl.mechanisms' = 'PLAIN' }                                                    | client config key 'sasl.mechanisms' is the driver's other name for 'sasl.mechanism'; write 'sasl.mechanism'             |
+      | 1            | { 'bootstrap.servers' = '127.0.0.1:1' } EMITTER { 'delivery.timeout.ms' = '5000', 'topic.message.timeout.ms' = '9000' } | client config key 'topic.message.timeout.ms' is written under the driver's 'topic.' prefix; write it without the prefix |
+      | 3            | { 'bootstrap.servers' = '127.0.0.1:1' } EMITTER { 'delivery.timeout.ms' = '5000', 'topic.message.timeout.ms' = '9000' } | client config key 'topic.message.timeout.ms' is written under the driver's 'topic.' prefix; write it without the prefix |
 
   @kafka_client_property_names
   Scenario Outline: Kafka clients accept each librdkafka property under the Java client's name on <cluster_size> nodes
@@ -320,11 +318,9 @@ Feature: Kafka topic declarations
       """
       CREATE KAFKA CLIENT accepted_client CONFIG {
         'bootstrap.servers' = '127.0.0.1:1',
-        'delivery.timeout.ms' = '30000',
-        'linger.ms' = '20',
         'acks' = 'all',
         'topic.metadata.refresh.interval.ms' = '1000'
-      };
+      } EMITTER { 'delivery.timeout.ms' = '30000', 'linger.ms' = '20' };
       SHOW CREATE CLIENT accepted_client;
       """
     Then the last command output contains

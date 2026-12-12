@@ -1,7 +1,7 @@
 # Docker
 
-Nervix publishes a rolling multi-architecture Debian image to
-`ghcr.io/nervix-io/nervix:debian-latest`. The image contains `nervix-server`, `nervix-cli`, and
+Nervix publishes a rolling multi-architecture Amazon Linux 2023 image to
+`ghcr.io/nervix-io/nervix:al2023-latest`. The image contains `nervix-server`, `nervix-cli`, and
 `nervix-plexus-format`. The examples on this page create a three-node cluster for local evaluation.
 
 For a reproducible or production deployment, replace the rolling tag with a reviewed timestamped
@@ -36,17 +36,44 @@ and port must reach that HTTPS listener when it is enabled; see [Web Console](cl
 
 Build a local CUDA image from a repository checkout with `just docker-build-cuda`; the build
 requirements are in [Developing Nervix](developing-nervix.md#build-container-images). The image
-uses the `cuda` target in `Dockerfile.debian`; the CPU image uses the `cpu` target. Both copy
+uses the `cuda` target in `Dockerfile.al2023`; the CPU image uses the `cpu` target. Both copy
 the same Nervix binaries from one shared builder stage. The CUDA image
 contains ONNX Runtime 1.30.0's CUDA 13 provider, CUDA 13.2.2, and cuDNN 9.25.1. It supports Linux
-AMD64 and pins the Debian base to `debian:trixie-20260918-slim` and its image digest. CUDA and
-cuDNN occupy one layer directly above that base. The next layer updates and upgrades Debian
-packages while holding CUDA and cuDNN at their pinned versions. Nervix's layers follow and
+AMD64 and pins the base to Amazon Linux 2023's minimal image
+`public.ecr.aws/amazonlinux/amazonlinux:2023.12.20261204.0-minimal` and its image digest. CUDA
+and cuDNN, from NVIDIA's Amazon Linux 2023 repository, occupy one layer directly above that
+base; the repository is disabled once they are installed. The next layer updates and upgrades
+Amazon Linux packages while CUDA and cuDNN stay at their pinned versions. Nervix's layers follow and
 reuse that CUDA layer across application builds.
 
 To expose an NVIDIA GPU, install a host driver supporting CUDA 13.2 and the NVIDIA Container
 Toolkit, set `NERVIX_IMAGE=nervix:cuda`, and add `--gpus all` to the `docker run` commands below.
 The container toolkit supplies the host driver; CUDA and cuDNN are supplied by the image.
+
+## FIPS Images
+
+Build a local FIPS candidate image from a repository checkout with `just docker-build-fips`, the CPU
+image for Linux AMD64 or ARM64, or `just docker-build-cuda-fips`, the CUDA image for Linux AMD64;
+the build requirements are in [Developing Nervix](developing-nervix.md#build-container-images). They
+use the `cpu-fips` and `cuda-fips` targets in `Dockerfile.al2023`. Their `nervix-server`, each of
+its CPU-dispatch payloads and `nervix-cli` are built on AWS-LC's FIPS module, AWS-LC FIPS 4.2.0
+from `aws-lc-fips-sys`, and link no other cryptography library; the build produces no image
+otherwise. Run them as the CPU and CUDA images, with `NERVIX_IMAGE=nervix:fips` or
+`NERVIX_IMAGE=nervix:cuda-fips` in the commands below.
+
+A FIPS image is a candidate. Its label `io.nervix.fips.qualification` is `candidate`, and
+`io.nervix.crypto.module` names its module. It claims no validated module until release
+qualification; [FIPS Module Claims](cryptography.md#fips-module-claims) decides what a released
+image and each deployment of it may claim. Print the module an executable runs, without starting a
+node:
+
+```bash
+docker run --rm nervix:fips nervix-server crypto-module
+```
+
+It prints `{"mode":"fips","version":"AWS-LC FIPS 4.2.0","approved_mode":true}` and fails when the
+module fails a check. A FIPS server verifies its module the same way in its [startup
+preflight](node-settings.md#the-startup-preflight) and refuses to start when a check fails.
 
 ## Run Three Nodes With Docker
 
@@ -56,7 +83,7 @@ no password: they read that user from the cluster, and a node that stops gracefu
 to drain it under its node certificate.
 
 ```bash
-export NERVIX_IMAGE=ghcr.io/nervix-io/nervix:debian-latest
+export NERVIX_IMAGE=ghcr.io/nervix-io/nervix:al2023-latest
 export NERVIX_INIT_DEFAULT_USER_PASSWORD='replace-with-a-password'
 
 docker network create nervix
@@ -249,7 +276,7 @@ Save the following as `docker-compose.yml`:
 
 ```yaml
 x-nervix-common: &nervix-common
-  image: ${NERVIX_IMAGE:-ghcr.io/nervix-io/nervix:debian-latest}
+  image: ${NERVIX_IMAGE:-ghcr.io/nervix-io/nervix:al2023-latest}
   restart: unless-stopped
   stop_grace_period: 720s
   environment: &nervix-environment
@@ -350,7 +377,7 @@ docker compose up --detach
 ```
 
 Set `NERVIX_IMAGE` before `docker compose up` to use a pinned tag or digest instead of
-`debian-latest`. Once the nodes have joined, set the replica count once with
+`al2023-latest`. Once the nodes have joined, set the replica count once with
 `ALTER CLUSTER SET REPLICA_COUNT = 2;`, as for the `docker run` cluster above.
 
 Inspect the containers and follow their logs:

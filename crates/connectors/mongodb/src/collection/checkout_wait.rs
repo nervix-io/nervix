@@ -23,7 +23,7 @@ use std::{
 };
 
 use mongodb::event::cmap::CmapEvent;
-use nervix_connector::{PooledClientLease, PooledClientWait};
+use nervix_connector::{ClientCapacityWait, PooledClientLease, PooledClientWait};
 
 use super::MongoDbClient;
 
@@ -32,6 +32,7 @@ enum Checkout {
     Requested,
     Waiting {
         _guard: PooledClientWait<MongoDbClient>,
+        _capacity_wait: ClientCapacityWait,
     },
 }
 
@@ -76,6 +77,7 @@ pub(super) async fn observe<O: IntoFuture>(
                         if matches!(*checkout, Checkout::Requested) {
                             *checkout = Checkout::Waiting {
                                 _guard: lease.begin_wait(),
+                                _capacity_wait: ClientCapacityWait::begin(),
                             };
                         }
                     });

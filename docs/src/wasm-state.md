@@ -119,10 +119,12 @@ never has an unparametrized instance.
 The committed schedule gives each processor one owner and zero or more replicas. The owner runs
 every branch's instance and is the only node that checkpoints guest state. A replica holds durable
 copies of the owner's checkpoints. An ownership move for an active domain runs a guest at the
-destination to prove it can restore a checkpoint. A passive revision for a stopped domain carries
-the complete validated checkpoint inventory and preserves its guest saves without executing guest
-callbacks or reading domain time. The guest validates the save when `START` installs the running
-revision. A stopped clock is not a missing-checkpoint outcome and cannot justify a state reset.
+destination to prove it can restore a checkpoint, charged to the destination's state-read memory like
+every guest ([Guest Memory On A Node](./wasm-processor-guests.md#guest-memory-on-a-node)). A passive
+revision for a stopped domain carries the complete validated checkpoint inventory and preserves its
+guest saves without executing guest callbacks or reading domain time. The guest validates the save
+when `START` installs the running revision. A stopped clock is not a missing-checkpoint outcome
+and cannot justify a state reset.
 The control plane, the inspection, and the diagnostics and logs of a branch's guest name a branch
 by its fingerprint, a fixed-size digest of the canonical branch-key text, never by its field
 values.
@@ -144,7 +146,7 @@ instance uses to execute belongs to that instance.
 | Guest computation state, the bytes `nervix_dump_state` returns | The state store of the owner and of every replica that confirmed it | A restart, and an owner loss when a replica holds it |
 | Generations, the latest reset, and the recovery attempts refused lifetimes spent | The committed record of each of the processor's units | Everything consensus survives |
 | Checkpoint revisions | Stored with each checkpoint; the owner's next revision is derived from the one it restored | With the checkpoint |
-| Input the guest buffers, with its ACK tokens, row sidecars, and input-column references | The instance | Nothing |
+| Input the guest buffers, with its ACK tokens, row sidecars, and input-column references | The instance | Nothing; the branch's end answers each such input as not processed |
 | Output groups the guest has not emitted, and output already dispatched to relays | The instance and the relays | Nothing |
 | Timeout handles | The instance's host store | Nothing |
 | A guest's latched error state | The instance | Nothing |
@@ -167,7 +169,9 @@ The host creates an instance when a branch has none and work arrives for it: the
 input, the first input after a callback exhausted a limit or a checkpoint failed, a node restart, an
 ownership move, and a replaced lifetime. Creating one runs these operations in order:
 
-1. The host instantiates the module into a new branch store.
+1. The host instantiates the module into a new branch store. The guest's initial memory and table
+   are charged to the node's state-read memory, and the instantiation waits for room when there is
+   none; see [Guest Memory On A Node](./wasm-processor-guests.md#guest-memory-on-a-node).
 2. It calls `nervix_init` with the branch configuration.
 3. When the branch's committed checkpoint holds bytes, it calls `nervix_load_state` with them. A
    branch in a new lifetime has no checkpoint yet, so the instance starts from its initialized
@@ -210,8 +214,9 @@ A restore either succeeds, or the guest rejects the saved state with one of the 
 codes, or it fails without a verdict: a trap, an exhausted limit, or another negative code. Only a
 verdict classifies the saved bytes as unusable. Each outcome is reported at its own [failure
 stage](./wasm-processor-guests.md#failure-diagnostics), the inputs that were waiting for the
-instance go through `ON GLOBAL ERROR`, and the saved state stays in place, so the next input hands
-the same revision to a new instance. Only the processor's [rejected-state
+instance are offered to the processor's own error arms as a [guest
+failure](./wasm-processor-guests.md#guest-failures), and the saved state stays in place, so the next
+input hands the same revision to a new instance. Only the processor's [rejected-state
 policy](#rejected-state-recovery) acts on a verdict, and only a [forced recovery](#forced-recovery)
 can discard state after a failed restore.
 
@@ -297,8 +302,8 @@ it would save is the state the reset discards.
    ownership has moved on is refused here, before anything is saved, persisted, or replicated.
 2. **Captured.** The guest saves with `nervix_dump_state`, and the bytes are stamped with the next
    revision. The owner shares the buffer with persistence and replication rather than copying it.
-3. **Locally durable.** The state store writes the checkpoint on its storage workers, never on the
-   worker running the guest, and returns once a synchronization of the node's storage covers the
+3. **Locally durable.** The state store writes the checkpoint in an ordinary blocking call, never on
+   the worker running the guest, and returns once a synchronization of the node's storage covers the
    write. The owner then announces the revision to its replicas.
 4. **Replica confirmed.** Every replica in the boundary has the revision on its own stable storage.
 5. **Committed.** The checkpoint becomes the committed checkpoint, and the acknowledgements the
@@ -390,8 +395,8 @@ until it confirms or the schedule replaces it.
 
 A callback's output is validated as a whole and dispatched before its checkpoint; only the
 acknowledgements wait. For every input the callback decided successfully — carried into an output
-row, listed as `acked`, handled by an error arm, or accepted by `ON GLOBAL ERROR IGNORE`
-after a failed callback — the branch task attaches one more share to the input's acknowledgement and
+row, listed as `acked`, or handled by an error arm, a route's or, after a failed callback, the
+processor's own — the branch task attaches one more share to the input's acknowledgement and
 owns it for the length of the checkpoint. The input succeeds once every delivery the callback made
 for it succeeded and that share is released. `nacked` inputs are negatively acknowledged at once.
 See [Checkpoints And Acknowledgements](./wasm-processor-guests.md#checkpoints-and-acknowledgements).
@@ -411,11 +416,11 @@ acknowledgement waits for its checkpoints, although its guest state is checkpoin
 | `local state persistence` | The write or its synchronization failed. |
 | `state replication` | The schedule assigns fewer replicas than the checkpoint was captured for. |
 
-Whatever the processor's `ON GLOBAL ERROR` policy, the failure is reported as a runtime error at its
-stage. Every input the callback decided, and every input the guest still buffers, is negatively
-acknowledged. The committed checkpoint stays where it was. The instance is discarded with its
-buffered input, pending output, and timeouts, and the next input for the branch recreates the guest
-from the committed checkpoint.
+Whatever the processor's error arms, the failure is reported as a runtime error at its stage. Every
+input the callback decided, and every input the guest still buffers, is negatively acknowledged. The
+committed checkpoint stays where it was. The instance is discarded with its buffered input, pending
+output, and timeouts, and the next input for the branch recreates the guest from the committed
+checkpoint.
 
 ## Failure At Each Boundary
 
@@ -554,7 +559,10 @@ A WASM processor participates in quiescing like every other stateful node. An `E
 change, `RELOCATE`, a drain, and a planned handoff gate the processor's input relays, force-flush
 its branches, which calls `nervix_flush`, checkpoint them, and wait for the acknowledgements those
 checkpoints hold. A guest that keeps input past `nervix_flush` leaves it unacknowledged until the
-branch resumes. See [ALTER Lock And Quiesce
+branch resumes. A branch that ends instead — evicted, stopped, handed to another node, rebuilt or
+replaced — ends its instance and every token it issued, so it answers each input its guest still
+holds as not processed at once, naming the processor and the branch, and an ingestor with
+acknowledgements sends it again. See [ALTER Lock And Quiesce
 Classification](./control-plane.md#alter-lock-and-quiesce-classification) and [Quiesce
 Flush](./wasm-processor-guests.md#quiesce-flush).
 
@@ -719,7 +727,7 @@ A generation belongs to the module binding it was published for: the resource, i
 and the module file. A model change that binds another one starts a new generation for every branch
 in the publication that commits it, clears the processor's latest reset and its recovery attempts,
 and the replacement instances initialize from the new module without guest state. No state is
-migrated between module versions. A change of the execution limits, the global error policy, or the
+migrated between module versions. A change of the execution limits, the error arms, or the
 rejected-state policy, and a rebinding that leaves the version unchanged, keep every generation.
 
 The leader compiles the candidate module before the change commits, and activation prepares the
@@ -738,10 +746,11 @@ PROCESSOR` never presents a reset of the previous binding as a reset of the new 
 ## Shutdown And Restart
 
 A node's save at shutdown waits for a WASM branch's callback until its checkpoint reaches its
-boundary, as work in motion, for as long as its replicas take to confirm it. Runtime teardown gives each processor
-task one fifteenth of the domain drain budget to stop, and gives each branch task the same grace
-inside that; both are two seconds at the 30-second default. A branch task never outlives its processor task: one still in its checkpoint is ended with it,
-its unreleased acknowledgements are negatively acknowledged, and a restart finds whatever that
+boundary, as work in motion, for as long as its replicas take to confirm it. Runtime teardown waits
+for each processor task, and each processor task for each of its branch tasks, until it has finished
+the work in its hands, with no limit of its own. A branch task never outlives its processor task:
+one still in its checkpoint when an enforced stop or a forced exit ends its processor is ended with
+it, its unreleased acknowledgements are negatively acknowledged, and a restart finds whatever that
 checkpoint had already written. See [Saving What The Node Holds](./shutdown.md#saving-what-the-node-holds).
 
 A restarted node reopens each branch at the newest checkpoint on its own storage under the identity
@@ -823,10 +832,11 @@ committed checkpoint, calls `nervix_describe_state`, validates the sections like
 discards the instance. The render runs behind the node's data-path semaphore under the processor's
 `MAX FUEL`, `MAX MEMORY` and `MAX TABLE ELEMENTS`, the host's guest buffer limit and the read's
 deadline, and charges the
-size of the checkpoint it restores to the node's state-read memory while it runs. It never touches the instance that
+size of the checkpoint it restores, with the scratch guest's memory and table, to the node's
+state-read memory while it runs. It never touches the instance that
 processes input, takes its execution lane, or advances a checkpoint. A render that fails or traps
 before the deadline reports its failure within that entry. It leaves the live instance, checkpoints
-and error policy alone. A page carries at most the node's `inspection-max-sections` guest sections.
+and error arms alone. A page carries at most the node's `inspection-max-sections` guest sections.
 An entry whose description alone exceeds the complete reply's bounds carries a failed description.
 A page ends before an entry that exceeds its remaining room and supplies a continuation.
 
@@ -908,9 +918,9 @@ Nervix does not provide, and these limits apply:
   reaches the last replica, however long a slow but live replica takes; a checkpoint fails only when
   its replica plan shrinks or the owner loses the placement.
 - **A save of at most 64 MiB**, the host's guest buffer limit.
-- **Prepared handoff memory grows with its branch inventory.** The destination retains every
-  verified branch checkpoint until activation; the configured checkpoint-byte limit, 256 MiB by default, applies to each transfer, not the
-  entity's aggregate state.
+- **A prepared handoff's disk use grows with its branch inventory.** The destination keeps every
+  verified branch checkpoint in its state store until activation, in pieces that no memory holds;
+  only the branch it restores holds its checkpoint's exact size in memory while it decodes it.
 - **Loss of state without replicas.** Recovering a processor without its owner resets every branch
   whose only checkpoints were on that owner.
 - **Forced recovery can reset state without a verdict.** A recovery preparation that fails

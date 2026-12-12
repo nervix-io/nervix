@@ -21,8 +21,8 @@ use thiserror::Error;
 
 use crate::{
     AckWindow, BatchUnavailability, ClientName, CodecName, EmitterBatchLegality, EmitterEntity,
-    EmitterName, EmitterRetryPolicy, ErrorArms, FlushPolicy, GeneralErrorPolicy,
-    InputCollectPolicy, ProcessorInputWhere, ProcessorInputs, RelayName,
+    EmitterName, EmitterRetryPolicy, ErrorArms, FlushPolicy, InputCollectPolicy,
+    ProcessorInputWhere, ProcessorInputs, RelayName,
 };
 
 #[derive(
@@ -45,9 +45,9 @@ pub struct CreateEmitter {
     /// message. A emitter whose [`EmitterEntity::batch_legality`] requires it never omits it.
     pub batch: Option<crate::EmitterBatchPolicy>,
     pub flush_policy: FlushPolicy,
-    /// What the emitter does with the errors of its rows, tried in the order it writes them.
+    /// What the emitter does with the errors of its rows, tried in the order it writes them. An
+    /// emitter has no routes, so this one list handles every error that names a row.
     pub error_arms: ErrorArms,
-    pub general_error_policy: GeneralErrorPolicy,
     #[serde(default)]
     pub mode: AckMode,
     #[serde(default)]
@@ -214,12 +214,24 @@ impl CreateEmitter {
                 self.flush_policy = flush_policy.clone();
                 Ok(())
             }
-            AlterEmitterOperation::SetGeneralError { policy } => {
-                self.general_error_policy = policy.clone();
-                Ok(())
-            }
             AlterEmitterOperation::SetInstances { instances } => self.set_instances(*instances),
+            AlterEmitterOperation::SetLostInFlight { action } => self.set_lost_in_flight(*action),
         }
+    }
+
+    /// `SET ON LOST IN FLIGHT <action>`, which only an entity whose transfers can break partway
+    /// accepts. Whether the publishing mode and the client the complete result names take the
+    /// clause is checked once every operation has applied.
+    fn set_lost_in_flight(
+        &mut self,
+        action: crate::LostInFlightAction,
+    ) -> error_stack::Result<(), AlterEmitterError> {
+        let kind = self.connector.kind();
+        if let Some(refusal) = kind.capabilities().lost_in_flight.alteration_refusal(kind) {
+            return Err(Report::new(AlterEmitterError::LostInFlight(refusal)));
+        }
+        self.connector.set_lost_in_flight(action);
+        Ok(())
     }
 
     /// `SET INSTANCES <count>` or `SET INSTANCES PER PARTITION`, which only an entity that runs more
@@ -463,12 +475,14 @@ pub enum AlterEmitterOperation {
     SetFlush {
         flush_policy: FlushPolicy,
     },
-    SetGeneralError {
-        policy: crate::GeneralErrorPolicy,
-    },
     /// `SET INSTANCES <count>` or `SET INSTANCES PER PARTITION`.
     SetInstances {
         instances: crate::EmitterInstances,
+    },
+    /// `SET ON LOST IN FLIGHT <action>`: the action of the emitter's current publishing mode,
+    /// which keeps the rest of the mode.
+    SetLostInFlight {
+        action: crate::LostInFlightAction,
     },
 }
 
@@ -525,6 +539,8 @@ pub enum AlterEmitterError {
     Envelope,
     #[error(transparent)]
     SingleInstance(crate::SingleInstanceRefusal),
+    #[error(transparent)]
+    LostInFlight(crate::LostInFlightRefusal),
 }
 
 /// Why an emitter's batching clause does not fit the emitter it publishes to.

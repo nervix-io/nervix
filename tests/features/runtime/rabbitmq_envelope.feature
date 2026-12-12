@@ -20,10 +20,10 @@ Feature: RabbitMQ emitter properties follow the declared envelope
       CREATE HTTP ENDPOINT incoming ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR incoming FROM incoming MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE RABBITMQ CLIENT broker CONFIG { 'addr' = '{{rabbitmq_addr}}' };
       CREATE RABBITMQ <entity> EMITTER outgoing FROM events
-        TO broker <destination> MODE <mode> RETRY POLICY BACKOFF 50ms MAX 1s
+        TO broker <destination> MODE <mode> RETRY POLICY BACKOFF 50ms MAX 1s <lost_in_flight>
         ENCODE USING event_codec PERSISTENT MANDATORY
         TIMESTAMP from_unix('second', 1700000000)
         PROPERTIES {
@@ -37,7 +37,7 @@ Feature: RabbitMQ emitter properties follow the declared envelope
         INHERIT ALL
         INVOKE write_header(CASE WHEN input.seq > 0 THEN 'content_type' ELSE 'other' END, 'first'),
                write_header(CASE WHEN input.seq > 0 THEN 'content_type' ELSE 'other' END, 'separate-header')
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     And emitter "outgoing" enters stall mode
@@ -105,11 +105,11 @@ Feature: RabbitMQ emitter properties follow the declared envelope
       """
 
     Examples:
-      | cluster_size | entity   | destination                                         | mode                               |
-      | 1            | QUEUE    | QUEUE 'envelope_{{test_id}}'                        | NO ACK                             |
-      | 3            | QUEUE    | QUEUE 'envelope_{{test_id}}'                        | ACK SEQUENTIAL ACK TIMEOUT 30s     |
-      | 1            | EXCHANGE | EXCHANGE 'envelope_{{test_id}}' ROUTING KEY 'route' | ACK PARALLEL MAX 2 ACK TIMEOUT 30s |
-      | 3            | EXCHANGE | EXCHANGE 'envelope_{{test_id}}' ROUTING KEY 'route' | NO ACK                             |
+      | cluster_size | entity   | destination                                         | mode                               | lost_in_flight           |
+      | 1            | QUEUE    | QUEUE 'envelope_{{test_id}}'                        | NO ACK                             | ON LOST IN FLIGHT RESEND |
+      | 3            | QUEUE    | QUEUE 'envelope_{{test_id}}'                        | ACK SEQUENTIAL ACK TIMEOUT 30s     |                          |
+      | 1            | EXCHANGE | EXCHANGE 'envelope_{{test_id}}' ROUTING KEY 'route' | ACK PARALLEL MAX 2 ACK TIMEOUT 30s |                          |
+      | 3            | EXCHANGE | EXCHANGE 'envelope_{{test_id}}' ROUTING KEY 'route' | NO ACK                             | ON LOST IN FLIGHT RESEND |
 
   Scenario Outline: A persistent RabbitMQ message survives its broker restart after Nervix stops
     Given a scenario-owned RabbitMQ broker is running
@@ -130,13 +130,13 @@ Feature: RabbitMQ emitter properties follow the declared envelope
       CREATE HTTP ENDPOINT incoming ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR incoming FROM incoming MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE RABBITMQ CLIENT broker CONFIG { 'addr' = '{{envelope_broker_addr}}' };
       CREATE RABBITMQ QUEUE EMITTER outgoing FROM events
         TO broker QUEUE 'persistent_{{test_id}}'
         MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 50ms MAX 1s
         ENCODE USING event_codec PERSISTENT INHERIT ALL
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     And http payload is posted to host "persistent-{{test_id}}.example.com" path "/events"
@@ -174,9 +174,9 @@ Feature: RabbitMQ emitter properties follow the declared envelope
     When these Plexus commands fail with "requires an exact, non-null, non-sensitive <type> value"
       """
       CREATE RABBITMQ QUEUE EMITTER refused FROM events TO broker QUEUE 'unused'
-        MODE NO ACK RETRY POLICY BACKOFF 50ms MAX 1s ENCODE USING event_codec
+        MODE NO ACK RETRY POLICY BACKOFF 50ms MAX 1s ON LOST IN FLIGHT RESEND ENCODE USING event_codec
         PROPERTIES { '<property>' = <value> }
-        INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        INHERIT ALL FLUSH IMMEDIATE;
       """
 
     Examples:
@@ -204,15 +204,14 @@ Feature: RabbitMQ emitter properties follow the declared envelope
       CREATE HTTP ENDPOINT incoming ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR incoming FROM incoming MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE RABBITMQ CLIENT broker CONFIG { 'addr' = '{{rabbitmq_addr}}' };
       CREATE RABBITMQ QUEUE EMITTER outgoing FROM events TO broker QUEUE 'time_{{test_id}}'
         MODE ACK PARALLEL MAX 2 ACK TIMEOUT 30s RETRY POLICY BACKOFF 50ms MAX 1s
         ENCODE USING event_codec TIMESTAMP from_unix('nanosecond', input.seq)
         INHERIT ALL FLUSH IMMEDIATE
         ON ANY ERROR SEND TO rejected_events
-          SET seq = input.seq, error_code = error.class, operation = error.operation
-        ON GENERAL ERROR LOG;
+          SET seq = input.seq, error_code = error.class, operation = error.operation;
       CREATE SUBSCRIPTION rejected_subscription TO rejected_events;
       START;
       """

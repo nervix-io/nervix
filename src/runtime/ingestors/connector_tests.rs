@@ -103,6 +103,11 @@ pub(super) struct FakeHost {
     /// The node whose handle the loop hands its connector, which records what the connector did
     /// through it.
     connector: nervix_connector_fake::FakeIngestorHost,
+    /// The held memory the loop's read payloads count in, for a host that reports them.
+    held_memory: Option<nervix_execution::HeldMemory>,
+    /// For each batch taken in, its message count and what the node's line for ingest showed
+    /// while the loop took it in.
+    held_at_intake: Arc<Mutex<Vec<(usize, u64)>>>,
 }
 
 impl FakeHost {
@@ -123,7 +128,21 @@ impl FakeHost {
             active: true,
             spent_reads: 0,
             connector: nervix_connector_fake::FakeIngestorHost::default(),
+            held_memory: None,
+            held_at_intake: Arc::new(Mutex::new(Vec::new())),
         }
+    }
+
+    /// Record what the node's line for ingest shows as a batch of `messages` is taken in.
+    fn observe_held_at_intake(&self, messages: usize) {
+        let Some(memory) = &self.held_memory else {
+            return;
+        };
+        let ingest = memory
+            .report()
+            .bytes_of(nervix_models::HeldMemoryHolder::Ingest)
+            .assured("a report lists every kind of holder");
+        self.held_at_intake.lock().push((messages, ingest));
     }
 }
 
@@ -151,6 +170,15 @@ impl IngestorLoopServices for FakeHost {
             .push((payloads, bytes));
     }
 
+    fn hold_read_payloads(&self, bytes: u64) -> Option<nervix_execution::HeldBytes> {
+        let memory = self.held_memory.as_ref()?;
+        Some(
+            memory
+                .line(nervix_models::HeldMemoryHolder::Ingest)
+                .hold(bytes),
+        )
+    }
+
     async fn intake_unacknowledged(
         &mut self,
         messages: Vec<IngestorIntakeMessage<'_>>,
@@ -160,6 +188,7 @@ impl IngestorLoopServices for FakeHost {
             .lock()
             .intake
             .push((RecordedIntake::Unacknowledged, messages.len()));
+        self.observe_held_at_intake(messages.len());
         if self.stopped_payload.is_some_and(|stopped| {
             messages
                 .first()
@@ -332,8 +361,11 @@ impl PacedIngestorLoopServices for FakeHost {
         &mut self,
         poll: IngestorPoll,
         _intake_batch: NonZeroUsize,
-    ) -> IngestorIntakeResult<bool> {
-        Ok(!poll.messages.is_empty())
+    ) -> IngestorIntakeResult<PollIntake> {
+        Ok(PollIntake {
+            entered: !poll.answer.is_empty(),
+            arriving: None,
+        })
     }
 
     fn should_skip_poll(&self) -> bool {
@@ -417,6 +449,49 @@ async fn run_policy_with_refresh(
 
 async fn run_policy(policy: IngestorAckPolicy) -> Arc<Mutex<IngestorLoopObservations>> {
     run_policy_with_refresh(policy, false).await
+}
+
+/// The loop counts the payloads it read in the node's line for ingest, as the node's own bytes,
+/// from the read until their batch is settled, and gives them back once it is.
+#[nervix_primitives::test]
+async fn a_read_batch_counts_its_payloads_in_the_ingest_line_until_it_is_settled() {
+    let observations = Arc::new(Mutex::new(IngestorLoopObservations::default()));
+    let mut connector = empty_ingestor(observations.clone());
+    connector.queued().extend(three_messages());
+    let memory = nervix_execution::HeldMemory::new();
+    let mut services = FakeHost::running(observations.clone());
+    services.held_memory = Some(memory.clone());
+    let held_at_intake = services.held_at_intake.clone();
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    run_ingestor_instance_with_retry(
+        connector,
+        IngestorLoopHost::new(services),
+        replayable(IngestorAckPolicy::None),
+        shutdown_rx,
+        nervix_connector::RetryBackoffSettings::default(),
+    )
+    .await;
+    drop(shutdown_tx);
+
+    let intakes = held_at_intake.lock().clone();
+    let mut taken = 0;
+    for (messages, held) in intakes {
+        // Every fixture payload is one byte long.
+        let carried = u64::try_from(messages).assured("a test batch's message count fits in u64");
+        assert_eq!(
+            held, carried,
+            "a batch's undecoded payloads count while the loop takes it in"
+        );
+        taken += messages;
+    }
+    assert_eq!(taken, 3, "the loop took in every message it read");
+    let report = memory.report();
+    assert_eq!(
+        report.bytes_of(nervix_models::HeldMemoryHolder::Ingest),
+        Some(0),
+        "settled batches give their payloads back"
+    );
+    assert_eq!(report.total_bytes, 0);
 }
 
 fn retry_policy() -> nervix_connector::ParsedRetryPolicy {
@@ -572,7 +647,7 @@ fn slowed_down_poll(delay: Duration) -> nervix_connector::IngestorResult<Ingesto
 
 pub(super) fn empty_poll() -> nervix_connector::IngestorResult<IngestorPoll> {
     Ok(IngestorPoll {
-        messages: Vec::new(),
+        answer: nervix_connector::IngestorPollAnswer::Messages(Vec::new()),
         undecodable: Vec::new(),
         dropped_header_values: 0,
         observed_at: Timestamp::from_unix_nanos(1),
@@ -950,9 +1025,14 @@ async fn runtime_report_chain_ingestor_resume() {
 }
 
 #[nervix_primitives::test(start_paused = true)]
-async fn a_paced_resume_refusal_uses_the_full_retry_maximum_and_clears_when_ready() {
+async fn a_paced_resume_refusal_grows_from_backoff_and_clears_when_ready() {
     let observations = Arc::new(Mutex::new(IngestorLoopObservations::default()));
     let mut connector = empty_ingestor(observations.clone());
+    connector
+        .resume_results
+        .push_back(Err(Report::new(IngestorError::Misconfigured {
+            connector: "fake",
+        })));
     connector
         .resume_results
         .push_back(Err(Report::new(IngestorError::Misconfigured {
@@ -967,7 +1047,7 @@ async fn a_paced_resume_refusal_uses_the_full_retry_maximum_and_clears_when_read
         backoff: Duration::from_millis(5),
         max_backoff: Duration::from_secs(1),
     });
-    let expected_wait = Duration::from_secs(1);
+    let expected_wait = Duration::from_millis(5);
     let started_at = Instant::now();
     assert_eq!(
         prepare_paced_ingestor(
@@ -993,6 +1073,33 @@ async fn a_paced_resume_refusal_uses_the_full_retry_maximum_and_clears_when_read
         [IngestorResumeOutcome::Misconfigured]
     );
     assert_eq!(observations.lock().transient_clears, 0);
+    let second_started_at = Instant::now();
+    assert_eq!(
+        prepare_paced_ingestor(
+            &mut connector,
+            &mut host,
+            &connector_host,
+            &mut ready,
+            &mut failed_poll,
+            &mut shutdown,
+            &mut retry,
+        )
+        .await,
+        PacedIngestorAction::Restart
+    );
+    assert!(!ready);
+    assert_eq!(second_started_at.elapsed(), Duration::from_millis(10));
+    assert_eq!(
+        host.lifecycle.lock().transport_failures,
+        [
+            (ConnectorOutcome::Misconfiguration, expected_wait),
+            (
+                ConnectorOutcome::Misconfiguration,
+                Duration::from_millis(10)
+            ),
+        ]
+    );
+    assert_eq!(observations.lock().transient_clears, 0);
     assert_eq!(
         prepare_paced_ingestor(
             &mut connector,
@@ -1008,6 +1115,11 @@ async fn a_paced_resume_refusal_uses_the_full_retry_maximum_and_clears_when_read
     );
     assert!(ready);
     assert_eq!(observations.lock().transient_clears, 1);
+    assert_eq!(
+        retry.wait().after_failed_batch(),
+        Duration::from_millis(20),
+        "a successful connection alone does not reset the retry cadence"
+    );
 }
 
 /// An ingestor names the entity it reads, with what refused or interrupted its lookup. Any other
@@ -1112,7 +1224,7 @@ async fn a_paced_ingestor_waits_for_its_topic_before_it_can_poll() {
     assert_eq!(
         host.lifecycle.lock().transport_failures,
         [
-            (ConnectorOutcome::Misconfiguration, Duration::from_secs(1)),
+            (ConnectorOutcome::Misconfiguration, Duration::from_millis(5)),
             // The refusal counted as a failure, so the wait after the next one has grown.
             (ConnectorOutcome::Transient, Duration::from_millis(10)),
         ]
@@ -1140,7 +1252,10 @@ async fn a_paced_ingestor_waits_for_its_topic_before_it_can_poll() {
     assert!(!ready);
     assert_eq!(
         host.lifecycle.lock().transport_failures.last(),
-        Some(&(ConnectorOutcome::Misconfiguration, Duration::from_secs(1)))
+        Some(&(
+            ConnectorOutcome::Misconfiguration,
+            Duration::from_millis(20)
+        ))
     );
     assert!(
         observations
@@ -2152,19 +2267,20 @@ async fn paced_reads_record_one_outcome_and_one_duration_for_each_poll_answer() 
         let mut connector = empty_ingestor(observations.clone());
         let (shutdown, receiver) = watch::channel(false);
         connector.stop_after_poll = Some(shutdown);
-        let mut poll = IngestorPoll {
-            messages: Vec::new(),
-            undecodable: Vec::new(),
-            dropped_header_values: 0,
-            observed_at: Timestamp::from_unix_nanos(1),
-        };
+        let mut messages = Vec::new();
         if expected == IngestorReadOutcome::Delivered {
-            poll.messages.push(nervix_connector::IngestorPollMessage {
+            messages.push(nervix_connector::IngestorPollMessage {
                 payload: vec![7],
                 headers: nervix_connector::RetainedIngestHeaders::none(),
                 metadata: nervix_connector::RetainedIngestMetadata::none(1),
             });
         }
+        let poll = IngestorPoll {
+            answer: nervix_connector::IngestorPollAnswer::Messages(messages),
+            undecodable: Vec::new(),
+            dropped_header_values: 0,
+            observed_at: Timestamp::from_unix_nanos(1),
+        };
         connector
             .polls
             .push_back(if expected == IngestorReadOutcome::Failed {
@@ -2321,7 +2437,7 @@ async fn every_acknowledgement_wait_is_recorded_once_before_its_positions_settle
 }
 
 #[nervix_primitives::test(start_paused = true)]
-async fn a_misconfigured_acknowledgement_retries_at_the_maximum_without_losing_the_position() {
+async fn a_misconfigured_acknowledgement_retries_from_backoff_without_losing_the_position() {
     let observations = Arc::new(Mutex::new(IngestorLoopObservations::default()));
     let mut connector = empty_ingestor(observations.clone());
     connector.queued().push_back(FakeMessage::new(0, vec![7]));
@@ -2340,7 +2456,7 @@ async fn a_misconfigured_acknowledgement_retries_at_the_maximum_without_losing_t
     )
     .await;
 
-    assert_eq!(started_at.elapsed(), retry_policy().max_backoff);
+    assert_eq!(started_at.elapsed(), retry_policy().backoff);
     use IngestorSettlementOperation::{Acknowledge, Reject};
     use IngestorSettlementOutcome::{Misconfigured, Succeeded};
     assert_eq!(

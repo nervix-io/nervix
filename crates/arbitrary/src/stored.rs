@@ -31,8 +31,8 @@ use crate::Arbitrary;
 /// How many entries a generated collection of stored records holds at most.
 const RECORDS: usize = 3;
 
-/// The most partitions the branch of a generated scheduled node declares. A schedule holds one
-/// unit per partition, so a small bound keeps a generated schedule small while still covering a
+/// The most partitions the parametrizer of a generated scheduled node declares. A schedule holds
+/// one unit per partition, so a small bound keeps a generated schedule small while still covering a
 /// single partition and several.
 const SCHEDULED_PARTITIONS: u16 = 4;
 
@@ -142,6 +142,20 @@ impl Arbitrary<'_> {
 
     /// Current local gossip capabilities: a positive receive queue within native channel limits
     /// and a positive tombstone grace of at most `u32::MAX` whole seconds.
+    /// A complete current CPU permit claim: every semaphore has at least one permit, with the
+    /// record's full positive range.
+    pub fn node_cpu_permit_capabilities(&mut self) -> nervix_models::CpuPermitCapabilities {
+        let mut permits = || {
+            std::num::NonZeroU64::new(self.entropy.boundary_biased(1..=u64::MAX))
+                .assured("the generated permit count is positive")
+        };
+        nervix_models::CpuPermitCapabilities {
+            data_path: permits(),
+            password: permits(),
+            control: permits(),
+        }
+    }
+
     pub fn node_membership_capabilities(&mut self) -> nervix_models::MembershipCapabilities {
         let queue = std::num::NonZeroU64::new(self.entropy.boundary_biased(1..=65_536))
             .assured("the generated gossip queue is positive");
@@ -418,6 +432,7 @@ impl Arbitrary<'_> {
                 engines: self.node_engine_capabilities(),
                 connector_host: self.node_connector_host_capabilities(),
                 membership: self.node_membership_capabilities(),
+                cpu_permits: self.node_cpu_permit_capabilities(),
                 cpu_count: cpu,
                 memory_bytes: memory,
                 receive,
@@ -451,6 +466,48 @@ impl Arbitrary<'_> {
             incarnation: self.incarnation(),
             since: self.timestamp(),
             term: self.entropy.any_u64(),
+        }
+    }
+
+    /// What a node's graphs hold: any total, and a line of any byte count for every kind of holder
+    /// in report order or for some of them in any order, as a peer of another revision may list.
+    pub fn held_memory_report(&mut self) -> nervix_models::HeldMemoryReport {
+        let mut lines = Vec::new();
+        for holder in nervix_models::HeldMemoryHolder::ALL {
+            if self.entropy.flag() {
+                lines.push(nervix_models::HeldMemoryLine {
+                    holder,
+                    bytes: self.entropy.any_u64(),
+                });
+            }
+        }
+        if self.entropy.flag() {
+            lines.reverse();
+        }
+        nervix_models::HeldMemoryReport {
+            total_bytes: self.entropy.any_u64(),
+            lines,
+        }
+    }
+
+    /// An optional resident reading with both byte counts across their full wire width.
+    pub fn resident_state_memory(&mut self) -> Option<nervix_models::ResidentStateMemory> {
+        self.entropy
+            .flag()
+            .then(|| nervix_models::ResidentStateMemory {
+                private_bytes: self.entropy.any_u64(),
+                shared_input_bytes: self.entropy.any_u64(),
+            })
+    }
+
+    /// What an inspection shows of a live node's held memory: its report, or why it has none.
+    pub fn node_held_memory(&mut self) -> nervix_models::NodeHeldMemory {
+        if self.entropy.flag() {
+            nervix_models::NodeHeldMemory::Reported(self.held_memory_report())
+        } else {
+            nervix_models::NodeHeldMemory::Unavailable {
+                reason: self.string(),
+            }
         }
     }
 
@@ -670,9 +727,11 @@ impl Arbitrary<'_> {
         ClusterNodeIdentity::new(node, incarnation)
     }
 
-    /// The partition count of a generated relay's branch, from one through
+    /// The partition count of a generated relay's parametrizer, from one through
     /// [`SCHEDULED_PARTITIONS`], for a scheduled relay or a relay whose batches a case routes.
-    pub fn scheduled_branch_partitions(&mut self) -> nervix_models::ResolvedParametrizerPartitions {
+    pub fn scheduled_parametrizer_partitions(
+        &mut self,
+    ) -> nervix_models::ResolvedParametrizerPartitions {
         let count = self
             .entropy
             .boundary_biased(1..=u64::from(SCHEDULED_PARTITIONS));
@@ -987,7 +1046,6 @@ impl Arbitrary<'_> {
             StopCutKind::RelayAdmitting,
             StopCutKind::EmitterRecordsInMotion,
             StopCutKind::PublishOnTheWire,
-            StopCutKind::WindowAcknowledgements,
             StopCutKind::ReordererRows,
             StopCutKind::CorrelatorRecords,
             StopCutKind::RequiredWaitMessages,
@@ -1030,7 +1088,6 @@ impl Arbitrary<'_> {
         self.entropy.pick([
             DiscardedWorkKind::UndeliveredRecords,
             DiscardedWorkKind::HeldRows,
-            DiscardedWorkKind::WindowRows,
             DiscardedWorkKind::WaitingRecords,
             DiscardedWorkKind::WaitingMessages,
             DiscardedWorkKind::RetainedPayloads,
@@ -1093,7 +1150,7 @@ impl Arbitrary<'_> {
     }
 
     /// The parametrization a scheduled node carries: none resolved yet, unparametrized, or parametrized
-    /// by a named branch with its complete key schema and its partition count.
+    /// by a named parametrizer with its complete key schema and its partition count.
     fn resolved_parametrization(&mut self) -> Option<ResolvedParametrization> {
         match self.entropy.byte() % 4 {
             0 => None,
@@ -1103,11 +1160,13 @@ impl Arbitrary<'_> {
                 self.create_schema(),
             )),
             _ => {
-                let branch = self.name();
+                let parametrizer = self.name();
                 let schema = self.create_schema();
-                let partitions = self.scheduled_branch_partitions();
+                let partitions = self.scheduled_parametrizer_partitions();
                 Some(ResolvedParametrization::parametrized(
-                    branch, schema, partitions,
+                    parametrizer,
+                    schema,
+                    partitions,
                 ))
             }
         }
@@ -1337,7 +1396,7 @@ impl Arbitrary<'_> {
         let nodes = self.records(Self::scheduled_node);
         let placement_groups = self.records(Self::placement_group);
         let mut partition_epochs = std::collections::BTreeMap::new();
-        for epoch in self.records(Self::branch_partition_epoch) {
+        for epoch in self.records(Self::parametrizer_partition_epoch) {
             partition_epochs.insert(self.name::<nervix_models::ParametrizerName>(), epoch);
         }
         ScheduledDomain::new(domain, nodes, placement_groups)
@@ -1381,7 +1440,7 @@ impl Arbitrary<'_> {
             );
         }
         for _ in 0..self.entropy.count(3) {
-            let groups = self.scheduled_branch_partitions().count();
+            let groups = self.scheduled_parametrizer_partitions().count();
             let layout = if self.entropy.flag() {
                 InheritedPartitionLayout::Identity(groups)
             } else {
@@ -1413,17 +1472,17 @@ impl Arbitrary<'_> {
         }
     }
 
-    /// The partition epoch of one branch whose count changed since it was created: a later epoch,
-    /// settled or in a transition from the count before it.
-    pub fn branch_partition_epoch(&mut self) -> nervix_models::ParametrizerPartitionEpoch {
+    /// The partition epoch of one parametrizer whose count changed since it was created: a later
+    /// epoch, settled or in a transition from the count before it.
+    pub fn parametrizer_partition_epoch(&mut self) -> nervix_models::ParametrizerPartitionEpoch {
         let number = self.entropy.boundary_biased(1..=u64::MAX);
         let number = nervix_models::PartitionEpochNumber::new(
             std::num::NonZeroU64::new(number).verified("the range above starts at one"),
         );
-        let partitions = self.resolved_branch_partitions();
+        let partitions = self.resolved_parametrizer_partitions();
         let transition = if self.entropy.flag() {
             Some(nervix_models::PartitionTransition {
-                previous: self.resolved_branch_partitions(),
+                previous: self.resolved_parametrizer_partitions(),
             })
         } else {
             None

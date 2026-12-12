@@ -69,18 +69,18 @@ use nervix_models::{
     CommandExecutionReference, CoordinationIdentity, CorrelationTimeoutAction,
     CorrelatorMatchPolicy, DomainClockAuthority, DomainConfig, DomainName, DomainNodeRef,
     DomainNodeUnitRef, DomainState, EmitterName, EndpointName, EndpointType, EntityGateTargets,
-    ErrorArmPosition, ErrorClassSelector, FieldName, FieldPath, FlushPolicy, GeneralErrorPolicy,
-    GeneratorName, InferencerTensorDeclaration, IngestQuiesceMode, IngestQuiesceOverflow,
-    IngestTimestampSource, IngestorName, Literal as ModelLiteral, LookupName,
-    MaterializedStatePolicy, MessageErrorClass, MessageErrorOperation, ModelKind, ModelName,
-    NodeRef, NodeUnitRef, OwnershipStateComponent, OwnershipStateRecoveryOutcome,
-    OwnershipStateReset, OwnershipStateResetCause, ParametrizerName, ParseAsType, PartitionSeed,
-    RaisedMessageError, RejectedErrorClass, RelayName, RemoteAckOutcome, RemoteAckRegistration,
-    RemoteAckResolution, RemoteRuntimeField, ReportedError, ResolvedParametrization,
-    ResolvedParametrizerPartitions, ResourceId, ResourceName, RouteConstruction, SchemaFingerprint,
-    SignalingProtocolName, SignalingWireFormat, StructuredMessageError, SubscriptionName,
-    Timestamp, Unit, WasmCheckpointInspection, WasmRejectedStatePolicy, WasmSavedStateRejection,
-    WasmStateGeneration, WasmStateResetScope, message_error_scope,
+    ErrorArmPosition, ErrorClassSelector, FieldName, FieldPath, FlushPolicy, GeneratorName,
+    InferencerTensorDeclaration, IngestQuiesceMode, IngestQuiesceOverflow, IngestTimestampSource,
+    IngestorName, Literal as ModelLiteral, LookupName, MaterializedStatePolicy, MessageErrorClass,
+    MessageErrorOperation, ModelKind, ModelName, NodeRef, NodeUnitRef, OwnershipStateComponent,
+    OwnershipStateRecoveryOutcome, OwnershipStateReset, OwnershipStateResetCause, ParametrizerName,
+    ParseAsType, PartitionSeed, RaisedMessageError, RejectedErrorClass, RelayName,
+    RemoteAckOutcome, RemoteAckRegistration, RemoteAckResolution, RemoteRuntimeField,
+    ReportedError, ResolvedParametrization, ResolvedParametrizerPartitions, ResourceId,
+    ResourceName, RouteConstruction, SchemaFingerprint, SignalingProtocolName, SignalingWireFormat,
+    StructuredMessageError, SubscriptionName, Timestamp, Unit, WasmCheckpointInspection,
+    WasmRejectedStatePolicy, WasmSavedStateRejection, WasmStateGeneration, WasmStateResetScope,
+    message_error_scope,
 };
 #[cfg(test)]
 #[cfg_attr(
@@ -149,7 +149,6 @@ use nervix_wasm::{
 use ordered_float::OrderedFloat;
 use sorted_vec::SortedSet;
 use thiserror::Error;
-use tokio::io::AsyncBufReadExt;
 use tracing::{debug, error, info, trace, warn};
 use upon::Engine as TemplateEngine;
 
@@ -202,8 +201,8 @@ use crate::{
         ProtobufDescriptorPool, RuntimeProjectionComponent, RuntimeRecordBatch,
         RuntimeRecordBatchBuilder, RuntimeRecordMetadata, RuntimeRow, RuntimeSchemaError,
         RuntimeSchemaOperation, RuntimeValue, RuntimeValueColumn, RuntimeValueLocation,
-        RuntimeVmOperation, compile_codec_spec_with_protobuf, compile_schema, decode_with_codec,
-        parse_as_type_from_arrow, runtime_value_from_arrow_array,
+        RuntimeVmOperation, ValueLimit, compile_codec_spec_with_protobuf, compile_schema,
+        decode_with_codec, parse_as_type_from_arrow, runtime_value_from_arrow_array,
     },
     task_shutdown::JoinShutdown as _,
 };
@@ -237,11 +236,13 @@ mod emitter_encoding;
 mod emitter_envelope;
 mod emitter_http_requests;
 mod emitter_lifecycle;
+mod emitter_lost_in_flight;
 mod emitter_ordering_group;
 mod emitter_publishing;
 mod emitter_record_writes;
 mod emitter_remote_consumers;
 mod emitter_retry;
+mod emitter_store_values;
 mod emitter_supervision;
 mod emitter_swap;
 mod emitter_task;
@@ -264,10 +265,11 @@ mod filter_map;
 mod force_flush;
 mod forced_recovery_decision;
 mod generator;
-mod http_request_fields;
+mod held_batches;
+mod held_rows_journal;
 mod inferencer;
 mod inferencer_admission;
-pub(crate) use inferencer::probe_onnx_runtime;
+pub(crate) use inferencer::{onnx_runtime_library_path, probe_onnx_runtime};
 mod inferencer_archive;
 #[cfg(any(test, feature = "benchmarks"))]
 #[doc(hidden)]
@@ -276,6 +278,9 @@ mod inferencer_observation;
 mod inferencer_state;
 mod inferencer_state_inspection;
 pub(crate) use inferencer_archive::CapturedInferencer;
+#[cfg(test)]
+mod held_memory_tests;
+mod ingest_decoding;
 mod ingest_group;
 mod ingest_metadata;
 #[cfg(test)]
@@ -295,6 +300,7 @@ mod kafka_start;
 mod local_drain;
 mod local_save;
 mod lookup_hash_map;
+mod lookup_loading;
 mod lsm_sequence;
 mod materialized_partition_moves;
 mod materialized_read;
@@ -325,6 +331,10 @@ mod partition_holdings;
 mod partition_retirement;
 mod planning;
 mod pooled_emitter_clients;
+#[cfg(any(test, feature = "benchmarks"))]
+#[doc(hidden)]
+pub mod processor_branch_benchmark;
+mod processor_branch_events;
 mod processor_branch_restore;
 mod processor_branch_task;
 mod processor_output;
@@ -388,6 +398,7 @@ mod shared_clients;
 mod signaling_protocols;
 mod state_assignment;
 mod state_checkpoint_transfer;
+pub(crate) mod state_memory;
 mod state_replication;
 mod state_snapshot_exchange;
 mod state_snapshot_transfer;
@@ -419,7 +430,7 @@ use branch_buffering::{
     RouteOutputError, RuntimeFlushPolicy, RuntimeInputCollectPolicy, RuntimeInputCollector,
     RuntimeWake, wait_for_branch_buffer_deadlines,
 };
-use branch_key::BranchScope;
+pub(crate) use branch_key::BranchScope;
 use branch_lifecycle_state::{BranchLifecycleCheckpoint, ReplicatedBranchLifecycle};
 use branch_lru_state::{
     BranchLruSnapshotError, decode_branch_lru_snapshot, encode_branch_lru_snapshot,
@@ -440,10 +451,11 @@ pub(crate) use client_ingestor::{
     ClientProducerOpenRequest, ClientProducerRetention, ClientSubmissionId, OpenedClientProducer,
 };
 use correlator::{
-    CorrelatorComparisonContext, CorrelatorError, CorrelatorMatchedBatch,
-    CorrelatorOutputCompileContext, CorrelatorOutputContext, CorrelatorSide,
-    CorrelatorTimeoutContext, compile_correlator_where_program, correlate_incoming_message,
-    enqueue_correlator_output, evaluate_correlator_output_batch, handle_correlator_timeout_action,
+    CorrelatorBranchState, CorrelatorComparisonContext, CorrelatorError, CorrelatorMatchedBatch,
+    CorrelatorOutputCompileContext, CorrelatorOutputContext, CorrelatorPendingMessage,
+    CorrelatorSide, CorrelatorTimeoutContext, compile_correlator_where_program,
+    correlate_incoming_message, enqueue_correlator_output, evaluate_correlator_output_batch,
+    handle_correlator_timeout_action,
 };
 use deduplicator::{
     AdmittedKey, CompiledDeduplicatorKeyProgram, DeduplicatorKey, DeduplicatorKeyspace,
@@ -472,21 +484,23 @@ use domain_rebuild::branch_relays_from_plans;
 use emitter_buffer::{
     DeliveredAcknowledgements, EmitterBatchBuffer, EmitterBufferedMessages, EmitterHeldMessages,
     EmitterPublication, EmitterPublishBatch, ErrorRouteInputs, PublishReport, RouteSourceRows,
-    RowToPack,
+    RowToPack, SourceRecords,
 };
 use emitter_client::{ClientConsumerConnector, ClientPayload};
 use emitter_connectors::EmitterConnectorStarter;
 use emitter_encoding::EncodedRecordEmitter;
 use emitter_envelope::{CompiledEnvelope, EnvelopeError, EnvelopeInput, RowEnvelopes};
+use emitter_lost_in_flight::LostInFlightRows;
 use emitter_ordering_group::{CompiledOrderingGroup, OrderingGroupError, OrderingGroups};
 use emitter_publishing::{
     EmitterConnector, EmitterConnectorState, EmitterPublishBatchOwner, EmitterPublishControl,
     EmitterPublishFailure, EmitterPublishResult, RejectedEmitterRecord, RejectedRecordInput,
-    emitter_publish_failure, emitter_unavailable_reason, finish_rejected_records,
+    emitter_publish_failure, emitter_unavailable_reason, finish_rejected_records, route_row_error,
+    row_execution_time,
 };
 use emitter_record_writes::{
     CheckedPreparation, EncodedPayload, PreparedHttpRequest, PreparedPayloads, RowAnswers,
-    RowPreparationViolation, RowRequestAnswers, RowRequestBody, RowRequestDivisionViolation,
+    RowPreparationViolation, RowRequestAnswers, RowRequestDivisionViolation, RowRequestStore,
 };
 use emitter_retry::{
     EmitterAcknowledgements, EmitterRetryDeferral, EmitterRetrySchedule, EmitterRetryWait,
@@ -517,7 +531,7 @@ use endpoint_route_table::{EndpointBinding, EndpointIntakeRoute, EndpointIntakeR
 use entity_gate::{
     ActiveDomainAlter, BranchQuiesceGauges, DomainActivityGuard, EntityGateOperation,
     EntityGateTasks, NodeQuiesceCounters, NodeQuiesceWorkGuard, OutputBufferQuiesceGauge,
-    OwnershipHandoffFreezeState, OwnershipHandoffFreezeWatch, TaskStopWait,
+    OwnershipHandoffFreezeState, OwnershipHandoffFreezeWatch, TaskStopOutcome, TaskStopWait,
 };
 pub(crate) use entrypoint_routes::EntrypointBindingError;
 use entrypoint_routes::{
@@ -536,16 +550,15 @@ use force_flush::{
     IngestorAckRootTrackers,
 };
 use generator::{GeneratorTask, GeneratorTaskSpec};
-use http_request_fields::{
-    AcceptedHttpRequests, AdmittedHttpRequests, CompiledHttpRequestFields, HttpRequestEvaluation,
-    HttpRequestFields, HttpRequestInput, HttpRequestSchemas, SourceRecords,
-};
+use held_rows_journal::{HeldEntry, HeldRowsJournal, HeldRowsSnapshot};
 use inferencer_state::ReplicatedInferencerState;
+use ingest_decoding::{
+    BatchDecoding, BatchPayload, DecodeEvent, PayloadDecodeFailure, decode_whole_payload,
+};
 use ingest_group::{
-    BatchPayload, BoundIngestor, BoundIngestorInput, ClientBatchDispatch, ClientBatchMetadata,
-    EntrypointInput, IngestGroupDispatch, IngestRouteCollector, IngestorDependencies,
-    IngestorRouteRuntimes, PayloadDecodeFailure, RawIngestAcceptance, RefusedEntry, SplitPayloads,
-    decode_ingested_payload, prepare_parametrized_entrypoint_input,
+    BoundIngestor, BoundIngestorInput, ClientBatchDispatch, ClientBatchMetadata, EntrypointInput,
+    IngestGroupDispatch, IngestRouteCollector, IngestRun, IngestorDependencies,
+    IngestorRouteRuntimes, PayloadRoot, RefusedPayloadBytes, prepare_parametrized_entrypoint_input,
 };
 use ingest_metadata::{
     BRANCH_NAMESPACE, INGEST_METADATA_NAMESPACE, INGEST_PAYLOAD_NAMESPACE,
@@ -629,14 +642,14 @@ use processor_output::{
     flush_due_processor_outputs, pending_output_batches_by_key,
 };
 use processor_partition_moves::{ProcessorBranchSlot, ProcessorBranches};
-use processor_state_inspection::{
-    BranchStateCopy, BranchStateRead, HandledEvents, HeldReordererRow, HeldRowsBudget,
-    SelectedStateBranches, answer_branch_state, held_row_bytes,
-};
 pub(crate) use processor_state_inspection::{
     BranchStateReadError, PageReply, ProcessorStatePageBounds, ProcessorStatePageError,
     ProcessorStatePageMemory, ProcessorStatePageRead, ProcessorStateSectionColumns,
     ProcessorStateSelection, ReplyMemory,
+};
+use processor_state_inspection::{
+    BranchStateView, HandledEvents, HeldCorrelatorRecord, HeldReordererBatch, HeldRowsView,
+    SelectedStateBranches, answer_branch_state,
 };
 use processor_template::{
     MaterializedDependencyResolution, ProcessorInputFilterKind, ProcessorTemplateError,
@@ -645,15 +658,15 @@ use processor_template::{
 use processors::{
     BranchTemplate, CompiledCorrelatorOutputProgram, CompiledCorrelatorWhereProgram,
     CompiledInferencerInputProgram, CompiledReordererProgram, CompiledWindowAggregateProgram,
-    CorrelatorBranchState, CorrelatorPendingMessage, FilterMapPlan, IngestorRouteTemplate,
-    JunctionFlushContext, PlannedGeneralError, PlannedGeneralFailure, PlannedGeneralResult,
-    PlannedMessageError, PlannedSidecar, ProcessorCompileError, ProcessorLiveStateError,
-    ProcessorMaterializedError, ProcessorPlanRevision, ProcessorUnitRevision, ProgramName,
-    PublishedProcessorPlan, RelayProcessorNode, RelayProcessorOperationNode,
-    RelayProcessorOperationTemplate, RelayProcessorOutputNode, RelayProcessorOutputTemplate,
-    RelayProcessorOutputsNode, RelayProcessorOutputsTemplate, RelayProcessorRelayTemplate,
-    RelayProcessorTemplate, ReorderKeyPart, ReordererOutputBuffer, ReordererRowOrder,
-    WasmAckContext, WasmAckMap, WasmCompiledBranchProcessor, WasmFlushContext, WindowBounds,
+    FilterMapPlan, IngestorRouteTemplate, JunctionFlushContext, NewRowRoots, PlannedGeneralError,
+    PlannedGeneralFailure, PlannedGeneralResult, PlannedMessageError, PlannedSidecar,
+    ProcessorCompileError, ProcessorLiveStateError, ProcessorMaterializedError,
+    ProcessorPlanRevision, ProcessorUnitRevision, ProgramName, PublishedProcessorPlan,
+    RelayProcessorNode, RelayProcessorOperationNode, RelayProcessorOperationTemplate,
+    RelayProcessorOutputNode, RelayProcessorOutputTemplate, RelayProcessorOutputsNode,
+    RelayProcessorOutputsTemplate, RelayProcessorRelayTemplate, RelayProcessorTemplate,
+    ReorderKeyPart, ReordererOrdering, ReordererOutputBuffer, ReordererRowOrder, WasmAckContext,
+    WasmAckMap, WasmCompiledBranchProcessor, WasmFlushContext, WasmHeldInputs, WindowBounds,
     WindowFlushContext,
 };
 pub(in crate::runtime) use reconnect_backoff::{AcknowledgementKeepalive, RuntimeReconnectBackoff};
@@ -702,7 +715,7 @@ pub(crate) use snapshot_staging::{
 use state_replication::{
     ActivatedRuntimeStateHandoff, CheckpointWriter, PreparedForcedRuntimeStateRecovery,
     PreparedRuntimeStateHandoff, PreparedRuntimeStateSnapshot, PublishedBranchState,
-    RestorableBranchLifecycle,
+    RestorableBranchLifecycle, ResumedCopy,
 };
 pub(in crate::runtime) use state_store::{
     ForcedRuntimeStateRecoveryAuthorization, ForcedRuntimeStateRecoveryIdentity,
@@ -710,7 +723,7 @@ pub(in crate::runtime) use state_store::{
     RuntimeStateKind, RuntimeStateOperationError, RuntimeStateResult, RuntimeStateStore,
     ScheduledStateIdentity, StateAssignmentAuthority, StateAssignmentBinding, StateAssignmentToken,
     StateAuthorityError, StateCapability, StateIdentityError, StateReplicationRoles,
-    StoredStateIssue,
+    StoredStateIssue, copies::HeldCopy, generation::CheckpointMetadata,
 };
 #[cfg(test)]
 pub(in crate::runtime) use test_fixtures::STUPID_CHANNEL_CAPACITY_REMOVE_ME;
@@ -745,12 +758,11 @@ pub(in crate::runtime) use vm_compile::{
     compile_emitter_filter_map_program, compile_key_projection_program,
 };
 use vm_compile::{
-    CompiledMessageErrorSite, CompiledMessageErrorSites, GeneratorSetProgramSchemas,
-    OutputNamespaceInput, RouteProgram, RuntimeFilterScope, RuntimeVmCompileError,
-    RuntimeVmCompileResult, RuntimeVmSchema, RuntimeVmSchemaPair, bind_ingestor_filter_map_program,
-    bind_ingestor_measure_program, bind_parametrization_program,
-    bind_processor_output_filter_map_program, bind_scoped_filter_program,
-    collect_expression_field_paths, compile_emitter_filter_map_part,
+    CompiledMessageErrorSites, GeneratorSetProgramSchemas, OutputNamespaceInput, RouteProgram,
+    RuntimeFilterScope, RuntimeVmCompileError, RuntimeVmCompileResult, RuntimeVmSchema,
+    RuntimeVmSchemaPair, bind_ingestor_filter_map_program, bind_ingestor_measure_program,
+    bind_parametrization_program, bind_processor_output_filter_map_program,
+    bind_scoped_filter_program, collect_expression_field_paths, compile_emitter_filter_map_part,
     compile_finalized_output_filter_program, compile_generator_set_program,
     compile_message_error_condition, compile_message_error_set_program,
     compile_processor_output_filter_map_program, compile_reorderer_program,
@@ -802,13 +814,14 @@ pub(crate) use window_archive::{
     WindowArchiveError, WindowCheckpointBuilder, WindowDelayedRemoval,
 };
 use window_processor::{
-    WindowAdmission, WindowProcessorError, WindowProcessorState, evaluate_window_arguments,
-    flush_ready_window_processor, message_timestamp, snapshot_window_processor_live_state,
-    window_next_deadline,
+    WindowAdmission, WindowProcessorError, WindowProcessorState, WindowPublication,
+    WindowRecoveries, evaluate_window_arguments, flush_ready_window_processor, message_timestamp,
+    publish_window_processor_live_state, window_next_deadline,
 };
+pub(crate) use window_state::WindowCopy;
 use window_state::{
     LinearHistogramDelayedRemovalSnapshot, ReplicatedWindowProcessorState,
-    WindowAccumulatorSnapshot, WindowEntrySnapshot, WindowProcessorStateSnapshot,
+    WindowAccumulatorSnapshot, WindowEntrySnapshot, WindowProcessorStateSnapshot, WindowSavePace,
 };
 
 #[cfg(test)]
@@ -843,6 +856,9 @@ pub use window_accumulator::benchmark as window_sketch_benchmark;
 #[cfg(feature = "benchmarks")]
 #[doc(hidden)]
 pub use window_accumulator::collection_benchmark as window_collection_benchmark;
+#[cfg(feature = "benchmarks")]
+#[doc(hidden)]
+pub use window_accumulator::row_admission_benchmark as window_row_admission_benchmark;
 mod published_processor_state_inspection;
 mod window_archive;
 #[cfg(test)]
@@ -1066,7 +1082,6 @@ pub mod subscription_predicate_capability_compile_tests {
 /// What the data plane exposes. Everything else this module and its submodules declare is
 /// `pub(in crate::runtime)` or narrower, so the layers above reach the runtime only through the
 /// names below.
-pub use entity_gate::branch_task_stop_timeout;
 pub(crate) use entity_gate::{
     EmitterPublishingDrainState, EmitterPublishingDrainStatus, EntityGateLease,
     EntityGateOperationError, OwnershipHold,
@@ -1082,8 +1097,8 @@ pub(crate) use ingestors::{
     IngestorStartError,
     mqtt::{MqttSessionRetirementPayment, MqttSessionRetirementPaymentError},
 };
-use message_error_decode::DecodeRejections;
 pub(crate) use message_error_decode::{DecodeRefuser, DecodeRejection, TransportPosition};
+use message_error_decode::{DecodeRejections, RefusedPayload};
 pub use nervix_models::{
     StateInspectionMaxRows, StateInspectionMaxSections, StateInspectionReadTimeout,
     StateInspectionSettings, StateInspectionSettingsError,
@@ -1099,6 +1114,7 @@ pub(crate) use relay_batch::{RelayMessage, RelayRecordBatch};
 pub(crate) use relay_channel::{RelayBroadcast, RelayReceiver as RelaySubscriptionReceiver};
 pub(crate) use relay_subscription::RelaySubscriptionDefinition;
 use relay_subscription::{RelaySubscriptionRefusal, RelaySubscriptions};
+pub(crate) use remote_dispatch::trace_relay_admission_step;
 pub(crate) use runtime_settings::RuntimeEnvironment;
 pub use runtime_settings::{RestoreStagingMaxBytes, RuntimeSettings, StateSnapshotInterval};
 use state_assignment::{CheckpointOwners, ScheduledStateAssignment, SharedStateAssignment};

@@ -15,8 +15,9 @@
 //! and Avro, and a protobuf batch message whose one field repeats the member message — keep each
 //! member as its own encoded bytes, so a re-encoding after a subdivision only frames them again.
 //! The jaq-native formats and a protobuf codec with a batch transformation keep the member's jaq
-//! output instead, because their container is written, or transformed, as one value. These values
-//! exist only while one buffered batch is being encoded; the retained records stay Arrow rows.
+//! output. JSON and CBOR write these values in order. Other jaq-native containers and batch
+//! transformations assemble a single value for the writer. These values exist only while one
+//! buffered batch is being encoded. The retained records stay Arrow rows.
 
 #![cfg_attr(
     nervix_lint,
@@ -46,8 +47,8 @@ use serde_json::{
 
 use super::{
     ArrowCodecRow, CodecContractError, CodecError, CompiledCodec, CompiledCodecBatchEncoder,
-    CompiledWireSchema, PayloadLimitExceeded, encode_protobuf_payload, run_jaq_transformation,
-    syslog::SyslogBatchMember,
+    CompiledJaqNativeCodec, CompiledWireSchema, PayloadLimitExceeded, encode_protobuf_payload,
+    run_jaq_transformation, syslog::SyslogBatchMember,
 };
 
 /// The key a TOML batch holds its members under, and the root element an XML batch holds them in.
@@ -333,18 +334,7 @@ impl CompiledCodec {
                 }
                 Ok(())
             }
-            CompiledWireSchema::JaqNative(native) => {
-                let value = match native.transformations.on_emitting_batch.as_deref() {
-                    Some(program) => run_batch_transformation(program, members)?,
-                    None => native_container(native.format, member_values(members, encoding)?),
-                };
-                native
-                    .format
-                    .write_value_into(&value, output)
-                    .map_err(|cause| {
-                        cause.change_context(BatchContainerError::Unwritable { encoding })
-                    })
-            }
+            CompiledWireSchema::JaqNative(native) => native.write_batch(members, output),
             CompiledWireSchema::Syslog(_) => {
                 let mut syslog_members = Vec::with_capacity(members.len());
                 for member in members.iter().copied() {
@@ -377,6 +367,71 @@ impl CompiledCodec {
             | CompiledWireSchema::Avro(_)
             | CompiledWireSchema::Syslog(_) => None,
         }
+    }
+}
+
+impl CompiledJaqNativeCodec {
+    fn write_batch(
+        &self,
+        members: &[&BatchMember],
+        output: &mut BoundedWriter,
+    ) -> error_stack::Result<(), BatchContainerError> {
+        let encoding = self.format.name();
+        let value = if let Some(program) = self.transformations.on_emitting_batch.as_deref() {
+            run_batch_transformation(program, members)?
+        } else {
+            match self.format {
+                JaqNativeFormat::Json | JaqNativeFormat::Cbor => {
+                    return self.write_value_sequence(members, output);
+                }
+                JaqNativeFormat::Yaml | JaqNativeFormat::Raw => {
+                    JsonValue::Array(member_values(members, encoding)?)
+                }
+                JaqNativeFormat::Toml => {
+                    let values = member_values(members, encoding)?;
+                    let mut table = JsonMap::new();
+                    table.insert(BATCH_CONTAINER_NAME.to_string(), JsonValue::Array(values));
+                    JsonValue::Object(table)
+                }
+                JaqNativeFormat::Xml => {
+                    // jaq represents an XML element with its tag in `t` and its children in `c`.
+                    let values = member_values(members, encoding)?;
+                    let mut element = JsonMap::new();
+                    element.insert(
+                        "t".to_string(),
+                        JsonValue::String(BATCH_CONTAINER_NAME.to_string()),
+                    );
+                    element.insert("c".to_string(), JsonValue::Array(values));
+                    JsonValue::Object(element)
+                }
+            }
+        };
+        self.format
+            .write_value_into(&value, output)
+            .change_context(BatchContainerError::Unwritable { encoding })
+    }
+
+    /// Writes each member as a standalone value under the same limit as its separators.
+    fn write_value_sequence(
+        &self,
+        members: &[&BatchMember],
+        output: &mut BoundedWriter,
+    ) -> error_stack::Result<(), BatchContainerError> {
+        let encoding = self.format.name();
+        let unwritable = BatchContainerError::Unwritable { encoding };
+        let separates_with_newline = self.format == JaqNativeFormat::Json;
+        for (index, member) in members.iter().enumerate() {
+            let MemberValue::Value(value) = &member.0 else {
+                return Err(Report::new(unwritable));
+            };
+            if separates_with_newline && index != 0 {
+                output.write_all(b"\n").change_context(unwritable)?;
+            }
+            self.format
+                .write_value_into(value, output)
+                .change_context(unwritable)?;
+        }
+        Ok(())
     }
 }
 
@@ -437,33 +492,6 @@ fn run_batch_transformation(
                 error.change_context(context)
             }),
         }
-    }
-}
-
-/// The default container of a jaq-native format: an array for the formats with a top-level
-/// sequence, a single `batch` key for TOML and a single `batch` root element for XML.
-fn native_container(format: JaqNativeFormat, values: Vec<JsonValue>) -> JsonValue {
-    match format {
-        JaqNativeFormat::Toml => {
-            let mut table = JsonMap::new();
-            table.insert(BATCH_CONTAINER_NAME.to_string(), JsonValue::Array(values));
-            JsonValue::Object(table)
-        }
-        JaqNativeFormat::Xml => {
-            // jaq reads and writes an XML element as an object holding its tag in `t` and its
-            // children in `c`.
-            let mut element = JsonMap::new();
-            element.insert(
-                "t".to_string(),
-                JsonValue::String(BATCH_CONTAINER_NAME.to_string()),
-            );
-            element.insert("c".to_string(), JsonValue::Array(values));
-            JsonValue::Object(element)
-        }
-        JaqNativeFormat::Json
-        | JaqNativeFormat::Yaml
-        | JaqNativeFormat::Cbor
-        | JaqNativeFormat::Raw => JsonValue::Array(values),
     }
 }
 
@@ -746,11 +774,6 @@ mod tests {
     fn jaq_native_batches_use_each_format_container() {
         for (format, expected, read_back) in [
             (
-                CodecJaqFormat::Json,
-                r#"[{"seq": 1, "note": "a"}, {"seq": 2, "note": "b"}, {"seq": 3, "note": "c"}]"#,
-                event_values(),
-            ),
-            (
                 CodecJaqFormat::Yaml,
                 r#"[{"seq": 1, "note": "a"}, {"seq": 2, "note": "b"}, {"seq": 3, "note": "c"}]"#,
                 event_values(),
@@ -770,14 +793,30 @@ mod tests {
             assert_eq!(String::from_utf8_lossy(&payload), expected, "{format:?}");
             assert_eq!(decoded, read_back, "{format:?}");
         }
+    }
 
-        let codec = jaq_codec(CodecJaqFormat::Cbor, ".", None);
+    #[rstest::rstest]
+    #[case(CodecJaqFormat::Json, b"\n")]
+    #[case(CodecJaqFormat::Cbor, b"")]
+    fn jaq_batch_sequence_preserves_each_single_record_encoding(
+        #[case] format: CodecJaqFormat,
+        #[case] separator: &[u8],
+    ) {
+        let codec = jaq_codec(format, ".", None);
+        let batch = events();
+        let encoder = codec
+            .batch_encoder(&batch)
+            .expect("the batch fits the codec");
+        let mut individual = Vec::new();
+        for row in 0..batch.batch().num_rows() {
+            let mut bytes = Vec::new();
+            encoder
+                .encode_row_into(row, &mut bytes)
+                .expect("the record encodes by itself");
+            individual.push(bytes);
+        }
         let payload = container(&codec).expect("the container should encode");
-        assert_eq!(payload.first(), Some(&0x83));
-        let decoded = JaqNativeFormat::Cbor
-            .read_single_value(&payload)
-            .expect("the container reads back as one CBOR item");
-        assert_eq!(decoded, event_values());
+        assert_eq!(payload, individual.join(separator));
     }
 
     #[test]
@@ -821,6 +860,20 @@ mod tests {
                 "{program}"
             );
         }
+    }
+
+    #[test]
+    fn a_cbor_batch_transformation_writes_one_wrapper_value() {
+        let codec = jaq_codec(
+            CodecJaqFormat::Cbor,
+            ".",
+            Some("{count: length, records: .}"),
+        );
+        let payload = container(&codec).expect("the transformed container should encode");
+        let decoded = JaqNativeFormat::Cbor
+            .read_single_value(&payload)
+            .expect("the transformation writes one CBOR item");
+        assert_eq!(decoded, json!({"count": 3, "records": event_values()}));
     }
 
     #[test]

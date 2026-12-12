@@ -69,7 +69,7 @@ metadata:
   name: nervix
   namespace: nervix
 spec:
-  image: ghcr.io/nervix-io/nervix:debian-latest
+  image: ghcr.io/nervix-io/nervix:al2023-latest
   replicas: 3
   clusterId: nervix-kube
   nodeTags:
@@ -299,10 +299,10 @@ storage, resource requests, NodePort exposure, and Secret management appropriate
 
 ## Deployment Qualification
 
-Nervix's Docker Build workflow deploys every publishable Debian server revision through the shipped
-operator on native amd64 and arm64 minikube runners. Both checks must pass before the workflow can
-update `debian-latest`. They run for image-building pull requests from this repository and manual
-builds; a pull request marked `no-docker` builds no image and runs no deployment check.
+Nervix's Docker Build workflow deploys every publishable Amazon Linux 2023 server revision through
+the shipped operator on native amd64 and arm64 minikube runners. Both checks must pass before the
+workflow can update `al2023-latest`. They run for image-building pull requests from this repository
+and manual builds; a pull request marked `no-docker` builds no image and runs no deployment check.
 
 Each check resolves the server image built by that run and the published operator image to registry
 digests, records the chart and example's `main` revision, and changes only the example's server

@@ -61,7 +61,7 @@ contract and a violated contract require different corrections.
 
 | Family | Purpose and owning fact | Allowed example | Rejected example | Enforcement and qualification |
 | --- | --- | --- | --- | --- |
-| `hidden_tunables` | Numeric policy belongs to a class-typed setting, a derivation from typed input or an explicitly fixed constant. [Node Settings](node-settings.md) owns the classification. | One definition default; a constant with its fixed-format reason; a capacity derived from typed input. | A numeric constant or literal policy call outside that boundary, however its type or callee is spelled. | Compiler `hidden_tunable`; governed and ungoverned types, aliases, glob imports, reexported renames and associated types, policy calls and same-named lookalikes, setting, group and fixed-contract exclusions, exact sorted spans, and fulfilled, unfulfilled, widened and invalid expectation fixtures. |
+| `hidden_tunables` | Numeric policy belongs to a class-typed setting, a derivation from typed input or an explicitly fixed constant, and no time limit is a ratio of another setting or duration. [Node Settings](node-settings.md) owns the classification. | One definition default; a constant with its fixed-format reason; a capacity or duration derived from typed input. | A numeric constant, literal policy call or literal ratio of a duration outside that boundary, however its type or callee is spelled. | Compiler `hidden_tunable`; governed and ungoverned types, aliases, glob imports, reexported renames and associated types, policy calls and same-named lookalikes, setting, group and fixed-contract exclusions, exact sorted spans, and fulfilled, unfulfilled, widened and invalid expectation fixtures. |
 | `data_plane_lock_acquisitions` | Resolve synchronization APIs and the execution contract of their callers. [Concurrency](data-plane-concurrency.md#source-contracts) owns contexts, effects and bounds. | A task-local `HashMap::entry`; a registry acquisition with a lifecycle contract. | A recurring callback reaching a DashMap shard or a lifecycle-only helper. | Compiler `sync_acquisition`, `lifecycle_call`, `unknown_effect`; resolved receiver, helper, callback, trait, foreign item, macro and expectation fixtures. |
 | `bare_error_signatures` | A Nervix failure contract carries its complete contextual report. [Errors](errors-and-diagnostics.md) owns outcome, library and foreign-interface classifications. | `Result<T, Report<DomainError>>`; an exact reason-bearing outcome contract. | An owned failure in an alias, inferred future or stream without its report. | Compiler `bare_error_signature`; associated-output, alias, inference, metadata and report-carrier fixtures. |
 | `discarded_results` | Preserve a failure or classify recovery at its consuming operation; a replacement retains an informative cause. | A propagated failure, contextualized cause or the recovery owner's explicit `Discarded` operation. | A failed outcome discarded through a binding, projection or `drop`, or replaced with a fresh error that loses its cause. | Compiler `discarded_outcome` and `replaced_error`; complete and partial-discard, replacement, outcome, alias, macro and metadata fixtures. |
@@ -74,7 +74,7 @@ contract and a violated contract require different corrections.
 | `data_plane_cluster_awaits` | Recurring processing retains observations instead of awaiting cluster control access. | A lifecycle observation; reading an installed immutable publication. | Recurring work awaiting a declared cluster-access capability. | Compiler `cluster_await`; direct, bound-future, helper and trait fixtures. |
 | `string_node_ids` | Declared node identities use the shared typed vocabulary. [Typed States](typed-states.md#source-owned-identity-and-installation-contracts) owns the identity contract. | `ClusterNodeId`; an ordinary string unrelated to node identity. | A declared identity interface or field represented by a string. | Compiler `node_identity`; alias, interface, aggregate, field and metadata fixtures. |
 | `write_once_rwlock_fields` | Installation-only state is an installed value rather than replaceable locked absence. | An installed value; a genuinely mutable field with its lifetime reason. | An installed field containing an RwLock, or an unclassified candidate requiring review. | Compiler `installed_state` and `state_contract`; normalized representation, lifetime, review and exception fixtures. |
-| `branch_inversions` | The parametrizer partition owns branch membership and each branch holds its own runtime parts. [Branch-Owned Runtime](branch-owned-runtime.md) owns the rule. | One bound handle, branch identifiers carried in record payloads, and the parametrizer partition's registry, published table and local table view. | A processor's map from a branch key to its timers, a set of branch fingerprints, or a vector of branch tasks. | Compiler `branch_inversion`; normalized types, named collection declarations, wrapper and alias controls, exact candidate sites and narrow expectations; the gate checks source expectations before configuration selection and pins the existing sites. |
+| `branch_inversions` | The parametrizer partition owns branch membership and each branch holds its own runtime parts. [Branch-Owned Runtime](branch-owned-runtime.md) owns the rule. | One bound handle, branch identifiers carried in record payloads or beside a reference to a payload a store holds, and the parametrizer partition's registry, published table and local table view. | A processor's map from a branch key to its timers, a set of branch fingerprints, or a vector of branch tasks. | Compiler `branch_inversion`; normalized types, named collection declarations, wrapper and alias controls, exact candidate sites and narrow expectations; the gate checks source expectations before configuration selection and pins the existing sites. |
 | `clamped_arithmetic` | The resolved primitive integer or Duration API chooses saturation or wrapping instead of checked overflow. | Checked arithmetic; pointer wrapping; an Instant elapsed-time query; a specifically justified retry ceiling or modular mixer. | An integer/Duration saturating or wrapping operation without its actual arithmetic meaning. | Compiler `clamped_arithmetic`; integral and Duration owners, aliases, UFCS, callbacks, authored macros and narrow-expectation fixtures. |
 | `combinator_control_flow` | Canonical Option/Result adapters must not hide a branch or a sequence. | One transformation, an iterator pipeline, or an unrelated custom method. | `map_or`/`map_or_else`, successive governed adapters, or a governed adapter with a closure containing statements. | Compiler `combinator_control_flow`; canonical/custom receiver pairs, UFCS, closure structure, diagnostic cardinality and source spans. |
 | `as_casts` | Count actual Rust cast expressions, not words in imports, attributes or qualified paths. | `use Value as Alias`; `r#as`; `<Type as Trait>::item`; ordinary literals. | An expression using `as`, including a const expression nested in a qualified type. | Stable source parser; inactive cfg, raw identifiers, nested syntax, macro fragments and bounded source properties. Clippy independently denies conversions in its broader build scope. |
@@ -122,7 +122,7 @@ kind its annotation does not accept fails as `nervix::invalid_contract`.
 | `constant(fixed)` | `const` item | A constant fixed by a wire format, RFC, persisted layout, ABI or invariant | [Hidden Tunables](#hidden-tunables) and [Node Settings](node-settings.md) |
 
 The host-service contracts name services from the finite list in the rule catalog
-(`report/src/rules.rs`): `cancellation`, `dns`, `domain_offsets`, `executor`, `general_errors`,
+(`report/src/rules.rs`): `batch_failures`, `cancellation`, `dns`, `domain_offsets`, `executor`,
 `metrics`, `pool`, `readiness`, `session_retirement`, `signaling`, `staging`, `status` and
 `tls_policy`. A new service
 joins that list in the change that adds the accessor handing it over. `host_services` lists at
@@ -284,7 +284,7 @@ dependencies, including browser and ordinary release graphs.
 
 ## Hidden Tunables
 
-`nervix::hidden_tunable` refuses numeric policy outside its declared owners. It diagnoses two
+`nervix::hidden_tunable` refuses numeric policy outside its declared owners. It diagnoses three
 kinds of site in every declared configuration the gate compiles.
 
 A constant is a site when its normalized type is `u8`, `u16`, `u32`, `u64`, `usize`, `i32`, `i64`,
@@ -302,10 +302,23 @@ channel module's function, constructs a `Semaphore` or an `ArrayQueue`, or calls
 value or computed from typed input, such as `header.len() + size_of::<u32>()`, is not a site. A
 call is diagnosed at its callee's token. The same names on an unrelated owner choose nothing.
 
+A ratio is a site when a numeric literal divides or multiplies a `core::time::Duration` and the
+result is a duration: the `/` and `*` operators with the factor on either side, `/=` and `*=`, and
+the duration's `checked_div`, `checked_mul`, `saturating_mul`, `div_f32`, `div_f64`, `mul_f32` and
+`mul_f64`, whose numeric arguments hold the literal anywhere, arithmetic included. A time limit is
+a setting of the operation that owns it or a derivation its contract fixes, never a ratio of
+another setting or duration, so the literal that picks the ratio is the policy the rule refuses.
+A chain such as `heartbeat * 4 / 5` is one ratio, diagnosed once at its outermost operator, and a
+ratio inside a larger expression, such as `timeout - timeout / 6`, is diagnosed at its own operator.
+A factor supplied entirely by a named value or computed from typed input without a literal, such as
+`timeout / workers`, is not a site, and neither is arithmetic whose result is not a duration, such
+as `timeout.as_secs() / 2` or a duration divided by a duration. The same method names on another
+owner choose nothing.
+
 These are outside the rule:
 
 - An exact `SettingDefinition::default_value` implementation, which owns its setting's one
-  default, and an associated constant of the definition's own type that this implementation
+  default, a derivation it states included, and an associated constant of the definition's own type that this implementation
   reads, which writes that one default beside the definition so a constant context can name it.
   The definition's other constants, such as its bounds, and another type's constants stay sites.
 - `Default` for a nonempty struct whose every field is a `Setting<D>`, which owns its group's
@@ -331,7 +344,8 @@ operation, naming its repair task. An expectation without a meaningful reason, c
 operations, or unfulfilled fails like any other Nervix expectation.
 
 The `tunables_*` compiler fixtures qualify the rule: governed and ungoverned types, the policy
-calls and their same-named lookalikes, the exact sorted span of every site, the resolution-only
+calls and their same-named lookalikes, the ratios of a duration with every operator and method, the
+outermost operator of a chain, factors from typed input and arithmetic that produces no duration, the exact sorted span of every site, the resolution-only
 cases a spelling cannot follow, the setting, group and fixed-contract exclusions, a derive's
 discriminant constants beside a `macro_rules!` constant its caller names, and the fulfilled,
 unfulfilled, widened and invalid expectations. [Node Settings](node-settings.md) owns the

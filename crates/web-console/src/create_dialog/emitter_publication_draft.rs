@@ -1,7 +1,8 @@
 //! Explicit publication choices until an emitter form has a complete policy.
 //!
 //! Layer: edges.
-//! - **Owns.** Incomplete acknowledgement windows, deadlines and retry fields and their conversion.
+//! - **Owns.** Incomplete acknowledgement windows, deadlines, retry fields and the `ON LOST IN
+//!   FLIGHT` action, and their conversion.
 //! - **Depends on.** Entity-owned publication enums and the emitter draft's field errors.
 //! - **Must not know.** Driver retries, confirmation tracking or command dispatch.
 
@@ -13,7 +14,9 @@
 use error_stack::{Report, ResultExt as _};
 #[cfg(test)]
 use nervix_models::EmitterPublishing;
-use nervix_models::{AckWindow, EmitterPublishingModeKind, EmitterRetryPolicy, RetryPolicy};
+use nervix_models::{
+    AckWindow, EmitterPublishingModeKind, EmitterRetryPolicy, LostInFlightAction, RetryPolicy,
+};
 
 use super::emitter_draft::{EmitterDraftError, required};
 
@@ -50,6 +53,8 @@ pub(super) struct PublicationDraft {
     pub(super) retry_max: String,
     /// The `GIVE UP AFTER` duration, empty while the emitter retries without a limit.
     pub(super) give_up_after: String,
+    /// The `ON LOST IN FLIGHT` action, absent while the emitter writes none.
+    pub(super) lost_in_flight: Option<LostInFlightAction>,
 }
 
 impl PublicationDraft {
@@ -65,6 +70,7 @@ impl PublicationDraft {
         Ok(EmitterRetryPolicy {
             pacing,
             give_up_after,
+            lost_in_flight: self.lost_in_flight,
         })
     }
 
@@ -88,6 +94,7 @@ impl PublicationDraft {
             retry_backoff: retry.pacing.backoff.clone(),
             retry_max: retry.pacing.max_backoff.clone(),
             give_up_after: retry.give_up_after.clone().unwrap_or_default(),
+            lost_in_flight: retry.lost_in_flight,
         }
     }
 }

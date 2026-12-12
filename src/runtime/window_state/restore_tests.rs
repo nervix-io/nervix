@@ -40,13 +40,14 @@ const PROGRESS: Duration = Duration::from_secs(30);
 /// The branch lifetime the stored window belongs to.
 const INCARNATION: u64 = 7;
 
-/// One stored window, and how much of the state-read class it keeps while it reopens.
+/// One stored window, and the share of the state-read class its restore admits: what its sections'
+/// openings declare their rows keep.
 struct StoredWindow {
     plan: WindowAccumulatorPlan,
     input: Arc<CompiledSchema>,
     payload: Vec<u8>,
     rows: usize,
-    kept: u64,
+    share: u64,
 }
 
 impl StoredWindow {
@@ -94,6 +95,9 @@ impl StoredWindow {
             });
         }
         let snapshot = WindowProcessorStateSnapshot {
+            live_private_bytes: 0,
+            retained: None,
+            private: None,
             entries,
             next_sequence: u64::try_from(rows).assured("a fixture row count fits u64"),
             incarnation: Some(INCARNATION),
@@ -101,6 +105,8 @@ impl StoredWindow {
                 WindowAccumulatorSnapshot::Retained,
                 WindowAccumulatorSnapshot::Retained,
             ],
+            copy: crate::runtime::WindowCopy::Final,
+            pace: crate::runtime::window_state::WindowSavePace::Interval,
         };
         let executor = Executor::default();
         let payload = encode_window_processor_snapshot(&snapshot, 3, &executor)
@@ -111,36 +117,42 @@ impl StoredWindow {
             input,
             payload,
             rows,
-            kept: 0,
+            share: 0,
         };
-        window.kept = window.kept_on(&executor).await;
+        window.share = window.share_on(&executor).await;
         window
     }
 
-    /// What the opened window keeps of the state-read class of `executor`, which holds all of it.
-    async fn kept_on(&self, executor: &Executor) -> u64 {
-        let layout = layout::WindowCheckpointLayout::parse(
-            &self.payload,
-            executor,
-            WindowSnapshotLifetime::Recorded,
-            None,
-        )
-        .assured("the stored window's layout parses")
-        .assured("the stored window has a lifetime");
-        let opened = decode_window_processor_layout(
-            &self.payload,
-            executor,
-            WindowSnapshotSchemas {
-                input: &self.input.arrow_schema(),
-                arguments: &WindowArgumentColumns::snapshot_schema(&self.plan),
-            },
-            layout,
-        )
-        .await
-        .assured("the stored window opens");
+    /// The share of the state-read class of `executor`, which holds all of it, that the window's
+    /// restore admits; the opened window keeps no more than it.
+    async fn share_on(&self, executor: &Executor) -> u64 {
+        let layout = || {
+            layout::WindowCheckpointLayout::parse(
+                &self.payload,
+                executor,
+                WindowSnapshotLifetime::Recorded,
+                None,
+            )
+            .assured("the stored window's layout parses")
+            .assured("the stored window has a lifetime")
+        };
+        let input = self.input.arrow_schema();
+        let arguments = WindowArgumentColumns::snapshot_schema(&self.plan);
+        let schemas = WindowSnapshotSchemas {
+            input: &input,
+            arguments: &arguments,
+        };
+        let share = window_restore_share(&self.payload, executor, &schemas);
+        let opened = decode_window_processor_layout(&self.payload, executor, schemas, layout())
+            .await
+            .assured("the stored window opens");
         let kept = executor.memory(MemoryClass::StateRead).reserved_bytes;
+        assert!(
+            kept <= share,
+            "the opened window keeps {kept} bytes, past the {share} its restore admits"
+        );
         drop(opened);
-        kept
+        share
     }
 
     /// An executor whose state-read class holds exactly `bytes`.
@@ -191,7 +203,7 @@ impl StoredWindow {
             .state()
             .restore_state(&self.plan, &self.input, INCARNATION, executor)
             .await?;
-        Ok(restored.entries.len())
+        Ok(restored.state.entries.len())
     }
 }
 
@@ -202,7 +214,7 @@ impl StoredWindow {
 async fn windows_that_restore_beside_each_other_all_end_in_a_class_that_holds_one_of_them() {
     const WINDOWS: usize = 8;
     let window = Arc::new(StoredWindow::new(8, 16 * 1024).await);
-    let executor = StoredWindow::executor(window.kept);
+    let executor = StoredWindow::executor(window.share);
     let mut restores = JoinSet::new();
     for _ in 0..WINDOWS {
         let window = window.clone();
@@ -241,16 +253,16 @@ async fn windows_that_restore_beside_each_other_all_end_in_a_class_that_holds_on
 async fn a_window_its_class_could_never_hold_is_refused_at_once() {
     let window = StoredWindow::new(8, 16 * 1024).await;
     let short = window
-        .kept
+        .share
         .checked_sub(1)
-        .assured("an opened window keeps some memory");
+        .assured("a window's restore admits some memory");
     let executor = StoredWindow::executor(short);
     let refused = timeout(PROGRESS, window.restore(&executor))
         .await
         .unwrap_or_else(|_| {
             panic!(
                 "the restore of a window of {} bytes still waits in a class of {short} bytes",
-                window.kept
+                window.share
             )
         });
     let Err(refusal) = refused else {
@@ -263,13 +275,13 @@ async fn a_window_its_class_could_never_hold_is_refused_at_once() {
                 requested,
                 capacity,
                 ..
-            }) if *requested == window.kept && *capacity == short
+            }) if *requested == window.share && *capacity == short
         ),
         "the refusal keeps what the window needed and what its class holds: {refusal:?}"
     );
     let rendered = format!("{refusal:#}");
     assert!(
-        rendered.contains(&format!("{} bytes", window.kept)),
+        rendered.contains(&format!("{} bytes", window.share)),
         "the operator reads why the window was refused: {rendered}"
     );
     assert_eq!(
@@ -285,7 +297,7 @@ async fn a_window_its_class_could_never_hold_is_refused_at_once() {
 #[nervix_primitives::test]
 async fn a_restore_tells_its_task_while_its_window_waits_for_room() {
     let window = Arc::new(StoredWindow::new(4, 4 * 1024).await);
-    let executor = StoredWindow::executor(window.kept);
+    let executor = StoredWindow::executor(window.share);
     let held = executor
         .try_reserve(MemoryClass::StateRead, 1)
         .assured("other work holds part of the state-read class");
@@ -340,7 +352,7 @@ mod shuttle_checks {
     fn windows_restored_beside_each_other() {
         shuttle::future::block_on(async {
             let window = Arc::new(StoredWindow::new(2, 2 * 1024).await);
-            let executor = StoredWindow::executor(window.kept);
+            let executor = StoredWindow::executor(window.share);
             let mut restores = Vec::new();
             for _ in 0..3 {
                 let window = window.clone();

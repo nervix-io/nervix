@@ -168,7 +168,7 @@ class KacheWorkflowTests(unittest.TestCase):
         manifest_keys = []
         for path in WORKFLOWS:
             workflow = path.read_text()
-            self.assertIn('KACHE_VERSION: "2.0.0"', workflow_env(workflow))
+            self.assertIn('KACHE_VERSION: "2.5.1"', workflow_env(workflow))
             self.assertIn('KACHE_REMOTE_KEY_LISTING: "false"', workflow_env(workflow))
             self.assertIn(
                 f'KACHE_AUTO_RECOVER_MIN_FREE_BYTES: "{CACHE_RECOVERY_BYTES}"', workflow_env(workflow)
@@ -427,7 +427,7 @@ class KacheWorkflowTests(unittest.TestCase):
 
     def test_image_builds_configure_and_publish_through_the_same_contract(self) -> None:
         workflow = Path(".github/workflows/docker-build.yaml").read_text()
-        dockerfile = Path("Dockerfile.debian").read_text()
+        dockerfile = Path("Dockerfile.al2023").read_text()
         justfile = Path("justfile").read_text()
 
         self.assertIn("uses: docker/setup-buildx-action@v3", workflow)
@@ -446,9 +446,9 @@ class KacheWorkflowTests(unittest.TestCase):
         # ambient reading sees an empty bucket.
         unset = dockerfile.index("unset KACHE_S3_BUCKET KACHE_S3_REGION KACHE_S3_ENDPOINT")
         self.assertLess(unset, dockerfile.index('python3 scripts/kache_remote.py configure "${KACHE_CONFIG}"'))
-        self.assertIn('--build-arg "KACHE_VERSION=${KACHE_VERSION:-2.0.0}"', justfile)
+        self.assertIn('--build-arg "KACHE_VERSION=${KACHE_VERSION:-2.5.1}"', justfile)
 
-        self.assertIn("ARG KACHE_VERSION=2.0.0", dockerfile)
+        self.assertIn("ARG KACHE_VERSION=2.5.1", dockerfile)
         self.assertIn("COPY scripts/kache_remote.py ./scripts/kache_remote.py", dockerfile)
         self.assertIn("COPY scripts/publish_kache_report.py ./scripts/publish_kache_report.py", dockerfile)
         self.assertIn("ENV RUSTC_WRAPPER=kache", dockerfile)
@@ -481,7 +481,7 @@ class KacheWorkflowTests(unittest.TestCase):
         image_build = ImageBuild.read()
         for tool, argument, repository, libc in (
             ("kache", "KACHE", "kunobi-ninja/kache", "musl"),
-            ("trunk", "TRUNK", "trunk-rs/trunk", "gnu"),
+            ("trunk", "TRUNK", "trunk-rs/trunk", "musl"),
         ):
             image_build.assert_pinned(self, f"{argument}_VERSION", r"\d+\.\d+\.\d+")
             for build_architecture in ("AMD64", "ARM64"):
@@ -529,14 +529,14 @@ class KacheWorkflowTests(unittest.TestCase):
 
 @dataclass(frozen=True)
 class ImageBuild:
-    """`Dockerfile.debian`'s global build arguments and its builder stage."""
+    """`Dockerfile.al2023`'s global build arguments and its builder stage."""
 
     global_arguments: str
     builder_stage: str
 
     @classmethod
     def read(cls) -> ImageBuild:
-        dockerfile = Path("Dockerfile.debian").read_text()
+        dockerfile = Path("Dockerfile.al2023").read_text()
         global_arguments, stages = dockerfile.split("\nFROM ", maxsplit=1)
         builder_stage = stages.split("\nFROM ", maxsplit=1)[0]
         return cls(global_arguments=global_arguments, builder_stage=builder_stage)

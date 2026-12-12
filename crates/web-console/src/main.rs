@@ -50,8 +50,8 @@ use nervix_client_wire::{
     websocket::{CONSOLE_SESSION_PATH, ClientWebSocketCodec, WebSocketData},
 };
 use nervix_dataflow_graph::{
-    DataflowBranch, DataflowEdgeKind, DataflowGraph, DataflowInputSide, DataflowNodeKind,
-    DataflowNodeRole, DataflowNodeStatus, DataflowProcessorKind, DataflowSchemaField,
+    DataflowEdgeKind, DataflowGraph, DataflowInputSide, DataflowNodeKind, DataflowNodeRole,
+    DataflowNodeStatus, DataflowParametrization, DataflowProcessorKind, DataflowSchemaField,
     DataflowStatistics,
 };
 use nervix_models::{
@@ -865,6 +865,8 @@ enum Routed {
     /// A part of a reply that is still arriving.
     Pending,
     WasmLine(String),
+    /// The lines of a part of a streamed `DESCRIBE`, shown as soon as it arrives.
+    DescribeLines(Vec<String>),
 }
 
 #[derive(Default)]
@@ -990,6 +992,8 @@ struct SessionRequests {
     /// The replies too large for one frame whose parts are still arriving.
     transfers: BTreeMap<RequestId, TransferAssembly>,
     wasm_reads: BTreeMap<RequestId, ConsoleWasmRead>,
+    /// The commands that streamed part of a `DESCRIBE`, whose final reply repeats what is shown.
+    describe_streams: BTreeSet<RequestId>,
     /// The latest completion request. An earlier one is no longer awaited, so its stale
     /// suggestions are never shown.
     latest_suggestion: Option<LookupPosition>,
@@ -998,6 +1002,8 @@ struct SessionRequests {
     latest_choices: BTreeMap<ChoiceControl, LookupPosition>,
     /// Whether the server confirmed that the node serving the connection leads the cluster.
     leader_confirmed: bool,
+    /// The redirect already shown while these connections are still looking for a leader.
+    last_unresolved_redirect: Option<LeaderRedirect>,
     /// A transaction attach blocks ordered commands while waiting for capacity and in flight.
     attaching: Option<IssueOrder>,
 }
@@ -1022,9 +1028,11 @@ impl SessionRequests {
             in_flight: BTreeMap::new(),
             transfers: BTreeMap::new(),
             wasm_reads: BTreeMap::new(),
+            describe_streams: BTreeSet::new(),
             latest_suggestion: None,
             latest_choices: BTreeMap::new(),
             leader_confirmed: false,
+            last_unresolved_redirect: None,
             attaching: None,
         }
     }
@@ -1059,6 +1067,16 @@ impl SessionRequests {
     /// Records that the node serving the connection leads the cluster.
     fn confirm_leader(&mut self) {
         self.leader_confirmed = true;
+        self.last_unresolved_redirect = None;
+    }
+
+    /// Records a new reason to retry the current destination so it can be shown once.
+    fn record_unresolved_redirect(&mut self, redirect: &LeaderRedirect) -> bool {
+        if self.last_unresolved_redirect.as_ref() == Some(redirect) {
+            return false;
+        }
+        self.last_unresolved_redirect = Some(redirect.clone());
+        true
     }
 
     /// Takes a request one of the console's controls issued. It is refused when the session
@@ -1408,6 +1426,29 @@ impl SessionRequests {
         {
             return self.route_wasm_record(request_id, *record);
         }
+        if matches!(reply.body, ReplyBody::DescribeRecord(_))
+            && matches!(
+                self.in_flight.get(&request_id),
+                Some(SentRequest {
+                    awaited: Some(IssuedRequest {
+                        request: ConsoleRequest::Command { .. },
+                        ..
+                    }),
+                    ..
+                })
+            )
+            && let ReplyBody::DescribeRecord(record) = reply.body
+        {
+            self.describe_streams.insert(request_id);
+            return Routed::DescribeLines(record.lines().to_vec());
+        }
+        // The parts already shown are the description, so a successful final reply adds no text.
+        if self.describe_streams.remove(&request_id)
+            && let ReplyBody::Command(outcome) = &mut reply.body
+            && let CommandDisposition::Completed { .. } = outcome.disposition
+        {
+            outcome.message.clear();
+        }
         if let Some(read) = self.wasm_reads.remove(&request_id)
             && let ReplyBody::Command(outcome) = &mut reply.body
             && let Err(error) = read.finish(outcome)
@@ -1526,6 +1567,10 @@ impl SessionRequests {
                 .remove(&request_id)
                 .is_some_and(|read| read.displayed)
             {
+                continue;
+            }
+            // A DESCRIBE whose parts were shown is not sent again, so no part is shown twice.
+            if self.describe_streams.remove(&request_id) {
                 continue;
             }
             let Some(issued) = request.awaited else {
@@ -3356,6 +3401,14 @@ fn receive_frame(
                 .update(|lines| lines.push(TermLine::output(line)));
             SessionStep::Continue
         }
+        Routed::DescribeLines(described) => {
+            signals.terminal_lines.update(|lines| {
+                for line in described {
+                    lines.push(TermLine::output(line));
+                }
+            });
+            SessionStep::Continue
+        }
         Routed::Untracked | Routed::Pending => SessionStep::Continue,
     }
 }
@@ -3551,11 +3604,14 @@ fn apply_event(
             }
             Leadership::Remote(leader) => redirect_step(
                 signals,
+                requests,
                 &LeaderRedirect {
                     leader: Some(leader),
                 },
             ),
-            Leadership::Unknown => redirect_step(signals, &LeaderRedirect { leader: None }),
+            Leadership::Unknown => {
+                redirect_step(signals, requests, &LeaderRedirect { leader: None })
+            }
         },
         ServerEvent::Notice(notice) => {
             match notice.kind {
@@ -3685,7 +3741,9 @@ fn apply_event(
                 });
                 SessionStep::Reconnect
             }
-            SessionEndReason::LeaderRedirect(redirect) => redirect_step(signals, &redirect),
+            SessionEndReason::LeaderRedirect(redirect) => {
+                redirect_step(signals, requests, &redirect)
+            }
         },
     }
 }
@@ -3784,7 +3842,7 @@ fn apply_reply(
             SessionStep::Continue
         }
         (ConsoleRequest::AttachTransaction(_), ReplyBody::Attach(outcome)) => {
-            apply_attach_outcome(signals, outcome)
+            apply_attach_outcome(signals, requests, outcome)
         }
         (ConsoleRequest::InspectTransaction(request), ReplyBody::Inspection(outcome)) => {
             match outcome {
@@ -3806,7 +3864,7 @@ fn apply_reply(
                         order,
                         request: ConsoleRequest::InspectTransaction(request),
                     });
-                    redirect_step(signals, &redirect)
+                    redirect_step(signals, requests, &redirect)
                 }
             }
         }
@@ -3871,7 +3929,7 @@ fn apply_command_outcome(
                 .create
                 .queued_reconnect(context.attempt, context.draft_revision);
         }
-        let step = redirect_step(signals, redirect);
+        let step = redirect_step(signals, requests, redirect);
         requests.hold_again(IssuedRequest {
             order,
             request: ConsoleRequest::Command { request, purpose },
@@ -4110,7 +4168,11 @@ fn show_command_outcome(
 /// Once the attach ends, every held command keeps its issue order and execution reference. The
 /// server recovers a recorded outcome even when the transaction finished, or returns a failure for
 /// a command it never admitted. The other held requests also go out once the session is ready.
-fn apply_attach_outcome(signals: WebConsoleSignals, outcome: AttachOutcome) -> SessionStep {
+fn apply_attach_outcome(
+    signals: WebConsoleSignals,
+    requests: &mut SessionRequests,
+    outcome: AttachOutcome,
+) -> SessionStep {
     let AttachOutcome {
         disposition,
         message,
@@ -4146,7 +4208,7 @@ fn apply_attach_outcome(signals: WebConsoleSignals, outcome: AttachOutcome) -> S
                 .update(|terminal| terminal.extend(lines));
             SessionStep::Continue
         }
-        AttachDisposition::NotLeader(redirect) => redirect_step(signals, &redirect),
+        AttachDisposition::NotLeader(redirect) => redirect_step(signals, requests, &redirect),
     }
 }
 
@@ -4482,14 +4544,20 @@ fn apply_snapshot(signals: WebConsoleSignals, snapshot: &DomainSnapshotObserved)
     }
 }
 
-/// Continues the session at the leader's web console, or, while the leader or its console is not
-/// known, says so and connects again at the same address.
-fn redirect_step(signals: WebConsoleSignals, redirect: &LeaderRedirect) -> SessionStep {
+/// Continues at the leader's web console, or retries the current address and reports why when
+/// the reason first appears or changes.
+fn redirect_step(
+    signals: WebConsoleSignals,
+    requests: &mut SessionRequests,
+    redirect: &LeaderRedirect,
+) -> SessionStep {
     if let Some(leader) = redirect_console(redirect) {
         return SessionStep::Redirect(leader.clone());
     }
-    let line = leader_redirect_line(redirect);
-    signals.terminal_lines.update(|lines| lines.push(line));
+    if requests.record_unresolved_redirect(redirect) {
+        let line = leader_redirect_line(redirect);
+        signals.terminal_lines.update(|lines| lines.push(line));
+    }
     SessionStep::Reconnect
 }
 
@@ -6291,7 +6359,7 @@ fn GraphPanel(
     open_labels: Callback<LabelOpening>,
 ) -> impl IntoView {
     let selected_action_target = RwSignal::new(None::<GraphActionTarget>);
-    let selected_branch_group = RwSignal::new(None::<String>);
+    let selected_parametrizer_group = RwSignal::new(None::<String>);
     let graph_zoom = RwSignal::new(1.0_f64);
     let graph_pan_x = RwSignal::new(0.0_f64);
     let graph_pan_y = RwSignal::new(0.0_f64);
@@ -6657,7 +6725,7 @@ fn GraphPanel(
                         }
                     >
                         <svg
-                            class="graph-branch-layer"
+                            class="graph-parametrizer-layer"
                             viewBox=move || {
                                 let graph = current_topology_graph();
                                 format!("0 0 {} {}", graph.canvas_width(), graph.canvas_height())
@@ -6666,15 +6734,15 @@ fn GraphPanel(
                             focusable="false"
                         >
                             <For each={move || current_graph().groups.clone()} key=|group| {
-                                (group.branch.clone(), group.active_branches)
+                                (group.parametrizer.clone(), group.active_branches)
                             } children={move |group| {
                                 view! {
-                                    <g class="graph-branch-group">
+                                    <g class="graph-parametrizer-group">
                                         <path
-                                            class="graph-branch-body"
+                                            class="graph-parametrizer-body"
                                             d=group.outline.clone()
                                             stroke-width=group.outline_stroke_width()
-                                            data-branch=group.branch.clone()
+                                            data-parametrizer=group.parametrizer.clone()
                                             data-key-schema=group.key_schema.clone()
                                             data-key-fields=group.key_fields_data()
                                             data-active-branches=group.active_branches.to_string()
@@ -6827,10 +6895,10 @@ fn GraphPanel(
                                 }
                             }} />
                         </svg>
-                        <div class="graph-branch-label-layer">
-                            <For each={move || current_graph().groups.clone()} key=|group| (group.branch.clone(), group.active_branches) children={move |group| {
+                        <div class="graph-parametrizer-label-layer">
+                            <For each={move || current_graph().groups.clone()} key=|group| (group.parametrizer.clone(), group.active_branches) children={move |group| {
                                 view! {
-                                    <BranchHeader group=group selected_branch_group=selected_branch_group />
+                                    <ParametrizerHeader group=group selected_parametrizer_group=selected_parametrizer_group />
                                 }
                             }} />
                         </div>
@@ -7017,8 +7085,8 @@ fn GraphPanel(
                     </div>
                 </div>
             </Show>
-            <Show when=move || selected_branch_group.get().is_some() fallback=|| ()>
-                <BranchDetailsDialog domain=current_graph selected_branch_group=selected_branch_group />
+            <Show when=move || selected_parametrizer_group.get().is_some() fallback=|| ()>
+                <ParametrizerDetailsDialog domain=current_graph selected_parametrizer_group=selected_parametrizer_group />
             </Show>
             <Show when=move || selected_action_target.get().is_some() fallback=|| ()>
                 <div
@@ -7215,25 +7283,25 @@ fn format_timer_millis(millis: u64) -> String {
 }
 
 #[component]
-fn BranchHeader(
-    group: GraphBranchGroup,
-    selected_branch_group: RwSignal<Option<String>>,
+fn ParametrizerHeader(
+    group: GraphParametrizerGroup,
+    selected_parametrizer_group: RwSignal<Option<String>>,
 ) -> impl IntoView {
     if group.header.is_none() {
         return ().into_any();
     }
-    let branch = group.branch.clone();
-    let title = group.branch.clone();
+    let parametrizer = group.parametrizer.clone();
+    let title = group.parametrizer.clone();
     let subtitle = group.subtitle();
     view! {
         <button
             type="button"
-            class="graph-branch-label"
+            class="graph-parametrizer-label"
             style=group.header_style()
-            data-branch=group.branch.clone()
+            data-parametrizer=group.parametrizer.clone()
             data-active-branches=group.active_branches.to_string()
             on:mousedown=move |event: ev::MouseEvent| event.stop_propagation()
-            on:click=move |_| selected_branch_group.set(Some(branch.clone()))
+            on:click=move |_| selected_parametrizer_group.set(Some(parametrizer.clone()))
         >
             <strong>{title}</strong>
             <span>{subtitle}</span>
@@ -7243,31 +7311,31 @@ fn BranchHeader(
 }
 
 #[component]
-fn BranchDetailsDialog(
+fn ParametrizerDetailsDialog(
     domain: impl Fn() -> GraphView + Copy + Send + 'static,
-    selected_branch_group: RwSignal<Option<String>>,
+    selected_parametrizer_group: RwSignal<Option<String>>,
 ) -> impl IntoView {
     let selected_group = move || {
-        let selected = selected_branch_group.get()?;
+        let selected = selected_parametrizer_group.get()?;
         domain()
             .groups
             .into_iter()
-            .find(|group| group.branch == selected)
+            .find(|group| group.parametrizer == selected)
     };
     view! {
         <div
             class="modal-scrim"
-            on:click=move |_| selected_branch_group.set(None)
+            on:click=move |_| selected_parametrizer_group.set(None)
         >
             <section
-                class="branch-dialog"
+                class="parametrizer-dialog"
                 on:click=|event| event.stop_propagation()
             >
                 <header class="subscribe-head">
                     <span class="live-dot"></span>
-                    <span>"BRANCH"</span>
+                    <span>"PARAMETRIZER"</span>
                     <strong>{move || match selected_group() {
-                        Some(group) => group.branch,
+                        Some(group) => group.parametrizer,
                         None => String::new(),
                     }}</strong>
                 </header>
@@ -7307,7 +7375,7 @@ fn BranchDetailsDialog(
                     </div>
                 </div>
                 <footer class="subscribe-actions">
-                    <button type="button" on:click=move |_| selected_branch_group.set(None)>"CLOSE"</button>
+                    <button type="button" on:click=move |_| selected_parametrizer_group.set(None)>"CLOSE"</button>
                 </footer>
             </section>
         </div>
@@ -7833,7 +7901,7 @@ struct GraphView {
     relays: Vec<GraphViewRelay>,
     /// Every edge by its identity, so parallel edges between one pair of items stay apart.
     edges: BTreeMap<GraphEdgeId, GraphViewEdge>,
-    groups: Vec<GraphBranchGroup>,
+    groups: Vec<GraphParametrizerGroup>,
     width: i32,
     height: i32,
 }
@@ -7876,7 +7944,7 @@ impl GraphView {
                         .into_iter()
                         .map(GraphSchemaField::from)
                         .collect(),
-                    branch: node.branch,
+                    parametrization: node.parametrization,
                     statistics: GraphStatistics::from(node.statistics),
                     branches,
                 });
@@ -7890,7 +7958,7 @@ impl GraphView {
                     status_detail: node.status_detail,
                     reconnect_wait_millis: node.reconnect_wait_millis,
                     rect,
-                    branch: node.branch,
+                    parametrization: node.parametrization,
                     branches,
                 });
             }
@@ -7926,7 +7994,7 @@ impl GraphView {
         let groups = layout
             .groups
             .iter()
-            .map(|region| GraphBranchGroup::new(region, &nodes, &relays, &edges))
+            .map(|region| GraphParametrizerGroup::new(region, &nodes, &relays, &edges))
             .collect();
 
         Self {
@@ -8074,7 +8142,7 @@ struct GraphNodeTopologyKey {
     id: String,
     label: String,
     role: DataflowNodeRole,
-    branch: Option<GraphBranchTopologyKey>,
+    parametrization: Option<GraphParametrizationTopologyKey>,
 }
 
 impl From<&GraphViewNode> for GraphNodeTopologyKey {
@@ -8083,7 +8151,10 @@ impl From<&GraphViewNode> for GraphNodeTopologyKey {
             id: node.id.clone(),
             label: node.label.clone(),
             role: node.role.clone(),
-            branch: node.branch.as_ref().map(GraphBranchTopologyKey::from),
+            parametrization: node
+                .parametrization
+                .as_ref()
+                .map(GraphParametrizationTopologyKey::from),
         }
     }
 }
@@ -8094,7 +8165,7 @@ struct GraphRelayTopologyKey {
     label: String,
     schema: Option<String>,
     schema_fields: Vec<GraphSchemaFieldTopologyKey>,
-    branch: Option<GraphBranchTopologyKey>,
+    parametrization: Option<GraphParametrizationTopologyKey>,
 }
 
 impl From<&GraphViewRelay> for GraphRelayTopologyKey {
@@ -8108,24 +8179,27 @@ impl From<&GraphViewRelay> for GraphRelayTopologyKey {
                 .iter()
                 .map(GraphSchemaFieldTopologyKey::from)
                 .collect(),
-            branch: relay.branch.as_ref().map(GraphBranchTopologyKey::from),
+            parametrization: relay
+                .parametrization
+                .as_ref()
+                .map(GraphParametrizationTopologyKey::from),
         }
     }
 }
 
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
-struct GraphBranchTopologyKey {
-    name: String,
+struct GraphParametrizationTopologyKey {
+    parametrizer: String,
     key_schema: String,
     key_fields: Vec<String>,
 }
 
-impl From<&DataflowBranch> for GraphBranchTopologyKey {
-    fn from(branch: &DataflowBranch) -> Self {
+impl From<&DataflowParametrization> for GraphParametrizationTopologyKey {
+    fn from(parametrization: &DataflowParametrization) -> Self {
         Self {
-            name: branch.name.clone(),
-            key_schema: branch.key_schema.clone(),
-            key_fields: branch.key_fields.clone(),
+            parametrizer: parametrization.parametrizer.clone(),
+            key_schema: parametrization.key_schema.clone(),
+            key_fields: parametrization.key_fields.clone(),
         }
     }
 }
@@ -8267,7 +8341,7 @@ struct GraphViewNode {
     status_detail: Option<String>,
     reconnect_wait_millis: Option<u64>,
     rect: Rect,
-    branch: Option<DataflowBranch>,
+    parametrization: Option<DataflowParametrization>,
     branches: Vec<GraphBranchStatistics>,
 }
 
@@ -8344,14 +8418,16 @@ impl GraphViewNode {
         self.role.detail_label()
     }
 
-    /// The branch group this node is drawn inside. A node that constructs or collapses branches
-    /// stands on the group's border rather than within it, which is the same rule the layout
-    /// applies when it decides which items a group's bands contain.
-    fn group_branch(&self) -> Option<&str> {
-        if self.role.constructs_branches() || self.role.collapses_branches() {
+    /// The parametrizer group this node is drawn inside. A node that constructs or collapses
+    /// branches stands on the group's border rather than within it, which is the same rule the
+    /// layout applies when it decides which items a group's bands contain.
+    fn group_parametrizer(&self) -> Option<&str> {
+        if self.role.parametrizes_output() || self.role.collapses_branches() {
             return None;
         }
-        self.branch.as_ref().map(|branch| branch.name.as_str())
+        self.parametrization
+            .as_ref()
+            .map(|parametrization| parametrization.parametrizer.as_str())
     }
 
     /// The Model kind the label editor addresses the node as. A processor whose family the graph
@@ -8490,7 +8566,7 @@ struct GraphViewRelay {
     rect: Rect,
     schema: Option<String>,
     schema_fields: Vec<GraphSchemaField>,
-    branch: Option<DataflowBranch>,
+    parametrization: Option<DataflowParametrization>,
     statistics: GraphStatistics,
     branches: Vec<GraphBranchStatistics>,
 }
@@ -8557,8 +8633,10 @@ impl GraphViewRelay {
         search.matches(&self.id) || search.matches(&self.label)
     }
 
-    fn group_branch(&self) -> Option<&str> {
-        self.branch.as_ref().map(|branch| branch.name.as_str())
+    fn group_parametrizer(&self) -> Option<&str> {
+        self.parametrization
+            .as_ref()
+            .map(|parametrization| parametrization.parametrizer.as_str())
     }
 
     fn buffer_summary(&self) -> String {
@@ -8607,11 +8685,11 @@ impl GraphViewRelay {
     }
 }
 
-/// A drawn branch group: the region the layout reserved for one branch, plus the branch identity
-/// and live branch count of the items inside it.
+/// A drawn parametrizer group: the region the layout reserved for one parametrizer, plus its name,
+/// key schema and the live branch count of the items inside it.
 #[derive(Clone)]
-struct GraphBranchGroup {
-    branch: String,
+struct GraphParametrizerGroup {
+    parametrizer: String,
     key_schema: String,
     key_fields: Vec<String>,
     outline: String,
@@ -8619,7 +8697,7 @@ struct GraphBranchGroup {
     active_branches: usize,
 }
 
-impl GraphBranchGroup {
+impl GraphParametrizerGroup {
     fn new(
         region: &GroupRegion<String>,
         nodes: &[GraphViewNode],
@@ -8628,12 +8706,12 @@ impl GraphBranchGroup {
     ) -> Self {
         let members = nodes
             .iter()
-            .filter(|node| node.group_branch() == Some(region.branch.as_str()))
+            .filter(|node| node.group_parametrizer() == Some(region.group.as_str()))
             .map(|node| node.id.as_str())
             .chain(
                 relays
                     .iter()
-                    .filter(|relay| relay.group_branch() == Some(region.branch.as_str()))
+                    .filter(|relay| relay.group_parametrizer() == Some(region.group.as_str()))
                     .map(|relay| relay.id.as_str()),
             )
             .collect::<BTreeSet<_>>();
@@ -8641,9 +8719,13 @@ impl GraphBranchGroup {
         // The branch key is declared identically by every member, so any member states it.
         let identity = nodes
             .iter()
-            .filter_map(|node| node.branch.as_ref())
-            .chain(relays.iter().filter_map(|relay| relay.branch.as_ref()))
-            .find(|branch| branch.name == region.branch);
+            .filter_map(|node| node.parametrization.as_ref())
+            .chain(
+                relays
+                    .iter()
+                    .filter_map(|relay| relay.parametrization.as_ref()),
+            )
+            .find(|parametrization| parametrization.parametrizer == region.group);
 
         let mut active = BTreeSet::<&str>::new();
         for node in nodes
@@ -8665,13 +8747,13 @@ impl GraphBranchGroup {
         }
 
         Self {
-            branch: region.branch.clone(),
+            parametrizer: region.group.clone(),
             key_schema: match identity {
-                Some(branch) => branch.key_schema.clone(),
+                Some(parametrization) => parametrization.key_schema.clone(),
                 None => String::new(),
             },
             key_fields: match identity {
-                Some(branch) => branch.key_fields.clone(),
+                Some(parametrization) => parametrization.key_fields.clone(),
                 None => Vec::new(),
             },
             outline: region.outline(),
@@ -8698,7 +8780,7 @@ impl GraphBranchGroup {
         }
     }
 
-    /// The line under the branch name: its key fields, then how many branches are live.
+    /// The line under the parametrizer name: its key fields, then how many branches are live.
     fn subtitle(&self) -> String {
         let key = if self.key_fields.is_empty() {
             "(singleton key)".to_string()
@@ -9668,7 +9750,7 @@ mod tests {
             },
             schema: RowSchema {
                 fields: Vec::new(),
-                branch: None,
+                parametrization: None,
             },
         }
     }
@@ -10182,7 +10264,7 @@ mod tests {
                 subscription: handle,
                 schema: RowSchema {
                     fields: Vec::new(),
-                    branch: None,
+                    parametrization: None,
                 },
             })));
             let request = UnsubscribeRequest { subscription: name };
@@ -10217,7 +10299,7 @@ mod tests {
                 subscription: handle.clone(),
                 schema: RowSchema {
                     fields: Vec::new(),
-                    branch: None,
+                    parametrization: None,
                 },
             })));
             let request = UnsubscribeRequest { subscription: name };
@@ -10911,7 +10993,7 @@ mod tests {
                         subscription_type: SubscriptionType::Row,
                         schema: RowSchema {
                             fields: Vec::new(),
-                            branch: None,
+                            parametrization: None,
                         },
                     })),
                     message: String::new(),
@@ -11367,7 +11449,7 @@ mod tests {
                         subscription_type: SubscriptionType::Row,
                         schema: RowSchema {
                             fields: Vec::new(),
-                            branch: None,
+                            parametrization: None,
                         },
                     })),
                     message: String::new(),
@@ -11608,9 +11690,10 @@ mod tests {
                 );
                 assert!(matches!(step, SessionStep::Continue));
             },
-            |signals, _requests| {
+            |signals, requests| {
                 apply_attach_outcome(
                     signals,
+                    requests,
                     AttachOutcome {
                         disposition: AttachDisposition::Attached(reverted_transaction()),
                         message: "transaction reverted".to_string(),
@@ -11618,9 +11701,10 @@ mod tests {
                     },
                 );
             },
-            |signals, _requests| {
+            |signals, requests| {
                 apply_attach_outcome(
                     signals,
+                    requests,
                     AttachOutcome {
                         disposition: AttachDisposition::Failed,
                         message: "transaction is not retained".to_string(),
@@ -12533,6 +12617,75 @@ mod tests {
     }
 
     #[test]
+    fn an_unresolved_leader_notice_is_reported_once_until_it_changes_or_connects() {
+        Owner::new().with(|| {
+            let signals = subscription_signals(SubscriptionTabState::Pending);
+            let state = RwSignal::new(ConsoleConnectionState::Connecting);
+            let mut requests = SessionRequests::new(Some(SESSION_LIMITS));
+            let no_leader = ServerEvent::SessionEnding(nervix_client_wire::SessionEnding {
+                reason: SessionEndReason::LeaderRedirect(LeaderRedirect { leader: None }),
+            });
+            assert!(matches!(
+                apply_event(signals, state, &mut requests, no_leader.clone()),
+                SessionStep::Reconnect
+            ));
+            requests.end_connection();
+            signals
+                .terminal_lines
+                .update(|lines| lines.push(TermLine::info("a separate notice")));
+            assert!(matches!(
+                apply_event(signals, state, &mut requests, no_leader.clone()),
+                SessionStep::Reconnect
+            ));
+
+            let node = ClusterNodeName::parse("node-2").assured("a literal node name");
+            let no_console = ServerEvent::SessionEnding(nervix_client_wire::SessionEnding {
+                reason: SessionEndReason::LeaderRedirect(LeaderRedirect {
+                    leader: Some(nervix_client_wire::NodeEndpoints {
+                        node: node.clone(),
+                        grpc_uri: None,
+                        web_console_uri: None,
+                    }),
+                }),
+            });
+            assert!(matches!(
+                apply_event(signals, state, &mut requests, no_console.clone()),
+                SessionStep::Reconnect
+            ));
+            requests.end_connection();
+            let connected = ServerEvent::Leadership(nervix_client_wire::LeadershipObserved {
+                leadership: Leadership::ServingNode(node),
+            });
+            assert!(matches!(
+                apply_event(signals, state, &mut requests, connected),
+                SessionStep::Continue
+            ));
+            assert!(matches!(
+                apply_event(signals, state, &mut requests, no_console),
+                SessionStep::Reconnect
+            ));
+
+            let lines: Vec<_> = signals
+                .terminal_lines
+                .get_untracked()
+                .into_lines()
+                .into_iter()
+                .map(|entry| entry.line.text)
+                .collect();
+            assert_eq!(
+                lines,
+                [
+                    "topology: not-a-leader",
+                    "a separate notice",
+                    "topology: not-a-leader, retry on leader 'node-2'",
+                    "connected to leader 'node-2'",
+                    "topology: not-a-leader, retry on leader 'node-2'",
+                ]
+            );
+        });
+    }
+
+    #[test]
     fn a_redirect_moves_to_the_leaders_console_only_when_the_leader_advertises_one() {
         let unknown = LeaderRedirect { leader: None };
         assert_eq!(redirect_console(&unknown), None);
@@ -13087,19 +13240,27 @@ mod tests {
     }
 
     #[test]
-    fn branch_group_states_the_declared_branch_key_without_parsing_names() {
+    fn parametrizer_group_states_the_declared_branch_key_without_parsing_names() {
         let graph = GraphView::from_dataflow_graph(DataflowGraph {
             domain: "iot_demo".to_string(),
             statistics: DataflowStatistics::default(),
             nodes: vec![
-                ingestor("ingestor:mqtt", "mqtt", Some(site_branch())),
+                ingestor("ingestor:mqtt", "mqtt", Some(site_parametrization())),
                 relay(
                     "relay:telemetry_by_site",
                     "telemetry_by_site",
-                    Some(site_branch()),
+                    Some(site_parametrization()),
                 ),
-                junction("junction:route_site", "route_site", Some(site_branch())),
-                emitter("emitter:redis_site", "redis_site", Some(site_branch())),
+                junction(
+                    "junction:route_site",
+                    "route_site",
+                    Some(site_parametrization()),
+                ),
+                emitter(
+                    "emitter:redis_site",
+                    "redis_site",
+                    Some(site_parametrization()),
+                ),
             ],
             edges: vec![
                 edge("ingestor:mqtt", "relay:telemetry_by_site"),
@@ -13110,7 +13271,7 @@ mod tests {
 
         assert_eq!(graph.groups.len(), 1);
         let group = &graph.groups[0];
-        assert_eq!(group.branch, "by_site");
+        assert_eq!(group.parametrizer, "by_site");
         assert_eq!(group.key_schema, "site_key");
         assert_eq!(group.key_fields, vec!["site".to_string()]);
         assert_eq!(group.key_fields_data(), "site");
@@ -13119,9 +13280,9 @@ mod tests {
     }
 
     #[test]
-    fn branch_group_counts_unique_active_branches_from_group_items() {
+    fn parametrizer_group_counts_unique_active_branches_from_group_items() {
         let region = GroupRegion {
-            branch: "by_site".to_string(),
+            group: "by_site".to_string(),
             bands: vec![Rect {
                 x: 0,
                 y: 0,
@@ -13135,7 +13296,7 @@ mod tests {
                 DataflowNodeRole::Ingestor {
                     transport: "MQTT".to_string(),
                 },
-                Some(site_branch()),
+                Some(site_parametrization()),
                 &["site=iad-1", "site=lhr-1"],
             ),
             view_node(
@@ -13143,13 +13304,13 @@ mod tests {
                 DataflowNodeRole::Processor {
                     processor: DataflowProcessorKind::Junction,
                 },
-                Some(site_branch()),
+                Some(site_parametrization()),
                 &["site=iad-1", "site=sfo-1"],
             ),
         ];
         let relays = vec![view_relay(
             "relay:telemetry_by_site",
-            Some(site_branch()),
+            Some(site_parametrization()),
             &["site=ams-1"],
         )];
         let edges = edge_map([view_edge(
@@ -13158,19 +13319,19 @@ mod tests {
             &["site=cdg-1"],
         )]);
 
-        let group = GraphBranchGroup::new(&region, &nodes, &relays, &edges);
+        let group = GraphParametrizerGroup::new(&region, &nodes, &relays, &edges);
 
         // The members and the edge between them contribute iad-1, sfo-1, ams-1 and cdg-1. The
-        // ingestor constructs the branch, so it stands on the group's border and lhr-1, which
+        // ingestor applies the parametrization, so it stands on the group's border and lhr-1, which
         // only it reports, is not counted.
         assert_eq!(group.active_branches, 4);
         assert_eq!(group.subtitle(), "(site) · 4 br");
     }
 
     #[test]
-    fn branch_group_without_key_fields_reports_a_singleton_key() {
+    fn parametrizer_group_without_key_fields_reports_a_singleton_key() {
         let region = GroupRegion {
-            branch: "by_tenant".to_string(),
+            group: "by_tenant".to_string(),
             bands: vec![Rect {
                 x: 0,
                 y: 0,
@@ -13178,14 +13339,14 @@ mod tests {
                 height: 40,
             }],
         };
-        let branch = DataflowBranch {
-            name: "by_tenant".to_string(),
+        let parametrization = DataflowParametrization {
+            parametrizer: "by_tenant".to_string(),
             key_schema: "tenant_key".to_string(),
             key_fields: Vec::new(),
         };
-        let relays = vec![view_relay("relay:tenants", Some(branch), &[])];
+        let relays = vec![view_relay("relay:tenants", Some(parametrization), &[])];
 
-        let group = GraphBranchGroup::new(&region, &[], &relays, &BTreeMap::new());
+        let group = GraphParametrizerGroup::new(&region, &[], &relays, &BTreeMap::new());
 
         assert_eq!(group.key_fields_data(), "");
         assert_eq!(group.subtitle(), "(singleton key) · 0 br");
@@ -13282,29 +13443,29 @@ mod tests {
     }
 
     #[test]
-    fn branch_group_membership_excludes_the_nodes_that_bound_the_branch() {
+    fn parametrizer_group_membership_excludes_the_nodes_that_bound_its_branches() {
         let ingestor = view_node(
             "ingestor:mqtt",
             DataflowNodeRole::Ingestor {
                 transport: "MQTT".to_string(),
             },
-            Some(site_branch()),
+            Some(site_parametrization()),
             &[],
         );
-        assert_eq!(ingestor.group_branch(), None);
+        assert_eq!(ingestor.group_parametrizer(), None);
 
         let junction = view_node(
             "junction:route",
             DataflowNodeRole::Processor {
                 processor: DataflowProcessorKind::Junction,
             },
-            Some(site_branch()),
+            Some(site_parametrization()),
             &[],
         );
-        assert_eq!(junction.group_branch(), Some("by_site"));
+        assert_eq!(junction.group_parametrizer(), Some("by_site"));
 
-        let relay = view_relay("relay:telemetry", Some(site_branch()), &[]);
-        assert_eq!(relay.group_branch(), Some("by_site"));
+        let relay = view_relay("relay:telemetry", Some(site_parametrization()), &[]);
+        assert_eq!(relay.group_parametrizer(), Some("by_site"));
     }
 
     #[test]
@@ -13440,9 +13601,9 @@ mod tests {
     }
 
     #[test]
-    fn a_branch_group_outline_thickens_with_its_live_branches() {
+    fn a_parametrizer_group_outline_thickens_with_its_live_branches() {
         let region = GroupRegion {
-            branch: "by_site".to_string(),
+            group: "by_site".to_string(),
             bands: vec![Rect {
                 x: 0,
                 y: 0,
@@ -13450,18 +13611,18 @@ mod tests {
                 height: 40,
             }],
         };
-        let quiet = GraphBranchGroup::new(
+        let quiet = GraphParametrizerGroup::new(
             &region,
             &[],
-            &[view_relay("relay:a", Some(site_branch()), &[])],
+            &[view_relay("relay:a", Some(site_parametrization()), &[])],
             &BTreeMap::new(),
         );
-        let busy = GraphBranchGroup::new(
+        let busy = GraphParametrizerGroup::new(
             &region,
             &[],
             &[view_relay(
                 "relay:a",
-                Some(site_branch()),
+                Some(site_parametrization()),
                 &["site=iad-1", "site=lhr-1", "site=sfo-1"],
             )],
             &BTreeMap::new(),
@@ -13522,9 +13683,13 @@ mod tests {
                 ingestor(
                     "ingestor:http_notifications",
                     "http_notifications",
-                    Some(user_branch()),
+                    Some(user_parametrization()),
                 ),
-                relay("relay:notifications", "notifications", Some(user_branch())),
+                relay(
+                    "relay:notifications",
+                    "notifications",
+                    Some(user_parametrization()),
+                ),
             ],
             edges: vec![edge("ingestor:http_notifications", "relay:notifications")],
         });
@@ -13546,7 +13711,7 @@ mod tests {
                 ingestor(
                     "ingestor:http_notifications",
                     "http_notifications",
-                    Some(user_branch()),
+                    Some(user_parametrization()),
                 )
                 .with_statistics(DataflowStatistics {
                     messages_per_second: 10.0,
@@ -13561,24 +13726,28 @@ mod tests {
                         ..DataflowStatistics::default()
                     },
                 }]),
-                relay("relay:notifications", "notifications", Some(user_branch()))
-                    .with_statistics(DataflowStatistics {
+                relay(
+                    "relay:notifications",
+                    "notifications",
+                    Some(user_parametrization()),
+                )
+                .with_statistics(DataflowStatistics {
+                    messages_per_second: 10.0,
+                    messages_total: 20,
+                    relay_buffer_capacity: Some(3),
+                    relay_buffer_len_p50: Some(1.0),
+                    relay_buffer_len_p90: Some(2.0),
+                    relay_buffer_len_p99: Some(3.0),
+                    ..DataflowStatistics::default()
+                })
+                .with_branches(vec![DataflowBranchStatistics {
+                    branch: r#"{"user_id":42}"#.to_string(),
+                    statistics: DataflowStatistics {
                         messages_per_second: 10.0,
                         messages_total: 20,
-                        relay_buffer_capacity: Some(3),
-                        relay_buffer_len_p50: Some(1.0),
-                        relay_buffer_len_p90: Some(2.0),
-                        relay_buffer_len_p99: Some(3.0),
                         ..DataflowStatistics::default()
-                    })
-                    .with_branches(vec![DataflowBranchStatistics {
-                        branch: r#"{"user_id":42}"#.to_string(),
-                        statistics: DataflowStatistics {
-                            messages_per_second: 10.0,
-                            messages_total: 20,
-                            ..DataflowStatistics::default()
-                        },
-                    }]),
+                    },
+                }]),
             ],
             edges: vec![
                 edge("ingestor:http_notifications", "relay:notifications")
@@ -14533,23 +14702,27 @@ mod tests {
             .collect()
     }
 
-    fn site_branch() -> DataflowBranch {
-        DataflowBranch {
-            name: "by_site".to_string(),
+    fn site_parametrization() -> DataflowParametrization {
+        DataflowParametrization {
+            parametrizer: "by_site".to_string(),
             key_schema: "site_key".to_string(),
             key_fields: vec!["site".to_string()],
         }
     }
 
-    fn user_branch() -> DataflowBranch {
-        DataflowBranch {
-            name: "by_user".to_string(),
+    fn user_parametrization() -> DataflowParametrization {
+        DataflowParametrization {
+            parametrizer: "by_user".to_string(),
             key_schema: "user_key".to_string(),
             key_fields: vec!["user_id".to_string()],
         }
     }
 
-    fn ingestor(id: &str, label: &str, branch: Option<DataflowBranch>) -> DataflowNode {
+    fn ingestor(
+        id: &str,
+        label: &str,
+        parametrization: Option<DataflowParametrization>,
+    ) -> DataflowNode {
         DataflowNode::new(
             id,
             label,
@@ -14557,10 +14730,14 @@ mod tests {
                 transport: "MQTT".to_string(),
             },
         )
-        .with_branch(branch)
+        .with_parametrization(parametrization)
     }
 
-    fn emitter(id: &str, label: &str, branch: Option<DataflowBranch>) -> DataflowNode {
+    fn emitter(
+        id: &str,
+        label: &str,
+        parametrization: Option<DataflowParametrization>,
+    ) -> DataflowNode {
         DataflowNode::new(
             id,
             label,
@@ -14572,10 +14749,14 @@ mod tests {
                 .to_owned(),
             },
         )
-        .with_branch(branch)
+        .with_parametrization(parametrization)
     }
 
-    fn junction(id: &str, label: &str, branch: Option<DataflowBranch>) -> DataflowNode {
+    fn junction(
+        id: &str,
+        label: &str,
+        parametrization: Option<DataflowParametrization>,
+    ) -> DataflowNode {
         DataflowNode::new(
             id,
             label,
@@ -14583,11 +14764,15 @@ mod tests {
                 processor: DataflowProcessorKind::Junction,
             },
         )
-        .with_branch(branch)
+        .with_parametrization(parametrization)
     }
 
-    fn relay(id: &str, label: &str, branch: Option<DataflowBranch>) -> DataflowNode {
-        DataflowNode::new(id, label, DataflowNodeRole::Relay).with_branch(branch)
+    fn relay(
+        id: &str,
+        label: &str,
+        parametrization: Option<DataflowParametrization>,
+    ) -> DataflowNode {
+        DataflowNode::new(id, label, DataflowNodeRole::Relay).with_parametrization(parametrization)
     }
 
     fn edge(source: &str, target: &str) -> DataflowEdge {
@@ -14619,7 +14804,7 @@ mod tests {
     fn view_node(
         id: &str,
         role: DataflowNodeRole,
-        branch: Option<DataflowBranch>,
+        parametrization: Option<DataflowParametrization>,
         branches: &[&str],
     ) -> GraphViewNode {
         GraphViewNode {
@@ -14631,19 +14816,23 @@ mod tests {
             status_detail: None,
             reconnect_wait_millis: None,
             rect: Rect::default(),
-            branch,
+            parametrization,
             branches: branch_statistics(branches),
         }
     }
 
-    fn view_relay(id: &str, branch: Option<DataflowBranch>, branches: &[&str]) -> GraphViewRelay {
+    fn view_relay(
+        id: &str,
+        parametrization: Option<DataflowParametrization>,
+        branches: &[&str],
+    ) -> GraphViewRelay {
         GraphViewRelay {
             id: id.to_string(),
             label: id.rsplit(':').next().unwrap_or(id).to_string(),
             rect: Rect::default(),
             schema: None,
             schema_fields: Vec::new(),
-            branch,
+            parametrization,
             statistics: GraphStatistics::default(),
             branches: branch_statistics(branches),
         }

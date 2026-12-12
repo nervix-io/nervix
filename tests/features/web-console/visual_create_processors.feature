@@ -90,7 +90,7 @@ Feature: Web console visual junction and reingestor creation
       CREATE SCHEMA visual_order_event (message STRING);
       CREATE SCHEMA visual_other_event (message STRING, extra STRING);
       CREATE SCHEMA visual_tenant_key (tenant STRING);
-      CREATE PARAMETRIZER visual_tenant SCHEMA visual_tenant_key TTL 5m;
+      CREATE PARAMETRIZER visual_tenant SCHEMA visual_tenant_key TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY visual_order_input SCHEMA visual_order_event UNPARAMETRIZED;
       CREATE RELAY visual_order_output SCHEMA visual_order_event UNPARAMETRIZED;
       CREATE RELAY visual_wrong_schema SCHEMA visual_other_event UNPARAMETRIZED;
@@ -181,8 +181,7 @@ Feature: Web console visual junction and reingestor creation
       CREATE HTTP ENDPOINT visual_route_endpoint ON visual_route_host PATH '/route';
       CREATE HTTP ENDPOINT INGESTOR visual_route_ingestor FROM visual_route_endpoint MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING visual_route_codec
-        TO visual_route_input INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        TO visual_route_input INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       """
     And the web console is opened on the leader node
     Then selector ".domain-menu [data-domain='{{domain}}'].active" exists
@@ -234,8 +233,8 @@ Feature: Web console visual junction and reingestor creation
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA visual_partition_event (tenant STRING, message STRING);
       CREATE SCHEMA visual_partition_key (tenant STRING);
-      CREATE PARAMETRIZER visual_incoming_tenant SCHEMA visual_partition_key TTL 5m;
-      CREATE PARAMETRIZER visual_by_tenant SCHEMA visual_partition_key TTL 5m;
+      CREATE PARAMETRIZER visual_incoming_tenant SCHEMA visual_partition_key TTL 5m MAX BRANCHES 1024 EVICT LRU;
+      CREATE PARAMETRIZER visual_by_tenant SCHEMA visual_partition_key TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE WIRE JSON SCHEMA visual_partition_wire MODE STRICT (tenant string, message string);
       CREATE WIRE JSON CODEC visual_partition_codec FROM WIRE SCHEMA visual_partition_wire TO SCHEMA visual_partition_event;
       CREATE RELAY visual_partition_input SCHEMA visual_partition_event PARAMETRIZED BY visual_incoming_tenant;
@@ -246,8 +245,7 @@ Feature: Web console visual junction and reingestor creation
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING visual_partition_codec
         TO visual_partition_input INHERIT ALL
         PARAMETRIZED BY visual_incoming_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       """
     And the web console is opened on the leader node
     Then selector ".domain-menu [data-domain='{{domain}}'].active" exists
@@ -264,7 +262,7 @@ Feature: Web console visual junction and reingestor creation
     And selector ".create-processor-branch-fields .create-choice-search" is filled with "tenant"
     Then selector ".create-processor-branch-fields [data-value='tenant']" exists
     When selector ".create-processor-branch-fields [data-value='tenant']" is clicked
-    And selector ".create-processor-branch-assignment-expression" is filled with "LOWER(input.tenant)"
+    And selector ".create-processor-key-assignment-expression" is filled with "LOWER(input.tenant)"
     And selector ".create-processor-route-relay .create-choice-search" is filled with "visual_partition_output"
     Then selector ".create-processor-route-relay [data-value='visual_partition_output']" exists
     When selector ".create-processor-route-relay [data-value='visual_partition_output']" is clicked
@@ -321,8 +319,7 @@ Feature: Web console visual junction and reingestor creation
       CREATE HTTP ENDPOINT visual_sensitive_endpoint ON visual_sensitive_host PATH '/sensitive';
       CREATE HTTP ENDPOINT INGESTOR visual_sensitive_ingestor FROM visual_sensitive_endpoint MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING visual_sensitive_codec
-        TO visual_sensitive_in INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        TO visual_sensitive_in INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       """
     And the web console is opened on the leader node
     Then selector ".domain-menu [data-domain='{{domain}}'].active" exists

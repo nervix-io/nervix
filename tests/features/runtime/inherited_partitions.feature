@@ -1,6 +1,6 @@
 @inherited_partitions
-Feature: Branches inherit their external producers' partitions
-  An inherited branch keeps the external partition as its routing provenance. Readers that follow
+Feature: Parametrizers inherit their external producers' partitions
+  A parametrizer with inherited partitions keeps the external partition as its routing provenance. Readers that follow
   partitions are placed with the corresponding relay partition, including after topology changes.
 
   Scenario Outline: An inherited partition declaration keeps its canonical form across restart
@@ -12,7 +12,7 @@ Feature: Branches inherit their external producers' partitions
     When these Plexus commands are executed on the leader node
       """
       CREATE SCHEMA tenant_key ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m PARTITIONS <partitioning>;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m PARTITIONS <partitioning> MAX BRANCHES 1024 EVICT LRU;
       """
     And these Plexus commands are executed on node "<reader>"
       """
@@ -20,7 +20,7 @@ Feature: Branches inherit their external producers' partitions
       """
     Then the last command output contains
       """
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m PARTITIONS <partitioning>;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m PARTITIONS <partitioning> MAX BRANCHES 1024 EVICT LRU;
       """
     When the cluster is restarted
     And these Plexus commands are executed on node "<reader>"
@@ -29,7 +29,7 @@ Feature: Branches inherit their external producers' partitions
       """
     Then the last command output contains
       """
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m PARTITIONS <partitioning>;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m PARTITIONS <partitioning> MAX BRANCHES 1024 EVICT LRU;
       """
 
     Examples:
@@ -58,7 +58,7 @@ Feature: Branches inherit their external producers' partitions
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( tenant string, seq integer );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE SCHEMA tenant_key ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m PARTITIONS <partitioning>;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m PARTITIONS <partitioning> MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY events SCHEMA event PARAMETRIZED BY by_tenant;
       CREATE KAFKA CLIENT broker
         CONFIG { 'bootstrap.servers' = '{{kafka_addr}}' };
@@ -68,12 +68,12 @@ Feature: Branches inherit their external producers' partitions
         MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 5s
         ON QUIESCE SUSPEND DECODE USING event_codec
         TO events INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE KAFKA TOPIC EMITTER inherited_writer FROM events INSTANCES PER PARTITION
         TO broker TOPIC 'inherited_output_{{test_id}}'
         MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 5s
         ENCODE USING event_codec PARTITION FROM BRANCH INHERIT ALL
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     Then within "60s" every instance of ingestor "inherited_reader" reports running and ready on its scheduled owner
@@ -136,7 +136,7 @@ Feature: Branches inherit their external producers' partitions
       | 1            | 16 INHERITED | 16        | 1      | 7               | 12, 13, 14, 15 |
       | 3            | 16 INHERITED | 16        | 3      | 7               | 12, 13, 14, 15 |
 
-  Scenario Outline: An HTTP producer cannot construct an inherited branch
+  Scenario Outline: An HTTP producer cannot parametrize rows by an inherited parametrizer
     Given a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus commands
       """
@@ -145,7 +145,7 @@ Feature: Branches inherit their external producers' partitions
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( tenant string, seq integer );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE SCHEMA tenant_key ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m PARTITIONS INHERITED;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m PARTITIONS INHERITED MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY events SCHEMA event PARAMETRIZED BY by_tenant;
       CREATE VHOST edge inherited-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/events';
@@ -156,7 +156,7 @@ Feature: Branches inherit their external producers' partitions
         FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO events INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       """
     Then the last command error contains
       """
@@ -191,7 +191,7 @@ Feature: Branches inherit their external producers' partitions
       CREATE WIRE JSON SCHEMA positioned_wire MODE STRICT ( tenant string, seq integer, native_partition integer OPTIONAL );
       CREATE WIRE JSON CODEC positioned_codec FROM WIRE SCHEMA positioned_wire TO SCHEMA positioned_event;
       CREATE SCHEMA tenant_key ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m PARTITIONS INHERITED;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m PARTITIONS INHERITED MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY events SCHEMA positioned_event PARAMETRIZED BY by_tenant;
       CREATE PULSAR CLIENT broker CONFIG { 'addr' = '{{pulsar_addr}}' };
       CREATE KAFKA CLIENT downstream CONFIG { 'bootstrap.servers' = '{{kafka_addr}}' };
@@ -202,12 +202,12 @@ Feature: Branches inherit their external producers' partitions
         MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 5s
         ON QUIESCE SUSPEND DECODE USING event_codec
         TO events INHERIT ALL SET native_partition = metadata.partition PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE KAFKA TOPIC EMITTER inherited_writer FROM events INSTANCES PER PARTITION
         TO downstream TOPIC 'inherited_pulsar_output_{{test_id}}'
         MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 5s
         ENCODE USING positioned_codec PARTITION FROM BRANCH INHERIT ALL
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     Then within "60s" every instance of ingestor "inherited_reader" reports running and ready on its scheduled owner
@@ -262,7 +262,7 @@ Feature: Branches inherit their external producers' partitions
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( tenant string, seq integer );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE SCHEMA tenant_key ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m PARTITIONS <partitioning>;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m PARTITIONS <partitioning> MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY events SCHEMA event PARAMETRIZED BY by_tenant;
       CREATE RELAY unique_events SCHEMA event PARAMETRIZED BY by_tenant;
       CREATE KAFKA CLIENT broker CONFIG { 'bootstrap.servers' = '{{kafka_addr}}' };
@@ -272,7 +272,7 @@ Feature: Branches inherit their external producers' partitions
         MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 5s
         ON QUIESCE SUSPEND DECODE USING event_codec
         TO events INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE DEDUPLICATOR distinct_events FROM events
         DEDUPLICATE ON input.seq MAX TIME 10m PARAMETRIZED BY by_tenant
         TO unique_events INHERIT ALL FLUSH IMMEDIATE;
@@ -280,7 +280,7 @@ Feature: Branches inherit their external producers' partitions
         TO broker TOPIC 'growing_output_{{test_id}}'
         MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 5s
         ENCODE USING event_codec PARTITION FROM BRANCH INHERIT ALL
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     Then within "60s" every instance of ingestor "inherited_reader" reports running and ready on its scheduled owner
@@ -382,7 +382,7 @@ Feature: Branches inherit their external producers' partitions
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( tenant string, seq integer );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE SCHEMA tenant_key ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m PARTITIONS INHERITED;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m PARTITIONS INHERITED MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY events SCHEMA event PARAMETRIZED BY by_tenant;
       CREATE RELAY unique_events SCHEMA event PARAMETRIZED BY by_tenant;
       CREATE KAFKA CLIENT broker CONFIG { 'bootstrap.servers' = '{{kafka_addr}}' };
@@ -392,7 +392,7 @@ Feature: Branches inherit their external producers' partitions
         MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 5s
         ON QUIESCE SUSPEND DECODE USING event_codec
         TO events INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE DEDUPLICATOR distinct_events FROM events
         DEDUPLICATE ON input.seq MAX TIME 10m PARAMETRIZED BY by_tenant
         TO unique_events INHERIT ALL FLUSH IMMEDIATE;
@@ -400,7 +400,7 @@ Feature: Branches inherit their external producers' partitions
         TO broker TOPIC 'growing_output_{{test_id}}'
         MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 5s
         ENCODE USING event_codec PARTITION FROM BRANCH INHERIT ALL
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     Then within "60s" every instance of ingestor "inherited_reader" reports running and ready on its scheduled owner
@@ -465,7 +465,7 @@ Feature: Branches inherit their external producers' partitions
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( tenant string, seq integer );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE SCHEMA tenant_key ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m PARTITIONS INHERITED;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m PARTITIONS INHERITED MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY events SCHEMA event PARAMETRIZED BY by_tenant;
       CREATE KAFKA CLIENT broker CONFIG { 'bootstrap.servers' = '{{kafka_addr}}' };
       CREATE KAFKA TOPIC INGESTOR inherited_reader
@@ -474,12 +474,12 @@ Feature: Branches inherit their external producers' partitions
         MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 5s
         ON QUIESCE SUSPEND DECODE USING event_codec
         TO events INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE KAFKA TOPIC EMITTER inherited_writer FROM events INSTANCES PER PARTITION
         TO broker TOPIC 'growing_output_{{test_id}}'
         MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 5s
         ENCODE USING event_codec PARTITION FROM BRANCH INHERIT ALL
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     Then within "60s" every instance of ingestor "inherited_reader" reports running and ready on its scheduled owner
@@ -567,7 +567,7 @@ Feature: Branches inherit their external producers' partitions
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( tenant string, seq integer );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE SCHEMA tenant_key ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m PARTITIONS 4 INHERITED;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m PARTITIONS 4 INHERITED MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY events SCHEMA event PARAMETRIZED BY by_tenant;
       CREATE KAFKA CLIENT broker CONFIG { 'bootstrap.servers' = '{{kafka_addr}}' };
       CREATE KAFKA TOPIC INGESTOR inherited_reader
@@ -576,12 +576,12 @@ Feature: Branches inherit their external producers' partitions
         MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 5s
         ON QUIESCE SUSPEND DECODE USING event_codec
         TO events INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE KAFKA TOPIC EMITTER inherited_writer FROM events INSTANCES PER PARTITION
         TO broker TOPIC 'regroup_output_{{test_id}}'
         MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 5s
         ENCODE USING event_codec PARTITION FROM BRANCH INHERIT ALL
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     Then within "60s" every instance of ingestor "inherited_reader" reports running and ready on its scheduled owner

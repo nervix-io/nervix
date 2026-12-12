@@ -15,7 +15,7 @@ use super::*;
 pub(super) fn mode<'src>()
 -> impl Parser<'src, &'src [Token], RedisPubSubPublishingMode, extra::Err<ParseError<'src>>> + Clone
 {
-    unconfirmed_mode!(RedisPubSubPublishingMode)
+    unconfirmed_mode!(RedisPubSubPublishingMode, RedisPubSubEmitter)
 }
 
 pub(super) fn pubsub_body<'src>(
@@ -70,7 +70,7 @@ mod tests {
         let statement = format!(
             "CREATE REDIS PUBSUB EMITTER publishing FROM events TO redis_main CHANNEL '{channel}' \
              MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING event_codec INHERIT ALL \
-             FLUSH IMMEDIATE ON GENERAL ERROR LOG;"
+             FLUSH IMMEDIATE;"
         );
         let Some(Model::Emitter(emitter)) = created_model(&statement) else {
             panic!("a literal channel is accepted by the composed grammar: {statement}");
@@ -100,7 +100,7 @@ mod tests {
             let statement = format!(
                 "CREATE REDIS PUBSUB EMITTER publishing FROM events TO redis_main CHANNEL \
                  '{channel}' MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING \
-                 event_codec INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;"
+                 event_codec INHERIT ALL FLUSH IMMEDIATE;"
             );
             assert!(refused(&statement), "channel is outside its declared bound");
         }

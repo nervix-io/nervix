@@ -1,12 +1,12 @@
 Feature: State snapshots written while a node stops
-  A window or deduplicator branch writes what it published last as its task stops, and goes on
-  writing it after that task was ended at its stop grace. A node keeps its databases until every such
-  write has finished, so a restart finds both the databases released and the state written.
+  A window or deduplicator branch writes what it published last as its task stops, and its task
+  waits for that write however long it takes. A node keeps its databases until every such write has
+  finished, so a restart finds both the databases released and the state written.
 
   The window is unparametrized, so its one branch task is the task the stop reaches: it publishes its
   rows as it stops, and only the write of that publication is left waiting.
 
-  Scenario Outline: A window snapshot that outlasts its processor's stop grace is written before a node of a <cluster_size> node cluster releases its database
+  Scenario Outline: A slow window snapshot is written before a node of a <cluster_size> node cluster releases its database
     Given runtime replication is configured with replica count 0 and snapshot interval "10m"
     And the production sticky scheduler is configured
     And a <cluster_size> node nervix cluster is started
@@ -28,7 +28,7 @@ Feature: State snapshots written while a node stops
         FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING reading_codec
         TO readings INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE WINDOW PROCESSOR sliding_readings FROM readings
         WIDTH 2 MESSAGES STEP 1 MESSAGES UNPARAMETRIZED
         TO reading_summaries SET samples = COUNT(input.value), total = SUM(input.value);
@@ -47,7 +47,7 @@ Feature: State snapshots written while a node stops
       """
       "samples":2,"total":30
       """
-    When bulk execution on every node is occupied for "15s"
+    When bulk memory on every node keeps only "1" bytes free for "15s"
     And the cluster is restarted
     Then node "node-1" eventually observes a stable leader
     When these Plexus commands are executed on the leader node

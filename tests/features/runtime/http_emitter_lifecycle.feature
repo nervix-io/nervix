@@ -1,5 +1,5 @@
 Feature: HTTP REQUEST emitter lifecycle
-  A configuration change drains requests with the client and request fields that admitted them.
+  A configuration change drains requests with the client and request head that admitted them.
   A stopped emitter retains no prepared HTTP request; an attached ingestor decides redelivery.
 
   @http_emitter_lifecycle
@@ -28,7 +28,7 @@ Feature: HTTP REQUEST emitter lifecycle
       CREATE HTTP ENDPOINT ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR ingestor FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
-        TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT first_api CONFIG {
         'endpoint' = '{{http_receiver.first}}', 'timeout_ms' = 60000
       };
@@ -37,9 +37,9 @@ Feature: HTTP REQUEST emitter lifecycle
       };
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         ATTACHED
-        TO first_api METHOD 'POST' PATH concat('/first/', input.event_id)
+        TO first_api METHOD 'POST' PATH '/first'
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 100ms WITHOUT BODY
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     And http payload is posted to host "http-lifecycle-{{test_id}}.example.com" path "/events"
@@ -50,7 +50,7 @@ Feature: HTTP REQUEST emitter lifecycle
     When these Plexus commands begin executing in the background
       """
       ALTER HTTP REQUEST EMITTER published SET TO second_api
-        METHOD 'PUT' PATH concat('/second/', input.event_id)
+        METHOD 'PUT' PATH '/second'
         MODE ACK RETRY POLICY BACKOFF 100ms MAX 100ms WITHOUT BODY;
       """
     And HTTP receiver "first" releases its held responses with "respond 204"
@@ -66,11 +66,11 @@ Feature: HTTP REQUEST emitter lifecycle
     Then HTTP receiver "second" eventually receives at least 1 requests
     And HTTP receiver "first" request 1 is
       """
-      POST /first/1
+      POST /first
       """
     And HTTP receiver "second" request 1 is
       """
-      PUT /second/2
+      PUT /second
       """
     And HTTP receiver "first" has captured exactly 1 requests
     And HTTP receiver "second" has captured exactly 1 requests
@@ -106,7 +106,7 @@ Feature: HTTP REQUEST emitter lifecycle
       CREATE HTTP ENDPOINT ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR ingestor FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
-        TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT first_api CONFIG {
         'endpoint' = '{{http_receiver.first}}', 'timeout_ms' = 60000
       };
@@ -115,9 +115,9 @@ Feature: HTTP REQUEST emitter lifecycle
       };
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         ATTACHED
-        TO first_api METHOD 'POST' PATH concat('/first/', input.event_id)
+        TO first_api METHOD 'POST' PATH '/first'
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 100ms WITHOUT BODY
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     And http payload is posted to host "http-drain-{{test_id}}.example.com" path "/events"
@@ -129,7 +129,7 @@ Feature: HTTP REQUEST emitter lifecycle
     When these Plexus commands fail with "timed out draining domain"
       """
       ALTER HTTP REQUEST EMITTER published SET TO second_api
-        METHOD 'PUT' PATH concat('/second/', input.event_id)
+        METHOD 'PUT' PATH '/second'
         MODE ACK RETRY POLICY BACKOFF 100ms MAX 100ms WITHOUT BODY;
       """
     And these Plexus commands are executed on the leader node
@@ -138,7 +138,7 @@ Feature: HTTP REQUEST emitter lifecycle
       """
     Then the last command output contains
       """
-      TO first_api METHOD 'POST' PATH concat('/first/', input.event_id)
+      TO first_api METHOD 'POST' PATH '/first'
       """
     When HTTP receiver "first" releases its held responses with "respond 204"
     And http payload is posted to host "http-drain-{{test_id}}.example.com" path "/events"
@@ -148,7 +148,7 @@ Feature: HTTP REQUEST emitter lifecycle
     Then HTTP receiver "first" eventually receives at least 2 requests
     And HTTP receiver "first" request 2 is
       """
-      POST /first/2
+      POST /first
       """
     And HTTP receiver "second" has captured exactly 0 requests
 
@@ -186,28 +186,27 @@ Feature: HTTP REQUEST emitter lifecycle
       CREATE HTTP ENDPOINT ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR ingestor FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
-        TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT api_client CONFIG {
         'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 5000
       };
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         ATTACHED
-        TO api_client METHOD 'POST' PATH '/coded'
+        TO api_client METHOD 'POST' PATH '/coded' HEADERS { 'x-mode' = 'coded' }
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 100ms ENCODE USING required_codec
-        INHERIT id INVOKE write_header('X-Mode', 'coded')
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        INHERIT id
+        FLUSH IMMEDIATE;
       CREATE HTTP REQUEST EMITTER set_body FROM spare
         TO api_client METHOD 'POST' PATH '/set'
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 100ms ENCODE USING required_codec
         SET id = input.id
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE HTTP REQUEST EMITTER scoped FROM spare
         TO api_client METHOD 'POST' PATH '/scoped'
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 100ms ENCODE USING optional_codec
         FLUSH IMMEDIATE
         ON ANY ERROR SEND TO rejected_requests
-          SET attempted_id = partial_output.id
-        ON GENERAL ERROR LOG;
+          SET attempted_id = partial_output.id;
       START;
       """
     And http payload is posted to host "http-body-{{test_id}}.example.com" path "/events"
@@ -257,7 +256,7 @@ Feature: HTTP REQUEST emitter lifecycle
       | set_body | ENCODE USING required_codec |
       | scoped   | ENCODE USING optional_codec |
     # A transactional replacement is validated whole before anything activates: a commit whose
-    # replacement cannot support its request fields or its construction fails, and the active
+    # replacement cannot support its request head or its construction fails, and the active
     # emitter keeps delivering as it was.
     Given client "owner" is connected to the leader node
     When client "owner" executes these Plexus commands
@@ -269,7 +268,7 @@ Feature: HTTP REQUEST emitter lifecycle
         TO api_client METHOD 'GET' PATH '/refused'
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 100ms ENCODE USING required_codec
         INHERIT id
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       """
     Then client "owner" transaction id is saved as placeholder "refused_request_transaction"
     When client "owner" attempts to commit its transaction
@@ -286,7 +285,7 @@ Feature: HTTP REQUEST emitter lifecycle
         ATTACHED
         TO api_client METHOD 'DELETE' PATH '/refused'
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 100ms ENCODE USING required_codec
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       """
     Then client "owner" transaction id is saved as placeholder "refused_construction_transaction"
     When client "owner" attempts to commit its transaction
@@ -313,10 +312,9 @@ Feature: HTTP REQUEST emitter lifecycle
       DROP EMITTER published;
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         ATTACHED
-        TO api_client METHOD 'DELETE' PATH '/empty'
+        TO api_client METHOD 'DELETE' PATH '/empty' HEADERS { 'x-mode' = 'replacement' }
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 100ms ENCODE USING optional_codec
-        INVOKE write_header('X-Mode', 'replacement')
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       """
     Then client "owner" transaction id is saved as placeholder "transaction_id"
     When client "owner" executes these Plexus commands
@@ -328,10 +326,12 @@ Feature: HTTP REQUEST emitter lifecycle
       quiesce level: ENTITY_PAUSE
       """
     And transaction "{{transaction_id}}" report step 1 eventually records planned quiesce "ENTITY_PAUSE", actual quiesce "ENTITY_PAUSE", execution "APPLIED", and outcomes "REQUESTED,CONFIRMED,RELEASED"
+    # SET TO replaces the whole destination, so the request head it writes is the one sent from
+    # now on.
     When these Plexus commands are executed on the leader node
       """
       ALTER HTTP REQUEST EMITTER published SET TO api_client
-        METHOD 'DELETE' PATH '/empty'
+        METHOD 'DELETE' PATH '/empty' HEADERS { 'x-mode' = 'replacement' }
         MODE ACK RETRY POLICY BACKOFF 100ms MAX 100ms WITHOUT BODY;
       """
     Then the last command output contains
@@ -376,7 +376,7 @@ Feature: HTTP REQUEST emitter lifecycle
       CREATE HTTP ENDPOINT ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR ingestor FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
-        TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT first_api CONFIG {
         'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 5000
       };
@@ -386,7 +386,7 @@ Feature: HTTP REQUEST emitter lifecycle
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         TO first_api METHOD 'POST' PATH '/first'
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 100ms WITHOUT BODY
-        FLUSH EACH 1h MAX BATCH SIZE 1MiB ON GENERAL ERROR LOG;
+        FLUSH EACH 1h MAX BATCH SIZE 1MiB;
       START;
       """
     When these Plexus commands are executed on the leader node
@@ -466,6 +466,8 @@ Feature: HTTP REQUEST emitter lifecycle
     And graceful shutdown drain is enabled
     And the production sticky scheduler is configured
     And runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    # node-1 runs the emitter. Its first retry waits the policy's BACKOFF and each later one its MAX.
+    And node-1 starts with connector-retry-multiplier = 3600
     And a <cluster_size> node nervix cluster is started
     And Kafka topic "http_recovery_{{test_id}}" exists with 1 partitions
     And the leader node is configured with these Plexus commands
@@ -487,15 +489,15 @@ Feature: HTTP REQUEST emitter lifecycle
           OFFSET BY CONSUMER GROUP 'http_recovery_group_{{test_id}}' START AT EARLIEST
           MODE ACK SEQUENTIAL ACK TIMEOUT 5m RETRY POLICY BACKOFF 100ms MAX 1s
         ON QUIESCE SUSPEND DECODE USING event_codec
-        TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT api_client CONFIG {
         'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 3000
       };
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         ATTACHED
-        TO api_client METHOD 'POST' PATH concat('/events/', input.id)
-          MODE ACK RETRY POLICY BACKOFF 1s MAX 1s WITHOUT BODY
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO api_client METHOD 'POST' PATH '/events'
+          MODE ACK RETRY POLICY BACKOFF 1s MAX 1h WITHOUT BODY
+        FLUSH IMMEDIATE;
       START;
       """
     Then Kafka consumer group "http_recovery_group_{{test_id}}" eventually has 1 consumers
@@ -508,8 +510,9 @@ Feature: HTTP REQUEST emitter lifecycle
     When node "node-1" is gracefully stopped
     Then the last cluster operation completes within "20s"
     # The save waits for the held request only until the client's timeout ends it and closes its
-    # connection; the request's retry is held work, which the save cuts and reports. The retry is
-    # due a second after the timeout, long after the save has cut it, so it is never sent.
+    # connection; the request's retry is held work, which the save cuts and reports. It is the
+    # emitter's second retry, due an hour after the timeout, so however slowly the host saves, it
+    # cannot come due before the stop completes and is never sent.
     And HTTP receiver "api" eventually sees the client abandon at least 1 unfinished response
     And within "2s" Kafka consumer group "http_recovery_group_{{test_id}}" next offset for topic "http_recovery_{{test_id}}" partition 0 is "below 1"
     When node "node-1" is started
@@ -546,15 +549,15 @@ Feature: HTTP REQUEST emitter lifecycle
       CREATE HTTP ENDPOINT ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR ingestor FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
-        TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT api_client CONFIG {
         'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 5000
       };
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         ATTACHED
-        TO api_client METHOD 'POST' PATH concat('/events/', input.id)
+        TO api_client METHOD 'POST' PATH '/events'
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 100ms WITHOUT BODY
-        FLUSH EACH 1h MAX BATCH SIZE 1MiB ON GENERAL ERROR LOG;
+        FLUSH EACH 1h MAX BATCH SIZE 1MiB;
       START;
       """
     And http payload is posted to host "http-shutdown-{{test_id}}.example.com" path "/events"
@@ -565,7 +568,7 @@ Feature: HTTP REQUEST emitter lifecycle
     Then HTTP receiver "api" eventually receives at least 1 requests
     And HTTP receiver "api" request 1 is
       """
-      POST /events/1
+      POST /events
       """
     When node "node-1" is stopped while timing shutdown
     Then the last cluster operation completes within "20s"
@@ -604,7 +607,7 @@ Feature: HTTP REQUEST emitter lifecycle
           OFFSET BY CONSUMER GROUP 'http_stop_group_{{test_id}}' START AT EARLIEST
           MODE ACK SEQUENTIAL ACK TIMEOUT 5m RETRY POLICY BACKOFF 100ms MAX 1s
         ON QUIESCE SUSPEND DECODE USING event_codec
-        TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT first_api CONFIG {
         'endpoint' = '{{http_receiver.first}}', 'timeout_ms' = 60000
       };
@@ -613,9 +616,9 @@ Feature: HTTP REQUEST emitter lifecycle
       };
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         ATTACHED
-        TO first_api METHOD 'POST' PATH concat('/first/', input.id)
+        TO first_api METHOD 'POST' PATH '/first'
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 100ms WITHOUT BODY
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     Then Kafka consumer group "http_stop_group_{{test_id}}" eventually has 1 consumers
@@ -629,7 +632,7 @@ Feature: HTTP REQUEST emitter lifecycle
     When these Plexus commands fail with "timed out draining domain"
       """
       ALTER HTTP REQUEST EMITTER published SET TO second_api
-        METHOD 'PUT' PATH concat('/second/', input.id)
+        METHOD 'PUT' PATH '/second'
         MODE ACK RETRY POLICY BACKOFF 100ms MAX 100ms WITHOUT BODY;
       """
     # A graceful stop would wait for the request on the wire, so the stop is enforced: the request
@@ -653,14 +656,14 @@ Feature: HTTP REQUEST emitter lifecycle
     When these Plexus commands are executed on the leader node
       """
       ALTER HTTP REQUEST EMITTER published SET TO second_api
-        METHOD 'PUT' PATH concat('/second/', input.id)
+        METHOD 'PUT' PATH '/second'
         MODE ACK RETRY POLICY BACKOFF 100ms MAX 100ms WITHOUT BODY;
       START;
       """
     Then HTTP receiver "second" eventually receives at least 1 request
     And HTTP receiver "second" request 1 is
       """
-      PUT /second/1
+      PUT /second
       """
     And within "30s" Kafka consumer group "http_stop_group_{{test_id}}" next offset for topic "http_stop_{{test_id}}" partition 0 is "at least 1"
     And HTTP receiver "first" has captured exactly 1 request

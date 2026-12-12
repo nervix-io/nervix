@@ -164,10 +164,24 @@ pub(crate) enum EndpointRequestOutcome {
     Interrupted,
 }
 
-/// What refused the input of a request before any of it entered the graph.
+impl EndpointRequestOutcome {
+    /// The answer to a request whose dispatched messages had this outcome, when `refused` refused
+    /// the rest of its input: a request whose messages were acknowledged answers with the refusal,
+    /// and every other outcome stands.
+    pub(super) fn refused_after(self, refused: Option<EndpointInputRefusal>) -> Self {
+        match (self, refused) {
+            (Self::Completed, Some(refusal)) => Self::Refused(refusal),
+            (outcome, _) => outcome,
+        }
+    }
+}
+
+/// What refused the input of a request: all of it, or the rest of it once the messages before a
+/// codec's failure entered the graph.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum EndpointInputRefusal {
-    /// The ingestor's codec refused the payload, which the ingestor consumed as a decode rejection.
+    /// The ingestor's codec refused the payload, at its start or after the messages before the
+    /// failure, which the ingestor consumed as a decode rejection.
     Codec,
     /// A route of the ingestor refused the input its codec decoded.
     Route,
@@ -180,8 +194,7 @@ pub(crate) enum EndpointAdmissionRefusal {
     Suspended,
     /// Every slot of the ingestor's response window is taken.
     WindowFull,
-    /// The node could not unfold the payload at all: it is stopping, or the unfolding needs a
-    /// charge larger than its whole memory class.
+    /// The node could not unfold the payload at all: it is stopping.
     UnfoldingRefused,
     /// The endpoint's pause buffer has no space for this request.
     PauseBufferFull,

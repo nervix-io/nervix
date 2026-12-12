@@ -22,7 +22,7 @@ Feature: Relay metrics
         TO SCHEMA notification
         ENCODE occurred_at AS RFC3339;
         CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
-        CREATE IF NOT EXISTS PARAMETRIZER by_relay_metrics_source SCHEMA user_id_branch TTL 5m;
+        CREATE IF NOT EXISTS PARAMETRIZER by_relay_metrics_source SCHEMA user_id_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
         CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_relay_metrics_source;
         CREATE VHOST edge http-{{test_id}}.example.com;
         CREATE HTTP ENDPOINT relay_metrics_ingress ON edge PATH '/relay-metrics';
@@ -34,8 +34,7 @@ Feature: Relay metrics
         INHERIT ALL
         PARAMETRIZED BY by_relay_metrics_source
         SET user_id = message.user_id
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE SUBSCRIPTION notifications_subscription TO notifications;
         START;
       """
@@ -152,7 +151,7 @@ Feature: Relay metrics
 
       CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
 
-      CREATE IF NOT EXISTS PARAMETRIZER by_relay_buffer_source SCHEMA user_id_branch TTL 5m;
+      CREATE IF NOT EXISTS PARAMETRIZER by_relay_buffer_source SCHEMA user_id_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_relay_buffer_source CAPACITY 3;
       CREATE RELAY forwarded_notifications SCHEMA notification PARAMETRIZED BY by_relay_buffer_source;
 
@@ -164,8 +163,7 @@ Feature: Relay metrics
         INHERIT ALL
         PARAMETRIZED BY by_relay_buffer_source
         SET user_id = message.user_id
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
 
       CREATE DEDUPLICATOR relay_buffer_forwarder FROM notifications
         DEDUPLICATE ON input.user_id
@@ -222,7 +220,7 @@ Feature: Relay metrics
         TO SCHEMA notification
         ENCODE occurred_at AS RFC3339;
         CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
-        CREATE IF NOT EXISTS PARAMETRIZER by_relay_metrics_drain_source SCHEMA user_id_branch TTL 5m;
+        CREATE IF NOT EXISTS PARAMETRIZER by_relay_metrics_drain_source SCHEMA user_id_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
         CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_relay_metrics_drain_source;
         CREATE VHOST edge http-{{test_id}}-drain.example.com;
         CREATE HTTP ENDPOINT relay_metrics_drain_ingress ON edge PATH '/relay-metrics-drain';
@@ -234,8 +232,7 @@ Feature: Relay metrics
         INHERIT ALL
         PARAMETRIZED BY by_relay_metrics_drain_source
         SET user_id = message.user_id
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         START;
       """
     When http payload is posted to node "node-1" with host "http-{{test_id}}-drain.example.com" path "/relay-metrics-drain"
@@ -295,7 +292,7 @@ Feature: Relay metrics
         TO SCHEMA notification
         ENCODE occurred_at AS RFC3339;
         CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
-        CREATE IF NOT EXISTS PARAMETRIZER by_relay_metrics_restart_source SCHEMA user_id_branch TTL 5m;
+        CREATE IF NOT EXISTS PARAMETRIZER by_relay_metrics_restart_source SCHEMA user_id_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
         CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_relay_metrics_restart_source;
         CREATE VHOST edge http-{{test_id}}-restart.example.com;
         CREATE HTTP ENDPOINT relay_metrics_restart_ingress ON edge PATH '/relay-metrics-restart';
@@ -307,8 +304,7 @@ Feature: Relay metrics
         INHERIT ALL
         PARAMETRIZED BY by_relay_metrics_restart_source
         SET user_id = message.user_id
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         START;
       """
     When http payload is posted to node "node-1" with host "http-{{test_id}}-restart.example.com" path "/relay-metrics-restart"

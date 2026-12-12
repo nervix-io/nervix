@@ -34,9 +34,9 @@ use super::*;
 /// it, and whether a run may have taken the delivery's body without its sender learning what became
 /// of it.
 ///
-/// A send records the start immediately before it registers the delivery's outbound attempt and
-/// asks the receiver for a grant, which is the first step of a delivery that a receiver can act
-/// on. The sender reads it once a send has ended or been abandoned. A delivery whose sends never
+/// A send records the start after it registers the delivery's outbound attempt and immediately
+/// before it asks the receiver for a grant, the first step a receiver can act on. The sender reads
+/// it once a send has ended or been abandoned. A delivery whose sends never
 /// started an exchange left no attempt on its receiver, so the receiver cannot have admitted it
 /// and the sender may hand the delivery to another receiver.
 ///
@@ -66,6 +66,13 @@ impl RelaySendProgress {
     /// knowing it, or `None` when no run can have admitted it.
     pub fn undecided_run(&self) -> Option<u64> {
         self.undecided.get()
+    }
+
+    /// A prior receiver run may have admitted the batch even if the latest run refused it.
+    /// Its verdict must not cause a replay until that prior run decides its own body.
+    pub fn earlier_run_may_have_admitted(&self) -> bool {
+        self.undecided_run()
+            .is_some_and(|run| Some(run) != self.receiver_run())
     }
 
     fn record_exchange_start(&self, receiver_epoch: u64) {
@@ -170,6 +177,7 @@ impl TransportState {
                 Ok(
                     RelayAdmissionStatus::Admitted
                     | RelayAdmissionStatus::Rejected(_)
+                    | RelayAdmissionStatus::BodyInterrupted
                     | RelayAdmissionStatus::Cancelled
                     | RelayAdmissionStatus::Retired
                     | RelayAdmissionStatus::Indeterminate,
@@ -204,8 +212,13 @@ impl TransportState {
                 _ = self.admission_closed.cancelled() => return,
                 _ = sleep_until(retry_at) => {}
             }
-            backoff = backoff
-                .checked_mul(2)
+            let doubled = nervix_primitives::expect_lint!(
+                nervix::hidden_tunable,
+                "the relay retry backoff keeps doubling until its repair task decides how it grows \
+                 https://app.clickup.com/t/86bd8j4cq",
+                backoff.checked_mul(2)
+            );
+            backoff = doubled
                 .unwrap_or(self.options.max_reconnect_backoff)
                 .min(self.options.max_reconnect_backoff);
         }
@@ -251,7 +264,6 @@ impl TransportState {
         let request = wire::encode_rkyv(
             &self.executor,
             MemoryClass::Management,
-            CpuClass::Control,
             self.executor.limits().management_event_bytes.as_u64(),
             RelayAdmissionRequest {
                 sender_epoch: self.process_epoch,
@@ -279,7 +291,6 @@ impl TransportState {
         // read with the room its decoding takes.
         let response = wire::decode_rkyv_within::<RelayAdmissionResponse>(
             &self.executor,
-            CpuClass::Control,
             response.bytes,
             response.decoding,
         )
@@ -300,6 +311,19 @@ impl TransportState {
         Ok(response.status)
     }
 
+    #[tracing::instrument(
+        name = "relay_sender",
+        target = "nervix_relay_admission",
+        level = "debug",
+        skip_all,
+        fields(
+            source_node = %self.node_id(),
+            target_node = %node_id,
+            domain = %payload.domain,
+            relay = %payload.relay,
+            delivery = ?payload.delivery,
+        )
+    )]
     pub(crate) async fn send_relay(
         &self,
         node_id: &ClusterNodeName,
@@ -311,6 +335,7 @@ impl TransportState {
         // delivery latency. The delivery's owner bounds the whole of it by its operation ceiling.
         // The relay connection and local stream slot are leased before receiver memory is asked
         // for, so a saturated pool never holds a remote application grant.
+        debug!(target: "nervix_relay_admission", "relay send attempt started");
         let relay = self
             .lease(node_id, PoolClass::Relay, RequestSubquota::Shared, None)
             .await?;
@@ -334,7 +359,6 @@ impl TransportState {
         let metadata = wire::encode_rkyv(
             &self.executor,
             MemoryClass::Relay,
-            CpuClass::Data,
             self.executor.limits().relay_encoded_bytes.as_u64(),
             grant,
         )
@@ -365,15 +389,21 @@ impl TransportState {
             .relay_owner
             .as_ref()
             .assured("a leased connection completed its authenticated binding");
-        // Everything before this point stayed on this node. From here the delivery has an outbound
-        // attempt and its grant request may reach the receiver.
-        progress.record_exchange_start(management.connection.peer_epoch);
-        if relay_owner.register_outbound(
-            &outbound_key,
-            management.connection.peer_epoch,
-            &admission_key,
-            payload.ack_timing,
-        )? {
+        let shortens_sweep = relay_owner
+            .register_outbound(
+                &outbound_key,
+                management.connection.peer_epoch,
+                &admission_key,
+                payload.ack_timing,
+            )
+            .inspect_err(|error| {
+                debug!(
+                    target: "nervix_relay_admission",
+                    error = %error.current_context(),
+                    "relay attempt registration failed"
+                );
+            })?;
+        if shortens_sweep {
             self.relay_retention_changed.notify_one();
         }
         // The receiver may hold the grant back for its own room for as long as the delivery waits
@@ -384,6 +414,9 @@ impl TransportState {
         let grant_wait = u64::try_from(grant_wait.as_nanos())
             .assured("the retry ceiling is twenty-five alive intervals, far below u64 nanoseconds");
         let grant_wait = grant_wait.to_string();
+        // The local registration succeeded. From here the grant request may reach the receiver.
+        progress.record_exchange_start(management.connection.peer_epoch);
+        debug!(target: "nervix_relay_admission", "relay grant request started");
         let grant_response = management
             .request_raw(
                 self,
@@ -397,6 +430,11 @@ impl TransportState {
                 },
             )
             .await;
+        debug!(
+            target: "nervix_relay_admission",
+            succeeded = grant_response.is_ok(),
+            "relay grant request finished"
+        );
         let grant_response = match grant_response {
             Ok(response) => response,
             Err(error) => {
@@ -416,7 +454,6 @@ impl TransportState {
         // leaving the grant to be reconciled. It was read with the room its decoding takes.
         let grant = wire::decode_rkyv_within::<RelayGrantResponse>(
             &self.executor,
-            CpuClass::Control,
             grant_response.bytes,
             grant_response.decoding,
         )
@@ -438,7 +475,7 @@ impl TransportState {
             RelayGrantDisposition::SendBody { grant_id } => grant_id,
             RelayGrantDisposition::BodyReceived => return Ok(()),
             RelayGrantDisposition::Admitted => {
-                self.deliver_terminal_incoming(
+                self.deliver_incoming(
                     management.connection.peer_addr,
                     node_id.clone(),
                     Envelope::Ack(admission.resolution(RemoteAckOutcome::Ack)),
@@ -453,8 +490,14 @@ impl TransportState {
                 progress.record_refusal(grant.receiver_epoch);
                 return Err(Report::new(TransportError::RelayRejected(reason)));
             }
+            RelayGrantDisposition::BodyInterrupted => {
+                relay_owner.retire_outbound(&outbound_key);
+                progress.record_refusal(grant.receiver_epoch);
+                return Err(Report::new(TransportError::RelayBodyInterrupted));
+            }
             RelayGrantDisposition::Cancelled => {
                 relay_owner.retire_outbound(&outbound_key);
+                progress.record_refusal(grant.receiver_epoch);
                 return Err(Report::new(TransportError::RelayCancelled));
             }
             RelayGrantDisposition::Retired => {
@@ -463,6 +506,7 @@ impl TransportState {
             }
             RelayGrantDisposition::Refused(refusal) => {
                 // A refused grant created nothing on the receiver to reconcile.
+                debug!(target: "nervix_relay_admission", %refusal, "relay grant refused");
                 relay_owner.retire_outbound(&outbound_key);
                 self.observations
                     .relay_grant_refused(ConnectionDirection::Outbound, refusal);
@@ -475,7 +519,18 @@ impl TransportState {
         // From here the receiver can take the body and admit the batch whatever becomes of this
         // send, so only the receiver's answer tells whether it did.
         progress.record_body_start(grant.receiver_epoch);
-        relay
+        debug!(target: "nervix_relay_admission", grant_id, "relay body request started");
+        #[cfg(feature = "testing")]
+        self.inject_relay_body_failure_for_test(
+            &relay,
+            node_id,
+            &payload,
+            &path,
+            &sender_epoch,
+            &receiver_epoch,
+        )
+        .await?;
+        let body_response = relay
             .request_raw(
                 self,
                 RawRequest {
@@ -490,7 +545,89 @@ impl TransportState {
                     ],
                 },
             )
-            .await?;
+            .await;
+        debug!(
+            target: "nervix_relay_admission",
+            succeeded = body_response.is_ok(),
+            "relay body request finished"
+        );
+        body_response?;
+        Ok(())
+    }
+
+    #[cfg(feature = "testing")]
+    async fn inject_relay_body_failure_for_test(
+        &self,
+        relay: &StreamLease,
+        node_id: &ClusterNodeName,
+        payload: &RelayPayload,
+        path: &str,
+        sender_epoch: &str,
+        receiver_epoch: &str,
+    ) -> Result<(), Report<TransportError>> {
+        if nervix_primitives::expect_lint!(
+            nervix::sync_acquisition,
+            "one test run arms at most one relay body cancellation for this transport",
+            self._relay_body_faults.cancel_domain.lock(),
+        )
+        .take_if(|armed| armed == &payload.domain)
+        .is_some()
+        {
+            let status = self
+                .cancel_relay(node_id, payload.delivery, payload.ack_timing)
+                .await?;
+            if status != RelayAdmissionStatus::Cancelled {
+                return Err(Report::new(TransportError::RelayIndeterminate));
+            }
+            self._relay_body_faults
+                .cancellations
+                .fetch_add(1, Ordering::Release);
+            return Err(Report::new(TransportError::RelayCancelled));
+        }
+        if !payload.batch_ipc.is_empty()
+            && nervix_primitives::expect_lint!(
+                nervix::sync_acquisition,
+                "one test run arms at most one relay body reset for this transport",
+                self._relay_body_faults.interrupt_domain.lock(),
+            )
+            .take_if(|armed| armed == &payload.domain)
+            .is_some()
+        {
+            let mut sender = relay
+                .connection
+                .sender
+                .clone()
+                .ready()
+                .await
+                .map_err(TransportError::from)?;
+            let request = Request::builder()
+                .method(Method::POST)
+                .version(Version::HTTP_2)
+                .uri(format!("https://{}{}", relay.connection.request_host, path))
+                .header(http::header::CONTENT_LENGTH, payload.batch_ipc.len())
+                .header("x-nervix-sender-epoch", sender_epoch)
+                .header("x-nervix-receiver-epoch", receiver_epoch)
+                .body(())
+                .map_err(|error| {
+                    TransportError::with_cause(Report::new(error), TransportError::Http)
+                })?;
+            let (_response, mut body) = sender
+                .send_request(request, false)
+                .map_err(TransportError::from)?;
+            body.send_data(
+                Bytes::copy_from_slice(&payload.batch_ipc.as_ref()[..1]),
+                false,
+            )
+            .map_err(TransportError::from)?;
+            body.send_reset(Reason::CANCEL);
+            self._relay_body_faults
+                .interruptions
+                .fetch_add(1, Ordering::Release);
+            return Err(Report::new(TransportError::Io(std::io::Error::new(
+                std::io::ErrorKind::ConnectionReset,
+                "test reset the relay body stream",
+            ))));
+        }
         Ok(())
     }
 
@@ -676,7 +813,6 @@ impl TransportState {
             &mut respond,
             wire::decode_rkyv_within::<RelayAdmissionRequest>(
                 &self.executor,
-                CpuClass::Control,
                 received.bytes,
                 received.decoding,
             ),
@@ -753,7 +889,6 @@ impl TransportState {
         let response = wire::encode_answer(
             &self.executor,
             MemoryClass::Management,
-            CpuClass::Control,
             self.executor.limits().management_event_bytes.as_u64(),
             RelayAdmissionResponse {
                 receiver_epoch: self.process_epoch,
@@ -793,7 +928,6 @@ impl TransportState {
         let response = wire::encode_answer(
             &self.executor,
             MemoryClass::Management,
-            CpuClass::Control,
             self.executor.limits().management_event_bytes.as_u64(),
             RelayGrantResponse {
                 receiver_epoch: self.process_epoch,
@@ -858,7 +992,6 @@ impl TransportState {
             held_until,
             wire::decode_rkyv_within::<RelayGrantRequest>(
                 &self.executor,
-                CpuClass::Data,
                 received.bytes,
                 received.decoding,
             ),
@@ -912,6 +1045,7 @@ impl TransportState {
             let disposition = match status {
                 RelayAdmissionStatus::Admitted => RelayGrantDisposition::Admitted,
                 RelayAdmissionStatus::Rejected(reason) => RelayGrantDisposition::Rejected(reason),
+                RelayAdmissionStatus::BodyInterrupted => RelayGrantDisposition::BodyInterrupted,
                 RelayAdmissionStatus::Cancelled => RelayGrantDisposition::Cancelled,
                 RelayAdmissionStatus::Retired => RelayGrantDisposition::Retired,
                 RelayAdmissionStatus::Reserved
@@ -1002,9 +1136,35 @@ impl TransportState {
         let whole = delivery_bytes.checked_add(metadata_bytes).ok_or_else(|| {
             TransportError::RelayGrant("relay operation limits overflow".to_string())
         })?;
+        let grant_trace = tracing::debug_span!(
+            target: "nervix_relay_admission",
+            "relay_grant",
+            source_node = %attempt.channel.peer_node_id,
+            target_node = %self.node_id(),
+            domain = %grant.metadata.domain,
+            relay = %grant.metadata.relay,
+            delivery = ?grant.delivery,
+            bytes = whole,
+        );
+        let started = (!grant_trace.is_disabled()).then(Instant::now);
+        debug!(
+            target: "nervix_relay_admission",
+            parent: &grant_trace,
+            "relay grant memory wait started"
+        );
         let charging = timeout_at(held_until, self.executor.reserve(MemoryClass::Relay, whole));
         let charging = async { Ok::<_, Report<TransportError>>(charging.await) };
-        let charge = match until_reset(&mut respond, charging).await? {
+        let charged = until_reset(&mut respond, charging).await;
+        if let Some(started) = started {
+            debug!(
+                target: "nervix_relay_admission",
+                parent: &grant_trace,
+                elapsed = ?started.elapsed(),
+                reserved = matches!(&charged, Ok(Some(Ok(Ok(_))))),
+                "relay grant memory wait finished"
+            );
+        }
+        let charge = match charged? {
             None => return Ok(()),
             Some(Ok(Ok(charge))) => charge,
             Some(Ok(Err(error))) => {
@@ -1077,7 +1237,10 @@ impl TransportState {
             expires_at: Instant::now()
                 .checked_add(grant_lifetime)
                 .assured("a validated relay delivery ceiling fits the monotonic clock"),
-            reservation,
+            // The room for the body, its decoded batch and the scratch to decode it is what the
+            // delivery holds on this node until the hand-off, so the node's line for deliveries
+            // shows this charge as it narrows to the body and the decoded batch.
+            reservation: reservation.held_as(&self.held_deliveries),
             admission: StdArc::clone(&record),
             _expiry: CancelOnDrop::new(expiry.clone()),
         };
@@ -1132,6 +1295,12 @@ impl TransportState {
                 }
             }
         });
+        debug!(
+            target: "nervix_relay_admission",
+            parent: &grant_trace,
+            grant_id,
+            "relay grant ready to receive the body"
+        );
         self.send_relay_grant_response(respond, RelayGrantDisposition::SendBody { grant_id })
             .await
     }
@@ -1191,22 +1360,58 @@ impl TransportState {
             .split(encoded_bytes)
             .map_err(|error| TransportError::with_cause(error, TransportError::RelayGrant))?;
         let mut buffer = BudgetedBuffer::with_limit(encoded_reservation, encoded_limit);
-        {
+        let body_trace = tracing::debug_span!(
+            target: "nervix_relay_admission",
+            "relay_body",
+            source_node = %peer.node_id,
+            target_node = %self.node_id(),
+            domain = %grant.admission.metadata.domain,
+            relay = %grant.admission.metadata.relay,
+            delivery = ?grant.admission.attempt.delivery(),
+            bytes = encoded_bytes,
+        );
+        let started = (!body_trace.is_disabled()).then(Instant::now);
+        debug!(
+            target: "nervix_relay_admission",
+            parent: &body_trace,
+            "relay body read started"
+        );
+        body_completion.start_read();
+        let read = {
             let reading = read_body_into(&mut buffer, request.into_body());
             tokio::pin!(reading);
             nervix_primitives::select! {
                 _ = grant.admission.cancellation.cancelled() => {
+                    debug!(
+                        target: "nervix_relay_admission",
+                        parent: &body_trace,
+                        "relay body read cancelled"
+                    );
                     respond.send_reset(Reason::CANCEL);
                     return Ok(());
                 }
-                result = &mut reading => result?,
+                result = &mut reading => result,
             }
+        };
+        body_completion.finish_read(&read);
+        if let Some(started) = started {
+            debug!(
+                target: "nervix_relay_admission",
+                parent: &body_trace,
+                elapsed = ?started.elapsed(),
+                received = read.is_ok(),
+                "relay body read finished"
+            );
         }
+        read?;
         let actual: u64 = buffer
             .len()
             .try_into()
             .assured("an in-memory allocation length fits in u64");
         if actual != grant.admission.body_bytes {
+            if actual < grant.admission.body_bytes {
+                body_completion.mark_interrupted();
+            }
             respond.send_reset(Reason::ENHANCE_YOUR_CALM);
             return Err(Report::new(TransportError::RelayGrant(format!(
                 "relay body length {actual} differs from granted length {}",
@@ -1235,15 +1440,79 @@ impl TransportState {
                 record: StdArc::clone(&grant.admission),
             },
         );
-        if self.incoming_tx.try_send(received).is_err() {
-            grant
-                .admission
-                .reject("the application ingress queue is full".to_string());
-            respond.send_reset(Reason::ENHANCE_YOUR_CALM);
-            return Err(Report::new(TransportError::IncomingQueueFull));
+        debug!(
+            target: "nervix_relay_admission",
+            parent: &body_trace,
+            "relay body entering the application queue"
+        );
+        // A full queue holds the body back on its stream, as it holds a control frame or a
+        // progress report back: the application drains the queue without waiting on the
+        // transport, so a place frees. The sender's cancellation or reset ends the wait without
+        // delivering the body. Only a queue the application closed, or a node that stops
+        // admitting, refuses it.
+        let entering = async {
+            let entry = nervix_primitives::select! {
+                biased;
+                _ = grant.admission.cancellation.cancelled() => RelayBodyQueueEntry::Cancelled,
+                _ = self.admission_closed.cancelled() => RelayBodyQueueEntry::Closed,
+                sent = self.incoming_tx.send(received) => RelayBodyQueueEntry::sent(sent.is_ok()),
+            };
+            Ok::<_, Report<TransportError>>(entry)
+        };
+        let Some(entry) = until_reset(&mut respond, entering).await? else {
+            // The sender reset the stream while the body waited: the body was not delivered, and
+            // its completion guard records a retryable pre-admission interruption.
+            body_completion.mark_interrupted();
+            debug!(
+                target: "nervix_relay_admission",
+                parent: &body_trace,
+                "relay body's sender reset its stream while it waited for the application queue"
+            );
+            return Ok(());
+        };
+        match entry {
+            RelayBodyQueueEntry::Entered => {}
+            RelayBodyQueueEntry::Cancelled => {
+                debug!(
+                    target: "nervix_relay_admission",
+                    parent: &body_trace,
+                    "relay body cancelled while it waited for the application queue"
+                );
+                respond.send_reset(Reason::CANCEL);
+                return Ok(());
+            }
+            RelayBodyQueueEntry::Closed => {
+                debug!(
+                    target: "nervix_relay_admission",
+                    parent: &body_trace,
+                    "relay body refused: the application queue is closed"
+                );
+                grant
+                    .admission
+                    .reject("the application ingress queue is closed".to_string());
+                respond.send_reset(Reason::REFUSED_STREAM);
+                return Err(Report::new(TransportError::ShuttingDown));
+            }
         }
         body_completion.complete();
         send_response(respond, StatusCode::NO_CONTENT, None).await
+    }
+}
+
+/// How a received relay body's wait for a place in the application's incoming queue ended.
+enum RelayBodyQueueEntry {
+    /// The body took a place in the queue.
+    Entered,
+    /// Its sender cancelled the delivery while it waited.
+    Cancelled,
+    /// The application closed its queue, or the node stopped admitting.
+    Closed,
+}
+
+impl RelayBodyQueueEntry {
+    /// The entry a send into the queue reached: it took a place, or found the queue closed.
+    fn sent(entered: bool) -> Self {
+        if entered { Self::Entered } else { Self::Closed }
     }
 }
 
@@ -1279,11 +1548,15 @@ mod send_progress_tests {
         progress.record_body_start(7);
         progress.record_body_start(9);
         assert_eq!(progress.undecided_run(), Some(7));
+        progress.record_exchange_start(9);
+        assert!(progress.earlier_run_may_have_admitted());
         progress.record_refusal(9);
         assert_eq!(progress.undecided_run(), Some(7));
+        assert!(progress.earlier_run_may_have_admitted());
 
         progress.record_refusal(7);
         assert_eq!(progress.undecided_run(), None);
+        assert!(!progress.earlier_run_may_have_admitted());
         progress.record_body_start(9);
         assert_eq!(progress.undecided_run(), Some(9));
     }
@@ -1335,5 +1608,191 @@ mod header_tests {
             panic!("a valid numeric grant header must parse");
         };
         assert_eq!(parsed, 42);
+    }
+}
+
+#[cfg(test)]
+mod interrupted_body_tests {
+    use nervix_models::{ClusterNodeIdentity, ClusterNodeIncarnation, DomainName, RelayName};
+    use nervix_primitives::time::{sleep, timeout};
+
+    use super::*;
+    use crate::{RelayMessagePosition, RelayPayloadRoute};
+
+    fn payload(sender: &ClusterNodeName, sequence: u64) -> RelayPayload {
+        RelayPayload {
+            ack_timing: nervix_models::RemoteAckTiming::default(),
+            decoded_bytes: 0,
+            delivery: RelayDelivery {
+                channel_incarnation: [73; 16],
+                sequence,
+            },
+            route: RelayPayloadRoute::Routed(RelayMessagePosition::new([1; 16], 0)),
+            domain: DomainName::parse("interrupted").expect("valid domain"),
+            relay: RelayName::parse("records").expect("valid relay"),
+            unit: nervix_models::Unit::SINGLE,
+            key: nervix_models::RemoteBranchKey::Unparametrized,
+            batch_ipc: Executor::default()
+                .try_charge_owned(MemoryClass::Relay, vec![7; 8])
+                .expect("body fits the fixture budget"),
+            metadata: Vec::new(),
+            acks: Vec::new(),
+            admission: Some(RemoteAckRegistration {
+                ack_id: sequence + 1,
+                registrar: ClusterNodeIdentity::new(sender.clone(), ClusterNodeIncarnation::new(1)),
+            }),
+        }
+    }
+
+    /// A short body after a grant leaves a known unadmitted position. A new position can carry the
+    /// same batch once; repeating the broken position cannot make the receiver take it twice.
+    async fn interrupted_body_can_be_replaced_at_the_next_position(reset: bool) {
+        let mut pair = crate::tests::connected_transports().await;
+        let sender = pair.transport_a.node_id().clone();
+        let first = payload(&sender, 0);
+        let state = &pair.transport_a.inner;
+        let relay = state
+            .lease(
+                &pair.node_b,
+                PoolClass::Relay,
+                RequestSubquota::Shared,
+                None,
+            )
+            .await
+            .expect("relay connection");
+        let management = state
+            .lease(
+                &pair.node_b,
+                PoolClass::Management,
+                RequestSubquota::Admission,
+                None,
+            )
+            .await
+            .expect("management connection");
+        let request = RelayGrantRequest {
+            sender_epoch: state.process_epoch,
+            delivery: first.delivery,
+            body_bytes: 8,
+            metadata: wire::RelayMetadata::from_payload(&first),
+        };
+        let encoded = wire::encode_rkyv(
+            &state.executor,
+            MemoryClass::Relay,
+            state.executor.limits().relay_encoded_bytes.as_u64(),
+            request,
+        )
+        .await
+        .expect("grant request encodes");
+        let answer = management
+            .request_raw(
+                state,
+                RawRequest {
+                    path: RELAY_GRANT_PATH,
+                    body: Some(encoded),
+                    response_class: PoolClass::Management,
+                    response_limit: state.executor.limits().management_event_bytes.as_u64(),
+                    deadline: None,
+                    headers: &[(GRANT_WAIT_HEADER, "1000000000")],
+                },
+            )
+            .await
+            .expect("receiver grants the first position");
+        let grant = wire::decode_rkyv_within::<RelayGrantResponse>(
+            &state.executor,
+            answer.bytes,
+            answer.decoding,
+        )
+        .await
+        .expect("grant response decodes")
+        .into_value();
+        let RelayGrantDisposition::SendBody { grant_id } = grant.disposition else {
+            panic!("the first position gets a body grant");
+        };
+
+        let path = format!("{RELAY_PATH_PREFIX}{grant_id}");
+        let request = Request::builder()
+            .method(Method::POST)
+            .version(Version::HTTP_2)
+            .uri(format!("https://localhost{path}"))
+            .header(http::header::CONTENT_LENGTH, 8)
+            .header("x-nervix-sender-epoch", state.process_epoch)
+            .header("x-nervix-receiver-epoch", grant.receiver_epoch)
+            .body(())
+            .expect("body request is valid");
+        let mut send = relay
+            .connection
+            .sender
+            .clone()
+            .ready()
+            .await
+            .expect("relay stream is ready");
+        let (_response, mut body) = send
+            .send_request(request, false)
+            .expect("body stream starts");
+        body.send_data(Bytes::from_static(&[7]), !reset)
+            .expect("one byte leaves before the short body ends");
+        if reset {
+            body.send_reset(Reason::CANCEL);
+        }
+
+        let status = timeout(Duration::from_secs(10), async {
+            loop {
+                let status = pair
+                    .transport_a
+                    .relay_admission_status(&pair.node_b, first.delivery, first.ack_timing)
+                    .await
+                    .expect("the live receiver answers the status");
+                if status.is_terminal() {
+                    break status;
+                }
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the short body resolves the attempt");
+        assert_eq!(status, RelayAdmissionStatus::BodyInterrupted);
+
+        let progress = RelaySendProgress::default();
+        let next = payload(&sender, 1);
+        pair.transport_a
+            .send_relay(&pair.node_b, next.clone(), &progress)
+            .await
+            .expect("the following position can take the batch");
+        let received = timeout(Duration::from_secs(10), pair.incoming_b.recv())
+            .await
+            .expect("replacement body reaches the receiver")
+            .expect("receiver remains connected");
+        let Envelope::RelayPayload(replacement) = received.envelope else {
+            panic!("a relay batch reaches the receiver");
+        };
+        assert_eq!(replacement.delivery, next.delivery);
+        assert_eq!(
+            received
+                .relay_admission
+                .expect("replacement retains its admission")
+                .admit(),
+            RelayAdmissionDecision::Admitted
+        );
+        assert!(
+            pair.incoming_b.try_recv().is_err(),
+            "replacement arrives once"
+        );
+
+        pair.transport_a
+            .shutdown(crate::test_teardown_ceiling())
+            .await;
+        pair.transport_b
+            .shutdown(crate::test_teardown_ceiling())
+            .await;
+    }
+
+    #[nervix_primitives::test]
+    async fn reset_body_can_be_replaced_at_the_next_position() {
+        interrupted_body_can_be_replaced_at_the_next_position(true).await;
+    }
+
+    #[nervix_primitives::test]
+    async fn short_body_can_be_replaced_at_the_next_position() {
+        interrupted_body_can_be_replaced_at_the_next_position(false).await;
     }
 }

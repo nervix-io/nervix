@@ -15,7 +15,7 @@ use super::*;
 pub(super) fn mode<'src>()
 -> impl Parser<'src, &'src [Token], SyslogCollectorPublishingMode, extra::Err<ParseError<'src>>> + Clone
 {
-    unconfirmed_mode!(SyslogCollectorPublishingMode)
+    unconfirmed_mode!(SyslogCollectorPublishingMode, SyslogCollectorEmitter)
 }
 
 pub(super) fn collector_body<'src>(
@@ -59,7 +59,7 @@ mod tests {
     fn statement(mode: &str, batch: &str) -> String {
         format!(
             "CREATE SYSLOG COLLECTOR EMITTER publishing FROM events TO syslog_main MODE {mode} \
-             ENCODE USING syslog_codec INHERIT ALL {batch}FLUSH IMMEDIATE ON GENERAL ERROR LOG;"
+             ENCODE USING syslog_codec INHERIT ALL {batch}FLUSH IMMEDIATE;"
         )
     }
 

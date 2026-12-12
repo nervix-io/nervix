@@ -8,6 +8,8 @@
 //! - **Must not know.** The connector's ingestor or emitter, the runtime host, or how a real server
 //!   decides.
 
+use std::time::Duration;
+
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_primitives::{
     net::{
@@ -16,6 +18,7 @@ use nervix_primitives::{
     },
     sync::oneshot,
     task::JoinHandle,
+    time::timeout,
 };
 use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
 
@@ -62,6 +65,21 @@ pub(crate) struct Publish {
 enum Operation {
     Subscribe(Subscription),
     Publish(Publish),
+}
+
+/// Drains an open client and waits until its connection task has closed it.
+pub(crate) async fn close_client(client: &async_nats::Client, bound: Duration) {
+    timeout(bound, async {
+        client
+            .drain()
+            .await
+            .assured("the open client takes the request to close");
+        while client.flush().await.is_ok() {
+            nervix_primitives::task::consume_budget().await;
+        }
+    })
+    .await
+    .assured("the drained client closes within the test bound");
 }
 
 impl ScriptedServer {
@@ -352,6 +370,28 @@ impl ScriptedConnection {
         message.extend_from_slice(payload);
         message.extend_from_slice(b"\r\n");
         self.send(&message).await;
+    }
+
+    /// Delivers each of `deliveries`, a reply subject and a payload, on `subscription` in one
+    /// write, as a server sends at once every delivery a pull request asked for.
+    pub(crate) async fn deliver_all_for_reply(
+        &mut self,
+        subscription: &Subscription,
+        deliveries: impl IntoIterator<Item = (String, Vec<u8>)>,
+    ) {
+        let mut messages = Vec::new();
+        for (reply, payload) in deliveries {
+            let operation = format!(
+                "MSG {} {} {reply} {}\r\n",
+                subscription.subject,
+                subscription.sid,
+                payload.len()
+            );
+            messages.extend_from_slice(operation.as_bytes());
+            messages.extend_from_slice(&payload);
+            messages.extend_from_slice(b"\r\n");
+        }
+        self.send(&messages).await;
     }
 
     /// Delivers a status message with `code` and `description` and no payload on `subscription`,

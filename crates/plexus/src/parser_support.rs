@@ -30,14 +30,15 @@ use nervix_models::{
     AckMode, AckWindow, AlterProcessorOperation, AssignmentTargetScope, ClientConfigEntry,
     ClientName, ClusterNodeName, CodecName, ConstructionAlteration, CorrelatorName,
     DeduplicatorName, DomainClockPeriod, DomainName, EmitterName, EmitterRetryPolicy, EndpointName,
-    Expression, ExternalName, FieldName, FlushPolicy, GeneralErrorPolicy, GeneratorName,
-    InferencerName, IngestorName, InputCollectPolicy, InspectionFormat, JunctionName, LookupName,
-    MaterializedStateDependency, MaterializedStatePolicy, ModelName, MqttQos, NameError,
-    NodeParametrization, ParametrizerName, PayloadSizeLimit, PlacementName, ProcessorInputWhere,
-    ProcessorInputs, ProcessorOutput, ProcessorOutputs, ReingestorName, RelayName, ReordererName,
-    RequestedResourceVersion, ResourceName, RetryPolicy, RouteConstruction, RouteParametrization,
-    SchemaName, SignalingProtocolName, SubscriptionName, TransactionOperationNumber, UdfName,
-    UserName, VhostName, WasmProcessorName, WindowProcessorName, WireSchemaName,
+    Expression, ExternalName, FieldName, FlushPolicy, GeneratorName, HttpRequestHeader,
+    HttpRequestHeaderValue, InferencerName, IngestorName, InputCollectPolicy, InspectionFormat,
+    JunctionName, LookupName, LostInFlightAction, MaterializedStateDependency,
+    MaterializedStatePolicy, ModelName, MqttQos, NameError, NodeParametrization, ParametrizerName,
+    PayloadSizeLimit, PlacementName, ProcessorInputWhere, ProcessorInputs, ProcessorOutput,
+    ProcessorOutputs, ReingestorName, RelayName, ReordererName, RequestedResourceVersion,
+    ResourceName, RetryPolicy, RouteConstruction, RouteParametrization, SchemaName,
+    SignalingProtocolName, SubscriptionName, TransactionOperationNumber, UdfName, UserName,
+    VhostName, WasmProcessorName, WindowProcessorName, WireSchemaName,
 };
 use sorted_vec::SortedSet;
 
@@ -53,7 +54,9 @@ use crate::{
 mod error_arms;
 mod reference_role;
 
-pub(crate) use error_arms::{alter_error_arms, error_arms, error_arms_alteration};
+pub(crate) use error_arms::{
+    alter_error_arms, alter_error_arms_operations, error_arms, error_arms_alteration,
+};
 pub(crate) use reference_role::{RelayRole, codec_direction, codec_for, relay_in_role};
 
 /// Whether source text fits the integer literal's declared range. The grammar supplies its
@@ -191,11 +194,16 @@ pub fn kw<'src>(
     iden: Identifier,
 ) -> impl Parser<'src, &'src [Token], (), extra::Err<ParseError<'src>>> + Clone {
     let label: &'static str = iden.into();
+    unlabelled_kw(iden).labelled(label).boxed()
+}
+
+/// Reads an explicit keyword without offering it in completion before it is written.
+pub(crate) fn unlabelled_kw<'src>(
+    iden: Identifier,
+) -> impl Parser<'src, &'src [Token], (), extra::Err<ParseError<'src>>> + Clone {
     select! {
         Token::Word(Word::KnownWord { iden: got, .. }) if got == iden => ()
     }
-    .labelled(label)
-    .boxed()
 }
 
 /// The shared rendering choice for read-only inspection statements.
@@ -407,9 +415,18 @@ pub fn ingestor_retry_policy<'src>()
         .boxed()
 }
 
-/// An emitter's `RETRY POLICY`: the shared pacing, then, optionally, `GIVE UP AFTER <duration>`.
-pub fn emitter_retry_policy<'src>()
--> impl Parser<'src, &'src [Token], EmitterRetryPolicy, extra::Err<ParseError<'src>>> + Clone {
+/// An emitter's `RETRY POLICY`: the shared pacing, then, optionally, `GIVE UP AFTER <duration>`,
+/// then what `lost_in_flight` reads, which the entity and the publishing mode decide: an optional
+/// `ON LOST IN FLIGHT` where a transfer can break partway, and nothing elsewhere.
+pub fn emitter_retry_policy<'src>(
+    lost_in_flight: impl Parser<
+        'src,
+        &'src [Token],
+        Option<LostInFlightAction>,
+        extra::Err<ParseError<'src>>,
+    > + Clone
+    + 'src,
+) -> impl Parser<'src, &'src [Token], EmitterRetryPolicy, extra::Err<ParseError<'src>>> + Clone {
     kw_phrase2(Identifier::Retry, Identifier::Policy)
         .ignore_then(retry_pacing())
         .then(
@@ -417,10 +434,14 @@ pub fn emitter_retry_policy<'src>()
                 .ignore_then(duration_lit())
                 .or_not(),
         )
-        .map(|(pacing, give_up_after)| EmitterRetryPolicy {
-            pacing,
-            give_up_after,
-        })
+        .then(lost_in_flight)
+        .map(
+            |((pacing, give_up_after), lost_in_flight)| EmitterRetryPolicy {
+                pacing,
+                give_up_after,
+                lost_in_flight,
+            },
+        )
         .boxed()
 }
 
@@ -1241,6 +1262,36 @@ pub fn max_body_size_clause<'src>()
         .boxed()
 }
 
+/// `'<value>'`, or `CLIENT SECRET '<key>'` for a value the statement must not state.
+fn request_header_value<'src>()
+-> impl Parser<'src, &'src [Token], HttpRequestHeaderValue, extra::Err<ParseError<'src>>> + Clone {
+    let literal = string_lit()
+        .labelled("string_literal")
+        .map(HttpRequestHeaderValue::Literal);
+    let secret = kw_phrase2(Identifier::Client, Identifier::Secret)
+        .ignore_then(string_lit().labelled("client_secret_key"))
+        .map(HttpRequestHeaderValue::ClientSecret);
+    choice((literal, secret))
+}
+
+/// `HEADERS { '<name>' = '<value>' | CLIENT SECRET '<key>', … }`: the fields an HTTP request
+/// carries, in written order, each a literal or the key of a secret on the statement's client.
+pub fn request_headers<'src>()
+-> impl Parser<'src, &'src [Token], Vec<HttpRequestHeader>, extra::Err<ParseError<'src>>> + Clone {
+    let header = string_lit()
+        .labelled("request_header_name")
+        .then_ignore(tok(Token::Eq))
+        .then(request_header_value())
+        .map(|(name, value)| HttpRequestHeader { name, value });
+    kw(Identifier::Headers).ignore_then(
+        header
+            .separated_by(tok(Token::Comma))
+            .allow_trailing()
+            .collect::<Vec<_>>()
+            .delimited_by(tok(Token::LBrace), tok(Token::RBrace)),
+    )
+}
+
 pub fn collect_for<'src>()
 -> impl Parser<'src, &'src [Token], InputCollectPolicy, extra::Err<ParseError<'src>>> + Clone {
     kw_phrase2(Identifier::Collect, Identifier::For)
@@ -1463,6 +1514,8 @@ where
                     alteration,
                 },
             );
+    let alter_error_arms = error_arms_alteration()
+        .map(|alteration| AlterProcessorOperation::AlterErrorArms { alteration });
 
     let common = choice((
         add_from,
@@ -1480,6 +1533,7 @@ where
         drop_route,
         replace_route,
         alter_route_error_arms,
+        alter_error_arms,
     ))
     .boxed();
 
@@ -1488,34 +1542,6 @@ where
     } else {
         common
     }
-}
-
-pub fn general_error_policy<'src>()
--> impl Parser<'src, &'src [Token], GeneralErrorPolicy, extra::Err<ParseError<'src>>> + Clone {
-    kw(Identifier::On)
-        .ignore_then(general_error_clause())
-        .boxed()
-}
-
-/// `SET GENERAL ERROR IGNORE|LOG`, which an `ALTER` writes in place of the policy its node
-/// declared.
-pub fn set_general_error_policy<'src>()
--> impl Parser<'src, &'src [Token], GeneralErrorPolicy, extra::Err<ParseError<'src>>> + Clone {
-    kw(Identifier::Set)
-        .ignore_then(general_error_clause())
-        .boxed()
-}
-
-/// `GENERAL ERROR IGNORE|LOG`, as a statement declares the policy and an `ALTER` replaces it.
-fn general_error_clause<'src>()
--> impl Parser<'src, &'src [Token], GeneralErrorPolicy, extra::Err<ParseError<'src>>> + Clone {
-    kw(Identifier::General)
-        .then_ignore(kw(Identifier::Error))
-        .ignore_then(choice((
-            kw(Identifier::Ignore).to(GeneralErrorPolicy::Ignore),
-            kw(Identifier::Log).to(GeneralErrorPolicy::Log),
-        )))
-        .boxed()
 }
 
 /// A comma inside an `ALTER` operation that does not begin the next operation, so a list the
@@ -2777,15 +2803,15 @@ mod tests {
             EmbeddedRejection {
                 statement: "CREATE CLICKHOUSE TABLE EMITTER to_ch FROM notifications TO \
                             clickhouse_client TABLE 'my_table' MODE ACK RETRY POLICY BACKOFF \
-                            250ms MAX 30s VALUES { 'tags' = 1e9 } BATCH MAX MESSAGES 500 MAX SIZE \
-                            8MiB FLUSH IMMEDIATE ON GENERAL ERROR LOG;",
+                            250ms MAX 30s ON LOST IN FLIGHT RESEND VALUES { 'tags' = 1e9 } BATCH \
+                            MAX MESSAGES 500 MAX SIZE 8MiB FLUSH IMMEDIATE;",
                 token: "1e9",
                 standalone: expression("1e9"),
             },
             EmbeddedRejection {
                 statement: "CREATE SQS QUEUE EMITTER e FROM r TO sqs_main QUEUE 'q.fifo' FIFO \
                             GROUP input.a + / 1 SEND SINGLE MODE ACK RETRY POLICY BACKOFF 1s MAX \
-                            5s ENCODE USING c FLUSH IMMEDIATE ON GENERAL ERROR LOG;",
+                            5s ENCODE USING c FLUSH IMMEDIATE;",
                 token: "/",
                 standalone: expression("input.a + / 1"),
             },

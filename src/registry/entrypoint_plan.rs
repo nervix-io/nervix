@@ -22,11 +22,11 @@ use arrow_schema::Schema;
 use error_stack::{Report, ResultExt as _};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_models::{
-    AckMode, Assignment, CodecName, CreateIngestor, CreateReingestor, Expression, FlushPolicy,
-    GeneralErrorPolicy, IngestorEntityModel, IngestorName, MessageErrorOperation, Model, ModelKind,
-    ModelName, NodeRef, NodeUnitRef, ParametrizerName, ProcessorOutput, ReingestorName, RelayName,
-    ResolvedParametrization, RouteConstruction, RouteParametrization, ScheduledNodes, SchemaName,
-    SignalingProtocolName, Unit, WebsocketsEndpointIngestor,
+    AckMode, Assignment, CodecName, CreateReingestor, Expression, FlushPolicy, IngestorEntityModel,
+    IngestorName, MessageErrorOperation, Model, ModelKind, ModelName, NodeRef, NodeUnitRef,
+    ParametrizerName, ProcessorOutput, ReingestorName, RelayName, ResolvedParametrization,
+    RouteConstruction, RouteParametrization, ScheduledNodes, SchemaName, SignalingProtocolName,
+    Unit, WebsocketsEndpointIngestor,
 };
 use nervix_primitives::sync::Arc;
 use nervix_vm::{
@@ -154,7 +154,8 @@ pub(crate) enum EntrypointPlanError {
         relay: RelayName,
     },
     #[error(
-        "{kind:?} '{node}' route to '{relay}' declares a branch its relay is not parametrized by"
+        "{kind:?} '{node}' route to '{relay}' declares a parametrizer its relay is not \
+         parametrized by"
     )]
     RouteParametrizationMismatch {
         kind: ModelKind,
@@ -298,7 +299,6 @@ pub(in crate::registry) struct EntrypointOwner<'a> {
     kind: ModelKind,
     identifier: &'a ModelName,
     ack_boundary: BranchAckBoundary,
-    general_error_policy: GeneralErrorPolicy,
 }
 
 impl<'a> EntrypointOwner<'a> {
@@ -310,22 +310,16 @@ impl<'a> EntrypointOwner<'a> {
         self.identifier
     }
 
-    /// An ingestor's routes keep the ACK of the source message and report general failures through
-    /// the ingestor's own policy.
-    pub(in crate::registry) fn ingestor(
-        identifier: &'a ModelName,
-        ingestor: &CreateIngestor,
-    ) -> Self {
+    /// An ingestor's routes keep the ACK of the source message.
+    pub(in crate::registry) fn ingestor(identifier: &'a ModelName) -> Self {
         Self {
             kind: ModelKind::Ingestor,
             identifier,
             ack_boundary: BranchAckBoundary::Preserve,
-            general_error_policy: ingestor.general_error_policy.clone(),
         }
     }
 
-    /// A reingestor's routes end at the ACK boundary its attachment declares, and it has no general
-    /// error policy of its own.
+    /// A reingestor's routes end at the ACK boundary its attachment declares.
     pub(in crate::registry) fn reingestor(
         identifier: &'a ModelName,
         reingestor: &CreateReingestor,
@@ -334,7 +328,6 @@ impl<'a> EntrypointOwner<'a> {
             kind: ModelKind::Reingestor,
             identifier,
             ack_boundary: BranchAckBoundary::Reingestor(reingestor.mode),
-            general_error_policy: GeneralErrorPolicy::Log,
         }
     }
 }
@@ -346,21 +339,21 @@ pub(crate) struct RouteBranchRetention {
     pub(crate) parametrizer: ParametrizerName,
     /// How long a branch stays without traffic before it expires.
     pub(crate) ttl: Duration,
-    /// How many branches the relay keeps before it evicts one, when its parametrization bounds
-    /// them.
-    pub(crate) max_branches: Option<NonZeroUsize>,
+    /// How many branches a partition keeps before it evicts one.
+    pub(crate) max_branches: NonZeroUsize,
 }
 
 impl RouteBranchRetention {
-    /// How `relay`, which is parametrized by `branch`, retains the branches of that declaration.
+    /// How `relay`, which is parametrized by `parametrizer`, retains the branches of that
+    /// declaration.
     fn of(relay: &PlannedRelay, parametrizer: &ParametrizerName) -> Self {
-        let ttl = relay.retention.branch_ttl.assured(
-            "the activation plan retains the branches of every parametrized relay for a TTL",
-        );
+        let retention = relay
+            .retention
+            .assured("the activation plan supplies retention for every parametrized relay");
         Self {
             parametrizer: parametrizer.clone(),
-            ttl,
-            max_branches: relay.retention.branch_capacity,
+            ttl: retention.ttl,
+            max_branches: retention.max_branches,
         }
     }
 }
@@ -413,7 +406,6 @@ pub(crate) struct PlannedEntryRoute {
     pub(crate) parametrization: PlannedRouteParametrization,
     pub(crate) ack_boundary: BranchAckBoundary,
     pub(crate) flush_policy: FlushPolicy,
-    pub(crate) general_error_policy: GeneralErrorPolicy,
 }
 
 /// The relays the routes of one domain revision lower against.
@@ -524,7 +516,6 @@ impl EntrypointRouteContext<'_> {
             parametrization,
             ack_boundary: owner.ack_boundary,
             flush_policy,
-            general_error_policy: owner.general_error_policy.clone(),
         })
     }
 }
@@ -742,15 +733,15 @@ mod tests {
 
     use nervix_models::{
         AssignmentTarget, AssignmentTargetScope, CreateParametrizer, FieldReference, FieldScope,
-        ParametrizerEviction, ProcessorInputs, ProcessorOutputs, ScheduledDomain,
+        ProcessorInputs, ProcessorOutputs, ScheduledDomain,
     };
 
     use super::*;
     use crate::registry::test_fixtures::{
-        branch_for_relay, branch_schema, client_model, codec, ingestor, ingestor_statement,
-        ingestor_with_params, named, parametrizer_name_for_relay, planned_entrypoints, reingestor,
-        relay, relay_parametrized_by_relay_branch, schema, unplaced_schedule, wire_schema,
-        with_inherit_all,
+        branch_schema, client_model, codec, ingestor, ingestor_statement, ingestor_with_params,
+        named, parametrizer_for_relay, parametrizer_name_for_relay, planned_entrypoints,
+        reingestor, relay, relay_parametrized_by_relay_parametrizer, schema, unplaced_schedule,
+        wire_schema, with_inherit_all,
     };
 
     #[test]
@@ -775,8 +766,8 @@ mod tests {
             client_model("broker"),
             relay("events", "payload"),
             branch_schema("value_key", &["value"]),
-            branch_for_relay("by_value", "value_key"),
-            relay_parametrized_by_relay_branch("by_value", "payload"),
+            parametrizer_for_relay("by_value", "value_key"),
+            relay_parametrized_by_relay_parametrizer("by_value", "payload"),
         ]
     }
 
@@ -793,7 +784,7 @@ mod tests {
         RouteBranchRetention {
             parametrizer: parametrizer_name_for_relay("by_value"),
             ttl: Duration::from_secs(300),
-            max_branches: None,
+            max_branches: nonzero_ext::nonzero!(1024usize),
         }
     }
 
@@ -808,7 +799,7 @@ mod tests {
     }
 
     #[test]
-    fn lowers_inherited_routes_and_decides_how_each_route_branches() {
+    fn lowers_inherited_routes_and_decides_how_each_route_parametrizes() {
         let mut models = domain_models();
         models.push(ingestor(
             "unparametrized_source",
@@ -823,7 +814,12 @@ mod tests {
             "broker",
             &["value"],
         ));
-        models.push(reingestor("rebranch", "events", "by_value", &["value"]));
+        models.push(reingestor(
+            "reparametrize",
+            "events",
+            "by_value",
+            &["value"],
+        ));
         let plans = planned_entrypoints(models).assured("the fixture schedule plans");
 
         assert_eq!(plans.routes().count(), 3);
@@ -858,10 +854,10 @@ mod tests {
             Some(&by_value_retention())
         );
 
-        let rebranch = plans
-            .reingestor(&named("rebranch"))
+        let reparametrize = plans
+            .reingestor(&named("reparametrize"))
             .assured("the reparametrization reingestor is planned");
-        let route = only_route(&rebranch.routes);
+        let route = only_route(&reparametrize.routes);
         assert!(matches!(
             route.parametrization,
             PlannedRouteParametrization::Constructed { .. }
@@ -882,10 +878,8 @@ mod tests {
             schema: named("value_key"),
             ttl: "90s".to_string(),
             partitions: nervix_models::ParametrizerPartitions::ONE,
-            eviction: Some(ParametrizerEviction::Lru {
-                max_branches: NonZeroU64::new(8)
-                    .assured("the fixture's branch capacity is a nonzero literal"),
-            }),
+            max_branches: NonZeroU64::new(8)
+                .assured("the fixture's branch capacity is a nonzero literal"),
         }));
         models.push(ingestor_with_params(
             "source",
@@ -909,7 +903,7 @@ mod tests {
             Some(&RouteBranchRetention {
                 parametrizer: parametrizer_name_for_relay("by_value"),
                 ttl: Duration::from_secs(90),
-                max_branches: NonZeroUsize::new(8),
+                max_branches: nonzero_ext::nonzero!(8usize),
             })
         );
     }
@@ -1026,6 +1020,7 @@ mod tests {
             mode: nervix_models::AckMode::Attached,
             materialized_state: Vec::new(),
             filter_where: None,
+            error_arms: nervix_models::ErrorArms::NONE,
         }));
 
         let error = planned_entrypoints(models).expect_err("a route is required");

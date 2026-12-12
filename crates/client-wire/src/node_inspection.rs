@@ -17,9 +17,9 @@ use flatbuffers::WIPOffset;
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_models::{
     ClusterNodeIncarnation, CudaProviderRegistration, Detected, ExecutionProviders, GpuDevice,
-    GpuDevices, GpuInventory, NodeInspection, NodeInspectionRecord, NodeInspectionRow, NodeLoss,
-    NodeProperties, NodeTags, OnnxRuntime, OnnxRuntimeDetection, PropertyText, TagKey, TagValue,
-    Timestamp, UndetectedReason,
+    GpuDevices, GpuInventory, HeldMemoryHolder, HeldMemoryLine, HeldMemoryReport, NodeHeldMemory,
+    NodeInspection, NodeInspectionRecord, NodeInspectionRow, NodeLoss, NodeProperties, NodeTags,
+    OnnxRuntime, OnnxRuntimeDetection, PropertyText, TagKey, TagValue, Timestamp, UndetectedReason,
 };
 
 use crate::{
@@ -41,6 +41,17 @@ wire_enum!(NODE_CUDA_REGISTRATIONS: CudaProviderRegistration => wire::NodeCudaRe
     Registered,
     NotInLibrary,
     RegistrationFailed,
+});
+
+wire_enum!(NODE_HELD_MEMORY_HOLDERS: HeldMemoryHolder => wire::NodeHeldMemoryHolder {
+    Ingest,
+    Buffers,
+    Relays,
+    WaitingForRoom,
+    Deliveries,
+    Emitters,
+    Generators,
+    State,
 });
 
 /// The lossless JSON projection shared by the server and native bindings.
@@ -80,6 +91,15 @@ fn encode_row<'fbb>(
         .as_ref()
         .map(|record| encode_record(record, encoder))
         .transpose()?;
+    let held_memory = row
+        .held_memory
+        .as_ref()
+        .map(|held| encode_held_memory(held, encoder))
+        .transpose()?;
+    let (held_memory_type, held_memory) = match held_memory {
+        Some(held) => (held.discriminant, Some(held.value)),
+        None => (wire::NodeHeldMemory::NONE, None),
+    };
     Ok(wire::NodeInspectionRow::create(
         encoder.fbb(),
         &wire::NodeInspectionRowArgs {
@@ -90,8 +110,55 @@ fn encode_row<'fbb>(
             terminating: Some(row.terminating),
             lost,
             record,
+            held_memory_type,
+            held_memory,
         },
     ))
+}
+
+fn encode_held_memory(
+    held: &NodeHeldMemory,
+    encoder: &mut Encoder<'_>,
+) -> Result<EncodedUnion<wire::NodeHeldMemory>, Report<WireEncodeError>> {
+    Ok(match held {
+        NodeHeldMemory::Reported(report) => {
+            encoder.entries("NodeHeldMemoryReport.lines", report.lines.len())?;
+            let mut lines = Vec::with_capacity(report.lines.len());
+            for line in &report.lines {
+                lines.push(wire::NodeHeldMemoryLine::create(
+                    encoder.fbb(),
+                    &wire::NodeHeldMemoryLineArgs {
+                        holder: Some(line.holder.into()),
+                        bytes: Some(line.bytes),
+                    },
+                ));
+                encoder.within_limit("NodeHeldMemoryReport.lines")?;
+            }
+            let lines = encoder.tables("NodeHeldMemoryReport.lines", &lines)?;
+            EncodedUnion::new(
+                wire::NodeHeldMemory::NodeHeldMemoryReport,
+                wire::NodeHeldMemoryReport::create(
+                    encoder.fbb(),
+                    &wire::NodeHeldMemoryReportArgs {
+                        total: Some(report.total_bytes),
+                        lines: Some(lines),
+                    },
+                ),
+            )
+        }
+        NodeHeldMemory::Unavailable { reason } => {
+            let reason = encoder.text("NodeHeldMemoryUnavailable.reason", reason)?;
+            EncodedUnion::new(
+                wire::NodeHeldMemory::NodeHeldMemoryUnavailable,
+                wire::NodeHeldMemoryUnavailable::create(
+                    encoder.fbb(),
+                    &wire::NodeHeldMemoryUnavailableArgs {
+                        reason: Some(reason),
+                    },
+                ),
+            )
+        }
+    })
 }
 
 fn encode_loss<'fbb>(
@@ -347,6 +414,7 @@ fn decode_row(
         .record()
         .map(|record| decode_record(decoder, record))
         .transpose()?;
+    let held_memory = decode_held_memory(decoder, row)?;
     Ok(NodeInspectionRow {
         name: decoder.name("NodeInspectionRow.name", row.name())?,
         live: decoder.required("NodeInspectionRow.live", row.live())?,
@@ -355,7 +423,41 @@ fn decode_row(
         terminating: decoder.required("NodeInspectionRow.terminating", row.terminating())?,
         lost,
         record,
+        held_memory,
     })
+}
+
+fn decode_held_memory(
+    decoder: Decoder<'_>,
+    row: wire::NodeInspectionRow<'_>,
+) -> Result<Option<NodeHeldMemory>, Report<WireDecodeError>> {
+    let kind = row.held_memory_type();
+    if kind == wire::NodeHeldMemory::NONE {
+        return Ok(None);
+    }
+    if let Some(report) = row.held_memory_as_node_held_memory_report() {
+        let entries = report.lines();
+        decoder.entries("NodeHeldMemoryReport.lines", entries.len())?;
+        let mut lines = Vec::with_capacity(entries.len());
+        for line in entries {
+            lines.push(HeldMemoryLine {
+                holder: decoder.required_enumeration("NodeHeldMemoryLine.holder", line.holder())?,
+                bytes: decoder.required("NodeHeldMemoryLine.bytes", line.bytes())?,
+            });
+        }
+        return Ok(Some(NodeHeldMemory::Reported(HeldMemoryReport {
+            total_bytes: decoder.required("NodeHeldMemoryReport.total", report.total())?,
+            lines,
+        })));
+    }
+    if let Some(unavailable) = row.held_memory_as_node_held_memory_unavailable() {
+        let reason =
+            decoder.check_text("NodeHeldMemoryUnavailable.reason", unavailable.reason())?;
+        return Ok(Some(NodeHeldMemory::Unavailable {
+            reason: reason.to_string(),
+        }));
+    }
+    Err(decoder.unknown_union("NodeHeldMemory", kind.0))
 }
 
 fn decode_loss(

@@ -119,10 +119,7 @@ impl<'a> LicensingClient<'a> {
         service: &'a SessionServiceImpl,
     ) -> Result<Self, Report<LicensingRequestError>> {
         let executor = service.inner.runtime.executor();
-        let environment = service
-            .inner
-            .licensing_test_support
-            .environment(executor.limits().management_event_bytes.as_u64());
+        let environment = service.inner.licensing_test_support.environment();
         let dns = service
             .inner
             .runtime
@@ -336,10 +333,7 @@ impl<'a> LicensingClient<'a> {
                     let signer = operation.signer(self, request_id).await?;
                     let executor = self.service.inner.runtime.executor();
                     let reservation = executor
-                        .reserve(
-                            MemoryClass::Management,
-                            executor.limits().management_event_bytes.as_u64(),
-                        )
+                        .reserve(MemoryClass::Management, self.environment.document_bytes())
                         .await
                         .change_context(LicensingRequestError::Admission)?;
                     let prepared = SignedRequest {
@@ -433,8 +427,13 @@ impl<'a> LicensingClient<'a> {
                         _ = sleep(jitter) => {},
                         _ = self.service.inner.licensing_requests.refresh_requested(), if matches!(&operation, Operation::Refresh { .. }) => {},
                     }
-                    backoff = backoff
-                        .checked_mul(2)
+                    let doubled = nervix_primitives::expect_lint!(
+                        nervix::hidden_tunable,
+                        "the licensing request backoff keeps doubling until its repair task \
+                         decides how it grows https://app.clickup.com/t/86bd8j4cq",
+                        backoff.checked_mul(2)
+                    );
+                    backoff = doubled
                         .assured("doubling a validated u32-seconds backoff fits Duration")
                         .min(self.backoff_max);
                 }
@@ -553,10 +552,7 @@ impl<'a> LicensingClient<'a> {
             .verified("an activated cluster has its signing identity");
         let executor = self.service.inner.runtime.executor();
         let reservation = executor
-            .reserve(
-                MemoryClass::Management,
-                executor.limits().management_event_bytes.as_u64(),
-            )
+            .reserve(MemoryClass::Management, self.environment.document_bytes())
             .await
             .change_context(LicensingRequestError::Admission)?;
         timeout(self.budget, async {

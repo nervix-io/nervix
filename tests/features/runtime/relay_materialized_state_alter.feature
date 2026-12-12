@@ -14,7 +14,7 @@ Feature: Altering relay materialized state
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( tenant string, seq integer );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE SCHEMA tenant_branch_schema ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch_schema TTL 5m;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch_schema TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY events SCHEMA event PARAMETRIZED BY by_tenant;
       CREATE VHOST edge http-{{test_id}}-materialized-add.example.com;
       CREATE HTTP ENDPOINT event_ingress ON edge PATH '/events';
@@ -23,7 +23,7 @@ Feature: Altering relay materialized state
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO events INHERIT ALL
         PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION events_subscription TO events;
       START;
       """
@@ -78,7 +78,7 @@ Feature: Altering relay materialized state
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( tenant string, seq integer );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE SCHEMA tenant_branch_schema ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch_schema TTL 5m;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch_schema TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY events SCHEMA event PARAMETRIZED BY by_tenant
         WITH MATERIALIZED STATE LAST BY TIMESTAMP;
       CREATE VHOST edge http-{{test_id}}-materialized-schema.example.com;
@@ -88,7 +88,7 @@ Feature: Altering relay materialized state
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO events INHERIT ALL
         PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     When http payload is posted to node "node-1" with host "http-{{test_id}}-materialized-schema.example.com" path "/events"
@@ -180,7 +180,7 @@ Feature: Altering relay materialized state
         FROM event_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO events INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE JUNCTION materialized_consumer FROM events UNPARAMETRIZED
         USING MATERIALIZED STATE events REQUIRED SKIP
         TO projected INHERIT ALL FLUSH IMMEDIATE;

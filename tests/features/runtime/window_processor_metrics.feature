@@ -26,7 +26,7 @@ Feature: Window processor metrics
         FROM WIRE SCHEMA metric_wire
         TO SCHEMA metric;
         CREATE IF NOT EXISTS SCHEMA tenant_branch ( tenant STRING );
-        CREATE IF NOT EXISTS PARAMETRIZER by_window_metrics_source SCHEMA tenant_branch TTL 5m;
+        CREATE IF NOT EXISTS PARAMETRIZER by_window_metrics_source SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
         CREATE RELAY metrics_input SCHEMA metric PARAMETRIZED BY by_window_metrics_source;
         CREATE RELAY metrics_summary SCHEMA metric_summary PARAMETRIZED BY by_window_metrics_source;
         CREATE VHOST edge http-{{test_id}}.example.com;
@@ -38,8 +38,7 @@ Feature: Window processor metrics
         INHERIT ALL
         PARAMETRIZED BY by_window_metrics_source
         SET tenant = message.tenant
-        FLUSH EACH 2s MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 2s MAX BATCH SIZE 1MiB;
         CREATE WINDOW PROCESSOR window_metrics_node FROM metrics_input
         WIDTH 3 MESSAGES
         STEP 3 MESSAGES

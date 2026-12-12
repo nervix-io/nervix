@@ -370,6 +370,28 @@ pub(super) struct GeneratorRouteBranchTaskState {
     pub(super) flush_timer: BranchBufferTimer,
     pub(super) pending: Vec<RelayMessage>,
     pending_bytes: u64,
+    /// What the pending messages carry, in the node's line for generators' output, until the
+    /// route flushes them or the state is dropped with them.
+    held: Option<nervix_execution::HeldBytes>,
+}
+
+/// How a generator's task reports its output to the node's held memory, resolved when the task
+/// starts.
+#[derive(Debug, Clone)]
+pub(super) struct GeneratorHeldOutput {
+    line: nervix_execution::HeldLine,
+    pool: crate::runtime_schema::HeldArrowPool,
+}
+
+impl GeneratorHeldOutput {
+    pub(super) fn of(executor: &nervix_execution::Executor) -> Self {
+        Self {
+            line: executor
+                .held_memory()
+                .line(nervix_models::HeldMemoryHolder::Generators),
+            pool: crate::runtime_schema::HeldArrowPool::of(executor),
+        }
+    }
 }
 
 impl GeneratorRouteBranchTaskState {
@@ -379,18 +401,31 @@ impl GeneratorRouteBranchTaskState {
         policy: RuntimeFlushPolicy,
         clock: &DomainClock,
         snapshot: &DomainExecutionSnapshot,
+        held: &GeneratorHeldOutput,
     ) -> BranchBufferTimingResult<bool> {
         self.flush_timer.arm_flush(policy, clock, snapshot)?;
         self.pending_bytes = self
             .pending_bytes
             .checked_add(message.record.batch().estimated_bytes())
             .assured("the count estimates generated rows this route already holds in memory");
+        // The program made this row: its buffers count in the node's total from now on, and its
+        // bytes in the line until the route lets the row go.
+        let batch = message.record.batch();
+        batch.claim(&held.pool);
+        let pending = self.held.get_or_insert_with(|| held.line.hold_shared(0));
+        pending.resize(
+            pending
+                .bytes()
+                .checked_add(batch.held_bytes())
+                .assured("the rows one route holds in memory fit in u64"),
+        );
         self.pending.push(message);
         Ok(policy.size_boundary_reached(self.pending_bytes))
     }
 
     fn take_pending(&mut self) -> Vec<RelayMessage> {
         self.pending_bytes = 0;
+        self.held = None;
         self.flush_timer.clear();
         std::mem::take(&mut self.pending)
     }
@@ -480,8 +515,10 @@ pub(super) async fn flush_generator_groups(
         output_services,
         task_events,
     } = context;
+    // Resolved once for the whole flush, never per batch.
+    let held = GeneratorHeldOutput::of(runtime.executor());
     for (_key, messages) in std::mem::take(pending_groups) {
-        let batch = match RelayRecordBatch::from_messages(output_schema.clone(), messages) {
+        let mut batch = match RelayRecordBatch::from_messages(output_schema.clone(), messages) {
             Ok(batch) => batch,
             Err(error) => {
                 task_events.report_error(format!(
@@ -493,17 +530,31 @@ pub(super) async fn flush_generator_groups(
                 continue;
             }
         };
-        if let Err(error) = runtime
+        // The flushed batch stays the generator's output until a relay takes it.
+        batch.claim_once(&held.pool);
+        let _output = held.line.hold_shared(batch.held_bytes());
+        let admitted = match runtime
             .ingest_stream_boundary_message(domain, output_relay, output_services, &batch)
             .await
         {
-            task_events.report_error(format!(
-                "failed to flush generator '{}' into relay '{}' in domain '{}'",
-                generator.as_str(),
-                output_relay.as_str(),
-                domain.as_str(),
-            ));
-            drop(error);
+            Ok(()) => batch.acks.len(),
+            Err(unadmitted) => {
+                task_events.report_error(format!(
+                    "failed to flush generator '{}' into relay '{}' in domain '{}'",
+                    generator.as_str(),
+                    output_relay.as_str(),
+                    domain.as_str(),
+                ));
+                // A remote owner can take a prefix before the remaining rows fail admission.
+                batch
+                    .acks
+                    .len()
+                    .checked_sub(unadmitted.acks.len())
+                    .assured("a relay refusal returns a suffix of the submitted batch")
+            }
+        };
+        for ack in &batch.acks[..admitted] {
+            ack.ack_success();
         }
     }
 }
@@ -662,6 +713,7 @@ impl Runtime {
                 return;
             };
             let mut routing = DomainRoutingCache::new(shared_routing);
+            let held_output = GeneratorHeldOutput::of(runtime.executor());
             let mut source_generation = MaterializedGenerationReadCache::default();
             let mut activity = DomainActivityGuard::new(generator_activity);
             let mut quiesce_activity = Some(NodeQuiesceWorkGuard::begin(quiesce_counters.clone()));
@@ -973,6 +1025,7 @@ impl Runtime {
                                                 *flush_policy,
                                                 &domain_clock,
                                                 &flush_snapshot,
+                                                &held_output,
                                             ) {
                                                 Ok(should_flush) => should_flush,
                                                 Err(error) => {
@@ -1267,6 +1320,7 @@ mod tests {
     use ordered_float::OrderedFloat;
 
     use super::*;
+    use crate::{runtime_ack::AckOutcome, runtime_schema::RuntimeValue};
 
     fn planned_route(output: ProcessorOutput, schema: Arc<CompiledSchema>) -> GeneratorRoutePlan {
         let program =
@@ -1281,7 +1335,118 @@ mod tests {
             output_schema: schema,
         }
     }
-    use crate::runtime_schema::RuntimeValue;
+    #[nervix_primitives::test]
+    async fn flushed_generator_rows_resolve_when_the_consumer_answers() {
+        let runtime = Runtime::default();
+        let domain = domain("generator_acknowledgements");
+        install_unpaced_test_domain(&runtime, &domain);
+        let generator = named("synth");
+        let relay = named("generated_rows");
+        let tracker = runtime.domain_ack_root_tracker(&domain);
+        let services = Arc::new(RelayBoundaryServices::new(
+            RelayBoundaryFanout::direct_with_capacity(nonzero_capacity(1)),
+            0,
+            0,
+            Vec::new(),
+            None,
+            RelayBranchPresences::single(Arc::new(BranchPresence::new())),
+            tracker.clone(),
+        ));
+        let mut consumer = services.add_local_runtime_consumer(AckMode::Attached);
+        let owner = runtime
+            .spawn_relay_owner_task(&domain, &relay, Unit::SINGLE, services.clone(), None)
+            .expect("the fixture relay owns one unit");
+        let schema = test_schema(&[("value", ParseAsType::I64)]);
+        let flush_context = || GeneratorFlushContext {
+            runtime: &runtime,
+            domain: &domain,
+            generator: &generator,
+            output_relay: &relay,
+            output_schema: &schema,
+            output_services: &services,
+            task_events: &runtime.inner.events,
+        };
+        let (accepted, accepted_completion) = AckSet::tracked_root(tracker.clone());
+        let (refused, refused_completion) = AckSet::tracked_root(tracker.clone());
+        let messages = vec![
+            RelayMessage {
+                key: None,
+                record: test_runtime_row([("value".to_string(), RuntimeValue::I64(1))]),
+                acks: accepted,
+            },
+            RelayMessage {
+                key: None,
+                record: test_runtime_row([("value".to_string(), RuntimeValue::I64(2))]),
+                acks: refused,
+            },
+        ];
+        let mut groups = vec![(None, messages)];
+        flush_generator_groups(flush_context(), &mut groups).await;
+
+        let budget = Duration::from_secs(5);
+        let delivered = nervix_primitives::time::timeout(budget, consumer.recv())
+            .await
+            .expect("the relay delivers the generated batch")
+            .expect("the attached consumer stays open");
+        let [accepted, refused] = delivered.acks.as_slice() else {
+            panic!("the consumer must receive one acknowledgement for each generated row");
+        };
+        assert_eq!(
+            runtime.local_domain_drain_status(&domain).outstanding_acks,
+            2,
+            "both rows still await a consumer",
+        );
+        accepted.ack_success();
+        const REFUSAL: &str = "consumer refused the generated row";
+        refused.no_ack(REFUSAL);
+
+        assert_eq!(
+            nervix_primitives::time::timeout(budget, refused_completion.wait())
+                .await
+                .expect("the refused row must finish"),
+            AckOutcome::NoAck(REFUSAL.to_string()),
+        );
+        assert_eq!(
+            nervix_primitives::time::timeout(budget, accepted_completion.wait())
+                .await
+                .expect("the accepted row must finish when its consumer answers"),
+            AckOutcome::Ack,
+        );
+        assert_eq!(
+            runtime.local_domain_drain_status(&domain).outstanding_acks,
+            0,
+            "a drain has no generated rows left"
+        );
+        drop(delivered);
+
+        owner
+            .stop(TaskStopWait::Finish {
+                report_after: budget,
+            })
+            .await
+            .expect("the relay owner should stop");
+
+        let (unadmitted, completion) = AckSet::tracked_root(tracker);
+        let mut groups = vec![(
+            None,
+            vec![RelayMessage {
+                key: None,
+                record: test_runtime_row([("value".to_string(), RuntimeValue::I64(3))]),
+                acks: unadmitted,
+            }],
+        )];
+        flush_generator_groups(flush_context(), &mut groups).await;
+        assert_eq!(
+            nervix_primitives::time::timeout(budget, completion.wait())
+                .await
+                .expect("the relay refusal must resolve the root"),
+            AckOutcome::NoAck("relay owner buffer is unavailable".to_string()),
+        );
+        assert_eq!(
+            runtime.local_domain_drain_status(&domain).outstanding_acks,
+            0
+        );
+    }
 
     #[test]
     fn generator_route_honors_each_size_boundary() {
@@ -1290,11 +1455,15 @@ mod tests {
             .snapshot()
             .assured("the fixture installs a running unpaced clock");
         let mut state = GeneratorRouteBranchTaskState::default();
+        let executor = nervix_execution::Executor::default();
+        let held = GeneratorHeldOutput::of(&executor);
+        let record = test_runtime_row([("value".to_string(), RuntimeValue::I64(7))]);
+        let carried = record.batch().held_bytes();
         let should_flush = state
             .enqueue(
                 RelayMessage {
                     key: None,
-                    record: test_runtime_row([("value".to_string(), RuntimeValue::I64(7))]),
+                    record,
                     acks: AckSet::empty(),
                 },
                 RuntimeFlushPolicy::Each {
@@ -1303,11 +1472,33 @@ mod tests {
                 },
                 &clock,
                 &snapshot,
+                &held,
             )
             .assured("the fixture clock and logical deadline belong to the same generation");
 
         assert!(should_flush);
-        assert_eq!(state.take_pending().len(), 1);
+        let report = executor.held_memory().report();
+        assert_eq!(
+            report.bytes_of(nervix_models::HeldMemoryHolder::Generators),
+            Some(carried),
+            "the pending row shows in the generators' line"
+        );
+        assert!(
+            report.total_bytes >= carried,
+            "the row's buffers count in the total"
+        );
+        let taken = state.take_pending();
+        assert_eq!(taken.len(), 1);
+        assert_eq!(
+            executor
+                .held_memory()
+                .report()
+                .bytes_of(nervix_models::HeldMemoryHolder::Generators),
+            Some(0),
+            "the line lets the row go with the flush"
+        );
+        drop(taken);
+        assert_eq!(executor.held_memory().report().total_bytes, 0);
         assert!(state.pending.is_empty());
         assert!(state.flush_timer.deadline().is_none());
     }
@@ -1444,7 +1635,7 @@ mod tests {
         let executor = single_worker_executor();
         let output = accepted_work_after_cpu_room(
             &executor,
-            nervix_execution::CpuClass::Data,
+            nervix_execution::CpuSemaphore::DataPath,
             execute_generator_program_on_context(
                 &executor,
                 &program,

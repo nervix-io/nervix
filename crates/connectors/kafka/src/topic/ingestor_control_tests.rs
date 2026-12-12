@@ -297,6 +297,7 @@ async fn a_full_command_budget_holds_the_control_job_back_until_its_deadline() {
     let mut ingestor = domain_ingestor(&broker, &host).await;
     // The open ingestor already holds the charge of its consumer's retirement.
     let commands = executor.snapshot().commands_memory;
+    let submitted = executor.connector_blocking().submitted;
     let _held = executor
         .try_reserve(
             MemoryClass::Commands,
@@ -318,7 +319,7 @@ async fn a_full_command_budget_holds_the_control_job_back_until_its_deadline() {
         report.downcast_ref::<AdmissionError>().is_none(),
         "a full class held the job back without refusing it: {report:?}"
     );
-    assert_eq!(executor.connector_blocking().submitted, 0);
+    assert_eq!(executor.connector_blocking().submitted, submitted);
 }
 
 /// A control job that finds the only connector worker busy waits for it rather than being refused,
@@ -394,6 +395,7 @@ async fn a_cancelled_control_call_finishes_before_the_next_can_mutate_its_consum
     let executor = Executor::default();
     let host = domain_host(&executor);
     let ingestor = domain_ingestor(&broker, &host).await;
+    let before = executor.connector_blocking().submitted;
     let (started, has_started) = oneshot::channel();
     let (release, released) = oneshot::channel();
     let mut first = Box::pin(ingestor.control.run(&ingestor.consumer, move |_, _| {
@@ -420,7 +422,8 @@ async fn a_cancelled_control_call_finishes_before_the_next_can_mutate_its_consum
         .assured("the first operation remains held until the second is polled");
     assert!(poll.is_pending());
     assert_eq!(
-        admitted_before_release, 1,
+        admitted_before_release,
+        before + 1,
         "cancelling a caller cannot let another operation overtake its native mutation"
     );
     second

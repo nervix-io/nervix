@@ -38,7 +38,7 @@ Feature: Error classes, the producing node and the outside system's code
         FROM WIRE SCHEMA reading_wire
         TO SCHEMA reading;
       CREATE SCHEMA tenant_branch ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY readings SCHEMA reading PARAMETRIZED BY by_tenant;
       CREATE RELAY ratios SCHEMA reading PARAMETRIZED BY by_tenant;
       CREATE RELAY scoring_errors SCHEMA scoring_error PARAMETRIZED BY by_tenant;
@@ -51,8 +51,7 @@ Feature: Error classes, the producing node and the outside system's code
         INHERIT ALL
         PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE JUNCTION scorer
         FROM readings
         PARAMETRIZED BY by_tenant
@@ -143,8 +142,7 @@ Feature: Error classes, the producing node and the outside system's code
         TO readings
         INHERIT ALL
         UNPARAMETRIZED
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE JUNCTION scorer
         FROM readings
         UNPARAMETRIZED

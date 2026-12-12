@@ -1,11 +1,17 @@
-//! The deadlines a ZeroMQ client's keys set on its PUSH emitter: connecting to the peer within
-//! `connect_timeout_ms`, and each send within `timeout_ms`.
+//! The bounds a ZeroMQ client's keys set on its PUSH emitter: connecting to the peer within
+//! `connect_timeout_ms`, each send within `timeout_ms`, and each peer's handshake within
+//! `max_message_size`.
 //!
 //! Each test drives the production emitter against a loopback peer: a port that refuses every
-//! connection, a listener that takes a connection and never greets it, or a PULL socket that
-//! completes the ZMTP handshake and then reads a connection only while something receives from it.
+//! connection, a listener that takes a connection and never greets it, a scripted peer whose
+//! handshake announces more than the client admits, or a PULL socket that completes the ZMTP
+//! handshake and then reads a connection only while something receives from it.
 
-use std::{io, time::Duration};
+use std::{
+    io,
+    net::{Ipv4Addr, SocketAddr},
+    time::Duration,
+};
 
 use error_stack::Report;
 use meticulous::{OptionExt as _, ResultExt as _};
@@ -23,6 +29,7 @@ use nervix_primitives::{
 use zeromq::{PullSocket, Socket as _, SocketRecv as _, ZmqError};
 
 use super::{ZEROMQ, ZeroMqPushEmitter, ZeroMqPushEmitterError};
+use crate::scripted_peer::{AnnouncedFrame, ScriptedPeer, TERABYTE};
 
 /// How long a test waits for an open or a publish before it reports that nothing bounded the
 /// wait. On a paused clock it passes as soon as nothing else is pending.
@@ -36,6 +43,10 @@ const LARGER_THAN_THE_CONNECTION: usize = 16 * 1024 * 1024;
 /// How long a peer may take to read one message once it starts reading. Generous, because the
 /// read ends as soon as the message arrives.
 const READ_BOUND: Duration = Duration::from_secs(60);
+
+/// The client's `max_message_size`: a PUSH socket reads only its peers' handshake, which is far
+/// smaller.
+const MESSAGE_SIZE: &str = "1048576";
 
 fn entries(pairs: &[(&str, &str)]) -> Vec<ClientConfigEntry> {
     pairs
@@ -130,9 +141,13 @@ async fn a_failed_bind_keeps_its_typed_cause_and_the_same_owner_can_resume() {
         .assured("a loopback TCP port is available");
     let address = occupied.local_addr().assured("the listener is bound");
     let address = format!("tcp://{address}");
-    let mut emitter = prepared(&[("addr", &address), ("bind", "true")])
-        .await
-        .assured("opening prepares the occupied address without binding it");
+    let mut emitter = prepared(&[
+        ("addr", &address),
+        ("max_message_size", MESSAGE_SIZE),
+        ("bind", "true"),
+    ])
+    .await
+    .assured("opening prepares the occupied address without binding it");
     let resumed = timeout(READ_BOUND, emitter.resume())
         .await
         .assured("the occupied bind returns");
@@ -184,9 +199,13 @@ async fn opening_prepares_configuration_without_dialling_or_binding() {
     let (_occupied, address) = refusing_address();
     let started = Instant::now();
     for bind in ["false", "true"] {
-        let mut emitter = prepared(&[("addr", &address), ("bind", bind)])
-            .await
-            .assured("opening uses no socket even when the port is occupied");
+        let mut emitter = prepared(&[
+            ("addr", &address),
+            ("max_message_size", MESSAGE_SIZE),
+            ("bind", bind),
+        ])
+        .await
+        .assured("opening uses no socket even when the port is occupied");
         assert!(emitter.needs_resume());
         assert_eq!(started.elapsed(), Duration::ZERO);
     }
@@ -194,7 +213,13 @@ async fn opening_prepares_configuration_without_dialling_or_binding() {
 
 #[nervix_primitives::test]
 async fn invalid_bind_is_a_configuration_refusal_before_the_socket_opens() {
-    let error = match prepared(&[("addr", "tcp://127.0.0.1:not-a-port"), ("bind", "yes")]).await {
+    let error = match prepared(&[
+        ("addr", "tcp://127.0.0.1:not-a-port"),
+        ("max_message_size", MESSAGE_SIZE),
+        ("bind", "yes"),
+    ])
+    .await
+    {
         Ok(_) => panic!("an invalid bind value cannot open a socket"),
         Err(error) => error,
     };
@@ -213,7 +238,7 @@ async fn a_connect_the_driver_refuses_names_the_address_and_keeps_the_cause() {
     // deadline is involved.
     let address = "tcp://127.0.0.1:not-a-port";
 
-    let failure = connected(&[("addr", address)])
+    let failure = connected(&[("addr", address), ("max_message_size", MESSAGE_SIZE)])
         .await
         .err()
         .assured("the driver cannot connect to an endpoint without a port");
@@ -275,10 +300,14 @@ async fn a_resume_whose_peer_refuses_every_connection_fails_at_connect_timeout_m
     let (_refusing, address) = refusing_address();
     let started = Instant::now();
 
-    let failure = connected(&[("addr", &address), ("connect_timeout_ms", "1000")])
-        .await
-        .err()
-        .assured("a peer that refuses every connection never accepts the emitter");
+    let failure = connected(&[
+        ("addr", &address),
+        ("max_message_size", MESSAGE_SIZE),
+        ("connect_timeout_ms", "1000"),
+    ])
+    .await
+    .err()
+    .assured("a peer that refuses every connection never accepts the emitter");
 
     assert_eq!(started.elapsed(), Duration::from_secs(1));
     assert_eq!(
@@ -314,10 +343,14 @@ async fn a_resume_whose_peer_never_answers_its_handshake_fails_at_connect_timeou
     });
     let started = Instant::now();
 
-    let failure = connected(&[("addr", &address), ("connect_timeout_ms", "1000")])
-        .await
-        .err()
-        .assured("a peer that never greets the emitter never completes the handshake");
+    let failure = connected(&[
+        ("addr", &address),
+        ("max_message_size", MESSAGE_SIZE),
+        ("connect_timeout_ms", "1000"),
+    ])
+    .await
+    .err()
+    .assured("a peer that never greets the emitter never completes the handshake");
 
     assert_eq!(started.elapsed(), Duration::from_secs(1));
     assert_eq!(
@@ -342,7 +375,7 @@ async fn a_resume_without_connect_timeout_ms_takes_the_default_deadline() {
     let (_refusing, address) = refusing_address();
     let started = Instant::now();
 
-    let failure = connected(&[("addr", &address)])
+    let failure = connected(&[("addr", &address), ("max_message_size", MESSAGE_SIZE)])
         .await
         .err()
         .assured("a peer that refuses every connection never accepts the emitter");
@@ -362,10 +395,15 @@ async fn a_deadline_that_breaks_the_rule_fails_the_open_as_invalid_configuration
     for bind in ["false", "true"] {
         for key in ["connect_timeout_ms", "timeout_ms"] {
             for value in ["0", "1s", ""] {
-                let failure = prepared(&[("addr", &address), ("bind", bind), (key, value)])
-                    .await
-                    .err()
-                    .assured("a deadline that breaks the rule never opens a socket");
+                let failure = prepared(&[
+                    ("addr", &address),
+                    ("max_message_size", MESSAGE_SIZE),
+                    ("bind", bind),
+                    (key, value),
+                ])
+                .await
+                .err()
+                .assured("a deadline that breaks the rule never opens a socket");
                 assert_eq!(
                     failure.current_context(),
                     &EmitterOpenError::InvalidConfiguration {
@@ -381,9 +419,13 @@ async fn a_deadline_that_breaks_the_rule_fails_the_open_as_invalid_configuration
 #[nervix_primitives::test]
 async fn a_send_to_a_peer_that_stops_reading_fails_at_timeout_ms() {
     let (_peer, address) = pull_peer().await;
-    let mut connector = connected(&[("addr", &address), ("timeout_ms", "2000")])
-        .await
-        .assured("the peer completes the handshake");
+    let mut connector = connected(&[
+        ("addr", &address),
+        ("max_message_size", MESSAGE_SIZE),
+        ("timeout_ms", "2000"),
+    ])
+    .await
+    .assured("the peer completes the handshake");
     // The send fills every buffer between the emitter and the peer and then waits for room, which
     // the peer never makes; the clock stops so the deadline is measured exactly.
     pause();
@@ -423,9 +465,13 @@ async fn a_send_to_a_peer_that_stops_reading_fails_at_timeout_ms() {
 #[nervix_primitives::test]
 async fn a_send_its_peer_reads_within_timeout_ms_delivers_the_message() {
     let (mut peer, address) = pull_peer().await;
-    let mut connector = connected(&[("addr", &address), ("timeout_ms", "2000")])
-        .await
-        .assured("the peer completes the handshake");
+    let mut connector = connected(&[
+        ("addr", &address),
+        ("max_message_size", MESSAGE_SIZE),
+        ("timeout_ms", "2000"),
+    ])
+    .await
+    .assured("the peer completes the handshake");
     let reader = spawn(async move {
         let received = timeout(READ_BOUND, peer.recv()).await;
         let Ok(received) = received else {
@@ -450,7 +496,7 @@ async fn a_send_its_peer_reads_within_timeout_ms_delivers_the_message() {
 #[nervix_primitives::test]
 async fn a_send_without_timeout_ms_waits_for_its_peer_to_read() {
     let (mut peer, address) = pull_peer().await;
-    let mut connector = connected(&[("addr", &address)])
+    let mut connector = connected(&[("addr", &address), ("max_message_size", MESSAGE_SIZE)])
         .await
         .assured("the peer completes the handshake");
     pause();
@@ -485,9 +531,13 @@ async fn a_send_without_timeout_ms_waits_for_its_peer_to_read() {
 #[nervix_primitives::test]
 async fn a_send_with_no_peer_connected_fails_without_holding_the_message() {
     // A bound PUSH socket that no peer has connected to. The driver hands every message back.
-    let mut connector = connected(&[("addr", "tcp://127.0.0.1:0"), ("bind", "true")])
-        .await
-        .assured("a loopback TCP port is available");
+    let mut connector = connected(&[
+        ("addr", "tcp://127.0.0.1:0"),
+        ("max_message_size", MESSAGE_SIZE),
+        ("bind", "true"),
+    ])
+    .await
+    .assured("a loopback TCP port is available");
 
     let outcome = publish(&mut connector, 1_024).await;
 
@@ -550,9 +600,13 @@ async fn a_push_emitter_whose_peer_answers_nothing_fails_transiently_and_verifie
         .assured("a loopback TCP port is available");
     let address = occupied.local_addr().assured("the listener is bound");
     let address = format!("tcp://{address}");
-    let mut emitter = prepared(&[("addr", &address), ("bind", "true")])
-        .await
-        .assured("opening prepares the occupied address without binding it");
+    let mut emitter = prepared(&[
+        ("addr", &address),
+        ("max_message_size", MESSAGE_SIZE),
+        ("bind", "true"),
+    ])
+    .await
+    .assured("opening prepares the occupied address without binding it");
     let resumed = timeout(READ_BOUND, emitter.resume())
         .await
         .assured("the occupied bind returns");
@@ -582,6 +636,146 @@ async fn a_push_emitter_whose_peer_answers_nothing_fails_transiently_and_verifie
     assert_eq!(
         failure.current_context().outcome(),
         nervix_models::ConnectorOutcome::Transient
+    );
+    emitter.close().await.assured("the bound socket closes");
+}
+
+/// A loopback listener for a scripted peer, and the address the emitter dials to reach it.
+async fn scripted_listener() -> (TcpListener, String) {
+    let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+        .await
+        .assured("a loopback TCP port is available");
+    let address = listener
+        .local_addr()
+        .assured("a bound listener has an address");
+    (listener, format!("tcp://{address}"))
+}
+
+/// A peer whose handshake announces a `READY` larger than the client's `max_message_size` fails
+/// the connect with the driver's refusal beneath the step, before anything is reserved for the
+/// frame: a terabyte announced in a nine-byte header would abort the process if it were reserved.
+#[nervix_primitives::test]
+async fn a_connect_whose_peer_announces_a_handshake_above_max_message_size_fails_with_the_refusal()
+{
+    let (listener, address) = scripted_listener().await;
+    let hostile = spawn(async move {
+        let mut peer = ScriptedPeer::accept(&listener).await;
+        peer.greet().await;
+        peer.announce(AnnouncedFrame::Command, TERABYTE).await;
+        peer.closed_within(READ_BOUND).await
+    });
+
+    let failure = connected(&[("addr", &address), ("max_message_size", "1024")])
+        .await
+        .err()
+        .assured("a READY that announces a terabyte fails the connect");
+
+    let shown = assert_driver_cause_beneath(
+        &failure,
+        &ZeroMqPushEmitterError::Connect {
+            addr: address.clone(),
+        },
+    );
+    assert!(
+        shown.contains("exceeds the maximum message size of 1024 bytes"),
+        "the driver's refusal names the limit: {shown}"
+    );
+    assert!(
+        hostile.await.assured("the scripted peer's task completes"),
+        "the emitter closes the connection whose handshake it refused"
+    );
+}
+
+/// A peer that answers the handshake with a command the emitter cannot parse, an empty command
+/// frame where its `READY` belongs, fails the connect with the driver's refusal beneath the step,
+/// and the emitter closes that connection.
+#[nervix_primitives::test]
+async fn a_connect_whose_peer_answers_with_an_empty_command_fails_with_the_refusal() {
+    let (listener, address) = scripted_listener().await;
+    let hostile = spawn(async move {
+        let mut peer = ScriptedPeer::accept(&listener).await;
+        peer.greet().await;
+        peer.send_command_frame(&[]).await;
+        peer.closed_within(READ_BOUND).await
+    });
+
+    let failure = connected(&[("addr", &address), ("max_message_size", MESSAGE_SIZE)])
+        .await
+        .err()
+        .assured("an empty command where the READY belongs fails the connect");
+
+    assert_driver_cause_beneath(
+        &failure,
+        &ZeroMqPushEmitterError::Connect {
+            addr: address.clone(),
+        },
+    );
+    assert!(
+        hostile.await.assured("the scripted peer's task completes"),
+        "the emitter closes the connection whose handshake it could not parse"
+    );
+}
+
+/// A peer that answers the handshake with a message of thousands of empty frames in one write,
+/// where its `READY` belongs, fails the connect with the driver's refusal beneath the step. The
+/// emitter decodes the frames one after another, so the thousands of frames one read holds never
+/// deepen the stack of the task that connects.
+#[nervix_primitives::test]
+async fn a_connect_whose_peer_answers_with_thousands_of_empty_frames_fails_with_the_refusal() {
+    let (listener, address) = scripted_listener().await;
+    let hostile = spawn(async move {
+        let mut peer = ScriptedPeer::accept(&listener).await;
+        peer.greet().await;
+        // 16,385 frames count 524,320 bytes, within the client's limit of 1 MiB.
+        peer.send_empty_frames(16_384).await;
+        peer.send_message_frame(false, &[]).await;
+        peer.closed_within(READ_BOUND).await
+    });
+
+    let failure = connected(&[("addr", &address), ("max_message_size", MESSAGE_SIZE)])
+        .await
+        .err()
+        .assured("a message where the READY belongs fails the connect");
+
+    assert_driver_cause_beneath(
+        &failure,
+        &ZeroMqPushEmitterError::Connect {
+            addr: address.clone(),
+        },
+    );
+    assert!(
+        hostile.await.assured("the scripted peer's task completes"),
+        "the emitter closes the connection whose handshake it refused"
+    );
+}
+
+/// A bound socket drops a peer whose handshake announces a `READY` larger than the client's
+/// `max_message_size`, and keeps its socket for its other peers.
+#[nervix_primitives::test]
+async fn a_bound_socket_drops_a_peer_whose_handshake_announces_more_than_max_message_size() {
+    let (listener, address) = scripted_listener().await;
+    let bound = listener
+        .local_addr()
+        .assured("a bound listener has an address");
+    drop(listener);
+    let mut emitter = connected(&[
+        ("addr", &address),
+        ("max_message_size", "1024"),
+        ("bind", "true"),
+    ])
+    .await
+    .assured("the released loopback port binds");
+    let mut hostile = ScriptedPeer::connect(bound).await;
+    hostile.greet().await;
+    hostile.announce(AnnouncedFrame::Command, TERABYTE).await;
+
+    assert!(
+        hostile.closed_within(READ_BOUND).await,
+        "the socket keeps the connection of a peer whose READY announced a terabyte"
+    );
+    assert!(
+        !emitter.needs_resume(),
+        "the emitter keeps its bound socket for its other peers"
     );
     emitter.close().await.assured("the bound socket closes");
 }

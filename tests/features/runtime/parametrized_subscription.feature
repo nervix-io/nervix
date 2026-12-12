@@ -32,7 +32,7 @@ Feature: Parametrized session subscriptions
       );
 
       CREATE PARAMETRIZER by_sensitive_tenant
-        SCHEMA sensitive_tenant_branch TTL 5m;
+        SCHEMA sensitive_tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
 
       CREATE RELAY public_notifications
         SCHEMA public_notification
@@ -51,8 +51,7 @@ Feature: Parametrized session subscriptions
               user_id = message.user_id
           PARAMETRIZED BY by_sensitive_tenant
           SET tenant = message.tenant
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
 
       CREATE SUBSCRIPTION public_notifications_subscription TO public_notifications;
       START;
@@ -95,7 +94,7 @@ Feature: Parametrized session subscriptions
         FROM WIRE SCHEMA notification_wire
         TO SCHEMA notification;
         CREATE IF NOT EXISTS SCHEMA user_id_tenant_branch ( user_id I64, tenant STRING );
-        CREATE IF NOT EXISTS PARAMETRIZER by_mqtt_notifications SCHEMA user_id_tenant_branch TTL 5m;
+        CREATE IF NOT EXISTS PARAMETRIZER by_mqtt_notifications SCHEMA user_id_tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
         CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_mqtt_notifications;
         CREATE MQTT CLIENT mqtt_main
         CONFIG {
@@ -112,8 +111,7 @@ Feature: Parametrized session subscriptions
           PARAMETRIZED BY by_mqtt_notifications
           SET user_id = message.user_id,
               tenant = message.tenant
-          FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+          FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE SUBSCRIPTION notifications_subscription TO notifications;
         START;
       """
@@ -165,7 +163,7 @@ Feature: Parametrized session subscriptions
         FROM WIRE SCHEMA notification_wire
         TO SCHEMA notification;
         CREATE IF NOT EXISTS SCHEMA user_id_tenant_branch ( user_id I64, tenant STRING );
-        CREATE IF NOT EXISTS PARAMETRIZER by_mqtt_notifications SCHEMA user_id_tenant_branch TTL 5m;
+        CREATE IF NOT EXISTS PARAMETRIZER by_mqtt_notifications SCHEMA user_id_tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
         CREATE RELAY notifications
         SCHEMA notification
         PARAMETRIZED BY by_mqtt_notifications
@@ -185,8 +183,7 @@ Feature: Parametrized session subscriptions
           PARAMETRIZED BY by_mqtt_notifications
           SET user_id = message.user_id,
               tenant = message.tenant
-          FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+          FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       """
     When these Plexus commands fail with "targets namespace 'branch'"
       """

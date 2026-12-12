@@ -5,10 +5,12 @@
 //!
 //! - **Owns.** The pooled client of a Redis `CLIENT`: opening the node's one pool of command
 //!   connections, trying every address of a new connection at once, Redis's setup and check of each
-//!   of them, the `connect_timeout_ms` that bounds opening one and checking one out, keeping the
-//!   declared minimum established, checked-out connections counted with idle ones, and the idle and
-//!   maximum lifetimes it retires them at. The emitter: publishing each record to its channel on a
-//!   connection it borrows for that record alone, and what Redis's answer makes of the record.
+//!   of them, the `connect_timeout_ms` that bounds opening one and checking one out, the
+//!   `timeout_ms` that bounds Redis's answer to each command, keeping the declared minimum
+//!   established, checked-out connections counted with idle ones, and the idle and maximum
+//!   lifetimes it retires them at. The emitter: publishing each record to its channel on a
+//!   connection it borrows for that record alone, and what Redis's answer, or its absence within
+//!   `timeout_ms`, makes of the record.
 //! - **Depends on.** The connector contract's record emitter, its pooled client and the lease on
 //!   one, this crate's connections of a client and its keeper of a pool's minimum, the node's DNS
 //!   resolver, vocabulary values, `error-stack`, `redis`, `bb8`, `futures-util`'s joins, and the
@@ -56,12 +58,6 @@ impl nervix_connector::EmitterConnector for RedisPubSubEmitter {
 #[cfg(test)]
 #[cfg_attr(
     nervix_lint,
-    nervix::layer(harness, reason = "test module remains outside product execution")
-)]
-mod counting_redis;
-#[cfg(test)]
-#[cfg_attr(
-    nervix_lint,
     nervix::layer(harness, reason = "tests remain outside product execution")
 )]
 mod event_tests;
@@ -86,19 +82,20 @@ pub use ingestor::{
 };
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_connector::{
-    ConfiguredDeadline, EmitterFinish, EmitterFinishResult, EmitterHost, EmitterLifecycle,
-    EmitterOpenError, EmitterRecord, EmitterRecordId, EmitterStartResult, EmitterWriteError,
-    HostTrustReading, PerRecordOutcome, PooledClient, PooledClientHost, PooledClientLease,
-    RecordEmitter, optional_client_config_value,
+    ClientPlaces, ConfiguredDeadline, EmitterFinish, EmitterFinishResult, EmitterHost,
+    EmitterLifecycle, EmitterOpenError, EmitterRecord, EmitterRecordId, EmitterStartResult,
+    EmitterWriteError, HostTrustReading, PerRecordOutcome, PooledClient, PooledClientHost,
+    PooledClientLease, RecordEmitter, optional_client_config_value,
 };
 use nervix_dns::{DnsResolver, LookupShare};
 use nervix_models::{
     ClientConfigEntry, ClientConfigSchema, ClientDeadline, ClientPoolBounds, ConnectorKind,
-    ConnectorOutcome, ExternalOutcomeDeclaration, REDIS_PUBSUB_EXTERNAL_CODES, RedisChannelName,
+    ConnectorOutcome, DEFAULT_REDIS_COMMAND_TIMEOUT, ExternalOutcomeDeclaration,
+    REDIS_PUBSUB_EXTERNAL_CODES, RedisChannelName,
 };
 use nervix_primitives::{
     publication::ArcSwapOption,
-    sync::{Arc, StdArc},
+    sync::{Arc, OwnedSemaphorePermit, StdArc},
     task::{AbortOnDropHandle, spawn},
     time::{Instant, timeout},
 };
@@ -133,6 +130,9 @@ pub enum RedisCommandPoolError {
     /// One of the pool's lifetimes breaks the client schema's value rule.
     #[error("invalid {connector} client {key}", connector = ConnectorKind::Redis)]
     InvalidPoolLifetime { key: &'static str },
+    /// The client's `timeout_ms` breaks the deadline rule, which the cause beneath names.
+    #[error("invalid {connector} client timeout_ms", connector = ConnectorKind::Redis)]
+    InvalidTimeout,
     /// Setting up a command connection failed or ran out of time.
     #[error("failed to set up the {connector} command connection", connector = ConnectorKind::Redis)]
     CommandSetup,
@@ -142,10 +142,14 @@ pub enum RedisCommandPoolError {
 }
 
 /// Opens each physical command connection of the pool, within the client's `connect_timeout_ms`:
-/// name resolution, the connection, TLS, Redis's own setup and the first `PING`.
+/// name resolution, the connection, TLS, Redis's own setup and the first `PING`. Each connection it
+/// opens waits at most the client's `timeout_ms` for Redis to answer a command.
 pub struct RedisCommandManager {
     server: RedisServer,
     dns: DnsResolver,
+    /// How long a connection waits for Redis to answer one command: the checkout's `PING` or a
+    /// `PUBLISH`.
+    command_timeout: ConfiguredDeadline,
     refusals: CommandConnectionRefusals,
     /// Handed to every connection this manager opens, which signals it when it closes.
     closures: ConnectionClosures,
@@ -205,13 +209,13 @@ impl RedisCommandManager {
         set_up?;
         // Redis is set up on the stream already, so the driver is left nothing to ask for.
         let nothing_to_set_up = RedisConnectionInfo::default().set_skip_set_lib_name();
-        let (connection, driver) = MultiplexedConnection::new_with_config(
-            &nothing_to_set_up,
-            stream,
-            AsyncConnectionConfig::new(),
-        )
-        .await
-        .change_context(RedisCommandPoolError::CommandSetup)?;
+        // The client's deadline replaces the half second the driver would otherwise give an answer.
+        let answers =
+            AsyncConnectionConfig::new().set_response_timeout(Some(self.command_timeout.bound()));
+        let (connection, driver) =
+            MultiplexedConnection::new_with_config(&nothing_to_set_up, stream, answers)
+                .await
+                .change_context(RedisCommandPoolError::CommandSetup)?;
         Ok(RedisCommandConnection {
             connection,
             database: settings.db(),
@@ -284,7 +288,8 @@ impl Drop for RedisCommandConnection {
 /// minimum of established connections, counting the ones publishers have checked out with the idle
 /// ones, and opens another only for a publisher that finds none idle. It closes a connection idle
 /// for the client's `pool_idle_timeout_ms` or older than its `pool_max_lifetime_ms`, then opens
-/// connections again to keep the minimum.
+/// connections again to keep the minimum. Every connection waits at most the client's `timeout_ms`
+/// for Redis to answer one command, half a second where the client leaves the key out.
 #[derive(Clone, Debug)]
 pub struct RedisCommandPool {
     shared: Arc<RedisCommandPoolShared>,
@@ -299,14 +304,18 @@ struct RedisCommandPoolShared {
     _minimum: Option<PoolMinimum>,
 }
 
-/// The pool's connections, and the deadline that every checkout and every new connection keeps.
+/// The pool's connections, the deadline that every checkout and every new connection keeps, and
+/// the one every answer to a command keeps.
 ///
 /// The task keeping the pool's minimum holds its own copy, so it never holds the handles that stop
 /// it.
 #[derive(Clone, Debug)]
 struct CommandConnections {
     connections: bb8::Pool<RedisCommandManager>,
+    places: Arc<ClientPlaces>,
     connect_timeout: ConfiguredDeadline,
+    /// The client's `timeout_ms`, which the publish whose answer ran out of it names.
+    command_timeout: ConfiguredDeadline,
     refusals: CommandConnectionRefusals,
 }
 
@@ -343,6 +352,17 @@ impl CommandConnectionRefusals {
 }
 
 impl CommandConnections {
+    async fn borrow(
+        &self,
+    ) -> Result<CommandBorrow<'_>, bb8::RunError<Report<RedisCommandPoolError>>> {
+        let place = self.places.acquire().await;
+        let connection = self.connections.get().await?;
+        Ok(CommandBorrow {
+            connection,
+            _place: place,
+        })
+    }
+
     /// Open `minimum` connections into the pool before anything borrows from it.
     ///
     /// Nothing else holds the pool yet, so each one fits its maximum, and a connection that fails
@@ -390,7 +410,7 @@ impl KeptPool for CommandConnections {
     }
 
     async fn restore(&self, restoration: Restoration) -> Result<(), Report<PoolMinimumError>> {
-        let checkouts = (0..restoration.checkouts.get()).map(|_| self.connections.get());
+        let checkouts = (0..restoration.checkouts.get()).map(|_| self.borrow());
         // Every checkout is held until all of them finish, so the idle connections are taken once
         // and the pool opens one for each checkout left without one.
         let held = futures_util::future::join_all(checkouts).await;
@@ -411,6 +431,12 @@ impl KeptPool for CommandConnections {
 
 /// One command connection borrowed from that pool, returned when it is dropped.
 pub type RedisPooledConnection<'pool> = bb8::PooledConnection<'pool, RedisCommandManager>;
+
+/// A borrow retains its place until the driver connection has been returned.
+struct CommandBorrow<'pool> {
+    connection: RedisPooledConnection<'pool>,
+    _place: OwnedSemaphorePermit,
+}
 
 impl RedisCommandPool {
     /// Opens the pool of the client `config` declares through the services of its node, sized by
@@ -437,12 +463,15 @@ impl RedisCommandPool {
         .await
         .change_context(RedisCommandPoolError::Client)?;
         let connect_timeout = server.connect_timeout();
+        let command_timeout = ConfiguredDeadline::timeout_or(config, DEFAULT_REDIS_COMMAND_TIMEOUT)
+            .change_context(RedisCommandPoolError::InvalidTimeout)?;
         let lifetimes = RedisPoolLifetimes::read(config)?;
         let closures = ConnectionClosures::default();
         let refusals = CommandConnectionRefusals::default();
         let manager = RedisCommandManager {
             server,
             dns,
+            command_timeout,
             refusals: refusals.clone(),
             closures: closures.clone(),
         };
@@ -465,7 +494,9 @@ impl RedisCommandPool {
             .build_unchecked(manager);
         let commands = CommandConnections {
             connections,
+            places: Arc::new(ClientPlaces::new(bounds.maximum())),
             connect_timeout,
+            command_timeout,
             refusals,
         };
         let minimum = match NonZeroU32::new(bounds.minimum()) {
@@ -625,11 +656,11 @@ impl RedisPubSubEmitter {
     }
 
     /// Borrow a command connection for one publish, publishing the wait until the pool hands one
-    /// over. The connection returns to the pool as soon as the publish completes, and a pool that
-    /// hands none over within the client's `connect_timeout_ms` fails the publish naming it.
-    async fn connection(&self) -> Result<RedisPooledConnection<'_>, Report<EmitterWriteError>> {
+    /// over. Waiting for a busy connection is outside `connect_timeout_ms`, which starts when the
+    /// borrower has a place and the driver can open or check the connection.
+    async fn connection(&self) -> Result<CommandBorrow<'_>, Report<EmitterWriteError>> {
         let commands = &self.pool.client().shared.commands;
-        let borrowed = self.pool.checkout(commands.connections.get()).await;
+        let borrowed = self.pool.checkout(commands.borrow()).await;
         // A checkout can use a healthy connection that opens or is returned while it waits. The
         // refusal ended it only when the pool has no established connection, and a connection
         // Redis refuses never becomes one.
@@ -690,6 +721,22 @@ impl RedisPubSubEmitter {
             }
         }
     }
+
+    /// The failure of a publish Redis did not answer within the client's `timeout_ms`. The emitter
+    /// shows the message an emitter attached, so the deadline leads, with the driver's report of
+    /// the late answer beneath it. Redis may still have published the record.
+    fn unanswered(
+        error: RedisError,
+        command_timeout: ConfiguredDeadline,
+    ) -> Report<EmitterWriteError> {
+        let elapsed = command_timeout.elapsed("Redis's answer to the PUBLISH");
+        Report::new(error)
+            .change_context(elapsed)
+            .change_context(EmitterWriteError::Publish {
+                connector: Self::KIND.connector().keyword(),
+            })
+            .attach_printable(elapsed.to_string())
+    }
 }
 
 impl RedisPubSubEmitter {
@@ -725,6 +772,7 @@ impl RecordEmitter for RedisPubSubEmitter {
                 }
             };
             let published: redis::RedisResult<i64> = connection
+                .connection
                 .publish(self.channel.as_str(), record.payload.as_slice())
                 .await;
             match published {
@@ -744,7 +792,13 @@ impl RecordEmitter for RedisPubSubEmitter {
                             ));
                         }
                         ConnectorOutcome::Transient | ConnectorOutcome::Misconfiguration => {
-                            outcome.fail(Self::publish_error(error, classification));
+                            let failure = if error.is_timeout() {
+                                let commands = &self.pool.client().shared.commands;
+                                Self::unanswered(error, commands.command_timeout)
+                            } else {
+                                Self::publish_error(error, classification)
+                            };
+                            outcome.fail(failure);
                             break;
                         }
                     }
@@ -768,16 +822,16 @@ mod tests {
     use nervix_execution::Executor;
     use nervix_models::{ClientConfigSchemaError, DeadlineKey, ExternalErrorCode};
     use nervix_primitives::net::TcpListener;
-    use nervix_test_environment::dns_authority::DnsAnswer;
+    use nervix_test_environment::{
+        counting_redis::{ConnectionCounts, CountingRedis, NO_LOGIN},
+        dns_authority::DnsAnswer,
+    };
     use redis::{ErrorKind as RedisErrorKind, ServerErrorKind};
 
     use super::*;
     use crate::{
         connection::{RedisAttemptError, RedisClientError},
-        pubsub::{
-            counting_redis::{ConnectionCounts, CountingRedis, NO_LOGIN},
-            test_fixture::Fixture,
-        },
+        pubsub::test_fixture::Fixture,
     };
 
     /// The deadline a client that leaves `connect_timeout_ms` out connects within.
@@ -870,9 +924,13 @@ mod tests {
         )
         .await
         .assured("the fixture's client is valid");
+        let command_timeout =
+            ConfiguredDeadline::timeout_or(&config(entries), DEFAULT_REDIS_COMMAND_TIMEOUT)
+                .assured("the fixture's client is valid");
         RedisCommandManager {
             server,
             dns: fixture.dns.clone(),
+            command_timeout,
             refusals: CommandConnectionRefusals::default(),
             closures: ConnectionClosures::default(),
         }
@@ -1395,6 +1453,53 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[nervix_primitives::test]
+    async fn an_invalid_timeout_refuses_to_open_the_pool() {
+        let fixture = Fixture::start().await;
+        for value in ["0", "soon", "-5"] {
+            let error = open_unconnected_pool(&fixture, &[("timeout_ms", value)])
+                .await
+                .expect_err("an invalid answer deadline cannot open a pool");
+            assert!(
+                matches!(
+                    error.current_context(),
+                    RedisCommandPoolError::InvalidTimeout
+                ),
+                "timeout_ms = {value}: {error:?}"
+            );
+            let cause = error
+                .frames()
+                .find_map(|frame| frame.downcast_ref::<nervix_connector::ClientConfigError>());
+            assert!(
+                matches!(
+                    cause,
+                    Some(nervix_connector::ClientConfigError::InvalidDeadline {
+                        key: "timeout_ms"
+                    })
+                ),
+                "timeout_ms = {value}: {error:?}"
+            );
+        }
+    }
+
+    #[nervix_primitives::test]
+    async fn a_pool_reads_its_answer_deadline_from_timeout_ms() {
+        let fixture = Fixture::start().await;
+        let pool = open_unconnected_pool(&fixture, &[("timeout_ms", "60000")])
+            .await
+            .expect("a pool with no minimum opens without a connection");
+        let answers = pool.shared.commands.command_timeout;
+        assert_eq!(answers.key(), DeadlineKey::Timeout);
+        assert_eq!(answers.bound(), Duration::from_secs(60));
+        let pool = open_unconnected_pool(&fixture, &[])
+            .await
+            .expect("a pool with no minimum opens without a connection");
+        assert_eq!(
+            pool.shared.commands.command_timeout.bound(),
+            nervix_models::DEFAULT_REDIS_COMMAND_TIMEOUT
+        );
     }
 
     /// How long a check waits for a connection that must never arrive. Lengthening it only
@@ -1921,6 +2026,159 @@ mod tests {
                 .find_map(|frame| frame.downcast_ref::<nervix_connector::HostServiceError>()),
             Some(&nervix_connector::HostServiceError::PooledClientNotLeased)
         );
+    }
+
+    #[nervix_primitives::test]
+    async fn a_publisher_waits_for_a_busy_connection_outside_the_connect_timeout() {
+        let fixture = Fixture::start().await;
+        let redis = CountingRedis::start().await;
+        let pool = open_counted_pool(
+            &fixture,
+            &redis,
+            bounds(1, 1),
+            &[("connect_timeout_ms", "200")],
+        )
+        .await;
+        let waits = nervix_connector_fake::FakePooledClientWaits::default();
+        let lease = PooledClientLease::new(Arc::new(pool), waits, ());
+        let host = nervix_connector_fake::FakeEmitterHost::declaring(
+            RedisPubSubEmitter::KIND.capabilities().events,
+        );
+        let emitter = <RedisPubSubEmitter as nervix_connector::EmitterConnector>::open(
+            emitter_config(),
+            host.leasing(lease),
+        )
+        .await
+        .assured("the host leased the pool it opened with one live connection");
+        let held = emitter
+            .connection()
+            .await
+            .assured("the only live connection is available");
+
+        let mut waiting = std::pin::pin!(emitter.connection());
+        let early =
+            nervix_primitives::time::timeout(Duration::from_millis(500), waiting.as_mut()).await;
+        match early {
+            Err(_) => {}
+            Ok(Err(error)) => panic!("waiting for a busy connection failed: {error:#}"),
+            Ok(Ok(_)) => panic!("the pool lent another connection while its only place was held"),
+        }
+
+        drop(held);
+        nervix_primitives::time::timeout(Duration::from_secs(5), waiting)
+            .await
+            .assured("the returned connection wakes the waiter")
+            .assured("the connection still passes its health check");
+        assert_eq!(redis.counts().accepted, 1);
+    }
+
+    /// An emitter publishing through a pool of one live connection to `redis`, whose client also
+    /// writes `entries`.
+    async fn counted_emitter(
+        fixture: &Fixture,
+        redis: &CountingRedis,
+        entries: &[(&str, &str)],
+    ) -> RedisPubSubEmitter {
+        let pool = open_counted_pool(fixture, redis, bounds(1, 1), entries).await;
+        let lease = PooledClientLease::new(
+            Arc::new(pool),
+            nervix_connector_fake::FakePooledClientWaits::default(),
+            (),
+        );
+        let host = nervix_connector_fake::FakeEmitterHost::declaring(
+            RedisPubSubEmitter::KIND.capabilities().events,
+        );
+        <RedisPubSubEmitter as nervix_connector::EmitterConnector>::open(
+            emitter_config(),
+            host.leasing(lease),
+        )
+        .await
+        .assured("the host leased the pool it opened with one live connection")
+    }
+
+    /// One record for an emitter to publish.
+    fn one_event() -> Vec<EmitterRecord> {
+        vec![EmitterRecord::new(
+            EmitterRecordId::new(0),
+            None,
+            b"event".to_vec(),
+            Vec::new(),
+            nervix_models::Timestamp::from_unix_nanos(0),
+        )]
+    }
+
+    /// The deadline beneath `failure`, which a publish whose answer came too late reports.
+    fn unanswered_within(failure: &Report<EmitterWriteError>) -> DeadlineElapsed {
+        *failure
+            .frames()
+            .find_map(|frame| frame.downcast_ref::<DeadlineElapsed>())
+            .expect("the deadline the answer ran out of stays beneath the publish failure")
+    }
+
+    #[nervix_primitives::test]
+    async fn a_publish_redis_answers_after_half_a_second_is_delivered_within_timeout_ms() {
+        let fixture = Fixture::start().await;
+        // Later than the half second the driver gives an answer of its own accord.
+        let redis = CountingRedis::start_with_publish_delay(Duration::from_millis(800)).await;
+        let mut emitter = counted_emitter(&fixture, &redis, &[("timeout_ms", "10000")]).await;
+
+        let outcome = emitter.publish(one_event()).await.into_parts();
+
+        if let Some(error) = &outcome.infrastructure_error {
+            panic!("an answer within timeout_ms delivers the record: {error:#}");
+        }
+        assert_eq!(outcome.delivered, vec![EmitterRecordId::new(0)]);
+        assert_eq!(redis.counts().accepted, 1);
+    }
+
+    #[nervix_primitives::test]
+    async fn a_publish_redis_answers_after_timeout_ms_fails_and_names_the_deadline() {
+        let fixture = Fixture::start().await;
+        let redis = CountingRedis::start_with_publish_delay(Duration::from_secs(30)).await;
+        let mut emitter = counted_emitter(&fixture, &redis, &[("timeout_ms", "300")]).await;
+
+        let outcome = emitter.publish(one_event()).await.into_parts();
+
+        assert!(outcome.delivered.is_empty());
+        assert!(outcome.rejected.is_empty());
+        let failure = outcome
+            .infrastructure_error
+            .expect("an answer later than timeout_ms fails the publish");
+        assert_eq!(
+            *failure.current_context(),
+            EmitterWriteError::Publish {
+                connector: ConnectorKind::Redis.keyword()
+            }
+        );
+        let elapsed = unanswered_within(&failure);
+        assert_eq!(elapsed.key, DeadlineKey::Timeout);
+        assert_eq!(elapsed.bound, Duration::from_millis(300));
+        // The driver's own report of the late answer stays beneath the deadline.
+        assert!(failure.frames().any(|frame| {
+            frame
+                .downcast_ref::<RedisError>()
+                .is_some_and(RedisError::is_timeout)
+        }));
+        assert!(
+            format!("{failure:?}").contains("did not finish within timeout_ms 300ms"),
+            "the emitter's message names the deadline: {failure:?}"
+        );
+    }
+
+    #[nervix_primitives::test]
+    async fn a_client_without_timeout_ms_gives_redis_the_declared_default_to_answer() {
+        let fixture = Fixture::start().await;
+        let redis = CountingRedis::start_with_publish_delay(Duration::from_secs(30)).await;
+        let mut emitter = counted_emitter(&fixture, &redis, &[]).await;
+
+        let outcome = emitter.publish(one_event()).await.into_parts();
+
+        let failure = outcome
+            .infrastructure_error
+            .expect("an answer later than the default fails the publish");
+        let elapsed = unanswered_within(&failure);
+        assert_eq!(elapsed.key, DeadlineKey::Timeout);
+        assert_eq!(elapsed.bound, nervix_models::DEFAULT_REDIS_COMMAND_TIMEOUT);
     }
 
     #[nervix_primitives::test]

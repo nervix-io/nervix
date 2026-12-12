@@ -31,7 +31,7 @@ Feature: Relay partition failover
       CREATE SCHEMA tenant_branch ( tenant STRING );
 
       CREATE PARAMETRIZER by_tenant
-        SCHEMA tenant_branch TTL 5m PARTITIONS 4;
+        SCHEMA tenant_branch TTL 5m PARTITIONS 4 MAX BRANCHES 1024 EVICT LRU;
 
       CREATE RELAY notifications
         SCHEMA notification
@@ -47,8 +47,7 @@ Feature: Relay partition failover
         INHERIT ALL
         PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
 
       START;
       """
@@ -145,7 +144,7 @@ Feature: Relay partition failover
       CREATE SCHEMA tenant_branch ( tenant STRING );
 
       CREATE PARAMETRIZER by_tenant
-        SCHEMA tenant_branch TTL 5m PARTITIONS 4;
+        SCHEMA tenant_branch TTL 5m PARTITIONS 4 MAX BRANCHES 1024 EVICT LRU;
 
       CREATE RELAY notifications
         SCHEMA notification
@@ -163,8 +162,7 @@ Feature: Relay partition failover
         INHERIT ALL
         PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
 
       START;
       """

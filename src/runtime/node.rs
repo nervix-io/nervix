@@ -31,6 +31,7 @@ pub(in crate::runtime) struct RuntimeInner {
     /// Process-local lifetimes of materialized state, allocated once at construction.
     pub(in crate::runtime) inspection_instances: AtomicU64,
     pub(in crate::runtime) inspection_settings: StateInspectionSettings,
+    pub(in crate::runtime) state_memory: state_memory::StateMemoryObservations,
     /// Installed at node startup and shared by each connector that opens an HTTP connection.
     /// Unit-only runtimes without external connectors have no resolver.
     pub(in crate::runtime) dns: Option<DnsResolver>,
@@ -194,7 +195,11 @@ pub(in crate::runtime) struct RuntimeInner {
         )
     )]
     pub(in crate::runtime) passive_runtime_state_snapshots:
-        DashMap<RuntimeStatePlacement, PersistedRuntimeStateEntry, RandomState>,
+        DashMap<RuntimeStatePlacement, CheckpointMetadata, RandomState>,
+    /// The slices an ingestor layout handoff projected from this node's units, held in its store
+    /// until a newer projection of the same selection replaces them or the unit's state goes.
+    pub(in crate::runtime) projected_ingestor_unit_copies:
+        DashMap<state_replication::ProjectedIngestorUnitSlice, HeldCopy, RandomState>,
     /// Immutable registry of per-domain publication handles shared by branch tasks and backup.
     pub(in crate::runtime) backup_capture_fences:
         ArcSwap<HashMap<DomainName, Arc<backup_capture_fence::BackupCaptureFence>>>,
@@ -240,8 +245,9 @@ pub(in crate::runtime) struct RuntimeInner {
     pub(in crate::runtime) relay_branch_presences:
         DashMap<RuntimeStatePlacement, RelayBranchPresence, RandomState>,
     /// The holdings every unit of a branch-keyed entity this node owns publishes while its
-    /// branch's partition count changes. Each unit's owner registers its publication when it starts
-    /// and withdraws it when it ends; claimants and observers read it. No record path reaches it.
+    /// parametrizer's partition count changes. Each unit's owner registers its publication when it
+    /// starts and withdraws it when it ends; claimants and observers read it. No record path
+    /// reaches it.
     pub(in crate::runtime) partition_holdings: super::partition_holdings::PartitionHoldingsRegistry,
     #[cfg_attr(
         nervix_lint,
@@ -339,6 +345,10 @@ pub(in crate::runtime) struct RuntimeInner {
         nervix_models::Setting<nervix_models::RuntimeCheckpointAnnouncementRetry>,
     pub(in crate::runtime) replica_confirmation_recheck:
         nervix_models::Setting<nervix_models::RuntimeReplicaConfirmationRecheck>,
+    /// How long a graceful stop waits for a task before it reports, once, that the task is still
+    /// finishing the work in its hands. It never ends the stop.
+    pub(in crate::runtime) stop_report_after:
+        nervix_models::Setting<nervix_models::RuntimeStopReportAfter>,
     pub(in crate::runtime) temp_dir: PathBuf,
     /// The node's bounded execution and transient-memory admission. Every variable-size encode,
     /// decode, validation and hash the runtime performs is submitted through it, so none of them

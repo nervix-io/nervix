@@ -1270,7 +1270,13 @@ impl ProducerAttachment {
 
 /// The delay after `current` that the retry policy allows: twice as long, up to `maximum`.
 fn next_backoff(current: Duration, maximum: Duration) -> Duration {
-    match current.checked_mul(2) {
+    let doubled = nervix_primitives::expect_lint!(
+        nervix::hidden_tunable,
+        "the producer's retry backoff keeps doubling until its repair task decides how it grows \
+         https://app.clickup.com/t/86bd8j4cq",
+        current.checked_mul(2)
+    );
+    match doubled {
         Some(doubled) => doubled.min(maximum),
         None => maximum,
     }

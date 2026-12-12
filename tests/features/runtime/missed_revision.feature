@@ -28,7 +28,7 @@ Feature: A node plans each domain's change from the revision that domain runs
         FROM WIRE SCHEMA lag_event_wire
         TO SCHEMA lag_event;
       CREATE SCHEMA lag_tenant ( tenant STRING );
-      CREATE PARAMETRIZER by_lag_tenant SCHEMA lag_tenant TTL 1h;
+      CREATE PARAMETRIZER by_lag_tenant SCHEMA lag_tenant TTL 1h MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY lag_events SCHEMA lag_event PARAMETRIZED BY by_lag_tenant;
       CREATE RELAY lag_checked_events SCHEMA lag_event PARAMETRIZED BY by_lag_tenant;
       CREATE RELAY lag_unique_events SCHEMA lag_event PARAMETRIZED BY by_lag_tenant;
@@ -45,8 +45,7 @@ Feature: A node plans each domain's change from the revision that domain runs
           INHERIT ALL
           PARAMETRIZED BY by_lag_tenant
           SET tenant = message.tenant
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE KAFKA TOPIC INGESTOR lag_unacked
         FROM lag_kafka TOPIC 'lag_unacked_{{test_id}}'
           OFFSET BY CONSUMER GROUP 'lag_unacked_{{test_id}}' START AT EARLIEST
@@ -56,8 +55,7 @@ Feature: A node plans each domain's change from the revision that domain runs
           INHERIT ALL
           PARAMETRIZED BY by_lag_tenant
           SET tenant = message.tenant
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE JUNCTION lag_check FROM lag_events
         PARAMETRIZED BY by_lag_tenant
         TO lag_checked_events INHERIT ALL FLUSH IMMEDIATE;
@@ -74,8 +72,7 @@ Feature: A node plans each domain's change from the revision that domain runs
           RETRY POLICY BACKOFF 200ms MAX 5s
           ENCODE USING lag_event_codec
         INHERIT ALL
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     # The second domain sorts after the first, so a node applies it after the first one.

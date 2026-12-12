@@ -3,7 +3,8 @@
 //! Layer: test harness.
 //! - **Owns.** The ordering invariant between a branch task's forced publication and the capture
 //!   that reads it: once the branch task answers the cut's checkpoint request, the keyspace or
-//!   window the capture takes holds every change the task acknowledged before the cut asked.
+//!   window the capture takes holds every change the task acknowledged before the cut asked, and
+//!   a window holds every row it confirmed to its source as it took the row in.
 //! - **Depends on.** The production keyspace and window publications, the capture readers, the
 //!   boundary's channels and the server Shuttle runner.
 //! - **Must not know.** Archive encodings, stable storage or the interconnect.
@@ -25,11 +26,12 @@ use nervix_primitives::sync::{Arc, StdArc, mpsc, oneshot, watch};
 use crate::{
     runtime::{
         CapturedDeduplicatorKeyspace, CapturedWindow, DeduplicatorKey, OptionalTestField,
-        ReorderKeyPart, ReplicatedDeduplicatorState, ReplicatedWindowProcessorState,
-        RuntimeStatePlacement, TestWindow, WindowAccumulatorSnapshot, WindowArgumentColumns,
-        WindowEntrySnapshot, WindowProcessorState, WindowProcessorStateSnapshot,
-        window_state::WindowPublishedSnapshot,
+        RelayMessage, ReorderKeyPart, ReplicatedDeduplicatorState, ReplicatedWindowProcessorState,
+        RuntimeStatePlacement, TestWindow, WindowAccumulatorSnapshot, WindowAdmission,
+        WindowArgumentColumns, WindowCopy, WindowEntrySnapshot, WindowProcessorState,
+        WindowProcessorStateSnapshot, WindowSavePace, window_state::WindowPublishedSnapshot,
     },
+    runtime_ack::{AckOutcome, AckRootTracker, AckSet},
     runtime_schema::{RuntimeRecordBatch, RuntimeRecordMetadata, RuntimeRow},
 };
 
@@ -239,10 +241,15 @@ fn retained_window() -> (TestWindow, WindowProcessorState) {
         });
     }
     let snapshot = WindowProcessorStateSnapshot {
+        live_private_bytes: 0,
+        retained: None,
+        private: None,
         entries,
         next_sequence: u64::try_from(CHANGES).verified("a model retains a few rows"),
         incarnation: Some(1),
         accumulators: vec![WindowAccumulatorSnapshot::Retained],
+        copy: crate::runtime::WindowCopy::Final,
+        pace: crate::runtime::window_state::WindowSavePace::Interval,
     };
     let state =
         WindowProcessorState::from_snapshot(&window.plan, window.input_schema.as_ref(), &snapshot)
@@ -270,7 +277,7 @@ async fn window_branch(
                     continue;
                 };
                 replicated
-                    .replace_state(&state)
+                    .replace_state(&state, WindowCopy::Final, WindowSavePace::Interval)
                     .assured("a window of in-memory rows publishes");
                 published.send(()).assured("the cut waits for its answer");
             }
@@ -339,4 +346,171 @@ fn a_forced_window_publication_racing_steps() {
 #[test]
 fn shuttle_a_forced_window_publication_holds_every_step_acknowledged_before_the_cut() {
     check_interleavings(a_forced_window_publication_racing_steps);
+}
+
+/// A source that sends every row with a fresh acknowledgement root after the window confirmed the
+/// previous one, and publishes how many rows the window confirmed: the confirmation an ingestor
+/// waits for before it commits the row's position.
+async fn confirming_source(rows: mpsc::Sender<AckSet>, confirmed: watch::Sender<usize>) {
+    let tracker = Arc::new(AckRootTracker::default());
+    for row in 1..=CHANGES {
+        let (acks, completion) = AckSet::tracked_root(Arc::clone(&tracker));
+        rows.send(acks)
+            .await
+            .assured("the branch task receives rows until the source ends");
+        let outcome = completion.wait().await;
+        assert_eq!(
+            outcome,
+            AckOutcome::Ack,
+            "the window confirms every row it takes in"
+        );
+        confirmed.send_replace(row);
+    }
+}
+
+/// The input a window branch task admits: one batch of `CHANGES` latencies and their evaluated
+/// argument columns, as the branch task evaluates them before it admits a run.
+struct AdmissibleRows {
+    input: Arc<RuntimeRecordBatch>,
+    arguments: Arc<WindowArgumentColumns>,
+}
+
+/// An empty window branch and the rows its source sends.
+fn admissible_window() -> (TestWindow, AdmissibleRows) {
+    let window = TestWindow::new(
+        "SET total = SUM(input.latency)",
+        &[OptionalTestField {
+            name: "latency",
+            ty: ParseAsType::I64,
+            optional: false,
+        }],
+        &[OptionalTestField {
+            name: "total",
+            ty: ParseAsType::I64,
+            optional: true,
+        }],
+    );
+    let latencies: ArrayRef = StdArc::new(Int64Array::from(vec![10, 20]));
+    let input_schema = window.input_schema.arrow_schema();
+    let input = RecordBatch::try_new(
+        StdArc::clone(&input_schema),
+        vec![StdArc::clone(&latencies)],
+    )
+    .assured("the latency column matches the input schema");
+    let input = Arc::new(
+        RuntimeRecordBatch::from_record_batch(input_schema, input)
+            .assured("the input rows are a valid batch"),
+    );
+    let argument_schema = WindowArgumentColumns::snapshot_schema(&window.plan);
+    let arguments = RecordBatch::try_new(StdArc::clone(&argument_schema), vec![latencies])
+        .assured("the latency argument matches the argument schema");
+    let arguments = RuntimeRecordBatch::from_record_batch(argument_schema, arguments)
+        .assured("the argument rows are a valid batch");
+    let arguments = Arc::new(
+        WindowArgumentColumns::from_snapshot_batch(&window.plan, &arguments)
+            .assured("the latency arguments are the window's argument columns"),
+    );
+    (window, AdmissibleRows { input, arguments })
+}
+
+/// A window branch task that admits one row for every message of its source, which the window
+/// confirms as it takes the row in, and publishes its window when the cut asks, preferring the
+/// cut's request as the production branch task does.
+async fn admitting_window_branch(
+    replicated: Arc<ReplicatedWindowProcessorState>,
+    mut window: TestWindow,
+    admissible: AdmissibleRows,
+    mut rows: mpsc::Receiver<AckSet>,
+    mut checkpoints: mpsc::Receiver<oneshot::Sender<()>>,
+) {
+    let mut receiving = true;
+    let mut checkpointing = true;
+    let mut row = 0_usize;
+    while receiving || checkpointing {
+        nervix_primitives::task::consume_budget().await;
+        nervix_primitives::select! {
+            biased;
+            checkpoint = checkpoints.recv(), if checkpointing => {
+                let Some(published) = checkpoint else {
+                    checkpointing = false;
+                    continue;
+                };
+                replicated
+                    .replace_state(&window.state, WindowCopy::Final, WindowSavePace::Interval)
+                    .assured("a window of in-memory rows publishes");
+                published.send(()).assured("the cut waits for its answer");
+            }
+            message = rows.recv(), if receiving => {
+                let Some(acks) = message else {
+                    receiving = false;
+                    continue;
+                };
+                let nanos = i64::try_from(row).verified("a model admits a few rows");
+                let at = Timestamp::from_unix_nanos(nanos);
+                let record = RuntimeRow::new(
+                    admissible.input.clone(),
+                    row,
+                    RuntimeRecordMetadata::from_ingested_at_watermarks(at, at),
+                )
+                .assured("the row is inside its batch");
+                let message = RelayMessage {
+                    key: None,
+                    record,
+                    acks,
+                };
+                window
+                    .state
+                    .admit(&admissible.arguments, vec![WindowAdmission { message, row }]);
+                row = row
+                    .checked_add(1)
+                    .verified("a model admits far fewer rows than usize::MAX");
+            }
+        }
+    }
+}
+
+/// Rows admitted while the cut asks for a publication: once the window confirmed the first row,
+/// the cut races the second, and the window the capture reads after the answer holds every row
+/// the window confirmed before the cut asked, so no confirmed row is lost to the capture.
+fn a_forced_window_publication_racing_admissions() {
+    shuttle::future::block_on(async {
+        let (window, admissible) = admissible_window();
+        let replicated = Arc::new(ReplicatedWindowProcessorState::new(
+            placement(
+                ModelKind::WindowProcessor,
+                RuntimeState::WindowProcessor {
+                    schema: SchemaFingerprint::from_digest([9; 32]),
+                },
+            ),
+            None,
+        ));
+        let (rows, row_requests) = mpsc::channel(1);
+        let (checkpoints, checkpoint_requests) = mpsc::channel(1);
+        let (confirmations, mut confirmed) = watch::channel(0);
+        let branch = nervix_primitives::task::spawn(admitting_window_branch(
+            replicated.clone(),
+            window,
+            admissible,
+            row_requests,
+            checkpoint_requests,
+        ));
+        let sending = nervix_primitives::task::spawn(confirming_source(rows, confirmations));
+        let before_cut = cut(&checkpoints, &mut confirmed).await;
+        let generation = replicated.generations.load();
+        let Some(WindowPublishedSnapshot::Live(published)) = &generation.value else {
+            panic!("a branch task publishes its live window");
+        };
+        assert!(
+            published.entries.len() >= before_cut,
+            "the capture lost a row its window confirmed before the cut asked it to publish"
+        );
+        drop(checkpoints);
+        sending.await.assured(MODEL_TASK_JOINS);
+        branch.await.assured(MODEL_TASK_JOINS);
+    });
+}
+
+#[test]
+fn shuttle_a_forced_window_publication_holds_every_row_confirmed_before_the_cut() {
+    check_interleavings(a_forced_window_publication_racing_admissions);
 }

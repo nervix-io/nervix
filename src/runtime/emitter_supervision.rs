@@ -182,8 +182,6 @@ pub(super) enum ScheduledEmitterStopError {
     AcceptTimeout,
     #[error("scheduled emitter task dropped its stop response")]
     ResponseDropped,
-    #[error("scheduled emitter task timed out draining")]
-    DrainTimeout,
     #[error("scheduled emitter task failed to drain")]
     Drain,
 }
@@ -219,8 +217,6 @@ pub(crate) enum EmitterStartError {
     BatchCodec { codec: CodecName },
     #[error("the route program did not compile")]
     Route,
-    #[error("the HTTP request fields did not compile")]
-    HttpRequests,
     #[error("the ordering group did not compile")]
     OrderingGroup,
     #[error("the envelope did not compile")]
@@ -266,9 +262,13 @@ impl ScheduledEmitterStopFailure {
 impl ScheduledEmitterTask {
     /// Destroys the emitter at once, as the drop that removes it does: the task's loop ends
     /// wherever it is, a publish on the wire included, every record the emitter holds is released
-    /// as done, and its transport client closes without finishing. Answers what was released. A
-    /// task that cannot answer within `grace` is aborted and answers nothing.
-    pub(super) async fn discard(self, grace: Duration) -> Option<entity_drop::DiscardedWorkCounts> {
+    /// as done, and its transport client closes without finishing. Answers what was released once
+    /// the task has ended, which it is waited for as `wait` asks. A task that ended before the drop
+    /// answers nothing.
+    pub(super) async fn discard(
+        self,
+        wait: TaskStopWait,
+    ) -> Option<entity_drop::DiscardedWorkCounts> {
         let Self {
             commands,
             flush_policy,
@@ -278,22 +278,35 @@ impl ScheduledEmitterTask {
         } = self;
         let EmitterDiscardHandle { signal, released } = discard;
         signal.cancel();
-        let released = nervix_primitives::time::timeout(grace, released).await;
-        if nervix_primitives::time::timeout(grace, &mut task)
-            .await
-            .is_err()
-        {
-            task.abort();
-            (&mut task).join_after_shutdown("dropped emitter").await;
+        let ended = wait
+            .wait(&mut task, |waited| {
+                warn!(
+                    waited = %humantime::format_duration(waited),
+                    "dropped emitter task is still ending; waiting for it"
+                );
+            })
+            .await;
+        match ended {
+            TaskStopOutcome::Finished(_) => {}
+            TaskStopOutcome::Enforced => {
+                task.abort();
+                (&mut task).join_after_shutdown("dropped emitter").await;
+            }
+            TaskStopOutcome::LimitPassed => {
+                warn!(
+                    "dropped emitter task was still ending when the limit of its stop passed; \
+                     ending it"
+                );
+                task.abort();
+                (&mut task).join_after_shutdown("dropped emitter").await;
+            }
         }
-        // The loop has ended, so its remaining control handles can close together.
+        // The loop has ended, so its remaining control handles can close together, and the task
+        // has either answered what it released or never will.
         drop(commands);
         drop(flush_policy);
         drop(stop_signal);
-        match released {
-            Ok(Ok(released)) => Some(released),
-            Ok(Err(_)) | Err(_) => None,
-        }
+        released.await.ok()
     }
 
     /// Gives the task the deadline by which it finishes its emitter once terminal teardown ends it.
@@ -314,12 +327,16 @@ impl ScheduledEmitterTask {
             .map_err(|_| Report::new(EmitterReconfigureError::Unavailable))
     }
 
+    /// Stops the emitter as a planned operation does: it drains what it holds and finishes its
+    /// client by `drain_timeout` from now, the operation's own deadline, and the task is waited for
+    /// as `wait` asks, with no limit of its own. The emitter answers once its drain and its finish,
+    /// which that deadline bounds, have ended.
     pub(super) async fn stop(
         mut self,
         drain_timeout: Duration,
+        wait: TaskStopWait,
     ) -> Result<(), ScheduledEmitterStopFailure> {
         let (response, receiver) = oneshot::channel();
-        let grace = super::entity_gate::task_stop_grace(drain_timeout);
         let deadline = Instant::now() + drain_timeout;
         let command = EmitterTaskCommand::Stop { deadline, response };
         match nervix_primitives::time::timeout_at(deadline, self.commands.send(command)).await {
@@ -338,23 +355,37 @@ impl ScheduledEmitterTask {
             }
         }
         self.stop_signal.send_replace(Some(deadline));
-        let response_deadline = deadline + grace;
-        let response = match nervix_primitives::time::timeout_at(response_deadline, receiver).await
-        {
-            Ok(Ok(response)) => response,
-            Ok(Err(_)) => {
+        let answered = wait
+            .wait(receiver, |waited| {
+                warn!(
+                    waited = %humantime::format_duration(waited),
+                    "scheduled emitter is still draining for its stop; waiting for it"
+                );
+            })
+            .await;
+        let response = match answered {
+            TaskStopOutcome::Finished(Ok(response)) => response,
+            TaskStopOutcome::Finished(Err(_)) => {
                 clear_emitter_stop_signal(&self.stop_signal, deadline);
                 return Err(ScheduledEmitterStopFailure::new(
                     Report::new(ScheduledEmitterStopError::ResponseDropped),
                     self,
                 ));
             }
-            Err(_) => {
-                clear_emitter_stop_signal(&self.stop_signal, deadline);
-                return Err(ScheduledEmitterStopFailure::new(
-                    Report::new(ScheduledEmitterStopError::DrainTimeout),
-                    self,
-                ));
+            // An enforced stop ends the task at once, with what it holds.
+            TaskStopOutcome::Enforced => {
+                self.task.abort();
+                self.task.join_after_shutdown("scheduled emitter").await;
+                return Ok(());
+            }
+            TaskStopOutcome::LimitPassed => {
+                warn!(
+                    "scheduled emitter was still draining for its stop when the limit of its stop \
+                     passed; ending it"
+                );
+                self.task.abort();
+                self.task.join_after_shutdown("scheduled emitter").await;
+                return Ok(());
             }
         };
         if let Err(error) = response {
@@ -364,15 +395,32 @@ impl ScheduledEmitterTask {
                 self,
             ));
         }
-        match nervix_primitives::time::timeout(grace, &mut self.task).await {
-            Ok(Ok(())) => Ok(()),
-            Ok(Err(error)) => {
+        let ended = wait
+            .wait(&mut self.task, |waited| {
+                warn!(
+                    waited = %humantime::format_duration(waited),
+                    "scheduled emitter is still ending after its drain; waiting for it"
+                );
+            })
+            .await;
+        match ended {
+            TaskStopOutcome::Finished(Ok(())) => Ok(()),
+            TaskStopOutcome::Finished(Err(error)) => {
                 // A successful stop response means the buffered work and transport drain already
                 // completed. The task has no work left to preserve even if its final join failed.
                 warn!(error = %error, "scheduled emitter task join failed after a successful drain");
                 Ok(())
             }
-            Err(_) => {
+            TaskStopOutcome::Enforced => {
+                self.task.abort();
+                self.task.join_after_shutdown("scheduled emitter").await;
+                Ok(())
+            }
+            TaskStopOutcome::LimitPassed => {
+                warn!(
+                    "scheduled emitter was still ending after its drain when the limit of its \
+                     stop passed; ending it"
+                );
                 self.task.abort();
                 self.task.join_after_shutdown("scheduled emitter").await;
                 Ok(())
@@ -651,8 +699,8 @@ mod tests {
     use std::time::Duration;
 
     use nervix_models::{
-        AckMode, CreateEmitter, CreateRelay, EmitterEntity, GeneralErrorPolicy, ProcessorInputs,
-        RelayParametrization, RetryPolicy, ScheduledDomain, ZeroMqEmitter, ZeroMqPushEmitter,
+        AckMode, CreateEmitter, CreateRelay, EmitterEntity, ProcessorInputs, RelayParametrization,
+        RetryPolicy, ScheduledDomain, ZeroMqEmitter, ZeroMqPushEmitter,
     };
     use nervix_primitives::{
         sync::{atomic::AtomicBool, mpsc, oneshot, watch},
@@ -684,6 +732,7 @@ mod tests {
                                 max_backoff: "30s".to_string(),
                             },
                             give_up_after: None,
+                            lost_in_flight: None,
                         },
                     },
                     client: named("emitter"),
@@ -692,7 +741,6 @@ mod tests {
             batch: None,
             flush_policy: FlushPolicy::Immediate,
             error_arms: nervix_models::ErrorArms::NONE,
-            general_error_policy: GeneralErrorPolicy::Log,
             mode: AckMode::Attached,
             construction: nervix_models::RouteConstruction::default(),
             materialized_state: Vec::new(),
@@ -722,7 +770,7 @@ mod tests {
                         labels: Default::default(),
                         name: named("emitter"),
                         mount: None,
-                        config: Vec::new(),
+                        config: Default::default(),
                     },
                 )),
                 scheduled_model(nervix_models::Model::Relay(CreateRelay {
@@ -801,7 +849,7 @@ mod tests {
 
     #[nervix_primitives::test]
     async fn scheduled_emitter_stop_keeps_a_failed_drain_task_available_for_retry() {
-        let grace = Duration::from_millis(50);
+        let drain_timeout = Duration::from_millis(50);
         let started = Instant::now();
         let (commands, mut command_rx) = mpsc::channel(2);
         let (stop_signal, _stop_rx) = watch::channel(None);
@@ -811,12 +859,13 @@ mod tests {
                 panic!("expected the first emitter stop command");
             };
             // `stop` reads the clock before it sends, so its deadline cannot be later than the
-            // grace measured from the instant this receiver observed the command. Anchoring the
-            // bound to an observation taken after the deadline was computed keeps it exact under
-            // any scheduling delay, where a fixed tolerance would only hold on an idle machine.
+            // drain timeout measured from the instant this receiver observed the command.
+            // Anchoring the bound to an observation taken after the deadline was computed keeps
+            // it exact under any scheduling delay, where a fixed tolerance would only hold on an
+            // idle machine.
             let observed = Instant::now();
             assert!(deadline > started);
-            assert!(deadline <= observed + grace);
+            assert!(deadline <= observed + drain_timeout);
             let _ = response.send(Err(Report::new(
                 emitter_task::EmitterRuntimeError::FinalFlush,
             )
@@ -836,7 +885,12 @@ mod tests {
         };
 
         let failed = scheduled
-            .stop(grace)
+            .stop(
+                drain_timeout,
+                crate::runtime::TaskStopWait::Finish {
+                    report_after: Duration::from_millis(5),
+                },
+            )
             .await
             .expect_err("a failed transport drain must fail the emitter stop");
         assert_eq!(
@@ -846,7 +900,12 @@ mod tests {
         let (_, scheduled) = failed.into_parts();
 
         scheduled
-            .stop(grace)
+            .stop(
+                drain_timeout,
+                crate::runtime::TaskStopWait::Finish {
+                    report_after: Duration::from_millis(5),
+                },
+            )
             .await
             .expect("the retained emitter task must accept a later successful stop");
     }
@@ -870,7 +929,12 @@ mod tests {
         };
 
         let failed = scheduled
-            .stop(Duration::from_millis(50))
+            .stop(
+                Duration::from_millis(50),
+                crate::runtime::TaskStopWait::Finish {
+                    report_after: Duration::from_millis(50),
+                },
+            )
             .await
             .expect_err("a dropped drain response must retain the scheduled task");
         assert_eq!(failed.drain_description(), None);
@@ -908,7 +972,12 @@ mod tests {
         };
 
         let error = scheduled
-            .stop(Duration::from_secs(1))
+            .stop(
+                Duration::from_secs(1),
+                crate::runtime::TaskStopWait::Finish {
+                    report_after: Duration::from_millis(5),
+                },
+            )
             .await
             .expect_err("final flush failure must reach the stopping caller");
 
@@ -952,7 +1021,12 @@ mod tests {
         };
 
         let error = scheduled
-            .stop(Duration::from_secs(1))
+            .stop(
+                Duration::from_secs(1),
+                crate::runtime::TaskStopWait::Finish {
+                    report_after: Duration::from_millis(5),
+                },
+            )
             .await
             .expect_err("a dropped response must fail stopping");
 
@@ -968,27 +1042,20 @@ mod tests {
         assert!(dropped.load(Ordering::Acquire));
     }
 
-    #[nervix_primitives::test]
-    async fn scheduled_emitter_stop_timeout_retains_the_task() {
-        struct Dropped(Arc<AtomicBool>);
-
-        impl Drop for Dropped {
-            fn drop(&mut self) {
-                self.0.store(true, Ordering::Release);
-            }
-        }
-
+    /// A stop waits for the emitter's answer with no limit of its own: an emitter that answers long
+    /// after its drain deadline is stopped, not abandoned.
+    #[nervix_primitives::test(start_paused = true)]
+    async fn scheduled_emitter_stop_waits_for_an_answer_long_after_its_deadline() {
         let (commands, mut command_rx) = mpsc::channel(1);
         let (stop_signal, _) = watch::channel(None);
-        let dropped = Arc::new(AtomicBool::new(false));
-        let task_dropped = dropped.clone();
         let task = nervix_primitives::task::spawn(async move {
-            let _dropped = Dropped(task_dropped);
             let Some(EmitterTaskCommand::Stop { response, .. }) = command_rx.recv().await else {
                 panic!("scheduled emitter must receive its stop command")
             };
-            let _response = response;
-            std::future::pending::<()>().await;
+            nervix_primitives::time::sleep(Duration::from_secs(600)).await;
+            response
+                .send(Ok(()))
+                .expect("the stop waits for the emitter's answer");
         });
         let scheduled = ScheduledEmitterTask {
             commands,
@@ -997,22 +1064,19 @@ mod tests {
             task,
             discard: emitter_discard_channel().0,
         };
+        let started = Instant::now();
 
-        let error = scheduled
-            .stop(Duration::from_millis(5))
+        scheduled
+            .stop(
+                Duration::from_millis(5),
+                crate::runtime::TaskStopWait::Finish {
+                    report_after: Duration::from_millis(5),
+                },
+            )
             .await
-            .expect_err("a missing stop response must time out");
+            .expect("an emitter that answers late is stopped, not abandoned");
 
-        assert_eq!(error.drain_description(), None);
-        let (error, mut retained) = error.into_parts();
-        assert!(matches!(
-            error.current_context(),
-            ScheduledEmitterStopError::DrainTimeout
-        ));
-        assert!(!dropped.load(Ordering::Acquire));
-        retained.task.abort();
-        let _ = (&mut retained.task).await;
-        assert!(dropped.load(Ordering::Acquire));
+        assert!(started.elapsed() >= Duration::from_secs(600));
     }
 
     #[test]
@@ -1084,7 +1148,12 @@ mod tests {
             discard: emitter_discard_channel().0,
         };
         let unavailable = closed
-            .stop(Duration::from_secs(1))
+            .stop(
+                Duration::from_secs(1),
+                crate::runtime::TaskStopWait::Finish {
+                    report_after: Duration::from_millis(5),
+                },
+            )
             .await
             .expect_err("a task whose commands closed cannot take its stop");
         let (error, retained) = unavailable.into_parts();
@@ -1112,7 +1181,12 @@ mod tests {
             discard: emitter_discard_channel().0,
         };
         let unaccepted = busy
-            .stop(Duration::from_millis(5))
+            .stop(
+                Duration::from_millis(5),
+                crate::runtime::TaskStopWait::Finish {
+                    report_after: Duration::from_millis(5),
+                },
+            )
             .await
             .expect_err("a task whose command queue stays full cannot take its stop");
         let (error, retained) = unaccepted.into_parts();

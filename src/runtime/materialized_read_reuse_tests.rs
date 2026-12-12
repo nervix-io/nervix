@@ -246,7 +246,11 @@ impl RemoteGenerationFixture {
             writer
                 .update_last_by_timestamp(&branch, row.clone())
                 .assured("each distinct branch is published by its current assignment");
-            expected.push(MaterializedGenerationRecord { branch, row });
+            expected.push(MaterializedGenerationRecord {
+                branch,
+                row,
+                _identity: None,
+            });
         }
         self.fetch_owner.send_replace(owner.clone());
         self.selected_owner.send_replace(owner);
@@ -438,7 +442,7 @@ async fn a_partition_handoff_hides_only_its_materialized_dependency_until_the_fe
     let nervix_models::ResolvedParametrization::Parametrized { partitions, .. } =
         &mut parametrization
     else {
-        unreachable!("the fixture declares a named branch");
+        unreachable!("the fixture declares a named parametrizer");
     };
     *partitions =
         nervix_models::ResolvedParametrizerPartitions::Direct(nonzero_ext::nonzero!(2u16));
@@ -645,6 +649,7 @@ async fn a_replaced_described_generation_is_refetched_without_losing_its_rows() 
         .records
         .iter()
         .map(|record| MaterializedGenerationRecord {
+            _identity: None,
             branch: record.branch.clone(),
             row: record.row.clone(),
         })

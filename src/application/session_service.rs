@@ -1039,7 +1039,7 @@ fn choices_for(request: &ChoiceLookupRequest) -> Result<Vec<Choice>, ChoiceStatu
         | ChoiceTarget::IngestParametrizedRelay
         | ChoiceTarget::BranchField
         | ChoiceTarget::ProcessorCompatibleInputRelay
-        | ChoiceTarget::ProcessorInputBranchRelay
+        | ChoiceTarget::ProcessorInputParametrizationRelay
         | ChoiceTarget::ProcessorMaterializedRelay
         | ChoiceTarget::GeneratorMaterializedRelay
         | ChoiceTarget::PlacementMember
@@ -1341,7 +1341,7 @@ impl SessionServiceImpl {
             | ChoiceTarget::IngestParametrizedRelay
             | ChoiceTarget::BranchField
             | ChoiceTarget::ProcessorCompatibleInputRelay
-            | ChoiceTarget::ProcessorInputBranchRelay
+            | ChoiceTarget::ProcessorInputParametrizationRelay
             | ChoiceTarget::ProcessorMaterializedRelay
             | ChoiceTarget::GeneratorMaterializedRelay
             | ChoiceTarget::PlacementMember
@@ -1608,7 +1608,7 @@ impl SessionServiceImpl {
         req: CommandRequest,
         subscriptions: &mut SessionSubscriptions,
         admission: &RequestAdmission,
-        output: &mut super::command_result::WasmStateOutput<'_>,
+        output: &mut super::command_result::CommandRecordOutput<'_>,
     ) -> Result<CommandResponse, CancelledBeforeAdmission> {
         let response =
             Box::pin(self.process_command_with_reference(req, subscriptions, admission, output))
@@ -1626,7 +1626,7 @@ impl SessionServiceImpl {
         req: CommandRequest,
         subscriptions: &mut SessionSubscriptions,
         admission: &RequestAdmission,
-        output: &mut super::command_result::WasmStateOutput<'_>,
+        output: &mut super::command_result::CommandRecordOutput<'_>,
     ) -> Result<CommandResponse, CancelledBeforeAdmission> {
         let execution_reference = &req.execution_reference;
         let expected_transaction_position = req
@@ -1654,6 +1654,22 @@ impl SessionServiceImpl {
                         | Statement::ShowNodes(_)
                         | Statement::DescribeCluster(_)
                         | Statement::DescribeLicense(_)
+                )
+            )
+        });
+        // A DESCRIBE of a stateful entity waits for every unit's owner with no limit and changes
+        // nothing, so it never admits itself: a cancellation always stops it and frees the lane.
+        let describes_summaries_only = client_statements.iter().all(|parsed| {
+            matches!(
+                parsed.statement,
+                ClientStatement::Server(
+                    Statement::DescribeDeduplicator(_)
+                        | Statement::DescribeWindowProcessor(_)
+                        | Statement::DescribeReorderer(_)
+                        | Statement::DescribeCorrelator(_)
+                        | Statement::DescribeInferencer(_)
+                        | Statement::DescribeRelay(_)
+                        | Statement::DescribeParametrizer(_)
                 )
             )
         });
@@ -1911,7 +1927,9 @@ impl SessionServiceImpl {
                 origin: CommandOrigin::Recovered,
             },
             None => {
-                admission.admit()?;
+                if !describes_summaries_only {
+                    admission.admit()?;
+                }
                 let result = Box::pin(self.process_session_command_operations(
                     operations,
                     subscriptions,
@@ -2193,11 +2211,14 @@ mod tests {
         let ingestor: ModelName = named("logs");
         let query = "CREATE SYSLOG LISTENER INGESTOR logs FROM forwarder MODE NO ACK ON QUIESCE \
                      SUSPEND DECODE USING lines TO events INHERIT ALL UNPARAMETRIZED FLUSH \
-                     IMMEDIATE ON GENERAL ERROR LOG;";
+                     IMMEDIATE;";
         let err =
-            error_stack::Report::new(nervix_models::ClientConfigSchemaError::ReadByOtherSide {
-                key: "timeout_ms",
-                readers: nervix_models::ClientConfigReaders::Emitters,
+            error_stack::Report::new(nervix_models::ClientConfigSchemaError::MissingEntityKey {
+                key: "max_connections",
+                block: nervix_models::ClientConfigBlock::Ingestor,
+                entity: nervix_models::ClientConfigEntity::Ingestor(IngestorEntityKind::Syslog(
+                    SyslogIngestorEntity::Listener,
+                )),
             })
             .change_context(RegistryError::IngestorClientConfig {
                 domain: domain.clone(),
@@ -2210,7 +2231,8 @@ mod tests {
         assert_eq!(
             response.message,
             "SYSLOG LISTENER ingestor 'logs' in domain 'default' cannot use client 'forwarder': \
-             client config key 'timeout_ms' is read only by emitters"
+             missing client config key 'max_connections' in INGESTOR, required by SYSLOG LISTENER \
+             ingestor"
         );
         assert_eq!(response.diagnostics.len(), 1);
         assert_eq!(response.diagnostics[0].span, Some(42..51));
@@ -2223,7 +2245,7 @@ mod tests {
 
         let query = "CREATE SYSLOG LISTENER INGESTOR logs FROM cache MODE NO ACK ON QUIESCE \
                      SUSPEND DECODE USING lines TO events INHERIT ALL UNPARAMETRIZED FLUSH \
-                     IMMEDIATE ON GENERAL ERROR LOG;";
+                     IMMEDIATE;";
         let err = error_stack::Report::new(RegistryError::IngestorClientConnectorMismatch {
             domain: domain.clone(),
             ingestor: ingestor.clone(),
@@ -2244,7 +2266,7 @@ mod tests {
 
         let query = "CREATE HTTP ENDPOINT INGESTOR logs FROM socket MODE NO ACK ON QUIESCE BUFFER \
                      MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING lines TO events INHERIT ALL \
-                     UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;";
+                     UNPARAMETRIZED FLUSH IMMEDIATE;";
         let err = error_stack::Report::new(RegistryError::IngestorEndpointTypeMismatch {
             domain: domain.clone(),
             ingestor: ingestor.clone(),

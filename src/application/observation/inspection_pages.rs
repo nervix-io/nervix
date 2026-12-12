@@ -20,7 +20,7 @@ use std::{collections::BTreeMap, future::Future};
 
 use error_stack::Report;
 use meticulous::{OptionExt as _, ResultExt as _};
-use nervix_client_wire::{StateInspection, StateInspectionResult};
+use nervix_client_wire::{BoundedRendering, SessionLimits, StateInspection, StateInspectionResult};
 use nervix_execution::{AdmissionError, Executor, MemoryClass, Reservation};
 use nervix_models::{
     BranchKeyFingerprint, ClusterNodeIncarnation, ClusterNodeName, FieldName, InspectionFormat,
@@ -55,26 +55,66 @@ impl SessionServiceImpl {
 
 /// The command result of one state read: its requested projection as the message, a refusal as
 /// a failed command, and the typed envelope beside either.
-pub(super) fn rendered_inspection(
+///
+/// The projection is a control-plane buffer bounded by the session's string limit, the bound the
+/// reply's encoding applies to its message. It is written within that limit and never built past
+/// it: a read whose projection does not fit answers the typed refusal `reply_too_large`, as its
+/// encoding would, and that refusal's projection is a few short lines.
+pub(in crate::application) fn rendered_inspection(
     state: StateInspection,
     format: InspectionFormat,
+    limits: &SessionLimits,
 ) -> CommandResult {
-    let message = match format {
-        InspectionFormat::Json => state.to_json(),
-        InspectionFormat::Text => match state.display_text() {
-            Ok(text) => text,
+    let limit = limits.string_bytes();
+    let rendering = match format {
+        InspectionFormat::Json => state.to_json_within(limit),
+        InspectionFormat::Text => match state.display_text_within(limit) {
+            Ok(rendering) => rendering,
             Err(error) => return command_error(format!("{error:#}")),
         },
     };
-    let mut result = if matches!(state.result, StateInspectionResult::Rejected(_)) {
+    let message = match rendering {
+        BoundedRendering::Within(message) => message,
+        BoundedRendering::Exceeds { limit } => {
+            tracing::debug!(
+                limit,
+                ?format,
+                "a state read's message exceeds the session limit"
+            );
+            let refused = StateInspection {
+                entity: state.entity,
+                result: StateInspectionResult::Rejected(StateInspectionRejection::ReplyTooLarge),
+            };
+            return refused_inspection(refused, format);
+        }
+    };
+    let result = if matches!(state.result, StateInspectionResult::Rejected(_)) {
         command_error(message)
     } else {
         command_ok(message)
     };
-    result.state = Some(Box::new(RenderedStateInspection {
-        inspection: state,
-        format,
-    }));
+    with_envelope(result, state, format)
+}
+
+/// The failed command of a read refused as `reply_too_large` because its projection does not fit
+/// the session limit. The refusal's own projection is a few short lines, written whole.
+fn refused_inspection(refused: StateInspection, format: InspectionFormat) -> CommandResult {
+    let message = match format {
+        InspectionFormat::Json => refused.to_json(),
+        InspectionFormat::Text => refused
+            .display_text()
+            .assured("a refusal holds no Row frames, so its text decodes nothing"),
+    };
+    with_envelope(command_error(message), refused, format)
+}
+
+/// `result` with the read's typed envelope and requested projection beside its message.
+fn with_envelope(
+    mut result: CommandResult,
+    inspection: StateInspection,
+    format: InspectionFormat,
+) -> CommandResult {
+    result.state = Some(Box::new(RenderedStateInspection { inspection, format }));
     result
 }
 
@@ -361,7 +401,33 @@ pub(super) fn add_counts(
         .bytes
         .checked_add(unit.bytes)
         .ok_or(StateInspectionRejection::ReplyTooLarge)?;
+    if let Some(memory) = unit.resident_memory {
+        total.resident_memory = Some(
+            total
+                .resident_memory
+                .unwrap_or_default()
+                .checked_add(memory)
+                .ok_or(StateInspectionRejection::ReplyTooLarge)?,
+        );
+    }
     Ok(())
+}
+
+pub(super) fn append_resident_memory(
+    lines: &mut Vec<String>,
+    prefix: &str,
+    memory: Option<nervix_models::ResidentStateMemory>,
+) {
+    if let Some(memory) = memory {
+        lines.push(format!(
+            "{prefix}private state bytes: {}",
+            memory.private_bytes
+        ));
+        lines.push(format!(
+            "{prefix}shared memory held by node: {}",
+            memory.shared_input_bytes
+        ));
+    }
 }
 
 /// A column a section appends after its payload, named `base` unless a field already holds that

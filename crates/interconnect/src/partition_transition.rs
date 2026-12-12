@@ -1,11 +1,12 @@
-//! The requests through which the units of a branch-keyed entity move the keys a branch's previous
-//! partition count placed elsewhere, and through which a node reports how far that move is.
+//! The requests through which the units of a branch-keyed entity move the keys a parametrizer's
+//! previous partition count placed elsewhere, and through which a node reports how far that move
+//! is.
 //!
 //! Layer: engines and infrastructure.
 //!
 //! - **Owns.** The subject of a claim between two units of one entity, the claim exchange (a
 //!   release followed by a forget) with its typed outcomes, the catalog shard a claimant reads from
-//!   each unit of its entity, and the holdings a node reports for a branch's transition.
+//!   each unit of its entity, and the holdings a node reports for a parametrizer's transition.
 //! - **Depends on.** The vocabulary a unit, a key and an epoch name, the runtime state envelopes,
 //!   and the typed request contract.
 //! - **Must not know.** How a runtime parks input, stops a branch, stores the state it moves or
@@ -21,7 +22,7 @@
 
 use nervix_models::{
     BranchKeyFingerprint, DomainName, NodeRef, ParametrizerName, PartitionEpochNumber,
-    RemoteRuntimeRecordMetadata, Timestamp, Unit,
+    RemoteRuntimeRecordMetadata, Timestamp, Unit, UnitPartitionCounts,
 };
 use rkyv::{Archive, Deserialize, Serialize};
 
@@ -116,13 +117,10 @@ pub struct PartitionCatalogShard {
 pub struct UnitPartitionHoldings {
     pub entity: NodeRef,
     pub unit: Unit,
-    /// Keys the unit holds outside their partition under the current count.
-    pub pending: u64,
-    /// Keys the unit claimed from another unit in this epoch.
-    pub claimed: u64,
+    pub counts: UnitPartitionCounts,
 }
 
-/// What one unit's owner is asked about a branch's partition transition.
+/// What one unit's owner is asked about a parametrizer's partition transition.
 #[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq)]
 pub enum PartitionTransitionRequest {
     /// Locate one demanded key when the external publisher's partitioner is unknown. This never
@@ -143,7 +141,7 @@ pub enum PartitionTransitionRequest {
         subject: PartitionClaimSubject,
         after: Option<BranchKeyFingerprint>,
     },
-    /// The keys every unit of the branch's entities this node owns still holds outside their
+    /// The keys every unit of the parametrizer's entities this node owns still holds outside their
     /// partition, and the keys each claimed in the epoch.
     Holdings {
         domain: DomainName,
@@ -205,7 +203,9 @@ mod properties {
         length: u64,
         incarnation: u64,
         watermark: i64,
-        pending: u64,
+        held: u64,
+        claiming: u64,
+        waiting: u64,
         claimed: u64,
         keys: u8,
         row: Vec<u8>,
@@ -267,7 +267,7 @@ mod properties {
                 PartitionTransitionRequest::Holdings {
                     domain: self.subject().domain,
                     parametrizer: ParametrizerName::parse("by_tenant")
-                        .assured("the branch name is valid"),
+                        .assured("the parametrizer name is valid"),
                     epoch: self.subject().epoch,
                 },
             ]
@@ -336,8 +336,12 @@ mod properties {
                     UnitPartitionHoldings {
                         entity: self.subject().entity,
                         unit: Unit::partition(self.holder),
-                        pending: self.pending,
-                        claimed: self.claimed,
+                        counts: UnitPartitionCounts {
+                            held: self.held,
+                            claiming: self.claiming,
+                            waiting: self.waiting,
+                            claimed: self.claimed,
+                        },
                     },
                 ])),
                 Err(RemoteOperationFailure::not_ready(

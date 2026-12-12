@@ -32,7 +32,7 @@ sees as one message.
 - One source record is still one payload value, one event, one row, one document or one data point.
   Nervix never merges two records into one, never rewrites a destination schema so that an array
   fits into it, and never creates an external entity.
-- `FLUSH`, `COLLECT`, `MODE`, `ATTACHED`/`DETACHED`, error arms, `ON GENERAL ERROR`,
+- `FLUSH`, `COLLECT`, `MODE`, `ATTACHED`/`DETACHED`, error arms, batch failures,
   materialized-state dependencies, branch semantics, sensitivity and leakage, header invocations
   and ordering groups keep their current meanings.
 - Payloads, prepared attempts and acknowledgement state stay in memory. Nothing about batching is
@@ -87,8 +87,7 @@ CREATE [IF NOT EXISTS] <CONNECTOR> <ENTITY> EMITTER <name>
   TO <emitter clause, including MODE, ENCODE USING and construction>
   [BATCH MAX MESSAGES <n> MAX SIZE <bytes>]
   FLUSH EACH <duration> MAX BATCH SIZE <bytes> | FLUSH IMMEDIATE
-  [<error arm> ...]
-  ON GENERAL ERROR <policy>;
+  [<error arm> ...];
 ```
 
 `BATCH MAX MESSAGES` and `MAX SIZE` are composed keyword phrases. `<n>` is a positive integer
@@ -166,10 +165,10 @@ batch: none
 A payload may select rows from successive buffered Arrow carriers released by one emitter flush.
 Each carrier retains its source relay, branch or typed absence, execution time and row
 membership. A relay has one fixed named parametrization, so the source relay and its concrete
-key identify the exact branch, including when another named branch has an equal key. One payload
-never mixes relays or branches. Each carrier's materialized dependencies and construction run in
-its own execution context before packing; packing does not rerun those expressions or substitute
-another carrier's execution time for their error attribution.
+key identify the exact branch, including when a branch of another parametrization has an equal key.
+One payload never mixes relays or branches. Each carrier's materialized dependencies and
+construction run in its own execution context before packing; packing does not rerun those
+expressions or substitute another carrier's execution time for their error attribution.
 
 Within a flush, two records are batch-compatible when every attribute the container
 carries once is equal for both:
@@ -432,7 +431,7 @@ record rather than assumed.
 | Sentry | `ACK` | One envelope with one `event` item, whose event is the single value the codec's batch transformation produced | One Sentry event carrying the members in the field the transformation placed them in, typically `extra` |
 | Syslog | `udp`, `tcp` octet-counting, `tcp` non-transparent, `tls` | One transport frame whose content is the batch payload | One syslog message; with a `SYSLOG` codec its `MSG` is the array of the members' own RFC 5424 messages |
 | OTEL | `LOGS`, `TRACES`, `METRIC`; `grpc` and `http/protobuf` | One OTLP export request with one resource, one scope and the members as log records, spans or data points | One export of the members |
-| ClickHouse | `ACK` | One `INSERT INTO <table> FORMAT JSONEachRow` request whose body holds one JSON object per member | One insert of the members as rows |
+| ClickHouse | `ACK` | One `INSERT INTO <table> (<columns>) FORMAT RowBinaryWithNamesAndTypes` request with the mapped columns' names and ClickHouse types followed by one binary row per member | One insert of the members as rows, using the destination column types |
 | Postgres | `ACK`; `DO UPDATE`, `DO NOTHING`, no conflict policy | One `INSERT ... SELECT ... FROM unnest(...)` statement with one array element per member per mapped column | One insert of the members as rows |
 | MySQL | `ACK`; `DO UPDATE`, `DO NOTHING`, no conflict policy | One multi-row `INSERT ... VALUES (...), (...)` statement | One insert of the members as rows |
 | MongoDB | `ACK`; insert, `DO UPDATE`, `DO NOTHING` | One insert or bulk write carrying one document per member | One write of the members as documents |
@@ -442,6 +441,12 @@ For every row emitter the relationship to the array is exact: the native repeate
 carries the same members, in the same order, counted the same way, confirmed by one response. The
 only difference from a record emitter is the encoding the destination requires — a table takes rows,
 not an array — and Nervix never changes a destination schema to make an array fit one.
+
+In a ClickHouse insert, each `VALUES` mapping uses the destination column's native type. For
+example, raw `BYTES` go into a `String` column, and a `DATETIME` must fit the column's `DateTime64`
+precision. Arrays apply the same encoding rules to each element. The
+[ClickHouse capability matrix](../src/connector-capabilities.md#clickhouse-table-emit) lists the
+full set of encodings and restrictions.
 
 ### Byte boundary and native limits
 
@@ -458,7 +463,7 @@ not an array — and Nervix never changes a destination schema to make an array 
 | Sentry | The event JSON the batch transformation produced | The envelope header, the item header and the newline framing Nervix adds | Sentry rejects events above 200 KB compressed or 1 MB decompressed; a Relay deployment may lower it |
 | Syslog | The encoded batch payload written as the frame content | The octet-count prefix or the trailing LF | 65,507 bytes per UDP datagram; an octet count of at most ten digits; non-transparent TCP framing rejects a payload containing LF |
 | OTEL | The encoded protobuf export request, before optional gzip | The gRPC or HTTP request framing and headers | The receiver's request-size limit; the OpenTelemetry Collector's gRPC default is 4 MiB |
-| ClickHouse | The `JSONEachRow` request body, one line and newline per member, before the driver compresses it with LZ4 | The HTTP request line, headers and the statement | No fixed body limit; `max_query_size` bounds the statement, not the streamed data |
+| ClickHouse | The binary body, including the column names and types on each insert and every member's row, before LZ4 compression | The HTTP request line, headers and the statement | No fixed body limit. `max_query_size` bounds the statement. |
 | Postgres | The statement text and every bound array as the extended-query protocol encodes it: a 20-byte array header, then a four-byte length and the value's text for each member | Each parameter's own length word and the protocol messages around them | 1 GB per value, and at most 1,073,741,822 bytes in one protocol message, which no measured write is smaller than |
 | MySQL | The statement text and every bound value as the binary protocol encodes it | The packet headers, and the parameter types and null bitmap of the execute packet | 65,535 placeholders in one prepared statement; the server's configured `max_allowed_packet` limits each packet, but Nervix does not learn it to narrow inserts |
 | MongoDB | The BSON document of every member: an inserted document with the `_id` the driver adds to a document that has none, or an upsert's filter and update documents | The command and operation fields around the documents, the fields the driver adds to every command, and the wire-protocol message header | 16 MiB per document, and the `maxWriteBatchSize` and `maxMessageSizeBytes` the server reports — 100,000 operations and 48 MB today |
@@ -530,7 +535,7 @@ the writer uses a 512 MiB rollover target, which `DESCRIBE EMITTER` shows as
 | Sentry | The envelope request returns a success status | None |
 | Syslog | The local socket accepts and flushes the complete frame | None |
 | OTEL | The export response arrives; `partial_success` acknowledges the whole request with a warning, as today | None: OTLP does not identify which data points a partial success rejected |
-| ClickHouse | The insert returns | On a record-specific failure the batch is re-executed one row at a time, so healthy rows land and poison rows follow the emitter's error arms |
+| ClickHouse | ClickHouse confirms the insert | A declared record refusal, including the two declared HTTP 413 responses, triggers separate inserts for the rows of a failed multi-row insert. Each row follows the result of its own insert. |
 | Postgres | The statement returns | Same record-specific isolation as today, which also writes an `ON CONFLICT DO UPDATE` insert carrying one key twice row by row |
 | MySQL | The statement returns | Same record-specific isolation as today |
 | MongoDB | The write returns | Per document: MongoDB identifies members, so healthy documents acknowledge and poison documents follow the emitter's error arms without an isolation pass |
@@ -541,6 +546,14 @@ per-member outcomes apply only where the external contract names the member, whi
 per-document write result. Everywhere else the batch is the smallest unit the destination can
 speak about, and record-specific isolation — where an emitter already has it — is a failure path that
 runs after the batch failed, not a second way to publish.
+
+The [ClickHouse capability matrix](../src/connector-capabilities.md#clickhouse-table-emit) lists
+which responses reject records, report misconfiguration or count as transient failures. A separate
+insert that receives a declared record refusal such as `VIOLATED_CONSTRAINT` gives its row a
+`refused` error with that name as `error.external_code`. If the body of a separate insert still
+exceeds the receiver's limit, its row gets `destination_limit` with a null `error.external_code`.
+Transient failures and misconfiguration leave rows pending for retry. If the connection breaks or
+times out after upload begins, `ON LOST IN FLIGHT` governs the unanswered insert.
 
 ## Interaction with existing policies
 
@@ -555,7 +568,7 @@ runs after the batch failed, not a second way to publish.
 | Iceberg `COMMIT EACH <duration> MAX SIZE <bytes>` | Unchanged. It decides when staged rows are published; batching decides how the published rows are divided into data files. One commit may append several data files. |
 | `ATTACHED` / `DETACHED` | Unchanged. A detached emitter still acknowledges upstream at relay fan-out and still performs its declared confirmations and retries. |
 | Error arms | Apply per member, as described under [failure semantics](#failure-semantics). `SEND TO` error records travel to a relay, not to the emitter, so they are never batched by this clause. |
-| `ON GENERAL ERROR` | Unchanged. |
+| Batch failures | Unchanged. A failure that names no row is always reported and refuses the work it held. |
 | Materialized state | Unchanged. Dependencies are node-wide and resolved per record before construction. |
 | Branches | Unchanged, and reinforced: a batch never spans branches, and branch identity still collapses only at a successful external boundary. |
 | Headers and ordering groups | Unchanged per record, and part of batch compatibility, so a batch never carries a header set or ordering group that is untrue for one of its members. |
@@ -590,7 +603,7 @@ outcome; a connector receives a payload and answers for it.
 | The ordering group cannot be evaluated for one record | That record | `publish` | Unchanged from today |
 | A batch transformation yields no output, more than one output, an evaluation failure, or a value the format cannot write | Every member of that batch | `encode` | All members follow the emitter's error arms with one shared reference; the diagnostic names the codec and the cause and quotes no payload value |
 | A single member still exceeds `MAX SIZE` after a bounded encoding of it alone | That record | `encode` | The record follows the emitter's error arms with a validation error naming the measured limit |
-| The destination definitively rejects the batch, or the connector finds its message larger than a limit the destination declared | Every member of that batch | `publish` | All members follow the emitter's error arms with one shared reference |
+| The destination definitively rejects the batch, or the connector finds its message larger than a limit the destination declared | Every member of that batch | `publish` | All members follow the emitter's error arms with one shared reference. Emitters that isolate record refusals apply the [per-connector rules](#success-and-partial-failure-boundary) first. |
 | The destination names a member it rejected | That member | `publish` | That member follows the emitter's error arms; the others are unaffected |
 | The destination fails for an infrastructure reason, or the outcome is ambiguous | No member | `publish` | The prepared payload is retained and retried on the declared backoff, with backpressure |
 
@@ -661,8 +674,7 @@ CREATE IF NOT EXISTS KAFKA TOPIC EMITTER kafka_notifications
       RETRY POLICY BACKOFF 250ms MAX 30s
     ENCODE USING notification_codec
   INHERIT ALL
-  FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-  ON GENERAL ERROR LOG;
+  FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
 ```
 
 Three records in one flush produce three Kafka records:
@@ -881,7 +893,7 @@ The fixed external contracts in this document were read from their primary sourc
   RabbitMQ [`max_message_size`](https://www.rabbitmq.com/docs/configure), NATS `max_payload`, Redis
   `proto-max-bulk-len`, and the MQTT 5 `Maximum Packet Size` property.
 - Database limits: PostgreSQL's 1 GB per-value limit and 32-bit protocol message length, MySQL's
-  `max_allowed_packet`, ClickHouse's `JSONEachRow` input format and `max_query_size`, and
+  `max_allowed_packet`, ClickHouse's `RowBinaryWithNamesAndTypes` input format and `max_query_size`, and
   MongoDB's 16 MiB document limit with the server-reported `maxWriteBatchSize` and
   `maxMessageSizeBytes`.
 - Format containers: [RFC 8949](https://www.rfc-editor.org/rfc/rfc8949) for definite-length CBOR

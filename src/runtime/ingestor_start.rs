@@ -25,50 +25,6 @@ use error_stack::ResultExt as _;
 
 use super::*;
 
-pub(in crate::runtime) type LookupRuntimeResult<T> = Result<T, Report<LookupRuntimeError>>;
-
-#[derive(Debug, Error)]
-pub(in crate::runtime) enum LookupRuntimeError {
-    #[error("resource store is not attached")]
-    ResourceStoreUnavailable,
-    #[error(
-        "failed to resolve path '{path}' in resource '{resource}' for lookup '{lookup}' in domain \
-         '{domain}'"
-    )]
-    ResolveContentPath {
-        domain: DomainName,
-        lookup: LookupName,
-        resource: ResourceName,
-        path: String,
-    },
-    #[error("failed to open lookup file '{path}' for lookup '{lookup}' in domain '{domain}'")]
-    OpenFile {
-        domain: DomainName,
-        lookup: LookupName,
-        path: PathBuf,
-    },
-    #[error("failed to read lookup file '{path}' for lookup '{lookup}'")]
-    ReadFile { lookup: LookupName, path: PathBuf },
-    #[error("failed to decode lookup '{lookup}' line {line}")]
-    DecodeLine { lookup: LookupName, line: usize },
-    #[error("the node's bounded execution did not unfold lookup '{lookup}' line {line}")]
-    UnfoldLine { lookup: LookupName, line: usize },
-    #[error("failed to build lookup '{lookup}' record batch")]
-    BuildBatch { lookup: LookupName },
-    #[error("failed to read lookup '{lookup}' key field '{key}' at line {line}")]
-    ReadKey {
-        lookup: LookupName,
-        line: usize,
-        key: FieldName,
-    },
-    #[error("lookup '{lookup}' line {line} is missing key field '{key}'")]
-    MissingKey {
-        lookup: LookupName,
-        line: usize,
-        key: FieldName,
-    },
-}
-
 pub(super) enum ScheduledIngestorStart {
     Plan(Arc<IngestorStartPlan>),
     Complete,
@@ -371,6 +327,27 @@ impl Runtime {
         unit: Unit,
         route_stop: RouteStop,
     ) -> error_stack::Result<(), RuntimeError> {
+        self.stop_ingestor_unit_waiting(
+            domain,
+            ingestor,
+            unit,
+            route_stop,
+            self.graceful_task_stop(),
+        )
+        .await
+    }
+
+    /// Stops one locally running unit of `ingestor` as [`Self::stop_ingestor_unit`] does, waiting
+    /// for its sources as `source_wait` asks: gracefully, within the limit of the node's
+    /// termination for its terminal teardown.
+    pub(in crate::runtime) async fn stop_ingestor_unit_waiting(
+        &self,
+        domain: &DomainName,
+        ingestor: &IngestorName,
+        unit: Unit,
+        route_stop: RouteStop,
+        source_wait: TaskStopWait,
+    ) -> error_stack::Result<(), RuntimeError> {
         let key = DomainNodeUnitRef::new(
             DomainNodeRef::node_in(domain.clone(), ModelKind::Ingestor, ingestor.clone()),
             unit,
@@ -398,10 +375,14 @@ impl Runtime {
             );
         }
         // Every source's tasks end by closing it, so an endpoint source has unbound its routes by
-        // the time they have been awaited.
+        // the time they have been awaited. They are waited for with no limit of their own, also
+        // when an enforced stop ends the unit's routes at once: a source closes its client, which
+        // its own declared deadlines bound, and confirms there what its routes already settled,
+        // such as an offset commit. Ending it before that would repeat records nothing cut. Only
+        // the limit of the node's termination ends one sooner.
         for task in tasks {
-            self.await_shutdown_task(task, domain, Some(ingestor), "ingestor")
-                .await;
+            nervix_primitives::task::consume_budget().await;
+            Self::await_shutdown_task(task, source_wait, domain, Some(ingestor), "ingestor").await;
         }
         for parametrized in parametrized {
             parametrized.stop(route_stop).await;
@@ -463,14 +444,17 @@ impl Runtime {
         /// What the ingestor binds from its domain's execution, read under one lookup.
         struct BindingExecution {
             routing: StdArc<DomainRoutingSnapshot>,
+            publication: SharedDomainRouting,
             generation: u64,
         }
         let BindingExecution {
             routing,
+            publication,
             generation,
         } = match self.inner.executions.get(domain) {
             Some(execution) => BindingExecution {
                 routing: execution.routing.staged(),
+                publication: execution.routing.shared(),
                 generation: execution.start_version,
             },
             None => {
@@ -533,6 +517,7 @@ impl Runtime {
         Ok(BoundIngestor {
             input,
             dependencies: IngestorDependencies {
+                routing: publication,
                 handles: self
                     .ingest_task_handles(domain, &ingestor.name, ingestor.unit)
                     .change_context_lazy(|| IngestorStartError::Bind {
@@ -544,124 +529,6 @@ impl Runtime {
                 parametrized_templates,
                 metrics,
             },
-        })
-    }
-
-    pub(in crate::runtime) async fn load_lookup_runtime(
-        &self,
-        lookup: LookupResourcePlan,
-        codec: Arc<CompiledCodec>,
-    ) -> LookupRuntimeResult<LookupRuntime> {
-        let domain = &lookup.resource.domain;
-        let Some(resource_store) = self.inner.resource_store.load_full() else {
-            return Err(Report::new(LookupRuntimeError::ResourceStoreUnavailable));
-        };
-        let path = resource_store
-            .resolve_content_path(&lookup.resource, &lookup.path)
-            .change_context(LookupRuntimeError::ResolveContentPath {
-                domain: domain.clone(),
-                lookup: lookup.name.clone(),
-                resource: lookup.resource.identifier.clone(),
-                path: lookup.path.clone(),
-            })?;
-        let file = tokio::fs::File::open(&path).await.map_err(|source| {
-            Report::new(LookupRuntimeError::OpenFile {
-                domain: domain.clone(),
-                lookup: lookup.name.clone(),
-                path: path.clone(),
-            })
-            .attach_printable(source.to_string())
-        })?;
-        let mut lines = tokio::io::BufReader::new(file).lines();
-        let schema = codec.schema();
-        // The whole file is one batch, so it is decoded into one set of Arrow columns rather than
-        // one batch per line. Blank lines are skipped and a JAQ-backed codec may unfold one line
-        // into any number of rows, so each row remembers the line it came from for the diagnostics
-        // below.
-        let mut builder = schema.batch_builder(0);
-        let mut decoder = JsonDecoder::default();
-        let mut row_lines = Vec::new();
-        let mut line_number = 0usize;
-        while let Some(line) = lines.next_line().await.map_err(|source| {
-            Report::new(LookupRuntimeError::ReadFile {
-                lookup: lookup.name.clone(),
-                path: path.clone(),
-            })
-            .attach_printable(source.to_string())
-        })? {
-            nervix_primitives::task::consume_budget().await;
-            line_number += 1;
-            if line.trim().is_empty() {
-                continue;
-            }
-            let decoded = decode_ingested_payload(
-                self.executor(),
-                &codec,
-                line.as_bytes(),
-                &mut decoder,
-                &mut builder,
-                usize::try_from(self.cluster_parameters().payload_unfold_limit())
-                    .assured("validated payload limit fits usize"),
-            )
-            .await;
-            let messages = match decoded {
-                Ok(messages) => messages,
-                Err(PayloadDecodeFailure::Codec(report)) => {
-                    return Err(report.change_context(LookupRuntimeError::DecodeLine {
-                        lookup: lookup.name.clone(),
-                        line: line_number,
-                    }));
-                }
-                Err(PayloadDecodeFailure::NotAdmitted(report)) => {
-                    return Err(report.change_context(LookupRuntimeError::UnfoldLine {
-                        lookup: lookup.name.clone(),
-                        line: line_number,
-                    }));
-                }
-            };
-            row_lines.extend(std::iter::repeat_n(line_number, messages));
-        }
-
-        let batch = builder
-            .finish()
-            .change_context(LookupRuntimeError::BuildBatch {
-                lookup: lookup.name.clone(),
-            })?;
-        let mut entries = HashMap::new();
-        for (row, line_number) in row_lines.into_iter().enumerate() {
-            nervix_primitives::task::consume_budget().await;
-            let Some(value) = batch.value(row, lookup.key_field.as_str()).change_context(
-                LookupRuntimeError::ReadKey {
-                    lookup: lookup.name.clone(),
-                    line: line_number,
-                    key: lookup.key_field.clone(),
-                },
-            )?
-            else {
-                return Err(Report::new(LookupRuntimeError::MissingKey {
-                    lookup: lookup.name.clone(),
-                    line: line_number,
-                    key: lookup.key_field.clone(),
-                }));
-            };
-            entries.insert(value.to_key_fragment(), row);
-        }
-
-        let dispatcher = self.inner.remote_dispatcher.load();
-        let physical_node_id = dispatcher.as_deref().map(RemoteDispatcher::local_node_id);
-        let metrics = self.inner.metrics.resolve_global_node_message_metrics(
-            domain,
-            ModelKind::Lookup,
-            &ModelName::from(&lookup.name),
-            physical_node_id,
-            "received",
-        );
-        Ok(LookupRuntime {
-            plan: lookup,
-            schema,
-            batch: Arc::new(batch),
-            entries: Arc::new(entries),
-            metrics,
         })
     }
 }
@@ -678,10 +545,10 @@ mod tests {
         ClientConfigEntry, ClientName, ClusterNodeName, ClusterSchedule, CodecName,
         CodecWireFormat, CreateClientMqtt, CreateCodec, CreateIngestor, CreateJsonWireSchema,
         CreateRelay, CreateSchema, DomainConfig, DomainPace, DomainState, DomainStatus,
-        GeneralErrorPolicy, IngestorEntity, IngestorName, JsonType, MqttIngestMode, MqttIngestor,
-        MqttQos, MqttSession, MqttTopicIngestor, ParseAsType, ProcessorOutputs, RelayName,
-        RelayParametrization, RouteParametrization, ScheduledDomain, SchemaField, SchemaName,
-        WireSchemaField, WireSchemaName,
+        IngestorEntity, IngestorName, JsonType, MqttIngestMode, MqttIngestor, MqttQos, MqttSession,
+        MqttTopicIngestor, ParseAsType, ProcessorOutputs, RelayName, RelayParametrization,
+        RouteParametrization, ScheduledDomain, SchemaField, SchemaName, WireSchemaField,
+        WireSchemaName,
     };
     use nonzero_ext::nonzero;
 
@@ -771,7 +638,8 @@ mod tests {
                                     key: "client_id".to_string(),
                                     value: "fixed-client".to_string(),
                                 },
-                            ],
+                            ]
+                            .into(),
                         })),
                         scheduled_model(nervix_models::Model::Ingestor(CreateIngestor {
                             labels: Default::default(),
@@ -807,7 +675,7 @@ mod tests {
                                 },
                             ),
                             timestamp_source: None,
-                            general_error_policy: GeneralErrorPolicy::Log,
+                            error_arms: nervix_models::ErrorArms::NONE,
                             filter_where: None,
                         })),
                     ],

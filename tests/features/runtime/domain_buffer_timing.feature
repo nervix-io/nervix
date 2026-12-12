@@ -23,8 +23,8 @@ Feature: Domain-paced branch buffering
         FROM WIRE SCHEMA timed_event_wire
         TO SCHEMA timed_event;
       CREATE SCHEMA tenant_branch (tenant STRING);
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5h;
-      CREATE PARAMETRIZER observed_by_tenant SCHEMA tenant_branch TTL 5h;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5h MAX BRANCHES 1024 EVICT LRU;
+      CREATE PARAMETRIZER observed_by_tenant SCHEMA tenant_branch TTL 5h MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY fast_ingested SCHEMA timed_event PARAMETRIZED BY by_tenant;
       CREATE RELAY observed SCHEMA timed_event PARAMETRIZED BY observed_by_tenant;
       CREATE VHOST edge fast-buffering-{{test_id}}.example.com;
@@ -39,8 +39,7 @@ Feature: Domain-paced branch buffering
           INHERIT ALL
           PARAMETRIZED BY by_tenant
           SET tenant = message.tenant
-          FLUSH EACH 1m MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+          FLUSH EACH 1m MAX BATCH SIZE 1MiB;
       CREATE REINGESTOR fast_buffering_reingestor
         FROM fast_ingested
         COLLECT FOR 1m MAX BATCH SIZE 1MiB
@@ -110,8 +109,8 @@ Feature: Domain-paced branch buffering
         FROM WIRE SCHEMA timed_event_wire
         TO SCHEMA timed_event;
       CREATE SCHEMA tenant_branch (tenant STRING);
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5h;
-      CREATE PARAMETRIZER observed_by_tenant SCHEMA tenant_branch TTL 5h;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5h MAX BRANCHES 1024 EVICT LRU;
+      CREATE PARAMETRIZER observed_by_tenant SCHEMA tenant_branch TTL 5h MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY fast_ingested SCHEMA timed_event PARAMETRIZED BY by_tenant;
       CREATE RELAY observed SCHEMA timed_event PARAMETRIZED BY observed_by_tenant;
       CREATE VHOST edge fast-buffering-{{test_id}}.example.com;
@@ -126,8 +125,7 @@ Feature: Domain-paced branch buffering
           INHERIT ALL
           PARAMETRIZED BY by_tenant
           SET tenant = message.tenant
-          FLUSH EACH 1m MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+          FLUSH EACH 1m MAX BATCH SIZE 1MiB;
       CREATE REINGESTOR fast_buffering_reingestor
         FROM fast_ingested
         COLLECT FOR 1m MAX BATCH SIZE 1MiB
@@ -195,7 +193,7 @@ Feature: Domain-paced branch buffering
         FROM WIRE SCHEMA timed_event_wire
         TO SCHEMA timed_event;
       CREATE SCHEMA tenant_branch (tenant STRING);
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY immediate_ingested SCHEMA timed_event PARAMETRIZED BY by_tenant;
       CREATE RELAY observed SCHEMA timed_event PARAMETRIZED BY by_tenant;
       CREATE VHOST edge immediate-buffering-{{test_id}}.example.com;
@@ -210,8 +208,7 @@ Feature: Domain-paced branch buffering
           INHERIT ALL
           PARAMETRIZED BY by_tenant
           SET tenant = message.tenant
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE JUNCTION immediate_buffering_junction
         FROM immediate_ingested
         PARAMETRIZED BY by_tenant
@@ -269,8 +266,8 @@ Feature: Domain-paced branch buffering
         FROM WIRE SCHEMA timed_event_wire
         TO SCHEMA timed_event;
       CREATE SCHEMA tenant_branch (tenant STRING);
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m;
-      CREATE PARAMETRIZER observed_by_tenant SCHEMA tenant_branch TTL 5m;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
+      CREATE PARAMETRIZER observed_by_tenant SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY collect_ingested SCHEMA timed_event PARAMETRIZED BY by_tenant;
       CREATE RELAY observed SCHEMA timed_event PARAMETRIZED BY observed_by_tenant;
       CREATE VHOST edge collect-buffering-{{test_id}}.example.com;
@@ -285,8 +282,7 @@ Feature: Domain-paced branch buffering
           INHERIT ALL
           PARAMETRIZED BY by_tenant
           SET tenant = message.tenant
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE REINGESTOR slow_collection_reingestor
         FROM collect_ingested
         COLLECT FOR 100us MAX BATCH SIZE 1MiB
@@ -344,7 +340,7 @@ Feature: Domain-paced branch buffering
         FROM WIRE SCHEMA timed_event_wire
         TO SCHEMA timed_event;
       CREATE SCHEMA tenant_branch (tenant STRING);
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY held_ingested SCHEMA timed_event PARAMETRIZED BY by_tenant;
       CREATE RELAY gate_ingested SCHEMA timed_event PARAMETRIZED BY by_tenant;
       CREATE VHOST edge held-buffering-{{test_id}}.example.com;
@@ -362,8 +358,7 @@ Feature: Domain-paced branch buffering
           INHERIT ALL
           PARAMETRIZED BY by_tenant
           SET tenant = message.tenant
-          FLUSH EACH 1h MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+          FLUSH EACH 1h MAX BATCH SIZE 1MiB;
       CREATE HTTP ENDPOINT INGESTOR gate_buffering_ingestor
         FROM gate_buffering_endpoint MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING timed_event_codec
@@ -372,8 +367,7 @@ Feature: Domain-paced branch buffering
           INHERIT ALL
           PARAMETRIZED BY by_tenant
           SET tenant = message.tenant
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION held_subscription TO held_ingested WHERE sequence > 0;
       START AT '2000-01-01T00:00:00Z' TIME RATE 0.0001;
       """

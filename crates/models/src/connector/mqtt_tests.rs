@@ -393,6 +393,7 @@ fn unconfirmed_publication() -> MqttTopicPublishingMode {
         retry_policy: crate::EmitterRetryPolicy {
             pacing: retry_policy(),
             give_up_after: None,
+            lost_in_flight: None,
         },
     }
 }
@@ -405,6 +406,7 @@ fn confirmed_publications() -> [MqttTopicPublishingMode; 2] {
             retry_policy: crate::EmitterRetryPolicy {
                 pacing: retry_policy(),
                 give_up_after: None,
+                lost_in_flight: None,
             },
         },
         MqttTopicPublishingMode::Ack {
@@ -415,6 +417,7 @@ fn confirmed_publications() -> [MqttTopicPublishingMode; 2] {
             retry_policy: crate::EmitterRetryPolicy {
                 pacing: retry_policy(),
                 give_up_after: None,
+                lost_in_flight: None,
             },
         },
     ]
@@ -595,7 +598,7 @@ fn topic_ingestion_bounds_its_connection_by_the_keep_alive_but_not_its_suback() 
 fn topic_emission_bounds_broker_answers_by_its_ack_timeout_clause() {
     let emit = EmitterEntityKind::Mqtt(MqttEmitterEntity::Topic).capabilities();
 
-    assert_eq!(emit.bounds.buffers.len(), 1);
+    assert_eq!(emit.bounds.buffers.len(), 3);
     assert_eq!(
         emit.bounds.buffers[0].bound,
         BufferBound::Bounded {
@@ -722,9 +725,11 @@ fn client_declaration_names_every_key_a_connection_reads() {
         assert_eq!(key.owner, ClientConfigOwner::Nervix, "{}", key.name);
         assert_eq!(key.confidential, key.name == "password", "{}", key.name);
         let readers = if key.name == "max_packet_size" {
-            ClientConfigReaders::Ingestors
+            ClientConfigReaders::Only(&[crate::ClientConfigEntity::Ingestor(
+                IngestorEntityKind::Mqtt(MqttIngestorEntity::Topic),
+            )])
         } else {
-            ClientConfigReaders::Every
+            ClientConfigReaders::All
         };
         assert_eq!(key.readers, readers, "{}", key.name);
     }

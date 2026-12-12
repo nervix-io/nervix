@@ -11,7 +11,7 @@
     nervix::layer(engine, reason = "owns the boundary declared above")
 )]
 
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, time::Duration};
 
 use nervix_models::{
     BranchKeyFingerprint, ClusterNodeIdentity, DomainName, NodeRef, ProcessorStateSection,
@@ -76,6 +76,10 @@ pub struct ReadMaterializedStatePage {
     pub after: Option<(Option<BranchKeyFingerprint>, u64)>,
     pub max_rows: u64,
     pub max_bytes: u64,
+    /// How long the caller still waits for this page: the remaining time of a read that has a
+    /// deadline, which bounds the owner's page; absent when the caller waits for as long as the
+    /// owner lives, as a `DESCRIBE` count does. The owner never bounds a page by a limit of its own.
+    pub remaining: Option<Duration>,
     pub target: ClusterNodeIdentity,
 }
 
@@ -159,6 +163,10 @@ pub struct ReadProcessorStatePage {
     /// The encoded bodies the reader's currently free bulk memory can hold with their decoding
     /// charge. This limits optional rows. The first row is still eligible for admission.
     pub preferred_body_bytes: u32,
+    /// How long the caller still waits for this page: the remaining time of a read that has a
+    /// deadline, which bounds the owner's page; absent when the caller waits for as long as the
+    /// owner lives, as a `DESCRIBE` count does. The owner never bounds a page by a limit of its own.
+    pub remaining: Option<Duration>,
     pub target: ClusterNodeIdentity,
 }
 
@@ -339,6 +347,10 @@ mod tests {
                     preferred_body_bytes: u32::from_le_bytes(std::array::from_fn(|_| {
                         arbitrary.entropy().byte()
                     })),
+                    remaining: match arbitrary.entropy().byte() % 2 {
+                        0 => None,
+                        _ => Some(Duration::from_nanos(arbitrary.entropy().any_u64())),
+                    },
                     target: target.clone(),
                 };
                 let reply: ProcessorStatePageReply = if arbitrary.entropy().flag() {
@@ -426,6 +438,7 @@ mod tests {
                             branches,
                             rows: arbitrary.positive_u64().get(),
                             bytes: arbitrary.positive_u64().get(),
+                            resident_memory: arbitrary.resident_state_memory(),
                         },
                         offset: arbitrary.positive_u64().get(),
                         last_branch,
@@ -479,6 +492,10 @@ mod tests {
                         .then(|| (Some(branch), u64::from(arbitrary.entropy().byte()))),
                     max_rows: u64::from(arbitrary.entropy().byte()) + 1,
                     max_bytes: arbitrary.positive_u64().get(),
+                    remaining: match arbitrary.entropy().byte() % 2 {
+                        0 => None,
+                        _ => Some(Duration::from_nanos(arbitrary.entropy().any_u64())),
+                    },
                     target: target.clone(),
                 };
                 let start = request.after.map_or(0, |(_, offset)| offset);
@@ -506,6 +523,7 @@ mod tests {
                                 branches: rows,
                                 rows,
                                 bytes: arbitrary.positive_u64().get(),
+                                resident_memory: arbitrary.resident_state_memory(),
                             },
                             offset: start + returned,
                             last_branch: Some(branch),

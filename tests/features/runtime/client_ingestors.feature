@@ -24,7 +24,7 @@ Feature: Client ingestors
         region STRING, order_id STRING, amount_cents I64, card STRING SENSITIVE
       );
       CREATE SCHEMA region_key (region STRING);
-      CREATE PARAMETRIZER by_region SCHEMA region_key TTL 5m;
+      CREATE PARAMETRIZER by_region SCHEMA region_key TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY orders_by_region SCHEMA order_record PARAMETRIZED BY by_region;
       CREATE RELAY orders_deduped SCHEMA order_record PARAMETRIZED BY by_region;
       CREATE CLIENT PRODUCER INGESTOR orders_in
@@ -36,8 +36,7 @@ Feature: Client ingestors
           INHERIT region, order_id, card
           SET amount_cents = input.amount * 100
           PARAMETRIZED BY by_region SET region = message.region
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE DEDUPLICATOR dedupe_orders
         FROM orders_by_region
         DEDUPLICATE ON input.order_id
@@ -56,13 +55,12 @@ Feature: Client ingestors
       };
       CREATE HTTP REQUEST EMITTER published FROM orders_deduped
         TO sink_api
-          METHOD 'POST' PATH concat('/orders/', input.region, '/', input.order_id)
+          METHOD 'POST' PATH '/orders'
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
           ENCODE USING order_body_codec
         INHERIT order_id, amount_cents
         SET card = leak_sensitive(input.card)
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     And <session> is connected to the leader node
@@ -101,25 +99,25 @@ Feature: Client ingestors
     And HTTP receiver "emitter" has captured exactly 4 requests
     And HTTP receiver "emitter" captured one request that is
       """
-      POST /orders/eu/o-1
+      POST /orders
 
       {"order_id":"o-1","amount_cents":1200,"card":"4111-1"}
       """
     And HTTP receiver "emitter" captured one request that is
       """
-      POST /orders/us/o-1
+      POST /orders
 
       {"order_id":"o-1","amount_cents":700,"card":"4111-2"}
       """
     And HTTP receiver "emitter" captured one request that is
       """
-      POST /orders/eu/o-2
+      POST /orders
 
       {"order_id":"o-2","amount_cents":500,"card":"4111-3"}
       """
     And HTTP receiver "emitter" captured one request that is
       """
-      POST /orders/us/o-3
+      POST /orders
 
       {"order_id":"o-3","amount_cents":900,"card":"4111-4"}
       """
@@ -158,7 +156,12 @@ Feature: Client ingestors
       CREATE SCHEMA order_in (
         region STRING, order_id STRING, amount I64, card STRING SENSITIVE
       );
+      CREATE SCHEMA order_ref (region STRING, order_id STRING);
+      CREATE JAQ JSON CODEC order_ref_codec TO SCHEMA order_ref
+        WITH JAQ TRANSFORMATIONS ON EMITTING '.';
       CREATE SCHEMA order_error (order_id STRING, code STRING);
+      CREATE JAQ JSON CODEC order_error_codec TO SCHEMA order_error
+        WITH JAQ TRANSFORMATIONS ON EMITTING '.';
       CREATE RELAY orders SCHEMA order_in UNPARAMETRIZED;
       CREATE RELAY order_errors SCHEMA order_error UNPARAMETRIZED;
       CREATE CLIENT PRODUCER INGESTOR orders_in
@@ -170,8 +173,7 @@ Feature: Client ingestors
           INHERIT ALL
           SET amount = input.amount * 100
           UNPARAMETRIZED
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE CLIENT PRODUCER INGESTOR routed_in
         FROM SCHEMA order_in
           MODE ACK PARALLEL MAX 2 ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
@@ -184,8 +186,7 @@ Feature: Client ingestors
           FLUSH IMMEDIATE
           ON ANY ERROR SEND TO order_errors
             SET order_id = input.order_id,
-                code = error.class
-        ON GENERAL ERROR LOG;
+                code = error.class;
       CREATE CLIENT PRODUCER INGESTOR lenient_in
         FROM SCHEMA order_in
           MODE ACK PARALLEL MAX 2 ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
@@ -196,25 +197,24 @@ Feature: Client ingestors
           SET amount = input.amount * 100
           UNPARAMETRIZED
           FLUSH IMMEDIATE
-          ON ANY ERROR DROP
-        ON GENERAL ERROR LOG;
+          ON ANY ERROR DROP;
       CREATE HTTP CLIENT sink_api CONFIG {
         'endpoint' = '{{http_receiver.emitter}}', 'timeout_ms' = 60000
       };
       CREATE HTTP REQUEST EMITTER published FROM orders
         TO sink_api
-          METHOD 'POST' PATH concat('/orders/', input.region, '/', input.order_id)
+          METHOD 'POST' PATH '/orders'
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
-          WITHOUT BODY
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          ENCODE USING order_ref_codec
+        INHERIT region, order_id
+        FLUSH IMMEDIATE;
       CREATE HTTP REQUEST EMITTER diverted FROM order_errors
         TO sink_api
-          METHOD 'POST' PATH concat('/errors/', input.order_id, '/', input.code)
+          METHOD 'POST' PATH '/errors'
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
-          WITHOUT BODY
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          ENCODE USING order_error_codec
+        INHERIT ALL
+        FLUSH IMMEDIATE;
       START;
       """
     And <session> is connected to the leader node
@@ -236,7 +236,9 @@ Feature: Client ingestors
     And HTTP receiver "emitter" eventually receives at least 1 request
     And HTTP receiver "emitter" request 1 is
       """
-      POST /orders/eu/o-1
+      POST /orders
+
+      {"region": "eu", "order_id": "o-1"}
       """
     # IGNORE acknowledges the failed row instead, so the same batch completes once the emitter
     # acknowledges its other row.
@@ -249,7 +251,9 @@ Feature: Client ingestors
     And HTTP receiver "emitter" has captured exactly 2 requests
     And HTTP receiver "emitter" request 2 is
       """
-      POST /orders/eu/o-3
+      POST /orders
+
+      {"region": "eu", "order_id": "o-3"}
       """
     # SEND TO acknowledges the failed row once its error record is published to the error relay,
     # whose own emitter delivers it like any other record.
@@ -262,11 +266,15 @@ Feature: Client ingestors
     And HTTP receiver "emitter" eventually receives at least 4 requests
     And HTTP receiver "emitter" captured one request that is
       """
-      POST /orders/eu/o-5
+      POST /orders
+
+      {"region": "eu", "order_id": "o-5"}
       """
     And HTTP receiver "emitter" captured one request that is
       """
-      POST /errors/o-6/evaluation
+      POST /errors
+
+      {"order_id": "o-6", "code": "evaluation"}
       """
 
     Examples:
@@ -292,8 +300,7 @@ Feature: Client ingestors
           MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
           ON QUIESCE SUSPEND
         TIMESTAMP NOW
-        TO orders INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        TO orders INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE WIRE JSON SCHEMA order_wire MODE STRICT (
         region string, order_id string, amount integer, card string
       );
@@ -303,18 +310,16 @@ Feature: Client ingestors
       CREATE HTTP ENDPOINT INGESTOR orders_http
         FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING order_codec
-        TO orders INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        TO orders INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT sink_api CONFIG {
         'endpoint' = '{{http_receiver.emitter}}', 'timeout_ms' = 60000
       };
       CREATE HTTP REQUEST EMITTER published FROM orders
         TO sink_api
-          METHOD 'POST' PATH concat('/orders/', input.region, '/', input.order_id)
+          METHOD 'POST' PATH '/orders'
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
           WITHOUT BODY
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     And <session> is connected to the leader node
@@ -372,18 +377,16 @@ Feature: Client ingestors
           MODE ACK PARALLEL MAX 4 ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
           ON QUIESCE SUSPEND
         TIMESTAMP NOW
-        TO orders INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        TO orders INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT sink_api CONFIG {
         'endpoint' = '{{http_receiver.emitter}}', 'timeout_ms' = 60000
       };
       CREATE HTTP REQUEST EMITTER published FROM orders
         TO sink_api
-          METHOD 'POST' PATH concat('/orders/', input.region, '/', input.order_id)
+          METHOD 'POST' PATH '/orders'
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
           WITHOUT BODY
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     And <first> is connected to the leader node
@@ -422,18 +425,16 @@ Feature: Client ingestors
           MODE ACK PARALLEL MAX 2 ACK TIMEOUT 60s RETRY POLICY BACKOFF 100ms MAX 1s
           ON QUIESCE SUSPEND
         TIMESTAMP NOW
-        TO orders INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        TO orders INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT sink_api CONFIG {
         'endpoint' = '{{http_receiver.emitter}}', 'timeout_ms' = 60000
       };
       CREATE HTTP REQUEST EMITTER published FROM orders
         TO sink_api
-          METHOD 'POST' PATH concat('/orders/', input.region, '/', input.order_id)
+          METHOD 'POST' PATH '/orders'
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
           WITHOUT BODY
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     And client "first" is connected to node "node-1"
@@ -488,18 +489,16 @@ Feature: Client ingestors
           MODE ACK SEQUENTIAL ACK TIMEOUT 60s RETRY POLICY BACKOFF 100ms MAX 1s
           ON QUIESCE SUSPEND
         TIMESTAMP NOW
-        TO orders INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        TO orders INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT sink_api CONFIG {
         'endpoint' = '{{http_receiver.emitter}}', 'timeout_ms' = 60000
       };
       CREATE HTTP REQUEST EMITTER published FROM orders
         TO sink_api
-          METHOD 'POST' PATH concat('/orders/', input.region, '/', input.order_id)
+          METHOD 'POST' PATH '/orders'
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
           WITHOUT BODY
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START AT '2030-01-01T00:00:00Z' TIME RATE 2.0;
       """
     And client "app" is connected to node "node-1"
@@ -578,8 +577,11 @@ Feature: Client ingestors
       CREATE SCHEMA order_in (
         region STRING, order_id STRING, amount I64, card STRING SENSITIVE
       );
+      CREATE SCHEMA order_ref (region STRING, order_id STRING);
+      CREATE JAQ JSON CODEC order_ref_codec TO SCHEMA order_ref
+        WITH JAQ TRANSFORMATIONS ON EMITTING '.';
       CREATE SCHEMA region_key (region STRING);
-      CREATE PARAMETRIZER by_region SCHEMA region_key TTL 5m;
+      CREATE PARAMETRIZER by_region SCHEMA region_key TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY orders SCHEMA order_in PARAMETRIZED BY by_region;
       CREATE CLIENT PRODUCER INGESTOR orders_in
         FROM SCHEMA order_in
@@ -587,26 +589,24 @@ Feature: Client ingestors
           ON QUIESCE SUSPEND
         TIMESTAMP NOW
         TO orders INHERIT ALL PARAMETRIZED BY by_region SET region = message.region
-          FLUSH EACH 1h MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+          FLUSH EACH 1h MAX BATCH SIZE 1MiB;
       CREATE CLIENT PRODUCER INGESTOR other_orders_in
         FROM SCHEMA order_in
           MODE ACK PARALLEL MAX 4 ACK TIMEOUT 60s RETRY POLICY BACKOFF 100ms MAX 1s
           ON QUIESCE SUSPEND
         TIMESTAMP NOW
         TO orders INHERIT ALL PARAMETRIZED BY by_region SET region = message.region
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE HTTP CLIENT sink_api CONFIG {
         'endpoint' = '{{http_receiver.emitter}}', 'timeout_ms' = 60000
       };
       CREATE HTTP REQUEST EMITTER published FROM orders
         TO sink_api
-          METHOD 'POST' PATH concat('/orders/', input.region, '/', input.order_id)
+          METHOD 'POST' PATH '/orders'
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
-          WITHOUT BODY
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          ENCODE USING order_ref_codec
+        INHERIT region, order_id
+        FLUSH IMMEDIATE;
       START;
       """
     And <session> is connected to the leader node
@@ -680,15 +680,21 @@ Feature: Client ingestors
     And HTTP receiver "emitter" has captured exactly 7 requests
     And HTTP receiver "emitter" captured one request that is
       """
-      POST /orders/eu/o-1
+      POST /orders
+
+      {"region": "eu", "order_id": "o-1"}
       """
     And HTTP receiver "emitter" captured one request that is
       """
-      POST /orders/us/o-2
+      POST /orders
+
+      {"region": "us", "order_id": "o-2"}
       """
     And HTTP receiver "emitter" captured one request that is
       """
-      POST /orders/eu/o-3
+      POST /orders
+
+      {"region": "eu", "order_id": "o-3"}
       """
 
     Examples:
@@ -714,8 +720,11 @@ Feature: Client ingestors
       CREATE SCHEMA order_in (
         region STRING, order_id STRING, amount I64, card STRING SENSITIVE
       );
+      CREATE SCHEMA order_ref (region STRING, order_id STRING);
+      CREATE JAQ JSON CODEC order_ref_codec TO SCHEMA order_ref
+        WITH JAQ TRANSFORMATIONS ON EMITTING '.';
       CREATE SCHEMA region_key (region STRING);
-      CREATE PARAMETRIZER by_region SCHEMA region_key TTL 5m;
+      CREATE PARAMETRIZER by_region SCHEMA region_key TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY orders SCHEMA order_in PARAMETRIZED BY by_region;
       CREATE CLIENT PRODUCER INGESTOR orders_in
         FROM SCHEMA order_in
@@ -723,26 +732,24 @@ Feature: Client ingestors
           ON QUIESCE SUSPEND
         TIMESTAMP NOW
         TO orders INHERIT ALL PARAMETRIZED BY by_region SET region = message.region
-          FLUSH EACH 1h MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+          FLUSH EACH 1h MAX BATCH SIZE 1MiB;
       CREATE CLIENT PRODUCER INGESTOR other_orders_in
         FROM SCHEMA order_in
           MODE ACK PARALLEL MAX 4 ACK TIMEOUT 60s RETRY POLICY BACKOFF 100ms MAX 1s
           ON QUIESCE SUSPEND
         TIMESTAMP NOW
         TO orders INHERIT ALL PARAMETRIZED BY by_region SET region = message.region
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE HTTP CLIENT sink_api CONFIG {
         'endpoint' = '{{http_receiver.emitter}}', 'timeout_ms' = 60000
       };
       CREATE HTTP REQUEST EMITTER published FROM orders
         TO sink_api
-          METHOD 'POST' PATH concat('/orders/', input.region, '/', input.order_id)
+          METHOD 'POST' PATH '/orders'
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
-          WITHOUT BODY
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          ENCODE USING order_ref_codec
+        INHERIT region, order_id
+        FLUSH IMMEDIATE;
       START;
       """
     And <session> is connected to the leader node
@@ -811,15 +818,21 @@ Feature: Client ingestors
     And HTTP receiver "emitter" has captured exactly 5 requests
     And HTTP receiver "emitter" captured one request that is
       """
-      POST /orders/eu/o-1
+      POST /orders
+
+      {"region": "eu", "order_id": "o-1"}
       """
     And HTTP receiver "emitter" captured one request that is
       """
-      POST /orders/us/o-2
+      POST /orders
+
+      {"region": "us", "order_id": "o-2"}
       """
     And HTTP receiver "emitter" captured one request that is
       """
-      POST /orders/eu/o-3
+      POST /orders
+
+      {"region": "eu", "order_id": "o-3"}
       """
 
     Examples:
@@ -852,18 +865,16 @@ Feature: Client ingestors
           MODE ACK PARALLEL MAX 4 ACK TIMEOUT 60s RETRY POLICY BACKOFF 100ms MAX 1s
           ON QUIESCE SUSPEND
         TIMESTAMP NOW
-        TO orders INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        TO orders INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT sink_api CONFIG {
         'endpoint' = '{{http_receiver.emitter}}', 'timeout_ms' = 60000
       };
       CREATE HTTP REQUEST EMITTER published FROM orders
         TO sink_api
-          METHOD 'POST' PATH concat('/orders/', input.region, '/', input.order_id)
+          METHOD 'POST' PATH '/orders'
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
           WITHOUT BODY
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     # Only the leader serves a console session, so the producer enters through the leader while
@@ -927,18 +938,16 @@ Feature: Client ingestors
           MODE ACK PARALLEL MAX 4 ACK TIMEOUT 60s RETRY POLICY BACKOFF 100ms MAX 1s
           ON QUIESCE SUSPEND
         TIMESTAMP NOW
-        TO orders INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        TO orders INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT sink_api CONFIG {
         'endpoint' = '{{http_receiver.emitter}}', 'timeout_ms' = 60000
       };
       CREATE HTTP REQUEST EMITTER published FROM orders
         TO sink_api
-          METHOD 'POST' PATH concat('/orders/', input.region, '/', input.order_id)
+          METHOD 'POST' PATH '/orders'
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
           WITHOUT BODY
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     When these Plexus commands are executed on the leader node
@@ -981,18 +990,16 @@ Feature: Client ingestors
           MODE ACK PARALLEL MAX 4 ACK TIMEOUT 60s RETRY POLICY BACKOFF 100ms MAX 1s
           ON QUIESCE SUSPEND
         TIMESTAMP NOW
-        TO orders INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        TO orders INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT sink_api CONFIG {
         'endpoint' = '{{http_receiver.emitter}}', 'timeout_ms' = 60000
       };
       CREATE HTTP REQUEST EMITTER published FROM orders
         TO sink_api
-          METHOD 'POST' PATH concat('/orders/', input.region, '/', input.order_id)
+          METHOD 'POST' PATH '/orders'
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
           WITHOUT BODY
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     Then the current leader node is saved as placeholder "leader"
@@ -1038,18 +1045,16 @@ Feature: Client ingestors
           MODE ACK PARALLEL MAX 4 ACK TIMEOUT 60s RETRY POLICY BACKOFF 100ms MAX 1s
           ON QUIESCE SUSPEND
         TIMESTAMP NOW
-        TO orders INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        TO orders INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT sink_api CONFIG {
         'endpoint' = '{{http_receiver.emitter}}', 'timeout_ms' = 60000
       };
       CREATE HTTP REQUEST EMITTER published FROM orders
         TO sink_api
-          METHOD 'POST' PATH concat('/orders/', input.region, '/', input.order_id)
+          METHOD 'POST' PATH '/orders'
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
           WITHOUT BODY
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     Then the current leader node is saved as placeholder "leader"
@@ -1113,18 +1118,16 @@ Feature: Client ingestors
           MODE ACK PARALLEL MAX 4 ACK TIMEOUT 60s RETRY POLICY BACKOFF 100ms MAX 1s
           ON QUIESCE SUSPEND
         TIMESTAMP NOW
-        TO orders INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        TO orders INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT sink_api CONFIG {
         'endpoint' = '{{http_receiver.emitter}}', 'timeout_ms' = 60000
       };
       CREATE HTTP REQUEST EMITTER published FROM orders
         TO sink_api
-          METHOD 'POST' PATH concat('/orders/', input.region, '/', input.order_id)
+          METHOD 'POST' PATH '/orders'
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
           WITHOUT BODY
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     And client "app" is connected to node "node-1"
@@ -1166,18 +1169,16 @@ Feature: Client ingestors
           MODE ACK PARALLEL MAX 4 ACK TIMEOUT 60s RETRY POLICY BACKOFF 100ms MAX 1s
           ON QUIESCE SUSPEND
         TIMESTAMP NOW
-        TO orders INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        TO orders INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT sink_api CONFIG {
         'endpoint' = '{{http_receiver.emitter}}', 'timeout_ms' = 60000
       };
       CREATE HTTP REQUEST EMITTER published FROM orders
         TO sink_api
-          METHOD 'POST' PATH concat('/orders/', input.region, '/', input.order_id)
+          METHOD 'POST' PATH '/orders'
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
           WITHOUT BODY
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     Then the current leader node is saved as placeholder "entry"
@@ -1214,8 +1215,7 @@ Feature: Client ingestors
       CREATE CLIENT PRODUCER INGESTOR orders_in FROM SCHEMA order_in
         MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
         ON QUIESCE SUSPEND TIMESTAMP NOW
-        TO orders INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        TO orders INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       START;
       """
     Then the current leader node is saved as placeholder "leader"
@@ -1249,8 +1249,7 @@ Feature: Client ingestors
       CREATE CLIENT PRODUCER INGESTOR orders_in FROM SCHEMA order_in
         MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
         ON QUIESCE SUSPEND TIMESTAMP NOW
-        TO orders INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        TO orders INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       START;
       """
     Then the current leader node is saved as placeholder "leader"
@@ -1290,24 +1289,26 @@ Feature: Client ingestors
       CREATE SCHEMA order_in (
         region STRING, order_id STRING, amount I64, card STRING SENSITIVE
       );
+      CREATE SCHEMA order_ref (region STRING, order_id STRING);
+      CREATE JAQ JSON CODEC order_ref_codec TO SCHEMA order_ref
+        WITH JAQ TRANSFORMATIONS ON EMITTING '.';
       CREATE RELAY orders SCHEMA order_in UNPARAMETRIZED;
       CREATE CLIENT PRODUCER INGESTOR orders_in
         FROM SCHEMA order_in
           MODE ACK PARALLEL MAX 4 ACK TIMEOUT 60s RETRY POLICY BACKOFF 100ms MAX 1s
           ON QUIESCE SUSPEND
         TIMESTAMP NOW
-        TO orders INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        TO orders INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT sink_api CONFIG {
         'endpoint' = '{{http_receiver.emitter}}', 'timeout_ms' = 60000
       };
       CREATE HTTP REQUEST EMITTER published FROM orders
         TO sink_api
-          METHOD 'POST' PATH concat('/orders/', input.region, '/', input.order_id)
+          METHOD 'POST' PATH '/orders'
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
-          WITHOUT BODY
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          ENCODE USING order_ref_codec
+        INHERIT region, order_id
+        FLUSH IMMEDIATE;
       START;
       """
     And WebSocket session "app" is connected to the leader node
@@ -1317,7 +1318,9 @@ Feature: Client ingestors
       | eu     | o-1      | 1      | 4111-1 |
     Then HTTP receiver "emitter" eventually captures one request that is
       """
-      POST /orders/eu/o-1
+      POST /orders
+
+      {"region": "eu", "order_id": "o-1"}
       """
     When producer "orders" submits batch "beyond" <credit> with rows
       | region | order_id | amount | card   |
@@ -1329,7 +1332,9 @@ Feature: Client ingestors
     And HTTP receiver "emitter" has captured exactly 1 request
     And HTTP receiver "emitter" request 1 is
       """
-      POST /orders/eu/o-1
+      POST /orders
+
+      {"region": "eu", "order_id": "o-1"}
       """
 
     Examples:
@@ -1353,24 +1358,26 @@ Feature: Client ingestors
       CREATE SCHEMA order_in (
         region STRING, order_id STRING, amount I64, card STRING SENSITIVE
       );
+      CREATE SCHEMA order_ref (region STRING, order_id STRING);
+      CREATE JAQ JSON CODEC order_ref_codec TO SCHEMA order_ref
+        WITH JAQ TRANSFORMATIONS ON EMITTING '.';
       CREATE RELAY orders SCHEMA order_in UNPARAMETRIZED;
       CREATE CLIENT PRODUCER INGESTOR orders_in
         FROM SCHEMA order_in
           MODE ACK PARALLEL MAX 4 ACK TIMEOUT 60s RETRY POLICY BACKOFF 100ms MAX 1s
           ON QUIESCE SUSPEND
         TIMESTAMP NOW
-        TO orders INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        TO orders INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT sink_api CONFIG {
         'endpoint' = '{{http_receiver.emitter}}', 'timeout_ms' = 60000
       };
       CREATE HTTP REQUEST EMITTER published FROM orders
         TO sink_api
-          METHOD 'POST' PATH concat('/orders/', input.region, '/', input.order_id)
+          METHOD 'POST' PATH '/orders'
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
-          WITHOUT BODY
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          ENCODE USING order_ref_codec
+        INHERIT region, order_id
+        FLUSH IMMEDIATE;
       START;
       """
     And WebSocket session "app" is connected to the leader node
@@ -1380,7 +1387,9 @@ Feature: Client ingestors
       | eu     | o-1      | 1      | 4111-1 |
     Then HTTP receiver "emitter" eventually captures one request that is
       """
-      POST /orders/eu/o-1
+      POST /orders
+
+      {"region": "eu", "order_id": "o-1"}
       """
     When producer "orders" submits batch "beyond" with rows
       | region | order_id | amount | card   |
@@ -1392,7 +1401,9 @@ Feature: Client ingestors
     And HTTP receiver "emitter" has captured exactly 1 request
     And HTTP receiver "emitter" request 1 is
       """
-      POST /orders/eu/o-1
+      POST /orders
+
+      {"region": "eu", "order_id": "o-1"}
       """
 
     Examples:

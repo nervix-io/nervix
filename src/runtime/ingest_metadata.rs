@@ -1529,8 +1529,8 @@ mod tests {
         ));
     }
 
-    #[nervix_primitives::test]
-    async fn ingest_group_builds_one_metadata_column_set_for_all_of_its_messages() {
+    #[test]
+    fn ingest_group_builds_one_metadata_column_set_for_all_of_its_messages() {
         let topic = "metering_events";
         let headers = TestIngestHeaders(&[("route", "primary")]);
         let codec = metering_value_codec();
@@ -1542,19 +1542,16 @@ mod tests {
         for offset in 0..3i64 {
             let payload = format!(r#"{{"value":{offset}}}"#);
             group
-                .decode_payload(
-                    &Executor::default(),
-                    &codec,
-                    payload.as_bytes(),
-                    usize::try_from(nervix_models::PayloadUnfoldLimit::DEFAULT)
-                        .assured("the current default fits usize"),
-                )
-                .await
+                .decode_schemaful(&codec, payload.as_bytes())
                 .expect("each payload must decode into the group's record builder");
+            let metadata = kafka_metadata(topic, 1, offset);
             group
-                .append(
-                    &[row(&kafka_metadata(topic, 1, offset), &headers)],
-                    vec![AckSet::empty()],
+                .accept_runs(
+                    vec![crate::runtime::IngestRun {
+                        metadata: row(&metadata, &headers),
+                        acks: AckSet::empty(),
+                        messages: 1,
+                    }],
                     Timestamp::from_unix_nanos(1),
                 )
                 .expect("each decoded payload must append into the open group");

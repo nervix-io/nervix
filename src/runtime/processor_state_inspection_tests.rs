@@ -35,7 +35,7 @@ use crate::{
 
 /// One batch of `rows` rows whose sequences, and order keys, continue at `first`, each with a note
 /// of the same length so every row carries the same payload bytes.
-fn batch(first: u64, rows: u64) -> (RelayRecordBatch, Arc<Vec<ReordererRowOrder>>) {
+fn batch(first: u64, rows: u64) -> (RelayRecordBatch, Arc<super::super::ReordererOrdering>) {
     let schema = test_schema(&[
         ("sequence", ParseAsType::U64),
         ("note", ParseAsType::String),
@@ -61,7 +61,10 @@ fn batch(first: u64, rows: u64) -> (RelayRecordBatch, Arc<Vec<ReordererRowOrder>
     }
     let batch = RelayRecordBatch::from_messages(schema, messages)
         .assured("every fixture row matches the fixture schema");
-    (batch, Arc::new(order))
+    (
+        batch,
+        Arc::new(super::super::ReordererOrdering::new(order, None)),
+    )
 }
 
 /// A buffer holding batches of the given sizes, whose sequences run on from zero.
@@ -76,21 +79,56 @@ fn buffer(sizes: &[u64]) -> ReordererOutputBuffer {
     buffer
 }
 
+/// Copies what `read` selects of the rows `buffer` holds, as the reader of a branch's answer copies
+/// the route's held batches.
 fn copy(
-    buffer: &ReordererOutputBuffer,
+    buffer: &mut ReordererOutputBuffer,
     read: BranchStateRead,
 ) -> (Vec<HeldReordererRow>, HeldRowsBudget) {
     let mut budget = HeldRowsBudget::new(read);
     let mut copied = Vec::new();
-    buffer
-        .copy_held(
-            0,
-            Timestamp::from_unix_nanos(9_000),
-            &mut budget,
-            &mut copied,
-        )
-        .assured("every fixture row has its order key");
+    copy_held_route(
+        &buffer.held_snapshot().entries(),
+        0,
+        Timestamp::from_unix_nanos(9_000),
+        &mut budget,
+        &mut copied,
+    )
+    .assured("every fixture row has its order key");
     (copied, budget)
+}
+
+/// What a reorderer branch whose one route holds what `buffer` holds answers an inspection with,
+/// its order key typed as the `BY input.sequence` program of the fixture rows types it.
+fn held_view(buffer: &mut ReordererOutputBuffer) -> HeldRowsView {
+    let (sample, _) = batch(0, 1);
+    let program = compile_reorderer_program(
+        &named("held_notifications"),
+        &[named("incoming")],
+        &[expression("input.sequence")],
+        sample.arrow_schema(),
+        None,
+        nervix_vm::VmSettings::default(),
+    )
+    .assured("the fixture's order key compiles");
+    HeldRowsView::Reorderer(ReordererHeldRows {
+        pending_bytes: 0,
+        key: Some((
+            program.program.clone(),
+            program.key_column_offset,
+            program.key_count,
+        )),
+        max_time: Duration::from_secs(600),
+        taken_at: Timestamp::from_unix_nanos(9_000),
+        routes: Some(
+            [ReordererRouteHeld {
+                batches: buffer.held_snapshot(),
+                flush: Some(RouteFlush::Unarmed),
+            }]
+            .into_iter()
+            .collect(),
+        ),
+    })
 }
 
 fn sequences(rows: &[HeldReordererRow]) -> Vec<u64> {
@@ -106,10 +144,10 @@ fn sequences(rows: &[HeldReordererRow]) -> Vec<u64> {
 
 #[test]
 fn a_bounded_copy_skips_returned_rows_and_keeps_arrival_order_across_batches() {
-    let buffer = buffer(&[2, 3]);
+    let mut buffer = buffer(&[2, 3]);
     assert_eq!(buffer.held_rows(), 5);
     let (copied, budget) = copy(
-        &buffer,
+        &mut buffer,
         BranchStateRead {
             skip: 1,
             max_rows: 3,
@@ -138,9 +176,9 @@ fn a_bounded_copy_skips_returned_rows_and_keeps_arrival_order_across_batches() {
 
 #[test]
 fn a_copy_stops_at_the_first_row_beyond_its_bytes_and_copies_nothing_after_it() {
-    let buffer = buffer(&[3, 2]);
+    let mut buffer = buffer(&[3, 2]);
     let (rows, _) = copy(
-        &buffer,
+        &mut buffer,
         BranchStateRead {
             skip: 0,
             max_rows: usize::MAX,
@@ -158,7 +196,7 @@ fn a_copy_stops_at_the_first_row_beyond_its_bytes_and_copies_nothing_after_it() 
     }
     let bound = row_bytes * 2 + row_bytes / 2;
     let (copied, budget) = copy(
-        &buffer,
+        &mut buffer,
         BranchStateRead {
             skip: 0,
             max_rows: usize::MAX,
@@ -172,9 +210,9 @@ fn a_copy_stops_at_the_first_row_beyond_its_bytes_and_copies_nothing_after_it() 
 
 #[test]
 fn a_skip_past_every_held_row_and_a_zero_row_read_copy_nothing() {
-    let buffer = buffer(&[2, 2]);
+    let mut buffer = buffer(&[2, 2]);
     let (copied, budget) = copy(
-        &buffer,
+        &mut buffer,
         BranchStateRead {
             skip: 7,
             max_rows: 10,
@@ -191,7 +229,7 @@ fn a_skip_past_every_held_row_and_a_zero_row_read_copy_nothing() {
     assert_eq!(budget.skip(4), 4, "a skip consumes every row it can");
     assert_eq!(budget.skip(4), 3, "and carries the rest to the next rows");
     let (copied, budget) = copy(
-        &buffer,
+        &mut buffer,
         BranchStateRead {
             skip: 0,
             max_rows: 0,
@@ -224,6 +262,7 @@ fn held_reorderer_branch(key: Option<BranchKey>, sequences: &[u64], held: u64) -
     CopiedBranch {
         key,
         held: HeldBranchRows {
+            memory: Default::default(),
             rows: held,
             bytes: 0,
             copied_bytes: 0,
@@ -350,6 +389,7 @@ fn correlator_sections_split_each_side_and_keep_its_timeout() {
         vec![CopiedBranch {
             key: tenant.clone(),
             held: HeldBranchRows {
+                memory: Default::default(),
                 rows: 5,
                 bytes: 0,
                 copied_bytes: 0,
@@ -536,7 +576,7 @@ async fn a_unit_still_restoring_its_branches_refuses_its_page_without_reading_a_
         .node_tasks
         .insert(unit, selecting_unit(branch, false));
     let answering = nervix_primitives::task::spawn(async move {
-        let Some(ProcessorBranchCommand::Inspect { response, .. }) = branch_commands.recv().await
+        let Some(ProcessorBranchCommand::Inspect { response }) = branch_commands.recv().await
         else {
             panic!("the restored unit's read asks its branch for the rows it holds");
         };
@@ -544,14 +584,12 @@ async fn a_unit_still_restoring_its_branches_refuses_its_page_without_reading_a_
             response,
             7,
             HandledEvents::default(),
-            Ok(HeldBranchRows {
-                rows: 0,
-                bytes: 0,
-                copied_bytes: 0,
-                kind: HeldRowsKind::Reorderer {
-                    key_fields: Vec::new(),
-                    rows: Vec::new(),
-                },
+            HeldRowsView::Reorderer(ReordererHeldRows {
+                pending_bytes: 0,
+                key: None,
+                max_time: Duration::from_secs(600),
+                taken_at: Timestamp::from_unix_nanos(9_000),
+                routes: None,
             }),
         );
     });
@@ -595,7 +633,7 @@ fn wide_batch(
     first: u64,
     rows: u64,
     width: usize,
-) -> (RelayRecordBatch, Arc<Vec<ReordererRowOrder>>) {
+) -> (RelayRecordBatch, Arc<super::super::ReordererOrdering>) {
     let schema = test_schema(&[
         ("sequence", ParseAsType::U64),
         ("note", ParseAsType::String),
@@ -621,7 +659,10 @@ fn wide_batch(
     }
     let batch = RelayRecordBatch::from_messages(schema, messages)
         .assured("every fixture row matches the fixture schema");
-    (batch, Arc::new(order))
+    (
+        batch,
+        Arc::new(super::super::ReordererOrdering::new(order, None)),
+    )
 }
 
 /// A buffer holding `rows` rows of `width`-byte notes, one batch each, whose sequences run on from
@@ -638,33 +679,20 @@ fn wide_buffer(rows: u64, width: usize) -> ReordererOutputBuffer {
 /// Answers every read its branch is asked with the production bounded copy of `buffer`, as a
 /// reorderer branch task copies what it holds, until the branch's commands close.
 fn answer_reads(
-    buffer: ReordererOutputBuffer,
+    mut buffer: ReordererOutputBuffer,
     mut commands: mpsc::Receiver<ProcessorBranchCommand>,
 ) -> nervix_primitives::task::JoinHandle<()> {
     nervix_primitives::task::spawn(async move {
         while let Some(command) = commands.recv().await {
             nervix_primitives::task::consume_budget().await;
-            let ProcessorBranchCommand::Inspect { read, response } = command else {
+            let ProcessorBranchCommand::Inspect { response } = command else {
                 panic!("an inspection asks its branch only for the rows it holds");
             };
-            let (copied, budget) = copy(&buffer, read);
             answer_branch_state(
                 response,
                 7,
                 HandledEvents::default(),
-                Ok(HeldBranchRows {
-                    rows: buffer.held_rows(),
-                    bytes: buffer.estimated_bytes(),
-                    copied_bytes: budget.copied_bytes,
-                    kind: HeldRowsKind::Reorderer {
-                        key_fields: vec![StdArc::new(Field::new(
-                            "order_key",
-                            DataType::UInt64,
-                            false,
-                        ))],
-                        rows: copied,
-                    },
-                }),
+                held_view(&mut buffer),
             );
         }
     })
@@ -997,4 +1025,45 @@ fn a_key_part_outside_its_column_type_fails_the_section() {
         error.current_context(),
         ProcessorStatePageError::Columns
     ));
+}
+
+#[test]
+fn reorderer_state_memory_follows_two_interleaved_branches_and_an_old_read() {
+    let executor = Executor::default();
+    let pool = crate::runtime_schema::HeldArrowPool::of(&executor);
+    let line = super::super::state_memory::line(&executor);
+    let mut buffers = [
+        ReordererOutputBuffer::counted(&line),
+        ReordererOutputBuffer::counted(&line),
+    ];
+    let mut previous = 0;
+    for round in 0..2 {
+        for (branch, buffer) in buffers.iter_mut().enumerate() {
+            let first = u64::try_from(branch).assured("the fixture has two branches") * 10 + round;
+            let (mut batch, order) = batch(first, 1);
+            batch.claim_once(&pool);
+            buffer.push(batch, order, Timestamp::from_unix_nanos(0));
+        }
+        let mut memory = super::super::state_memory::StateMemoryMeasure::default();
+        for buffer in &mut buffers {
+            held_view(buffer).measure_memory(&mut memory);
+        }
+        let current = memory.report().shared_input_bytes;
+        assert!(current > previous, "new batches keep more backing alive");
+        previous = current;
+    }
+    let old = held_view(&mut buffers[0]);
+    for buffer in &mut buffers {
+        buffer.clear();
+        let mut memory = super::super::state_memory::StateMemoryMeasure::default();
+        held_view(buffer).measure_memory(&mut memory);
+        assert_eq!(memory.report().shared_input_bytes, 0);
+    }
+    drop(buffers);
+    assert!(
+        executor.held_memory().report().total_bytes > 0,
+        "the old read still holds its batch"
+    );
+    drop(old);
+    assert_eq!(executor.held_memory().report().total_bytes, 0);
 }

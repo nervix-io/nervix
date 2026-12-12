@@ -23,10 +23,12 @@
 #[cfg(test)]
 use error_stack::ResultExt as _;
 use imbl::{GenericHashMap, shared_ptr::DefaultSharedPtr};
+use nervix_execution::{Executor, HeldBytes};
 
 #[cfg(test)]
 use super::domain_rebuild::ActivatedDomainSurfaces;
 use super::{signaling_protocols::DomainSignalingProtocols, *};
+use crate::runtime_schema::{ArrowBackings, HeldArrowPool};
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub(super) enum DomainRoutingError {
@@ -67,7 +69,7 @@ pub(crate) struct DomainRoutingSnapshot {
     /// Where the owner of each unit of every materialized relay runs, which materialized reads ask
     /// for the state of a key's unit.
     pub(super) materialized_stream_owner_nodes: HashMap<RelayName, RelayOwnerRoutes>,
-    /// How the previous partition count placed the keys of every relay whose branch is in a
+    /// How the previous partition count placed the keys of every relay whose parametrizer is in a
     /// partition transition, which materialized reads consult for a key's row that its unit has
     /// not claimed yet.
     pub(super) relay_transitions: HashMap<RelayName, RelayPartitioning>,
@@ -123,12 +125,12 @@ impl FromIterator<(NodeRef, NodeMessageErrors)> for MessageErrorCounters {
 }
 
 impl DomainRoutingSnapshot {
-    /// How the keys of `relay` are divided among its units, as its branch declares.
+    /// How the keys of `relay` are divided among its units, as its parametrizer declares.
     pub(super) fn relay_partitioning(&self, relay: &RelayName) -> RelayPartitioning {
         RelayPartitioning::of(self.relay_parametrizations.get(relay))
     }
 
-    /// How the previous partition count placed the keys of `relay`, while its branch is in a
+    /// How the previous partition count placed the keys of `relay`, while its parametrizer is in a
     /// partition transition.
     pub(super) fn relay_previous_partitioning(
         &self,
@@ -426,6 +428,32 @@ pub(crate) struct LookupRuntime {
     pub(super) batch: Arc<RuntimeRecordBatch>,
     pub(super) entries: Arc<HashMap<String, usize>>,
     pub(super) metrics: MessageMetricsHandle,
+    _held: HeldBytes,
+}
+
+impl LookupRuntime {
+    pub(super) fn new(
+        executor: &Executor,
+        plan: LookupResourcePlan,
+        schema: Arc<CompiledSchema>,
+        batch: RuntimeRecordBatch,
+        entries: HashMap<String, usize>,
+        metrics: MessageMetricsHandle,
+    ) -> Self {
+        let mut backings = ArrowBackings::default();
+        backings.include_batch(batch.batch());
+        backings.claim(&HeldArrowPool::of(executor));
+        // Arrow owns the total's claims. The lookup's guard owns just its state line.
+        let held = super::state_memory::line(executor).hold_shared(backings.bytes());
+        Self {
+            plan,
+            schema,
+            batch: Arc::new(batch),
+            entries: Arc::new(entries),
+            metrics,
+            _held: held,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1793,6 +1821,7 @@ mod tests {
             mode: AckMode::Attached,
             materialized_state: Vec::new(),
             filter_where: None,
+            error_arms: nervix_models::ErrorArms::NONE,
         })
     }
 
@@ -2023,7 +2052,7 @@ mod tests {
                     schema: named("tenant_key"),
                     ttl: "5m".to_string(),
                     partitions: nervix_models::ParametrizerPartitions::ONE,
-                    eviction: None,
+                    max_branches: nonzero_ext::nonzero!(1024u64),
                 })),
                 scheduled_model(tenant_relay(
                     "incoming",

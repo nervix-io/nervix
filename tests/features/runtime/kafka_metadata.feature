@@ -18,7 +18,7 @@ Feature: Kafka record keys, timestamps and tombstones
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( tenant string, value integer );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE SCHEMA tenant_key ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY events SCHEMA timed_event PARAMETRIZED BY by_tenant;
       CREATE RELAY summaries SCHEMA summary PARAMETRIZED BY by_tenant;
       CREATE KAFKA CLIENT source CONFIG { 'bootstrap.servers' = '{{kafka_addr}}' };
@@ -27,7 +27,7 @@ Feature: Kafka record keys, timestamps and tombstones
         ON QUIESCE SUSPEND DECODE USING event_codec TIMESTAMP AT metadata.timestamp
         TO events INHERIT ALL SET event_time = metadata.timestamp
           PARAMETRIZED BY by_tenant SET tenant = message.tenant
-          FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE WINDOW PROCESSOR historical FROM events
         WIDTH 24h DURATION STEP 24h DURATION PARAMETRIZED BY by_tenant
         TO summaries SET tenant = FIRST(input.tenant), total = SUM(input.value), first_time = FIRST(input.event_time);
@@ -89,8 +89,7 @@ Feature: Kafka record keys, timestamps and tombstones
           SET key_hex = coalesce(hex_encode(metadata.key), 'absent'),
               record_time = metadata.timestamp, time_type = metadata.timestamp_type,
               tombstone = metadata.tombstone
-          UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION observations TO events;
       """
     And these Kafka records are published to topic "metadata_{{test_id}}"
@@ -140,7 +139,7 @@ Feature: Kafka record keys, timestamps and tombstones
         OFFSET BY CONSUMER GROUP 'tombstones_{{test_id}}' START AT EARLIEST MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
         ON QUIESCE SUSPEND DECODE USING empty_codec
         TO events INHERIT ALL SET record_offset = metadata.offset, tombstone = metadata.tombstone
-          UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+          UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION observations TO events;
       """
     And these Kafka records are published to topic "tombstones_{{test_id}}"
@@ -188,36 +187,32 @@ Feature: Kafka record keys, timestamps and tombstones
         OFFSET BY CONSUMER GROUP 'stamped_{{test_id}}' START AT EARLIEST
         MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
         ON QUIESCE SUSPEND DECODE USING reading_codec
+        ON VALIDATION ERROR SEND TO refusals
+          SET value = input.value, source = 'stamped', code = error.class,
+            operation = error.operation, message = error.message
         TO readings INHERIT ALL SET source = 'stamped', record_time = metadata.timestamp UNPARAMETRIZED
-          FLUSH IMMEDIATE
-          ON ANY ERROR SEND TO refusals
-            SET value = input.value, source = 'stamped', code = error.class,
-              operation = error.operation, message = error.message
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE KAFKA TOPIC INGESTOR timed FROM source TOPIC 'stamps_{{test_id}}'
         OFFSET BY CONSUMER GROUP 'timed_{{test_id}}' START AT EARLIEST
         MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
         ON QUIESCE SUSPEND DECODE USING reading_codec TIMESTAMP AT metadata.timestamp
+        ON VALIDATION ERROR SEND TO refusals
+          SET value = input.value, source = 'timed', code = error.class,
+            operation = error.operation, message = error.message
         TO readings INHERIT ALL SET source = 'timed' UNPARAMETRIZED
-          FLUSH IMMEDIATE
-          ON ANY ERROR SEND TO refusals
-            SET value = input.value, source = 'timed', code = error.class,
-              operation = error.operation, message = error.message
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE KAFKA TOPIC INGESTOR typed FROM source TOPIC 'stamps_{{test_id}}'
         OFFSET BY CONSUMER GROUP 'typed_{{test_id}}' START AT EARLIEST
         MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
         ON QUIESCE SUSPEND DECODE USING reading_codec
         TO readings INHERIT ALL SET source = 'typed', time_type = metadata.timestamp_type UNPARAMETRIZED
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE KAFKA TOPIC INGESTOR plain FROM source TOPIC 'stamps_{{test_id}}'
         OFFSET BY CONSUMER GROUP 'plain_{{test_id}}' START AT EARLIEST
         MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
         ON QUIESCE SUSPEND DECODE USING reading_codec
         TO readings INHERIT ALL SET source = 'plain' UNPARAMETRIZED
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION reading_observations TO readings;
       CREATE SUBSCRIPTION refusal_observations TO refusals;
       """

@@ -25,11 +25,11 @@ Feature: Kafka ingestor domain pacing
         RETRY POLICY BACKOFF 100ms MAX 1s
         ON QUIESCE SUSPEND DECODE USING event_codec
         TO events INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE KAFKA TOPIC EMITTER emitter FROM events
         TO kafka_main TOPIC 'start_once_out_{{test_id}}'
         MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 1s ENCODE USING event_codec
-        INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        INHERIT ALL FLUSH IMMEDIATE;
       START AT <start_point>;
       """
     When Kafka message is published to topic "start_once_in_{{test_id}}" partition 0
@@ -134,11 +134,11 @@ Feature: Kafka ingestor domain pacing
         RETRY POLICY BACKOFF 100ms MAX 1s
         ON QUIESCE SUSPEND DECODE USING event_codec
         TO events INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE KAFKA TOPIC EMITTER emitter FROM events
         TO kafka_main TOPIC 'restored_start_out_{{test_id}}'
         MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 1s ENCODE USING event_codec
-        INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        INHERIT ALL FLUSH IMMEDIATE;
       START AT NOW;
       """
     When Kafka message is published to topic "restored_start_in_{{test_id}}" partition 0
@@ -209,13 +209,13 @@ Feature: Kafka ingestor domain pacing
         RETRY POLICY BACKOFF 100ms MAX 1s
         ON QUIESCE SUSPEND DECODE USING event_codec
         TO events INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE VHOST edge control-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT intake ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR healthy_ingestor
         FROM intake MODE NO ACK ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO events INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION healthy_subscription TO events;
       START;
       """
@@ -274,7 +274,7 @@ Feature: Kafka ingestor domain pacing
         FROM WIRE SCHEMA notification_wire
         TO SCHEMA notification;
         CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
-        CREATE IF NOT EXISTS PARAMETRIZER by_kafka_notifications SCHEMA user_id_branch TTL 5m;
+        CREATE IF NOT EXISTS PARAMETRIZER by_kafka_notifications SCHEMA user_id_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
         CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_kafka_notifications;
         CREATE KAFKA CLIENT kafka_main
         CONFIG {
@@ -288,8 +288,7 @@ Feature: Kafka ingestor domain pacing
         INHERIT ALL
         PARAMETRIZED BY by_kafka_notifications
         SET user_id = message.user_id
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE SUBSCRIPTION notifications_subscription TO notifications;
         START;
       """
@@ -328,7 +327,7 @@ Feature: Kafka ingestor domain pacing
         FROM WIRE SCHEMA notification_wire
         TO SCHEMA notification;
         CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
-        CREATE IF NOT EXISTS PARAMETRIZER by_kafka_notifications SCHEMA user_id_branch TTL 5m;
+        CREATE IF NOT EXISTS PARAMETRIZER by_kafka_notifications SCHEMA user_id_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
         CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_kafka_notifications;
         CREATE KAFKA CLIENT kafka_main
         CONFIG {
@@ -342,8 +341,7 @@ Feature: Kafka ingestor domain pacing
         INHERIT ALL
         PARAMETRIZED BY by_kafka_notifications
         SET user_id = message.user_id
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE SUBSCRIPTION notifications_subscription TO notifications;
       """
     When Kafka message is published to topic "notifications_{{test_id}}"
@@ -389,7 +387,7 @@ Feature: Kafka ingestor domain pacing
         TO SCHEMA notification
         ENCODE occurred_at AS RFC3339;
         CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
-        CREATE IF NOT EXISTS PARAMETRIZER by_kafka_notifications SCHEMA user_id_branch TTL 5m;
+        CREATE IF NOT EXISTS PARAMETRIZER by_kafka_notifications SCHEMA user_id_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
         CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_kafka_notifications;
         CREATE KAFKA CLIENT kafka_main
         CONFIG {
@@ -403,8 +401,7 @@ Feature: Kafka ingestor domain pacing
         INHERIT ALL
         PARAMETRIZED BY by_kafka_notifications
         SET user_id = message.user_id
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE SUBSCRIPTION notifications_subscription TO notifications;
         START;
       """
@@ -446,7 +443,7 @@ Feature: Kafka ingestor domain pacing
         TO SCHEMA notification
         ENCODE occurred_at AS RFC3339;
         CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
-        CREATE IF NOT EXISTS PARAMETRIZER by_kafka_notifications SCHEMA user_id_branch TTL 5m;
+        CREATE IF NOT EXISTS PARAMETRIZER by_kafka_notifications SCHEMA user_id_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
         CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_kafka_notifications;
         CREATE KAFKA CLIENT kafka_main
         CONFIG {
@@ -460,8 +457,7 @@ Feature: Kafka ingestor domain pacing
         INHERIT ALL
         PARAMETRIZED BY by_kafka_notifications
         SET user_id = message.user_id
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE SUBSCRIPTION notifications_subscription TO notifications;
       """
     When Kafka message is published to topic "notifications_{{test_id}}"
@@ -504,7 +500,7 @@ Feature: Kafka ingestor domain pacing
         FROM WIRE SCHEMA notification_wire
         TO SCHEMA notification;
         CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
-        CREATE IF NOT EXISTS PARAMETRIZER by_kafka_notifications SCHEMA user_id_branch TTL 5m;
+        CREATE IF NOT EXISTS PARAMETRIZER by_kafka_notifications SCHEMA user_id_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
         CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_kafka_notifications;
         CREATE KAFKA CLIENT kafka_main
         CONFIG {
@@ -518,8 +514,7 @@ Feature: Kafka ingestor domain pacing
         INHERIT ALL
         PARAMETRIZED BY by_kafka_notifications
         SET user_id = message.user_id
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE SUBSCRIPTION notifications_subscription TO notifications;
         START;
       """
@@ -538,7 +533,7 @@ Feature: Kafka ingestor domain pacing
       """
     Then within "10s" DESCRIBE INGESTOR "kafka_notifications" on the leader node contains
       """
-      kafka observed partitions: 0
+      KAFKA observed partitions: 0
       """
     Then the relay subscription does not receive a payload within "1s"
     When Kafka message is published to topic "notifications_{{test_id}}"
@@ -578,7 +573,7 @@ Feature: Kafka ingestor domain pacing
         FROM WIRE SCHEMA notification_wire
         TO SCHEMA notification;
         CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
-        CREATE IF NOT EXISTS PARAMETRIZER by_kafka_notifications SCHEMA user_id_branch TTL 5m;
+        CREATE IF NOT EXISTS PARAMETRIZER by_kafka_notifications SCHEMA user_id_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
         CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_kafka_notifications;
         CREATE KAFKA CLIENT kafka_main
         CONFIG {
@@ -592,12 +587,10 @@ Feature: Kafka ingestor domain pacing
         INHERIT ALL
         PARAMETRIZED BY by_kafka_notifications
         SET user_id = message.user_id
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE KAFKA TOPIC EMITTER kafka_notifications_out FROM notifications TO kafka_main TOPIC 'notifications_out_{{test_id}}' MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING notification_codec
         INHERIT ALL
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         START;
       """
     When Kafka message is published to topic "notifications_{{test_id}}"
@@ -629,7 +622,7 @@ Feature: Kafka ingestor domain pacing
       """
     And within "10s" DESCRIBE INGESTOR "kafka_notifications" on the leader node contains
       """
-      kafka observed partitions: 0
+      KAFKA observed partitions: 0
       """
     And the observed broker does not receive a payload within "1s"
     When Kafka message is published to topic "notifications_{{test_id}}"
@@ -668,7 +661,7 @@ Feature: Kafka ingestor domain pacing
         FROM WIRE SCHEMA notification_wire
         TO SCHEMA notification;
         CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
-        CREATE IF NOT EXISTS PARAMETRIZER by_kafka_notifications SCHEMA user_id_branch TTL 5m;
+        CREATE IF NOT EXISTS PARAMETRIZER by_kafka_notifications SCHEMA user_id_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
         CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_kafka_notifications;
         CREATE KAFKA CLIENT kafka_main
         CONFIG {
@@ -682,8 +675,7 @@ Feature: Kafka ingestor domain pacing
         INHERIT ALL
         PARAMETRIZED BY by_kafka_notifications
         SET user_id = message.user_id
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE SUBSCRIPTION notifications_subscription TO notifications;
         START;
       """
@@ -705,7 +697,7 @@ Feature: Kafka ingestor domain pacing
       """
     Then within "5s" DESCRIBE INGESTOR "kafka_notifications" on the leader node contains
       """
-      kafka observed partitions: 0
+      KAFKA observed partitions: 0
       """
     Then the relay subscription does not receive a payload within "1s"
     When Kafka message is published to topic "notifications_{{test_id}}"
@@ -744,7 +736,7 @@ Feature: Kafka ingestor domain pacing
         FROM WIRE SCHEMA notification_wire
         TO SCHEMA notification;
         CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
-        CREATE IF NOT EXISTS PARAMETRIZER by_kafka_notifications SCHEMA user_id_branch TTL 5m;
+        CREATE IF NOT EXISTS PARAMETRIZER by_kafka_notifications SCHEMA user_id_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
         CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_kafka_notifications;
         CREATE KAFKA CLIENT kafka_main
         CONFIG {
@@ -758,14 +750,13 @@ Feature: Kafka ingestor domain pacing
         INHERIT ALL
         PARAMETRIZED BY by_kafka_notifications
         SET user_id = message.user_id
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE SUBSCRIPTION notifications_subscription TO notifications;
         START;
       """
     Then within "5s" DESCRIBE INGESTOR "kafka_notifications" on the leader node contains
       """
-      kafka observed partitions: 0
+      KAFKA observed partitions: 0
       """
     When Kafka message is published to topic "notifications_{{test_id}}" partition 0
       """
@@ -786,15 +777,19 @@ Feature: Kafka ingestor domain pacing
       """
     Then the last command output contains
       """
-      kafka observed partitions: 0,1
+      KAFKA observed partitions: 0,1
       """
     And the last command output contains
       """
-      kafka instance 0 partitions: 0
+      KAFKA rebalance epoch:
       """
     And the last command output contains
       """
-      kafka instance 1 partitions: 1
+      KAFKA instance 0 partitions: 0
+      """
+    And the last command output contains
+      """
+      KAFKA instance 1 partitions: 1
       """
 
     Examples:
@@ -824,7 +819,7 @@ Feature: Kafka ingestor domain pacing
         FROM WIRE SCHEMA notification_wire
         TO SCHEMA notification;
         CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
-        CREATE IF NOT EXISTS PARAMETRIZER by_kafka_notifications SCHEMA user_id_branch TTL 5m;
+        CREATE IF NOT EXISTS PARAMETRIZER by_kafka_notifications SCHEMA user_id_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
         CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_kafka_notifications;
         CREATE KAFKA CLIENT kafka_main
         CONFIG {
@@ -838,14 +833,13 @@ Feature: Kafka ingestor domain pacing
         INHERIT ALL
         PARAMETRIZED BY by_kafka_notifications
         SET user_id = message.user_id
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE SUBSCRIPTION notifications_subscription TO notifications;
         START;
       """
     Then within "5s" DESCRIBE INGESTOR "kafka_notifications" on the leader node contains
       """
-      kafka observed partitions: 0,1
+      KAFKA observed partitions: 0,1
       """
     When Kafka message is published to topic "notifications_{{test_id}}" partition 1
       """
@@ -858,7 +852,7 @@ Feature: Kafka ingestor domain pacing
     When Kafka topic "notifications_{{test_id}}" is reset to 1 partitions
     Then within "10s" DESCRIBE INGESTOR "kafka_notifications" on the leader node contains
       """
-      kafka observed partitions: 0
+      KAFKA observed partitions: 0
       """
     When these Plexus commands are executed on the leader node
       """
@@ -866,11 +860,11 @@ Feature: Kafka ingestor domain pacing
       """
     Then the last command output contains
       """
-      kafka instance 0 partitions: 0
+      KAFKA instance 0 partitions: 0
       """
     And the last command output contains
       """
-      kafka instance 1 partitions: -
+      KAFKA instance 1 partitions: -
       """
     When Kafka message is published to topic "notifications_{{test_id}}" partition 0
       """
@@ -906,7 +900,7 @@ Feature: Kafka ingestor domain pacing
         FROM WIRE SCHEMA notification_wire
         TO SCHEMA notification;
         CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
-        CREATE IF NOT EXISTS PARAMETRIZER by_kafka_notifications SCHEMA user_id_branch TTL 5m;
+        CREATE IF NOT EXISTS PARAMETRIZER by_kafka_notifications SCHEMA user_id_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
         CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_kafka_notifications;
         CREATE KAFKA CLIENT kafka_main
         CONFIG {
@@ -920,8 +914,7 @@ Feature: Kafka ingestor domain pacing
         INHERIT ALL
         PARAMETRIZED BY by_kafka_notifications
         SET user_id = message.user_id
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE SUBSCRIPTION notifications_subscription TO notifications;
       """
     When Kafka message is published to topic "notifications_{{test_id}}"
@@ -968,13 +961,13 @@ Feature: Kafka ingestor domain pacing
         OFFSET BY DOMAIN MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 5s
         ON QUIESCE SUSPEND DECODE USING added_codec
         TO added_events INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION added_subscription TO added_events;
       START;
       """
     Then within "30s" DESCRIBE INGESTOR "added_ingestor" on the leader node contains
       """
-      kafka observed partitions: 0
+      KAFKA observed partitions: 0
       """
     When these Plexus statements are executed on the leader node
       """
@@ -991,7 +984,7 @@ Feature: Kafka ingestor domain pacing
       """
     Then within "60s" DESCRIBE INGESTOR "added_ingestor" on the leader node contains
       """
-      kafka observed partitions: 0,1
+      KAFKA observed partitions: 0,1
       """
     # The added partition has no domain offset, and an unpaced domain's plain START places it at
     # its earliest record.

@@ -606,11 +606,11 @@ pub(super) fn ImpactReportView(
                                         Some(graph) => graph.groups,
                                         None => Vec::new(),
                                     }
-                                        key=|group| (group.branch.clone(), group.bands.clone())
+                                        key=|group| (group.group.clone(), group.bands.clone())
                                         children=move |group| {
-                                            let name = group.branch.to_string();
+                                            let name = group.group.to_string();
                                             view! {
-                                                <path class="inspector-branch" d=group.outline() data-branch=name />
+                                                <path class="inspector-parametrizer" d=group.outline() data-parametrizer=name />
                                             }
                                         }
                                     />
@@ -648,15 +648,15 @@ pub(super) fn ImpactReportView(
                                     Some(graph) => graph.groups,
                                     None => Vec::new(),
                                 }
-                                    key=|group| (group.branch.clone(), group.bands.clone())
+                                    key=|group| (group.group.clone(), group.bands.clone())
                                     children=move |group| {
                                         let Some(header) = group.header_anchor() else {
                                             return ().into_any();
                                         };
                                         view! {
-                                            <span class="inspector-branch-label" style=format!(
+                                            <span class="inspector-parametrizer-label" style=format!(
                                                 "left:{}px;top:{}px", header.x + 8, header.y,
-                                            )>{group.branch.to_string()}</span>
+                                            )>{group.group.to_string()}</span>
                                         }.into_any()
                                     }
                                 />
@@ -1044,8 +1044,8 @@ mod tests {
     use leptos::prelude::Owner;
     use meticulous::ResultExt as _;
     use nervix_models::{
-        ActivationAction, ActualExecutionStepImpact, AttributedImpactNode, CanonicalImpactSet,
-        ClusterNodeName, ConcreteBranchCoverage, ConfigurationImpact, ConfigurationTransition,
+        ActivationAction, ActualExecutionStepImpact, AttributedImpactNode, BranchCoverage,
+        CanonicalImpactSet, ClusterNodeName, ConfigurationImpact, ConfigurationTransition,
         DomainName, ExecutionStepImpactReport, ImpactAttribution, ImpactDiagnostic,
         ImpactDiagnosticKind, ImpactEdgeKind, ImpactEffects, ImpactNodeCoverage,
         ImpactPlanningBasis, ImpactReportCompleteness, ImpactTopology, ModelKind, ModelName,
@@ -1765,7 +1765,7 @@ mod tests {
             ),
             (
                 ImpactRole::Gate {
-                    branches: ConcreteBranchCoverage::Unparametrized,
+                    branches: BranchCoverage::Unparametrized,
                     engagement: Engagement::Planned,
                 },
                 "GATE",

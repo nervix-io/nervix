@@ -41,9 +41,9 @@ use crate::registry::{
             validate_direct_value_mappings, validate_emitter_batch_container,
             validate_emitter_client, validate_emitter_envelope_expressions,
             validate_emitter_publishing_contract, validate_endpoint_paths,
-            validate_http_emitter_client, validate_http_literal_request_fields,
-            validate_http_request_expressions, validate_iceberg_client_pairing,
-            validate_ingestor_client, validate_ingestor_filter_where_for_internal_schemas,
+            validate_http_emitter_client, validate_http_request_head,
+            validate_iceberg_client_pairing, validate_ingestor_client,
+            validate_ingestor_filter_where_for_internal_schemas,
             validate_ingestor_rate_limit_measures, validate_ingestor_source,
             validate_sqs_fifo_group_expression, validate_vhost_hostnames,
         },
@@ -172,12 +172,13 @@ impl DomainState {
                     .connector
                     .client()
                     .assured("a configured client has a connector declaration");
-                declaration.config.validate(client.config).change_context(
-                    RegistryError::ClientConfig {
+                declaration
+                    .config
+                    .validate_blocks(client.connector, client.config)
+                    .change_context(RegistryError::ClientConfig {
                         domain: domain.clone(),
                         client: client.name.clone(),
-                    },
-                )?;
+                    })?;
             }
             let validation = ModelValidationContext {
                 domain,
@@ -315,8 +316,13 @@ impl DomainState {
                     }
                 }
                 Model::ClientPrometheus(client) => {
-                    if !client.config.iter().any(|entry| entry.value.contains("{{")) {
-                        PrometheusApiRoot::of_client_config(&client.config).change_context(
+                    if !client
+                        .config
+                        .global
+                        .iter()
+                        .any(|entry| entry.value.contains("{{"))
+                    {
+                        PrometheusApiRoot::of_client_config(&client.config.global).change_context(
                             RegistryError::InvalidPrometheusClientConfig {
                                 domain: domain.clone(),
                                 client: client.name.clone(),
@@ -325,8 +331,13 @@ impl DomainState {
                     }
                 }
                 Model::ClientWebsockets(client) => {
-                    if !client.config.iter().any(|entry| entry.value.contains("{{")) {
-                        WebsocketsClientConfig::parse(&client.config).change_context(
+                    if !client
+                        .config
+                        .global
+                        .iter()
+                        .any(|entry| entry.value.contains("{{"))
+                    {
+                        WebsocketsClientConfig::parse(&client.config.global).change_context(
                             RegistryError::InvalidWebsocketsClientConfig {
                                 domain: domain.clone(),
                                 client: client.name.clone(),
@@ -674,6 +685,17 @@ impl DomainState {
                                                 ingestor: identifier.clone(),
                                             },
                                         )?;
+                                        // Validated against the client and codec this ingestor
+                                        // reads through now, so changing either is refused too
+                                        // when it leaves the pair unable to read its answers.
+                                        polled
+                                            .validate_answer_reading(http_client, codec_model)
+                                            .change_context_lazy(|| {
+                                                RegistryError::InvalidHttpRequestAnswers {
+                                                    domain: domain.clone(),
+                                                    ingestor: identifier.clone(),
+                                                }
+                                            })?;
                                     }
                                     graph.add_edge(client_node, source, EdgeKind::RequiredBy);
                                 }
@@ -1466,7 +1488,7 @@ impl DomainState {
                         validate_emitter_batch_container(domain, identifier, emitter, codec_model)?;
                     }
 
-                    let mut http_origin = None;
+                    let mut http_request_client = None;
                     if let Some(client_name) = emitter.connector.client() {
                         let client = expect_kind(
                             domain,
@@ -1532,7 +1554,9 @@ impl DomainState {
                                 models,
                                 table,
                                 backend,
-                                storage.config,
+                                &storage
+                                    .config
+                                    .entries_for(nervix_models::ClientConfigBlock::Emitter),
                             )?;
                         }
                         if let (
@@ -1540,11 +1564,9 @@ impl DomainState {
                             Model::ClientHttp(http_client),
                         ) = (emitter.connector.as_ref(), client_model)
                         {
-                            http_origin = Some(validate_http_emitter_client(
-                                domain,
-                                identifier,
-                                http_client,
-                            )?);
+                            let origin =
+                                validate_http_emitter_client(domain, identifier, http_client)?;
+                            http_request_client = Some((origin, http_client));
                         }
                         graph.add_edge(client, source, EdgeKind::RequiredBy);
                     }
@@ -1622,14 +1644,6 @@ impl DomainState {
                             None => producer_schema,
                         },
                     };
-                    validate_http_request_expressions(
-                        domain,
-                        identifier,
-                        models,
-                        emitter,
-                        producer_schema,
-                        output_schema,
-                    )?;
                     validate_emitter_envelope_expressions(
                         domain,
                         identifier,
@@ -1646,8 +1660,14 @@ impl DomainState {
                         producer_schema,
                         output_schema,
                     )?;
-                    if let Some(origin) = &http_origin {
-                        validate_http_literal_request_fields(domain, identifier, origin, emitter)?;
+                    if let Some((origin, http_client)) = &http_request_client {
+                        validate_http_request_head(
+                            domain,
+                            identifier,
+                            origin,
+                            http_client,
+                            emitter,
+                        )?;
                     }
                     if let Some(codec_name) = emitter.body.codec() {
                         let consumer_schema =
@@ -1661,16 +1681,12 @@ impl DomainState {
                             SensitivityCompatibility::AllowSensitiveProducer,
                         )?;
                     }
-                    add_error_arm_edges(
-                        domain,
-                        identifier,
-                        models,
-                        &indices,
-                        &mut graph,
-                        source,
-                        &emitter.error_arms,
-                    )?;
                 }
+            }
+            if let Some(arms) = model.node_error_arms() {
+                add_error_arm_edges(
+                    domain, identifier, models, &indices, &mut graph, source, arms,
+                )?;
             }
             validate_model_error_arms(domain, identifier, models, model)?;
         }

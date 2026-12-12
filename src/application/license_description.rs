@@ -296,14 +296,7 @@ impl SessionServiceImpl {
         let policy = self.inner.licensing.current();
         let inspected = match (&policy.snapshot.initialized, policy.snapshot.revision) {
             (Some(initialized), Some(revision)) => {
-                let environment = self.inner.licensing_test_support.environment(
-                    self.inner
-                        .runtime
-                        .executor()
-                        .limits()
-                        .management_event_bytes
-                        .as_u64(),
-                );
+                let environment = self.inner.licensing_test_support.environment();
                 let reported_by = connectivity
                     .as_ref()
                     .map(|publication| publication.leader.node_id());
@@ -346,7 +339,11 @@ impl SessionServiceImpl {
             }
             _ => StateInspectionResult::Rejected(StateInspectionRejection::NotReady),
         };
-        observed_answer(StateInspectionEntity::ClusterLicense, inspected)
+        observed_answer(
+            StateInspectionEntity::ClusterLicense,
+            inspected,
+            &self.inner.session_limits,
+        )
     }
 }
 

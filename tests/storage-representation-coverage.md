@@ -71,16 +71,23 @@ native representation types, and an AVRO array nests its item type, arrays inclu
 bounded depth. The Model/archive, registry and consensus properties preserve those complete
 values, including inferencer state bindings and their initial expressions, each
 inferencer's required working memory, each WASM processor's required `MAX TABLE ELEMENTS`, and
-each emitter's `RETRY POLICY` with its optional `GIVE UP AFTER`.
-The `NERVIX ERROR ARM` registry signature and `raft_072c680a1e8fe09f_`
-consensus namespace identify the current Model layout before decoding, including the `parametrizer` kind text of the
+each emitter's `RETRY POLICY` with its optional `GIVE UP AFTER` and `ON LOST IN FLIGHT` action.
+The `NERVIX ARMS CCFG` registry signature and `raft_f5600827419870d0_`
+consensus namespace identify the current Model layout before decoding. The Model and canonical
+Plexus properties preserve `MAX REQUESTS` on HTTP and ClickHouse clients, and the statement
+properties preserve `ALTER CLIENT … SET MAX REQUESTS`. The archive also keeps the `parametrizer` kind text of the
 declared entity that defines a parametrization, the ordered `RATE LIMIT` clauses an
 ingestor body writes, the `SET RATE LIMIT` and `DROP RATE LIMIT` alterations, the required
 response timing of each endpoint pause buffer, the `DURATION` type with the duration literals
 expressions, subscription bindings and branch selections hold, a WASM processor's
-`MAX TABLE ELEMENTS`, an emitter's optional `GIVE UP AFTER`, the error arms of each route and
-emitter, and a codec's `ISO8601`, `NANOS`, `MICROS`, `MILLIS` and `SECONDS` duration rules with
+`MAX TABLE ELEMENTS`, an emitter's optional `GIVE UP AFTER` and `ON LOST IN FLIGHT` action, the error
+arms of each route, of each node with routes but a generator, and of each emitter, and a codec's
+`ISO8601`, `NANOS`, `MICROS`, `MILLIS` and `SECONDS` duration rules with
 their rounding words.
+
+RabbitMQ QUEUE and EXCHANGE emitters in `MODE NO ACK` generate one of the three explicit
+`ON LOST IN FLIGHT` actions. The same action survives canonical Plexus, registry storage and the
+complete Model and statement records in schedule and consensus properties.
 
 Placement generators draw colocation rules, domain-wide or over corridors, and node rules for
 `FOR` members or `DOMAIN WIDE` with `REQUIRE NODES WHERE`, `PREFER NODES WHERE` and `ANY NODE`,
@@ -92,9 +99,12 @@ placement stored in the previous shape fails to load and is recreated.
 own grammar writes: a locator, a declared option and the `DROP` of an optional one, `SET MODE`,
 Kafka's and Pulsar's `SET START AT`, a declared quiesce mode and `SET CLIENT` where the entity reads
 or writes through a client. They mix them with the shared operations, the in-place construction
-changes of a route or an emitter, and an emitter's envelope clauses and properties. The
+changes of a route or an emitter, the changes of a node's own error arms, and an emitter's envelope
+clauses and properties. `ALTER WINDOW PROCESSOR`, `ALTER CORRELATOR`, `ALTER INFERENCER` and
+`ALTER WASM PROCESSOR` generators draw the changes of the node's own error arms and of a route's.
+The
 Model/archive, consensus and canonical Plexus properties preserve the complete operations in order,
-and the `raft_072c680a1e8fe09f_` consensus namespace identifies the
+and the `raft_f5600827419870d0_` consensus namespace identifies the
 stored transaction statement layout before decoding.
 
 The complete cluster-parameter record uses each declaration's validated inline storage. Its
@@ -102,16 +112,19 @@ The complete cluster-parameter record uses each declaration's validated inline s
 entity-label limits retain their full 64-bit range. The direct parameter property compares complete
 archive and JSON round trips; consensus state and log properties recover every field through their
 production storage codecs. The
-`raft_072c680a1e8fe09f_` namespace and `ClusterState` encoding 74
+`raft_f5600827419870d0_` namespace and `ClusterState` encoding 83
 identify the current layout, which includes each domain's Models apart from the record of each of its
 units, what a change of a domain reads and writes, the verdicts that a recorded run is lost, the
 publication revision and effective targets of
 each completed drop step, the drop report and the stop report a command's stored result keeps,
 labels on domains, logical resources and users and
 the one label edit, setting and removing keys, that administrative label commands and transaction
-statements store, each node's trace export and web console pacing capabilities, measured database
+statements store, each node's control-plane cadences with its domain clock authority retry, its
+trace export and web console pacing capabilities, measured database
 volume and both databases' open-file limits in its committed capability claim, node-local relay
-memory and replica check cadences without a fixed ingestor error retry, interconnect
+memory and replica check cadences and stop report threshold without a fixed ingestor error retry,
+a checkpoint transfer bound or a per-snapshot staging bound,
+interconnect
 capabilities that announce only the transport's handshake, queue, window and backoff policy, with
 no request or progress timeout, listener bounds that carry the gRPC listener's HTTP/2 windows, send
 buffer and reset limits, the HTTP/1 header count and the WebSocket write buffer, and a remote
@@ -158,7 +171,7 @@ contain synthetic data and describe the current shapes.
 | Domain entity label maps | `entity-label-maps` | Every exact key and UTF-8 value survives complete JSON and archive equality, with empty values distinct from absence |
 | Label mutation sequences | `entity-label-mutations` | The complete map equals an independently updated string map after every merge or idempotent removal |
 | Malformed current label maps | `entity-label-decoding` | Current archived invalid-key bytes and invalid or duplicate JSON assignments are refused; the complete valid archive remains unchanged |
-| Committed cluster parameters | `cluster-parameters` | All 42 class-typed parameter values, including the coherent remote ACK timing group, payload unfold limit and UDF compile budget, duration nanoseconds, byte limits, counts and revision identities survive validated archive and JSON round trips with complete equality |
+| Committed cluster parameters | `cluster-parameters` | All 41 class-typed parameter values, including the coherent remote ACK timing group and UDF compile budget, duration nanoseconds, byte limits, counts and revision identities survive validated archive and JSON round trips with complete equality |
 | Committed node records and their typed announcement messages | `node-records` | Complete commit revision, node name, incarnation, explicit unknown or positive CPU and memory measurements, transport/DNS/database/consensus policy, runtime, shutdown, operational (web console pacing included) and engine/connector host capacities, all four positive receive bounds, every detected and undetected property outcome and tags at their bounds survive canonical durable encoding and validated JSON; current announcement requests and every publication outcome survive the same validated archive codec |
 | Verdicts that a node's recorded run is lost, the commands that record and withdraw them, and their typed refusals | `node-losses` | The complete run, time and leader term of a verdict, the run, time and tenure of each command, and every refusal survive the production canonical storage codec |
 | A domain's Models and the record of each of its units in control-plane storage | `scheduled-units` | The complete Models, and each unit's complete record, including its generation, unit kind, full-width ordinal, primary, assigned nodes and ownership state, survive archive encoding unchanged |
@@ -289,8 +302,10 @@ bounds, explicit typed TCP and pool intervals, lifetimes, checkout deadlines and
 MQTT credentials whose password public inspection redacts, and a Pulsar token, which public
 inspection also redacts, beside its paired client certificate and key files. `mqtt-client-config` separately converts every valid MQTT
 client configuration into its typed broker, transport, identity, credentials, keep-alive and
-admission bound. JSON and archive equality preserve the authored entries; the effective-default
-projection preserves those entries and is idempotent, and public inspection remains idempotent.
+admission bound. JSON and archive equality preserve every authored block and its entry order.
+The property validates each use with its own block and the shared entries. It also checks that
+defaults preserve authored entries in each block and that defaults and public inspection are
+idempotent.
 Scheme-restricted driver addresses include RabbitMQ's `amqps` TLS-file configurations; the
 property retains their complete ordered trust and identity entries through both encodings.
 Driver URLs with Nervix-owned query options include Postgres addresses, which set `sslmode` once
@@ -301,8 +316,9 @@ generated `protocol` to a choice every one of them permits, and `host:port` addr
 SYSLOG's `addr`, written with a name, a literal IPv4 host or a bracketed IPv6 host.
 `syslog-client-sides` separately reads every valid SYSLOG client of either side
 back through the entries that declare it and refuses a key only the other side reads.
-`models-archived-models` includes the typed `DESCRIBE CLIENT` statement and its client identity;
-the Plexus statement targets check its canonical text through both composed statement readers.
+`models-archived-models` includes clients with authored receive and send blocks and the typed
+`DESCRIBE CLIENT` statement with its client identity. The Plexus statement targets check their
+canonical text through both composed statement readers.
 
 ## Error Arm Coverage
 

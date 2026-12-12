@@ -24,7 +24,7 @@ Feature: Remote record acknowledgements returned between nodes
       CREATE WIRE JSON CODEC lost_ack_codec
         FROM WIRE SCHEMA lost_ack_wire TO SCHEMA lost_ack_event;
       CREATE SCHEMA lost_ack_key ( branch_name STRING );
-      CREATE PARAMETRIZER lost_ack_branch SCHEMA lost_ack_key TTL 5m;
+      CREATE PARAMETRIZER lost_ack_branch SCHEMA lost_ack_key TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY lost_ack_records SCHEMA lost_ack_event PARAMETRIZED BY lost_ack_branch;
       CREATE KAFKA CLIENT lost_ack_kafka CONFIG {
         'bootstrap.servers' = '{{kafka_addr}}'
@@ -36,15 +36,14 @@ Feature: Remote record acknowledgements returned between nodes
           ON QUIESCE SUSPEND DECODE USING lost_ack_codec
         TO lost_ack_records INHERIT ALL
           PARAMETRIZED BY lost_ack_branch SET branch_name = message.branch_name
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE KAFKA TOPIC EMITTER lost_ack_emitter
         FROM lost_ack_records
         ATTACHED
         TO lost_ack_kafka TOPIC 'lost_ack_out_{{test_id}}'
           MODE ACK PARALLEL MAX 2 ACK TIMEOUT 5s
           RETRY POLICY BACKOFF 100ms MAX 1s ENCODE USING lost_ack_codec
-        INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        INHERIT ALL FLUSH IMMEDIATE;
       START;
       """
     And these Plexus commands are executed on the leader node

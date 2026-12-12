@@ -112,44 +112,60 @@ fn validate_ingestor_header_parameters(
     if let Some(nervix_models::IngestorEntity::Http(nervix_models::HttpIngestor::Request(source))) =
         ingestor.input.transport_entity()
     {
-        let mut headers = std::collections::BTreeMap::<String, u64>::new();
-        for header in &source.headers {
-            let client = clients.get(&source.client).copied();
-            let value_bytes = match header.known_value_from(client) {
-                Some(value) => value.len(),
-                None => 0,
-            };
-            let bytes = header
-                .name
-                .len()
-                .checked_add(value_bytes)
-                .assured("literal header bytes fit the process address space");
-            check(
-                ClusterParameterKey::HttpHeaderBytes,
-                bytes.arch_into(),
-                parameters.http_header_bytes(),
-            )?;
-            headers.insert(header.name.to_ascii_lowercase(), value_bytes.arch_into());
-        }
-        check(
-            ClusterParameterKey::HttpHeaderFields,
-            headers.len().arch_into(),
-            parameters.http_header_fields(),
-        )?;
-        let total = headers.iter().fold(0_u64, |total, (name, value_bytes)| {
-            total
-                .checked_add(name.len().arch_into())
-                .assured("literal headers fit the process address space")
-                .checked_add(*value_bytes)
-                .assured("literal headers fit the process address space")
-        });
-        check(
-            ClusterParameterKey::HttpHeaderBytes,
-            total,
-            parameters.http_header_bytes(),
+        validate_request_header_parameters(
+            &source.headers,
+            clients.get(&source.client).copied(),
+            parameters,
+            &check,
         )?;
     }
     Ok(())
+}
+
+/// Holds `headers`, the `HEADERS` an HTTP request declares through `client`, to the committed
+/// header bounds: each field, their count and their total. A client secret whose value is not
+/// known yet counts its name alone.
+fn validate_request_header_parameters(
+    headers: &[nervix_models::HttpRequestHeader],
+    client: Option<&nervix_models::CreateClientHttp>,
+    parameters: &ClusterParameterValues,
+    check: &impl Fn(ClusterParameterKey, u64, u64) -> error_stack::Result<(), RegistryError>,
+) -> error_stack::Result<(), RegistryError> {
+    let mut fields = std::collections::BTreeMap::<String, u64>::new();
+    for header in headers {
+        let value_bytes = match header.known_value_from(client) {
+            Some(value) => value.len(),
+            None => 0,
+        };
+        let bytes = header
+            .name
+            .len()
+            .checked_add(value_bytes)
+            .assured("literal header bytes fit the process address space");
+        check(
+            ClusterParameterKey::HttpHeaderBytes,
+            bytes.arch_into(),
+            parameters.http_header_bytes(),
+        )?;
+        fields.insert(header.name.to_ascii_lowercase(), value_bytes.arch_into());
+    }
+    check(
+        ClusterParameterKey::HttpHeaderFields,
+        fields.len().arch_into(),
+        parameters.http_header_fields(),
+    )?;
+    let total = fields.iter().fold(0_u64, |total, (name, value_bytes)| {
+        total
+            .checked_add(name.len().arch_into())
+            .assured("literal headers fit the process address space")
+            .checked_add(*value_bytes)
+            .assured("literal headers fit the process address space")
+    });
+    check(
+        ClusterParameterKey::HttpHeaderBytes,
+        total,
+        parameters.http_header_bytes(),
+    )
 }
 
 pub(crate) fn validate_model_parameters<'a>(
@@ -211,62 +227,15 @@ pub(crate) fn validate_model_parameters<'a>(
                         )?;
                     }
                 }
-                if matches!(
-                    emitter.connector.as_ref(),
-                    nervix_models::EmitterEntity::Http(_)
-                ) {
-                    let mut headers = std::collections::BTreeMap::<String, u64>::new();
-                    for invocation in &emitter.construction.invocations {
-                        let [name, value] = invocation.arguments.as_slice() else {
-                            continue;
-                        };
-                        let minimum_value_bytes = match value {
-                            nervix_models::Expression::Literal(nervix_models::Literal::String(
-                                value,
-                            )) => value.len().arch_into(),
-                            _ => 0,
-                        };
-                        let minimum_name_bytes;
-                        if let nervix_models::Expression::Literal(nervix_models::Literal::String(
-                            name,
-                        )) = name
-                        {
-                            minimum_name_bytes = name.len().arch_into();
-                            headers.insert(name.to_ascii_lowercase(), minimum_value_bytes);
-                        } else {
-                            minimum_name_bytes = 0;
-                            // A dynamic name can replace any earlier value. Its bytes do not
-                            // remove a known name, but no earlier value remains a guaranteed
-                            // contribution to the final envelope's byte lower bound.
-                            for minimum in headers.values_mut() {
-                                *minimum = 0;
-                            }
-                        }
-                        check(
-                            ClusterParameterKey::HttpHeaderBytes,
-                            u64::checked_add(minimum_name_bytes, minimum_value_bytes)
-                                .assured("known header bytes fit the process address space"),
-                            parameters.http_header_bytes(),
-                        )?;
-                    }
-                    check(
-                        ClusterParameterKey::HttpHeaderFields,
-                        headers.len().arch_into(),
-                        parameters.http_header_fields(),
-                    )?;
-                    let total = headers
-                        .iter()
-                        .fold(0_u64, |total, (name, minimum_value_bytes)| {
-                            total
-                                .checked_add(name.len().arch_into())
-                                .assured("known headers fit the process address space")
-                                .checked_add(*minimum_value_bytes)
-                                .assured("known headers fit the process address space")
-                        });
-                    check(
-                        ClusterParameterKey::HttpHeaderBytes,
-                        total,
-                        parameters.http_header_bytes(),
+                if let nervix_models::EmitterEntity::Http(nervix_models::HttpEmitter::Request(
+                    request,
+                )) = emitter.connector.as_ref()
+                {
+                    validate_request_header_parameters(
+                        &request.headers,
+                        clients.get(&request.client).copied(),
+                        parameters,
+                        &check,
                     )?;
                 }
             }
@@ -280,35 +249,15 @@ pub(crate) fn validate_model_parameters<'a>(
 mod tests {
     use meticulous::ResultExt as _;
     use nervix_models::{
-        AckMode, BuiltinFunctionName, ClientName, ClusterParameterChange, ClusterParameterUpdates,
-        CreateEmitter, EmitterBody, EmitterEntity, EmitterName, Expression, FieldName,
-        FieldReference, FieldScope, FlushPolicy, GeneralErrorPolicy, HttpEmitter,
-        HttpRequestEmitter, HttpRequestPublishingMode, Invocation, Literal, ProcessorInputs,
+        AckMode, ClientName, ClusterParameterChange, ClusterParameterUpdates, CreateEmitter,
+        EmitterBody, EmitterEntity, EmitterName, FlushPolicy, HttpEmitter, HttpRequestEmitter,
+        HttpRequestHeader, HttpRequestHeaderValue, HttpRequestPublishingMode, ProcessorInputs,
         RelayName, RetryPolicy, RouteConstruction,
     };
 
     use super::*;
 
-    fn literal(value: &str) -> Expression {
-        Expression::Literal(Literal::String(value.to_string()))
-    }
-
-    fn input(field: &str) -> Expression {
-        Expression::Field(FieldReference::scoped(
-            FieldScope::Input,
-            FieldName::parse(field).assured("the fixture field name is valid"),
-        ))
-    }
-
-    fn header(name: Expression, value: Expression) -> Invocation {
-        Invocation {
-            function: BuiltinFunctionName::parse("write_header")
-                .assured("the fixture names the declared header function"),
-            arguments: vec![name, value],
-        }
-    }
-
-    fn emitter(invocations: Vec<Invocation>) -> Model {
+    fn emitter(headers: Vec<HttpRequestHeader>) -> Model {
         Model::Emitter(CreateEmitter {
             labels: Default::default(),
             instances: nervix_models::EmitterInstances::ONE,
@@ -326,23 +275,21 @@ mod tests {
                                 max_backoff: "1s".to_string(),
                             },
                             give_up_after: None,
+                            lost_in_flight: None,
                         },
                     },
                     client: ClientName::parse("api").assured("the fixture client name is valid"),
-                    method: literal("POST"),
-                    path: literal("/events"),
+                    method: "POST".to_string(),
+                    path: "/events".to_string(),
+                    headers,
                 },
             ))),
             batch: None,
             envelope: Default::default(),
             flush_policy: FlushPolicy::Immediate,
             error_arms: nervix_models::ErrorArms::NONE,
-            general_error_policy: GeneralErrorPolicy::Log,
             mode: AckMode::Attached,
-            construction: RouteConstruction {
-                invocations,
-                ..Default::default()
-            },
+            construction: RouteConstruction::default(),
             materialized_state: Vec::new(),
         })
     }
@@ -360,9 +307,8 @@ mod tests {
 
     fn polling_headers(headers: Vec<nervix_models::HttpRequestHeader>) -> Model {
         use nervix_models::{
-            CodecName, CreateIngestor, GeneralErrorPolicy, HttpIngestor, HttpRequestIngestMode,
-            HttpRequestIngestor, IngestQuiesceMode, IngestorEntity, IngestorInput, IngestorName,
-            TransportIngestorInput,
+            CodecName, CreateIngestor, HttpIngestor, HttpRequestIngestMode, HttpRequestIngestor,
+            IngestQuiesceMode, IngestorEntity, IngestorInput, IngestorName, TransportIngestorInput,
         };
 
         Model::Ingestor(CreateIngestor {
@@ -384,7 +330,7 @@ mod tests {
                 codec: CodecName::parse("events").assured("the fixture codec is valid"),
             }),
             timestamp_source: None,
-            general_error_policy: GeneralErrorPolicy::Log,
+            error_arms: nervix_models::ErrorArms::NONE,
             filter_where: None,
         })
     }
@@ -527,6 +473,7 @@ mod tests {
         for (value, minimum_bytes) in [("bb", 7), ("{{ token }}", 5)] {
             let client = Model::ClientHttp(CreateClientHttp {
                 labels: Default::default(),
+                max_requests: None,
                 name: ClientName::parse("api").assured("the fixture client is valid"),
                 mount: None,
                 config: vec![
@@ -542,7 +489,8 @@ mod tests {
                         key: "secret.payload".to_string(),
                         value: value.to_string(),
                     },
-                ],
+                ]
+                .into(),
             });
             validate_model_parameters(&domain, [&model, &client], &parameters(1, minimum_bytes))
                 .assured("every known byte fits the captured policy");
@@ -573,6 +521,7 @@ mod tests {
         }]);
         let client = Model::ClientHttp(CreateClientHttp {
             labels: Default::default(),
+            max_requests: None,
             name: ClientName::parse("api").assured("the fixture client is valid"),
             mount: None,
             config: vec![
@@ -584,7 +533,8 @@ mod tests {
                     key: "timeout_ms".to_string(),
                     value: "5000".to_string(),
                 },
-            ],
+            ]
+            .into(),
         });
         for models in [vec![&model], vec![&model, &client]] {
             validate_model_parameters(&domain, models, &parameters(1, 5)).assured(
@@ -707,75 +657,48 @@ mod tests {
     }
 
     #[test]
-    fn dynamic_values_keep_every_known_header_name_in_the_parameter_requirements() {
-        struct RefusedTransition {
-            limits: ClusterParameterValues,
-            parameter: ClusterParameterKey,
-            actual: u64,
-            maximum: u64,
-        }
-
+    fn emitter_header_requirements_use_the_committed_caps() {
         let domain = DomainName::parse("scope").assured("the fixture domain name is valid");
-        let model = emitter(vec![
-            header(literal("x-first"), input("value")),
-            header(literal("x-second"), input("value")),
-        ]);
-        for refused in [
-            RefusedTransition {
-                limits: parameters(1, 15),
-                parameter: ClusterParameterKey::HttpHeaderFields,
-                actual: 2,
-                maximum: 1,
-            },
-            RefusedTransition {
-                limits: parameters(2, 14),
-                parameter: ClusterParameterKey::HttpHeaderBytes,
-                actual: 15,
-                maximum: 14,
-            },
+        let header = |name: &str, value: &str| HttpRequestHeader {
+            name: name.to_string(),
+            value: HttpRequestHeaderValue::Literal(value.to_string()),
+        };
+        let model = emitter(vec![header("X-KEY", "bb"), header("x-second", "ccc")]);
+        // Seven bytes and eleven: eighteen in all.
+        validate_model_parameters(&domain, [&model], &parameters(2, 18))
+            .assured("both complete literal fields fit the committed caps");
+        for (limits, parameter, actual, maximum) in [
+            (
+                parameters(1, 18),
+                ClusterParameterKey::HttpHeaderFields,
+                2,
+                1,
+            ),
+            (
+                parameters(2, 17),
+                ClusterParameterKey::HttpHeaderBytes,
+                18,
+                17,
+            ),
+            (
+                parameters(2, 10),
+                ClusterParameterKey::HttpHeaderBytes,
+                11,
+                10,
+            ),
         ] {
-            let error = validate_model_parameters(&domain, [&model], &refused.limits)
-                .expect_err("the known header names exceed the proposed bound");
+            let error = validate_model_parameters(&domain, [&model], &limits)
+                .expect_err("the declared headers exceed the proposed bound");
             assert_eq!(
                 error.current_context(),
                 &RegistryError::ClusterParameterLimit {
                     domain: domain.clone(),
                     node: model.node_ref(),
-                    parameter: refused.parameter,
-                    actual: refused.actual,
-                    maximum: refused.maximum,
+                    parameter,
+                    actual,
+                    maximum,
                 }
             );
         }
-        validate_model_parameters(&domain, [&model], &parameters(2, 15))
-            .assured("two names totaling fifteen bytes fit when their dynamic values are empty");
-    }
-
-    #[test]
-    fn a_dynamic_name_can_replace_an_earlier_literal_value_before_the_total_is_checked() {
-        let domain = DomainName::parse("scope").assured("the fixture domain name is valid");
-        let model = emitter(vec![
-            header(literal("a"), literal("1234")),
-            header(input("name"), literal("")),
-            header(literal("b"), literal("1234")),
-        ]);
-        validate_model_parameters(&domain, [&model], &parameters(2, 7))
-            .assured("a dynamic write of 'a' leaves six bytes in the complete envelope");
-
-        let literal_model = emitter(vec![
-            header(literal("a"), literal("1234")),
-            header(literal("b"), literal("1234")),
-        ]);
-        let error = validate_model_parameters(&domain, [&literal_model], &parameters(2, 7))
-            .expect_err("the complete literal envelope requires ten bytes");
-        assert!(matches!(
-            error.current_context(),
-            RegistryError::ClusterParameterLimit {
-                parameter: ClusterParameterKey::HttpHeaderBytes,
-                actual: 10,
-                maximum: 7,
-                ..
-            }
-        ));
     }
 }

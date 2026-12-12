@@ -44,7 +44,7 @@ fn postgres_conflict_clause<'src>()
 pub(super) fn mode<'src>()
 -> impl Parser<'src, &'src [Token], PostgresTablePublishingMode, extra::Err<ParseError<'src>>> + Clone
 {
-    request_mode!(PostgresTablePublishingMode)
+    request_mode!(PostgresTablePublishingMode, PostgresTableEmitter)
 }
 pub(super) fn table_body<'src>() -> impl Parser<
     'src,
@@ -115,7 +115,7 @@ mod tests {
         format!(
             "CREATE POSTGRES TABLE EMITTER outgoing FROM events TO db TABLE '{table}' MODE ACK \
              RETRY POLICY BACKOFF 10ms MAX 1s VALUES {{ {values} }} {conflict} BATCH MAX MESSAGES \
-             2 MAX SIZE 1MiB FLUSH IMMEDIATE ON GENERAL ERROR LOG;"
+             2 MAX SIZE 1MiB FLUSH IMMEDIATE;"
         )
     }
 

@@ -254,9 +254,10 @@ truncated, and it can never mix two reads of the server's state. Parts of one re
 but other replies and unsolicited frames may arrive between them, which is why a client keeps one
 reassembly per request identity. A reply above the transfer limit is not sent at all: the request
 receives the typed rejection `ReplyTooLarge` instead. A reply that carries an impact report is
-encoded on the bulk workers under the bulk memory class. A full class or worker queue holds the
-reply back until it frees; the request receives `ServerBusy` only when the bulk workers do not run
-the encoding, because the node is stopping or the job failed, which is safe to repeat because such a
+encoded through the bounded executor under the bulk memory class, inline while its charge is at most
+64 KiB and behind the control semaphore above it. Held control permits hold the reply back until
+one frees; the request receives `ServerBusy` only when the executor does not run the encoding,
+because the node is stopping or the job failed, which is safe to repeat because such a
 reply belongs to a request that changes nothing.
 
 ### One Current Form
@@ -591,8 +592,7 @@ is refused with `DuplicateRequestId`, and that refusal necessarily names the sam
 request still in flight.
 
 Completion resolves the semantic expectations of the composed Plexus grammar at the cursor.
-Connector functions use the selected entity's scope in filters, HTTP request expressions and
-`ALTER` constructions. Metadata candidates come from that ingestor's declaration; a timestamp
+Connector functions use the selected entity's scope in filters and `ALTER` constructions. Metadata candidates come from that ingestor's declaration; a timestamp
 position offers its datetime metadata fields. Header reads belong to supported ingestor entities
 and header writes to supported emitter `INVOKE` positions. A codec position offers the codecs
 that work in the direction its clause uses them, and a relay position the relays that agree with
@@ -622,25 +622,24 @@ target needs a domain; a parametrized-relay target also needs the selected param
 relays with exactly that parametrizer. Ingestor error relays use the unparametrized target. A
 branch-field target takes a domain and parametrizer reference. Ingestor decoded and output fields use the existing
 codec-field and relay-field targets. A junction, deduplicator, reorderer, or reingestor asks for
-another input relay with a domain and the first relay reference; candidates have that relay's exact named schema and branch.
-The same dependencies with the output-relay target select the input branch, and with the
-materialized-relay target select only relays with materialized state in that branch. A generator
+another input relay with a domain and the first relay reference; candidates have that relay's exact named schema and parametrization.
+The same dependencies with the output-relay target select the input parametrization, and with the
+materialized-relay target select only relays with materialized state under that parametrization. A generator
 reads no input, so its materialized relay uses the generator-materialized-relay target: with a
-domain alone it offers unparametrized relays with materialized state, and with a domain and a branch
-reference the relays with materialized state parametrized by exactly that branch. A placement form
-asks the placement-member target with a domain for each `FROM` and `TO` member; it offers the
-placement-eligible runtime nodes, with the attached transaction prefix applied, and its page digest
-includes each candidate's definition. Route
-construction of an unparametrized or named branch uses the ingestor relay targets, while branch keys
-and record fields use the branch-field and relay-field targets. These processor targets resolve
-against the attached transaction prefix, and their page digests include the selected input
-definition. The typed target and dependencies remain part of the cursor identity. A
-completed-version value
-is either an explicit number or `LATEST`, not a label to parse. Resource catalogs include resources
-staged earlier in the attached transaction, while version choices include completed uploads only.
-The cursor binds the selected candidate set and its definitions; a changed context returns
-`StaleContext` instead of continuing an earlier page. [Sessions](./sessions.md#structured-choices)
-owns the complete lookup contract and the server's transaction-aware resolution.
+domain alone it offers unparametrized relays with materialized state, and with a domain and a
+parametrizer reference the relays with materialized state parametrized by exactly that parametrizer.
+A placement form asks the placement-member target with a domain for each `FROM` and `TO` member; it
+offers the placement-eligible runtime nodes, with the attached transaction prefix applied, and its
+page digest includes each candidate's definition. Route construction of an unparametrized or named
+branch uses the ingestor relay targets, while branch keys and record fields use the branch-field and
+relay-field targets. These processor targets resolve against the attached transaction prefix, and
+their page digests include the selected input definition. The typed target and dependencies remain
+part of the cursor identity. A completed-version value is either an explicit number or `LATEST`, not
+a label to parse. Resource catalogs include resources staged earlier in the attached transaction,
+while version choices include completed uploads only. The cursor binds the selected candidate set
+and its definitions; a changed context returns `StaleContext` instead of continuing an earlier page.
+[Sessions](./sessions.md#structured-choices) owns the complete lookup contract and the server's
+transaction-aware resolution.
 
 Emitter controls ask entity-specific reference questions using the clients their vocabulary
 declarations admit; a client consumer selects its schema, and the Iceberg catalog question reads
@@ -648,10 +647,11 @@ the declared catalog-client option. Encoding-codec questions require a domain an
 that encode; their schema may differ from the input schema because construction builds the
 output. Additional-input questions carry the first input relay and require its exact payload
 schema. Unlike ordinary processor inputs, emitter
-inputs may have different branches. Materialized-state and error-relay questions therefore carry
-every selected input and require a candidate's branch to match all of them. Output schema fields
-are selected with a domain and schema reference. These lookups retain the same transaction-prefix,
-paging, definition-digest and stale-context guarantees as the existing structured controls.
+inputs may have different parametrizations. Materialized-state and error-relay questions therefore
+carry every selected input and require a candidate's branch to match all of them. Output schema
+fields are selected with a domain and schema reference. These lookups retain the same
+transaction-prefix, paging, definition-digest and stale-context guarantees as the existing
+structured controls.
 
 ```mermaid
 flowchart LR
@@ -714,7 +714,7 @@ have admitted cannot be withdrawn.
 
 A command admits itself just before its durable admission or first effect. Transaction attach,
 subscribe, unsubscribe, clock requests, and producer and consumer opens admit themselves when the
-ordered lane starts serving them, and a concurrent request never admits itself, so cancelling one
+ordered lane starts serving them; a concurrent request, and a `DESCRIBE` that streams a summary, never admits itself, so cancelling one
 always stops it. A command cancelled after admission keeps the ordered lane until its work finishes,
 and an attach cancelled after admission still binds the transaction. A domain clock attach cancelled
 after admission also keeps the ordered lane until it is served, but then attaches nothing, because
@@ -737,7 +737,7 @@ when there is one, and a message for display. The session keeps serving after an
 | `DuplicateRequestId` | The request identity is already in flight in this session. |
 | `TooManyRequestsInFlight` | The session already has 64 requests in flight. Nothing was admitted. |
 | `ReplyTooLarge` | The complete reply cannot be encoded within the session limits, above all because it exceeds the transfer limit. |
-| `ServerBusy` | The server's workers did not prepare the reply of an inspection: the node is stopping, or the job failed. A full memory class or worker queue holds a reply back instead. |
+| `ServerBusy` | The server's executor did not prepare the reply of an inspection: the node is stopping, or the job failed. A full memory class or held CPU permits hold a reply back instead. |
 
 The first five refuse a request before anything about it runs. `ReplyTooLarge` and `ServerBusy`
 replace a reply that could not be prepared. For a read, repeating the request reads again. For a
@@ -1265,11 +1265,11 @@ A `Runtime` notice that reports an error of a graph node also carries that error
 [error classes](./errors-and-diagnostics.md#the-message-error-record), `Codec` through `Internal`
 and then `DestinationLimit`, which follows them so that every earlier value keeps its number)
 and the producing node as a `NodeRef` (its `ModelKind` and its name). It is present when a `LOG` of
-an error arm, a row that no arm handled, an arm that failed, a node's `ON GENERAL ERROR LOG` or a
-WASM processor's `ON GLOBAL ERROR LOG` reported a failure, a decode rejection or a `RATE LIMIT`
-rejection, on the serving node or on the peer whose runtime fanned the event out; it is absent on
-every other notice, including a runtime notice about a connector failure the node recovered from. A
-client that selects runtime errors by class or by node reads these fields and never parses the text.
+an error arm, a row that no arm handled, an arm that failed or a node's batch failure reported a
+failure, a decode rejection or a `RATE LIMIT` rejection, on the serving node or on the peer whose
+runtime fanned the event out; it is absent on every other notice, including a runtime notice about a
+connector failure the node recovered from. A client that selects runtime errors by class or by node
+reads these fields and never parses the text.
 
 A membership notice reports only a change of the live set. Model changes, subscriptions opening or
 closing and domain starts change what members publish through gossip, not which members are live,
@@ -1636,7 +1636,7 @@ of queued subscription frames, it can reach the client after the new generation'
 The server ends a generation with `SubscriptionEnded`, its last frame, in two cases. `RelayChanged`
 means the relay was redefined, so the schema the subscription announced no longer describes its
 rows: a payload field's name, position, type, nullability, or sensitivity changed, the relay became
-parametrized or unparametrized, or its branch or branch key schema changed. `RelayRemoved` means the relay,
+parametrized or unparametrized, or its parametrizer or branch key schema changed. `RelayRemoved` means the relay,
 or its domain, no longer exists. The relay fan-out ends every subscriber before a batch of another
 definition can reach it, so no row of a redefined relay is ever read against the earlier schema.
 Stopping and starting the domain, a rebuild that keeps the definition, a capacity or
@@ -2398,7 +2398,7 @@ hold it, or a `RestoreUploadFailed` that refuses the stream itself and leaves no
 | `InvalidStatement` | The start does not name exactly one `RESTORE` statement. |
 | `SizeMismatch` | The chunks add up to more or fewer bytes than the start declared. |
 | `DigestMismatch` | The archive's bytes do not have the digest the start declared. |
-| `QuotaExceeded` | The archive is larger than one staged artifact may be, or the leader's staging area cannot hold it now. |
+| `QuotaExceeded` | The archive is larger than the leader's whole staging quota, or the leader's staging area cannot hold it now. |
 | `StagingFailed` | The leader could not write the archive to its staging area. |
 
 A command outcome that names another execution reference is a protocol violation, even when the
@@ -2888,6 +2888,16 @@ Counts, byte sizes, revisions, incarnations and terms use unsigned 64-bit intege
 The JSON projection names the verdict `lost`: `null`, or an object with `incarnation`, `since` as RFC
 3339 text in UTC with the fractional digits the instant needs, and `term`.
 
+A row of a live node carries its `held_memory`, which the answering node asked that node for when
+the command ran: a `NodeHeldMemoryReport` with the required total and a line, holder and bytes, for
+each kind of holder the node reported (`Ingest`, `Buffers`, `Relays`, `WaitingForRoom`,
+`Deliveries`, `Emitters`, `Generators`), or a `NodeHeldMemoryUnavailable` with the reason, display
+text only, when the node gave no figures. The total counts a buffer that batches share once; a line
+counts what holders of its kind hold now, so a batch that two kinds hold counts in both and the lines
+need not add up to the total. A row of a node that is not live carries none. The JSON projection
+names it `held_memory`: `null`, `{"Reported":{"total_bytes":…,"lines":[{"holder":…,"bytes":…}]}}` or
+`{"Unavailable":{"reason":…}}`. A decoder accepts lines of any holder it knows in any order.
+
 Typed property choices preserve the differences between a detected value, no GPU device and an
 undetected value with its recorded reason. The GPU inventory retains its per-device model and
 memory detections and driver detection. The ONNX Runtime observation retains its version,
@@ -2992,6 +3002,35 @@ bit-exact `VEC<F32>` values. Any sensitive input or key makes the complete value
 Tensor rows consume the row limit; header metadata consumes bytes and sections only. Section
 names and schemas follow [inference inspection](processors.md#inspect-carried-inference-state).
 All clients preserve these sections through the existing generic inspection surface.
+
+A `DESCRIBE` of a deduplicator, window processor, reorderer, correlator, inferencer or materialized
+relay delivers typed `DescribeRecord` responses under the command's request ID before its one
+terminal `CommandOutcome`, in the order its parts became ready. `DescribeStarted` gives the domain
+node, the zero-based statement index, how many units will report and the lines of the description
+that need no owner. Each `DescribeUnitRecord` gives a unit's `PlacementUnit`, its owner when it has
+one, the `DescribeUnitResult` union (`StateInspectionCounts`, an inferencer's `InferencerUnitFacts`
+with each scheduled replica's `InferencerReplicaFacts`, or the `StateInspectionRefused` that takes
+their place) and the lines a reader prints for it; units arrive as their owners answer, in no fixed
+order, and a later record for a unit replaces an earlier one. `DescribeMetricsRecord` carries the
+metrics lines the owners reported. The terminal outcome's message is the complete description, units
+in unit order, so a client that ignores the records loses nothing. Such a `DESCRIBE` has no time
+limit and never admits itself, so a `CancelRequest` always stops it, answered as cancelled before
+admission. The records' lines are a presentation; a client reads the typed facts.
+
+`StateInspectionCounts` carries the optional `resident_memory` table in both inspection
+envelopes and typed description records. Its two unsigned byte counts describe private state
+and the distinct backing allocations kept by shared input in the report's scope. Older replies
+without the table decode with the field absent. The node held-memory report adds the `state`
+holder. [Resident memory](state-inspection.md#resident-memory) defines what the counts include.
+
+During a repartition, `DESCRIBE PARAMETRIZER` sends `DescribeStarted` for the parametrizer and
+`DescribeParametrizerOwner` records for the nodes that answer. `DescribeDetailsRecord` carries
+additional description lines when the header needs more than one record. Each unit has its entity reference,
+placement unit, and four movement counts or a typed refusal. Units without an owner report
+`owner_unavailable`. A node's units arrive together when they fit in one record. An oversized
+answer arrives in consecutive records for that same owner, each within the session limits.
+`DescribeParametrizerTotals` carries the complete totals or their typed refusal after the owner
+records. The terminal message gives the complete report in entity and partition order.
 
 A `SHOW WASM PROCESSOR ... STATE` read delivers typed `WasmStateRecord` responses under the
 command's request ID before its one terminal `CommandOutcome`. `WasmStateReadStarted` gives the

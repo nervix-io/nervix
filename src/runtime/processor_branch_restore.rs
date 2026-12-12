@@ -49,8 +49,8 @@ pub(super) struct PendingProcessorBranchRestore {
 }
 
 /// One attempt of a pending restore. It builds every branch the restore names, opening their
-/// retained state on executor work that waits for a place in a full worker class, or for room in
-/// a full memory class, and it tells its task whenever that work waits.
+/// retained state on executor work that waits for a CPU permit, or for room in a full memory
+/// class, and it tells its task whenever that work waits.
 pub(super) type ProcessorBranchRestoreAttempt = CapacityAttempt<RestoreBuilt>;
 
 /// What one attempt built: every branch its restore names with the lifecycle that names them,
@@ -246,7 +246,8 @@ impl PendingProcessorBranchRestore {
 
 impl RestorePlan {
     /// Build every branch the plan names under the lifetime it resumes, opening its retained state
-    /// on `executor` and waiting for a place in a full class rather than being refused.
+    /// on `executor` and waiting for a permit or for room in a full class rather than being
+    /// refused.
     async fn build(
         self,
         context: ProcessorRuntimeContext,
@@ -306,7 +307,12 @@ impl BuiltBranches {
                 Some(std::mem::take(handoffs).into_iter())
             }
         };
-        for built in branches {
+        // A window reports once for the restore every branch that continued from a running copy.
+        let mut recoveries = WindowRecoveries::default();
+        for mut built in branches {
+            if let Some(published_at) = built.branch.take_window_recovery(template) {
+                recoveries.observe(published_at);
+            }
             let pending_materialized = match handed_over.as_mut() {
                 Some(handoffs) => {
                     let handoff = handoffs.next().verified(
@@ -330,6 +336,11 @@ impl BuiltBranches {
                 ProcessorBranchSlot::Live(task),
             );
         }
+        recoveries.report(
+            runtime,
+            &context.domain,
+            &ModelName::from(&template.owner.node.identifier),
+        );
         let lsm = lifecycle.lsm();
         instances.set_version(lsm);
         runtime.release_restored_branch_lru_snapshot(lifecycle);

@@ -9,6 +9,7 @@
 )]
 
 use error_stack::Report;
+use nervix_client_wire::DescribeUnitResult;
 use nervix_interconnect::{
     DescribeInferencerRequest, RemoteOperationFailure, RemoteOperationSubject, RuntimeState,
 };
@@ -17,15 +18,19 @@ use nervix_models::{
     DomainNodeUnitRef, InferencerExecutionMode, InferencerStateSummary, InferencerWorkingMemory,
     Model, ModelKind, NodeRef, ScheduledNode, StateInspectionRejection, Unit,
 };
-use nervix_primitives::task::consume_budget;
 
 use super::{
     CommandResult, ObservationError, SessionServiceImpl, command_error, command_ok,
+    describe_stream::{PendingPart, StreamedDescribe, SummaryPart, UnitSummary, concurrent_parts},
     inspection_pages::inspection_refusal,
 };
 use crate::{
-    application::describe_output::{
-        format_route_error_arm_lines, placement_owner, placement_replicas,
+    application::{
+        command_result::CommandRecordOutput,
+        describe_output::{
+            format_error_arm_lines, format_route_error_arm_lines, placement_owner,
+            placement_replicas,
+        },
     },
     registry::{InferencerStatePlan, inferencer_model_fingerprint},
 };
@@ -35,7 +40,6 @@ struct InferencerDescription {
     definition: CreateInferencer,
     execution: InferencerExecutionMode,
     bytes_per_branch: u64,
-    units: Vec<InferencerUnitDescription>,
 }
 
 /// One execution unit's placement and what its owner reported of the state the unit carries.
@@ -60,6 +64,7 @@ impl SessionServiceImpl {
         &self,
         domain: &DomainName,
         describe: DescribeInferencer,
+        output: &mut CommandRecordOutput<'_>,
     ) -> CommandResult {
         let described = match self
             .described_model::<CreateInferencer>(domain, &describe.name)
@@ -99,46 +104,69 @@ impl SessionServiceImpl {
             }
         }
         let bytes_per_branch = InferencerStatePlan::bytes_from_validated(&described.config.state);
-        let mut units = Vec::new();
-        if let Some(node) = &described.scheduled {
-            let expected = state_identity(&node.node);
-            for (unit, placement) in &node.placement.units {
-                consume_budget().await;
-                let owner = placement.execution_node().cloned();
-                let replicas = placement.replica_nodes().into_iter().cloned().collect();
-                // A unit without an owner has nobody to answer for it, as the other stateful
-                // processors report such a unit.
-                let state = match &owner {
-                    Some(owner) => {
-                        let request = DescribeInferencerRequest {
-                            domain: domain.clone(),
-                            name: describe.name.clone(),
-                            unit: *unit,
-                            state: expected,
-                        };
-                        self.inferencer_unit_state(owner, request).await
-                    }
-                    None => Err(StateInspectionRejection::OwnerUnavailable),
-                };
-                units.push(InferencerUnitDescription {
-                    unit: *unit,
-                    owner,
-                    replicas,
-                    state,
-                });
-            }
-        }
         let description = InferencerDescription {
             definition: described.config,
             execution,
             bytes_per_branch,
-            units,
         };
-        match description.render() {
+        let head = match description.render() {
+            Ok(text) => text,
+            Err(error) => {
+                return command_error(format!(
+                    "failed to render inferencer description: {error:#}"
+                ));
+            }
+        };
+        let mut units: Vec<PendingPart<'_>> = Vec::new();
+        if let Some(node) = &described.scheduled {
+            let expected = state_identity(&node.node);
+            for (unit, placement) in &node.placement.units {
+                let unit = *unit;
+                let owner = placement.execution_node().cloned();
+                let replicas = placement.replica_nodes().into_iter().cloned().collect();
+                let request = DescribeInferencerRequest {
+                    domain: domain.clone(),
+                    name: describe.name.clone(),
+                    unit,
+                    state: expected,
+                };
+                units.push(Box::pin(async move {
+                    // A unit without an owner has nobody to answer for it, as the other stateful
+                    // processors report such a unit. Each owner is asked at once and waited for
+                    // with no limit of its own, until it answers or liveness ends it.
+                    let state = match &owner {
+                        Some(owner) => self.inferencer_unit_state(owner, request).await,
+                        None => Err(StateInspectionRejection::OwnerUnavailable),
+                    };
+                    let described = InferencerUnitDescription {
+                        unit,
+                        owner,
+                        replicas,
+                        state,
+                    };
+                    let lines = described.lines();
+                    let result = match described.state {
+                        Ok(summary) => DescribeUnitResult::Inferencer(summary),
+                        Err(reason) => DescribeUnitResult::Refused(reason),
+                    };
+                    SummaryPart::Unit(UnitSummary {
+                        unit,
+                        owner: described.owner,
+                        result,
+                        lines,
+                    })
+                }));
+            }
+        }
+        let streamed = StreamedDescribe {
+            entity: DomainNodeRef::node_in(domain.clone(), ModelKind::Inferencer, &describe.name),
+            head,
+            unit_count: units.len(),
+            parts: concurrent_parts(units, None),
+        };
+        match streamed.run(output).await {
             Ok(text) => command_ok(text),
-            Err(error) => command_error(format!(
-                "failed to render inferencer description: {error:#}"
-            )),
+            Err(failure) => command_error(format!("{failure:#}")),
         }
     }
 
@@ -181,6 +209,19 @@ impl SessionServiceImpl {
         &self,
         request: DescribeInferencerRequest,
     ) -> Result<InferencerStateSummary, RemoteOperationFailure> {
+        #[cfg(feature = "testing")]
+        self.inner
+            .runtime
+            .fault_injection()
+            .pause_state_count_answer_if_armed(
+                DomainNodeRef::node_in(
+                    request.domain.clone(),
+                    ModelKind::Inferencer,
+                    &request.name,
+                ),
+                request.unit,
+            )
+            .await;
         let node = self
             .prepare_owner_control_request(&request.domain, ModelKind::Inferencer, &request.name)
             .await?;
@@ -248,12 +289,10 @@ impl InferencerDescription {
                 .lines()
                 .map(|line| format!("  {line}")),
         );
+        lines.extend(format_error_arm_lines("", &self.definition.error_arms)?);
         lines.extend(format_route_error_arm_lines(
             &self.definition.output_routes,
         )?);
-        for unit in &self.units {
-            lines.extend(unit.lines());
-        }
         Ok(lines.join("\n"))
     }
 }
@@ -282,6 +321,10 @@ impl InferencerUnitDescription {
                 lines.push(format!("{prefix}branches: {}", state.branches));
                 lines.push(format!("{prefix}state bytes: {}", state.state_bytes));
                 lines.push(format!(
+                    "{prefix}private state bytes: {}",
+                    state.state_bytes
+                ));
+                lines.push(format!(
                     "{prefix}published revision: {}",
                     revision(state.published_revision)
                 ));
@@ -302,6 +345,7 @@ impl InferencerUnitDescription {
                 for count in [
                     "branches",
                     "state bytes",
+                    "private state bytes",
                     "published revision",
                     "persisted revision",
                 ] {

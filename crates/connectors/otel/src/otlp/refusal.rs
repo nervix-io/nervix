@@ -24,8 +24,8 @@ use std::{fmt, num::NonZeroUsize};
 use error_stack::Report;
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_connector::{
-    BackoffHint, EmitterRecordId, EmitterWriteError, RejectedEmitterMember, RowRequestDivision,
-    RowRequestPart,
+    BackoffHint, EmitterRecordId, EmitterWriteError, HeldLine, RejectedEmitterMember,
+    RowRequestDivision, RowRequestPart,
 };
 use nervix_models::{
     ConnectorOutcome, ExternalErrorCode, ExternalResponseCode, OTEL_EXPORT_STATUS_CODES, Timestamp,
@@ -44,6 +44,7 @@ use tracing::debug;
 
 use super::{
     OtelExportRequest, OtelExportService, OtlpEncoder, misconfigured, publish_failure_after,
+    request_memory::RequestMemory,
 };
 
 /// A status other than success an OTLP receiver answered an Export request with, and the wait its
@@ -153,7 +154,11 @@ impl OtlpEncoder {
                     %status,
                     "OTEL receiver refused an Export request as a whole; sending each record alone"
                 );
-                SettledExport::Divided(self.service.divide(export.id, export.body))
+                SettledExport::Divided(self.service.divide(
+                    export.id,
+                    export.body,
+                    self.buffer_memory.as_ref(),
+                ))
             }
             ConnectorOutcome::Transient => {
                 let message = match status {
@@ -182,17 +187,11 @@ impl OtlpEncoder {
     /// misconfigured: the emitter's requests are larger than the receiver takes in one request.
     fn too_large(&self, members: NonZeroUsize) -> String {
         let status = StatusCode::PAYLOAD_TOO_LARGE;
-        match self.batch_max_size {
-            Some(max_size) => format!(
-                "OTEL HTTP export of {members} records returned non-retryable status {status}: \
-                 the receiver takes less than BATCH MAX SIZE {max_size} in one request"
-            ),
-            None => format!(
-                "OTEL HTTP export of {members} records returned non-retryable status {status}: \
-                 the receiver takes less than the one request an emitter without BATCH sends; \
-                 declare BATCH with a MAX SIZE the receiver takes"
-            ),
-        }
+        let max_size = self.batch_max_size;
+        format!(
+            "OTEL HTTP export of {members} records returned non-retryable status {status}: the \
+             receiver takes less than BATCH MAX SIZE {max_size} in one request"
+        )
     }
 }
 
@@ -234,20 +233,31 @@ impl OtelExportService {
     /// Divides the request `id`, whose bytes are `body`, into one Export request for each record
     /// it carries, in the order it carries them: each with the request's resource and scope, and
     /// with its record exactly as the request carried it, observed time included.
-    pub(super) fn divide(self, id: EmitterRecordId, body: &[u8]) -> RowRequestDivision {
+    pub(super) fn divide(
+        self,
+        id: EmitterRecordId,
+        body: &[u8],
+        buffer_memory: Option<&HeldLine>,
+    ) -> RowRequestDivision {
         let request = self.decode_request(body).assured(
             "the host hands back exactly the bytes an OTEL emitter of this signal encoded from \
              one Export request",
         );
+        let _decoded = request.hold_allocations(buffer_memory);
         let records = request.record_count();
         let mut parts = Vec::with_capacity(records);
+        let mut encoded = RequestMemory::new(buffer_memory);
         for record in 0..records {
             let end = record
                 .checked_add(1)
                 .verified("the record is below the request's record count");
+            let part = request.members(record..end);
+            let _held_part = part.hold_allocations(buffer_memory);
+            let body = part.encode_to_vec();
+            encoded.add(body.capacity());
             parts.push(RowRequestPart {
                 members: NonZeroUsize::MIN,
-                body: request.members(record..end).encode_to_vec(),
+                body,
             });
         }
         RowRequestDivision { id, parts }

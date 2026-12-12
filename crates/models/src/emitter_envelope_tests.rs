@@ -331,6 +331,7 @@ fn an_emitter_presents_the_envelope_it_writes_among_its_inspection_rows() {
                         max_backoff: "30s".to_string(),
                     },
                     give_up_after: None,
+                    lost_in_flight: None,
                 },
             },
             client: crate::ClientName::parse("zeromq_main").expect("valid client name"),
@@ -411,6 +412,7 @@ fn an_emitter_statement_writes_its_envelope_after_its_payload() {
                             max_backoff: "30s".to_string(),
                         },
                         give_up_after: None,
+                        lost_in_flight: None,
                     },
                 },
                 client: crate::ClientName::parse("zeromq_main").expect("valid client name"),
@@ -420,7 +422,6 @@ fn an_emitter_statement_writes_its_envelope_after_its_payload() {
         flush_policy: crate::FlushPolicy::Immediate,
         mode: crate::AckMode::Attached,
         error_arms: crate::ErrorArms::NONE,
-        general_error_policy: crate::GeneralErrorPolicy::Log,
         construction: crate::RouteConstruction::default(),
         materialized_state: Vec::new(),
     };
@@ -432,6 +433,6 @@ fn an_emitter_statement_writes_its_envelope_after_its_payload() {
         "CREATE ZEROMQ PUSH EMITTER publish_events\n  FROM events\n  ATTACHED\n  TO zeromq_main\n    \
          MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s\n    ENCODE USING events_codec\n    \
          PERSISTENT\n    MESSAGE ID 'id'\n    PROPERTIES {\n      'content_type' = \
-         'application/json',\n      'priority' = 5\n    }\n  FLUSH IMMEDIATE\n  ON GENERAL ERROR LOG;"
+         'application/json',\n      'priority' = 5\n    }\n  FLUSH IMMEDIATE;"
     );
 }

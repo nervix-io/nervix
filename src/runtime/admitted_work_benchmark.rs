@@ -15,12 +15,15 @@
     nervix::layer(harness, reason = "owns the test harness boundary declared above")
 )]
 
+use std::num::NonZeroU64;
+
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_models::{
-    CodecJaqFormat, CodecJaqTransformations, CodecWireFormat, CreateCodec, DomainClockAuthority,
-    DomainConfig, DomainName, DomainNodeRef, DomainPace, DomainStartPoint, DomainState,
-    DomainStatus, EmitterName, FieldName, GeneralErrorPolicy, ModelKind, ParseAsType,
-    ResolvedCodecWireFormat, SchemaDefinition, SchemaName, Timestamp,
+    BatchMessageLimit, ByteSizeUnit, CodecJaqFormat, CodecJaqTransformations, CodecWireFormat,
+    CreateCodec, DomainClockAuthority, DomainConfig, DomainName, DomainNodeRef, DomainPace,
+    DomainStartPoint, DomainState, DomainStatus, EmitterBatchPolicy, EmitterName, FieldName,
+    ModelKind, ParseAsType, PayloadSizeLimit, ResolvedCodecWireFormat, SchemaDefinition,
+    SchemaName, Timestamp,
 };
 
 use super::{
@@ -184,11 +187,12 @@ pub struct TransformedEncodingBenchmark {
 impl TransformedEncodingBenchmark {
     /// A batch of `rows` rows of one tenant, encoded with an identity transformation.
     pub fn new(rows: usize) -> Self {
-        Self::with_runtime(rows, benchmark_runtime)
+        Self::with_runtime(rows, CodecJaqFormat::Json, benchmark_runtime)
     }
 
     fn with_runtime(
         rows: usize,
+        format: CodecJaqFormat,
         build_runtime: impl FnOnce() -> nervix_primitives::runtime::Runtime,
     ) -> Self {
         let schema = benchmark_schema();
@@ -202,7 +206,7 @@ impl TransformedEncodingBenchmark {
                 labels: Default::default(),
                 name: identifier("admitted_work_codec"),
                 wire_format: CodecWireFormat::JaqNative {
-                    format: CodecJaqFormat::Json,
+                    format,
                     transformations: transformations.clone(),
                 },
                 schema: identifier("admitted_work_benchmark"),
@@ -210,7 +214,7 @@ impl TransformedEncodingBenchmark {
             },
             nervix_primitives::sync::Arc::clone(&schema),
             ResolvedCodecWireFormat::JaqNative {
-                format: CodecJaqFormat::Json,
+                format,
                 transformations: &transformations,
             },
         )
@@ -271,11 +275,11 @@ impl TransformedEncodingBenchmark {
                 ),
                 remote_ack_timing: node_runtime.remote_ack_timing().clone(),
                 task_end: nervix_primitives::sync::CancellationToken::new(),
+                lost_in_flight: None,
                 runtime: node_runtime,
                 domain,
                 emitter,
                 unit: nervix_models::Unit::SINGLE,
-                general_error_policy: GeneralErrorPolicy::Log,
                 udfs: None,
                 clock,
             },
@@ -321,9 +325,10 @@ pub struct EmitterFlushBenchmark {
 }
 
 impl EmitterFlushBenchmark {
-    /// A batch of `rows` rows using the existing identity-transformation encoding fixture.
-    pub fn new(rows: usize) -> Self {
-        let work = TransformedEncodingBenchmark::with_runtime(rows, || {
+    /// A flush of `rows` rows, published as individual JSON records or with a batch codec.
+    pub fn new(rows: usize, batch_codec: Option<CodecJaqFormat>) -> Self {
+        let format = batch_codec.unwrap_or(CodecJaqFormat::Json);
+        let work = TransformedEncodingBenchmark::with_runtime(rows, format, || {
             nervix_primitives::runtime::Builder::new_multi_thread()
                 .worker_threads(2)
                 .enable_time()
@@ -335,11 +340,25 @@ impl EmitterFlushBenchmark {
                 nervix_connector_fake::PublishAnswer::ConfirmAll,
             ),
         );
+        let batch = if batch_codec.is_some() {
+            let max_messages = BatchMessageLimit::try_from(
+                u32::try_from(rows).assured("the benchmark row count fits a batch limit"),
+            )
+            .assured("the benchmark has at least one row");
+            let max_size = PayloadSizeLimit::new(NonZeroU64::MIN, ByteSizeUnit::MiB)
+                .assured("one mebibyte fits a payload limit");
+            Some(EmitterBatchPolicy {
+                max_messages,
+                max_size,
+            })
+        } else {
+            None
+        };
         let connector = super::emitter_publishing::EmitterConnectorState::opened(Box::new(
             super::emitter_encoding::EncodedRecordEmitter {
                 connector: Box::new(driver),
                 codec: nervix_primitives::sync::Arc::clone(&work.codec),
-                batch: None,
+                batch,
             },
         ));
         let buffer = super::emitter_buffer::EmitterBatchBuffer::new(
@@ -390,5 +409,149 @@ impl EmitterFlushBenchmark {
             Ok(None) => panic!("every benchmark batch exceeds its one-byte flush boundary"),
             Err(failure) => panic!("the benchmark flush failed: {:#}", failure.error()),
         }
+    }
+}
+
+/// How a decoding benchmark's payload holds its records.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JaqPayloadShape {
+    /// One JSON object per line, each of which unfolds into one message.
+    Lines,
+    /// One JSON array of every record, which `.[]` unfolds into one message per element.
+    Array,
+}
+
+impl JaqPayloadShape {
+    /// The name a benchmark reports for this shape.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Lines => "lines",
+            Self::Array => "array",
+        }
+    }
+}
+
+/// One JSON payload decoded through a JAQ JSON codec's `ON INGESTION` program into ingest groups, as
+/// an ingestor's batch decoding reads it: piece by piece behind the data-path semaphore, every
+/// group's rows dropped once it fills, as a flush takes them.
+pub struct JaqDecodingBenchmark {
+    runtime: nervix_primitives::runtime::Runtime,
+    node: Runtime,
+    codec: nervix_primitives::sync::Arc<CompiledCodec>,
+    payload: Vec<u8>,
+    row_bound: usize,
+}
+
+impl JaqDecodingBenchmark {
+    /// A payload of `values` records held as `shape` says, each of which unfolds into one message,
+    /// decoded into groups that close at `row_bound` rows.
+    pub fn new(shape: JaqPayloadShape, values: usize, row_bound: usize) -> Self {
+        let program = match shape {
+            JaqPayloadShape::Lines => "{tenant: .tenant, value: .value}",
+            JaqPayloadShape::Array => ".[] | {tenant: .tenant, value: .value}",
+        };
+        let transformations = CodecJaqTransformations {
+            on_ingestion: Some(program.to_string()),
+            on_emitting: None,
+            on_emitting_batch: None,
+        };
+        let codec = compile_codec(
+            &CreateCodec {
+                labels: Default::default(),
+                name: identifier("jaq_decoding_benchmark"),
+                wire_format: CodecWireFormat::JaqNative {
+                    format: CodecJaqFormat::Json,
+                    transformations: transformations.clone(),
+                },
+                schema: identifier("admitted_work_benchmark"),
+                encoding_rules: Vec::new(),
+            },
+            benchmark_schema(),
+            ResolvedCodecWireFormat::JaqNative {
+                format: CodecJaqFormat::Json,
+                transformations: &transformations,
+            },
+        )
+        .assured("the benchmark codec declares an ON INGESTION program over its schema");
+        let records: Vec<serde_json::Value> = (0..values)
+            .map(|value| {
+                serde_json::json!({
+                    "tenant": format!("tenant_{}", value % 16),
+                    "value": value,
+                    "note": "a field the program drops",
+                })
+            })
+            .collect();
+        let payload = match shape {
+            JaqPayloadShape::Lines => {
+                let mut payload = Vec::new();
+                for record in &records {
+                    serde_json::to_writer(&mut payload, record)
+                        .assured("a JSON value serializes into memory");
+                    payload.push(b'\n');
+                }
+                payload
+            }
+            JaqPayloadShape::Array => {
+                serde_json::to_vec(&records).assured("a JSON array serializes into memory")
+            }
+        };
+        Self {
+            runtime: benchmark_runtime(),
+            node: Runtime::default(),
+            codec,
+            payload,
+            row_bound,
+        }
+    }
+
+    /// The payload's bytes.
+    pub fn payload_bytes(&self) -> usize {
+        self.payload.len()
+    }
+
+    /// Decode the payload once, and answer how many messages it decoded into.
+    pub fn decode(&self) -> usize {
+        self.runtime.block_on(async {
+            let domain = identifier::<DomainName>("jaq_decoding_benchmark");
+            let ingestor = identifier::<nervix_models::IngestorName>("jaq_decoding_benchmark");
+            let metrics = self.node.metrics().resolve_global_node_message_metrics(
+                &domain,
+                ModelKind::Ingestor,
+                &nervix_models::ModelName::from(&ingestor),
+                None,
+                "received",
+            );
+            let mut collector = super::IngestRouteCollector::new(
+                super::IngestMetadataProjection::none(),
+                self.row_bound,
+                metrics,
+                nervix_models::DataPlaneSettings::default().ingest_group_idle_flush(),
+            );
+            let payload = [super::BatchPayload::Lent(self.payload.as_slice())];
+            let mut decoding = super::BatchDecoding::new(
+                &self.codec,
+                payload,
+                self.row_bound,
+                super::RefusedPayloadBytes::Discard,
+            );
+            let mut messages = 0_usize;
+            loop {
+                let event = decoding.next(&self.node, &mut collector).await;
+                match event {
+                    Ok(super::DecodeEvent::Run { messages: run, .. }) => {
+                        messages = messages
+                            .checked_add(run)
+                            .assured("a payload unfolds into fewer messages than memory has bytes");
+                    }
+                    Ok(super::DecodeEvent::GroupFull) => collector.discard_unaccepted(),
+                    Ok(super::DecodeEvent::Ended { .. }) => {}
+                    Ok(super::DecodeEvent::Finished) => return messages,
+                    Ok(super::DecodeEvent::Failed { .. }) | Err(_) => {
+                        panic!("the benchmark payload decodes whole on an idle node")
+                    }
+                }
+            }
+        })
     }
 }

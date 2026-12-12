@@ -74,6 +74,25 @@ impl Route {
 
     /// The route on `runtime`, its arms' programs compiled with `vm_settings`.
     fn with_arms_on(arms: &str, runtime: Runtime, vm_settings: nervix_vm::VmSettings) -> Self {
+        Self::with_lists_on("", arms, runtime, vm_settings)
+    }
+
+    /// The route of a junction that writes `node_arms` of its own and `route_arms` on its route.
+    fn with_lists(node_arms: &str, route_arms: &str) -> Self {
+        Self::with_lists_on(
+            node_arms,
+            route_arms,
+            Runtime::default(),
+            nervix_vm::VmSettings::default(),
+        )
+    }
+
+    fn with_lists_on(
+        node_arms: &str,
+        arms: &str,
+        runtime: Runtime,
+        vm_settings: nervix_vm::VmSettings,
+    ) -> Self {
         let domain = domain("orders");
         let node = named::<ModelName>("calculate");
         let models = [
@@ -84,8 +103,8 @@ impl Route {
             parsed("CREATE RELAY failed SCHEMA failure UNPARAMETRIZED;"),
             parsed("CREATE RELAY audit SCHEMA failure UNPARAMETRIZED;"),
             parsed(&format!(
-                "CREATE JUNCTION calculate FROM orders UNPARAMETRIZED TO totals INHERIT ALL FLUSH \
-                 EACH 1h MAX BATCH SIZE 1B {arms};"
+                "CREATE JUNCTION calculate FROM orders UNPARAMETRIZED {node_arms} TO totals \
+                 INHERIT ALL FLUSH EACH 1h MAX BATCH SIZE 1B {arms};"
             )),
         ];
         let mut nodes = ScheduledNodes::default();
@@ -202,8 +221,8 @@ impl Route {
     }
 
     /// Offers an error of `class` on one row to the arms of the route for a node a drop can
-    /// destroy, and requests that drop once an arm waits for a data worker of `executor`, whose
-    /// class the test holds full.
+    /// destroy, and requests that drop once an arm waits for a data-path permit of `executor`,
+    /// whose permits the test holds.
     async fn fail_until_dropped_while_waiting(
         &self,
         executor: &Executor,
@@ -252,15 +271,18 @@ impl Route {
                     return false;
                 }
                 // The filler's queued job and the arm's.
-                if executor.snapshot().data_cpu.waiting >= 2 {
+                if executor.snapshot().data_path.waiting >= 2 {
                     return true;
                 }
                 nervix_primitives::task::yield_now().await;
             }
         })
         .await
-        .assured("the arm reaches its wait for a data worker within the observation window");
-        assert!(waited, "the arm waits for the data worker the filler holds");
+        .assured("the arm reaches its wait for a data-path permit within the observation window");
+        assert!(
+            waited,
+            "the arm waits for the data-path permit the filler holds"
+        );
         dropped.cancel();
         let outcome = timeout(OBSERVATION, handling)
             .await
@@ -335,8 +357,8 @@ impl Route {
             .await;
         for owner in self.owners {
             owner
-                .stop(crate::runtime::TaskStopWait::Teardown {
-                    grace: Duration::from_secs(1),
+                .stop(crate::runtime::TaskStopWait::Finish {
+                    report_after: Duration::from_secs(1),
                 })
                 .await
                 .assured("the relay owner ends with the fixture");
@@ -429,7 +451,7 @@ async fn an_error_no_arm_handles_is_reported_and_refuses_its_row() {
         route.reported(),
         [route.logged(MessageErrorClass::EVALUATION)]
     );
-    // A failure that belongs to no route is offered to no arm, whatever the node's routes write.
+    // A failure no list of arms handles is offered to no arm, whatever the node's routes write.
     route
         .fail_at(None, MessageErrorClass::UNAVAILABLE, 1)
         .await
@@ -452,6 +474,28 @@ async fn an_error_no_arm_handles_is_reported_and_refuses_its_row() {
         [unwritten.logged(MessageErrorClass::UNAVAILABLE)]
     );
     unwritten.stop().await;
+}
+
+#[nervix_primitives::test]
+async fn the_node_and_its_route_handle_only_their_own_errors() {
+    let mut route = Route::with_lists(
+        "ON EVALUATION ERROR SEND TO failed SET reason = 'node', amount = input.amount",
+        "ON EVALUATION ERROR RETHROW",
+    );
+    // An error of the route its arm rethrows never reaches the node's own arms.
+    route
+        .fail(MessageErrorClass::EVALUATION, 1)
+        .await
+        .resolves_as_refused_with_its_error()
+        .await;
+    assert!(route.reported().is_empty());
+    // A failure before the routes reaches the node's own arms alone.
+    let handled = route
+        .fail_at(Some(ErrorArmsSite::Node), MessageErrorClass::EVALUATION, 2)
+        .await;
+    assert_eq!(route.sent("failed").await, "node");
+    handled.resolves_as_acknowledged().await;
+    route.stop().await;
 }
 
 #[nervix_primitives::test]
@@ -646,7 +690,7 @@ async fn a_drop_ends_an_arms_condition_waiting_for_a_data_worker_and_releases_it
     );
     let filled = crate::runtime::test_fixtures::FilledCpuPlace::fill(
         &executor,
-        nervix_execution::CpuClass::Data,
+        nervix_execution::CpuSemaphore::DataPath,
     )
     .await;
     route
@@ -660,7 +704,7 @@ async fn a_drop_ends_an_arms_condition_waiting_for_a_data_worker_and_releases_it
         "the dropped arm sends nothing"
     );
     assert_eq!(route.reported(), []);
-    assert_eq!(executor.snapshot().data_cpu.waiting, 0);
+    assert_eq!(executor.snapshot().data_path.waiting, 0);
     route.stop().await;
 }
 
@@ -683,7 +727,7 @@ async fn a_drop_ends_an_arms_send_and_releases_every_share_it_split_its_row_into
     );
     let filled = crate::runtime::test_fixtures::FilledCpuPlace::fill(
         &executor,
-        nervix_execution::CpuClass::Data,
+        nervix_execution::CpuSemaphore::DataPath,
     )
     .await;
     route
@@ -701,6 +745,6 @@ async fn a_drop_ends_an_arms_send_and_releases_every_share_it_split_its_row_into
         "a later send of the dropped arm sends nothing"
     );
     assert_eq!(route.reported(), []);
-    assert_eq!(executor.snapshot().data_cpu.waiting, 0);
+    assert_eq!(executor.snapshot().data_path.waiting, 0);
     route.stop().await;
 }

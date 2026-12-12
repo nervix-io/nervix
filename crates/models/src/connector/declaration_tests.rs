@@ -2,7 +2,8 @@
 //!
 //! Layer: test harness.
 //! - **Owns.** Evidence that each property type and each envelope clause names the schema type its
-//!   value has.
+//!   value has, that declared outcomes classify the answers they name, and which answers can
+//!   reject a record.
 //! - **Depends on.** The declaration shapes and the schema types.
 //! - **Must not know.** Any connector, the grammar, or how a value is checked or evaluated.
 
@@ -14,7 +15,7 @@
 use strum::IntoEnumIterator as _;
 
 use super::{
-    ConnectorOutcome, EnvelopeClauseForm, EnvelopeClauseKind, EnvelopeValueType,
+    ConnectorOutcome, EnvelopeClauseForm, EnvelopeClauseKind, EnvelopeValueType, ExternalAnswers,
     ExternalCodeDeclaration, ExternalOutcomeDeclaration, ExternalResponseCode, PropertyType,
 };
 use crate::ParseAsType;
@@ -281,6 +282,40 @@ fn a_code_with_an_empty_fragment_matches_every_text_of_its_code() {
             "{text:?}"
         );
     }
+}
+
+/// Only answers that can judge a single record can reject one. The declaration of every entity
+/// kind checks, at compile time, that an entity whose answers never judge a record declares no
+/// record rejection, through these two facts.
+#[test]
+fn only_an_entity_whose_answers_judge_records_can_declare_a_record_rejection() {
+    assert!(ExternalAnswers::Classified.judges_records());
+    assert!(!ExternalAnswers::WholeOperation.judges_records());
+    assert!(!ExternalAnswers::None.judges_records());
+    assert!(!ExternalAnswers::WholeOperation.is_none());
+
+    let transient = ExternalOutcomeDeclaration {
+        answer: ExternalResponseCode::Number(503),
+        outcome: ConnectorOutcome::Transient,
+    };
+    let misconfigured = ExternalOutcomeDeclaration {
+        answer: ExternalResponseCode::Number(403),
+        outcome: ConnectorOutcome::Misconfiguration,
+    };
+    let rejection = ExternalOutcomeDeclaration {
+        answer: ExternalResponseCode::Number(400),
+        outcome: ConnectorOutcome::RecordRejection,
+    };
+    assert!(!ExternalOutcomeDeclaration::rejects_a_record(&[]));
+    assert!(!ExternalOutcomeDeclaration::rejects_a_record(&[
+        transient,
+        misconfigured
+    ]));
+    assert!(ExternalOutcomeDeclaration::rejects_a_record(&[
+        transient,
+        misconfigured,
+        rejection
+    ]));
 }
 
 #[test]

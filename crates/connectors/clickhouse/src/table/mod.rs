@@ -6,16 +6,22 @@
 //!   once, as it opens, into the one ClickHouse client it inserts through: the address, user,
 //!   password and database, the request timeout of every insert, the TCP keep-alive and pool idle
 //!   intervals, and the HTTP connector every connection of the client is made through, with TLS
-//!   where the client names TLS files. The `JSONEachRow` line of each mapped row, encoded once; the
-//!   exact body each insert carries, measured for the contract's division of a write under the
-//!   emitter's `BATCH` limits; re-executing a refused insert one row at a time; and what
-//!   ClickHouse's answer to an insert means for its rows, keeping none of the answer's text, which
-//!   can quote a row.
+//!   where the client names TLS files. The exact binary body each insert carries, measured for
+//!   the contract's division of a write under the emitter's `BATCH` limits; the insert statement,
+//!   which names every mapped column so that
+//!   ClickHouse refuses a column its table lacks rather than dropping the value; re-executing a
+//!   refused insert one row at a time; describing the table's types before the emitter first
+//!   writes and refreshing them after an answer that invalidates them; and reading what
+//!   ClickHouse's answer means from the exception it names, by the outcomes the entity declares,
+//!   keeping none of the answer's text, which can quote a row. If an insert loses its result after
+//!   its upload starts, it reports that insert's rows to the host. Every diagnostic names the
+//!   connector and the emitter as the vocabulary declares them, and a refused client entry keeps
+//!   its typed cause beneath the start's failure.
 //! - **Depends on.** The connector contract's row emitter, host handle, division of a write into
 //!   requests, deadlines, reading of client entries and shared Rustls client configuration; the
 //!   node's DNS resolver and outward TLS policy and the recorders of prepared payloads, which the
-//!   host handle hands over; vocabulary values; the shared columnar JSON writer, which reads the
-//!   mapped rows' Arrow columns for it; the primitives boundary's cooperative budget and instants;
+//!   host handle hands over; vocabulary values; the binary writer over the mapped Arrow columns;
+//!   the primitives boundary's cooperative budget and instants;
 //!   and `async-trait`, `bytes`, `error-stack`, `thiserror`, `tracing`, the `clickhouse` driver,
 //!   `hyper-util`'s legacy client and HTTP connector with their Tokio executor and timer, and
 //!   `hyper-rustls`.
@@ -28,11 +34,6 @@
 //! - Opening an emitter whose client names TLS files reads them, and the host's trust store, with
 //!   blocking file I/O on the host's asynchronous task. The connector contract gives such work to
 //!   the node's bounded executor.
-//! - Which of ClickHouse's answers refuse a row is this module's own list of exception names, found
-//!   in the answer's text. What an answer means belongs to the outcomes the entity declares in the
-//!   vocabulary, which names ClickHouse's exceptions as its external code space but declares no
-//!   outcome, so a refused login or a missing table is transient here rather than a
-//!   misconfiguration.
 //!
 //! # Connections
 //!
@@ -59,44 +60,53 @@
     nervix::host_services(
         dns,
         metrics,
+        pool,
         tls_policy,
         reason = "the ClickHouse table emitter dials through its node's resolver under the node's \
                   outward TLS policy and records the insert bodies it prepares"
     )
 )]
 
-use std::{ops::Range, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    time::Duration,
+};
 
-use ::clickhouse::{Client as ClickHouseClient, error::Error as ClickHouseError};
-use bytes::Bytes;
+use ::clickhouse::{
+    Client as ClickHouseClient, error::Error as ClickHouseError, insert_formatted::UploadStatus,
+    sql::Identifier,
+};
+use clickhouse_rowbinary::{TypeDesc, parse_type_desc};
 use error_stack::{Report, ResultExt as _};
 use hyper_util::{
     client::legacy::{Client as HyperClient, connect::HttpConnector},
     rt::{TokioExecutor as HyperTokioExecutor, TokioTimer as HyperTokioTimer},
 };
 use meticulous::{OptionExt as _, ResultExt as _};
-use nervix_columnar_json::{
-    BytesEncoding, FieldNulls, Float32Encoding, JsonColumnSpec, JsonColumns, JsonWriteError,
-    NestedNulls,
-};
 use nervix_connector::{
-    ConfiguredDeadline, EmitterFinish, EmitterFinishResult, EmitterHost, EmitterLifecycle,
-    EmitterOpenError, EmitterRecordPosition, EmitterStartResult, EmitterWriteError,
-    MappedEmitterMember, MappedEmitterRows, MeasuredRequest, PerRecordOutcome,
+    ClientConfigError, ClientPlaces, ConfiguredDeadline, EmitterFinish, EmitterFinishResult,
+    EmitterHost, EmitterLifecycle, EmitterOpenError, EmitterRecordPosition, EmitterStartResult,
+    EmitterWriteError, EntityVerification, EntityVerificationError, MappedEmitterRows,
+    MeasuredRequest, MissingExternalEntity, PerRecordOutcome, PooledClientLease,
     RejectedEmitterMember, RowEmitter, RowRequest, RowRequestLimits, RustlsClientConfigProvider,
     client_config_value, optional_client_config_value,
 };
 use nervix_dns::{DnsLookupError, DnsResolver};
 use nervix_models::{
-    ClickHouseTableName, ClientConfigEntry, ClientDeadline, ConnectorKind, EmitterBatchPolicy,
-    ExternalErrorCode, Timestamp,
+    CLICKHOUSE_EXCEPTION_NAMES, CLICKHOUSE_PAYLOAD_TOO_LARGE, CLICKHOUSE_REQUEST_ENTITY_TOO_LARGE,
+    ClickHouseTableName, ClientConfigEntry, ClientDeadline, ConnectorKind, ConnectorOutcome,
+    DeadlineKey, EmitterBatchPolicy, ExternalErrorCode, ExternalResponseCode, FieldPath, Timestamp,
 };
 use nervix_primitives::time::Instant;
 use tracing::{debug, trace};
 
-const CLICKHOUSE: &str = "clickhouse";
-/// What `MAX SIZE` measures on a ClickHouse write, which an oversized row's rejection names.
-const MEASURED_REQUEST: &str = "ClickHouse JSONEachRow body";
+mod binary;
+
+use self::binary::{EncodedRows, InsertBody};
+
+/// The connector this crate implements. Its vocabulary display, `CLICKHOUSE`, is the one name every
+/// diagnostic, failure and rejection of the emitter gives it.
+const CLICKHOUSE: ConnectorKind = ConnectorKind::ClickHouse;
 
 /// What one ClickHouse emitter inserts through, from its typed emitter plan.
 ///
@@ -105,53 +115,155 @@ const MEASURED_REQUEST: &str = "ClickHouse JSONEachRow body";
 pub struct ClickHouseTableEmitterConfig {
     pub config: Vec<ClientConfigEntry>,
     pub table: ClickHouseTableName,
+    /// The mapped names whose types the emitter needs from the table description.
+    pub target_columns: Vec<String>,
     /// The emitter's `BATCH` limits, which bound the rows and the body bytes of every insert.
     pub batch: EmitterBatchPolicy,
 }
 
-/// The ClickHouse emitter, which encodes each mapped row as one `JSONEachRow` line.
+/// The ClickHouse emitter, which sends typed rows and the column names and types.
 pub struct ClickHouseTableEmitter {
     host: EmitterHost,
+    places: Option<PooledClientLease<ClientPlaces>>,
     client: ClickHouseClient,
     request_timeout: Duration,
     table: ClickHouseTableName,
+    /// The database the client names for an unqualified table, which a lookup reports missing when
+    /// ClickHouse says it does not exist.
+    database: Option<String>,
     limits: RowRequestLimits,
+    target_columns: Vec<String>,
+    /// The types of the mapped columns reported by the last successful table description.
+    column_types: Option<BTreeMap<String, TypeDesc>>,
 }
+
+/// A row of the compact ClickHouse table description.
+#[derive(clickhouse::Row, serde::Deserialize)]
+struct DescribedColumn {
+    name: String,
+    #[serde(rename = "type")]
+    type_name: String,
+}
+
+/// Why the lookup of the emitter's table answered nothing it can keep.
+#[derive(Debug, thiserror::Error)]
+enum ClickHouseLookupError {
+    /// ClickHouse answered with an exception the entity declares, by its name; the answer's text
+    /// is not kept.
+    #[error("{CLICKHOUSE} answered {exception}")]
+    Answered { exception: &'static str },
+    /// ClickHouse answered with an exception the entity declares nothing for.
+    #[error("{CLICKHOUSE} answered with an exception the emitter declares no outcome for")]
+    Undeclared,
+    /// The request failed without an answer; the driver's cause is beneath.
+    #[error("the lookup of the {CLICKHOUSE} table failed")]
+    Request,
+    #[error("reading the type of {CLICKHOUSE} column '{column}' failed")]
+    ColumnType { column: String },
+    /// ClickHouse did not answer within the client's `timeout_ms`.
+    #[error("the lookup of the {CLICKHOUSE} table got no answer within timeout_ms ({timeout:?})")]
+    DeadlineElapsed { timeout: Duration },
+}
+
+/// The kind a missing table is reported as, beside the name its emitter declares for it.
+const TABLE: &str = "table";
+
+/// The kind a missing database is reported as, beside the name its client declares for it.
+const DATABASE: &str = "database";
 
 #[derive(Debug, thiserror::Error)]
 enum ClickHouseWriteError {
-    #[error("ClickHouse rejected an insert")]
-    Response { refusal: Option<RecordRefusal> },
-    #[error("ClickHouse insert failed")]
+    #[error("{CLICKHOUSE} rejected an insert")]
+    Response { answer: Option<DeclaredAnswer> },
+    /// The driver failed the insert without an answer it could read; its typed error is the cause.
+    #[error("{CLICKHOUSE} insert failed")]
     Driver(#[source] ClickHouseError),
 }
 
-/// Why ClickHouse refused the rows of an insert for good.
+/// The HTTP client took the insert's body for upload before the connection or result was lost.
+#[derive(Debug, thiserror::Error)]
+#[error("{CLICKHOUSE} did not confirm the insert after its upload started")]
+struct UnconfirmedInsert;
+
+/// One answer the entity declares in [`CLICKHOUSE_EXCEPTION_NAMES`], as ClickHouse's answer to a
+/// request named it, and what it means for the request's rows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum RecordRefusal {
-    /// ClickHouse refused a row with this exception, by the name ClickHouse documents it under,
-    /// which an error route reads as `error.external_code`.
-    Exception(&'static str),
-    /// The HTTP interface refused the request as larger than it accepts. Its answer names no
-    /// ClickHouse exception, so it carries no code.
-    PayloadTooLarge,
+struct DeclaredAnswer {
+    /// The declared text the answer carries: an exception's name in parentheses, or the HTTP
+    /// interface's refusal of a body larger than it accepts.
+    text: &'static str,
+    outcome: ConnectorOutcome,
 }
 
-impl RecordRefusal {
-    /// The name a rejection reports the refusal by.
+impl DeclaredAnswer {
+    /// The declared answer `response` names: of the declared texts it carries, the one it carries
+    /// last. ClickHouse names its exception after its message, and the message can quote the
+    /// refused row, whose values can spell another exception's name.
+    fn of(response: &str) -> Option<Self> {
+        let mut named: Option<(usize, Self)> = None;
+        for declared in CLICKHOUSE_EXCEPTION_NAMES.outcomes {
+            let ExternalResponseCode::Text(text) = declared.answer else {
+                continue;
+            };
+            let Some(position) = response.rfind(text) else {
+                continue;
+            };
+            let later = match named {
+                Some((earlier, _)) => position > earlier,
+                None => true,
+            };
+            if later {
+                named = Some((
+                    position,
+                    Self {
+                        text,
+                        outcome: declared.outcome,
+                    },
+                ));
+            }
+        }
+        named.map(|(_, answer)| answer)
+    }
+
+    /// Whether this is the HTTP interface's refusal of a body larger than it accepts, which names
+    /// no ClickHouse exception.
+    fn is_payload_too_large(self) -> bool {
+        self.text == CLICKHOUSE_PAYLOAD_TOO_LARGE
+            || self.text == CLICKHOUSE_REQUEST_ENTITY_TOO_LARGE
+    }
+
+    /// The exception ClickHouse answered with, by the name it documents it under, and none for the
+    /// HTTP interface's own refusal.
+    fn exception(self) -> Option<&'static str> {
+        let inner = self.text.strip_prefix('(')?;
+        inner.strip_suffix(')')
+    }
+
+    /// The name a rejection or a failure reports the answer by.
     fn name(self) -> &'static str {
-        match self {
-            Self::Exception(name) => name,
-            Self::PayloadTooLarge => "PAYLOAD_TOO_LARGE",
+        match self.exception() {
+            Some(exception) => exception,
+            None => "PAYLOAD_TOO_LARGE",
         }
     }
 
-    /// The exception ClickHouse refused the rows with, as `error.external_code` holds it.
+    /// The exception as `error.external_code` holds it.
     fn external_code(self) -> Option<ExternalErrorCode> {
-        match self {
-            Self::Exception(name) => ExternalErrorCode::new(name),
-            Self::PayloadTooLarge => None,
-        }
+        ExternalErrorCode::new(self.exception()?)
+    }
+
+    /// Whether the answer says the table the emitter writes to is gone: its table, or the database
+    /// that holds it, does not exist.
+    fn names_missing_table(self) -> bool {
+        matches!(self.exception(), Some("UNKNOWN_TABLE" | "UNKNOWN_DATABASE"))
+    }
+
+    fn invalidates_description(self) -> bool {
+        self.names_missing_table()
+            || matches!(
+                self.exception(),
+                Some("NO_SUCH_COLUMN_IN_TABLE" | "INCORRECT_DATA" | "TYPE_MISMATCH")
+            )
     }
 }
 
@@ -160,7 +272,7 @@ impl ClickHouseWriteError {
         // ClickHouse may quote a rejected row in BadResponse. Keep only its safe classification.
         let failure = match error {
             ClickHouseError::BadResponse(response) => Self::Response {
-                refusal: Self::response_refusal(&response),
+                answer: DeclaredAnswer::of(&response),
             },
             error => Self::Driver(error),
         };
@@ -171,30 +283,28 @@ impl ClickHouseWriteError {
         }
     }
 
-    fn response_refusal(response: &str) -> Option<RecordRefusal> {
-        if response.contains("413 Payload Too Large")
-            || response.contains("413 Request Entity Too Large")
-        {
-            return Some(RecordRefusal::PayloadTooLarge);
+    /// The declared answer ClickHouse gave, where it answered with one.
+    fn answer(&self) -> Option<DeclaredAnswer> {
+        match self {
+            Self::Response { answer } => *answer,
+            Self::Driver(_) => None,
         }
-        let exception = [
-            "CANNOT_INSERT_NULL_IN_ORDINARY_COLUMN",
-            "CANNOT_PARSE_DATETIME",
-            "CANNOT_PARSE_DATE",
-            "CANNOT_PARSE_NUMBER",
-            "CANNOT_PARSE_TEXT",
-            "TOO_LARGE_STRING_SIZE",
-            "VIOLATED_CONSTRAINT",
-        ]
-        .into_iter()
-        .find(|name| response.contains(&format!("({name})")))?;
-        Some(RecordRefusal::Exception(exception))
     }
 
-    fn record_refusal(&self) -> Option<RecordRefusal> {
-        match self {
-            Self::Response { refusal } => *refusal,
-            Self::Driver(_) => None,
+    /// What the failure means for the insert's rows, as the entity declares it; transient where
+    /// ClickHouse's answer names nothing it declares, or ClickHouse did not answer.
+    fn outcome(&self) -> ConnectorOutcome {
+        match self.answer() {
+            Some(answer) => answer.outcome,
+            None => ConnectorOutcome::Transient,
+        }
+    }
+
+    fn record_refusal(&self) -> Option<DeclaredAnswer> {
+        let answer = self.answer()?;
+        match answer.outcome {
+            ConnectorOutcome::RecordRejection => Some(answer),
+            ConnectorOutcome::Transient | ConnectorOutcome::Misconfiguration => None,
         }
     }
 
@@ -202,10 +312,19 @@ impl ClickHouseWriteError {
         self.record_refusal().is_some()
     }
 
+    /// Whether the failure says the emitter's table is gone, so the emitter verifies it again
+    /// before it writes more.
+    fn names_missing_table(&self) -> bool {
+        match self.answer() {
+            Some(answer) => answer.names_missing_table(),
+            None => false,
+        }
+    }
+
     fn record_reason(&self) -> String {
         match self.record_refusal() {
-            Some(refusal) => format!("ClickHouse rejected record with {}", refusal.name()),
-            None => "ClickHouse rejected record".to_string(),
+            Some(refusal) => format!("{CLICKHOUSE} rejected record with {}", refusal.name()),
+            None => format!("{CLICKHOUSE} rejected record"),
         }
     }
 
@@ -218,11 +337,13 @@ impl ClickHouseWriteError {
         occurred_at: Timestamp,
     ) -> RejectedEmitterMember<EmitterRecordPosition> {
         let refusal = self.record_refusal();
-        let external_code = match refusal {
-            Some(refusal) => refusal.external_code(),
-            None => None,
-        };
-        if refusal == Some(RecordRefusal::PayloadTooLarge) {
+        let mut external_code = None;
+        let mut payload_too_large = false;
+        if let Some(refusal) = refusal {
+            external_code = refusal.external_code();
+            payload_too_large = refusal.is_payload_too_large();
+        }
+        if payload_too_large {
             return RejectedEmitterMember::over_destination_limit(
                 position,
                 occurred_at,
@@ -241,7 +362,7 @@ impl ClickHouseWriteError {
         DnsLookupError::find_in(error.as_ref())
     }
 
-    /// A request that never reached ClickHouse, described by the error and every cause under it.
+    /// The request's transport failure, described by the error and every cause under it.
     ///
     /// Those causes describe the connection, never a row, and carry no credentials. A response from
     /// ClickHouse is not described this way, because its text can repeat values of the rows.
@@ -263,92 +384,56 @@ impl ClickHouseWriteError {
         Some(description)
     }
 
-    fn into_report(report: Report<Self>) -> Report<EmitterWriteError> {
+    /// The emitter's failure for `report`, a write to `table`, which keeps the exception
+    /// ClickHouse answered with where it declares one, so a write the emitter gives up on names it
+    /// as `error.external_code`.
+    ///
+    /// The host shows a declared setup refusal as `misconfigured:` and retries with a delay that
+    /// grows from `BACKOFF` to `MAX`. Other failures reported here are transient. If the server says
+    /// the table is gone, the report keeps the table's declared name.
+    fn into_report(report: Report<Self>, table: &ClickHouseTableName) -> Report<EmitterWriteError> {
         let error = report.current_context();
-        let publish = EmitterWriteError::Publish {
-            connector: CLICKHOUSE,
+        let failed = match error.outcome() {
+            ConnectorOutcome::Misconfiguration => EmitterWriteError::Misconfigured {
+                connector: CLICKHOUSE.keyword(),
+            },
+            // A row's refusal ends no write: the insert isolates its rows instead.
+            ConnectorOutcome::RecordRejection | ConnectorOutcome::Transient => {
+                EmitterWriteError::Publish {
+                    connector: CLICKHOUSE.keyword(),
+                }
+            }
         };
         if let Some(lookup) = error.lookup_failure() {
-            let reason = format!("ClickHouse insert request failed: {lookup}");
-            return report.change_context(publish).attach_printable(reason);
+            let reason = format!("{CLICKHOUSE} insert request failed: {lookup}");
+            return report.change_context(failed).attach_printable(reason);
         }
-        let reason = if let Some(refusal) = error.record_refusal() {
-            format!("ClickHouse insert request failed with {}", refusal.name())
+        let answer = error.answer();
+        let reason = if let Some(answer) = answer {
+            format!("{CLICKHOUSE} insert request failed with {}", answer.name())
         } else if let Some(transport) = error.transport_failure() {
-            format!("ClickHouse insert request failed: {transport}")
+            format!("{CLICKHOUSE} insert request failed: {transport}")
         } else {
-            "ClickHouse insert request failed".to_string()
+            format!("{CLICKHOUSE} insert request failed")
         };
-        report.change_context(publish).attach_printable(reason)
-    }
-}
-
-/// The `JSONEachRow` lines of one write's rows, each followed by its newline, in the order the
-/// write carries its rows.
-///
-/// Every line is encoded once. An insert's body is the lines of its rows exactly as they sit here,
-/// so the size a candidate is measured at is the size of the body that is sent.
-struct EncodedLines {
-    body: Bytes,
-    /// Where each row's line ends in `body`, its newline included.
-    ends: Vec<usize>,
-}
-
-impl EncodedLines {
-    fn encode(
-        carriers: &[JsonColumns<'_>],
-        members: &[MappedEmitterMember],
-    ) -> error_stack::Result<Self, JsonWriteError> {
-        let mut body = Vec::new();
-        let mut ends = Vec::with_capacity(members.len());
-        for member in members {
-            let columns = carriers
-                .get(member.carrier)
-                .assured("every carrier of the write was mapped before its rows were encoded");
-            columns.write_row(member.row, &mut body)?;
-            body.push(b'\n');
-            ends.push(body.len());
+        let mut code = None;
+        if let Some(answer) = answer {
+            code = answer.external_code();
         }
-        Ok(Self {
-            body: Bytes::from(body),
-            ends,
-        })
-    }
-
-    /// Where the lines of `members` sit in the body.
-    fn span(&self, members: Range<usize>) -> Range<usize> {
-        let start = match members.start.checked_sub(1) {
-            Some(previous) => *self
-                .ends
-                .get(previous)
-                .assured("a request starts at a row the write encoded"),
-            None => 0,
+        let mut failure = if error.names_missing_table() {
+            report
+                .change_context(MissingExternalEntity {
+                    kind: TABLE,
+                    name: table.as_str().to_string(),
+                })
+                .change_context(failed)
+        } else {
+            report.change_context(failed)
         };
-        let last = members
-            .end
-            .checked_sub(1)
-            .assured("a request carries at least one row");
-        let end = *self
-            .ends
-            .get(last)
-            .assured("a request ends at a row the write encoded");
-        start..end
-    }
-
-    /// The exact size of the body an insert of `members` sends.
-    fn measure(&self, members: Range<usize>) -> u64 {
-        let span = self.span(members);
-        let length = span
-            .end
-            .checked_sub(span.start)
-            .assured("a later line ends after an earlier one");
-        u64::try_from(length)
-            .assured("Nervix builds for 64-bit targets only, where u64 holds usize")
-    }
-
-    /// The body an insert of `members` sends, which shares this write's encoded bytes.
-    fn body(&self, members: Range<usize>) -> Bytes {
-        self.body.slice(self.span(members))
+        if let Some(code) = code {
+            failure = failure.attach(code);
+        }
+        failure.attach_printable(reason)
     }
 }
 
@@ -363,22 +448,28 @@ impl ClickHouseTableEmitter {
         let ClickHouseTableEmitterConfig {
             config,
             table,
+            target_columns,
             batch,
         } = config;
         // A node without its resolver cannot open the emitter at all, so that is reported before
         // anything its configuration says.
         let dns = host.dns().change_context(EmitterOpenError::Initialize {
-            connector: CLICKHOUSE,
+            connector: CLICKHOUSE.keyword(),
         })?;
         let tls_policy = host.tls_policy();
         let (client, request_timeout) = Self::client_from_config(&config, dns, &tls_policy)?;
+        let database = optional_client_config_value(&config, "database").map(str::to_string);
         // ClickHouse streams an insert body without a limit of its own, so the emitter's limits
         // are the only ones an insert keeps to.
         Ok(Self {
             client,
             request_timeout,
             table,
+            database,
             limits: RowRequestLimits::from(batch),
+            target_columns,
+            column_types: None,
+            places: host.client_places(),
             host,
         })
     }
@@ -387,34 +478,35 @@ impl ClickHouseTableEmitter {
     /// request timeout of its inserts.
     ///
     /// Without TLS entries the client speaks plain HTTP. The validated plan requires the request
-    /// timeout and pairs an HTTPS address with mounted trust material.
+    /// timeout and pairs an HTTPS address with mounted trust material. An entry the client cannot
+    /// use fails the start as an invalid configuration, with the entry's typed refusal beneath it
+    /// and that refusal's description as the start's.
     pub fn client_from_config(
         config: &[ClientConfigEntry],
         dns: DnsResolver,
         tls_policy: &nervix_connector::OutwardTlsPolicy,
     ) -> EmitterStartResult<(ClickHouseClient, Duration)> {
-        let schema = ConnectorKind::ClickHouse
+        let schema = CLICKHOUSE
             .client()
             .assured("the ClickHouse connector declares a configured client")
             .config;
         let effective = schema.effective_entries(config);
         let config = effective.as_slice();
-        let invalid = || {
-            Report::new(EmitterOpenError::InvalidConfiguration {
+        let addr =
+            client_config_value(config, "addr", CLICKHOUSE).map_err(Self::invalid_configuration)?;
+        let configured_timeout =
+            ConfiguredDeadline::timeout(config).map_err(Self::invalid_configuration)?;
+        let Some(request_timeout) = configured_timeout else {
+            let missing = ClientConfigError::MissingRequired {
                 connector: CLICKHOUSE,
-            })
+                key: DeadlineKey::Timeout.key().to_string(),
+            };
+            return Err(Self::invalid_configuration(Report::new(missing)));
         };
-        let addr = client_config_value(config, "addr", ConnectorKind::ClickHouse)
-            .map_err(|error| invalid().attach_printable(error.to_string()))?;
-        let request_timeout = ConfiguredDeadline::timeout(config)
-            .change_context(EmitterOpenError::InvalidConfiguration {
-                connector: CLICKHOUSE,
-            })?
-            .ok_or_else(|| invalid().attach_printable("missing ClickHouse timeout_ms"))?
-            .bound();
+        let request_timeout = request_timeout.bound();
         let tls_config = RustlsClientConfigProvider::new(config, tls_policy)
             .build()
-            .map_err(|error| invalid().attach_printable(error.to_string()))?;
+            .map_err(Self::invalid_configuration)?;
         let tcp_keepalive = Self::connection_interval(config, "tcp_keepalive_ms")?;
         let pool_idle_timeout = Self::connection_interval(config, "pool_idle_timeout_ms")?;
         let mut connector = HttpConnector::new_with_resolver(dns);
@@ -451,7 +543,7 @@ impl ClickHouseTableEmitter {
         config: &[ClientConfigEntry],
         name: &'static str,
     ) -> EmitterStartResult<Duration> {
-        let schema = ConnectorKind::ClickHouse
+        let schema = CLICKHOUSE
             .client()
             .assured("the ClickHouse connector declares a configured client")
             .config;
@@ -460,55 +552,309 @@ impl ClickHouseTableEmitter {
             .assured("the builder reads a declared ClickHouse connection interval");
         let value = optional_client_config_value(config, name)
             .assured("the effective configuration supplies both defaulted intervals");
-        key.validate(value)
-            .change_context(EmitterOpenError::InvalidConfiguration {
-                connector: CLICKHOUSE,
-            })?;
+        key.validate(value).map_err(Self::invalid_configuration)?;
         Ok(ClientDeadline::parse(value)
             .assured("the declared interval validator checked positive schedulable milliseconds")
             .duration())
     }
 
-    /// How each mapped column is written into a `JSONEachRow` line: a null as `null`, an `F32`
-    /// widened to the `F64` ClickHouse formats, and `BYTES` as the octets a `String` column stores.
-    fn column_specs(target_columns: &[String]) -> Vec<JsonColumnSpec> {
-        target_columns
-            .iter()
-            .map(|name| {
-                JsonColumnSpec::new(name, FieldNulls::Write)
-                    .with_float32_encoding(Float32Encoding::WidenedF64)
-                    .with_bytes_encoding(BytesEncoding::Octets)
+    /// The start's failure for a client entry it cannot use: the emitter's invalid configuration,
+    /// with `cause`, the entry's typed refusal, kept beneath it.
+    ///
+    /// The host shows the first description a failure carries, so the cause's own description is
+    /// attached as the start's. It names the key or the file it refuses and what that entry lacks,
+    /// never a password, a key's material or what a file holds.
+    fn invalid_configuration<C>(cause: Report<C>) -> Report<EmitterOpenError>
+    where
+        C: error_stack::Context,
+    {
+        let description = cause.current_context().to_string();
+        cause
+            .change_context(EmitterOpenError::InvalidConfiguration {
+                connector: CLICKHOUSE.keyword(),
             })
-            .collect()
+            .attach_printable(description)
     }
 
-    /// One insert whose `JSONEachRow` body is `body`, newline-terminated lines of the rows it
-    /// carries.
-    async fn insert(
+    /// The field a refusal of the value mapped to `column` names: the column beneath the lowercase
+    /// connector namespace the host's mapped-value diagnostics name the emitter's columns under.
+    fn mapped_field(column: &str) -> FieldPath {
+        let connector = CLICKHOUSE.keyword();
+        let mut path = format!("{connector}.{column}");
+        path.get_mut(..connector.len())
+            .assured("the path starts with the connector keyword as written above")
+            .make_ascii_lowercase();
+        FieldPath::new(path)
+    }
+
+    /// Record the failure and the rows whose insert began uploading without a final answer. An
+    /// answer that says the table is gone makes the emitter verify it before it writes more.
+    fn fail_insert(
+        &mut self,
+        error: Report<ClickHouseWriteError>,
+        outcome: &mut PerRecordOutcome<EmitterRecordPosition>,
+        positions: impl IntoIterator<Item = EmitterRecordPosition>,
+    ) {
+        if let Some(answer) = error.current_context().answer()
+            && answer.invalidates_description()
+        {
+            self.column_types = None;
+        }
+        let unconfirmed = error.contains::<UnconfirmedInsert>();
+        let error = ClickHouseWriteError::into_report(error, &self.table);
+        if unconfirmed {
+            outcome.fail_in_flight(error, positions);
+        } else {
+            outcome.fail(error);
+        }
+    }
+
+    /// Holds one place under the client's `MAX REQUESTS` while `request` runs, for each actual
+    /// request: an insert, an insert that isolates one refused row, and the table's lookup.
+    async fn in_client_place<T>(&self, request: impl Future<Output = T>) -> T {
+        let _place = match &self.places {
+            Some(lease) => Some(lease.checkout(lease.client().acquire()).await),
+            None => None,
+        };
+        request.await
+    }
+
+    /// Names the mapped columns in the same order as the binary body. The driver quotes each
+    /// identifier separately, and ClickHouse can report any unknown column by name.
+    fn insert_statement(
         client: &ClickHouseClient,
         table: &ClickHouseTableName,
-        body: Bytes,
-        request_timeout: Duration,
-    ) -> error_stack::Result<(), ClickHouseWriteError> {
-        let sql = format!(
-            "INSERT INTO {} FORMAT JSONEachRow",
-            Self::quoted_table(table)
-        );
-        let mut insert = client
-            .insert_formatted_with(sql)
-            .with_timeouts(Some(request_timeout), Some(request_timeout));
-        insert
-            .send(body)
-            .await
-            .map_err(ClickHouseWriteError::report)?;
-        insert.end().await.map_err(ClickHouseWriteError::report)
+        columns: &[String],
+    ) -> String {
+        let parts = Self::table_parts(table);
+        let mut template = String::from("INSERT INTO ");
+        template.push_str(Self::table_placeholders(&parts));
+        template.push_str(" (");
+        for index in 0..columns.len() {
+            if index > 0 {
+                template.push_str(", ");
+            }
+            template.push('?');
+        }
+        template.push_str(") FORMAT RowBinaryWithNamesAndTypes");
+        let mut statement = client.query(&template);
+        for part in parts {
+            statement = statement.bind(Identifier(part));
+        }
+        for column in columns {
+            statement = statement.bind(Identifier(column));
+        }
+        statement.sql_display().to_string()
     }
 
-    fn quoted_table(table: &ClickHouseTableName) -> String {
+    /// The parts of `table` its locator writes: the table, or its database and the table.
+    fn table_parts(table: &ClickHouseTableName) -> Vec<&str> {
         match table.as_str().split_once('.') {
-            Some((database, table)) => format!("`{database}`.`{table}`"),
-            None => format!("`{table}`"),
+            Some((database, table)) => vec![database, table],
+            None => vec![table.as_str()],
         }
+    }
+
+    /// One placeholder for each part of a table, as a statement names it.
+    fn table_placeholders(parts: &[&str]) -> &'static str {
+        match parts.len() {
+            1 => "?",
+            _ => "?.?",
+        }
+    }
+
+    /// One insert with a type-checked header and its rows in a single bounded upload.
+    async fn insert(
+        client: &ClickHouseClient,
+        statement: &str,
+        body: InsertBody,
+        request_timeout: Duration,
+    ) -> error_stack::Result<(), ClickHouseWriteError> {
+        let (mut insert, upload) = client
+            .insert_formatted_with(statement)
+            .with_setting("input_format_with_names_use_header", "1")
+            .with_setting("input_format_with_types_use_header", "1")
+            .with_timeouts(Some(request_timeout), Some(request_timeout))
+            .with_upload_tracking();
+        let send = async {
+            insert.send(body.first).await?;
+            if !body.rest.is_empty() {
+                insert.send(body.rest).await?;
+            }
+            Ok(())
+        };
+        let result = match nervix_primitives::time::timeout(request_timeout, send).await {
+            Ok(Ok(())) => insert.end().await,
+            Ok(Err(error)) => Err(error),
+            Err(_elapsed) => Err(ClickHouseError::TimedOut),
+        };
+        let Err(error) = result else {
+            return Ok(());
+        };
+        let possibly_written = upload.finish() == UploadStatus::Started;
+        let missing_answer = matches!(
+            error,
+            ClickHouseError::Network(_) | ClickHouseError::TimedOut
+        );
+        let report = ClickHouseWriteError::report(error);
+        if possibly_written && missing_answer {
+            return Err(report.attach(UnconfirmedInsert));
+        }
+        Err(report)
+    }
+
+    /// Reads the types that the mapped columns use. The verification takes the same place and
+    /// deadline as the former existence check, and remembers only the names listed in VALUES.
+    async fn look_up_table(
+        &self,
+    ) -> error_stack::Result<BTreeMap<String, TypeDesc>, EntityVerificationError> {
+        let parts = Self::table_parts(&self.table);
+        let template = format!(
+            "DESCRIBE TABLE {} SETTINGS describe_compact_output = 1, describe_include_subcolumns \
+             = 0",
+            Self::table_placeholders(&parts)
+        );
+        let mut lookup = self.client.query(&template);
+        for part in parts {
+            lookup = lookup.bind(Identifier(part));
+        }
+        let mapped: BTreeSet<_> = self.target_columns.iter().map(String::as_str).collect();
+        let read = async {
+            let mut columns = BTreeMap::new();
+            let mut cursor = lookup
+                .fetch::<DescribedColumn>()
+                .map_err(|error| self.undecided_lookup(error))?;
+            loop {
+                nervix_primitives::task::consume_budget().await;
+                let description = cursor
+                    .next()
+                    .await
+                    .map_err(|error| self.undecided_lookup(error))?;
+                let Some(column) = description else {
+                    break;
+                };
+                if mapped.contains(column.name.as_str()) {
+                    let ty = parse_type_desc(&column.type_name)
+                        .change_context_lazy(|| ClickHouseLookupError::ColumnType {
+                            column: column.name.clone(),
+                        })
+                        .change_context_lazy(|| EntityVerificationError::Incompatible {
+                            kind: TABLE,
+                            name: self.table.as_str().to_string(),
+                        })?;
+                    columns.insert(column.name, ty);
+                }
+            }
+            Ok(columns)
+        };
+        // The wait for a place under MAX REQUESTS precedes the lookup's timeout_ms.
+        match self
+            .in_client_place(nervix_primitives::time::timeout(self.request_timeout, read))
+            .await
+        {
+            Ok(result) => result,
+            Err(_elapsed) => Err(Report::new(ClickHouseLookupError::DeadlineElapsed {
+                timeout: self.request_timeout,
+            })
+            .change_context(EntityVerificationError::Unavailable {
+                kind: TABLE,
+                name: self.table.as_str().to_string(),
+            })),
+        }
+    }
+
+    /// What a lookup that failed with `error` means for the table's verification, read from the
+    /// exception ClickHouse answered with by the outcomes the entity declares: a refused access
+    /// where the answer is a misconfiguration, the client's database where ClickHouse says it does
+    /// not exist, and an undecided lookup otherwise. No report keeps ClickHouse's text.
+    fn undecided_lookup(&self, error: ClickHouseError) -> Report<EntityVerificationError> {
+        let name = self.table.as_str().to_string();
+        let failure = match error {
+            ClickHouseError::BadResponse(response) => match DeclaredAnswer::of(&response) {
+                Some(answer) => {
+                    let report = Report::new(ClickHouseLookupError::Answered {
+                        exception: answer.name(),
+                    });
+                    match answer.outcome {
+                        ConnectorOutcome::Misconfiguration => {
+                            if answer.exception() == Some("UNKNOWN_TABLE") {
+                                return report.change_context(EntityVerificationError::Missing(
+                                    MissingExternalEntity { kind: TABLE, name },
+                                ));
+                            }
+                            if answer.exception() == Some("UNKNOWN_DATABASE")
+                                && let Some(database) = &self.database
+                            {
+                                return report.change_context(EntityVerificationError::Missing(
+                                    MissingExternalEntity {
+                                        kind: DATABASE,
+                                        name: database.clone(),
+                                    },
+                                ));
+                            }
+                            return report.change_context(EntityVerificationError::Refused {
+                                kind: TABLE,
+                                name,
+                            });
+                        }
+                        ConnectorOutcome::RecordRejection | ConnectorOutcome::Transient => report,
+                    }
+                }
+                None => Report::new(ClickHouseLookupError::Undeclared),
+            },
+            error => Report::new(error).change_context(ClickHouseLookupError::Request),
+        };
+        failure.change_context(EntityVerificationError::Unavailable { kind: TABLE, name })
+    }
+
+    fn write_lookup_failure(error: Report<EntityVerificationError>) -> Report<EmitterWriteError> {
+        let context = if error.current_context().outcome() == ConnectorOutcome::Misconfiguration {
+            EmitterWriteError::Misconfigured {
+                connector: CLICKHOUSE.keyword(),
+            }
+        } else {
+            EmitterWriteError::Publish {
+                connector: CLICKHOUSE.keyword(),
+            }
+        };
+        error.change_context(context)
+    }
+
+    async fn encode_write(
+        &mut self,
+        rows: &MappedEmitterRows<'_>,
+    ) -> error_stack::Result<EncodedRows, EmitterWriteError> {
+        let from_cache = self.column_types.is_some();
+        if !from_cache {
+            self.column_types = Some(
+                self.look_up_table()
+                    .await
+                    .map_err(Self::write_lookup_failure)?,
+            );
+        }
+        let columns = self
+            .column_types
+            .as_ref()
+            .assured("the description was read above");
+        let context = EmitterWriteError::Publish {
+            connector: CLICKHOUSE.keyword(),
+        };
+        let encoded = EncodedRows::encode(rows, columns).change_context(context)?;
+        if from_cache && !encoded.rejected.is_empty() {
+            // An operator may have altered a column since verification. Check before settling
+            // an irreversible local refusal against its previous type.
+            let refreshed = self
+                .look_up_table()
+                .await
+                .map_err(Self::write_lookup_failure)?;
+            if &refreshed != columns {
+                drop(encoded);
+                let encoded = EncodedRows::encode(rows, &refreshed);
+                self.column_types = Some(refreshed);
+                return encoded.change_context(context);
+            }
+        }
+        Ok(encoded)
     }
 }
 
@@ -516,6 +862,20 @@ impl ClickHouseTableEmitter {
 impl EmitterLifecycle for ClickHouseTableEmitter {
     fn kind(&self) -> nervix_models::EmitterEntityKind {
         Self::KIND
+    }
+
+    fn needs_resume(&mut self) -> bool {
+        self.column_types.is_none()
+    }
+
+    fn verify_entity(&mut self) -> Option<EntityVerification<'_>> {
+        if self.column_types.is_some() {
+            return None;
+        }
+        Some(Box::pin(async move {
+            self.column_types = Some(self.look_up_table().await?);
+            Ok(())
+        }))
     }
 
     /// Each insert is answered before the publish returns, so the client holds nothing.
@@ -532,34 +892,27 @@ impl RowEmitter for ClickHouseTableEmitter {
         &mut self,
         rows: MappedEmitterRows<'_>,
     ) -> PerRecordOutcome<EmitterRecordPosition> {
-        let members = rows.members();
-        let mut outcome = PerRecordOutcome::with_capacity(members.len());
-        let specs = Self::column_specs(rows.target_columns);
-        let mut carriers = Vec::with_capacity(rows.carriers.len());
-        for carrier in &rows.carriers {
-            match JsonColumns::new(carrier.batch, &specs, NestedNulls::Write) {
-                Ok(columns) => carriers.push(columns),
-                Err(error) => {
-                    outcome.fail(error.change_context(EmitterWriteError::Publish {
-                        connector: CLICKHOUSE,
-                    }));
-                    return outcome;
-                }
-            }
+        let count = rows.member_count();
+        let mut outcome = PerRecordOutcome::with_capacity(count);
+        if count == 0 {
+            return outcome;
         }
-        let lines = match EncodedLines::encode(&carriers, &members) {
-            Ok(lines) => lines,
+        let mut encoded = match self.encode_write(&rows).await {
+            Ok(encoded) => encoded,
             Err(error) => {
-                outcome.fail(error.change_context(EmitterWriteError::Publish {
-                    connector: CLICKHOUSE,
-                }));
+                outcome.fail(error);
                 return outcome;
             }
         };
+        for rejection in encoded.rejected.drain(..) {
+            outcome.reject(rejection);
+        }
+        let members = &encoded.members;
+        let statement = Self::insert_statement(&self.client, &self.table, rows.target_columns);
         let requests = self
             .limits
             .divide(members.len(), |candidate| MeasuredRequest {
-                size: lines.measure(candidate),
+                size: encoded.measure(candidate),
                 request: (),
             });
         if requests.subdivisions > 0 {
@@ -592,18 +945,20 @@ impl RowEmitter for ClickHouseTableEmitter {
                     outcome.reject(oversize.rejected(
                         rows.position(member),
                         rows.occurred_at(member),
-                        MEASURED_REQUEST,
+                        // MAX SIZE measures the insert body in the format it is written in.
+                        format_args!("{} {} body", Self::KIND, binary::FORMAT),
                     ));
                     continue;
                 }
             };
-            let inserted = Self::insert(
-                &self.client,
-                &self.table,
-                lines.body(written.clone()),
-                self.request_timeout,
-            )
-            .await;
+            let inserted = self
+                .in_client_place(Self::insert(
+                    &self.client,
+                    &statement,
+                    encoded.body(written.clone()),
+                    self.request_timeout,
+                ))
+                .await;
             match inserted {
                 Ok(()) => {
                     for index in written {
@@ -620,13 +975,14 @@ impl RowEmitter for ClickHouseTableEmitter {
                         let alone = index
                             .checked_add(1)
                             .assured("a row of the write is followed by at most its end");
-                        let inserted = Self::insert(
-                            &self.client,
-                            &self.table,
-                            lines.body(index..alone),
-                            self.request_timeout,
-                        )
-                        .await;
+                        let inserted = self
+                            .in_client_place(Self::insert(
+                                &self.client,
+                                &statement,
+                                encoded.body(index..alone),
+                                self.request_timeout,
+                            ))
+                            .await;
                         match inserted {
                             Ok(()) => outcome.deliver(rows.position(member)),
                             Err(error) if error.current_context().is_record_error() => {
@@ -636,7 +992,11 @@ impl RowEmitter for ClickHouseTableEmitter {
                                 ));
                             }
                             Err(error) => {
-                                outcome.fail(ClickHouseWriteError::into_report(error));
+                                self.fail_insert(
+                                    error,
+                                    &mut outcome,
+                                    std::iter::once(rows.position(member)),
+                                );
                                 return outcome;
                             }
                         }
@@ -651,7 +1011,8 @@ impl RowEmitter for ClickHouseTableEmitter {
                     );
                 }
                 Err(error) => {
-                    outcome.fail(ClickHouseWriteError::into_report(error));
+                    let positions = written.map(|index| rows.position(members[index]));
+                    self.fail_insert(error, &mut outcome, positions);
                     return outcome;
                 }
             }
@@ -693,16 +1054,9 @@ mod publish_tests;
     nervix::layer(harness, reason = "test module remains outside product execution")
 )]
 mod tests {
-    use arrow_array::{
-        Array as _, ArrayRef, BinaryArray, BooleanArray, FixedSizeListArray, Float32Array,
-        Float64Array, Int64Array, ListArray, RecordBatch, StringArray, TimestampNanosecondArray,
-        UInt64Array,
-    };
-    use arrow_schema::{DataType, Field, Schema, TimeUnit};
-    use nervix_primitives::sync::StdArc;
 
     use super::*;
-    use crate::table::connection_tests::Fixture;
+    use crate::table::connection_tests::{Fixture, test_insert_body};
 
     fn client_config(addr: impl Into<String>, timeout_ms: &str) -> Vec<ClientConfigEntry> {
         vec![
@@ -731,6 +1085,7 @@ mod tests {
             ClickHouseTableEmitterConfig {
                 config: client_config("http://127.0.0.1:8123", "5000"),
                 table: ClickHouseTableName::parse("events").expect("valid table name"),
+                target_columns: vec!["id".to_string()],
                 batch: batch_limits(),
             },
             nervix_connector_fake::FakeEmitterHost::default().host(),
@@ -745,7 +1100,7 @@ mod tests {
         assert_eq!(
             *error.current_context(),
             EmitterOpenError::Initialize {
-                connector: CLICKHOUSE
+                connector: ConnectorKind::ClickHouse.keyword(),
             }
         );
         assert_eq!(
@@ -763,6 +1118,7 @@ mod tests {
             ClickHouseTableEmitterConfig {
                 config: client_config("http://127.0.0.1:8123", "275"),
                 table: ClickHouseTableName::parse("events").expect("valid table name"),
+                target_columns: vec!["id".to_string()],
                 batch: batch_limits(),
             },
             nervix_connector_fake::FakeEmitterHost::default()
@@ -816,7 +1172,7 @@ mod tests {
         );
         assert_eq!(
             rejection.error.message,
-            "ClickHouse rejected record with PAYLOAD_TOO_LARGE"
+            "CLICKHOUSE rejected record with PAYLOAD_TOO_LARGE"
         );
         assert_eq!(
             rejection.error.class,
@@ -838,185 +1194,6 @@ mod tests {
             assert!(
                 !report.current_context().is_record_error(),
                 "{name} requires infrastructure retry"
-            );
-        }
-    }
-
-    #[test]
-    fn encodes_each_mapped_column_from_the_row_it_holds() {
-        let schema = StdArc::new(Schema::new(vec![
-            Field::new("id", DataType::Int64, true),
-            Field::new("name", DataType::Utf8, true),
-            Field::new("at", DataType::Timestamp(TimeUnit::Nanosecond, None), true),
-            Field::new("ratio", DataType::Float32, true),
-            Field::new(
-                "tags",
-                DataType::List(StdArc::new(Field::new("item", DataType::Int32, true))),
-                true,
-            ),
-        ]));
-        let tags = ListArray::from_iter_primitive::<arrow_array::types::Int32Type, _, _>(vec![
-            Some(vec![Some(1), Some(2)]),
-            Some(vec![]),
-        ]);
-        let batch = RecordBatch::try_new(
-            schema,
-            vec![
-                StdArc::new(Int64Array::from(vec![Some(7), None])),
-                StdArc::new(StringArray::from(vec![Some("first"), Some("second")])),
-                StdArc::new(TimestampNanosecondArray::from(vec![
-                    Some(1_700_000_000_123_456_789),
-                    None,
-                ])),
-                StdArc::new(Float32Array::from(vec![Some(1.2), None])),
-                StdArc::new(tags),
-            ],
-        )
-        .expect("the mapped batch should build");
-        let columns = [
-            "id".to_string(),
-            "name".to_string(),
-            "at".to_string(),
-            "ratio".to_string(),
-            "tags".to_string(),
-        ];
-
-        let specs = ClickHouseTableEmitter::column_specs(&columns);
-        let mapped = JsonColumns::new(&batch, &specs, NestedNulls::Write)
-            .assured("the test columns have supported Arrow types");
-
-        let mut first = Vec::new();
-        mapped
-            .write_row(0, &mut first)
-            .assured("the first test row is valid JSON");
-        let mut second = Vec::new();
-        mapped
-            .write_row(1, &mut second)
-            .assured("the second test row is valid JSON");
-
-        assert_eq!(
-            first,
-            br#"{"id":7,"name":"first","at":"2023-11-14T22:13:20.123456789+00:00","ratio":1.2000000476837158,"tags":[1,2]}"#
-        );
-        assert_eq!(
-            second,
-            br#"{"id":null,"name":"second","at":null,"ratio":null,"tags":[]}"#
-        );
-    }
-
-    #[test]
-    fn writes_bytes_as_their_own_octets_and_fixed_size_arrays_as_json_arrays() {
-        let pairs = FixedSizeListArray::try_new(
-            StdArc::new(Field::new("item", DataType::Int64, false)),
-            2,
-            StdArc::new(Int64Array::from(vec![1, 10, 2, 20])),
-            None,
-        )
-        .expect("two rows of two elements build");
-        let raw = BinaryArray::from(vec![Some(b"\xff\x00\"\\\n~".as_slice()), None]);
-        let schema = StdArc::new(Schema::new(vec![
-            Field::new("pair", pairs.data_type().clone(), true),
-            Field::new("raw", DataType::Binary, true),
-        ]));
-        let batch = RecordBatch::try_new(schema, vec![StdArc::new(pairs), StdArc::new(raw)])
-            .expect("the mapped batch should build");
-        let specs = ClickHouseTableEmitter::column_specs(&["pair".to_string(), "raw".to_string()]);
-        let mapped = JsonColumns::new(&batch, &specs, NestedNulls::Write)
-            .expect("fixed-size arrays and bytes are supported");
-
-        let mut first = Vec::new();
-        mapped
-            .write_row(0, &mut first)
-            .expect("the first test row should encode");
-        let mut second = Vec::new();
-        mapped
-            .write_row(1, &mut second)
-            .expect("the second test row should encode");
-
-        assert_eq!(
-            first,
-            b"{\"pair\":[1,10],\"raw\":\"\xff\\u0000\\\"\\\\\\u000a~\"}".to_vec()
-        );
-        assert_eq!(second, br#"{"pair":[2,20],"raw":null}"#.to_vec());
-    }
-
-    #[test]
-    fn encodes_full_width_numbers_nonfinite_floats_and_nested_octets() {
-        let mut nested =
-            arrow_array::builder::ListBuilder::new(arrow_array::builder::BinaryBuilder::new());
-        nested.values().append_value(b"\x80");
-        nested.values().append_null();
-        nested.append(true);
-        let data: Vec<(&str, ArrayRef)> = vec![
-            ("flag", StdArc::new(BooleanArray::from(vec![true]))),
-            ("largest", StdArc::new(UInt64Array::from(vec![u64::MAX]))),
-            (
-                "small_float",
-                StdArc::new(Float32Array::from(vec![f32::NAN])),
-            ),
-            (
-                "large_float",
-                StdArc::new(Float64Array::from(vec![f64::INFINITY])),
-            ),
-            ("text", StdArc::new(StringArray::from(vec!["a\"\\\n"]))),
-            ("at", StdArc::new(TimestampNanosecondArray::from(vec![0]))),
-            ("octets", StdArc::new(nested.finish())),
-        ];
-        let names = data
-            .iter()
-            .map(|(name, _)| (*name).to_string())
-            .collect::<Vec<_>>();
-        let fields = data
-            .iter()
-            .map(|(name, array)| Field::new(*name, array.data_type().clone(), true))
-            .collect::<Vec<_>>();
-        let batch = RecordBatch::try_new(
-            StdArc::new(Schema::new(fields)),
-            data.into_iter().map(|(_, array)| array).collect(),
-        )
-        .expect("the mapped batch should build");
-        let specs = ClickHouseTableEmitter::column_specs(&names);
-        let columns = JsonColumns::new(&batch, &specs, NestedNulls::Write)
-            .expect("each declared ClickHouse type has a JSONEachRow encoding");
-        let mut line = Vec::new();
-        columns.write_row(0, &mut line).expect("the row encodes");
-        assert_eq!(
-            line,
-            b"{\"flag\":true,\"largest\":18446744073709551615,\"small_float\":null,\"large_float\":null,\"text\":\"a\\\"\\\\\\n\",\"at\":\"1970-01-01T00:00:00+00:00\",\"octets\":[\"\x80\",null]}".to_vec()
-        );
-    }
-
-    #[test]
-    fn an_insert_body_is_exactly_the_lines_of_its_rows_and_measures_its_length() {
-        let schema = StdArc::new(Schema::new(vec![Field::new("id", DataType::Int64, true)]));
-        let batch = RecordBatch::try_new(
-            schema,
-            vec![StdArc::new(Int64Array::from(vec![Some(1), Some(22), None]))],
-        )
-        .expect("the mapped batch should build");
-        let specs = ClickHouseTableEmitter::column_specs(&["id".to_string()]);
-        let mapped = [JsonColumns::new(&batch, &specs, NestedNulls::Write)
-            .expect("the test column has a supported Arrow type")];
-        let members = [
-            MappedEmitterMember { carrier: 0, row: 2 },
-            MappedEmitterMember { carrier: 0, row: 0 },
-            MappedEmitterMember { carrier: 0, row: 1 },
-        ];
-
-        let lines = EncodedLines::encode(&mapped, &members).expect("the test rows should encode");
-
-        assert_eq!(
-            lines.body(0..3).as_ref(),
-            b"{\"id\":null}\n{\"id\":1}\n{\"id\":22}\n".as_slice()
-        );
-        assert_eq!(
-            lines.body(1..3).as_ref(),
-            b"{\"id\":1}\n{\"id\":22}\n".as_slice()
-        );
-        for range in [0..1, 0..3, 1..2, 1..3, 2..3] {
-            assert_eq!(
-                lines.measure(range.clone()),
-                u64::try_from(lines.body(range).len()).expect("a test body fits u64")
             );
         }
     }
@@ -1082,8 +1259,12 @@ mod tests {
             Duration::from_millis(250),
             ClickHouseTableEmitter::insert(
                 &client,
-                &ClickHouseTableName::parse("events").expect("valid table name"),
-                Bytes::from_static(b"{\"id\":1}\n"),
+                &ClickHouseTableEmitter::insert_statement(
+                    &client,
+                    &ClickHouseTableName::parse("events").expect("valid table name"),
+                    &["id".to_string()],
+                ),
+                test_insert_body(),
                 request_timeout,
             ),
         )
@@ -1100,47 +1281,352 @@ mod tests {
         );
         assert_eq!(
             format!("{result:#}"),
-            format!("ClickHouse insert failed: {}", ClickHouseError::TimedOut)
+            format!("CLICKHOUSE insert failed: {}", ClickHouseError::TimedOut)
         );
     }
 
     #[nervix_primitives::test]
-    async fn clickhouse_client_config_validates_tls_ca_file() {
+    async fn an_insert_names_every_mapped_column_and_quotes_each_identifier() {
         let fixture = Fixture::start().await;
-        let error = match ClickHouseTableEmitter::client_from_config(
-            &[
-                ClientConfigEntry {
-                    key: "addr".to_string(),
-                    value: "https://127.0.0.1:8124".to_string(),
-                },
-                ClientConfigEntry {
-                    key: "timeout_ms".to_string(),
-                    value: "5000".to_string(),
-                },
-                ClientConfigEntry {
-                    key: "tls_ca_file".to_string(),
-                    value: "/tmp/nervix-missing-clickhouse-ca.pem".to_string(),
-                },
-            ],
+        let (client, _) = ClickHouseTableEmitter::client_from_config(
+            &client_config("http://127.0.0.1:8123", "275"),
             fixture.dns(),
             &Default::default(),
-        ) {
-            Ok(_) => panic!("missing ClickHouse TLS CA should fail"),
-            Err(error) => error,
-        };
-        let error = format!("{error:?}");
+        )
+        .expect("ClickHouse client config should be valid");
+        for (name, columns, statement) in [
+            (
+                "Orders",
+                vec!["id".to_string()],
+                "INSERT INTO `Orders` (`id`) FORMAT RowBinaryWithNamesAndTypes",
+            ),
+            (
+                "Sales.Order-Items",
+                vec!["id".to_string(), "back`tick\\".to_string(), "?".to_string()],
+                "INSERT INTO `Sales`.`Order-Items` (`id`, `back\\`tick\\\\`, `?`) FORMAT \
+                 RowBinaryWithNamesAndTypes",
+            ),
+        ] {
+            let table = ClickHouseTableName::parse(name).expect("valid ClickHouse table name");
+            assert_eq!(
+                ClickHouseTableEmitter::insert_statement(&client, &table, &columns),
+                statement
+            );
+        }
+    }
 
-        assert!(error.contains("TLS CA certificate"));
+    async fn opened(fixture: &Fixture, config: Vec<ClientConfigEntry>) -> ClickHouseTableEmitter {
+        <ClickHouseTableEmitter as nervix_connector::EmitterConnector>::open(
+            ClickHouseTableEmitterConfig {
+                config,
+                table: ClickHouseTableName::parse("events").expect("valid table name"),
+                target_columns: vec!["id".to_string()],
+                batch: batch_limits(),
+            },
+            nervix_connector_fake::FakeEmitterHost::default()
+                .with_dns(fixture.dns())
+                .host(),
+        )
+        .await
+        .expect("opening prepares the client without reaching the server")
+    }
+
+    #[nervix_primitives::test]
+    async fn a_failed_lookup_is_read_by_the_exception_clickhouse_answered_with() {
+        let fixture = Fixture::start().await;
+        let mut config = client_config("http://127.0.0.1:8123", "5000");
+        config.push(ClientConfigEntry {
+            key: "database".to_string(),
+            value: "analytics".to_string(),
+        });
+        let emitter = opened(&fixture, config).await;
+        let answered = |exception: &str| {
+            ClickHouseError::BadResponse(format!(
+                "Code: 1. DB::Exception: user: refused, secret. ({exception}) (version 25.3)"
+            ))
+        };
+
+        let refused = emitter.undecided_lookup(answered("REQUIRED_PASSWORD"));
+        assert_eq!(
+            refused.current_context().outcome(),
+            ConnectorOutcome::Misconfiguration
+        );
+        assert_eq!(
+            EntityVerificationError::description(&refused).as_deref(),
+            Some("access to table 'events' was refused: CLICKHOUSE answered REQUIRED_PASSWORD")
+        );
+        assert!(!format!("{refused:?}").contains("secret"));
+
+        let database = emitter.undecided_lookup(answered("UNKNOWN_DATABASE"));
+        assert_eq!(
+            EntityVerificationError::description(&database).as_deref(),
+            Some("database 'analytics' does not exist")
+        );
+
+        for undecided in [
+            answered("MEMORY_LIMIT_EXCEEDED"),
+            answered("CANNOT_PARSE_TEXT"),
+            ClickHouseError::TimedOut,
+        ] {
+            let report = emitter.undecided_lookup(undecided);
+            assert_eq!(
+                report.current_context().outcome(),
+                ConnectorOutcome::Transient,
+                "{report:?}"
+            );
+        }
+    }
+
+    #[nervix_primitives::test]
+    async fn a_lookup_that_gets_no_answer_within_timeout_ms_leaves_the_table_undecided() {
+        let fixture = Fixture::start().await;
+        let listener = nervix_primitives::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("test listener should bind");
+        let addr = format!(
+            "http://{}",
+            listener
+                .local_addr()
+                .expect("test listener should have an address")
+        );
+        let mut emitter = opened(&fixture, client_config(addr, "30")).await;
+        assert!(
+            emitter.needs_resume(),
+            "an opened emitter verifies its table first"
+        );
+
+        let verification = emitter
+            .verify_entity()
+            .expect("an unverified emitter looks its table up");
+        let failure = nervix_primitives::time::timeout(Duration::from_millis(250), verification)
+            .await
+            .expect("timeout_ms bounds the lookup")
+            .expect_err("the silent server answers nothing");
+
+        assert_eq!(
+            failure.current_context().outcome(),
+            ConnectorOutcome::Transient
+        );
+        assert!(failure.contains::<ClickHouseLookupError>());
+        assert!(
+            emitter.needs_resume(),
+            "an undecided table is verified again"
+        );
     }
 
     #[test]
-    fn quotes_each_case_preserving_table_part_for_insert_sql() {
-        for (name, quoted) in [
-            ("Orders", "`Orders`"),
-            ("Sales.Order-Items", "`Sales`.`Order-Items`"),
+    fn a_missing_table_answered_to_an_insert_makes_the_emitter_verify_it_again() {
+        let error = failed_insert(
+            "Code: 60. DB::Exception: Table default.events does not exist. (UNKNOWN_TABLE)",
+        );
+        assert!(error.current_context().names_missing_table());
+        let parse = failed_insert("Code: 6. DB::Exception: bad. (CANNOT_PARSE_TEXT)");
+        assert!(!parse.current_context().names_missing_table());
+    }
+
+    /// Every answer the exception table declares, written the way ClickHouse writes it, after a
+    /// message that may quote any other declared answer, reaches exactly that answer's outcome and
+    /// code through the emitter's handling of a failed insert; any other exception name is
+    /// transient and keeps no code.
+    #[test]
+    fn bolero_every_declared_answer_reaches_its_outcome_through_a_failed_insert() {
+        let declared = CLICKHOUSE_EXCEPTION_NAMES.outcomes;
+        let table = ClickHouseTableName::parse("events").expect("valid table name");
+        bolero::check!()
+            .with_iterations(256)
+            .with_max_len(256)
+            .with_type::<(u8, u16, Vec<u8>, Vec<u8>, bool)>()
+            .for_each(|(choice, code, quoted, undeclared, declare)| {
+                // The message quotes row bytes, among them other declared answers.
+                let mut message = String::new();
+                for byte in quoted {
+                    match byte % 4 {
+                        0 => {
+                            let other = &declared[usize::from(*byte) % declared.len()];
+                            let ExternalResponseCode::Text(text) = other.answer else {
+                                panic!("every ClickHouse answer is declared as text");
+                            };
+                            message.push_str(text);
+                        }
+                        _ => message.push(char::from(b'a' + byte % 26)),
+                    }
+                }
+                let (response, expected): (
+                    String,
+                    Option<&nervix_models::ExternalOutcomeDeclaration>,
+                ) = if *declare {
+                    let rule = &declared[usize::from(*choice) % declared.len()];
+                    let ExternalResponseCode::Text(text) = rule.answer else {
+                        panic!("every ClickHouse answer is declared as text");
+                    };
+                    let response = match text.strip_prefix('(') {
+                        Some(_) => format!(
+                            "Code: {code}. DB::Exception: {message}. {text} (version 25.3.14.14 \
+                             (official build))"
+                        ),
+                        // The HTTP interface's own refusal, as a proxy's page carries it.
+                        None => format!("<html>{message}<title>{text}</title></html>"),
+                    };
+                    (response, Some(rule))
+                } else {
+                    let mut name = String::from("NERVIX_");
+                    for byte in undeclared {
+                        name.push(char::from(b'A' + byte % 26));
+                    }
+                    let plain: String =
+                        message.chars().filter(|c| c.is_ascii_lowercase()).collect();
+                    (
+                        format!("Code: {code}. DB::Exception: {plain}. ({name}) (version 25.3)"),
+                        None,
+                    )
+                };
+
+                let error = failed_insert(&response);
+                let failure = ClickHouseWriteError::into_report(error, &table);
+                let rejection_code;
+                match expected {
+                    Some(rule) => {
+                        let ExternalResponseCode::Text(text) = rule.answer else {
+                            panic!("every ClickHouse answer is declared as text");
+                        };
+                        let name = text
+                            .strip_prefix('(')
+                            .and_then(|inner| inner.strip_suffix(')'));
+                        let error = failed_insert(&response);
+                        assert_eq!(
+                            error.current_context().outcome(),
+                            rule.outcome,
+                            "{response}"
+                        );
+                        let expected_context = match rule.outcome {
+                            ConnectorOutcome::Misconfiguration => {
+                                EmitterWriteError::Misconfigured {
+                                    connector: ConnectorKind::ClickHouse.keyword(),
+                                }
+                            }
+                            ConnectorOutcome::RecordRejection | ConnectorOutcome::Transient => {
+                                EmitterWriteError::Publish {
+                                    connector: ConnectorKind::ClickHouse.keyword(),
+                                }
+                            }
+                        };
+                        assert_eq!(failure.current_context(), &expected_context, "{response}");
+                        let code = match name {
+                            Some(name) => ExternalErrorCode::new(name),
+                            None => None,
+                        };
+                        assert_eq!(failure.downcast_ref::<ExternalErrorCode>(), code.as_ref());
+                        rejection_code = match rule.outcome {
+                            ConnectorOutcome::RecordRejection => Some(code),
+                            ConnectorOutcome::Transient | ConnectorOutcome::Misconfiguration => {
+                                None
+                            }
+                        };
+                        assert_eq!(
+                            error.current_context().is_record_error(),
+                            rejection_code.is_some()
+                        );
+                        if let Some(code) = rejection_code {
+                            let rejection = error.current_context().record_rejection(
+                                EmitterRecordPosition {
+                                    batch_index: 0,
+                                    row_index: 0,
+                                },
+                                Timestamp::from_unix_nanos(1),
+                            );
+                            assert_eq!(rejection.error.external_code, code, "{response}");
+                        }
+                    }
+                    None => {
+                        assert_eq!(
+                            failure.current_context(),
+                            &EmitterWriteError::Publish {
+                                connector: ConnectorKind::ClickHouse.keyword(),
+                            },
+                            "{response}"
+                        );
+                        assert!(failure.downcast_ref::<ExternalErrorCode>().is_none());
+                    }
+                }
+            });
+    }
+
+    fn failed_insert(response: &str) -> Report<ClickHouseWriteError> {
+        ClickHouseWriteError::report(ClickHouseError::BadResponse(response.to_string()))
+    }
+
+    #[test]
+    fn a_refused_setup_fails_the_write_as_a_misconfiguration_with_its_exception() {
+        let table = ClickHouseTableName::parse("events").expect("valid table name");
+        for name in [
+            "AUTHENTICATION_FAILED",
+            "REQUIRED_PASSWORD",
+            "ACCESS_DENIED",
+            "READONLY",
+            "UNKNOWN_DATABASE",
+            "UNKNOWN_TABLE",
+            "NO_SUCH_COLUMN_IN_TABLE",
         ] {
-            let table = ClickHouseTableName::parse(name).expect("valid ClickHouse table name");
-            assert_eq!(ClickHouseTableEmitter::quoted_table(&table), quoted);
+            let error = failed_insert(&format!(
+                "Code: 1. DB::Exception: refused. ({name}) (version 25.3.14.14 (official build))"
+            ));
+            assert!(!error.current_context().is_record_error(), "{name}");
+            let missing_table = matches!(name, "UNKNOWN_TABLE" | "UNKNOWN_DATABASE");
+            assert_eq!(error.current_context().names_missing_table(), missing_table);
+            let report = ClickHouseWriteError::into_report(error, &table);
+            assert_eq!(
+                report.current_context(),
+                &EmitterWriteError::Misconfigured {
+                    connector: ConnectorKind::ClickHouse.keyword(),
+                },
+                "{name}"
+            );
+            assert_eq!(
+                report.downcast_ref::<ExternalErrorCode>(),
+                ExternalErrorCode::new(name).as_ref(),
+                "the failure keeps {name} as its external code"
+            );
+            assert_eq!(
+                report.downcast_ref::<MissingExternalEntity>().is_some(),
+                missing_table,
+                "{name}"
+            );
         }
+    }
+
+    #[test]
+    fn the_exception_named_last_decides_although_the_message_quotes_another() {
+        let error = failed_insert(
+            "Code: 27. DB::Exception: Cannot parse input: expected '\"' before: \
+             'x(ACCESS_DENIED)': (at row 2). (CANNOT_PARSE_INPUT_ASSERTION_FAILED) (version 25.3)",
+        );
+        assert!(error.current_context().is_record_error());
+        let rejection = error.current_context().record_rejection(
+            EmitterRecordPosition {
+                batch_index: 0,
+                row_index: 1,
+            },
+            Timestamp::from_unix_nanos(1),
+        );
+        assert_eq!(
+            rejection.error.external_code,
+            ExternalErrorCode::new("CANNOT_PARSE_INPUT_ASSERTION_FAILED")
+        );
+    }
+
+    #[test]
+    fn an_undeclared_answer_is_transient_and_keeps_no_code() {
+        let error = failed_insert("Code: 241. DB::Exception: limit. (MEMORY_LIMIT_EXCEEDED)");
+        let report = ClickHouseWriteError::into_report(
+            error,
+            &ClickHouseTableName::parse("events").expect("valid table name"),
+        );
+        assert_eq!(
+            report.current_context(),
+            &EmitterWriteError::Publish {
+                connector: ConnectorKind::ClickHouse.keyword(),
+            }
+        );
+        assert!(report.downcast_ref::<ExternalErrorCode>().is_none());
     }
 }

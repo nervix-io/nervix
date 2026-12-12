@@ -10,7 +10,11 @@
     nervix::layer(engine, reason = "owns the infrastructure boundary declared above")
 )]
 
-use std::{collections::BTreeSet, fmt, str::FromStr};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt,
+    str::FromStr,
+};
 
 use ahash::HashMap;
 use error_stack::{Report, ResultExt as _};
@@ -35,10 +39,12 @@ use super::{Arc, BranchKey, StdArc, WasmGuestState};
 mod backup;
 pub(super) mod checkpoint_reader;
 mod checkpoint_stream;
+pub(super) mod copies;
 mod durability;
 pub(super) mod generation;
 mod key_segments;
 mod maintenance;
+mod preparation_records;
 
 #[cfg(test)]
 #[cfg_attr(
@@ -71,8 +77,12 @@ mod store_properties;
 )]
 mod wasm_properties;
 
+use copies::HeldCopy;
 use durability::DurabilityBarrier;
-use generation::{StoredCheckpoint, index_key, physical_placement, read_checkpoint};
+use generation::{
+    CheckpointMetadata, RESTORE_STATE_CHUNK_BYTES, StateNamespace, StoredCheckpoint, chunk_prefix,
+    index_key, physical_placement, read_checkpoint,
+};
 use key_segments::{
     STATE_GENERATION_KEY_MARKER, STATE_MODEL_KEY_MARKER, STATE_SCHEMA_KEY_MARKER,
     STATE_UNIT_KEY_MARKER, append_unit_key,
@@ -824,6 +834,11 @@ pub(crate) enum RuntimePersistenceError {
     InvalidDeduplicatorSnapshotHeader,
     #[error("prepared ownership handoff state is unavailable")]
     MissingHandoffPreparation,
+    #[error(
+        "prepared checkpoint copies belong to a namespace their domain no longer selects; a \
+         restore replaced the domain's state since they were prepared"
+    )]
+    StalePreparedCopies,
     #[error("prepared ownership handoff state does not match the acknowledged checkpoint")]
     HandoffPreparationMismatch,
     #[error("prepared forced ownership recovery state is unavailable")]
@@ -923,6 +938,11 @@ pub(in crate::runtime) struct RuntimeStateStore {
     forced_recovery_completions: Keyspace,
     /// Serializes checkpoint writes, replica installation and complete restore publication.
     replica_installs: Arc<nervix_primitives::sync::blocking::Mutex<()>>,
+    /// The chunk sets a receive, a preparation or an offered copy holds beyond the headers that
+    /// select them. Added to only under the installation barrier.
+    copy_holds: Arc<copies::CopyHolds>,
+    /// The bytes of replaced chunk sets a header switch removed since the last completed sweep.
+    replaced_chunk_bytes: Arc<copies::ReplacedChunkBytes>,
     /// Makes applied writes durable, one synchronization for every writer waiting at once. The
     /// storage job that synchronizes holds its own handle.
     durability: Arc<DurabilityBarrier>,
@@ -947,8 +967,22 @@ struct LatestSnapshotWriter {
     latest: Keyspace,
     lsm_index: Keyspace,
     restore_publications: Keyspace,
+    checkpoint_chunks: Keyspace,
     namespace_view: fjall::Snapshot,
     replica_installs: Arc<nervix_primitives::sync::blocking::Mutex<()>>,
+    copy_holds: Arc<copies::CopyHolds>,
+    replaced_chunk_bytes: Arc<copies::ReplacedChunkBytes>,
+}
+
+/// The placement a prepared copy was written under, and the one it is published under.
+type RuntimePlacementPair = (RuntimeStatePlacement, RuntimeStatePlacement);
+
+/// What a placement's header selects: its revision, and the chunk set it selects when the
+/// checkpoint is stored in pieces.
+#[derive(Debug, Clone, Copy, Default)]
+struct SelectedCheckpoint {
+    lsm: Option<u64>,
+    chunks: Option<CheckpointMetadata>,
 }
 
 impl LatestSnapshotWriter {
@@ -970,24 +1004,11 @@ impl LatestSnapshotWriter {
                 return Ok(false);
             }
             let key = namespace.key(placement)?;
-            let current =
-                generation::latest_indexed_revision(&view, &self.latest, &self.lsm_index, &key)?;
-            if current.is_some_and(|revision| revision > snapshot.lsm) {
+            let current = self.selected(&view, &key)?;
+            if current.lsm.is_some_and(|revision| revision > snapshot.lsm) {
                 return Ok(false);
             }
-            let revision = snapshot.lsm;
-            let encoded = StoredCheckpoint::encode_owned(snapshot)?;
-            let mut batch = self.db.batch();
-            batch.insert(&self.latest, key.clone(), encoded);
-            if let Some(previous) = current
-                && previous != revision
-            {
-                batch.remove(&self.lsm_index, index_key(&key, previous));
-            }
-            batch.insert(&self.lsm_index, index_key(&key, revision), key);
-            batch
-                .commit()
-                .change_context(RuntimePersistenceError::WriteValue)?;
+            self.select_payload(&key, current, snapshot)?;
             Ok(true)
         })
     }
@@ -1017,23 +1038,8 @@ impl LatestSnapshotWriter {
                 &placement.domain,
             )?;
             let placement_key = namespace.key(placement)?;
-            let current_lsm = self.latest_lsm(placement)?;
-            let encoded = StoredCheckpoint::Inline(entry.clone()).encode()?;
-            let mut batch = self.db.batch();
-            batch.insert(&self.latest, placement_key.clone(), encoded);
-            if let Some(previous_lsm) = current_lsm
-                && previous_lsm != entry.lsm
-            {
-                batch.remove(&self.lsm_index, index_key(&placement_key, previous_lsm));
-            }
-            batch.insert(
-                &self.lsm_index,
-                index_key(&placement_key, entry.lsm),
-                placement_key,
-            );
-            batch.commit().map_err(|cause| {
-                Report::new(cause).change_context(RuntimePersistenceError::WriteValue)
-            })
+            let current = self.selected(&self.db.snapshot(), &placement_key)?;
+            self.select_payload(&placement_key, current, entry.clone())
         })
     }
 
@@ -1061,33 +1067,158 @@ impl LatestSnapshotWriter {
             }
             let placement_key = namespace.key(placement)?;
             // A periodic encode can finish after the backup's forced publication. Preserve the
-            // greater revision even when storage workers complete in the opposite order.
-            let current_lsm = self.latest_lsm(placement)?;
-            if current_lsm.is_some_and(|current| current > lsm || require_newer && current == lsm) {
+            // greater revision even when their blocking calls complete in the opposite order.
+            let current = self.selected(&self.db.snapshot(), &placement_key)?;
+            if current
+                .lsm
+                .is_some_and(|current| current > lsm || require_newer && current == lsm)
+            {
                 return Ok(false);
             }
-            let entry = PersistedRuntimeStateEntry {
-                lsm,
-                payload: payload.to_vec(),
-            };
-            let encoded = StoredCheckpoint::Inline(entry).encode()?;
-            let mut batch = self.db.batch();
-            batch.insert(&self.latest, placement_key.clone(), encoded);
-            if let Some(previous_lsm) = current_lsm
-                && previous_lsm != lsm
-            {
-                batch.remove(&self.lsm_index, index_key(&placement_key, previous_lsm));
-            }
-            batch.insert(
-                &self.lsm_index,
-                index_key(&placement_key, lsm),
-                placement_key,
-            );
-            batch.commit().map_err(|cause| {
-                Report::new(cause).change_context(RuntimePersistenceError::WriteValue)
-            })?;
+            self.select_payload(
+                &placement_key,
+                current,
+                PersistedRuntimeStateEntry {
+                    lsm,
+                    payload: payload.to_vec(),
+                },
+            )?;
             Ok(true)
         })
+    }
+
+    /// What `view` selects for `placement_key`: the selected revision, and the chunk set it
+    /// selects when it is stored in pieces. Neither reads an inline payload.
+    fn selected(
+        &self,
+        view: &fjall::Snapshot,
+        placement_key: &[u8],
+    ) -> error_stack::Result<SelectedCheckpoint, RuntimePersistenceError> {
+        let lsm = generation::latest_indexed_revision(
+            view,
+            &self.latest,
+            &self.lsm_index,
+            placement_key,
+        )?;
+        let chunks = match view
+            .size_of(&self.latest, placement_key)
+            .change_context(RuntimePersistenceError::ReadValue)?
+        {
+            Some(bytes)
+                if u64::from(bytes)
+                    == u64::try_from(StoredCheckpoint::SEGMENTED_BYTES)
+                        .verified("the fixed archived header size fits u64") =>
+            {
+                let raw = view
+                    .get(&self.latest, placement_key)
+                    .change_context(RuntimePersistenceError::ReadValue)?
+                    .ok_or(RuntimePersistenceError::ReadValue)?;
+                match StoredCheckpoint::decode(&raw)? {
+                    StoredCheckpoint::Segmented(metadata) => Some(metadata),
+                    StoredCheckpoint::Inline(_) => None,
+                }
+            }
+            _ => None,
+        };
+        Ok(SelectedCheckpoint { lsm, chunks })
+    }
+
+    /// Select `entry` as the checkpoint of `placement_key` in place of `current`: stored whole
+    /// when it fits one chunk, otherwise as chunks that its header selects only once they are
+    /// written. Runs under the installation barrier.
+    ///
+    /// Non-security BLAKE3: names and checks node-owned checkpoint chunks.
+    fn select_payload(
+        &self,
+        placement_key: &[u8],
+        current: SelectedCheckpoint,
+        entry: PersistedRuntimeStateEntry,
+    ) -> error_stack::Result<(), RuntimePersistenceError> {
+        if entry.payload.len() <= RESTORE_STATE_CHUNK_BYTES {
+            let lsm = entry.lsm;
+            return self.select_header(
+                placement_key,
+                current,
+                lsm,
+                StoredCheckpoint::encode_owned(entry)?,
+                None,
+            );
+        }
+        let metadata = CheckpointMetadata {
+            lsm: entry.lsm,
+            length: u64::try_from(entry.payload.len()).verified("a payload length fits u64"),
+            digest: *blake3::hash(&entry.payload).as_bytes(),
+        };
+        copies::write_chunks(
+            &self.checkpoint_chunks,
+            &chunk_prefix(placement_key, &metadata),
+            &entry.payload,
+        )?;
+        self.select_header(
+            placement_key,
+            current,
+            metadata.lsm,
+            StoredCheckpoint::Segmented(metadata).encode()?,
+            Some(metadata),
+        )
+    }
+
+    /// Commit `header`, which selects revision `lsm` and the chunk set `chunks` names, as the
+    /// checkpoint of `placement_key` in place of `current`, then remove the chunk set `current`
+    /// selected unless something holds it. Runs under the installation barrier.
+    fn select_header(
+        &self,
+        placement_key: &[u8],
+        current: SelectedCheckpoint,
+        lsm: u64,
+        header: Vec<u8>,
+        chunks: Option<CheckpointMetadata>,
+    ) -> error_stack::Result<(), RuntimePersistenceError> {
+        let mut batch = self.db.batch();
+        batch.insert(&self.latest, placement_key.to_vec(), header);
+        if let Some(previous) = current.lsm
+            && previous != lsm
+        {
+            batch.remove(&self.lsm_index, index_key(placement_key, previous));
+        }
+        batch.insert(
+            &self.lsm_index,
+            index_key(placement_key, lsm),
+            placement_key.to_vec(),
+        );
+        batch
+            .commit()
+            .change_context(RuntimePersistenceError::WriteValue)?;
+        if let Some(replaced) = current.chunks
+            && Some(replaced) != chunks
+        {
+            self.release_chunks(placement_key, &replaced)?;
+        }
+        Ok(())
+    }
+
+    /// Remove the chunk set `metadata` names under `placement_key` once no header selects it,
+    /// unless a receive, a preparation or an offered copy holds it. Runs under the installation
+    /// barrier, which every new hold is registered under. A reader keeps the chunks its database
+    /// view selected.
+    fn release_chunks(
+        &self,
+        placement_key: &[u8],
+        metadata: &CheckpointMetadata,
+    ) -> error_stack::Result<(), RuntimePersistenceError> {
+        let prefix = chunk_prefix(placement_key, metadata);
+        if self.copy_holds.holds(&prefix) {
+            return Ok(());
+        }
+        let removed = generation::remove_bounded(
+            &self.db,
+            &self.checkpoint_chunks,
+            &prefix,
+            |_| Ok(true),
+            &mut || Ok(()),
+        )?;
+        self.replaced_chunk_bytes.add(removed);
+        Ok(())
     }
 
     /// Serializes every publication that replaces stored checkpoints, including a restored set.
@@ -1111,24 +1242,6 @@ impl LatestSnapshotWriter {
             .map_err(|cause| Report::new(cause).change_context(RuntimePersistenceError::WriteValue))
     }
 
-    fn latest_lsm(
-        &self,
-        placement: &RuntimeStatePlacement,
-    ) -> error_stack::Result<Option<u64>, RuntimePersistenceError> {
-        let view = self.db.snapshot();
-        let namespace =
-            backup::active_namespace(&view, &self.restore_publications, &placement.domain)?;
-        let Some(raw) = view
-            .get(&self.latest, namespace.key(placement)?)
-            .map_err(|cause| {
-                Report::new(cause).change_context(RuntimePersistenceError::ReadValue)
-            })?
-        else {
-            return Ok(None);
-        };
-        Ok(Some(StoredCheckpoint::decode(&raw)?.lsm()))
-    }
-
     /// Replace the stored snapshot of `placement` with `snapshot` unless the stored one is as new,
     /// and hand back the snapshot it installed.
     fn install_replica_if_newer(
@@ -1142,51 +1255,13 @@ impl LatestSnapshotWriter {
     }
 }
 
-#[derive(Debug, Archive, RkyvSerialize, RkyvDeserialize)]
-struct StoredHandoffCheckpoint {
-    placement: nervix_interconnect::StatePlacementEnvelope,
-    snapshot: PersistedRuntimeStateEntry,
-}
-
-#[derive(Debug, Archive, RkyvSerialize, RkyvDeserialize)]
-struct StoredHandoffPreparation {
-    coordination: CoordinationIdentity,
-    operation_id: String,
-    source: ClusterNodeName,
-    destination: ClusterNodeName,
-    source_incarnation: ClusterNodeIncarnation,
-    destination_incarnation: ClusterNodeIncarnation,
-    domain: DomainName,
-    kind: ModelKind,
-    identifier: ModelName,
+/// The copies one preparation selects for an entity unit, each under the placement it was prepared
+/// for in `namespace` and the placement it is published under.
+struct UnitCopies<'a> {
+    entity: &'a DomainNodeRef,
     unit: Unit,
-    base_schedule_fingerprint: [u8; 32],
-    target_schedule_fingerprint: [u8; 32],
-    checkpoints: Vec<StoredHandoffCheckpoint>,
-}
-
-#[derive(Debug, Archive, RkyvSerialize, RkyvDeserialize)]
-struct StoredForcedRecoveryPreparation {
-    recovery: ForcedRuntimeStateRecoveryIdentity,
-    destination_incarnation: ClusterNodeIncarnation,
-    target_schedule_fingerprint: [u8; 32],
-    checkpoints: Vec<StoredHandoffCheckpoint>,
-}
-
-#[derive(Debug)]
-struct PersistedForcedRecoveryPreparation {
-    recovery: ForcedRuntimeStateRecoveryIdentity,
-    destination_incarnation: ClusterNodeIncarnation,
-    target_schedule_fingerprint: [u8; 32],
-    checkpoints: Vec<(RuntimeStatePlacement, PersistedRuntimeStateEntry)>,
-}
-
-impl PersistedForcedRecoveryPreparation {
-    fn accepts(&self, transition: &ForcedRuntimeStateRecoveryTransition<'_>) -> bool {
-        self.recovery.matches(transition)
-            && self.destination_incarnation == transition.destination_incarnation
-            && self.target_schedule_fingerprint == transition.target_schedule_fingerprint
-    }
+    namespace: StateNamespace,
+    copies: &'a [(RuntimePlacementPair, CheckpointMetadata)],
 }
 
 /// The durable identity of one forced ownership recovery. Process incarnation and the fingerprint of
@@ -1243,9 +1318,10 @@ pub(in crate::runtime) struct PersistedRuntimeStateHandoffPreparation {
     pub(in crate::runtime) unit: Unit,
     pub(in crate::runtime) base_schedule_fingerprint: [u8; 32],
     pub(in crate::runtime) target_schedule_fingerprint: [u8; 32],
+    namespace: StateNamespace,
     pub(in crate::runtime) checkpoints: Vec<(
         nervix_interconnect::StatePlacementEnvelope,
-        PersistedRuntimeStateEntry,
+        CheckpointMetadata,
     )>,
 }
 
@@ -1457,6 +1533,25 @@ impl RuntimeStateStore {
                 keyspace_options,
             )
             .change_context(RuntimePersistenceError::OpenKeyspace)?;
+        // A stored preparation holds the copies it references for as long as its record exists,
+        // across restarts too.
+        let copy_holds = copies::CopyHolds::default();
+        for item in handoff_preparations.iter() {
+            let raw = item
+                .value()
+                .change_context(RuntimePersistenceError::ReadValue)?;
+            for address in Self::handoff_record_addresses(&raw)? {
+                copy_holds.add(address);
+            }
+        }
+        for item in forced_recovery_preparations.iter() {
+            let raw = item
+                .value()
+                .change_context(RuntimePersistenceError::ReadValue)?;
+            for address in Self::forced_recovery_record_addresses(&raw)? {
+                copy_holds.add(address);
+            }
+        }
         Ok(Self {
             db,
             latest,
@@ -1471,6 +1566,8 @@ impl RuntimeStateStore {
             forced_recovery_preparations,
             forced_recovery_completions,
             replica_installs: Arc::new(nervix_primitives::sync::blocking::Mutex::new(())),
+            copy_holds: Arc::new(copy_holds),
+            replaced_chunk_bytes: Arc::new(copies::ReplacedChunkBytes::default()),
             durability: Arc::new(DurabilityBarrier::new()),
             executor,
         })
@@ -1482,175 +1579,18 @@ impl RuntimeStateStore {
             latest: self.latest.clone(),
             lsm_index: self.lsm_index.clone(),
             restore_publications: self.restore_publications.clone(),
+            checkpoint_chunks: self.checkpoint_chunks.clone(),
             namespace_view: self.db.snapshot(),
             replica_installs: self.replica_installs.clone(),
+            copy_holds: self.copy_holds.clone(),
+            replaced_chunk_bytes: self.replaced_chunk_bytes.clone(),
         }
-    }
-
-    fn handoff_preparation_key(
-        coordination: &CoordinationIdentity,
-        operation_id: &str,
-        domain: &DomainName,
-        kind: ModelKind,
-        identifier: &ModelName,
-        unit: Unit,
-    ) -> Vec<u8> {
-        let mut key = coordination.coordinator().as_str().as_bytes().to_vec();
-        key.push(0);
-        key.extend_from_slice(&coordination.process_epoch().to_be_bytes());
-        key.extend_from_slice(&coordination.sequence().to_be_bytes());
-        key.push(0);
-        key.extend_from_slice(operation_id.as_bytes());
-        key.push(0);
-        key.extend_from_slice(domain.as_str().as_bytes());
-        key.push(0);
-        key.extend_from_slice(kind.as_str().as_bytes());
-        key.push(0);
-        key.extend_from_slice(identifier.as_str().as_bytes());
-        append_unit_key(&mut key, unit);
-        key
-    }
-
-    fn forced_recovery_key(
-        domain: &DomainName,
-        kind: ModelKind,
-        identifier: &ModelName,
-        unit: Unit,
-    ) -> Vec<u8> {
-        let mut key = domain.as_str().as_bytes().to_vec();
-        key.push(0);
-        key.extend_from_slice(kind.as_str().as_bytes());
-        key.push(0);
-        key.extend_from_slice(identifier.as_str().as_bytes());
-        append_unit_key(&mut key, unit);
-        key
-    }
-
-    fn encode_handoff_preparation(
-        transition: &RuntimeStateHandoffTransition<'_>,
-        checkpoints: &[(RuntimeStatePlacement, PersistedRuntimeStateEntry)],
-    ) -> Result<Vec<u8>, Report<RuntimePersistenceError>> {
-        let stored = StoredHandoffPreparation {
-            coordination: transition.coordination.clone(),
-            operation_id: transition.operation_id.to_string(),
-            source: transition.source.clone(),
-            destination: transition.destination.clone(),
-            source_incarnation: transition.source_incarnation,
-            destination_incarnation: transition.destination_incarnation,
-            domain: transition.entity.domain.clone(),
-            kind: transition.entity.kind(),
-            identifier: transition.entity.identifier().clone(),
-            unit: transition.unit,
-            base_schedule_fingerprint: transition.base_schedule_fingerprint,
-            target_schedule_fingerprint: transition.target_schedule_fingerprint,
-            checkpoints: checkpoints
-                .iter()
-                .map(|(placement, snapshot)| StoredHandoffCheckpoint {
-                    placement: placement.to_remote(),
-                    snapshot: snapshot.clone(),
-                })
-                .collect(),
-        };
-        rkyv::to_bytes::<rkyv::rancor::Error>(&stored)
-            .map(|bytes| bytes.to_vec())
-            .change_context(RuntimePersistenceError::EncodeState)
-    }
-
-    fn decode_handoff_preparation(
-        raw: &[u8],
-    ) -> Result<PersistedRuntimeStateHandoffPreparation, Report<RuntimePersistenceError>> {
-        let mut aligned = rkyv::util::AlignedVec::<16>::with_capacity(raw.len());
-        aligned.extend_from_slice(raw);
-        let stored = rkyv::from_bytes::<StoredHandoffPreparation, rkyv::rancor::Error>(&aligned)
-            .change_context(RuntimePersistenceError::DecodeState)?;
-        Ok(PersistedRuntimeStateHandoffPreparation {
-            coordination: stored.coordination,
-            operation_id: stored.operation_id,
-            source: stored.source,
-            destination: stored.destination,
-            source_incarnation: stored.source_incarnation,
-            destination_incarnation: stored.destination_incarnation,
-            domain: stored.domain,
-            kind: stored.kind,
-            identifier: stored.identifier,
-            unit: stored.unit,
-            base_schedule_fingerprint: stored.base_schedule_fingerprint,
-            target_schedule_fingerprint: stored.target_schedule_fingerprint,
-            checkpoints: stored
-                .checkpoints
-                .into_iter()
-                .map(|checkpoint| (checkpoint.placement, checkpoint.snapshot))
-                .collect(),
-        })
-    }
-
-    pub(in crate::runtime) fn encode_forced_recovery_preparation(
-        transition: &ForcedRuntimeStateRecoveryTransition<'_>,
-        checkpoints: &[(RuntimeStatePlacement, PersistedRuntimeStateEntry)],
-    ) -> Result<Vec<u8>, Report<RuntimePersistenceError>> {
-        let stored = StoredForcedRecoveryPreparation {
-            recovery: transition.identity(),
-            destination_incarnation: transition.destination_incarnation,
-            target_schedule_fingerprint: transition.target_schedule_fingerprint,
-            checkpoints: checkpoints
-                .iter()
-                .map(|(placement, snapshot)| StoredHandoffCheckpoint {
-                    placement: placement.to_remote(),
-                    snapshot: snapshot.clone(),
-                })
-                .collect(),
-        };
-        rkyv::to_bytes::<rkyv::rancor::Error>(&stored)
-            .map(|bytes| bytes.to_vec())
-            .change_context(RuntimePersistenceError::EncodeState)
-    }
-
-    fn decode_forced_recovery_preparation(
-        raw: &[u8],
-    ) -> Result<PersistedForcedRecoveryPreparation, Report<RuntimePersistenceError>> {
-        let mut aligned = rkyv::util::AlignedVec::<16>::with_capacity(raw.len());
-        aligned.extend_from_slice(raw);
-        let stored =
-            rkyv::from_bytes::<StoredForcedRecoveryPreparation, rkyv::rancor::Error>(&aligned)
-                .change_context(RuntimePersistenceError::DecodeState)?;
-        let checkpoints = stored
-            .checkpoints
-            .into_iter()
-            .map(|checkpoint| {
-                RuntimeStatePlacement::from_remote(checkpoint.placement)
-                    .map(|placement| (placement, checkpoint.snapshot))
-                    .change_context(RuntimePersistenceError::DecodeState)
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(PersistedForcedRecoveryPreparation {
-            recovery: stored.recovery,
-            destination_incarnation: stored.destination_incarnation,
-            target_schedule_fingerprint: stored.target_schedule_fingerprint,
-            checkpoints,
-        })
-    }
-
-    fn encode_forced_recovery_completion(
-        transition: &ForcedRuntimeStateRecoveryTransition<'_>,
-    ) -> Result<Vec<u8>, Report<RuntimePersistenceError>> {
-        rkyv::to_bytes::<rkyv::rancor::Error>(&transition.identity())
-            .map(|bytes| bytes.to_vec())
-            .change_context(RuntimePersistenceError::EncodeState)
-    }
-
-    fn decode_forced_recovery_completion(
-        raw: &[u8],
-    ) -> Result<ForcedRuntimeStateRecoveryIdentity, Report<RuntimePersistenceError>> {
-        let mut aligned = rkyv::util::AlignedVec::<16>::with_capacity(raw.len());
-        aligned.extend_from_slice(raw);
-        rkyv::from_bytes::<ForcedRuntimeStateRecoveryIdentity, rkyv::rancor::Error>(&aligned)
-            .change_context(RuntimePersistenceError::DecodeState)
     }
 
     pub(in crate::runtime) fn persist_handoff_preparation(
         &self,
         transition: &RuntimeStateHandoffTransition<'_>,
-        checkpoints: &[(RuntimeStatePlacement, PersistedRuntimeStateEntry)],
+        checkpoints: &[(RuntimeStatePlacement, HeldCopy)],
     ) -> Result<(), Report<RuntimePersistenceError>> {
         let key = Self::handoff_preparation_key(
             transition.coordination,
@@ -1661,11 +1601,21 @@ impl RuntimeStateStore {
             transition.unit,
         );
         let encoded = Self::encode_handoff_preparation(transition, checkpoints)?;
-        self.handoff_preparations
-            .insert(key, encoded)
-            .map_err(|cause| {
-                Report::new(cause).change_context(RuntimePersistenceError::WriteValue)
-            })?;
+        let addresses = Self::handoff_record_addresses(&encoded)?;
+        self.latest_snapshot_writer().with_installation(|| {
+            let previous = self
+                .handoff_preparations
+                .get(&key)
+                .change_context(RuntimePersistenceError::ReadValue)?;
+            self.handoff_preparations
+                .insert(key.clone(), encoded)
+                .change_context(RuntimePersistenceError::WriteValue)?;
+            self.hold_record(addresses);
+            if let Some(previous) = previous {
+                self.release_record(&Self::handoff_record_addresses(&previous)?);
+            }
+            Ok(())
+        })?;
         self.db.persist(PersistMode::SyncAll).map_err(|cause| {
             Report::new(cause).change_context(RuntimePersistenceError::WriteValue)
         })?;
@@ -1676,7 +1626,7 @@ impl RuntimeStateStore {
         &self,
         replaced: &RuntimeStateHandoffTransition<'_>,
         replacement: &RuntimeStateHandoffTransition<'_>,
-        checkpoints: &[(RuntimeStatePlacement, PersistedRuntimeStateEntry)],
+        checkpoints: &[(RuntimeStatePlacement, HeldCopy)],
     ) -> Result<(), Report<RuntimePersistenceError>> {
         let replaced_key = Self::handoff_preparation_key(
             replaced.coordination,
@@ -1695,12 +1645,32 @@ impl RuntimeStateStore {
             replacement.unit,
         );
         let encoded = Self::encode_handoff_preparation(replacement, checkpoints)?;
-        let mut batch = self.db.batch();
-        batch.remove(&self.handoff_preparations, replaced_key.clone());
-        batch.remove(&self.handoff_activations, replaced_key);
-        batch.insert(&self.handoff_preparations, replacement_key, encoded);
-        batch.commit().map_err(|cause| {
-            Report::new(cause).change_context(RuntimePersistenceError::WriteValue)
+        let addresses = Self::handoff_record_addresses(&encoded)?;
+        self.latest_snapshot_writer().with_installation(|| {
+            let previous = [
+                self.handoff_preparations
+                    .get(&replaced_key)
+                    .change_context(RuntimePersistenceError::ReadValue)?,
+                if replacement_key == replaced_key {
+                    None
+                } else {
+                    self.handoff_preparations
+                        .get(&replacement_key)
+                        .change_context(RuntimePersistenceError::ReadValue)?
+                },
+            ];
+            let mut batch = self.db.batch();
+            batch.remove(&self.handoff_preparations, replaced_key.clone());
+            batch.remove(&self.handoff_activations, replaced_key.clone());
+            batch.insert(&self.handoff_preparations, replacement_key.clone(), encoded);
+            batch
+                .commit()
+                .change_context(RuntimePersistenceError::WriteValue)?;
+            self.hold_record(addresses);
+            for previous in previous.into_iter().flatten() {
+                self.release_record(&Self::handoff_record_addresses(&previous)?);
+            }
+            Ok(())
         })?;
         self.db.persist(PersistMode::SyncAll).map_err(|cause| {
             Report::new(cause).change_context(RuntimePersistenceError::WriteValue)
@@ -1731,13 +1701,24 @@ impl RuntimeStateStore {
                 return Ok(false);
             }
         }
-        let mut batch = self.db.batch();
-        batch.remove(&self.forced_recovery_completions, key.clone());
-        batch.insert(&self.forced_recovery_preparations, key, encoded);
-        batch.commit().map_err(|cause| {
-            Report::new(cause).change_context(RuntimePersistenceError::WriteValue)
-        })?;
-        Ok(true)
+        let addresses = Self::forced_recovery_record_addresses(&encoded)?;
+        self.latest_snapshot_writer().with_installation(|| {
+            let previous = self
+                .forced_recovery_preparations
+                .get(&key)
+                .change_context(RuntimePersistenceError::ReadValue)?;
+            let mut batch = self.db.batch();
+            batch.remove(&self.forced_recovery_completions, key.clone());
+            batch.insert(&self.forced_recovery_preparations, key.clone(), encoded);
+            batch
+                .commit()
+                .change_context(RuntimePersistenceError::WriteValue)?;
+            self.hold_record(addresses);
+            if let Some(previous) = previous {
+                self.release_record(&Self::forced_recovery_record_addresses(&previous)?);
+            }
+            Ok(true)
+        })
     }
 
     pub(in crate::runtime) fn synchronize_forced_recovery(
@@ -1752,7 +1733,7 @@ impl RuntimeStateStore {
     pub(in crate::runtime) fn persist_forced_recovery_preparation(
         &self,
         transition: &ForcedRuntimeStateRecoveryTransition<'_>,
-        checkpoints: &[(RuntimeStatePlacement, PersistedRuntimeStateEntry)],
+        checkpoints: &[(RuntimeStatePlacement, HeldCopy)],
     ) -> Result<(), Report<RuntimePersistenceError>> {
         let encoded = Self::encode_forced_recovery_preparation(transition, checkpoints)?;
         if self.write_forced_recovery_preparation(transition, encoded)? {
@@ -1782,7 +1763,7 @@ impl RuntimeStateStore {
             let mut aligned = rkyv::util::AlignedVec::<16>::with_capacity(raw.len());
             aligned.extend_from_slice(&raw);
             let prepared = rkyv::access::<
-                ArchivedStoredForcedRecoveryPreparation,
+                preparation_records::ArchivedStoredForcedRecoveryPreparation,
                 rkyv::rancor::Error,
             >(&aligned)
             .change_context(RuntimePersistenceError::DecodeState)?;
@@ -1801,9 +1782,11 @@ impl RuntimeStateStore {
             {
                 return Ok(false);
             }
+            let addresses = Self::forced_recovery_record_addresses(&raw)?;
             self.forced_recovery_preparations
                 .remove(key)
                 .change_context(RuntimePersistenceError::WriteValue)?;
+            self.release_record(&addresses);
         }
         // Absence can also be the retry of a delete that wrote but did not synchronize.
         Ok(true)
@@ -1828,7 +1811,7 @@ impl RuntimeStateStore {
         authorization: ForcedRuntimeStateRecoveryAuthorization,
         generations: Option<&WasmStateGenerations>,
     ) -> Result<
-        Option<Vec<(RuntimeStatePlacement, PersistedRuntimeStateEntry)>>,
+        Option<Vec<(RuntimeStatePlacement, CheckpointMetadata)>>,
         Report<RuntimePersistenceError>,
     > {
         let key = Self::forced_recovery_key(
@@ -1856,20 +1839,23 @@ impl RuntimeStateStore {
             .map_err(|cause| {
                 Report::new(cause).change_context(RuntimePersistenceError::ReadValue)
             })?;
-        let checkpoints = match prepared {
-            Some(prepared) => {
-                let prepared = Self::decode_forced_recovery_preparation(prepared.as_ref())?;
+        let (namespace, checkpoints, addresses) = match prepared {
+            Some(raw) => {
+                let prepared = Self::decode_forced_recovery_preparation(raw.as_ref())?;
                 if prepared.accepts(transition) {
-                    prepared.checkpoints
+                    let addresses = Self::forced_recovery_record_addresses(raw.as_ref())?;
+                    (prepared.namespace, prepared.checkpoints, addresses)
                 } else if authorization.allows_empty_inventory() {
-                    Vec::new()
+                    (StateNamespace::Initial, Vec::new(), Vec::new())
                 } else {
                     return Err(Report::new(
                         RuntimePersistenceError::ForcedRecoveryPreparationMismatch,
                     ));
                 }
             }
-            None if authorization.allows_empty_inventory() => Vec::new(),
+            None if authorization.allows_empty_inventory() => {
+                (StateNamespace::Initial, Vec::new(), Vec::new())
+            }
             None => {
                 return Err(Report::new(
                     RuntimePersistenceError::MissingForcedRecoveryPreparation,
@@ -1878,15 +1864,17 @@ impl RuntimeStateStore {
         };
         let checkpoints = checkpoints
             .into_iter()
-            .map(|(placement, snapshot)| (placement.published_in(generations), snapshot))
+            .map(|(placement, copy)| {
+                let published = placement.clone().published_in(generations);
+                ((placement, published), copy)
+            })
             .collect::<Vec<_>>();
-        self.replace_entity_snapshots(
-            &transition.entity.domain,
-            transition.entity.kind(),
-            transition.entity.identifier(),
-            transition.unit,
-            &checkpoints,
-        )?;
+        self.replace_entity_copies(UnitCopies {
+            entity: transition.entity,
+            unit: transition.unit,
+            namespace,
+            copies: &checkpoints,
+        })?;
         let encoded = Self::encode_forced_recovery_completion(transition)?;
         let mut batch = self.db.batch();
         batch.remove(&self.forced_recovery_preparations, key.clone());
@@ -1894,10 +1882,16 @@ impl RuntimeStateStore {
         batch.commit().map_err(|cause| {
             Report::new(cause).change_context(RuntimePersistenceError::WriteValue)
         })?;
+        self.release_record(&addresses);
         self.db.persist(PersistMode::SyncAll).map_err(|cause| {
             Report::new(cause).change_context(RuntimePersistenceError::WriteValue)
         })?;
-        Ok(Some(checkpoints))
+        Ok(Some(
+            checkpoints
+                .into_iter()
+                .map(|((_, published), copy)| (published, copy))
+                .collect(),
+        ))
     }
 
     pub(in crate::runtime) fn discard_handoff_preparation(
@@ -1917,12 +1911,19 @@ impl RuntimeStateStore {
             identifier,
             unit,
         );
+        let previous = self
+            .handoff_preparations
+            .get(&key)
+            .change_context(RuntimePersistenceError::ReadValue)?;
         let mut batch = self.db.batch();
         batch.remove(&self.handoff_preparations, key.clone());
         batch.remove(&self.handoff_activations, key);
         batch.commit().map_err(|cause| {
             Report::new(cause).change_context(RuntimePersistenceError::WriteValue)
         })?;
+        if let Some(previous) = previous {
+            self.release_record(&Self::handoff_record_addresses(&previous)?);
+        }
         self.db.persist(PersistMode::SyncAll).map_err(|cause| {
             Report::new(cause).change_context(RuntimePersistenceError::WriteValue)
         })?;
@@ -1983,14 +1984,9 @@ impl RuntimeStateStore {
     pub(in crate::runtime) fn activate_handoff_preparation(
         &self,
         transition: &RuntimeStateHandoffTransition<'_>,
-        checkpoints: &[(RuntimeStatePlacement, PersistedRuntimeStateEntry)],
+        checkpoints: &[(RuntimeStatePlacement, HeldCopy)],
     ) -> Result<(), Report<RuntimePersistenceError>> {
         let _installation = self.replica_installs.lock();
-        let namespace = backup::active_namespace(
-            &self.db.snapshot(),
-            &self.restore_publications,
-            &transition.entity.domain,
-        )?;
         let preparation_key = Self::handoff_preparation_key(
             transition.coordination,
             transition.operation_id,
@@ -2010,80 +2006,26 @@ impl RuntimeStateStore {
                 RuntimePersistenceError::HandoffPreparationMismatch,
             ));
         }
-
-        let domain_prefix = namespace.prefix(&transition.entity.domain);
-        let latest_keys =
-            self.latest
-                .prefix(domain_prefix)
-                .map(|item| {
-                    let key = {
-                        let mapping_input = item.key().map(|key| key.as_ref().to_vec());
-                        match mapping_input {
-                            Ok(mapped_value) => Ok(mapped_value),
-                            Err(cause) => Err(Report::new(cause)
-                                .change_context(RuntimePersistenceError::ReadValue)),
-                        }
-                    }?;
-                    let (_, stored) = physical_placement(&key)?;
-                    Ok((stored.kind == transition.entity.kind()
-                        && stored.identifier == *transition.entity.identifier()
-                        && stored.unit == transition.unit)
-                        .then_some(key))
-                })
-                .collect::<Result<Vec<_>, Report<RuntimePersistenceError>>>()?
-                .into_iter()
-                .flatten()
-                .collect::<Vec<_>>();
-        let mut lsm_keys = Vec::new();
-        for latest_key in &latest_keys {
-            let mut lsm_prefix = latest_key.clone();
-            lsm_prefix.push(0);
-            lsm_keys.extend(
-                self.lsm_index
-                    .prefix(lsm_prefix)
-                    .map(|item| {
-                        let key = item
-                            .key()
-                            .change_context(RuntimePersistenceError::ReadValue)?;
-                        Ok::<_, Report<RuntimePersistenceError>>(key.as_ref().to_vec())
-                    })
-                    .collect::<Result<Vec<_>, _>>()?,
-            );
-        }
-
-        let mut batch = self.db.batch();
-        for key in latest_keys {
-            batch.remove(&self.latest, key);
-        }
-        for key in lsm_keys {
-            batch.remove(&self.lsm_index, key);
-        }
-        for (placement, snapshot) in checkpoints {
-            let placement_key = namespace.key(placement)?;
-            let encoded = StoredCheckpoint::Inline(snapshot.clone()).encode()?;
-            batch.insert(&self.latest, placement_key.clone(), encoded);
+        let addresses = Self::handoff_record_addresses(&expected)?;
+        let copies = checkpoints
+            .iter()
+            .map(|(placement, copy)| ((placement.clone(), placement.clone()), copy.metadata()))
+            .collect::<Vec<_>>();
+        let unit_copies = UnitCopies {
+            entity: transition.entity,
+            unit: transition.unit,
+            namespace: Self::prepared_namespace(checkpoints.iter().map(|(_, copy)| copy)),
+            copies: &copies,
+        };
+        self.replace_unit_copies(unit_copies, |batch| {
+            batch.remove(&self.handoff_preparations, preparation_key.clone());
             batch.insert(
-                &self.lsm_index,
-                index_key(&placement_key, snapshot.lsm),
-                placement_key,
+                &self.handoff_activations,
+                preparation_key.clone(),
+                expected.clone(),
             );
-        }
-        batch.remove(&self.handoff_preparations, preparation_key);
-        batch.insert(
-            &self.handoff_activations,
-            Self::handoff_preparation_key(
-                transition.coordination,
-                transition.operation_id,
-                &transition.entity.domain,
-                transition.entity.kind(),
-                transition.entity.identifier(),
-                transition.unit,
-            ),
-            expected,
-        );
-        batch.commit().map_err(|cause| {
-            Report::new(cause).change_context(RuntimePersistenceError::WriteValue)
         })?;
+        self.release_record(&addresses);
         self.db.persist(PersistMode::SyncAll).map_err(|cause| {
             Report::new(cause).change_context(RuntimePersistenceError::WriteValue)
         })?;
@@ -2119,8 +2061,8 @@ impl RuntimeStateStore {
     }
 
     /// Keep the caller's complete snapshot reservation until its owned payload and storage write
-    /// finish. This periodic/final work may wait for a storage worker; dropping the caller
-    /// cancels admission or the next bounded unit of an admitted job.
+    /// finish. This periodic/final work may wait for memory admission or a blocking thread;
+    /// dropping the caller cancels admission or the next bounded unit of an admitted job.
     pub(in crate::runtime) async fn persist_owned_snapshot(
         &self,
         placement: &RuntimeStatePlacement,
@@ -2147,10 +2089,10 @@ impl RuntimeStateStore {
     /// Write the guest state a WASM processor branch checkpointed under `placement`, and return
     /// once it is on stable storage.
     ///
-    /// A branch checkpoints after every guest callback, so the write runs on the storage workers
-    /// instead of the async worker driving the branch, and shares the saved buffer rather than
-    /// receiving a copy of it. Its synchronization is shared with every other durable write in
-    /// flight on this node.
+    /// A branch checkpoints after every guest callback, so the write runs as an ordinary blocking
+    /// call instead of on the async worker driving the branch, and shares the saved buffer rather
+    /// than receiving a copy of it. Its synchronization is shared with every other durable write
+    /// in flight on this node.
     pub(in crate::runtime) async fn persist_wasm_checkpoint(
         &self,
         placement: &RuntimeStatePlacement,
@@ -2210,86 +2152,99 @@ impl RuntimeStateStore {
             reason = "one admitted forced recovery replaces an entity's stored checkpoints"
         )
     )]
-    fn replace_entity_snapshots(
+    fn replace_entity_copies(
         &self,
-        domain: &DomainName,
-        kind: ModelKind,
-        identifier: &ModelName,
-        unit: Unit,
-        checkpoints: &[(RuntimeStatePlacement, PersistedRuntimeStateEntry)],
+        unit_copies: UnitCopies<'_>,
     ) -> Result<(), Report<RuntimePersistenceError>> {
         let _installation = self.replica_installs.lock();
-        let namespace =
-            backup::active_namespace(&self.db.snapshot(), &self.restore_publications, domain)?;
-        let domain_prefix = namespace.prefix(domain);
-        let latest_keys =
-            self.latest
-                .prefix(domain_prefix)
-                .map(|item| {
-                    let key = {
-                        let mapping_input = item.key().map(|key| key.as_ref().to_vec());
-                        match mapping_input {
-                            Ok(mapped_value) => Ok(mapped_value),
-                            Err(cause) => Err(Report::new(cause)
-                                .change_context(RuntimePersistenceError::ReadValue)),
-                        }
-                    }?;
-                    let (_, stored) = physical_placement(&key)?;
-                    Ok((stored.kind == kind
-                        && stored.identifier == *identifier
-                        && stored.unit == unit)
-                        .then_some(key))
-                })
-                .collect::<Result<Vec<_>, Report<RuntimePersistenceError>>>()?
-                .into_iter()
-                .flatten()
-                .collect::<Vec<_>>();
-        let mut lsm_keys = Vec::new();
-        for latest_key in &latest_keys {
-            let mut lsm_prefix = latest_key.clone();
-            lsm_prefix.push(0);
-            lsm_keys.extend(
-                self.lsm_index
-                    .prefix(lsm_prefix)
-                    .map(|item| {
-                        let key = item
-                            .key()
-                            .change_context(RuntimePersistenceError::ReadValue)?;
-                        Ok::<_, Report<RuntimePersistenceError>>(key.as_ref().to_vec())
-                    })
-                    .collect::<Result<Vec<_>, _>>()?,
-            );
+        self.replace_unit_copies(unit_copies, |_| {})
+    }
+
+    /// Select the copies of `unit_copies` as the only checkpoints of its entity unit, in place of
+    /// everything the unit's placements selected before, in one batch with `finish`'s writes. Each
+    /// copy, written under the placement it was prepared for, is selected under the placement it is
+    /// published under; when the two differ, as a WASM branch's generation does at a forced
+    /// recovery, its chunks are copied there first, one at a time. The chunk sets the replaced
+    /// headers selected are removed unless something holds them. Runs under the installation
+    /// barrier.
+    fn replace_unit_copies(
+        &self,
+        unit_copies: UnitCopies<'_>,
+        finish: impl FnOnce(&mut fjall::OwnedWriteBatch),
+    ) -> Result<(), Report<RuntimePersistenceError>> {
+        let UnitCopies {
+            entity,
+            unit,
+            namespace,
+            copies,
+        } = unit_copies;
+        let domain = &entity.domain;
+        let kind = entity.kind();
+        let identifier = entity.identifier();
+        let writer = self.latest_snapshot_writer();
+        let view = self.db.snapshot();
+        let active = backup::active_namespace(&view, &self.restore_publications, domain)?;
+        if active != namespace && !copies.is_empty() {
+            return Err(Report::new(RuntimePersistenceError::StalePreparedCopies));
+        }
+        let domain_prefix = active.prefix(domain);
+        let mut replaced = Vec::new();
+        for item in view.prefix(&self.latest, domain_prefix) {
+            let key = item
+                .key()
+                .change_context(RuntimePersistenceError::ReadValue)?
+                .as_ref()
+                .to_vec();
+            let (_, stored) = physical_placement(&key)?;
+            if stored.kind == kind && stored.identifier == *identifier && stored.unit == unit {
+                let selected = writer.selected(&view, &key)?;
+                replaced.push((key, selected));
+            }
+        }
+        let mut selected = BTreeMap::new();
+        for ((prepared, published), copy) in copies {
+            let from = namespace.key(prepared)?;
+            let to = active.key(published)?;
+            if from != to {
+                copies::copy_chunks(&view, &self.checkpoint_chunks, &from, &to, copy)?;
+            }
+            selected.insert(to, *copy);
         }
         let mut batch = self.db.batch();
-        for key in latest_keys {
-            batch.remove(&self.latest, key);
+        for (key, previous) in &replaced {
+            batch.remove(&self.latest, key.clone());
+            if let Some(lsm) = previous.lsm {
+                batch.remove(&self.lsm_index, index_key(key, lsm));
+            }
         }
-        for key in lsm_keys {
-            batch.remove(&self.lsm_index, key);
-        }
-        for (placement, snapshot) in checkpoints {
-            let placement_key = namespace.key(placement)?;
-            let encoded = StoredCheckpoint::Inline(snapshot.clone()).encode()?;
-            batch.insert(&self.latest, placement_key.clone(), encoded);
+        for (key, copy) in &selected {
             batch.insert(
-                &self.lsm_index,
-                index_key(&placement_key, snapshot.lsm),
-                placement_key,
+                &self.latest,
+                key.clone(),
+                StoredCheckpoint::Segmented(*copy).encode()?,
             );
+            batch.insert(&self.lsm_index, index_key(key, copy.lsm), key.clone());
         }
-        batch.commit().map_err(|cause| {
-            Report::new(cause).change_context(RuntimePersistenceError::WriteValue)
-        })?;
-        self.db.persist(PersistMode::SyncAll).map_err(|cause| {
-            Report::new(cause).change_context(RuntimePersistenceError::WriteValue)
-        })?;
+        finish(&mut batch);
+        batch
+            .commit()
+            .change_context(RuntimePersistenceError::WriteValue)?;
+        // A header that already selected the very copy it is switched to keeps its chunks.
+        for (key, previous) in replaced {
+            let Some(chunks) = previous.chunks else {
+                continue;
+            };
+            if selected.get(&key) != Some(&chunks) {
+                writer.release_chunks(&key, &chunks)?;
+            }
+        }
         Ok(())
     }
 
     /// Persist a replicated checkpoint unless the stored one is at least as new, and hand back the
     /// checkpoint when it was written, once it is on stable storage. The comparison and the write
-    /// run together on the storage workers; the synchronization is shared with every other durable
-    /// write in flight on this node.
+    /// run together in one ordinary blocking call; the synchronization is shared with every other
+    /// durable write in flight on this node.
     pub(in crate::runtime) async fn persist_replica_snapshot_if_newer(
         &self,
         placement: &RuntimeStatePlacement,
@@ -2313,6 +2268,22 @@ impl RuntimeStateStore {
             self.synchronize().await?;
         }
         Ok(installed)
+    }
+
+    /// The revision `placement` selects, read from its index entry without its payload.
+    pub(in crate::runtime) fn latest_revision(
+        &self,
+        placement: &RuntimeStatePlacement,
+    ) -> error_stack::Result<Option<u64>, RuntimePersistenceError> {
+        let view = self.db.snapshot();
+        let namespace =
+            backup::active_namespace(&view, &self.restore_publications, &placement.domain)?;
+        generation::latest_indexed_revision(
+            &view,
+            &self.latest,
+            &self.lsm_index,
+            &namespace.key(placement)?,
+        )
     }
 
     pub(in crate::runtime) fn latest_snapshot(
@@ -2357,7 +2328,6 @@ impl RuntimeStateStore {
     pub(in crate::runtime) fn select_latest_snapshot(
         &self,
         placement: &RuntimeStatePlacement,
-        transferred: Option<PersistedRuntimeStateEntry>,
         limit: u64,
     ) -> error_stack::Result<Option<PersistedRuntimeStateEntry>, RuntimePersistenceError> {
         let view = self.db.snapshot();
@@ -2366,21 +2336,6 @@ impl RuntimeStateStore {
         let key = namespace.key(placement)?;
         let revision =
             generation::latest_indexed_revision(&view, &self.latest, &self.lsm_index, &key)?;
-        if transferred
-            .as_ref()
-            .is_some_and(|snapshot| revision.is_none_or(|stored| stored <= snapshot.lsm))
-        {
-            if let Some(snapshot) = &transferred {
-                crate::inferencer_state_snapshot::check_bound(
-                    u64::try_from(snapshot.payload.len())
-                        .verified("a transferred payload length fits u64"),
-                    limit,
-                )
-                .change_context(RuntimePersistenceError::InferencerSnapshot)?;
-            }
-            return Ok(transferred);
-        }
-        drop(transferred);
         let Some(revision) = revision else {
             return Ok(None);
         };

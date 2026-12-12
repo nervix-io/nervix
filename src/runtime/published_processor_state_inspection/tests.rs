@@ -23,6 +23,7 @@ use crate::{
         DeduplicatorKey, WindowProcessorState, test_schema, window_plan,
         window_state::{
             WindowEntrySnapshot, WindowSnapshotError, encode_window_processor_snapshot,
+            window_restore_share,
         },
     },
     runtime_schema::{
@@ -47,21 +48,25 @@ async fn page(
         Some((None, offset))
     };
     executor
-        .run_cpu(CpuClass::Bulk, memory, move |memory, cancellation| {
-            PublishedPage::build(
-                branches,
-                plan,
-                now,
-                after,
-                ProcessorStatePageBounds {
-                    rows,
-                    bytes: 1024 * 1024,
-                    reply: PageReply::Local,
-                },
-                memory,
-                cancellation,
-            )
-        })
+        .run(
+            nervix_execution::CpuForm::Inline,
+            memory,
+            move |memory, cancellation| {
+                PublishedPage::build(
+                    branches,
+                    plan,
+                    now,
+                    after,
+                    ProcessorStatePageBounds {
+                        rows,
+                        bytes: 1024 * 1024,
+                        reply: PageReply::Local,
+                    },
+                    memory,
+                    cancellation,
+                )
+            },
+        )
         .await
         .expect("the bounded job finishes")
         .expect("the fixture page builds")
@@ -79,6 +84,8 @@ fn keys() -> (Vec<OpenBranch>, ReadPlan) {
         })
         .collect();
     let generation = StdArc::new(Generation {
+        owner_bytes: 0,
+        _private: None,
         revision: 7,
         value: values,
     });
@@ -210,6 +217,9 @@ fn window() -> (
         RuntimeRecordBatch::from_record_batch(arguments, batch).expect("declared argument schema");
     let arguments = RuntimeRow::new(Arc::new(batch), 0, metadata).expect("one argument row");
     let snapshot = WindowProcessorStateSnapshot {
+        live_private_bytes: 0,
+        retained: None,
+        private: None,
         entries: vec![WindowEntrySnapshot {
             sequence: 5,
             timestamp: Timestamp::from_unix_nanos(42),
@@ -223,6 +233,8 @@ fn window() -> (
             WindowAccumulatorSnapshot::Retained,
             WindowAccumulatorSnapshot::Retained,
         ],
+        copy: crate::runtime::WindowCopy::Final,
+        pace: crate::runtime::window_state::WindowSavePace::Interval,
     };
     (plan, snapshot, input)
 }
@@ -247,11 +259,13 @@ async fn window_header_uses_the_live_admission_charge_and_does_not_advance_the_r
     .expect("the current snapshot restores");
     let mut charge = WindowStateCharge::new(&plan);
     for entry in &restored.entries {
-        charge.admit(&entry.message, &entry.row.arguments);
+        charge.admit(&entry.key, &entry.record, &entry.row.arguments);
     }
     let charge =
         u64::try_from(charge.finish().expect("bounded current state")).expect("bounded bytes");
     let generation = StdArc::new(Generation {
+        owner_bytes: 0,
+        _private: None,
         revision: 9,
         value: Some(WindowPublishedSnapshot::Live(snapshot)),
     });
@@ -304,34 +318,34 @@ async fn sealed_window_rows_and_metadata_use_the_same_page_contract_as_resident_
     let bytes = encode_window_processor_snapshot(&snapshot, 9, &executor)
         .await
         .expect("current native window encodes");
-    let (bytes, layout) = WindowCheckpointLayout::open_owned(
-        &executor,
-        bytes,
-        |bytes| Some(bytes.as_slice()),
-        WindowSnapshotLifetime::Recorded,
-    )
-    .await
-    .expect("admitted metadata parses");
-    let layout = layout.expect("recorded branch lifetime");
+    let sealed = crate::runtime::window_state::SealedWindowSnapshot::new(bytes, None);
+    let checkpoint_bytes = sealed.private_bytes();
+    let source = StdArc::new(Generation {
+        owner_bytes: 0,
+        _private: None,
+        revision: 9,
+        value: Some(WindowPublishedSnapshot::Sealed(sealed)),
+    });
     let arguments = WindowArgumentColumns::snapshot_schema(&plan);
-    let mut decoded = decode_window_processor_layout(
-        &bytes,
+    let admitted = open_sealed_window(
         &executor,
+        source.clone(),
         WindowSnapshotSchemas {
             input: &input,
             arguments: &arguments,
         },
-        layout.layout,
     )
     .await
     .expect("bounded native column decoding");
-    decoded.metadata = Some(layout._memory);
     let page = page(
         vec![OpenBranch {
             key: None,
             registration: [7; 16],
             revision: 9,
-            state: OpenState::Window(WindowRead::Decoded(Box::new(decoded))),
+            state: OpenState::Window(WindowRead::Decoded {
+                admitted: Box::new(admitted),
+                source,
+            }),
         }],
         read_plan(plan, input),
         Timestamp::from_unix_nanos(43),
@@ -340,6 +354,13 @@ async fn sealed_window_rows_and_metadata_use_the_same_page_contract_as_resident_
     )
     .await;
     assert_eq!(page.counts.rows, 1);
+    assert_eq!(
+        page.counts.resident_memory,
+        Some(nervix_models::ResidentStateMemory {
+            private_bytes: checkpoint_bytes,
+            shared_input_bytes: 0,
+        })
+    );
     assert_eq!(page.sections.len(), 3);
     assert_eq!(
         page.sections[0].appended[0]
@@ -396,20 +417,27 @@ async fn a_sealed_window_is_too_large_for_a_page_only_when_its_class_could_never
     let sealed = encode_window_processor_snapshot(&snapshot, 9, &Executor::default())
         .await
         .expect("current native window encodes");
+    let executor = Executor::default();
     let generation = StdArc::new(Generation {
+        owner_bytes: 0,
+        _private: None,
         revision: 9,
-        value: Some(WindowPublishedSnapshot::Sealed(sealed)),
+        value: Some(WindowPublishedSnapshot::Sealed(
+            crate::runtime::window_state::SealedWindowSnapshot::new(sealed.clone(), None),
+        )),
     });
     let arguments = WindowArgumentColumns::snapshot_schema(&plan);
     let schemas = WindowSnapshotSchemas {
         input: &input,
         arguments: &arguments,
     };
-    let executor = Executor::default();
+    // The window's restore admits what its sections' openings declare at once, and its opened
+    // rows keep no more than that.
+    let kept = window_restore_share(&sealed, &executor, &schemas);
     let opened = open_sealed_window(&executor, generation.clone(), schemas)
         .await
         .expect("the default class holds the window");
-    let kept = executor.memory(MemoryClass::StateRead).reserved_bytes;
+    assert!(executor.memory(MemoryClass::StateRead).reserved_bytes <= kept);
     drop(opened);
 
     for (capacity, too_large) in [(kept, false), (kept - 1, true)] {
@@ -505,6 +533,9 @@ fn large_window(
     }
     let input = entries[0].record.batch().schema();
     let snapshot = WindowProcessorStateSnapshot {
+        live_private_bytes: 0,
+        retained: None,
+        private: None,
         entries,
         next_sequence: rows,
         incarnation: Some(7),
@@ -512,6 +543,8 @@ fn large_window(
             WindowAccumulatorSnapshot::Retained,
             WindowAccumulatorSnapshot::Retained,
         ],
+        copy: crate::runtime::WindowCopy::Final,
+        pace: crate::runtime::window_state::WindowSavePace::Interval,
     };
     (plan, snapshot, input)
 }
@@ -522,6 +555,8 @@ async fn a_window_page_beyond_the_bulk_class_ends_where_it_runs_out_and_the_rest
     // to exercise paging while the page's logical bounds admit every row.
     let (plan, snapshot, input) = large_window(300, 64 * 1024);
     let generation = StdArc::new(Generation {
+        owner_bytes: 0,
+        _private: None,
         revision: 9,
         value: Some(WindowPublishedSnapshot::Live(snapshot)),
     });
@@ -549,21 +584,25 @@ async fn a_window_page_beyond_the_bulk_class_ends_where_it_runs_out_and_the_rest
             .try_reserve(MemoryClass::Bulk, 1)
             .expect("bounded fixture admission");
         let page = executor
-            .run_cpu(CpuClass::Bulk, memory, move |memory, cancellation| {
-                PublishedPage::build(
-                    vec![branch],
-                    read,
-                    Timestamp::from_unix_nanos(43),
-                    after,
-                    ProcessorStatePageBounds {
-                        rows: 1024,
-                        bytes: 64 * 1024 * 1024,
-                        reply: PageReply::Local,
-                    },
-                    memory,
-                    cancellation,
-                )
-            })
+            .run(
+                nervix_execution::CpuForm::Inline,
+                memory,
+                move |memory, cancellation| {
+                    PublishedPage::build(
+                        vec![branch],
+                        read,
+                        Timestamp::from_unix_nanos(43),
+                        after,
+                        ProcessorStatePageBounds {
+                            rows: 1024,
+                            bytes: 64 * 1024 * 1024,
+                            reply: PageReply::Local,
+                        },
+                        memory,
+                        cancellation,
+                    )
+                },
+            )
             .await
             .expect("the bounded job finishes")
             .expect("a page ends where the bulk class runs out instead of refusing the read");
@@ -617,6 +656,8 @@ async fn a_page_another_node_reads_sets_aside_its_reply_and_ends_sooner() {
         metadata_bytes += 4 + 8 + 4 + kind;
     }
     let generation = StdArc::new(Generation {
+        owner_bytes: 0,
+        _private: None,
         revision: 9,
         value: Some(WindowPublishedSnapshot::Live(snapshot)),
     });
@@ -634,21 +675,25 @@ async fn a_page_another_node_reads_sets_aside_its_reply_and_ends_sooner() {
             .try_reserve(MemoryClass::Bulk, 1)
             .expect("bounded fixture admission");
         let mut page = executor
-            .run_cpu(CpuClass::Bulk, memory, move |memory, cancellation| {
-                PublishedPage::build(
-                    vec![branch],
-                    read,
-                    Timestamp::from_unix_nanos(43),
-                    None,
-                    ProcessorStatePageBounds {
-                        rows: 1024,
-                        bytes: 64 * 1024 * 1024,
-                        reply,
-                    },
-                    memory,
-                    cancellation,
-                )
-            })
+            .run(
+                nervix_execution::CpuForm::Inline,
+                memory,
+                move |memory, cancellation| {
+                    PublishedPage::build(
+                        vec![branch],
+                        read,
+                        Timestamp::from_unix_nanos(43),
+                        None,
+                        ProcessorStatePageBounds {
+                            rows: 1024,
+                            bytes: 64 * 1024 * 1024,
+                            reply,
+                        },
+                        memory,
+                        cancellation,
+                    )
+                },
+            )
             .await
             .expect("the bounded job finishes")
             .expect("both pages answer with the rows that fit");

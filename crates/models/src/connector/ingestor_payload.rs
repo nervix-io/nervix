@@ -44,30 +44,75 @@ impl IngestorPayloadField {
     }
 }
 
-/// The payload facts an entity exposes, in the order its owner hands over their values.
+/// How an entity's payloads reach its codec.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct IngestorPayloadDeclaration(&'static [IngestorPayloadField]);
+pub enum PayloadArrival {
+    /// Every payload reaches its codec whole, so its facts are known before its messages flow.
+    Whole,
+    /// A payload reaches a codec that decodes value by value as it arrives, and any other codec
+    /// whole. Its size is not known while the messages of a payload read value by value flow, so
+    /// `payload.bytes` is refused with such a codec.
+    AsItArrives,
+}
+
+/// The payload facts an entity exposes, in the order its owner hands over their values, and how
+/// its payloads reach its codec.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IngestorPayloadDeclaration {
+    fields: &'static [IngestorPayloadField],
+    arrival: PayloadArrival,
+}
 
 impl IngestorPayloadDeclaration {
-    pub const BYTES: Self = Self(&[IngestorPayloadField::Bytes]);
-    pub const BATCH: Self = Self(&[IngestorPayloadField::Bytes, IngestorPayloadField::Rows]);
+    pub const BYTES: Self = Self {
+        fields: &[IngestorPayloadField::Bytes],
+        arrival: PayloadArrival::Whole,
+    };
+    pub const BATCH: Self = Self {
+        fields: &[IngestorPayloadField::Bytes, IngestorPayloadField::Rows],
+        arrival: PayloadArrival::Whole,
+    };
+    /// The byte count of a payload that a codec reading value by value takes in as it arrives.
+    pub const ARRIVING_BYTES: Self = Self {
+        fields: &[IngestorPayloadField::Bytes],
+        arrival: PayloadArrival::AsItArrives,
+    };
 
     pub const fn fields(self) -> &'static [IngestorPayloadField] {
-        self.0
+        self.fields
+    }
+
+    /// How the entity's payloads reach its codec.
+    pub const fn arrival(self) -> PayloadArrival {
+        self.arrival
+    }
+
+    /// Whether a program may read `field` of a payload that a codec decodes, which
+    /// `decodes_value_by_value` says reads value by value: a payload read as it arrives has no
+    /// size while its messages flow.
+    pub fn offers_with(self, field: IngestorPayloadField, decodes_value_by_value: bool) -> bool {
+        match (self.arrival, field) {
+            (PayloadArrival::AsItArrives, IngestorPayloadField::Bytes) => !decodes_value_by_value,
+            (PayloadArrival::Whole, _)
+            | (PayloadArrival::AsItArrives, IngestorPayloadField::Rows) => true,
+        }
     }
 
     pub fn position(self, name: &str) -> Option<usize> {
-        self.0.iter().position(|field| field.name() == name)
+        self.fields.iter().position(|field| field.name() == name)
     }
 
     pub fn field(self, name: &str) -> Option<IngestorPayloadField> {
         self.position(name)
-            .and_then(|position| self.0.get(position))
+            .and_then(|position| self.fields.get(position))
             .copied()
     }
 
     pub fn schema_fields(self) -> Vec<SchemaField> {
-        self.0.iter().map(|field| field.schema_field()).collect()
+        self.fields
+            .iter()
+            .map(|field| field.schema_field())
+            .collect()
     }
 }
 
@@ -106,6 +151,21 @@ mod tests {
                 .map(|field| field.name.as_str())
                 .collect::<std::collections::BTreeSet<_>>();
             assert_eq!(names.len(), fields.len());
+        }
+    }
+
+    #[test]
+    fn a_payload_read_as_it_arrives_withholds_its_size_from_a_codec_reading_value_by_value() {
+        let arriving = IngestorPayloadDeclaration::ARRIVING_BYTES;
+        assert_eq!(arriving.arrival(), PayloadArrival::AsItArrives);
+        assert!(!arriving.offers_with(IngestorPayloadField::Bytes, true));
+        assert!(arriving.offers_with(IngestorPayloadField::Bytes, false));
+        for whole in [
+            IngestorPayloadDeclaration::BYTES,
+            IngestorPayloadDeclaration::BATCH,
+        ] {
+            assert_eq!(whole.arrival(), PayloadArrival::Whole);
+            assert!(whole.offers_with(IngestorPayloadField::Bytes, true));
         }
     }
 

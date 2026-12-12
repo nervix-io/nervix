@@ -43,7 +43,13 @@ impl RelayChannelRetention {
     /// sweep passes so that an item is forgotten within a tenth of its retention after that
     /// retention ends, and a sweep of the shortest retention still waits between passes.
     pub fn sweep_interval(self) -> Duration {
-        (self.0 / 10).max(SHORTEST_POSITIVE_DURATION)
+        let tenth = nervix_primitives::expect_lint!(
+            nervix::hidden_tunable,
+            "the sweep interval stays a tenth of the retention until its repair task declares it \
+             https://app.clickup.com/t/86bd8j4cy",
+            self.0 / 10
+        );
+        tenth.max(SHORTEST_POSITIVE_DURATION)
     }
 }
 

@@ -124,10 +124,10 @@ impl KeyPartErrors {
 #[derive(Debug, Error)]
 pub(in crate::runtime) enum RuntimeVmCompileError {
     #[error(
-        "materialized relay 'relay_state.{relay}' uses branch fields \
+        "materialized relay 'relay_state.{relay}' uses parametrization \
          {materialized_parametrization:?} but current input uses {current_parametrization:?}"
     )]
-    MaterializedBranchMismatch {
+    MaterializedParametrizationMismatch {
         relay: RelayName,
         materialized_parametrization: ResolvedParametrization,
         current_parametrization: ResolvedParametrization,
@@ -466,13 +466,13 @@ pub(super) fn referenced_materialized_stream_bindings(
             continue;
         };
         // A program reads the materialized relay by its key's fields, which are the same under
-        // every partition count of the branch; while a count change activates, the relay and its
-        // readers are rebound in turn and may name the branch with different counts.
+        // every partition count of the parametrizer; while a count change activates, the relay and
+        // its readers are rebound in turn and may name the branch with different counts.
         if !spec.parametrization.is_unparametrized()
             && !spec.parametrization.same_key_as(current_parametrization)
         {
             return Err(Report::new(
-                RuntimeVmCompileError::MaterializedBranchMismatch {
+                RuntimeVmCompileError::MaterializedParametrizationMismatch {
                     relay,
                     materialized_parametrization: spec.parametrization.clone(),
                     current_parametrization: current_parametrization.clone(),
@@ -797,17 +797,26 @@ fn compile_message_error_program(
                 .with_sensitivity(input.vm_sensitivity()),
         );
     }
-    if let Some(left) = schemas.left {
+    for (side, schema) in [("left", schemas.left), ("right", schemas.right)] {
+        let Some(schema) = schema else {
+            continue;
+        };
+        let arrow = if schemas.sides_optional {
+            all_optional_arrow_schema(schema.as_ref())
+        } else {
+            schema.arrow_schema()
+        };
         bindings.push(
-            VmCompileBinding::readonly("left", left.arrow_schema())
-                .with_sensitivity(left.vm_sensitivity()),
+            VmCompileBinding::readonly(side, arrow).with_sensitivity(schema.vm_sensitivity()),
         );
     }
-    if let Some(right) = schemas.right {
-        bindings.push(
-            VmCompileBinding::readonly("right", right.arrow_schema())
-                .with_sensitivity(right.vm_sensitivity()),
-        );
+    if let Some(metadata) = schemas.ingest_metadata
+        && let Some(schema) = metadata.arrow_schema()
+    {
+        bindings.push(VmCompileBinding::readonly(
+            INGEST_METADATA_NAMESPACE,
+            StdArc::new(schema),
+        ));
     }
     if let Some(partial_output) = schemas.partial_output {
         bindings.push(
@@ -818,10 +827,12 @@ fn compile_message_error_program(
             .with_sensitivity(partial_output.vm_sensitivity()),
         );
     }
-    bindings.push(VmCompileBinding::readonly(
-        "error",
-        StructuredMessageError::scope_arrow_schema(),
-    ));
+    bindings.push(
+        VmCompileBinding::readonly("error", StructuredMessageError::scope_arrow_schema())
+            .with_sensitivity(VmSchemaSensitivity::from_sensitive_fields(
+                StructuredMessageError::SCOPE_SENSITIVE_FIELDS,
+            )),
+    );
 
     let local_namespaces = HashSet::from_iter([
         "error_output".to_string(),
@@ -830,6 +841,7 @@ fn compile_message_error_program(
         "right".to_string(),
         "partial_output".to_string(),
         "error".to_string(),
+        INGEST_METADATA_NAMESPACE.to_string(),
     ]);
     let (materialized_bindings, materialized_interest) = referenced_materialized_stream_bindings(
         program,
@@ -2103,8 +2115,8 @@ mod tests {
             &available,
             &expected_current_parametrization,
         )
-        .expect_err("different branch contracts must be rejected");
-        let RuntimeVmCompileError::MaterializedBranchMismatch {
+        .expect_err("different parametrizations must be rejected");
+        let RuntimeVmCompileError::MaterializedParametrizationMismatch {
             relay: actual_relay,
             materialized_parametrization,
             current_parametrization,

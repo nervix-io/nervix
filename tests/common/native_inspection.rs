@@ -49,7 +49,7 @@ pub fn page(unit: Unit, stage: StateInspectionStage, value: u64) -> StateInspect
             field("raw", ParseAsType::Bytes, false, false),
             field("text", ParseAsType::String, false, false),
         ],
-        branch: Some(
+        parametrization: Some(
             RowParametrization::new(
                 name("by_tenant"),
                 vec![field("tenant", ParseAsType::String, true, false)],
@@ -80,6 +80,7 @@ pub fn page(unit: Unit, stage: StateInspectionStage, value: u64) -> StateInspect
         branches: 2,
         rows: 2,
         bytes: 80,
+        resident_memory: None,
     };
     StateInspection {
         entity: DomainNodeRef::node_in(

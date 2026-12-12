@@ -1,8 +1,10 @@
+use std::num::NonZeroU64;
+
 use chumsky::prelude::*;
 use meticulous::OptionExt as _;
 use nervix_models::{
     AlterParametrizer, AlterParametrizerOperation, CreateParametrizer, CreateStatement,
-    ParametrizerEviction, ParametrizerPartitions,
+    ParametrizerPartitions,
 };
 
 use crate::{
@@ -15,7 +17,7 @@ use crate::{
 };
 
 fn max_branches<'src>()
--> impl Parser<'src, &'src [Token], ParametrizerEviction, extra::Err<ParseError<'src>>> + Clone {
+-> impl Parser<'src, &'src [Token], NonZeroU64, extra::Err<ParseError<'src>>> + Clone {
     kw_phrase2(Identifier::Max, Identifier::Branches)
         .ignore_then(nonzero_u64_value(
             "max_branches",
@@ -23,7 +25,6 @@ fn max_branches<'src>()
         ))
         .then_ignore(kw(Identifier::Evict))
         .then_ignore(kw(Identifier::Lru))
-        .map(|max_branches| ParametrizerEviction::Lru { max_branches })
 }
 
 /// Direct counts and discovered or grouped external partitions, shared by CREATE and ALTER.
@@ -54,9 +55,9 @@ pub fn create_parametrizer_parser<'src>()
             .then(parametrizer_name())
             .then(parametrizer_definition_header())
             .then(parametrizer_partitions().or_not())
-            .then(max_branches().or_not())
+            .then(max_branches())
             .map(
-                |((((if_not_exists, name), (schema, ttl)), partitions), eviction)| {
+                |((((if_not_exists, name), (schema, ttl)), partitions), max_branches)| {
                     CreateStatement::new(
                         CreateParametrizer {
                             labels: Default::default(),
@@ -64,7 +65,7 @@ pub fn create_parametrizer_parser<'src>()
                             schema,
                             ttl,
                             partitions: partitions.unwrap_or(ParametrizerPartitions::ONE),
-                            eviction,
+                            max_branches,
                         },
                         if_not_exists,
                     )
@@ -185,23 +186,14 @@ mod tests {
         assert_eq!(parsed.schema.as_str(), "tenant_branch");
         assert_eq!(parsed.ttl, "5m");
         assert_eq!(parsed.partitions, ParametrizerPartitions::ONE);
-        assert_eq!(
-            parsed.eviction,
-            Some(ParametrizerEviction::Lru {
-                max_branches: nonzero!(1000u64)
-            })
-        );
+        assert_eq!(parsed.max_branches, nonzero!(1000u64));
     }
 
     #[test]
-    fn parses_create_parametrizer_without_eviction() {
+    fn rejects_a_parametrizer_without_a_maximum() {
         let input = "CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m;";
-
-        let parsed =
-            parse_create_parametrizer_tokens(&to_tokens(input)).expect("parse should succeed");
-
-        assert_eq!(parsed.eviction, None);
-        assert_eq!(parsed.partitions, ParametrizerPartitions::ONE);
+        let error = parse_create_parametrizer(input).expect_err("the maximum is required");
+        assert!(format!("{error:#}").contains("MAX BRANCHES"), "{error:#}");
     }
 
     #[test]
@@ -220,7 +212,8 @@ mod tests {
             ),
         ] {
             let text = format!(
-                "CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m PARTITIONS {body};"
+                "CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m PARTITIONS {body} MAX \
+                 BRANCHES 10 EVICT LRU;"
             );
             let parsed =
                 parse_create_parametrizer(&text).expect("the inherited declaration is valid");
@@ -231,7 +224,7 @@ mod tests {
                     .expect("the declaration renders"),
                 format!(
                     "CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m PARTITIONS \
-                     {canonical};"
+                     {canonical} MAX BRANCHES 10 EVICT LRU;"
                 )
             );
         }
@@ -246,7 +239,8 @@ mod tests {
             "4 INHERITED INHERITED",
         ] {
             let text = format!(
-                "CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m PARTITIONS {body};"
+                "CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m PARTITIONS {body} MAX \
+                 BRANCHES 10 EVICT LRU;"
             );
             assert!(parse_create_parametrizer(&text).is_err(), "{text}");
         }
@@ -281,17 +275,13 @@ mod tests {
             parsed.partitions,
             ParametrizerPartitions::Direct(nonzero!(4u16))
         );
-        assert_eq!(
-            parsed.eviction,
-            Some(ParametrizerEviction::Lru {
-                max_branches: nonzero!(10u64)
-            })
-        );
+        assert_eq!(parsed.max_branches, nonzero!(10u64));
     }
 
     #[test]
     fn parses_an_explicit_single_partition_as_the_default() {
-        let input = "create parametrizer by_tenant schema tenant_branch ttl 5m partitions 1;";
+        let input = "create parametrizer by_tenant schema tenant_branch ttl 5m partitions 1 max \
+                     branches 1 evict lru;";
 
         let parsed =
             parse_create_parametrizer_tokens(&to_tokens(input)).expect("parse should succeed");
@@ -302,8 +292,10 @@ mod tests {
     #[test]
     fn parses_the_largest_partition_count() {
         let input = format!(
-            "CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m PARTITIONS {};",
-            u16::MAX
+            "CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m PARTITIONS {} MAX BRANCHES \
+             {limit} EVICT LRU;",
+            u16::MAX,
+            limit = u64::MAX,
         );
 
         let parsed =
@@ -313,11 +305,13 @@ mod tests {
             parsed.partitions,
             ParametrizerPartitions::Direct(NonZeroU16::MAX)
         );
+        assert_eq!(parsed.max_branches, NonZeroU64::MAX);
     }
 
     #[test]
     fn rejects_zero_partitions() {
-        let input = "CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m PARTITIONS 0;";
+        let input = "CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m PARTITIONS 0 MAX \
+                     BRANCHES 1 EVICT LRU;";
 
         let error = parse_create_parametrizer(input)
             .expect_err("a parametrizer has at least one partition");
@@ -331,7 +325,8 @@ mod tests {
     #[test]
     fn rejects_a_partition_count_beyond_the_u16_range() {
         let input = format!(
-            "CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m PARTITIONS {};",
+            "CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m PARTITIONS {} MAX BRANCHES \
+             1 EVICT LRU;",
             u32::from(u16::MAX) + 1
         );
 
@@ -355,7 +350,8 @@ mod tests {
 
     #[test]
     fn rejects_partitions_without_a_count() {
-        let input = "CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m PARTITIONS;";
+        let input = "CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m PARTITIONS MAX \
+                     BRANCHES 1 EVICT LRU;";
 
         parse_create_parametrizer_tokens(&to_tokens(input))
             .expect_err("PARTITIONS needs its count");
@@ -364,7 +360,7 @@ mod tests {
     #[test]
     fn rejects_values_block() {
         let input = "CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch VALUES { tenant = \
-                     notifications.tenant } TTL 5m;";
+                     notifications.tenant } TTL 5m MAX BRANCHES 1 EVICT LRU;";
 
         parse_create_parametrizer_tokens(&to_tokens(input))
             .expect_err("VALUES belongs to initiators");
@@ -436,6 +432,8 @@ mod tests {
         let complete =
             "CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m PARTITIONS INHERITED ";
         let suggestions = suggest_create_parametrizer(complete, complete.len());
+        assert!(suggestions.contains(&"MAX BRANCHES".to_string()));
+        assert!(!suggestions.contains(&"LABELS".to_string()));
         assert!(!suggestions.contains(&"partition_count".to_string()));
         assert!(!suggestions.contains(&"INHERITED".to_string()));
     }

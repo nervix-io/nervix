@@ -6,7 +6,7 @@ Feature: Ingestor rate limits
   execution starts. An ingestor whose entity and mode can hold its source back stops taking
   payloads while an allowance is spent and loses none of them; an on-demand source is asked for no
   more than the allowance admits now. A payload whose cost exceeds a clause's BURST, or whose
-  measure fails, is consumed as a rejection with operation rate_limit through ON GENERAL ERROR.
+  measure fails, is consumed as a rejection with operation rate_limit, offered to the ingestor's own error arms.
 
   Every timing check records an instant before the ingestor could admit its first payload and
   requires the n-th arrival no sooner than the allowance permits after it, which a loaded host can
@@ -43,8 +43,7 @@ Feature: Ingestor rate limits
         MODE <mode>
         RATE LIMIT 2 PER 1s BURST 2
         ON QUIESCE SUSPEND DECODE USING event_codec
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION observations TO events;
       """
     And the rate limit start is recorded
@@ -105,18 +104,15 @@ Feature: Ingestor rate limits
       CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE KAFKA CLIENT kafka_main CONFIG {
         'bootstrap.servers' = '{{kafka_addr}}',
-        'session.timeout.ms' = '6000',
-        'max.poll.interval.ms' = '6000',
-        'heartbeat.interval.ms' = '500'
-      };
+        'max.poll.interval.ms' = '6000'
+      } INGESTOR { 'session.timeout.ms' = '6000', 'heartbeat.interval.ms' = '500' };
       CREATE KAFKA TOPIC INGESTOR limited
         FROM kafka_main TOPIC 'rate_group_{{test_id}}'
         OFFSET BY CONSUMER GROUP 'rate_group_{{test_id}}' START AT EARLIEST
         MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 5s
         RATE LIMIT <allowance>
         ON QUIESCE SUSPEND DECODE USING event_codec
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION observations TO events;
       START;
       """
@@ -166,18 +162,15 @@ Feature: Ingestor rate limits
       CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE KAFKA CLIENT kafka_main CONFIG {
         'bootstrap.servers' = '{{kafka_addr}}',
-        'session.timeout.ms' = '6000',
-        'max.poll.interval.ms' = '20000',
-        'heartbeat.interval.ms' = '500'
-      };
+        'max.poll.interval.ms' = '20000'
+      } INGESTOR { 'session.timeout.ms' = '6000', 'heartbeat.interval.ms' = '500' };
       CREATE KAFKA TOPIC INGESTOR limited
         FROM kafka_main TOPIC 'rate_short_{{test_id}}'
         OFFSET BY CONSUMER GROUP 'rate_short_{{test_id}}' START AT EARLIEST
         MODE NO ACK
         RATE LIMIT 2 PER 15s BURST 1
         ON QUIESCE SUSPEND DECODE USING event_codec
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION observations TO events;
       START;
       """
@@ -225,18 +218,15 @@ Feature: Ingestor rate limits
       CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE KAFKA CLIENT kafka_main CONFIG {
         'bootstrap.servers' = '{{kafka_addr}}',
-        'session.timeout.ms' = '6000',
-        'max.poll.interval.ms' = '6000',
-        'heartbeat.interval.ms' = '500'
-      };
+        'max.poll.interval.ms' = '6000'
+      } INGESTOR { 'session.timeout.ms' = '6000', 'heartbeat.interval.ms' = '500' };
       CREATE KAFKA TOPIC INGESTOR limited
         FROM kafka_main TOPIC 'rate_rebalance_{{test_id}}'
         OFFSET BY CONSUMER GROUP 'rate_rebalance_{{test_id}}' START AT EARLIEST
         MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 5s
         RATE LIMIT 1 PER 30s BURST 1
         ON QUIESCE SUSPEND DECODE USING event_codec
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION observations TO events;
       START;
       """
@@ -300,8 +290,7 @@ Feature: Ingestor rate limits
         RATE LIMIT 4 PER 1s BURST 1
         RATE LIMIT 60 PER 1m BURST 3
         ON QUIESCE SUSPEND DECODE USING event_codec
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION observations TO events;
       """
     And the rate limit start is recorded
@@ -366,7 +355,7 @@ Feature: Ingestor rate limits
         MODE ACK SEQUENTIAL ACK TIMEOUT 3s RETRY POLICY BACKOFF 200ms MAX 1s
         RATE LIMIT 9 OF payload.bytes PER 5s BURST 9
         ON QUIESCE SUSPEND DECODE USING event_codec
-        TO events INHERIT ALL SET bytes = payload.bytes UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO events INHERIT ALL SET bytes = payload.bytes UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION observations TO events;
       """
     And the rate limit start is recorded
@@ -446,8 +435,7 @@ Feature: Ingestor rate limits
         MODE ACK PARALLEL MAX 10 BATCH TIMEOUT 100ms ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 5s
         RATE LIMIT 2 PER 1h BURST 2
         ON QUIESCE SUSPEND DECODE USING event_codec
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION observations TO events;
       START;
       """
@@ -494,8 +482,7 @@ Feature: Ingestor rate limits
         MODE ACK PARALLEL MAX 4 ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
         RATE LIMIT 2 OF payload.rows PER 1s BURST 4
         ON QUIESCE SUSPEND TIMESTAMP NOW
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION observations TO events;
       START;
       """
@@ -558,8 +545,7 @@ Feature: Ingestor rate limits
         MODE ACK PARALLEL MAX 4 ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
         RATE LIMIT 2 OF payload.rows PER 1s BURST 2
         ON QUIESCE SUSPEND TIMESTAMP NOW
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION observations TO events;
       START;
       """
@@ -613,8 +599,7 @@ Feature: Ingestor rate limits
         MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 5s
         RATE LIMIT 1KiB OF payload.bytes PER 1s BURST 16
         ON QUIESCE SUSPEND DECODE USING event_codec
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION observations TO events;
       """
     And these Kafka messages are rapidly published to topic "rate_oversized_{{test_id}}"
@@ -634,7 +619,7 @@ Feature: Ingestor rate limits
       """
     And within "30s" the active session observes a server error containing
       """
-      ingestor 'oversized_in' general error in domain '{{domain}}': rate limit rejection
+      ingestor 'oversized_in' message error in domain '{{domain}}': rate limit rejection
       """
     And the last server error contains
       """
@@ -673,8 +658,7 @@ Feature: Ingestor rate limits
         MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 5s
         RATE LIMIT 1KiB OF payload.bytes - (10 AS U64) PER 1s BURST 1KiB
         ON QUIESCE SUSPEND DECODE USING event_codec
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION observations TO events;
       """
     And these Kafka messages are rapidly published to topic "rate_measure_{{test_id}}"
@@ -694,7 +678,7 @@ Feature: Ingestor rate limits
       """
     And within "30s" the active session observes a server error containing
       """
-      ingestor 'measured_in' general error in domain '{{domain}}': rate limit rejection
+      ingestor 'measured_in' message error in domain '{{domain}}': rate limit rejection
       """
     And the last server error contains
       """
@@ -731,8 +715,7 @@ Feature: Ingestor rate limits
         OFFSET BY CONSUMER GROUP 'rate_altered_{{test_id}}' START AT EARLIEST
         MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 5s
         ON QUIESCE SUSPEND DECODE USING event_codec
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION observations TO events;
       START;
       """
@@ -849,7 +832,7 @@ Feature: Ingestor rate limits
       """
       CREATE <entity> INGESTOR refused FROM <body> RATE LIMIT 10 PER 1s BURST 10 ON QUIESCE <quiesce>
         DECODE USING event_codec
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       """
 
     Examples:
@@ -879,7 +862,7 @@ Feature: Ingestor rate limits
         MODE ACK SEQUENTIAL ACK TIMEOUT 5s RETRY POLICY BACKOFF 200ms MAX 1s
         RATE LIMIT 10 PER 1s BURST 10
         ON QUIESCE SUSPEND DECODE USING event_codec
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       """
     When these Plexus commands fail with "RABBITMQ QUEUE ingestors in MODE NO ACK cannot hold their source back, so they take no RATE LIMIT"
       """

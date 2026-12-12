@@ -15,13 +15,13 @@ use super::*;
 pub(super) fn subject_mode<'src>()
 -> impl Parser<'src, &'src [Token], NatsSubjectPublishingMode, extra::Err<ParseError<'src>>> + Clone
 {
-    unconfirmed_mode!(NatsSubjectPublishingMode)
+    unconfirmed_mode!(NatsSubjectPublishingMode, NatsSubjectEmitter)
 }
 
 pub(super) fn stream_mode<'src>()
 -> impl Parser<'src, &'src [Token], NatsStreamPublishingMode, extra::Err<ParseError<'src>>> + Clone
 {
-    consumer_mode!(NatsStreamPublishingMode)
+    consumer_mode!(NatsStreamPublishingMode, NatsStreamEmitter, BrokerAck)
 }
 
 pub(super) fn subject_body<'src>(
@@ -111,7 +111,7 @@ mod tests {
 
     use crate::{
         conformance_support::{assert_offers_exactly, created_model, refused},
-        emitter::parse_alter_emitter,
+        emitter::{parse_alter_emitter, suggest_create_emitter},
     };
 
     const NO_ACK: &str = "NO ACK RETRY POLICY BACKOFF 250ms MAX 30s";
@@ -121,8 +121,8 @@ mod tests {
     fn statement(subject: &str, mode: &str) -> String {
         format!(
             "CREATE NATS SUBJECT EMITTER publishing FROM events TO nats_main SUBJECT '{subject}' \
-             MODE {mode} ENCODE USING event_codec INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR \
-             LOG;"
+             MODE {mode} ON LOST IN FLIGHT RESEND ENCODE USING event_codec INHERIT ALL FLUSH \
+             IMMEDIATE;"
         )
     }
 
@@ -143,7 +143,7 @@ mod tests {
         let statement = format!(
             "CREATE NATS STREAM EMITTER publishing FROM events TO nats_main STREAM 'orders' \
              SUBJECT '{subject}' MODE {STREAM_ACK} ENCODE USING event_codec MESSAGE ID input.id \
-             INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;"
+             INHERIT ALL FLUSH IMMEDIATE;"
         );
         let Some(Model::Emitter(emitter)) = created_model(&statement) else {
             panic!("the NATS STREAM destination parses: {statement}");
@@ -196,10 +196,30 @@ mod tests {
     fn subject_and_stream_windows_complete_from_their_declarations() {
         let head = "CREATE NATS SUBJECT EMITTER publishing FROM events TO nats_main SUBJECT ";
         assert_offers_exactly(head, &["nats_publish_subject"]);
+        let subject_mode = format!(
+            "CREATE NATS SUBJECT EMITTER publishing FROM events TO nats_main SUBJECT \
+             'Orders.Created' MODE {NO_ACK} "
+        );
+        let suggestions = suggest_create_emitter(&subject_mode, subject_mode.len());
+        assert!(
+            suggestions.contains(&"ON LOST IN FLIGHT".to_string()),
+            "{suggestions:?}"
+        );
+        let action = format!("{subject_mode}ON LOST IN FLIGHT ");
+        assert_offers_exactly(&action, &["ASSUME DELIVERED", "FAIL", "RESEND"]);
         assert_offers_exactly(
             "CREATE NATS STREAM EMITTER publishing FROM events TO nats_main STREAM 'orders' \
              SUBJECT 'Orders.Created' MODE ACK ",
             &["SEQUENTIAL ACK TIMEOUT 5s", "PARALLEL MAX 8"],
+        );
+        let stream_mode = format!(
+            "CREATE NATS STREAM EMITTER publishing FROM events TO nats_main STREAM 'orders' \
+             SUBJECT 'Orders.Created' MODE {STREAM_ACK} "
+        );
+        let suggestions = suggest_create_emitter(&stream_mode, stream_mode.len());
+        assert!(
+            !suggestions.contains(&"ON LOST IN FLIGHT".to_string()),
+            "{suggestions:?}"
         );
     }
 
@@ -220,7 +240,7 @@ mod tests {
     fn reply_to_completion_keeps_the_composed_phrase_and_its_expression_context() {
         let prefix = format!(
             "CREATE NATS SUBJECT EMITTER publishing FROM events TO nats_main SUBJECT \
-             'orders.created' MODE {NO_ACK} ENCODE USING event_codec "
+             'orders.created' MODE {NO_ACK} ON LOST IN FLIGHT RESEND ENCODE USING event_codec "
         );
         assert_offers_exactly(
             &prefix,

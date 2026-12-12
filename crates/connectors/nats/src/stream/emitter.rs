@@ -79,16 +79,12 @@ use nervix_models::{
 use nervix_primitives::time::Instant;
 use thiserror::Error;
 
+use super::STREAM_ENTITY;
 use crate::{
     answer::{NatsAnswer, NatsRefusalWatch, NatsRefusals},
     client::NatsClientOptions,
     subject::NatsSubjectEmitter,
 };
-
-const NATS: &str = "nats";
-
-/// What a lookup calls the stream an emitter publishes to, as an operator provisions it.
-const STREAM_ENTITY: &str = "NATS stream";
 
 /// A stream emitter's client configuration, destination and bounded confirmation policy.
 pub struct NatsStreamEmitterConfig {
@@ -99,13 +95,13 @@ pub struct NatsStreamEmitterConfig {
     pub retry_policy: ParsedRetryPolicy,
 }
 
-/// Why JetStream did not take what the emitter published, where its setup prevents every message.
+/// The step in which a JetStream publish failed, with the answer or driver error beneath it.
 #[cfg_attr(
     nervix_lint,
     nervix::error_boundary(
         outcome,
-        reason = "a JetStream answer that no message of the emitter could be taken is the \
-                  emitter's misconfiguration"
+        reason = "a JetStream write failure leaves records pending and distinguishes refused \
+                  setup from a retryable handover or confirmation failure"
     )
 )]
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -121,6 +117,10 @@ enum NatsStreamPublishError {
     /// beneath.
     #[error("the {connector} server refused the JetStream publish", connector = ConnectorKind::Nats)]
     Refused,
+    #[error("{connector} JetStream client did not take the record", connector = ConnectorKind::Nats)]
+    HandOver,
+    #[error("{connector} JetStream publish failed", connector = ConnectorKind::Nats)]
+    Confirmation,
 }
 
 /// One open JetStream publisher.
@@ -228,11 +228,13 @@ impl NatsStreamEmitter {
             JetStreamOutcome::Rejected => Ok(Self::rejection_verdict(&error)),
             JetStreamOutcome::Misconfigured => Err(destination.not_taken(error)),
             JetStreamOutcome::Transient => {
-                let description =
-                    format!("{} JetStream publish failed: {error}", ConnectorKind::Nats);
                 let code = Self::jetstream_code(&error);
-                let mut failure = Report::new(error)
-                    .change_context(EmitterWriteError::Publish { connector: NATS });
+                let failed =
+                    Report::new(error).change_context(NatsStreamPublishError::Confirmation);
+                let description = format!("{failed:#}");
+                let mut failure = failed.change_context(EmitterWriteError::Publish {
+                    connector: ConnectorKind::Nats.keyword(),
+                });
                 if let Some(code) = code {
                     failure = failure.attach(code);
                 }
@@ -242,9 +244,12 @@ impl NatsStreamEmitter {
     }
 
     fn refused_hand_over(error: JetStreamPublishError) -> Report<EmitterWriteError> {
-        let description = format!("nats JetStream client did not take the record: {error}");
-        Report::new(error)
-            .change_context(EmitterWriteError::Publish { connector: NATS })
+        let failed = Report::new(error).change_context(NatsStreamPublishError::HandOver);
+        let description = format!("{failed:#}");
+        failed
+            .change_context(EmitterWriteError::Publish {
+                connector: ConnectorKind::Nats.keyword(),
+            })
             .attach_printable(description)
     }
 
@@ -254,7 +259,9 @@ impl NatsStreamEmitter {
         let description = refusal.to_string();
         Report::new(refusal)
             .change_context(NatsStreamPublishError::Refused)
-            .change_context(EmitterWriteError::Misconfigured { connector: NATS })
+            .change_context(EmitterWriteError::Misconfigured {
+                connector: ConnectorKind::Nats.keyword(),
+            })
             .attach_printable(description)
     }
 
@@ -366,7 +373,7 @@ impl NatsStreamEmitter {
         };
         let entity = Self::stream_entity(stream);
         if missing {
-            return Report::new(EntityVerificationError::Missing(entity));
+            return Report::new(error).change_context(EntityVerificationError::Missing(entity));
         }
         let MissingExternalEntity { kind, name } = entity;
         Report::new(error).change_context(EntityVerificationError::Unavailable { kind, name })
@@ -409,8 +416,9 @@ impl PublishedTo {
         // An emitter shows the message it attached, which names the stream, the subject and the
         // server's answer.
         let description = format!("{not_taken:#}");
-        let mut failure =
-            not_taken.change_context(EmitterWriteError::Misconfigured { connector: NATS });
+        let mut failure = not_taken.change_context(EmitterWriteError::Misconfigured {
+            connector: ConnectorKind::Nats.keyword(),
+        });
         if let Some(code) = code {
             failure = failure.attach(code);
         }
@@ -527,7 +535,7 @@ impl NatsStreamEmitter {
         let Some(context) = self.verified_context() else {
             let mut outcome = PerRecordOutcome::with_capacity(records.len());
             outcome.fail(Report::new(EmitterWriteError::NotInitialized {
-                connector: NATS,
+                connector: ConnectorKind::Nats.keyword(),
             }));
             return outcome;
         };
@@ -535,8 +543,11 @@ impl NatsStreamEmitter {
             stream: self.stream.as_str().to_owned(),
             subject: self.subject.as_str().to_owned(),
         };
-        let mut window: ConfirmationWindow<NatsAnswerFuture> =
-            ConfirmationWindow::new(NATS, self.confirmation, records.len());
+        let mut window: ConfirmationWindow<NatsAnswerFuture> = ConfirmationWindow::new(
+            ConnectorKind::Nats.keyword(),
+            self.confirmation,
+            records.len(),
+        );
         for record in records {
             nervix_primitives::task::consume_budget().await;
             let record_id = record.id;
@@ -612,7 +623,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::subject::scripted_server::{ScriptedConnection, ScriptedServer};
+    use crate::subject::scripted_server::{ScriptedConnection, ScriptedServer, close_client};
 
     const CONFIRMED: &str = r#"{"stream":"orders","seq":1}"#;
     /// How long a check waits for the emitter or the stand-in server to observe what the other
@@ -891,8 +902,63 @@ mod tests {
             ]
         );
         assert!(outcome.rejected.is_empty());
-        assert!(outcome.infrastructure_error.is_some());
+        let failure = outcome
+            .infrastructure_error
+            .assured("the failed PubAck is reported");
+        assert_eq!(
+            failure.downcast_ref::<NatsStreamPublishError>(),
+            Some(&NatsStreamPublishError::Confirmation)
+        );
+        let driver = failure
+            .downcast_ref::<JetStreamPublishError>()
+            .assured("the window keeps the driver's PubAck error");
+        let answer = NatsStreamEmitter::jetstream_error(driver)
+            .assured("the driver retained the server's answer");
+        assert_eq!(answer.error_code(), ErrorCode(10049));
         let _connection = script.await.expect("the scripted server ran");
+    }
+
+    #[nervix_primitives::test]
+    async fn a_jetstream_write_to_a_closed_client_reports_the_failed_handover() {
+        let server = ScriptedServer::start().await;
+        let addr = server.addr();
+        let script = nervix_primitives::task::spawn(server.accept(1024 * 1024));
+        let mut emitter = timeout(OBSERVATION_BOUND, emitter(&addr, 1))
+            .await
+            .assured("the emitter connects within the test bound");
+        let _connection = script.await.assured("the server greeted the client");
+        let client = emitter
+            .verified_context()
+            .assured("the fixture found its stream")
+            .client();
+        close_client(&client, OBSERVATION_BOUND).await;
+
+        let outcome = timeout(
+            OBSERVATION_BOUND,
+            emitter.publish(vec![record(0, b"event", &[])]),
+        )
+        .await
+        .assured("the closed client refuses the publish within the test bound")
+        .into_parts();
+        assert!(outcome.delivered.is_empty());
+        assert!(outcome.rejected.is_empty());
+        let failure = outcome
+            .infrastructure_error
+            .assured("the client refused the publish");
+        assert_eq!(
+            failure.current_context(),
+            &EmitterWriteError::Publish {
+                connector: ConnectorKind::Nats.keyword(),
+            }
+        );
+        assert_eq!(
+            failure.downcast_ref::<NatsStreamPublishError>(),
+            Some(&NatsStreamPublishError::HandOver)
+        );
+        let driver = failure
+            .downcast_ref::<JetStreamPublishError>()
+            .assured("the failed handover retains the driver's publish error");
+        assert_eq!(driver.kind(), PublishErrorKind::Other);
     }
 
     #[nervix_primitives::test]
@@ -944,7 +1010,9 @@ mod tests {
         };
         assert_eq!(
             failure.current_context(),
-            &EmitterWriteError::Misconfigured { connector: NATS }
+            &EmitterWriteError::Misconfigured {
+                connector: ConnectorKind::Nats.keyword()
+            }
         );
         assert!(failure.contains::<NatsStreamPublishError>());
         assert_eq!(
@@ -973,7 +1041,9 @@ mod tests {
         };
         assert_eq!(
             failure.current_context(),
-            &EmitterWriteError::Misconfigured { connector: NATS }
+            &EmitterWriteError::Misconfigured {
+                connector: ConnectorKind::Nats.keyword()
+            }
         );
         assert_eq!(attached_code(&failure), ExternalErrorCode::new("10060"));
     }
@@ -1018,7 +1088,9 @@ mod tests {
             };
             assert_eq!(
                 failure.current_context(),
-                &EmitterWriteError::Publish { connector: NATS }
+                &EmitterWriteError::Publish {
+                    connector: ConnectorKind::Nats.keyword()
+                }
             );
         }
     }
@@ -1099,14 +1171,18 @@ mod tests {
                     (Some(ConnectorOutcome::Misconfiguration), Err(failure)) => {
                         assert_eq!(
                             failure.current_context(),
-                            &EmitterWriteError::Misconfigured { connector: NATS }
+                            &EmitterWriteError::Misconfigured {
+                                connector: ConnectorKind::Nats.keyword()
+                            }
                         );
                         assert_eq!(attached_code(&failure), code);
                     }
                     (None | Some(ConnectorOutcome::Transient), Err(failure)) => {
                         assert_eq!(
                             failure.current_context(),
-                            &EmitterWriteError::Publish { connector: NATS }
+                            &EmitterWriteError::Publish {
+                                connector: ConnectorKind::Nats.keyword()
+                            }
                         );
                         assert_eq!(attached_code(&failure), code);
                     }
@@ -1145,10 +1221,17 @@ mod tests {
         assert_eq!(
             error.current_context(),
             &EntityVerificationError::Missing(MissingExternalEntity {
-                kind: STREAM_ENTITY,
+                kind: "NATS stream",
                 name: "orders".to_owned(),
             })
         );
+        let driver = error
+            .downcast_ref::<GetStreamError>()
+            .assured("the lookup retained the driver's stream error");
+        assert!(matches!(
+            driver.kind(),
+            GetStreamErrorKind::JetStream(answer) if answer.error_code() == ErrorCode::STREAM_NOT_FOUND
+        ));
         assert!(
             emitter.needs_resume(),
             "nothing is published to a missing stream"
@@ -1233,7 +1316,9 @@ mod tests {
         let error = resumed.expect_err("a refused login opens no connection");
         assert_eq!(
             error.current_context(),
-            &EmitterLifecycleError::ResumeMisconfigured { connector: NATS }
+            &EmitterLifecycleError::ResumeMisconfigured {
+                connector: ConnectorKind::Nats.keyword()
+            }
         );
         assert_eq!(
             error.downcast_ref::<NatsAnswer>(),
@@ -1263,7 +1348,9 @@ mod tests {
             .assured("another stream took the subject, so the record stays pending");
         assert_eq!(
             failure.current_context(),
-            &EmitterWriteError::Misconfigured { connector: NATS }
+            &EmitterWriteError::Misconfigured {
+                connector: ConnectorKind::Nats.keyword()
+            }
         );
         let outcome = outcome.into_parts();
         assert!(outcome.delivered.is_empty());
@@ -1305,7 +1392,9 @@ mod tests {
             .assured("the server refused the publish, so the record stays pending");
         assert_eq!(
             failure.current_context(),
-            &EmitterWriteError::Misconfigured { connector: NATS }
+            &EmitterWriteError::Misconfigured {
+                connector: ConnectorKind::Nats.keyword()
+            }
         );
         assert!(failure.contains::<NatsAnswer>());
         let outcome = outcome.into_parts();

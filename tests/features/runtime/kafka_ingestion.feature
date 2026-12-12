@@ -21,7 +21,7 @@ Feature: Kafka ingestion
         FROM WIRE SCHEMA notification_wire
         TO SCHEMA notification;
         CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
-        CREATE IF NOT EXISTS PARAMETRIZER by_kafka_notifications SCHEMA user_id_branch TTL 5m;
+        CREATE IF NOT EXISTS PARAMETRIZER by_kafka_notifications SCHEMA user_id_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
         CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_kafka_notifications;
         CREATE KAFKA CLIENT kafka_main
         CONFIG {
@@ -34,8 +34,7 @@ Feature: Kafka ingestion
         INHERIT ALL
         PARAMETRIZED BY by_kafka_notifications
         SET user_id = message.user_id
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE SUBSCRIPTION notifications_subscription TO notifications;
         START;
       """
@@ -58,6 +57,73 @@ Feature: Kafka ingestion
       | 3            | 2         | 0             |
       | 3            | 1         | 1             |
       | 3            | 2         | 1             |
+
+  @kafka_group_worker
+  Scenario Outline: Kafka takes up a changed group assignment on connector workers and keeps reading
+    Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    And Kafka topic "group_worker_{{test_id}}" exists with 1 partitions
+    When these Plexus commands are executed
+      """
+      CREATE SCHEMA event (seq I64);
+      CREATE WIRE JSON SCHEMA event_wire MODE STRICT (seq integer);
+      CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
+      CREATE KAFKA CLIENT kafka_main CONFIG {
+        'bootstrap.servers' = '{{kafka_addr}}'
+      } INGESTOR {
+        'session.timeout.ms' = '6000',
+        'heartbeat.interval.ms' = '500'
+      };
+      CREATE KAFKA TOPIC INGESTOR incoming
+        FROM kafka_main TOPIC 'group_worker_{{test_id}}'
+        OFFSET BY CONSUMER GROUP 'group_worker_{{test_id}}' START AT EARLIEST
+        MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 5s
+        ON QUIESCE SUSPEND DECODE USING event_codec
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
+      CREATE SUBSCRIPTION observations TO events;
+      START;
+      """
+    Then within "30s" Kafka consumer group "group_worker_{{test_id}}" eventually has 1 consumers
+    When these Plexus commands are executed
+      """
+      DESCRIBE INGESTOR incoming;
+      """
+    Then the last command output owner is saved as placeholder "ingestor_owner"
+    # Opening the consumer, subscribing, and accepting the assignment each use the connector executor.
+    And within "10s" node "{{ingestor_owner}}" sees at least 3 connector calls completed
+    When Kafka message is published to topic "group_worker_{{test_id}}"
+      """
+      {"seq":1}
+      """
+    Then within "15s" the relay subscription receives a payload
+      """
+      "seq":1
+      """
+    And within "10s" Kafka consumer group "group_worker_{{test_id}}" next offset for topic "group_worker_{{test_id}}" partition 0 is "at least 1"
+    When an external member joins Kafka consumer group "group_worker_{{test_id}}" on topic "group_worker_{{test_id}}"
+    Then within "15s" the external member of Kafka consumer group "group_worker_{{test_id}}" holds topic "group_worker_{{test_id}}" partition 0
+    When the external member leaves Kafka consumer group "group_worker_{{test_id}}"
+    Then within "10s" Kafka consumer group "group_worker_{{test_id}}" eventually has 1 consumers
+    When Kafka message is published to topic "group_worker_{{test_id}}"
+      """
+      {"seq":2}
+      """
+    Then within "15s" the relay subscription receives a payload
+      """
+      "seq":2
+      """
+    And within "10s" Kafka consumer group "group_worker_{{test_id}}" next offset for topic "group_worker_{{test_id}}" partition 0 is "at least 2"
+    And the relay subscription does not receive a payload within "1s"
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
 
   Scenario Outline: Kafka emitter forwards a multi-chunk unparametrized batch with exact count parity
     Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
@@ -93,8 +159,7 @@ Feature: Kafka ingestion
         TO forwarding_events
         INHERIT ALL
         UNPARAMETRIZED
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       CREATE KAFKA TOPIC EMITTER kafka_forward
         FROM forwarding_events
         ATTACHED
@@ -102,8 +167,7 @@ Feature: Kafka ingestion
         MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s
         ENCODE USING forwarding_event_codec
         INHERIT ALL
-        FLUSH EACH 500ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 500ms MAX BATCH SIZE 1MiB;
       START;
       """
     And 4096 JSON messages with user id 42 are rapidly published to "KAFKA" input "forwarding_input_{{test_id}}"
@@ -114,9 +178,79 @@ Feature: Kafka ingestion
       | 1            |
       | 3            |
 
+  # The consumer's read-ahead is bounded far below the backlog: librdkafka holds at most
+  # queued.max.messages.kbytes (here 1,000 bytes) plus one fetch of at most
+  # max.partition.fetch.bytes per partition, and fetches again only as the ingestor drains it.
+  Scenario Outline: A Kafka ingestor whose client bounds its read-ahead far below the backlog reads all of it on <cluster_size> nodes
+    Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    And Kafka topic "bounded_input_{{test_id}}" exists with 1 partitions
+    And Kafka topic "bounded_output_{{test_id}}" exists with 1 partitions
+    And Kafka topic "bounded_output_{{test_id}}" is observed
+    When these Plexus commands are executed
+      """
+      CREATE SCHEMA bounded_event (
+        user_id I64
+      );
+      CREATE WIRE JSON SCHEMA bounded_event_wire MODE STRICT (
+        user_id integer
+      );
+      CREATE WIRE JSON CODEC bounded_event_codec
+        FROM WIRE SCHEMA bounded_event_wire
+        TO SCHEMA bounded_event;
+      CREATE RELAY bounded_events SCHEMA bounded_event UNPARAMETRIZED;
+      CREATE KAFKA CLIENT kafka_bounded
+        CONFIG {
+          'bootstrap.servers' = '{{kafka_addr}}'
+        } INGESTOR { 'queued.max.messages.kbytes' = '1', 'queued.min.messages' = '1', 'max.partition.fetch.bytes' = '1024' };
+      CREATE KAFKA CLIENT kafka_main
+        CONFIG {
+          'bootstrap.servers' = '{{kafka_addr}}'
+        };
+      CREATE KAFKA TOPIC INGESTOR kafka_bounded_ingestor
+        FROM kafka_bounded TOPIC 'bounded_input_{{test_id}}'
+        OFFSET BY CONSUMER GROUP 'nervix_cucumber_bounded_{{test_id}}' START AT EARLIEST
+        MODE NO ACK
+        ON QUIESCE SUSPEND DECODE USING bounded_event_codec
+        TO bounded_events
+        INHERIT ALL
+        UNPARAMETRIZED
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
+      CREATE KAFKA TOPIC EMITTER kafka_bounded_forward
+        FROM bounded_events
+        ATTACHED
+        TO kafka_main TOPIC 'bounded_output_{{test_id}}'
+        MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s
+        ENCODE USING bounded_event_codec
+        INHERIT ALL
+        FLUSH EACH 500ms MAX BATCH SIZE 1MiB;
+      START;
+      """
+    And 4096 JSON messages with user id 42 are rapidly published to "KAFKA" input "bounded_input_{{test_id}}"
+    Then within "60s" the observed broker receives exactly 4096 messages
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
   @ingestor_group_programs
   Scenario Outline: Kafka NO ACK executes ingestor programs once for a collected ingest group
     Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    # Close the group on the sixteenth row, allowing delays between one-message polls.
+    And node-1 starts with runtime-ingest-group-max-rows = 16
+    And node-1 starts with runtime-ingest-group-idle-flush = 30s
+    And node-1 starts with runtime-unacknowledged-poll-batch = 1
+    And node-2 starts with runtime-ingest-group-max-rows = 16
+    And node-2 starts with runtime-ingest-group-idle-flush = 30s
+    And node-2 starts with runtime-unacknowledged-poll-batch = 1
+    And node-3 starts with runtime-ingest-group-max-rows = 16
+    And node-3 starts with runtime-ingest-group-idle-flush = 30s
+    And node-3 starts with runtime-unacknowledged-poll-batch = 1
     And a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus commands
       """
@@ -153,8 +287,7 @@ Feature: Kafka ingestion
         INHERIT ALL
         SET group_clock = now()
         UNPARAMETRIZED
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION grouped_events_subscription TO grouped_events;
       """
     And 16 JSON messages with user id 42 are rapidly published to "KAFKA" input "grouped_program_input_{{test_id}}"
@@ -203,8 +336,7 @@ Feature: Kafka ingestion
         TO mixed_events
         INHERIT ALL
         UNPARAMETRIZED
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION mixed_events_subscription TO mixed_events;
       """
     And these Kafka messages are rapidly published to topic "mixed_group_input_{{test_id}}"
@@ -253,7 +385,7 @@ Feature: Kafka ingestion
         FROM WIRE SCHEMA nested_event_wire
         TO SCHEMA nested_event;
       CREATE SCHEMA nested_tenant ( tenant STRING );
-      CREATE PARAMETRIZER by_nested_tenant SCHEMA nested_tenant TTL 5m;
+      CREATE PARAMETRIZER by_nested_tenant SCHEMA nested_tenant TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY nested_events SCHEMA nested_event PARAMETRIZED BY by_nested_tenant;
       CREATE KAFKA CLIENT kafka_main
         CONFIG {
@@ -268,8 +400,7 @@ Feature: Kafka ingestion
         INHERIT ALL
         PARAMETRIZED BY by_nested_tenant
         SET tenant = message.tenant
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION nested_events_subscription TO nested_events;
       """
     And these Kafka messages encoded as "<wire_format>" are rapidly published to topic "nested_group_input_{{test_id}}"
@@ -333,8 +464,7 @@ Feature: Kafka ingestion
         TO poison_events
         INHERIT ALL
         UNPARAMETRIZED
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION poison_events_subscription TO poison_events;
       """
     And these Kafka messages are rapidly published to topic "poison_input_{{test_id}}"
@@ -352,7 +482,7 @@ Feature: Kafka ingestion
       """
     And within "30s" the active session observes a server error containing
       """
-      ingestor 'poison_ingestor' general error in domain '{{domain}}': decode rejection
+      ingestor 'poison_ingestor' message error in domain '{{domain}}': decode rejection
       """
     And the last server error contains
       """
@@ -376,7 +506,7 @@ Feature: Kafka ingestion
       | 3            | ACK PARALLEL   | ACK PARALLEL MAX 8 BATCH TIMEOUT 500ms ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 5s |
 
   @decode_rejection
-  Scenario Outline: A Kafka ingestor that ignores general errors consumes a payload its codec refuses without reporting it, and counts it
+  Scenario Outline: A Kafka ingestor whose own arm drops a codec error consumes a payload its codec refuses without reporting it, and counts it
     Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus commands
@@ -407,11 +537,11 @@ Feature: Kafka ingestion
         OFFSET BY CONSUMER GROUP 'nervix_cucumber_ignored_poison_{{test_id}}' START AT EARLIEST
         MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 5s
         ON QUIESCE SUSPEND DECODE USING poison_event_codec
+        ON ANY ERROR DROP
         TO poison_events
         INHERIT ALL
         UNPARAMETRIZED
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR IGNORE;
+        FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION poison_events_subscription TO poison_events;
       """
     And these Kafka messages are rapidly published to topic "ignored_poison_input_{{test_id}}"
@@ -463,7 +593,7 @@ Feature: Kafka ingestion
         FROM WIRE SCHEMA notification_wire
         TO SCHEMA notification;
         CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
-        CREATE IF NOT EXISTS PARAMETRIZER by_kafka_notifications SCHEMA user_id_branch TTL 5m;
+        CREATE IF NOT EXISTS PARAMETRIZER by_kafka_notifications SCHEMA user_id_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
         CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_kafka_notifications;
         CREATE KAFKA CLIENT kafka_main
         CONFIG {
@@ -476,8 +606,7 @@ Feature: Kafka ingestion
         INHERIT ALL
         PARAMETRIZED BY by_kafka_notifications
         SET user_id = message.user_id
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE SUBSCRIPTION notifications_subscription TO notifications;
         START;
       """
@@ -528,7 +657,7 @@ Feature: Kafka ingestion
         OFFSET BY DOMAIN MODE NO ACK
         ON QUIESCE SUSPEND DECODE USING down_codec
         TO down_events INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION down_subscription TO down_events;
       START;
       """
@@ -576,8 +705,7 @@ Feature: Kafka ingestion
           RETRY POLICY BACKOFF 200ms MAX 1s
         ON QUIESCE SUSPEND DECODE USING refused_commit_codec
         TO refused_commit_records INHERIT ALL UNPARAMETRIZED
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION refused_commit_subscription TO refused_commit_records;
       START;
       """
@@ -614,9 +742,9 @@ Feature: Kafka ingestion
   # forty-five-second default can spend most of that wait on just one rebalance. Heartbeats every
   # second keep these live members present. LeaveGroup still has its independent five-second wait.
   # Held heartbeats also lapse that six-second session, after which a consumer closes without a
-  # LeaveGroup. DROP returns only once every instance has stopped, and instances that overrun their
-  # stop grace can take that long. The worker observation therefore runs while DROP is retiring the
-  # consumers, not after it returns.
+  # LeaveGroup. DROP returns only once every instance has stopped, which an instance that waits on its
+  # consumer's close can take that long to do. The worker observation therefore runs while DROP is
+  # retiring the consumers, not after it returns.
   @kafka_consumer_retirement
   Scenario Outline: A Kafka ingestor dropped on <cluster_size> nodes retires its consumers on the connector workers while another ingestor delivers
     Given a mock Kafka broker serves topic "retired_{{test_id}}"
@@ -631,10 +759,8 @@ Feature: Kafka ingestion
         FROM WIRE SCHEMA retired_event_wire TO SCHEMA retired_event;
       CREATE RELAY retired_events SCHEMA retired_event UNPARAMETRIZED;
       CREATE KAFKA CLIENT retiring_kafka CONFIG {
-        'bootstrap.servers' = '{{mock_kafka_addr}}',
-        'session.timeout.ms' = '6000',
-        'heartbeat.interval.ms' = '1000'
-      };
+        'bootstrap.servers' = '{{mock_kafka_addr}}'
+      } INGESTOR { 'session.timeout.ms' = '6000', 'heartbeat.interval.ms' = '1000' };
       CREATE KAFKA TOPIC INGESTOR retiring_ingestor
         FROM retiring_kafka TOPIC 'retired_{{test_id}}'
           OFFSET BY CONSUMER GROUP 'retired_group_{{test_id}}' START AT EARLIEST INSTANCES 8
@@ -642,14 +768,13 @@ Feature: Kafka ingestion
           RETRY POLICY BACKOFF 100ms MAX 1s
         ON QUIESCE SUSPEND DECODE USING retired_event_codec
         TO retired_events INHERIT ALL UNPARAMETRIZED
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE VHOST edge retire-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT intake ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR healthy_ingestor
         FROM intake MODE NO ACK ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING retired_event_codec
         TO retired_events INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION retirement_subscription TO retired_events;
       START;
       """
@@ -719,7 +844,7 @@ Feature: Kafka ingestion
         FROM WIRE SCHEMA event_wire
         TO SCHEMA event;
         CREATE IF NOT EXISTS SCHEMA tenant_branch ( tenant I64 );
-        CREATE IF NOT EXISTS PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m;
+        CREATE IF NOT EXISTS PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
         CREATE RELAY events SCHEMA routed_event PARAMETRIZED BY by_tenant;
         CREATE KAFKA CLIENT kafka_main
         CONFIG {
@@ -734,8 +859,7 @@ Feature: Kafka ingestion
         SET source_offset = metadata.offset
         WHERE message.user_id > 10
         PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE SUBSCRIPTION events_subscription TO events;
       """
     And Kafka message is published to topic "events_{{test_id}}" partition 0
@@ -830,8 +954,7 @@ Feature: Kafka ingestion
             first_route = coalesce(read_header('route'), 'absent'),
             route_count = count(read_headers('route'))
         UNPARAMETRIZED
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       CREATE SUBSCRIPTION sourced_events_subscription TO sourced_events;
       """
     And Kafka message with headers "route=primary,route=secondary,tenant=acme" is published to topic "sourced_events_{{test_id}}" partition 0
@@ -866,6 +989,79 @@ Feature: Kafka ingestion
       | 3            | 0             |
       | 3            | 1             |
 
+  # A header name is length-prefixed in a Kafka record, so it may hold a zero byte, and Kafka does
+  # not check that it is UTF-8. The names are written in hexadecimal: 74656e616e74006964 is
+  # tenant, a zero byte, then id; 74656e616e74 is tenant; 00726f757465 is a zero byte, then route;
+  # ff726f757465 is a byte that is not UTF-8, then route; 726f757465 is route.
+  Scenario Outline: Kafka reads a header name whole, zero bytes included, and skips a name that is not UTF-8
+    Given a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    And Kafka topic "named_headers_{{test_id}}" exists with 1 partitions
+    When these Plexus commands are executed
+      """
+      CREATE SCHEMA tenant_event ( user_id I64 );
+      CREATE WIRE JSON SCHEMA tenant_event_wire MODE STRICT ( user_id integer );
+      CREATE WIRE JSON CODEC tenant_event_codec
+        FROM WIRE SCHEMA tenant_event_wire
+        TO SCHEMA tenant_event;
+      CREATE SCHEMA named_header_event (
+        user_id I64,
+        first_tenant_id STRING OPTIONAL,
+        last_tenant_id STRING OPTIONAL,
+        tenant_ids I64,
+        tenant STRING OPTIONAL,
+        tenants I64,
+        zero_route STRING OPTIONAL,
+        route STRING OPTIONAL,
+        routes I64
+      );
+      CREATE RELAY named_header_events SCHEMA named_header_event UNPARAMETRIZED;
+      CREATE KAFKA CLIENT kafka_main
+        CONFIG {
+          'bootstrap.servers' = '{{kafka_addr}}'
+        };
+      CREATE KAFKA TOPIC INGESTOR named_header_ingestor
+        FROM kafka_main TOPIC 'named_headers_{{test_id}}'
+        OFFSET BY CONSUMER GROUP 'nervix_cucumber_named_headers_{{test_id}}' START AT EARLIEST
+        MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 5s
+        ON QUIESCE SUSPEND DECODE USING tenant_event_codec
+        TO named_header_events
+        INHERIT ALL
+        SET first_tenant_id = first(read_headers(bytes_to_utf8(hex_decode('74656e616e74006964')))),
+            last_tenant_id = last(read_headers(bytes_to_utf8(hex_decode('74656e616e74006964')))),
+            tenant_ids = count(read_headers(bytes_to_utf8(hex_decode('74656e616e74006964')))),
+            tenant = read_header('tenant'),
+            tenants = count(read_headers('tenant')),
+            zero_route = read_header(bytes_to_utf8(hex_decode('00726f757465'))),
+            route = read_header('route'),
+            routes = count(read_headers('route'))
+        UNPARAMETRIZED
+        FLUSH IMMEDIATE;
+      CREATE SUBSCRIPTION named_header_events_subscription TO named_header_events;
+      START;
+      """
+    And Kafka message with hex-named headers "74656e616e74006964=orders,74656e616e74=acme,74656e616e74006964=invoices,00726f757465=lead,ff726f757465=hidden,726f757465=primary" is published to topic "named_headers_{{test_id}}" partition 0
+      """
+      {"user_id":21}
+      """
+    And Kafka message with hex-named headers "" is published to topic "named_headers_{{test_id}}" partition 0
+      """
+      {"user_id":22}
+      """
+    Then within "30s" the relay subscription receives payloads containing all fragments
+      """
+      "user_id":21 | "first_tenant_id":"orders" | "last_tenant_id":"invoices" | "tenant_ids":2 | "tenant":"acme" | "tenants":1 | "zero_route":"lead" | "route":"primary" | "routes":1
+      "user_id":22 | "tenant_ids":0 | "tenants":0 | "routes":0
+      """
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
   Scenario Outline: Kafka ACK PARALLEL blocks downstream publish after immediate NoAck
     Given runtime replication is configured with replica count <replica_count> and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
@@ -886,7 +1082,7 @@ Feature: Kafka ingestion
         FROM WIRE SCHEMA notification_wire
         TO SCHEMA notification;
         CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
-        CREATE IF NOT EXISTS PARAMETRIZER by_kafka_notifications SCHEMA user_id_branch TTL 5m;
+        CREATE IF NOT EXISTS PARAMETRIZER by_kafka_notifications SCHEMA user_id_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
         CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_kafka_notifications;
         CREATE KAFKA CLIENT kafka_main
         CONFIG {
@@ -899,12 +1095,10 @@ Feature: Kafka ingestion
         INHERIT ALL
         PARAMETRIZED BY by_kafka_notifications
         SET user_id = message.user_id
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE KAFKA TOPIC EMITTER kafka_forward FROM notifications TO kafka_main TOPIC 'notifications_out_{{test_id}}' MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING notification_codec
         INHERIT ALL
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         START;
       """
     And emitter "kafka_forward" enters fault mode
@@ -943,7 +1137,7 @@ Feature: Kafka ingestion
         FROM WIRE SCHEMA notification_wire
         TO SCHEMA notification;
         CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
-        CREATE IF NOT EXISTS PARAMETRIZER by_kafka_notifications SCHEMA user_id_branch TTL 5m;
+        CREATE IF NOT EXISTS PARAMETRIZER by_kafka_notifications SCHEMA user_id_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
         CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_kafka_notifications;
         CREATE KAFKA CLIENT kafka_main
         CONFIG {
@@ -956,12 +1150,10 @@ Feature: Kafka ingestion
         INHERIT ALL
         PARAMETRIZED BY by_kafka_notifications
         SET user_id = message.user_id
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE KAFKA TOPIC EMITTER kafka_forward FROM notifications TO kafka_main TOPIC 'notifications_out_{{test_id}}' MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING notification_codec
         INHERIT ALL
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         START;
       """
     And emitter "kafka_forward" enters stall mode
@@ -1001,7 +1193,7 @@ Feature: Kafka ingestion
         FROM WIRE SCHEMA notification_wire
         TO SCHEMA notification;
         CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
-        CREATE IF NOT EXISTS PARAMETRIZER by_kafka_notifications SCHEMA user_id_branch TTL 5m;
+        CREATE IF NOT EXISTS PARAMETRIZER by_kafka_notifications SCHEMA user_id_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
         CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_kafka_notifications;
         CREATE KAFKA CLIENT kafka_main
         CONFIG {
@@ -1014,12 +1206,10 @@ Feature: Kafka ingestion
         INHERIT ALL
         PARAMETRIZED BY by_kafka_notifications
         SET user_id = message.user_id
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE KAFKA TOPIC EMITTER kafka_forward FROM notifications TO kafka_main TOPIC 'notifications_out_{{test_id}}' MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING notification_codec
         INHERIT ALL
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         START;
       """
     And emitter "kafka_forward" enters stall mode
@@ -1059,7 +1249,7 @@ Feature: Kafka ingestion
         FROM WIRE SCHEMA notification_wire
         TO SCHEMA notification;
         CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
-        CREATE IF NOT EXISTS PARAMETRIZER by_kafka_notifications SCHEMA user_id_branch TTL 5m;
+        CREATE IF NOT EXISTS PARAMETRIZER by_kafka_notifications SCHEMA user_id_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
         CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_kafka_notifications;
         CREATE KAFKA CLIENT kafka_main
         CONFIG {
@@ -1072,8 +1262,7 @@ Feature: Kafka ingestion
         INHERIT ALL
         PARAMETRIZED BY by_kafka_notifications
         SET user_id = message.user_id
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE SUBSCRIPTION notifications_subscription TO notifications;
         START;
       """
@@ -1115,7 +1304,7 @@ Feature: Kafka ingestion
         FROM WIRE SCHEMA notification_wire
         TO SCHEMA notification;
         CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
-        CREATE IF NOT EXISTS PARAMETRIZER by_kafka_notifications SCHEMA user_id_branch TTL 5m;
+        CREATE IF NOT EXISTS PARAMETRIZER by_kafka_notifications SCHEMA user_id_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
         CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_kafka_notifications;
         CREATE KAFKA CLIENT kafka_main
         CONFIG {
@@ -1128,12 +1317,10 @@ Feature: Kafka ingestion
         INHERIT ALL
         PARAMETRIZED BY by_kafka_notifications
         SET user_id = message.user_id
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE KAFKA TOPIC EMITTER kafka_forward FROM notifications DETACHED TO kafka_main TOPIC 'notifications_out_{{test_id}}' MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING notification_codec
         INHERIT ALL
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE SUBSCRIPTION notifications_subscription TO notifications;
         START;
       """
@@ -1173,7 +1360,7 @@ Feature: Kafka ingestion
         FROM WIRE SCHEMA notification_wire
         TO SCHEMA notification;
         CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
-        CREATE IF NOT EXISTS PARAMETRIZER by_kafka_notifications SCHEMA user_id_branch TTL 5m;
+        CREATE IF NOT EXISTS PARAMETRIZER by_kafka_notifications SCHEMA user_id_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
         CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_kafka_notifications;
         CREATE KAFKA CLIENT kafka_main
         CONFIG {
@@ -1186,12 +1373,10 @@ Feature: Kafka ingestion
         INHERIT ALL
         PARAMETRIZED BY by_kafka_notifications
         SET user_id = message.user_id
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE KAFKA TOPIC EMITTER kafka_forward FROM notifications TO kafka_main TOPIC 'notifications_out_{{test_id}}' MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING notification_codec
         INHERIT ALL
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE SUBSCRIPTION notifications_subscription TO notifications;
         START;
       """
@@ -1234,7 +1419,7 @@ Feature: Kafka ingestion
         FROM WIRE SCHEMA notification_wire
         TO SCHEMA notification;
         CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
-        CREATE IF NOT EXISTS PARAMETRIZER by_kafka_notifications SCHEMA user_id_branch TTL 5m;
+        CREATE IF NOT EXISTS PARAMETRIZER by_kafka_notifications SCHEMA user_id_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
         CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_kafka_notifications;
         CREATE RELAY forwarded_notifications SCHEMA notification PARAMETRIZED BY by_kafka_notifications;
         CREATE KAFKA CLIENT kafka_main
@@ -1248,8 +1433,7 @@ Feature: Kafka ingestion
         INHERIT ALL
         PARAMETRIZED BY by_kafka_notifications
         SET user_id = message.user_id
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE DEDUPLICATOR passthrough FROM notifications
         DETACHED
         DEDUPLICATE ON input.user_id
@@ -1260,8 +1444,7 @@ Feature: Kafka ingestion
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE KAFKA TOPIC EMITTER kafka_forward FROM forwarded_notifications TO kafka_main TOPIC 'notifications_out_{{test_id}}' MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING notification_codec
         INHERIT ALL
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE SUBSCRIPTION notifications_subscription TO notifications;
         START;
       """
@@ -1305,7 +1488,7 @@ Feature: Kafka ingestion
         FROM WIRE SCHEMA notification_wire
         TO SCHEMA notification;
         CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
-        CREATE IF NOT EXISTS PARAMETRIZER by_kafka_notifications SCHEMA user_id_branch TTL 5m;
+        CREATE IF NOT EXISTS PARAMETRIZER by_kafka_notifications SCHEMA user_id_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
         CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_kafka_notifications;
         CREATE RELAY forwarded_notifications SCHEMA notification PARAMETRIZED BY by_kafka_notifications;
         CREATE KAFKA CLIENT kafka_main
@@ -1319,8 +1502,7 @@ Feature: Kafka ingestion
         INHERIT ALL
         PARAMETRIZED BY by_kafka_notifications
         SET user_id = message.user_id
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE DEDUPLICATOR passthrough FROM notifications
         DEDUPLICATE ON input.user_id
         MAX TIME 10m
@@ -1330,8 +1512,7 @@ Feature: Kafka ingestion
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE KAFKA TOPIC EMITTER kafka_forward FROM forwarded_notifications TO kafka_main TOPIC 'notifications_out_{{test_id}}' MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING notification_codec
         INHERIT ALL
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE SUBSCRIPTION forwarded_notifications_subscription TO forwarded_notifications;
         CREATE SUBSCRIPTION notifications_subscription TO notifications;
         START;
@@ -1393,8 +1574,7 @@ Feature: Kafka ingestion
         TO notifications
         INHERIT ALL
         UNPARAMETRIZED
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
         CREATE SUBSCRIPTION notifications_subscription TO notifications;
         START;
       """
@@ -1421,13 +1601,13 @@ Feature: Kafka ingestion
       | 3            | DOMAIN                                                              |
 
   @kafka_owned_broker_state
-  Scenario Outline: CREATE KAFKA CLIENT refuses a Kafka CONFIG that lets a consumer create topics
+  Scenario Outline: CREATE KAFKA CLIENT accepts a Kafka CONFIG that lets a consumer ask its broker to create topics
     Given a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus statements
       """
       CREATE UNPACED DOMAIN {{domain}};
       """
-    When these Plexus statements fail with "client config key 'allow.auto.create.topics' is reserved for Nervix"
+    When these Plexus statements are executed on the leader node
       """
       CREATE KAFKA CLIENT kafka_main
       CONFIG {
@@ -1435,14 +1615,6 @@ Feature: Kafka ingestion
         'allow.auto.create.topics' = 'true'
       };
       """
-    And these Plexus statements are executed on the leader node
-      """
-      CREATE KAFKA CLIENT kafka_main
-      CONFIG {
-        'bootstrap.servers' = '{{kafka_addr}}'
-      };
-      """
-
     Examples:
       | cluster_size |
       | 1            |
@@ -1478,16 +1650,14 @@ Feature: Kafka ingestion
         TO notifications
         INHERIT ALL
         UNPARAMETRIZED
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
         CREATE KAFKA TOPIC INGESTOR kafka_grouped
         FROM kafka_main TOPIC 'dropped_{{test_id}}' OFFSET BY CONSUMER GROUP 'operator_{{test_id}}' START AT EARLIEST MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 1s
         ON QUIESCE SUSPEND DECODE USING notification_codec
         TO notifications
         INHERIT ALL
         UNPARAMETRIZED
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
         CREATE SUBSCRIPTION notifications_subscription TO notifications;
         START;
       """

@@ -5,7 +5,7 @@ use std::num::NonZeroUsize;
 
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_models::{
-    AlterClient, AlterDeduplicator, AlterDeduplicatorOperation, AlterEmitter,
+    AlterClient, AlterClientOperation, AlterDeduplicator, AlterDeduplicatorOperation, AlterEmitter,
     AlterEmitterOperation, AlterGenerator, AlterGeneratorOperation, AlterIngestor,
     AlterIngestorOperation, AlterJunction, AlterParametrizer, AlterParametrizerOperation,
     AlterPlacement, AlterPlacementOperation, AlterProcessorOperation, AlterReingestor, AlterRelay,
@@ -41,7 +41,7 @@ use strum::IntoEnumIterator as _;
 
 use crate::{
     Arbitrary, Domain, GeneratedName,
-    route::{RouteBranch, RouteFlush, RouteShape},
+    route::{ParametrizationScope, RouteFlush, RouteShape},
 };
 
 /// The most items a generated operation list, member list or binding list holds.
@@ -134,6 +134,10 @@ pub enum StatementVariant {
     AlterIngestor,
     AlterReingestor,
     AlterGenerator,
+    AlterWindowProcessor,
+    AlterCorrelator,
+    AlterInferencer,
+    AlterWasmProcessor,
     AlterPlacement,
     Drop,
     DropNode,
@@ -222,6 +226,10 @@ impl StatementVariant {
             Statement::AlterIngestor(_) => Self::AlterIngestor,
             Statement::AlterReingestor(_) => Self::AlterReingestor,
             Statement::AlterGenerator(_) => Self::AlterGenerator,
+            Statement::AlterWindowProcessor(_) => Self::AlterWindowProcessor,
+            Statement::AlterCorrelator(_) => Self::AlterCorrelator,
+            Statement::AlterInferencer(_) => Self::AlterInferencer,
+            Statement::AlterWasmProcessor(_) => Self::AlterWasmProcessor,
             Statement::AlterClient(_) => Self::AlterClient,
             Statement::AlterPlacement(_) => Self::AlterPlacement,
             Statement::AlterParametrizer(_) => Self::AlterParametrizer,
@@ -298,9 +306,9 @@ enum EmitterOperationForm {
     DropBatch,
     SetFlush,
     ErrorArms,
-    SetGeneralError,
     Envelope,
     SetInstances,
+    SetLostInFlight,
 }
 
 /// One targeted change an emitter's envelope takes.
@@ -318,9 +326,6 @@ impl Arbitrary<'_> {
         let ack_unit =
             std::time::Duration::from_nanos(self.entropy.boundary_biased(1..=1_000_000_000));
         let assignments = vec![
-            nervix_models::ClusterParameterChange::PayloadUnfoldLimit(
-                self.entropy.boundary_biased(1..=u64::from(u32::MAX)),
-            ),
             nervix_models::ClusterParameterChange::RemoteAckAliveInterval(ack_unit),
             nervix_models::ClusterParameterChange::RemoteAckSweepInterval(ack_unit),
             nervix_models::ClusterParameterChange::RemoteRelayTotalTimeout(ack_unit * 50),
@@ -612,7 +617,7 @@ impl Arbitrary<'_> {
             StatementVariant::AlterParametrizer => {
                 let operations =
                     self.operations(|arbitrary| AlterParametrizerOperation::SetPartitions {
-                        partitions: arbitrary.branch_partitions(),
+                        partitions: arbitrary.parametrizer_partitions(),
                     });
                 Statement::AlterParametrizer(AlterParametrizer {
                     parametrizer: self.name(),
@@ -693,20 +698,58 @@ impl Arbitrary<'_> {
             }
             StatementVariant::AlterClient => {
                 let client = self.name();
-                let mut config = self.config_entries();
-                if config.is_empty() {
-                    config.push(nervix_models::ClientConfigEntry {
-                        key: self.string(),
-                        value: self.string(),
-                    });
-                }
-                Statement::AlterClient(AlterClient { client, config })
+                let operation = if self.entropy.flag() {
+                    AlterClientOperation::SetMaxRequests(self.client_request_count())
+                } else {
+                    let mut config = self.config_entries();
+                    if config.is_empty() {
+                        config.push(nervix_models::ClientConfigEntry {
+                            key: self.string(),
+                            value: self.string(),
+                        });
+                    }
+                    let block = if self.entropy.flag() {
+                        nervix_models::ClientConfigBlock::Ingestor
+                    } else if self.entropy.flag() {
+                        nervix_models::ClientConfigBlock::Emitter
+                    } else {
+                        nervix_models::ClientConfigBlock::Global
+                    };
+                    let mut patch = nervix_models::ClientConfig::default();
+                    *patch.block_mut(block) = config;
+                    AlterClientOperation::SetConfig(patch)
+                };
+                Statement::AlterClient(AlterClient { client, operation })
             }
             StatementVariant::AlterGenerator => {
                 let operations = self.operations(Self::alter_generator_operation);
                 Statement::AlterGenerator(AlterGenerator {
                     generator: self.name(),
                     operations,
+                })
+            }
+            StatementVariant::AlterWindowProcessor => {
+                Statement::AlterWindowProcessor(nervix_models::AlterWindowProcessor {
+                    window_processor: self.name(),
+                    operations: self.operations(Self::alter_error_arms_operation),
+                })
+            }
+            StatementVariant::AlterCorrelator => {
+                Statement::AlterCorrelator(nervix_models::AlterCorrelator {
+                    correlator: self.name(),
+                    operations: self.operations(Self::alter_error_arms_operation),
+                })
+            }
+            StatementVariant::AlterInferencer => {
+                Statement::AlterInferencer(nervix_models::AlterInferencer {
+                    inferencer: self.name(),
+                    operations: self.operations(Self::alter_error_arms_operation),
+                })
+            }
+            StatementVariant::AlterWasmProcessor => {
+                Statement::AlterWasmProcessor(nervix_models::AlterWasmProcessor {
+                    wasm_processor: self.name(),
+                    operations: self.operations(Self::alter_error_arms_operation),
                 })
             }
             StatementVariant::AlterPlacement => {
@@ -1322,18 +1365,19 @@ impl Arbitrary<'_> {
     }
 
     /// An operation every processor `ALTER` shares. `parametrization` says whether the processor
-    /// declares its branch node-wide, which a reingestor, parametrization per route, does not.
+    /// declares its parametrization node-wide, which a reingestor, parametrization per route, does
+    /// not.
     fn alter_processor_operation(
         &mut self,
         shape: RouteShape,
         parametrization: bool,
     ) -> AlterProcessorOperation {
-        let route_branch = if parametrization {
-            RouteBranch::NodeWide
+        let scope = if parametrization {
+            ParametrizationScope::NodeWide
         } else {
-            RouteBranch::PerRoute
+            ParametrizationScope::PerRoute
         };
-        let choices = if parametrization { 17 } else { 16 };
+        let choices = if parametrization { 18 } else { 17 };
         match self.entropy.byte() % choices {
             0 => AlterProcessorOperation::AddFrom {
                 relay: self.name(),
@@ -1372,19 +1416,36 @@ impl Arbitrary<'_> {
                 }
             }
             12 => AlterProcessorOperation::AddRoute {
-                route: self.single_route(shape, RouteFlush::Required, route_branch),
+                route: self.single_route(shape, RouteFlush::Required, scope),
             },
             13 => AlterProcessorOperation::DropRoute { relay: self.name() },
             14 => AlterProcessorOperation::ReplaceRoute {
-                route: self.single_route(shape, RouteFlush::Required, route_branch),
+                route: self.single_route(shape, RouteFlush::Required, scope),
             },
             15 => AlterProcessorOperation::AlterRouteErrorArms {
                 relay: self.name(),
                 alteration: self.error_arms_alteration(),
             },
-            _ => AlterProcessorOperation::SetParametrization {
-                parametrization: self.branch_selection(),
+            16 => AlterProcessorOperation::AlterErrorArms {
+                alteration: self.error_arms_alteration(),
             },
+            _ => AlterProcessorOperation::SetParametrization {
+                parametrization: self.node_parametrization(),
+            },
+        }
+    }
+
+    /// One operation of an `ALTER` that changes only a processor's error arms.
+    fn alter_error_arms_operation(&mut self) -> nervix_models::AlterErrorArmsOperation {
+        if self.entropy.flag() {
+            nervix_models::AlterErrorArmsOperation::AlterErrorArms {
+                alteration: self.error_arms_alteration(),
+            }
+        } else {
+            nervix_models::AlterErrorArmsOperation::AlterRouteErrorArms {
+                relay: self.name(),
+                alteration: self.error_arms_alteration(),
+            }
         }
     }
 
@@ -1392,9 +1453,9 @@ impl Arbitrary<'_> {
         &mut self,
         shape: RouteShape,
         flush: RouteFlush,
-        branch: RouteBranch,
+        scope: ParametrizationScope,
     ) -> nervix_models::ProcessorOutput {
-        self.processor_outputs(shape, flush, branch)
+        self.processor_outputs(shape, flush, scope)
             .routes
             .into_iter()
             .next()
@@ -1417,7 +1478,6 @@ impl Arbitrary<'_> {
             EmitterOperationForm::SetAttachment,
             EmitterOperationForm::SetFlush,
             EmitterOperationForm::ErrorArms,
-            EmitterOperationForm::SetGeneralError,
         ];
         let capabilities = kind.capabilities();
         if let EmitterReferenceKind::Client(_) | EmitterReferenceKind::StorageClient(_) =
@@ -1443,6 +1503,14 @@ impl Arbitrary<'_> {
         }
         if !plexus || capabilities.instancing.refusal(kind).is_none() {
             forms.push(EmitterOperationForm::SetInstances);
+        }
+        if !plexus
+            || capabilities
+                .lost_in_flight
+                .alteration_refusal(kind)
+                .is_none()
+        {
+            forms.push(EmitterOperationForm::SetLostInFlight);
         }
         forms
     }
@@ -1510,14 +1578,14 @@ impl Arbitrary<'_> {
             EmitterOperationForm::ErrorArms => AlterEmitterOperation::AlterErrorArms {
                 alteration: self.error_arms_alteration(),
             },
-            EmitterOperationForm::SetGeneralError => AlterEmitterOperation::SetGeneralError {
-                policy: self.general_error_policy(),
-            },
             EmitterOperationForm::Envelope => AlterEmitterOperation::AlterEnvelope {
                 alteration: Box::new(self.envelope_alteration(kind)),
             },
             EmitterOperationForm::SetInstances => AlterEmitterOperation::SetInstances {
                 instances: self.emitter_instances_of(kind),
+            },
+            EmitterOperationForm::SetLostInFlight => AlterEmitterOperation::SetLostInFlight {
+                action: self.entropy.pick(nervix_models::LostInFlightAction::ALL),
             },
         }
     }
@@ -1715,7 +1783,7 @@ impl Arbitrary<'_> {
                 route: self.single_route(
                     RouteShape::Transforming,
                     RouteFlush::Required,
-                    RouteBranch::PerRoute,
+                    ParametrizationScope::PerRoute,
                 ),
             },
             9 => AlterIngestorOperation::DropRoute { relay: self.name() },
@@ -1723,7 +1791,7 @@ impl Arbitrary<'_> {
                 route: self.single_route(
                     RouteShape::Transforming,
                     RouteFlush::Required,
-                    RouteBranch::PerRoute,
+                    ParametrizationScope::PerRoute,
                 ),
             },
             11 => AlterIngestorOperation::AlterRoute {
@@ -1742,8 +1810,8 @@ impl Arbitrary<'_> {
                 relay: self.name(),
                 alteration: self.error_arms_alteration(),
             },
-            _ => AlterIngestorOperation::SetGeneralError {
-                policy: self.general_error_policy(),
+            _ => AlterIngestorOperation::AlterErrorArms {
+                alteration: self.error_arms_alteration(),
             },
         }
     }
@@ -1755,13 +1823,13 @@ impl Arbitrary<'_> {
                 each: self.clock_period(),
             },
             2 => AlterGeneratorOperation::SetParametrization {
-                parametrization: self.branch_selection(),
+                parametrization: self.node_parametrization(),
             },
             3 => AlterGeneratorOperation::AddRoute {
                 route: self.single_route(
                     RouteShape::SetOnly,
                     RouteFlush::Required,
-                    RouteBranch::NodeWide,
+                    ParametrizationScope::NodeWide,
                 ),
             },
             4 => AlterGeneratorOperation::DropRoute { relay: self.name() },
@@ -1773,7 +1841,7 @@ impl Arbitrary<'_> {
                 route: self.single_route(
                     RouteShape::SetOnly,
                     RouteFlush::Required,
-                    RouteBranch::NodeWide,
+                    ParametrizationScope::NodeWide,
                 ),
             },
         }

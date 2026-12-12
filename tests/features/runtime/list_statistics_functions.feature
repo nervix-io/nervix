@@ -50,8 +50,7 @@ Feature: Statistics over one list
         TO series_in
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+          FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       CREATE JUNCTION describe_series
         FROM series_in
         UNPARAMETRIZED
@@ -126,8 +125,7 @@ Feature: Statistics over one list
         TO probes
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+          FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       CREATE JUNCTION probe_statistics
         FROM probes
         UNPARAMETRIZED
@@ -183,7 +181,7 @@ Feature: Statistics over one list
       );
       CREATE JAQ JSON CODEC history_codec TO SCHEMA history_reading WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
       CREATE SCHEMA history_branch_schema (tenant STRING);
-      CREATE PARAMETRIZER history_branch SCHEMA history_branch_schema TTL 5m;
+      CREATE PARAMETRIZER history_branch SCHEMA history_branch_schema TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY history_readings SCHEMA history_reading PARAMETRIZED BY history_branch;
       CREATE RELAY history_summaries SCHEMA history_summary PARAMETRIZED BY history_branch;
       CREATE VHOST edge history-{{test_id}}.example.com;
@@ -192,7 +190,7 @@ Feature: Statistics over one list
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING history_codec
         TO history_readings INHERIT ALL PARAMETRIZED BY history_branch
         SET tenant = message.tenant
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       CREATE WINDOW PROCESSOR history_window FROM history_readings WIDTH 2 MESSAGES STEP 2 MESSAGES
         PARAMETRIZED BY history_branch TO history_summaries
         SET tenant = FIRST(input.tenant),

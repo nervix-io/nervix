@@ -5,7 +5,8 @@
 //!
 //! - **Owns.** How a NATS ingestor's client connects, for the `NATS SUBJECT` and the `NATS STREAM`
 //!   ingestor alike: it reports its connection's loss to the instance instead of reconnecting in
-//!   the background, and hands each refusal notice of the server to the instance's entity. The
+//!   the background, hands each refusal notice of the server to the instance's entity, and gives
+//!   each subscription the capacity its entity asks for. The
 //!   queue subscription each `NATS SUBJECT` instance reads through, its end when the connection is
 //!   lost or the server refuses the subscription, after every message the client received before
 //!   that, and each message's borrowed headers, subject and reply metadata, which a `NATS STREAM`
@@ -36,6 +37,8 @@
     )
 )]
 
+use std::num::NonZeroUsize;
+
 use async_nats::{
     Client as NatsClient, ConnectError, Event as NatsEvent, Message as NatsMessage, Subscriber,
 };
@@ -49,7 +52,7 @@ use nervix_connector::{
     IngestorResume,
 };
 use nervix_execution::Executor;
-use nervix_models::{ClientConfigEntry, NatsQueueGroupName, NatsSubjectName};
+use nervix_models::{ClientConfigEntry, ConnectorKind, NatsQueueGroupName, NatsSubjectName};
 use nervix_primitives::sync::mpsc::{self, error::TrySendError};
 use thiserror::Error;
 
@@ -57,8 +60,6 @@ use crate::{
     answer::{NatsAnswer, NatsRefusalWatch, NatsRefusals},
     client::{NatsClientOptions, NatsClientOptionsError},
 };
-
-const NATS: &str = "nats";
 
 /// The lost connections a client holds for its instance until the instance hears of them: one,
 /// because an instance ends its subscription or its pull on the first.
@@ -72,22 +73,35 @@ const NATS: &str = "nats";
 )]
 pub(crate) const PENDING_LOSS_SIGNALS: usize = 1;
 
+/// How many messages each subscription of a NATS ingestor's connection holds before its instance
+/// reads them. The driver drops what arrives for a full subscription.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NatsSubscriptionCapacity {
+    /// The driver's own default, which a `NATS SUBJECT` subscription keeps: Core NATS pushes each
+    /// message the moment it is published, and the driver drops what does not fit as a slow
+    /// consumer.
+    Driver,
+    /// Exactly this many messages: a `NATS STREAM` pull's inbox, which holds every delivery one
+    /// pull request may bring.
+    Messages(NonZeroUsize),
+}
+
 /// Why a NATS ingestor could not connect or subscribe.
 #[derive(Debug, Error)]
 pub enum NatsSubjectIngestorError {
-    #[error("invalid NATS client configuration")]
+    #[error("invalid {connector} client configuration", connector = ConnectorKind::Nats)]
     ClientConfig,
-    #[error("failed to prepare NATS client credentials on the node executor")]
+    #[error("failed to prepare {connector} client credentials on the node executor", connector = ConnectorKind::Nats)]
     ClientPreparation,
-    #[error("failed to connect NATS client")]
+    #[error("failed to connect {connector} client", connector = ConnectorKind::Nats)]
     Connect,
-    #[error("failed to subscribe to NATS subject '{subject}'")]
+    #[error("failed to subscribe to {connector} subject '{subject}'", connector = ConnectorKind::Nats)]
     Subscribe { subject: String },
-    #[error("failed to flush the NATS subscription")]
+    #[error("failed to flush the {connector} subscription", connector = ConnectorKind::Nats)]
     Flush,
     /// The client lost its connection to the server, which ends the subscription that connection
     /// carried.
-    #[error("NATS connection lost")]
+    #[error("{connector} connection lost", connector = ConnectorKind::Nats)]
     ConnectionLost,
 }
 
@@ -172,7 +186,14 @@ impl NatsSubjectIngestorPlan {
         let (lost, connection_lost) = mpsc::channel(PENDING_LOSS_SIGNALS);
         let (refusals, refused) =
             NatsRefusals::channel(NatsSubjectIngestor::KIND.external_outcomes());
-        let client = Self::client_from_config(executor, &self.config, lost, refusals).await?;
+        let client = Self::client_from_config(
+            executor,
+            &self.config,
+            lost,
+            refusals,
+            NatsSubscriptionCapacity::Driver,
+        )
+        .await?;
         let subscriber = client
             .queue_subscribe(
                 self.subject.as_str().to_string(),
@@ -195,9 +216,9 @@ impl NatsSubjectIngestorPlan {
         })
     }
 
-    /// Connects a client that signals `lost` when it loses its connection to the server, and
-    /// leaves in `refusals` each notice of its server that refuses one of its publishes or
-    /// subscriptions.
+    /// Connects a client that signals `lost` when it loses its connection to the server, leaves in
+    /// `refusals` each notice of its server that refuses one of its publishes or subscriptions, and
+    /// gives each of its subscriptions `subscriptions` as its capacity.
     ///
     /// The host reopens a lost connection on its own reconnect cadence, so the client reports the
     /// loss instead of reconnecting in the background. The client cannot be told to make no
@@ -210,6 +231,7 @@ impl NatsSubjectIngestorPlan {
         config: &[ClientConfigEntry],
         lost: mpsc::Sender<()>,
         refusals: NatsRefusals,
+        subscriptions: NatsSubscriptionCapacity,
     ) -> NatsSubjectIngestorResult<NatsClient> {
         let prepared = match NatsClientOptions::from_config(executor, config).await {
             Ok(prepared) => prepared,
@@ -223,7 +245,7 @@ impl NatsSubjectIngestorPlan {
                 return Err(report.change_context(context));
             }
         };
-        let options = prepared
+        let mut options = prepared
             .options
             .max_reconnects(1)
             .event_callback(move |event| {
@@ -236,6 +258,9 @@ impl NatsSubjectIngestorPlan {
                     }
                 }
             });
+        if let NatsSubscriptionCapacity::Messages(capacity) = subscriptions {
+            options = options.subscription_capacity(capacity.get());
+        }
         let connected = options.connect(prepared.address).await;
         match connected {
             Ok(client) => Ok(client),
@@ -355,7 +380,9 @@ impl NatsSubjectIngestor {
         operation: IngestorError,
     ) -> Report<IngestorError> {
         if NatsAnswer::misconfigures(&failure, Self::KIND.external_outcomes()) {
-            return failure.change_context(IngestorError::Misconfigured { connector: NATS });
+            return failure.change_context(IngestorError::Misconfigured {
+                connector: ConnectorKind::Nats.keyword(),
+            });
         }
         failure.change_context(operation)
     }
@@ -395,8 +422,8 @@ impl IngestorConnector for NatsSubjectIngestor {
         Ok(())
     }
 
-    /// Connects and subscribes when the instance holds no subscription. A login the server refuses
-    /// is the setup's, which the host shows and tries again at its slowest.
+    /// Connects and subscribes when the instance holds no subscription. The host shows a refused
+    /// login as `misconfigured:` and retries from the initial reconnect delay up to its maximum.
     async fn resume(&mut self, _host: &IngestorHost) -> IngestorResult<IngestorResume> {
         if self.subscription.is_none() {
             let subscribed = self.plan.subscribe(&self.executor).await;
@@ -405,7 +432,9 @@ impl IngestorConnector for NatsSubjectIngestor {
                 Err(failure) => {
                     return Err(Self::beneath(
                         failure,
-                        IngestorError::Resume { connector: NATS },
+                        IngestorError::Resume {
+                            connector: ConnectorKind::Nats.keyword(),
+                        },
                     ));
                 }
             }
@@ -441,30 +470,35 @@ impl BrokerIngestorConnector for NatsSubjectIngestor {
                 gathered: Vec::new(),
             });
         };
-        let message = match receipt {
-            NatsReceipt::Message(message) => message,
-            NatsReceipt::Ended => {
-                // The subscription ended with its connection. The host shows the loss as a
-                // transient status and resumes the instance on its reconnect cadence, which
-                // connects again.
-                self.subscription = None;
-                return Err(Report::new(NatsSubjectIngestorError::ConnectionLost)
-                    .change_context(IngestorError::Read { connector: NATS }));
-            }
-            NatsReceipt::Refused(refusal) => {
-                // The server delivers nothing to a subscription it refused, so the instance lets it
-                // go and the host shows the setup's refusal until a subscription is admitted.
-                self.subscription = None;
-                let refused =
-                    Report::new(refusal).change_context(NatsSubjectIngestorError::Subscribe {
-                        subject: self.plan.subject.as_str().to_string(),
-                    });
-                return Err(Self::beneath(
-                    refused,
-                    IngestorError::Read { connector: NATS },
-                ));
-            }
-        };
+        let message =
+            match receipt {
+                NatsReceipt::Message(message) => message,
+                NatsReceipt::Ended => {
+                    // The subscription ended with its connection. The host shows the loss as a
+                    // transient status and resumes the instance on its reconnect cadence, which
+                    // connects again.
+                    self.subscription = None;
+                    return Err(Report::new(NatsSubjectIngestorError::ConnectionLost)
+                        .change_context(IngestorError::Read {
+                            connector: ConnectorKind::Nats.keyword(),
+                        }));
+                }
+                NatsReceipt::Refused(refusal) => {
+                    // The server delivers nothing to a subscription it refused, so the instance lets it
+                    // go and the host shows the setup's refusal until a subscription is admitted.
+                    self.subscription = None;
+                    let refused =
+                        Report::new(refusal).change_context(NatsSubjectIngestorError::Subscribe {
+                            subject: self.plan.subject.as_str().to_string(),
+                        });
+                    return Err(Self::beneath(
+                        refused,
+                        IngestorError::Read {
+                            connector: ConnectorKind::Nats.keyword(),
+                        },
+                    ));
+                }
+            };
         Ok(IngestorBatch::Messages(vec![NatsSubjectIngestorMessage {
             headers: NatsMessageHeaders { message },
             position: (),
@@ -652,7 +686,7 @@ mod tests {
         let error = resumed.expect_err("a refused login subscribes nothing");
         assert!(matches!(
             error.current_context(),
-            IngestorError::Misconfigured { connector: NATS }
+            IngestorError::Misconfigured { connector } if *connector == ConnectorKind::Nats.keyword()
         ));
         assert_eq!(
             error.downcast_ref::<NatsAnswer>(),
@@ -710,7 +744,7 @@ mod tests {
         };
         assert!(matches!(
             error.current_context(),
-            IngestorError::Misconfigured { connector: NATS }
+            IngestorError::Misconfigured { connector } if *connector == ConnectorKind::Nats.keyword()
         ));
         assert_eq!(
             error.downcast_ref::<NatsAnswer>(),
@@ -793,7 +827,7 @@ mod tests {
         };
         assert!(matches!(
             error.current_context(),
-            IngestorError::Read { connector: NATS }
+            IngestorError::Read { connector } if *connector == ConnectorKind::Nats.keyword()
         ));
         assert!(matches!(
             error.downcast_ref::<NatsSubjectIngestorError>(),
@@ -862,6 +896,7 @@ mod tests {
             ],
             lost,
             ingestor_refusals(),
+            NatsSubscriptionCapacity::Driver,
         )
         .await
         .expect_err("no bytes can be read without admission");
@@ -883,8 +918,9 @@ mod tests {
     }
 
     /// An instance keeps the executor its host handle hands it when it opens, and the client a
-    /// resume connects runs its credential work there: the read is admitted to that executor's
-    /// filesystem class and refused by its credentials class, which the fixture holds full.
+    /// resume connects runs its credential work there: the read is one ordinary blocking call on
+    /// that executor, and the credentials memory class, which the fixture holds full, refuses the
+    /// bytes it read.
     #[nervix_primitives::test]
     async fn an_instance_runs_its_credential_work_on_the_executor_its_host_handle_hands_over() {
         use nervix_execution::{AdmissionError, Executor, MemoryClass};
@@ -920,7 +956,7 @@ mod tests {
 
         assert!(matches!(
             error.current_context(),
-            IngestorError::Resume { connector: NATS }
+            IngestorError::Resume { connector } if *connector == ConnectorKind::Nats.keyword()
         ));
         assert!(matches!(
             error.downcast_ref::<NatsSubjectIngestorError>(),
@@ -946,6 +982,7 @@ mod tests {
             &[],
             lost.clone(),
             ingestor_refusals(),
+            NatsSubscriptionCapacity::Driver,
         )
         .await
         .expect_err("a missing NATS address must fail");
@@ -962,6 +999,7 @@ mod tests {
             ],
             lost,
             ingestor_refusals(),
+            NatsSubscriptionCapacity::Driver,
         )
         .await
         .expect_err("a client certificate without a key must fail");
@@ -1078,6 +1116,7 @@ mod tests {
                             &[entry("addr", &addr)],
                             lost,
                             ingestor_refusals(),
+                            NatsSubscriptionCapacity::Driver,
                         )
                         .await
                         .expect("the ingestor selects ordered transport headers");

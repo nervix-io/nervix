@@ -232,8 +232,8 @@ pub enum EmitterPayloadFormat {
     ArrowIpc,
     #[strum(serialize = "OTLP Export request")]
     Otlp,
-    #[strum(serialize = "JSONEachRow insert")]
-    JsonEachRow,
+    #[strum(serialize = "RowBinaryWithNamesAndTypes insert")]
+    ClickHouseRowBinary,
     #[strum(serialize = "binary-array insert")]
     BinaryArrays,
     #[strum(serialize = "parameterized insert")]
@@ -295,6 +295,10 @@ pub struct EmitterEntityCapabilities {
     /// The publishing modes its emitters may name, each kind at most once, with the option
     /// choices each needs written beside it.
     pub publishing_modes: &'static [DeclaredPublishing],
+    /// Whether a transfer of several messages its emitters send can break after part of it was
+    /// written, in which of its publishing modes and over which client transports, so that a
+    /// statement there says with `ON LOST IN FLIGHT` what happens to the messages it wrote.
+    pub lost_in_flight: crate::LostInFlightDeclaration,
     /// The name that locates what it writes, for an entity whose destination names one.
     pub locator: Option<LocatorDeclaration>,
     /// The options its destination writes after the locator, in the order a statement writes
@@ -399,6 +403,12 @@ impl EmitterEntityCapabilities {
         }
         // Every publishing mode's retry policy takes GIVE UP AFTER, and the host applies it.
         capabilities.push(RuntimeCapability::GiveUp);
+        // Where a transfer can break partway, the host applies each ON LOST IN FLIGHT action.
+        if self.lost_in_flight.offered() {
+            for action in crate::LostInFlightAction::ALL {
+                capabilities.push(RuntimeCapability::LostInFlight(action));
+            }
+        }
         capabilities.extend(RuntimeCapability::of_options(self.options));
         if self.batch.is_available() {
             capabilities.push(RuntimeCapability::Batch);
@@ -458,10 +468,15 @@ pub struct UnmetPublishingRequirement {
 pub trait EmitterDeclaration {
     const CAPABILITIES: EmitterEntityCapabilities;
 
-    /// Whether this entity's outside system answers its connector at all. An entity whose
-    /// transport carries no answer declares [`ExternalAnswers::None`] and, having nothing to
-    /// classify, no external code.
+    /// Whether this entity's outside system answers its connector at all, and what an answer can
+    /// judge. An entity whose transport carries no answer declares [`ExternalAnswers::None`] and,
+    /// having nothing to classify, no external code; one whose every answer judges a whole
+    /// operation declares [`ExternalAnswers::WholeOperation`] and no record rejection.
     const EXTERNAL_ANSWERS: ExternalAnswers = ExternalAnswers::Classified;
+
+    /// How this entity's row store holds each mapped value, for an entity that writes `VALUES` into
+    /// a store's columns; a codec, native or protocol entity declares none.
+    const STORE_ENCODINGS: Option<&'static crate::StoreEncodings> = None;
 
     /// The outcomes this entity declares for specific answers of an outside system that answers
     /// with no code an error route could read, such as a refused login or a notice naming the
@@ -539,6 +554,9 @@ pub trait EmitterEntityMetadata {
     /// Whether the entity's outside system answers its connector at all.
     fn external_answers(&self) -> ExternalAnswers;
 
+    /// How the entity's row store holds each mapped value, where it declares a store.
+    fn store_encodings(&self) -> Option<&'static crate::StoreEncodings>;
+
     /// The outcomes the entity declares for specific answers of its outside system, wherever its
     /// declaration states them.
     fn external_outcomes(&self) -> &'static [ExternalOutcomeDeclaration];
@@ -605,6 +623,11 @@ impl EmitterEntityKind {
         self.entity().external_answers()
     }
 
+    /// How this pair's row store holds each mapped value, where it declares a store.
+    pub fn store_encodings(self) -> Option<&'static crate::StoreEncodings> {
+        self.entity().store_encodings()
+    }
+
     /// The outcomes this pair declares for specific answers of its outside system: those beside
     /// the code its outside system answers with, or, where that system answers with none, its own.
     pub fn external_outcomes(self) -> &'static [ExternalOutcomeDeclaration] {
@@ -647,6 +670,11 @@ impl EmitterEntity {
         mode: &EmitterModeChange,
     ) -> error_stack::Result<(), AlterEmitterError> {
         self.body_mut().replace_mode(mode)
+    }
+
+    /// Writes `action` as the `ON LOST IN FLIGHT` of this emitter's current publishing mode.
+    pub(crate) fn set_lost_in_flight(&mut self, action: crate::LostInFlightAction) {
+        self.body_mut().set_lost_in_flight(action);
     }
 
     /// Writes `change` into this emitter's body, which must be of the entity the change is of.
@@ -792,4 +820,9 @@ pub trait EmitterPublication {
         &mut self,
         change: &EmitterChange,
     ) -> error_stack::Result<(), AlterEmitterError>;
+
+    /// Writes `action` as the `ON LOST IN FLIGHT` of this body's current publishing mode, which
+    /// keeps the rest of the mode. Whether the mode and the client take the clause is checked on
+    /// the complete result.
+    fn set_lost_in_flight(&mut self, action: crate::LostInFlightAction);
 }

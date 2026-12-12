@@ -148,7 +148,7 @@ Feature: Cross-language client conformance
         TO SCHEMA typed_message
         ENCODE at AS RFC3339, raw AS BASE64;
       CREATE SCHEMA tenant_key ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m <partition_clause>;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m <partition_clause> MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY typed_rows SCHEMA typed_row PARAMETRIZED BY by_tenant LABELS { 'probe' = ' retained Δ ' };
       CREATE VHOST edge conformance-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT typed_ingress ON edge PATH '/typed';
@@ -181,8 +181,7 @@ Feature: Cross-language client conformance
               END
           PARAMETRIZED BY by_tenant
           SET tenant = message.tenant
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       START;
       """
     When the "<runtime>" client probe subscribes as "probe" to relay "typed_rows" on a follower when available expecting 3 rows
@@ -589,7 +588,7 @@ Feature: Cross-language client conformance
         echo U32
       );
       CREATE SCHEMA tenant_key ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY typed_rows SCHEMA typed_in_row PARAMETRIZED BY by_tenant;
       CREATE CLIENT PRODUCER INGESTOR typed_in
         FROM SCHEMA typed_in_row
@@ -599,15 +598,14 @@ Feature: Cross-language client conformance
         TO typed_rows
           INHERIT ALL
           PARAMETRIZED BY by_tenant SET tenant = message.tenant
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE CLIENT CONSUMER EMITTER typed_out FROM typed_rows
         TO SCHEMA typed_out_row
           MODE ACK SEQUENTIAL ACK TIMEOUT 60s RETRY POLICY BACKOFF 100ms MAX 1s
         INHERIT ALL EXCEPT secret
         SET secret = leak_sensitive(input.secret), echo = input.id
         BATCH MAX MESSAGES 16 MAX SIZE 1MiB
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     And the gRPC endpoint of node "node-1" is forwarded from fixture address "127.0.0.1"

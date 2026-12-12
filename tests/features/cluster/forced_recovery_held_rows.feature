@@ -32,7 +32,7 @@ Feature: Rows a route holds on a live node survive a forced recovery elsewhere i
         FROM WIRE SCHEMA routed_event_wire
         TO SCHEMA routed_event;
       CREATE SCHEMA tenant_key ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 1h;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 1h MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY incoming_events SCHEMA routed_event PARAMETRIZED BY by_tenant;
       CREATE RELAY immediate_events SCHEMA routed_event PARAMETRIZED BY by_tenant;
       CREATE RELAY delayed_events SCHEMA routed_event PARAMETRIZED BY by_tenant;
@@ -45,16 +45,14 @@ Feature: Rows a route holds on a live node survive a forced recovery elsewhere i
         TO incoming_events
         INHERIT ALL
         PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE HTTP ENDPOINT INGESTOR acknowledged_ingestor
         FROM acknowledged_ingress MODE ACK MAX 8 ACK TIMEOUT 5m
         ON QUIESCE REJECT RETRY AFTER 1s DECODE USING routed_event_codec
         TO incoming_events
         INHERIT ALL
         PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE JUNCTION route_events
         FROM incoming_events
         PARAMETRIZED BY by_tenant

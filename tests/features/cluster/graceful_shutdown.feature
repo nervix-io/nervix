@@ -168,14 +168,13 @@ Feature: Graceful shutdown
           RETRY POLICY BACKOFF 100ms MAX 1s
         ON QUIESCE SUSPEND DECODE USING handoff_codec
         TO handoff_records INHERIT ALL UNPARAMETRIZED
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE KAFKA TOPIC EMITTER handoff_output FROM handoff_records
         ATTACHED
         TO handoff_kafka TOPIC 'shutdown_handoff_out_{{test_id}}'
           MODE ACK PARALLEL MAX 2 ACK TIMEOUT 30s
           RETRY POLICY BACKOFF 100ms MAX 1s ENCODE USING handoff_codec
-        INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        INHERIT ALL FLUSH IMMEDIATE;
       START;
       UNCORDON NODE node-2;
       UNCORDON NODE node-3;
@@ -252,14 +251,13 @@ Feature: Graceful shutdown
           RETRY POLICY BACKOFF 100ms MAX 1s
         ON QUIESCE SUSPEND DECODE USING flush_codec
         TO flush_records INHERIT ALL UNPARAMETRIZED
-          FLUSH EACH 1h MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+          FLUSH EACH 1h MAX BATCH SIZE 1MiB;
       CREATE KAFKA TOPIC EMITTER flush_output FROM flush_records
         ATTACHED
         TO flush_kafka TOPIC 'shutdown_flush_out_{{test_id}}'
           MODE ACK PARALLEL MAX 2 ACK TIMEOUT 30s
           RETRY POLICY BACKOFF 100ms MAX 1s ENCODE USING flush_codec
-        INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        INHERIT ALL FLUSH IMMEDIATE;
       START;
       UNCORDON NODE node-2;
       UNCORDON NODE node-3;
@@ -342,7 +340,7 @@ Feature: Graceful shutdown
         FROM WIRE SCHEMA transaction_wire
         TO SCHEMA transaction;
       CREATE SCHEMA tenant_branch ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY inbound SCHEMA transaction PARAMETRIZED BY by_tenant;
       CREATE RELAY deduped SCHEMA transaction PARAMETRIZED BY by_tenant;
       CREATE VHOST edge follower-drain-{{test_id}}.example.com;
@@ -352,7 +350,7 @@ Feature: Graceful shutdown
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING transaction_codec
         TO inbound INHERIT ALL PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE DEDUPLICATOR dedup_txns FROM inbound
         DEDUPLICATE ON input.transaction_id MAX TIME 10m
         PARAMETRIZED BY by_tenant
@@ -490,16 +488,17 @@ Feature: Graceful shutdown
       CREATE HTTP ENDPOINT INGESTOR shutdown_ack_ingestor
         FROM shutdown_ack_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING shutdown_ack_codec
-        TO shutdown_ack_input INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO shutdown_ack_input INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE JUNCTION shutdown_ack_route FROM shutdown_ack_input UNPARAMETRIZED
         TO shutdown_ack_output INHERIT ALL FLUSH IMMEDIATE;
       CREATE ZEROMQ CLIENT shutdown_ack_sink CONFIG {
         'addr' = '{{zeromq_emit_addr}}',
-        'bind' = 'false'
+        'bind' = 'false',
+        'max_message_size' = '16777216'
       };
       CREATE ZEROMQ PUSH EMITTER shutdown_ack_output_emitter FROM shutdown_ack_output
         TO shutdown_ack_sink MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 5s
-        ENCODE USING shutdown_ack_codec INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        ENCODE USING shutdown_ack_codec INHERIT ALL FLUSH IMMEDIATE;
       CREATE PLACEMENT keep_shutdown_ack_downstream_local
         FROM shutdown_ack_route TO shutdown_ack_output_emitter REQUIRE COLOCATION;
       START;
@@ -563,20 +562,19 @@ Feature: Graceful shutdown
         TO held_ingested
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH EACH 1h MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+          FLUSH EACH 1h MAX BATCH SIZE 1MiB;
       CREATE JUNCTION held_route FROM held_ingested UNPARAMETRIZED
         TO held_routed INHERIT ALL FLUSH EACH 1h MAX BATCH SIZE 1MiB;
       CREATE ZEROMQ CLIENT held_sink CONFIG {
         'addr' = '{{zeromq_emit_addr}}',
-        'bind' = 'false'
+        'bind' = 'false',
+        'max_message_size' = '16777216'
       };
       CREATE ZEROMQ PUSH EMITTER held_output FROM held_routed
         TO held_sink MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 5s
         ENCODE USING held_event_codec
         INHERIT ALL
-        FLUSH EACH 1h MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 1h MAX BATCH SIZE 1MiB;
       START AT '2000-01-01T00:00:00Z' TIME RATE 0.0001;
       """
     And http payload is posted to node "node-1" with host "held-shutdown-{{test_id}}.example.com" path "/events"
@@ -611,13 +609,12 @@ Feature: Graceful shutdown
           MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
           ON QUIESCE SUSPEND
         TIMESTAMP NOW
-        TO orders INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        TO orders INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE CLIENT CONSUMER EMITTER app_output FROM orders
         TO SCHEMA outgoing
           MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
         INHERIT id SET cents = input.amount * 100
-        BATCH MAX MESSAGES 16 MAX SIZE 1MiB FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        BATCH MAX MESSAGES 16 MAX SIZE 1MiB FLUSH IMMEDIATE;
       START;
       """
     And client "app" is connected to node "node-1"
@@ -661,19 +658,16 @@ Feature: Graceful shutdown
         TO held_events
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE KAFKA CLIENT lingering_kafka CONFIG {
-        'bootstrap.servers' = '{{kafka_addr}}',
-        'linger.ms' = '120000'
-      };
+        'bootstrap.servers' = '{{kafka_addr}}'
+      } EMITTER { 'linger.ms' = '120000' };
       CREATE KAFKA TOPIC EMITTER held_output FROM held_events
         TO lingering_kafka TOPIC 'held_shutdown_out_{{test_id}}' MODE NO ACK
           RETRY POLICY BACKOFF 100ms MAX 5s
         ENCODE USING held_event_codec
         INHERIT ALL
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     And http payload is posted to node "node-1" with host "held-finish-{{test_id}}.example.com" path "/events"
@@ -725,7 +719,7 @@ Feature: Graceful shutdown
         FROM WIRE SCHEMA shutdown_order_wire
         TO SCHEMA shutdown_order;
       CREATE SCHEMA shutdown_tenant ( tenant STRING );
-      CREATE PARAMETRIZER by_shutdown_tenant SCHEMA shutdown_tenant TTL 5m;
+      CREATE PARAMETRIZER by_shutdown_tenant SCHEMA shutdown_tenant TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY shutdown_orders SCHEMA shutdown_order PARAMETRIZED BY by_shutdown_tenant;
       CREATE RELAY shutdown_unique_orders SCHEMA shutdown_order PARAMETRIZED BY by_shutdown_tenant;
       CREATE KAFKA CLIENT shutdown_kafka CONFIG {
@@ -741,8 +735,7 @@ Feature: Graceful shutdown
           INHERIT ALL
           PARAMETRIZED BY by_shutdown_tenant
           SET tenant = message.tenant
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE DEDUPLICATOR shutdown_order_dedup FROM shutdown_orders
         DEDUPLICATE ON input.order_id
         MAX TIME 10m
@@ -752,14 +745,14 @@ Feature: Graceful shutdown
           FLUSH EACH 1h MAX BATCH SIZE 1MiB;
       CREATE ZEROMQ CLIENT shutdown_order_sink CONFIG {
         'addr' = '{{zeromq_emit_addr}}',
-        'bind' = 'false'
+        'bind' = 'false',
+        'max_message_size' = '16777216'
       };
       CREATE ZEROMQ PUSH EMITTER shutdown_order_output FROM shutdown_unique_orders
         TO shutdown_order_sink MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 5s
         ENCODE USING shutdown_order_codec
         INHERIT ALL
-        FLUSH EACH 1h MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 1h MAX BATCH SIZE 1MiB;
       START;
       """
     And these Plexus commands are executed on the leader node
@@ -825,13 +818,12 @@ Feature: Graceful shutdown
           RETRY POLICY BACKOFF 100ms MAX 1s
         ON QUIESCE SUSPEND DECODE USING confirm_codec
         TO confirm_records INHERIT ALL UNPARAMETRIZED
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE KAFKA TOPIC EMITTER confirm_output FROM confirm_records
         TO confirm_kafka TOPIC 'shutdown_confirm_out_{{test_id}}'
           MODE ACK PARALLEL MAX 2 ACK TIMEOUT 30s
           RETRY POLICY BACKOFF 100ms MAX 1s ENCODE USING confirm_codec
-        INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        INHERIT ALL FLUSH IMMEDIATE;
       START;
       """
     And Kafka message is published to topic "shutdown_confirm_in_{{test_id}}"
@@ -878,13 +870,12 @@ Feature: Graceful shutdown
           RETRY POLICY BACKOFF 100ms MAX 1s
         ON QUIESCE SUSPEND DECODE USING handoff_confirm_codec
         TO handoff_confirm_records INHERIT ALL UNPARAMETRIZED
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE KAFKA TOPIC EMITTER handoff_confirm_output FROM handoff_confirm_records
         TO handoff_confirm_kafka TOPIC 'shutdown_confirm_handoff_out_{{test_id}}'
           MODE ACK PARALLEL MAX 2 ACK TIMEOUT 30s
           RETRY POLICY BACKOFF 100ms MAX 1s ENCODE USING handoff_confirm_codec
-        INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        INHERIT ALL FLUSH IMMEDIATE;
       START;
       UNCORDON NODE node-2;
       UNCORDON NODE node-3;
@@ -926,9 +917,8 @@ Feature: Graceful shutdown
         FROM WIRE SCHEMA refused_stop_wire TO SCHEMA refused_stop_event;
       CREATE RELAY refused_stop_records SCHEMA refused_stop_event UNPARAMETRIZED;
       CREATE KAFKA CLIENT refused_stop_kafka CONFIG {
-        'bootstrap.servers' = '{{mock_kafka_addr}}',
-        'session.timeout.ms' = '10000'
-      };
+        'bootstrap.servers' = '{{mock_kafka_addr}}'
+      } INGESTOR { 'session.timeout.ms' = '10000' };
       CREATE KAFKA TOPIC INGESTOR refused_stop_ingestor
         FROM refused_stop_kafka TOPIC 'refused_stop_in_{{test_id}}'
           OFFSET BY CONSUMER GROUP 'refused_stop_group_{{test_id}}' START AT EARLIEST
@@ -936,13 +926,12 @@ Feature: Graceful shutdown
           RETRY POLICY BACKOFF 100ms MAX 1s
         ON QUIESCE SUSPEND DECODE USING refused_stop_codec
         TO refused_stop_records INHERIT ALL UNPARAMETRIZED
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE KAFKA TOPIC EMITTER refused_stop_output FROM refused_stop_records
         TO refused_stop_kafka TOPIC 'refused_stop_out_{{test_id}}'
           MODE ACK PARALLEL MAX 2 ACK TIMEOUT 30s
           RETRY POLICY BACKOFF 100ms MAX 1s ENCODE USING refused_stop_codec
-        INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        INHERIT ALL FLUSH IMMEDIATE;
       START;
       """
     And mock Kafka message is published to topic "refused_stop_in_{{test_id}}"
@@ -1004,22 +993,21 @@ Feature: Graceful shutdown
         TO eligible_ingested
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH EACH 1h MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+          FLUSH EACH 1h MAX BATCH SIZE 1MiB;
       CREATE JUNCTION eligible_route FROM eligible_ingested UNPARAMETRIZED
         TO eligible_routed INHERIT ALL FLUSH EACH 1h MAX BATCH SIZE 1MiB;
       CREATE JUNCTION handoff_route FROM handoff_input UNPARAMETRIZED
         TO handoff_output INHERIT ALL FLUSH IMMEDIATE;
       CREATE ZEROMQ CLIENT eligible_sink CONFIG {
         'addr' = '{{zeromq_emit_addr}}',
-        'bind' = 'false'
+        'bind' = 'false',
+        'max_message_size' = '16777216'
       };
       CREATE ZEROMQ PUSH EMITTER eligible_output FROM eligible_routed
         TO eligible_sink MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 5s
         ENCODE USING eligible_event_codec
         INHERIT ALL
-        FLUSH EACH 1h MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 1h MAX BATCH SIZE 1MiB;
       START;
       UNCORDON NODE node-2;
       """
@@ -1079,22 +1067,21 @@ Feature: Graceful shutdown
         TO eligible_ingested
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH EACH 1h MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+          FLUSH EACH 1h MAX BATCH SIZE 1MiB;
       CREATE JUNCTION eligible_route FROM eligible_ingested UNPARAMETRIZED
         TO eligible_routed INHERIT ALL FLUSH EACH 1h MAX BATCH SIZE 1MiB;
       CREATE JUNCTION handoff_route FROM handoff_input UNPARAMETRIZED
         TO handoff_output INHERIT ALL FLUSH IMMEDIATE;
       CREATE ZEROMQ CLIENT eligible_sink CONFIG {
         'addr' = '{{zeromq_emit_addr}}',
-        'bind' = 'false'
+        'bind' = 'false',
+        'max_message_size' = '16777216'
       };
       CREATE ZEROMQ PUSH EMITTER eligible_output FROM eligible_routed
         TO eligible_sink MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 5s
         ENCODE USING eligible_event_codec
         INHERIT ALL
-        FLUSH EACH 1h MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 1h MAX BATCH SIZE 1MiB;
       START;
       UNCORDON NODE node-2;
       """
@@ -1162,20 +1149,19 @@ Feature: Graceful shutdown
         TO everyone_ingested
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE JUNCTION everyone_route FROM everyone_ingested UNPARAMETRIZED
         TO everyone_routed INHERIT ALL FLUSH EACH 1h MAX BATCH SIZE 1MiB;
       CREATE ZEROMQ CLIENT everyone_sink CONFIG {
         'addr' = '{{zeromq_emit_addr}}',
-        'bind' = 'false'
+        'bind' = 'false',
+        'max_message_size' = '16777216'
       };
       CREATE ZEROMQ PUSH EMITTER everyone_output FROM everyone_routed
         TO everyone_sink MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 5s
         ENCODE USING everyone_event_codec
         INHERIT ALL
-        FLUSH EACH 1h MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 1h MAX BATCH SIZE 1MiB;
       CREATE PLACEMENT everyone_together FROM everyone_ingestor TO everyone_output REQUIRE COLOCATION;
       START;
       UNCORDON NODE node-2;
@@ -1233,8 +1219,7 @@ Feature: Graceful shutdown
           RETRY POLICY BACKOFF 100ms MAX 1s
         ON QUIESCE SUSPEND DECODE USING peer_codec
         TO peer_records INHERIT ALL UNPARAMETRIZED
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       START;
       UNCORDON NODE node-2;
       """
@@ -1287,6 +1272,46 @@ Feature: Graceful shutdown
       {"event_id":2}
       """
 
+  # The leader plans its own unit's move onto a peer it still sees staying, and holds that peer in
+  # the move's gate. Both peers then stop and leave before the leader asks whether the gate has
+  # drained. A node that left the cluster holds nothing the move must wait for, so once the
+  # cluster's liveness finds the peers gone, the leader stops waiting for an answer that cannot
+  # come instead of waiting out its shutdown timeout: the move ends, no other node can take the
+  # unit, and the leader saves it in place, which is no disruption.
+  @shutdown_gate_participant_left
+  Scenario: A stopping leader whose gated peers stop and leave ends its moves without waiting out its shutdown timeout
+    Given graceful shutdown drain is enabled
+    And shutdown timeout is configured as "30s"
+    And the production sticky scheduler is configured
+    And a 3 node nervix cluster is started
+    And node "node-1" eventually reports leader "node-1"
+    When these Plexus commands are executed through the client on node "node-1"
+      """
+      CORDON NODE node-2;
+      CORDON NODE node-3;
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA gated_event ( id I64 );
+      CREATE RELAY gated_input SCHEMA gated_event UNPARAMETRIZED;
+      CREATE RELAY gated_output SCHEMA gated_event UNPARAMETRIZED;
+      CREATE JUNCTION gated_route FROM gated_input UNPARAMETRIZED
+        TO gated_output INHERIT ALL FLUSH IMMEDIATE;
+      START;
+      UNCORDON NODE node-2;
+      UNCORDON NODE node-3;
+      """
+    Then node "node-1" eventually reports status containing "kind=junction name=gated_route owner=node-1"
+    Given the entity gate for domain "{{domain}}" pauses after engagement
+    When node "node-1" begins stopping
+    Then the entity gate pause for domain "{{domain}}" is reached
+    When node "node-2" begins stopping
+    And node "node-3" begins stopping
+    And node "node-2" is gracefully stopped
+    And node "node-3" is gracefully stopped
+    And the entity gate pause for domain "{{domain}}" is released
+    And node "node-1" is gracefully stopped
+    Then the last shutdown of node "node-1" reports its moves "NowhereToMove"
+    And every node reports that its last shutdown did not disrupt the cluster
+
   @shutdown_unactivated_handoff @deloxide_stress
   Scenario: A node whose relocated ingestor never activated on its restarted destination releases its storage when it stops
     Given Kafka is running
@@ -1314,8 +1339,7 @@ Feature: Graceful shutdown
           RETRY POLICY BACKOFF 100ms MAX 1s
         ON QUIESCE SUSPEND DECODE USING unactivated_codec
         TO unactivated_records INHERIT ALL UNPARAMETRIZED
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       START;
       UNCORDON NODE node-2;
       """
@@ -1410,7 +1434,7 @@ Feature: Graceful shutdown
         FROM WIRE SCHEMA tenant_total_wire
         TO SCHEMA tenant_total;
       CREATE SCHEMA generated_tenant ( tenant STRING );
-      CREATE PARAMETRIZER by_generated_tenant SCHEMA generated_tenant TTL 5m;
+      CREATE PARAMETRIZER by_generated_tenant SCHEMA generated_tenant TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY tenant_amounts SCHEMA tenant_amount PARAMETRIZED BY by_generated_tenant
         WITH MATERIALIZED STATE LAST BY TIMESTAMP;
       CREATE RELAY generated_totals SCHEMA tenant_total PARAMETRIZED BY by_generated_tenant;
@@ -1423,8 +1447,7 @@ Feature: Graceful shutdown
           INHERIT ALL
           PARAMETRIZED BY by_generated_tenant
           SET tenant = message.tenant
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE GENERATOR tenant_totals
         USING MATERIALIZED STATE tenant_amounts
         EACH 100ms
@@ -1435,14 +1458,14 @@ Feature: Graceful shutdown
           FLUSH EACH 1h MAX BATCH SIZE 1MiB;
       CREATE ZEROMQ CLIENT generated_sink CONFIG {
         'addr' = '{{zeromq_emit_addr}}',
-        'bind' = 'false'
+        'bind' = 'false',
+        'max_message_size' = '16777216'
       };
       CREATE ZEROMQ PUSH EMITTER generated_output FROM generated_totals
         TO generated_sink MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 5s
         ENCODE USING tenant_total_codec
         INHERIT ALL
-        FLUSH EACH 1h MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 1h MAX BATCH SIZE 1MiB;
       START;
       """
     And http payload is posted to node "node-1" with host "generated-shutdown-{{test_id}}.example.com" path "/amounts"
@@ -1496,8 +1519,7 @@ Feature: Graceful shutdown
         TO waiting_input
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE VHOST edge wait-state-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT wait_state_ingress ON edge PATH '/state';
       CREATE HTTP ENDPOINT INGESTOR wait_state_ingestor
@@ -1506,8 +1528,7 @@ Feature: Graceful shutdown
         TO wait_state
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE JUNCTION wait_for_state FROM waiting_input UNPARAMETRIZED
         USING MATERIALIZED STATE wait_state REQUIRED WAIT
         TO waiting_output
@@ -1516,14 +1537,14 @@ Feature: Graceful shutdown
           FLUSH IMMEDIATE;
       CREATE ZEROMQ CLIENT wait_sink CONFIG {
         'addr' = '{{zeromq_emit_addr}}',
-        'bind' = 'false'
+        'bind' = 'false',
+        'max_message_size' = '16777216'
       };
       CREATE ZEROMQ PUSH EMITTER wait_output FROM waiting_output
         TO wait_sink MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 5s
         ENCODE USING wait_event_codec
         INHERIT ALL
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION waiting_input_seen TO waiting_input;
       START;
       """
@@ -1581,18 +1602,17 @@ Feature: Graceful shutdown
         TO stalled_events
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE ZEROMQ CLIENT stalled_sink CONFIG {
         'addr' = '{{zeromq_emit_addr}}',
-        'bind' = 'false'
+        'bind' = 'false',
+        'max_message_size' = '16777216'
       };
       CREATE ZEROMQ PUSH EMITTER stalled_output FROM stalled_events
         TO stalled_sink MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 1s
         ENCODE USING stalled_event_codec
         INHERIT ALL
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     And emitter "stalled_output" enters stall mode
@@ -1642,7 +1662,7 @@ Feature: Graceful shutdown
 
       CREATE IF NOT EXISTS SCHEMA transaction_id_branch ( transaction_id STRING );
 
-      CREATE IF NOT EXISTS PARAMETRIZER by_source_txns SCHEMA transaction_id_branch TTL 5m;
+      CREATE IF NOT EXISTS PARAMETRIZER by_source_txns SCHEMA transaction_id_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
 
       CREATE RELAY inbound SCHEMA transaction PARAMETRIZED BY by_source_txns;
 
@@ -1661,8 +1681,7 @@ Feature: Graceful shutdown
         INHERIT ALL
         PARAMETRIZED BY by_source_txns
         SET transaction_id = message.transaction_id
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
 
       CREATE DEDUPLICATOR dedup_txns FROM inbound
         DEDUPLICATE ON input.transaction_id
@@ -1751,7 +1770,7 @@ Feature: Graceful shutdown
         FROM WIRE SCHEMA teardown_wire
         TO SCHEMA teardown_event;
       CREATE SCHEMA teardown_key ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA teardown_key TTL 5m;
+      CREATE PARAMETRIZER by_tenant SCHEMA teardown_key TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY teardown_input SCHEMA teardown_event PARAMETRIZED BY by_tenant;
       CREATE RELAY teardown_output SCHEMA teardown_event PARAMETRIZED BY by_tenant;
       CREATE VHOST edge teardown-{{test_id}}.example.com;
@@ -1760,8 +1779,7 @@ Feature: Graceful shutdown
         FROM teardown_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING teardown_codec
         TO teardown_input INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE JUNCTION teardown_route FROM teardown_input PARAMETRIZED BY by_tenant
         TO teardown_output INHERIT ALL FLUSH IMMEDIATE;
       START;
@@ -1808,7 +1826,7 @@ Feature: Graceful shutdown
         FROM WIRE SCHEMA teardown_wire
         TO SCHEMA teardown_event;
       CREATE SCHEMA teardown_key ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA teardown_key TTL 5m;
+      CREATE PARAMETRIZER by_tenant SCHEMA teardown_key TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY teardown_input SCHEMA teardown_event PARAMETRIZED BY by_tenant;
       CREATE RELAY teardown_output SCHEMA teardown_event PARAMETRIZED BY by_tenant;
       CREATE VHOST edge teardown-{{test_id}}.example.com;
@@ -1817,8 +1835,7 @@ Feature: Graceful shutdown
         FROM teardown_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING teardown_codec
         TO teardown_input INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE JUNCTION teardown_route FROM teardown_input PARAMETRIZED BY by_tenant
         TO teardown_output INHERIT ALL FLUSH IMMEDIATE;
       START;

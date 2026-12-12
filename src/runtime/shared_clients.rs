@@ -32,7 +32,8 @@ use std::any::Any;
 
 use error_stack::{Report, ResultExt as _};
 use nervix_connector::{
-    ClientResourceMounts, PooledClient, PooledClientHost, PooledClientWaits, ResolvedClientConfig,
+    ClientPlaces, ClientPlacesUsed, ClientResourceMounts, PooledClient, PooledClientHost,
+    PooledClientWaits, ResolvedClientConfig,
 };
 use nervix_models::{ClientPoolBounds, ConnectorKind};
 use nervix_primitives::{collections::dash_map::Entry, task::spawn};
@@ -106,6 +107,8 @@ pub(in crate::runtime) enum SharedClientError {
         client: String,
         expected: ConnectorKind,
     },
+    #[error("request places for client '{client}' disagree with its applied definition")]
+    RequestPlaces { client: ClientName },
 }
 
 /// One named client's instance on this node, together with everything it needs to stay usable.
@@ -180,14 +183,25 @@ pub(in crate::runtime) struct LeasedPooledClient<K> {
 pub(in crate::runtime) struct PoolWait {
     pub(in crate::runtime) client: ClientName,
     pub(in crate::runtime) since: Instant,
+    kind: ClientWaitKind,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(in crate::runtime) enum ClientWaitKind {
+    Connection,
+    Request,
 }
 
 impl PoolWait {
     /// How this wait reads in `DESCRIBE`, naming the client and how long the node has waited.
     pub(in crate::runtime) fn describe(&self) -> String {
         let waited = Duration::from_secs(self.since.elapsed().as_secs());
+        let place = match self.kind {
+            ClientWaitKind::Connection => "connection",
+            ClientWaitKind::Request => "request place",
+        };
         format!(
-            "waiting for a connection from client '{}' for {}",
+            "waiting for a {place} from client '{}' for {}",
             self.client.as_str(),
             humantime::format_duration(waited)
         )
@@ -199,14 +213,20 @@ pub(in crate::runtime) struct PoolWaitSlot {
     client: ClientName,
     active: ArcSwapOption<PoolWait>,
     interactions: EmitterInteractionMetrics,
+    kind: ClientWaitKind,
 }
 
 impl PoolWaitSlot {
-    fn new(client: ClientName, interactions: EmitterInteractionMetrics) -> Self {
+    fn new(
+        client: ClientName,
+        interactions: EmitterInteractionMetrics,
+        kind: ClientWaitKind,
+    ) -> Self {
         Self {
             client,
             active: ArcSwapOption::empty(),
             interactions,
+            kind,
         }
     }
 }
@@ -234,6 +254,7 @@ impl PooledClientWaits for PoolWaitRegistration {
         self.slot.active.store(Some(StdArc::new(PoolWait {
             client: self.slot.client.clone(),
             since,
+            kind: self.slot.kind,
         })));
     }
 
@@ -283,6 +304,66 @@ impl Runtime {
         bounds: ClientPoolBounds,
     ) -> Result<LeasedPooledClient<K>, Report<SharedClientError>> {
         let name = &client.name;
+        let interest = self.retain_shared_client(domain, name);
+        let shared = interest
+            .instance
+            .get_or_try_init(|| self.open_shared_client::<K>(name, bounds, &client.config))
+            .await?;
+        let pooled = shared.pooled::<K>(name)?;
+        Ok(LeasedPooledClient { pooled, interest })
+    }
+
+    /// The node's shared request limit for a client. Client alterations fully drain local users
+    /// of the old definition before the new limit starts to serve requests.
+    pub(in crate::runtime) async fn lease_request_places(
+        &self,
+        domain: &DomainName,
+        client: &ClientName,
+        maximum: std::num::NonZeroU32,
+    ) -> Result<LeasedPooledClient<ClientPlaces>, Report<SharedClientError>> {
+        let interest = self.retain_shared_client(domain, client);
+        let shared = interest
+            .instance
+            .get_or_init(|| async {
+                StdArc::new(SharedClient {
+                    _maintenance: None,
+                    instance: Box::new(Arc::new(ClientPlaces::new(maximum))),
+                    _mounts: None,
+                })
+            })
+            .await;
+        let Some(places) = shared.instance.downcast_ref::<Arc<ClientPlaces>>() else {
+            return Err(Report::new(SharedClientError::RequestPlaces {
+                client: client.clone(),
+            }));
+        };
+        let expected =
+            usize::try_from(maximum.get()).assured("a native connector count fits usize");
+        if places.maximum() != expected {
+            return Err(Report::new(SharedClientError::RequestPlaces {
+                client: client.clone(),
+            }));
+        }
+        Ok(LeasedPooledClient {
+            pooled: places.clone(),
+            interest,
+        })
+    }
+
+    /// Reads this node's running and waiting requests for a named client without leasing it.
+    pub(crate) fn client_request_places(
+        &self,
+        domain: &DomainName,
+        client: &ClientName,
+    ) -> Option<ClientPlacesUsed> {
+        let key = DomainNodeRef::node_in(domain.clone(), ModelKind::Client, client.clone());
+        let slot = self.inner.shared_clients.get(&key)?;
+        let shared = slot.instance.get()?;
+        let places = shared.instance.downcast_ref::<Arc<ClientPlaces>>()?;
+        Some(places.used())
+    }
+
+    fn retain_shared_client(&self, domain: &DomainName, name: &ClientName) -> SharedClientLease {
         let key = DomainNodeRef::node_in(domain.clone(), ModelKind::Client, name.clone());
         let instance = {
             let mut slot = self
@@ -302,17 +383,11 @@ impl Runtime {
 
         // The lease owns the interest before the open can suspend, including while another
         // emitter is opening the same pool.
-        let interest = SharedClientLease {
+        SharedClientLease {
             runtime: self.clone(),
             key,
             instance,
-        };
-        let shared = interest
-            .instance
-            .get_or_try_init(|| self.open_shared_client::<K>(name, bounds, &client.config))
-            .await?;
-        let pooled = shared.pooled::<K>(name)?;
-        Ok(LeasedPooledClient { pooled, interest })
+        }
     }
 
     /// Build the pooled client behind one pool-capable client, as its connector opens it.
@@ -395,7 +470,17 @@ impl Runtime {
         client: ClientName,
         interactions: EmitterInteractionMetrics,
     ) -> PoolWaitRegistration {
-        let slot = Arc::new(PoolWaitSlot::new(client, interactions));
+        self.register_client_wait(waiter, client, interactions, ClientWaitKind::Connection)
+    }
+
+    pub(in crate::runtime) fn register_client_wait(
+        &self,
+        waiter: DomainNodeUnitRef,
+        client: ClientName,
+        interactions: EmitterInteractionMetrics,
+        kind: ClientWaitKind,
+    ) -> PoolWaitRegistration {
+        let slot = Arc::new(PoolWaitSlot::new(client, interactions, kind));
         self.inner.pool_waits.insert(waiter.clone(), slot.clone());
         PoolWaitRegistration {
             slot,

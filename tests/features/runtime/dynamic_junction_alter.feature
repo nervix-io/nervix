@@ -20,7 +20,7 @@ Feature: Dynamically applying junction ALTER operations
         FROM event_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO incoming INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE JUNCTION route_events FROM incoming UNPARAMETRIZED
         TO outgoing INHERIT ALL FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION outgoing_subscription TO outgoing;
@@ -83,7 +83,7 @@ Feature: Dynamically applying junction ALTER operations
         FROM event_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING input_event_codec
         TO incoming INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE JUNCTION route_events FROM incoming UNPARAMETRIZED
         TO outgoing SET seq = input.seq, label = 'old'
         FLUSH IMMEDIATE;
@@ -143,7 +143,7 @@ Feature: Dynamically applying junction ALTER operations
         FROM event_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO incoming INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE JUNCTION route_events FROM incoming UNPARAMETRIZED
         TO outgoing INHERIT ALL FLUSH EACH 30s MAX BATCH SIZE 1MiB;
       CREATE SUBSCRIPTION outgoing_subscription TO outgoing;
@@ -186,7 +186,7 @@ Feature: Dynamically applying junction ALTER operations
       CREATE SCHEMA input_event ( tenant STRING, seq I64 );
       CREATE SCHEMA output_event ( tenant STRING, seq I64, label STRING );
       CREATE SCHEMA tenant_branch ( tenant STRING );
-      CREATE PARAMETRIZER by_event_source SCHEMA tenant_branch TTL 5m;
+      CREATE PARAMETRIZER by_event_source SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE WIRE JSON SCHEMA input_event_wire MODE STRICT ( tenant string, seq integer );
       CREATE WIRE JSON CODEC input_event_codec FROM WIRE SCHEMA input_event_wire TO SCHEMA input_event;
       CREATE RELAY incoming SCHEMA input_event PARAMETRIZED BY by_event_source;
@@ -197,7 +197,7 @@ Feature: Dynamically applying junction ALTER operations
         FROM event_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING input_event_codec
         TO incoming INHERIT ALL PARAMETRIZED BY by_event_source SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE JUNCTION route_events FROM incoming PARAMETRIZED BY by_event_source
         TO outgoing SET tenant = input.tenant, seq = input.seq, label = 'before'
         FLUSH IMMEDIATE;

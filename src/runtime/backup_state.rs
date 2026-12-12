@@ -1158,7 +1158,7 @@ impl Runtime {
             let Some(conversion) = native_conversion_bytes(stored_bytes) else {
                 return Err(Report::new(entity()));
             };
-            // The cut runs on a storage worker, which cannot wait: the charge is drawn from the
+            // The cut runs in a blocking call, which cannot wait: the charge is drawn from the
             // capture's share, and a share without room for it fails with the share it needs.
             let _charge = executor
                 .try_reserve(MemoryClass::RestoreMetadata, conversion)
@@ -1917,10 +1917,15 @@ mod tests {
         let revision = state.generations.publish(Some(
             super::super::window_state::WindowPublishedSnapshot::Live(
                 super::super::WindowProcessorStateSnapshot {
+                    live_private_bytes: 0,
+                    retained: None,
+                    private: None,
                     entries: Vec::new(),
                     next_sequence: 0,
                     incarnation: Some(3),
                     accumulators: Vec::new(),
+                    copy: crate::runtime::WindowCopy::Final,
+                    pace: crate::runtime::window_state::WindowSavePace::Interval,
                 },
             ),
         ));

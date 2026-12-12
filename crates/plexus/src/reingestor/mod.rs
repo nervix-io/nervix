@@ -18,10 +18,10 @@ use crate::{
     lexer::{Identifier, Token},
     parser_support::{
         LexedInput, ParseError, ParseFromSourceError, ack_mode, alter_op_separator,
-        alter_reingestor_operation, completion_context, completion_tokens, filter_where_clause,
-        flushed_ingestor_outputs, from_relay_clauses, if_not_exists_clause, into_parse_error, kw,
-        lex_input, materialized_state_dependencies, reingestor_name, reingestor_ref, suggest_from,
-        suggestions_from_errors, tok,
+        alter_reingestor_operation, completion_context, completion_tokens, error_arms,
+        filter_where_clause, flushed_ingestor_outputs, from_relay_clauses, if_not_exists_clause,
+        into_parse_error, kw, lex_input, materialized_state_dependencies, reingestor_name,
+        reingestor_ref, suggest_from, suggestions_from_errors, tok,
     },
 };
 
@@ -38,14 +38,14 @@ pub fn create_reingestor_parser<'src>()
             .then(ack_mode().or_not())
             .then(filter_where_clause().or_not())
             .then(materialized_state_dependencies())
-            .then(flushed_ingestor_outputs())
+            .then(error_arms().then(flushed_ingestor_outputs()))
             .map(
                 |(
                     (
                         ((((if_not_exists, name), from_input), mode), filter_where),
                         materialized_state,
                     ),
-                    outputs,
+                    (error_arms, outputs),
                 )| {
                     CreateStatement::new(
                         CreateReingestor {
@@ -56,6 +56,7 @@ pub fn create_reingestor_parser<'src>()
                             mode: mode.unwrap_or_default(),
                             filter_where,
                             materialized_state,
+                            error_arms,
                         },
                         if_not_exists,
                     )
@@ -166,7 +167,7 @@ mod tests {
         );
         crate::conformance_support::assert_offers_exactly(
             "CREATE REINGESTOR tested FROM incoming DETACHED ",
-            &["FILTER WHERE", "USING MATERIALIZED STATE", "TO"],
+            &["FILTER WHERE", "USING MATERIALIZED STATE", "ON", "TO"],
         );
     }
 
@@ -274,7 +275,7 @@ mod tests {
                      FLUSH EACH 100ms MAX BATCH SIZE 1MiB BY tenant_branch;";
 
         parse_create_reingestor_tokens(&to_tokens(input))
-            .expect_err("bare BY is not a branch selection mode");
+            .expect_err("bare BY is not a parametrization mode");
     }
 
     #[test]

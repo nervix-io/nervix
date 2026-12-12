@@ -1,63 +1,65 @@
 # Inherited Partitions
 
-A direct branch divides keys by their field fingerprint. An inherited branch follows the external
-partition in which its producer received the record. The branch's fields still identify the
-business key; the external coordinate decides which execution unit owns it. See
-[Relay Partitions](relay.md#relay-partitions) for buffers, ordering, replicas and direct partitioning.
+A direct parametrizer divides keys by their field fingerprint. An inherited parametrizer follows the
+external partition in which its producer received the record. The branch's fields still identify the
+business key. The external coordinate decides which execution unit serves it. See
+[Parametrization](parametrization.md) for the model and [Relay Partitions](relay.md#relay-partitions)
+for buffering, ordering and replicas.
 
 ## Automatic And Grouped Inheritance
 
 ```plexus
 CREATE SCHEMA tenant_key (tenant STRING);
-CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m PARTITIONS INHERITED;
+CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m PARTITIONS INHERITED MAX BRANCHES 100 EVICT LRU;
 ```
 
 `PARTITIONS INHERITED` follows the observed partition count. A topic with twelve partitions gives
-the branch twelve partitions, with external partition `p` assigned to branch partition `p`.
-Until the external topology is observed, the branch awaits topology and has no execution units.
+the parametrizer twelve partitions, with external partition `p` assigned to parametrizer partition
+`p`. Until the external topology is observed, the parametrizer awaits topology and has no scheduled
+units for its partitions.
 It never assumes a partition count of one. An observed unpartitioned Pulsar topic has one external
 coordinate, zero.
 
 ```plexus
 CREATE SCHEMA account_key (account STRING);
-CREATE PARAMETRIZER by_account SCHEMA account_key TTL 5m PARTITIONS 4 INHERITED;
+CREATE PARAMETRIZER by_account SCHEMA account_key TTL 5m PARTITIONS 4 INHERITED MAX BRANCHES 100 EVICT LRU;
 ```
 
 `PARTITIONS n INHERITED` declares a fixed number of groups, from 1 through 65535. External
 partition `p` belongs to group `p mod n`. With twelve external partitions and four groups, group
-zero reads partitions 0, 4 and 8; group one reads 1, 5 and 9. Every producer of the branch uses the
-same committed grouping.
+zero reads partitions 0, 4 and 8; group one reads 1, 5 and 9. Every producer of the parametrizer
+uses the same committed grouping.
 
 More groups than external partitions are allowed. With twelve external partitions and sixteen
 groups, groups 12 through 15 are idle. `DESCRIBE PARAMETRIZER` reports the resolved count, external count
 and idle groups. An automatic count above 65535 cannot be installed; a declared grouping can fold
-a larger enumerable set into the supported number of branch partitions.
+a larger enumerable set into the supported number of parametrizer partitions.
 The largest native partition coordinate must also fit the connectors' signed 32-bit metadata.
 
 ## Producers And Key Identity
 
 Only Kafka topic and Pulsar topic ingestors can construct keys for a parametrization with inherited
-partitions. Their immutable transport positions supply the external partition. Branch assignments
+partitions. Their immutable transport positions supply the external partition. Key assignments
 construct the key fields. NATS, RabbitMQ, SQS, MQTT and Redis have no transport partitions: a layout
 an operator splits into several queues, subjects, topics or channels is a convention Nervix cannot
-observe, so those transports cannot feed an inherited branch.
+observe, so those transports cannot feed an inherited parametrizer.
 
-Branch-preserving processor routes carry inherited keys through their own parametrization.
+Processor routes preserve the branch key and its inherited partition origin.
 A key's canonical field text and fingerprint remain field-based across external partitions.
 
 Co-producing topics must have equal observed partition counts. They must also publish each key
 consistently to its partition to preserve that key's source order. Nervix checks the observed
 counts; it does not reconstruct an undeclared publisher's hash function. A count mismatch is
-reported through the ingestors' general error policies, suspends their intake and retains the last
-committed layout and state until coherent observations are available.
+always reported as each ingestor's partition observation failure, suspends their intake and retains
+the last committed layout and state until coherent observations are available.
 
 ## Reader Placement
 
 With Kafka `OFFSET BY DOMAIN INSTANCES PER TRANSPORT PARTITION`, instance `p` reads the external
-partitions of branch group `p`. Its native offset originator belongs to that instance. The reader,
-branch partition and an emitter using `INSTANCES PER PARTITION` can therefore execute together
-without an interconnect relay hop. Grouping changes retain each external partition's acknowledged
-next offset.
+partitions assigned to parametrizer partition `p`. Its native offset originator belongs to that
+instance. The reader, parametrizer partition and an emitter using `INSTANCES PER PARTITION` can
+therefore execute together without an interconnect relay hop. Grouping changes retain each external
+partition's acknowledged next offset.
 
 With Pulsar `INSTANCES PER TRANSPORT PARTITION`, of any subscription type, each instance consumes
 its group's explicit partition topics. Empty groups remain idle and become active when a later
@@ -65,17 +67,17 @@ committed topology assigns them a topic. `metadata.partition` exposes the native
 unpartitioned topic's native value is `-1`, which inheritance maps to external coordinate zero.
 
 Kafka consumer groups and Pulsar `TYPE SHARED` with `INSTANCES n` keep their broker-managed reader
-assignment. Records still inherit their native partition and travel to its branch owner when the
-reader runs elsewhere. A count of reader instances does not change the inherited grouping.
-These readers admit only the committed external set. Kafka leaves an unadmitted partition's offset
-unstored and pauses and rewinds that partition; Pulsar subscribes to the committed child topics.
-Kafka confirms the exact unread starting offset in its consumer group before retiring that
-reader, so a subsequent `START AT LATEST` join also resumes at the held record.
+assignment. Records still inherit their native partition and travel to the owner of its parametrizer
+partition when the reader runs elsewhere. A count of reader instances does not change the inherited
+grouping. These readers admit only the committed external set. Kafka leaves an unadmitted
+partition's offset unstored and pauses and rewinds that partition; Pulsar subscribes to the
+committed child topics. Kafka confirms the exact unread starting offset in its consumer group before
+retiring that reader, so a subsequent `START AT LATEST` join also resumes at the held record.
 The next topology publication replaces the readers to admit newly observed partitions.
 
 ## Topology Changes And State
 
-The leader observes every branch's producing topics and publishes the coherent external set,
+The leader observes the topics that feed the parametrizer and publishes the coherent external set,
 grouping, reader layout and partition epoch together. Broker observations belong to the exact
 configuration and leader tenure that requested them. A delayed result cannot replace a newer
 configuration or a successor leader's decision. Publication changes the affected entities while
@@ -101,10 +103,10 @@ from its source, the attempt fails and the previous layout stays in effect. Unit
 layout install their prepared state before their readers start, including units that stay on the
 same owner.
 
-Growing a topic from twelve to sixteen partitions advances the branch epoch. An automatic branch
-then has sixteen partitions. A four-group branch keeps four groups, and the new external partitions
-join their modulo groups. A source replacement also advances the epoch when its count stays the
-same, because the new publisher may place a key differently.
+Growing a topic from twelve to sixteen partitions advances the parametrizer's epoch. An automatic
+parametrizer then has sixteen partitions. A four-group parametrizer keeps four groups, and the new
+external partitions join their modulo groups. A source replacement also advances the epoch when its
+count stays the same, because the new publisher may place a key differently.
 
 When a key reappears, its new owner locates its retained state and claims it before processing the
 waiting input. Inherited claims use the admitted origin and epoch, since a field fingerprint cannot

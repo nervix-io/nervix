@@ -3,7 +3,7 @@
 //! Layer: test harness.
 //!
 //! - **Owns.** The record a codec refusal becomes, its transport position, the fields it names and
-//!   how an ingestor's general error policy reports it.
+//!   how it is reported when no arm of the ingestor handles it.
 //! - **Depends on.** The runtime's codec compilation, its runtime event bus and its test fixtures.
 //! - **Must not know.** An ingestor driver or how an ingestor host settles a payload on its transport.
 
@@ -19,7 +19,11 @@ use nervix_models::{
     ResolvedCodecWireFormat, SchemaField, WireSchemaField,
 };
 
-use super::*;
+use super::{
+    ingest_metadata::IngestMetadataProjection,
+    message_error_decode::{RefusalContext, offer_refused_payload},
+    *,
+};
 use crate::runtime_schema::{CodecError, compile_codec, compile_schema};
 
 /// A strict JSON codec whose one field is a required integer.
@@ -66,13 +70,12 @@ fn event_codec() -> Arc<CompiledCodec> {
 async fn refusal(codec: &Arc<CompiledCodec>, payload: &[u8]) -> Report<CodecError> {
     let mut decoder = JsonDecoder::default();
     let mut records = codec.schema().batch_builder(1);
-    let decoded = decode_ingested_payload(
+    let decoded = decode_whole_payload(
         &Executor::default(),
         codec,
         payload,
         &mut decoder,
         &mut records,
-        usize::try_from(nervix_models::PayloadUnfoldLimit::DEFAULT).expect("default fits usize"),
     )
     .await;
     match decoded {
@@ -203,38 +206,58 @@ async fn each_rejection_has_a_reference_of_its_own() {
     assert_eq!(first.reference.get_version_num(), 7);
 }
 
-/// `LOG` publishes the rejection after the ingestor's name and domain, and `IGNORE` publishes
-/// nothing: events arrive in the order they were reported, so the first one is the logged
-/// rejection reported after the ignored one.
+/// A rejection no arm of the ingestor handles, here under a routing that gives the ingestor none,
+/// is reported after the ingestor's name and domain, and its payload is consumed: its
+/// acknowledgement resolves as done.
 #[nervix_primitives::test]
-async fn the_general_policy_logs_a_rejection_or_reports_nothing() {
+async fn a_rejection_no_arm_handles_is_reported_and_its_payload_consumed() {
     let runtime = Runtime::default();
     let mut events = runtime.subscribe_events();
     let codec = event_codec();
     let report = refusal(&codec, br#"{"user_id":"one"}"#).await;
-    let ignored = DecodeRejection::new(&codec, &kafka_metadata(), &report, occurred_at());
-    let logged = DecodeRejection::new(&codec, &kafka_metadata(), &report, occurred_at());
+    let rejection = DecodeRejection::new(&codec, &kafka_metadata(), &report, occurred_at());
     let domain = domain("orders");
     let ingestor: IngestorName = named("orders_source");
+    let node = NodeRef::new(ModelKind::Ingestor, ingestor.clone());
+    let routing: SharedDomainRouting = nervix_primitives::sync::StdArc::new(
+        nervix_primitives::publication::ArcSwap::from_pointee(DomainRoutingSnapshot::default()),
+    );
+    let (acks, completion) = AckSet::root();
 
-    runtime.report_decode_rejection(&domain, &ingestor, &GeneralErrorPolicy::Ignore, &ignored);
-    runtime.report_decode_rejection(&domain, &ingestor, &GeneralErrorPolicy::Log, &logged);
+    offer_refused_payload(
+        &runtime,
+        RefusalContext {
+            routing: &routing,
+            domain: &domain,
+            node: &node,
+            metadata: &IngestMetadataProjection::none(),
+        },
+        RefusedPayload {
+            bytes: None,
+            metadata: None,
+            acks,
+        },
+        rejection.raised(),
+    )
+    .await;
 
+    assert_eq!(completion.wait().await, AckOutcome::Ack);
     let RuntimeEvent::Error(message) = events
         .recv()
         .await
-        .assured("a logged rejection is reported to the node's observers");
+        .assured("a rejection no arm handles is reported to the node's observers");
     assert_eq!(
         message.message,
         format!(
-            "ingestor 'orders_source' general error in domain 'orders': decode rejection {logged}"
+            "ingestor 'orders_source' message error in domain 'orders': decode rejection \
+             {rejection}"
         )
     );
     assert_eq!(
         message.error,
         Some(ReportedError {
             class: MessageErrorClass::CODEC,
-            node: NodeRef::new(ModelKind::Ingestor, ingestor.clone()),
+            node: node.clone(),
         })
     );
 }

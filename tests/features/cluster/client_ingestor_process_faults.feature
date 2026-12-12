@@ -14,23 +14,24 @@ Feature: Client producers across real node process faults
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA order_in (region STRING, order_id STRING, amount I64);
       CREATE RELAY orders SCHEMA order_in UNPARAMETRIZED;
+      CREATE JAQ JSON CODEC order_body TO SCHEMA order_in
+        WITH JAQ TRANSFORMATIONS ON EMITTING '{region: .region, order_id: .order_id}';
       CREATE CLIENT PRODUCER INGESTOR orders_in
         FROM SCHEMA order_in
           MODE ACK PARALLEL MAX 2 ACK TIMEOUT 60s RETRY POLICY BACKOFF 100ms MAX 1s
           ON QUIESCE SUSPEND
         TIMESTAMP NOW
-        TO orders INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        TO orders INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT sink_api CONFIG {
         'endpoint' = '{{http_receiver.emitter}}', 'timeout_ms' = 60000
       };
       CREATE HTTP REQUEST EMITTER published FROM orders
         TO sink_api
-          METHOD 'POST' PATH concat('/orders/', input.region, '/', input.order_id)
+          METHOD 'POST' PATH '/orders'
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
-          WITHOUT BODY
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          ENCODE USING order_body
+        INHERIT ALL
+        FLUSH IMMEDIATE;
       START;
       """
     And the server process cluster leader is saved as placeholder "leader"
@@ -93,14 +94,18 @@ Feature: Client producers across real node process faults
     Then batch "fifth" completes
     And HTTP receiver "emitter" captured one request that is
       """
-      POST /orders/eu/o-1
+      POST /orders
+
+      {"region": "eu", "order_id": "o-1"}
       """
     And HTTP receiver "emitter" captured one request that is
       """
-      POST /orders/us/o-5
+      POST /orders
+
+      {"region": "us", "order_id": "o-5"}
       """
-    And HTTP receiver "emitter" captured no request with request line "POST /orders/us/o-3"
-    And HTTP receiver "emitter" captured no request with request line "POST /orders/us/o-4"
+    And HTTP receiver "emitter" captured no request whose body contains "o-3"
+    And HTTP receiver "emitter" captured no request whose body contains "o-4"
 
   Scenario: Killing a forwarding node leaves its batches uncertain while the producer restores
     Given HTTP receiver "emitter" is running
@@ -111,23 +116,24 @@ Feature: Client producers across real node process faults
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA order_in (region STRING, order_id STRING, amount I64);
       CREATE RELAY orders SCHEMA order_in UNPARAMETRIZED;
+      CREATE JAQ JSON CODEC order_body TO SCHEMA order_in
+        WITH JAQ TRANSFORMATIONS ON EMITTING '{region: .region, order_id: .order_id}';
       CREATE CLIENT PRODUCER INGESTOR orders_in
         FROM SCHEMA order_in
           MODE ACK PARALLEL MAX 2 ACK TIMEOUT 60s RETRY POLICY BACKOFF 100ms MAX 1s
           ON QUIESCE SUSPEND
         TIMESTAMP NOW
-        TO orders INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        TO orders INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT sink_api CONFIG {
         'endpoint' = '{{http_receiver.emitter}}', 'timeout_ms' = 60000
       };
       CREATE HTTP REQUEST EMITTER published FROM orders
         TO sink_api
-          METHOD 'POST' PATH concat('/orders/', input.region, '/', input.order_id)
+          METHOD 'POST' PATH '/orders'
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
-          WITHOUT BODY
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          ENCODE USING order_body
+        INHERIT ALL
+        FLUSH IMMEDIATE;
       START;
       """
     And the server process cluster leader is saved as placeholder "leader"
@@ -187,17 +193,23 @@ Feature: Client producers across real node process faults
     Then batch "fourth" completes
     And HTTP receiver "emitter" captured one request that is
       """
-      POST /orders/eu/o-1
+      POST /orders
+
+      {"region": "eu", "order_id": "o-1"}
       """
     And HTTP receiver "emitter" captured one request that is
       """
-      POST /orders/eu/o-2
+      POST /orders
+
+      {"region": "eu", "order_id": "o-2"}
       """
     And HTTP receiver "emitter" captured one request that is
       """
-      POST /orders/us/o-4
+      POST /orders
+
+      {"region": "us", "order_id": "o-4"}
       """
-    And HTTP receiver "emitter" captured no request with request line "POST /orders/us/o-3"
+    And HTTP receiver "emitter" captured no request whose body contains "o-3"
 
   Scenario: Freezing an ingestor owner makes admitted batches uncertain and restores the producer
     Given HTTP receiver "emitter" is running
@@ -208,23 +220,24 @@ Feature: Client producers across real node process faults
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA order_in (region STRING, order_id STRING, amount I64);
       CREATE RELAY orders SCHEMA order_in UNPARAMETRIZED;
+      CREATE JAQ JSON CODEC order_body TO SCHEMA order_in
+        WITH JAQ TRANSFORMATIONS ON EMITTING '{region: .region, order_id: .order_id}';
       CREATE CLIENT PRODUCER INGESTOR orders_in
         FROM SCHEMA order_in
           MODE ACK PARALLEL MAX 2 ACK TIMEOUT 60s RETRY POLICY BACKOFF 100ms MAX 1s
           ON QUIESCE SUSPEND
         TIMESTAMP NOW
-        TO orders INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        TO orders INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT sink_api CONFIG {
         'endpoint' = '{{http_receiver.emitter}}', 'timeout_ms' = 60000
       };
       CREATE HTTP REQUEST EMITTER published FROM orders
         TO sink_api
-          METHOD 'POST' PATH concat('/orders/', input.region, '/', input.order_id)
+          METHOD 'POST' PATH '/orders'
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
-          WITHOUT BODY
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          ENCODE USING order_body
+        INHERIT ALL
+        FLUSH IMMEDIATE;
       START;
       """
     And the server process cluster leader is saved as placeholder "leader"
@@ -277,6 +290,8 @@ Feature: Client producers across real node process faults
     Then batch "fourth" completes
     And HTTP receiver "emitter" captured one request that is
       """
-      POST /orders/us/o-4
+      POST /orders
+
+      {"region": "us", "order_id": "o-4"}
       """
-    And HTTP receiver "emitter" captured no request with request line "POST /orders/us/o-3"
+    And HTTP receiver "emitter" captured no request whose body contains "o-3"

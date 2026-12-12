@@ -21,7 +21,7 @@ Feature: Altering reingestors and generators
         FROM event_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO incoming INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE REINGESTOR repartition
         FROM incoming
         TO outgoing INHERIT ALL UNPARAMETRIZED
@@ -104,7 +104,7 @@ Feature: Altering reingestors and generators
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TIMESTAMP NOW
         TO state_events INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE GENERATOR synth
         USING MATERIALIZED STATE state_events
         EACH 100ms

@@ -92,6 +92,16 @@ impl GiveUpClock {
         }
     }
 
+    fn exclude(&mut self, duration: Duration) {
+        let Self::Until(deadline) = *self else {
+            return;
+        };
+        *self = match PhysicalDeadlineCapability::operational().postpone(deadline, duration) {
+            Ok(deadline) => Self::Until(deadline),
+            Err(_) => Self::Unreachable,
+        };
+    }
+
     fn expired_at(self, now: PhysicalDeadline) -> bool {
         match self {
             Self::Until(deadline) => deadline <= now,
@@ -157,6 +167,13 @@ impl<Role: BatchRole> InternalBatchHost<Role> {
             if *batch_clock == GiveUpClock::NotStarted {
                 *batch_clock = clock;
             }
+        }
+    }
+
+    /// Buffered work cannot advance while its client waits for a place.
+    pub(super) fn exclude_client_wait(&mut self, waited: Duration) {
+        for batch in &mut self.pending {
+            batch.give_up_clock_mut().exclude(waited);
         }
     }
 

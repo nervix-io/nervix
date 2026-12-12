@@ -19,7 +19,7 @@ Feature: Attached record outcomes across independent branch deliveries
       );
       CREATE WIRE JSON CODEC ack_owner_codec FROM WIRE SCHEMA ack_owner_wire TO SCHEMA ack_owner_event;
       CREATE SCHEMA ack_owner_key ( branch_name STRING );
-      CREATE PARAMETRIZER ack_owner_branch SCHEMA ack_owner_key TTL 5m;
+      CREATE PARAMETRIZER ack_owner_branch SCHEMA ack_owner_key TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY ack_owner_records SCHEMA ack_owner_event PARAMETRIZED BY ack_owner_branch;
       CREATE KAFKA CLIENT ack_owner_kafka CONFIG {
         'bootstrap.servers' = '{{kafka_addr}}'
@@ -31,15 +31,14 @@ Feature: Attached record outcomes across independent branch deliveries
           ON QUIESCE SUSPEND DECODE USING ack_owner_codec
         TO ack_owner_records INHERIT ALL
           PARAMETRIZED BY ack_owner_branch SET branch_name = message.branch_name
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE KAFKA TOPIC EMITTER ack_owner_emitter
         FROM ack_owner_records
         ATTACHED
         TO ack_owner_kafka TOPIC 'ack_owners_out_{{test_id}}'
           MODE ACK PARALLEL MAX 8 ACK TIMEOUT 30s
           RETRY POLICY BACKOFF 100ms MAX 1s ENCODE USING ack_owner_codec
-        INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        INHERIT ALL FLUSH IMMEDIATE;
       START;
       """
     And Kafka message is published to topic "ack_owners_in_{{test_id}}"

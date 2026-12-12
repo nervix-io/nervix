@@ -427,18 +427,16 @@ impl DuplexSendProgress {
 /// its initiator submits and the answers its responder produces.
 ///
 /// Every message of a stream is encoded and decoded under the request's pool class. The class
-/// names the memory budget that charges the message, the CPU class that does the work off the async
-/// workers, and the payload limit an encoding may not grow past. Both ends of a stream hold this
-/// codec, so what one end encodes is exactly what the other decodes.
+/// names the memory budget that charges the message and the payload limit an encoding may not grow
+/// past. A message runs inline up to the executor's inline job size and behind the data-path
+/// semaphore above it. Both ends of a stream hold this codec, so what one end encodes is exactly
+/// what the other decodes.
 ///
-/// The messages of a stream take a place on the CPU class differently, so the opening has its own
-/// pair of operations. The opening message is a request: the initiator still holds it and waits on
-/// its answer, so a class whose queue is full refuses it at once, the initiator opens the stream
-/// again, and a burst beyond the class keeps no charge. Every frame after it waits for a place on
-/// a full class instead, in both directions. A stream's frames include answers, a delivery, a
-/// settlement or a durable append, and frames nobody answers, such as heartbeats, and one codec
-/// decodes each frame before it knows its kind; a refusal would end the stream and make its peers
-/// repeat work it already holds. Whoever holds a waiting encoding or decoding bounds the wait by
+/// Every message of a stream, its opening included, waits for room or a permit rather than being
+/// refused, in both directions. A stream's frames include answers, a delivery, a settlement or a
+/// durable append, and frames nobody answers, such as heartbeats, and one codec decodes each frame
+/// before it knows its kind; a refusal would end the stream and make its peers repeat work it
+/// already holds. Whoever holds a waiting encoding or decoding bounds the wait by
 /// the stream's own lifetime: the responder stops waiting once the initiator resets the stream,
 /// and the initiator once it drops its sender or receiver.
 #[derive(Clone)]
@@ -463,10 +461,10 @@ impl DuplexCodec {
     }
 
     /// Encodes one message of a stream, its opening, an item or an answer, within the class's
-    /// payload limit. A full class holds the encoding back until a place or room frees, holding
-    /// nothing of the class meanwhile; its owner ends the wait by dropping it, an initiator with its
-    /// sender and a responder once the initiator resets the stream. An encoding that would grow
-    /// past the limit fails instead of being sent.
+    /// payload limit. A held permit or a full class holds the encoding back until a permit or room
+    /// frees, holding nothing of the class meanwhile; its owner ends the wait by dropping it, an
+    /// initiator with its sender and a responder once the initiator resets the stream. An encoding
+    /// that would grow past the limit fails instead of being sent.
     pub fn encode<T: RkyvMessage>(
         &self,
         message: T,
@@ -480,9 +478,9 @@ impl DuplexCodec {
     }
 
     /// Validates one encoded message within the decoder's depth bound and decodes it, handing it
-    /// over with the charge that covers it. A full class holds the decoding back until a place or
-    /// room frees, and the frame it decodes holds no charge meanwhile. The decoding borrows
-    /// nothing, so a receive may keep it across the calls that finish it.
+    /// over with the charge that covers it. A held permit or a full class holds the decoding back
+    /// until a permit or room frees, and the frame it decodes holds no charge meanwhile. The
+    /// decoding borrows nothing, so a receive may keep it across the calls that finish it.
     pub fn decode<T: RkyvMessage>(
         &self,
         payload: Vec<u8>,
@@ -852,7 +850,6 @@ impl TransportState {
             wire::decode_rkyv_payload::<RequestEnvelope>(
                 &self.executor,
                 class.memory_class(),
-                class.cpu_class(),
                 opening,
             ),
         )
@@ -910,9 +907,10 @@ impl TransportState {
         );
         loop {
             nervix_primitives::task::consume_budget().await;
-            // An answer whose encoding waits for a place on a full class keeps that wait inside
-            // `responses`. Once the initiator resets the stream no answer can reach it, so the
-            // reset ends the wait: the answers are dropped and return their places and charges.
+            // An answer whose encoding waits for a permit or for room in a full class keeps that
+            // wait inside `responses`. Once the initiator resets the stream no answer can reach it,
+            // so the reset ends the wait: the answers are dropped and return their permits and
+            // charges.
             let frame = nervix_primitives::select! {
                 frame = responses.next() => frame,
                 reset = poll_fn(|context| writer.stream.poll_reset(context)) => {

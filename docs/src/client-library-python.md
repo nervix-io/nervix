@@ -155,8 +155,8 @@ describe the committed acceptance policy captured with that view. `domain` is `N
 
 `outcome.node_inspection` holds a `NodeInspection` for either presentation of `SHOW NODES`.
 It returns `None` when the outcome has no node inspection. The report outlives the outcome
-and gives the ordered `names` and full `json` projection of membership, the verdict about a lost node
-and committed records.
+and gives the ordered `names` and full `json` projection of membership, the verdict about a lost node,
+each live node's held memory and committed records.
 
 ```python
 {{#include ../../tests/client_conformance/python/suite/cluster/test_inspection.py:node_inspection}}
@@ -406,8 +406,8 @@ classes](errors-and-diagnostics.md#the-message-error-record) such as `evaluation
 `refused`; `error_node_kind` is the snake_case kind of the node that produced it, such as
 `junction` or `emitter`; and `error_node` is that node's name. They are the values an error route
 reads as `error.class`, `error.node_kind` and `error.node`. The server publishes such a notice when
-a `LOG` of a route's error arms or a row none of them handled, a node's `ON GENERAL ERROR LOG` or a
-WASM processor's `ON GLOBAL ERROR LOG` logs a failure, on whichever node it happened. The three
+a `LOG` of a route's or a node's own error arms, a row none of them handled or a node's batch
+failure logs a failure, on whichever node it happened. The three
 fields are all set on such a notice and all `None` on every other notice, a runtime notice about a
 connector failure the node recovered from included. Select errors by these fields, never by parsing
 the text.

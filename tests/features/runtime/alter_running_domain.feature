@@ -27,7 +27,8 @@ Feature: Altering schemas on a running domain
       CREATE ZEROMQ CLIENT running_event_sink
         CONFIG {
           'addr' = '{{zeromq_emit_addr}}',
-          'bind' = 'false'
+          'bind' = 'false',
+          'max_message_size' = '16777216'
         };
 
       CREATE VHOST edge http-{{test_id}}-alter.example.com;
@@ -39,15 +40,13 @@ Feature: Altering schemas on a running domain
         TO running_events
         INHERIT ALL
         UNPARAMETRIZED
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
 
       CREATE ZEROMQ PUSH EMITTER running_event_out
         FROM running_events
         TO running_event_sink MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING running_event_codec
         INHERIT ALL
-        FLUSH EACH 30s MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 30s MAX BATCH SIZE 1MiB;
 
       START;
       """
@@ -67,8 +66,7 @@ Feature: Altering schemas on a running domain
         FROM running_events
         TO running_event_sink MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING running_event_codec
         INHERIT ALL
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       COMMIT;
       """
     Then the observed broker receives a payload
@@ -111,7 +109,8 @@ Feature: Altering schemas on a running domain
       CREATE ZEROMQ CLIENT timeout_sink
         CONFIG {
           'addr' = '{{zeromq_emit_addr}}',
-          'bind' = 'false'
+          'bind' = 'false',
+          'max_message_size' = '16777216'
         };
       CREATE VHOST timeout_edge http-{{test_id}}-alter-timeout.example.com;
       CREATE HTTP ENDPOINT timeout_ingress
@@ -122,14 +121,12 @@ Feature: Altering schemas on a running domain
         TO timeout_events
         INHERIT ALL
         UNPARAMETRIZED
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE ZEROMQ PUSH EMITTER timeout_out
         FROM timeout_events
         TO timeout_sink MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING timeout_event_codec
         INHERIT ALL
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     And emitter "timeout_out" enters stall mode
@@ -203,7 +200,7 @@ Feature: Altering schemas on a running domain
         TO SCHEMA stable_event;
 
       CREATE SCHEMA tenant_branch_schema ( tenant STRING );
-      CREATE PARAMETRIZER tenant_branch SCHEMA tenant_branch_schema TTL 5m;
+      CREATE PARAMETRIZER tenant_branch SCHEMA tenant_branch_schema TTL 5m MAX BRANCHES 1024 EVICT LRU;
 
       CREATE RELAY mutable_state
         SCHEMA mutable_event
@@ -227,8 +224,7 @@ Feature: Altering schemas on a running domain
         INHERIT ALL
         PARAMETRIZED BY tenant_branch
         SET tenant = message.tenant
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE HTTP ENDPOINT INGESTOR stable_ingestor
         FROM stable_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING stable_event_codec
@@ -236,8 +232,7 @@ Feature: Altering schemas on a running domain
         INHERIT ALL
         PARAMETRIZED BY tenant_branch
         SET tenant = message.tenant
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
 
       START;
       """
@@ -324,7 +319,8 @@ Feature: Altering schemas on a running domain
       CREATE ZEROMQ CLIENT rollback_sink
         CONFIG {
           'addr' = '{{zeromq_emit_addr}}',
-          'bind' = 'false'
+          'bind' = 'false',
+          'max_message_size' = '16777216'
         };
 
       CREATE VHOST rollback_edge http-{{test_id}}-rollback.example.com;
@@ -336,15 +332,13 @@ Feature: Altering schemas on a running domain
         TO rollback_events
         INHERIT ALL
         UNPARAMETRIZED
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
 
       CREATE ZEROMQ PUSH EMITTER rollback_out
         FROM rollback_events
         TO rollback_sink MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING rollback_event_codec
         INHERIT ALL
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     And http payload is posted to node "node-1" with host "http-{{test_id}}-rollback.example.com" path "/alter-rollback"

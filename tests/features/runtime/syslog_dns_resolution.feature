@@ -32,15 +32,13 @@ Feature: Syslog name resolution
         TO syslog_events
         INHERIT ALL
         UNPARAMETRIZED
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE SYSLOG COLLECTOR EMITTER syslog_forward
         FROM syslog_events
         TO syslog_forwarder MODE NO ACK RETRY POLICY BACKOFF 50ms MAX 1s
         ENCODE USING syslog_codec
         INHERIT ALL
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     When Syslog UDP message is published to "{{syslog_ingest_addr}}"
@@ -78,24 +76,23 @@ Feature: Syslog name resolution
         'protocol' = 'udp', 'addr' = '{{syslog_ingest_addr}}'
       };
       CREATE SYSLOG CLIENT syslog_output CONFIG {
-        'protocol' = 'tcp', 'addr' = '{{syslog_emit_addr}}'
-      };
+        'protocol' = 'tcp',
+        'addr' = '{{syslog_emit_addr}}'
+      } INGESTOR { 'max_connections' = '64' };
       CREATE SYSLOG CLIENT syslog_forwarder CONFIG {
         'protocol' = 'tcp', 'addr' = '{{syslog_forwarded_addr}}'
       };
       CREATE SYSLOG LISTENER INGESTOR syslog_input_ingestor
         FROM syslog_input MODE NO ACK ON QUIESCE SUSPEND
         DECODE USING syslog_codec TO input_events
-        INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE SYSLOG LISTENER INGESTOR syslog_output_ingestor
         FROM syslog_output MODE NO ACK ON QUIESCE SUSPEND
         DECODE USING syslog_codec TO delivered_events
-        INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE SYSLOG COLLECTOR EMITTER syslog_forward FROM input_events
-        TO syslog_forwarder MODE NO ACK RETRY POLICY BACKOFF 50ms MAX 1s
-        ENCODE USING syslog_codec INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO syslog_forwarder MODE NO ACK RETRY POLICY BACKOFF 50ms MAX 1s ON LOST IN FLIGHT RESEND
+        ENCODE USING syslog_codec INHERIT ALL FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION delivered_subscription TO delivered_events;
       START;
       """
@@ -140,24 +137,23 @@ Feature: Syslog name resolution
         'protocol' = 'udp', 'addr' = '{{syslog_ingest_addr}}'
       };
       CREATE SYSLOG CLIENT syslog_output CONFIG {
-        'protocol' = 'tcp', 'addr' = '{{syslog_emit_addr}}'
-      };
+        'protocol' = 'tcp',
+        'addr' = '{{syslog_emit_addr}}'
+      } INGESTOR { 'max_connections' = '64' };
       CREATE SYSLOG CLIENT syslog_forwarder CONFIG {
         'protocol' = 'tcp', 'addr' = '{{syslog_dns_addr}}', 'framing' = 'octet-counting'
       };
       CREATE SYSLOG LISTENER INGESTOR syslog_input_ingestor
         FROM syslog_input MODE NO ACK ON QUIESCE SUSPEND
         DECODE USING syslog_codec TO input_events
-        INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE SYSLOG LISTENER INGESTOR syslog_output_ingestor
         FROM syslog_output MODE NO ACK ON QUIESCE SUSPEND
         DECODE USING syslog_codec TO delivered_events
-        INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE SYSLOG COLLECTOR EMITTER syslog_forward FROM input_events
-        TO syslog_forwarder MODE NO ACK RETRY POLICY BACKOFF 50ms MAX 1s
-        ENCODE USING syslog_codec INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO syslog_forwarder MODE NO ACK RETRY POLICY BACKOFF 50ms MAX 1s ON LOST IN FLIGHT RESEND
+        ENCODE USING syslog_codec INHERIT ALL FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION delivered_subscription TO delivered_events;
       START;
       """
@@ -205,30 +201,28 @@ Feature: Syslog name resolution
         'protocol' = 'udp', 'addr' = '{{syslog_ingest_addr}}'
       };
       CREATE SYSLOG CLIENT syslog_output MOUNT syslog_tls VERSION 1 CONFIG {
-        'protocol' = 'tls', 'addr' = '{{syslog_emit_addr}}',
+        'protocol' = 'tls',
+        'addr' = '{{syslog_emit_addr}}',
         'tls_cert_file' = '{{syslog_tls}}/tls.crt',
-        'tls_key_file' = '{{syslog_tls}}/tls.key',
-        'tls_client_ca_file' = '{{syslog_tls}}/ca.crt'
-      };
+        'tls_key_file' = '{{syslog_tls}}/tls.key'
+      } INGESTOR { 'max_connections' = '64', 'tls_client_ca_file' = '{{syslog_tls}}/ca.crt' };
       CREATE SYSLOG CLIENT syslog_forwarder MOUNT syslog_tls VERSION 1 CONFIG {
-        'protocol' = 'tls', 'addr' = '{{syslog_dns_addr}}',
+        'protocol' = 'tls',
+        'addr' = '{{syslog_dns_addr}}',
         'tls_cert_file' = '{{syslog_tls}}/tls.crt',
-        'tls_key_file' = '{{syslog_tls}}/tls.key',
-        'tls_ca_file' = '{{syslog_tls}}/ca.crt'
-      };
+        'tls_key_file' = '{{syslog_tls}}/tls.key'
+      } EMITTER { 'tls_ca_file' = '{{syslog_tls}}/ca.crt' };
       CREATE SYSLOG LISTENER INGESTOR syslog_input_ingestor
         FROM syslog_input MODE NO ACK ON QUIESCE SUSPEND
         DECODE USING syslog_codec TO input_events
-        INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE SYSLOG LISTENER INGESTOR syslog_output_ingestor
         FROM syslog_output MODE NO ACK ON QUIESCE SUSPEND
         DECODE USING syslog_codec TO delivered_events
-        INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE SYSLOG COLLECTOR EMITTER syslog_forward FROM input_events
-        TO syslog_forwarder MODE NO ACK RETRY POLICY BACKOFF 50ms MAX 1s
-        ENCODE USING syslog_codec INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO syslog_forwarder MODE NO ACK RETRY POLICY BACKOFF 50ms MAX 1s ON LOST IN FLIGHT RESEND
+        ENCODE USING syslog_codec INHERIT ALL FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION delivered_subscription TO delivered_events;
       START;
       """

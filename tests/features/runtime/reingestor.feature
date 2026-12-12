@@ -7,8 +7,8 @@ Feature: Reingestor repartitioning
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA order_event (tenant STRING);
       CREATE SCHEMA tenant_key (tenant STRING);
-      CREATE PARAMETRIZER web_by_tenant SCHEMA tenant_key TTL 5m;
-      CREATE PARAMETRIZER store_by_tenant SCHEMA tenant_key TTL 5m;
+      CREATE PARAMETRIZER web_by_tenant SCHEMA tenant_key TTL 5m MAX BRANCHES 1024 EVICT LRU;
+      CREATE PARAMETRIZER store_by_tenant SCHEMA tenant_key TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY web_orders SCHEMA order_event PARAMETRIZED BY web_by_tenant;
       CREATE RELAY store_orders SCHEMA order_event PARAMETRIZED BY store_by_tenant;
       CREATE RELAY routed_web_orders SCHEMA order_event PARAMETRIZED BY web_by_tenant;
@@ -36,8 +36,8 @@ Feature: Reingestor repartitioning
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA order_event (tenant STRING);
       CREATE SCHEMA tenant_key (tenant STRING);
-      CREATE PARAMETRIZER web_by_tenant SCHEMA tenant_key TTL 5m;
-      CREATE PARAMETRIZER store_by_tenant SCHEMA tenant_key TTL 5m;
+      CREATE PARAMETRIZER web_by_tenant SCHEMA tenant_key TTL 5m MAX BRANCHES 1024 EVICT LRU;
+      CREATE PARAMETRIZER store_by_tenant SCHEMA tenant_key TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY web_orders SCHEMA order_event PARAMETRIZED BY web_by_tenant;
       CREATE RELAY store_orders SCHEMA order_event PARAMETRIZED BY store_by_tenant;
       CREATE RELAY routed_web_orders SCHEMA order_event PARAMETRIZED BY web_by_tenant;
@@ -87,9 +87,9 @@ Feature: Reingestor repartitioning
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA order_event (tenant STRING, marker STRING);
       CREATE SCHEMA tenant_key (tenant STRING);
-      CREATE PARAMETRIZER web_by_tenant SCHEMA tenant_key TTL 5m;
-      CREATE PARAMETRIZER store_by_tenant SCHEMA tenant_key TTL 5m;
-      CREATE PARAMETRIZER combined_by_tenant SCHEMA tenant_key TTL 5m;
+      CREATE PARAMETRIZER web_by_tenant SCHEMA tenant_key TTL 5m MAX BRANCHES 1024 EVICT LRU;
+      CREATE PARAMETRIZER store_by_tenant SCHEMA tenant_key TTL 5m MAX BRANCHES 1024 EVICT LRU;
+      CREATE PARAMETRIZER combined_by_tenant SCHEMA tenant_key TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY web_orders SCHEMA order_event PARAMETRIZED BY web_by_tenant;
       CREATE RELAY store_orders SCHEMA order_event PARAMETRIZED BY store_by_tenant;
       CREATE RELAY combined_orders SCHEMA order_event PARAMETRIZED BY combined_by_tenant;
@@ -102,12 +102,12 @@ Feature: Reingestor repartitioning
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING order_codec
         TO web_orders INHERIT ALL
         PARAMETRIZED BY web_by_tenant SET tenant = input.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE HTTP ENDPOINT INGESTOR store_ingest FROM store_endpoint MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING order_codec
         TO store_orders INHERIT ALL
         PARAMETRIZED BY store_by_tenant SET tenant = input.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE REINGESTOR combine_orders FROM web_orders, store_orders
         TO combined_orders INHERIT ALL
         PARAMETRIZED BY combined_by_tenant SET tenant = LOWER(input.tenant)
@@ -170,8 +170,8 @@ Feature: Reingestor repartitioning
       CREATE SCHEMA key_failure (
         failed_id STRING, error_class STRING, operation STRING, reason STRING, amount I64 OPTIONAL
       );
-      CREATE PARAMETRIZER orders_by_tenant SCHEMA tenant_key TTL 5m;
-      CREATE PARAMETRIZER orders_by_bucket SCHEMA bucket_key TTL 5m;
+      CREATE PARAMETRIZER orders_by_tenant SCHEMA tenant_key TTL 5m MAX BRANCHES 1024 EVICT LRU;
+      CREATE PARAMETRIZER orders_by_bucket SCHEMA bucket_key TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY incoming_orders SCHEMA order_row PARAMETRIZED BY orders_by_tenant;
       CREATE RELAY routed_orders SCHEMA order_row PARAMETRIZED BY orders_by_bucket;
       CREATE RELAY failed_keys SCHEMA key_failure PARAMETRIZED BY orders_by_tenant;
@@ -184,7 +184,7 @@ Feature: Reingestor repartitioning
         ON QUIESCE REJECT RETRY AFTER 1s DECODE USING orders_codec
         TO incoming_orders INHERIT ALL
         PARAMETRIZED BY orders_by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE REINGESTOR route_orders FROM incoming_orders ATTACHED
         TO routed_orders INHERIT id, tenant, divisor SET amount = input.amount * 2
         PARAMETRIZED BY orders_by_bucket SET bucket = message.amount / message.divisor
@@ -267,10 +267,10 @@ Feature: Reingestor repartitioning
         FROM WIRE SCHEMA notification_wire
         TO SCHEMA notification;
         CREATE IF NOT EXISTS SCHEMA tenant_user_id_branch ( tenant STRING, user_id I64 );
-        CREATE IF NOT EXISTS PARAMETRIZER by_http_notifications SCHEMA tenant_user_id_branch TTL 5m;
+        CREATE IF NOT EXISTS PARAMETRIZER by_http_notifications SCHEMA tenant_user_id_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
         CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_http_notifications;
         CREATE IF NOT EXISTS SCHEMA tenant_branch ( tenant STRING );
-        CREATE IF NOT EXISTS PARAMETRIZER by_tenant_partition SCHEMA tenant_branch TTL 5m;
+        CREATE IF NOT EXISTS PARAMETRIZER by_tenant_partition SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
         CREATE RELAY tenant_notifications SCHEMA notification PARAMETRIZED BY by_tenant_partition;
         CREATE VHOST edge http-{{test_id}}.example.com;
         CREATE HTTP ENDPOINT http_notifications_endpoint
@@ -283,8 +283,7 @@ Feature: Reingestor repartitioning
         INHERIT ALL
         PARAMETRIZED BY by_http_notifications
         SET tenant = message.tenant, user_id = message.user_id
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE REINGESTOR tenant_partition FROM notifications
         TO tenant_notifications
         INHERIT ALL
@@ -341,10 +340,10 @@ Feature: Reingestor repartitioning
       CREATE IF NOT EXISTS SCHEMA tenant_user_id_branch ( tenant STRING, user_id I64 );
       CREATE IF NOT EXISTS SCHEMA tenant_branch ( tenant STRING );
 
-      CREATE IF NOT EXISTS PARAMETRIZER by_http_notifications SCHEMA tenant_user_id_branch TTL 5m;
+      CREATE IF NOT EXISTS PARAMETRIZER by_http_notifications SCHEMA tenant_user_id_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_http_notifications;
 
-      CREATE IF NOT EXISTS PARAMETRIZER by_tenant_partition SCHEMA tenant_branch TTL 5m;
+      CREATE IF NOT EXISTS PARAMETRIZER by_tenant_partition SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY tenant_notifications SCHEMA notification PARAMETRIZED BY by_tenant_partition;
 
       CREATE VHOST edge http-{{test_id}}-fan-in.example.com;
@@ -355,8 +354,7 @@ Feature: Reingestor repartitioning
         INHERIT ALL
         PARAMETRIZED BY by_http_notifications
         SET tenant = message.tenant, user_id = message.user_id
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG; CREATE REINGESTOR tenant_partition FROM notifications
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB; CREATE REINGESTOR tenant_partition FROM notifications
         TO tenant_notifications
         INHERIT ALL
         PARAMETRIZED BY by_tenant_partition
@@ -366,13 +364,13 @@ Feature: Reingestor repartitioning
       CREATE ZEROMQ CLIENT zeromq_main
         CONFIG {
           'addr' = '{{zeromq_emit_addr}}',
-          'bind' = 'false'
+          'bind' = 'false',
+          'max_message_size' = '16777216'
         };
 
       CREATE ZEROMQ PUSH EMITTER ingestor_notifications_out FROM notifications TO zeromq_main MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING notification_codec
         INHERIT ALL
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
 
       CREATE SUBSCRIPTION notifications_subscription TO notifications WHERE user_id = 1;
       CREATE SUBSCRIPTION tenant_notifications_subscription TO tenant_notifications WHERE user_id = 2;
@@ -443,8 +441,7 @@ Feature: Reingestor repartitioning
         TO notifications
         INHERIT ALL
         UNPARAMETRIZED
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
 
       CREATE REINGESTOR copy_notifications FROM notifications
         TO copied_notifications
@@ -455,13 +452,13 @@ Feature: Reingestor repartitioning
       CREATE ZEROMQ CLIENT zeromq_main
         CONFIG {
           'addr' = '{{zeromq_emit_addr}}',
-          'bind' = 'false'
+          'bind' = 'false',
+          'max_message_size' = '16777216'
         };
 
       CREATE ZEROMQ PUSH EMITTER ingestor_notifications_out FROM notifications TO zeromq_main MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING notification_codec
         INHERIT ALL
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
 
       CREATE SUBSCRIPTION copied_notifications_subscription TO copied_notifications;
       START;
@@ -507,10 +504,10 @@ Feature: Reingestor repartitioning
         FROM WIRE SCHEMA notification_wire
         TO SCHEMA notification;
         CREATE IF NOT EXISTS SCHEMA tenant_user_id_branch ( tenant STRING, user_id I64 );
-        CREATE IF NOT EXISTS PARAMETRIZER by_kafka_notifications SCHEMA tenant_user_id_branch TTL 5m;
+        CREATE IF NOT EXISTS PARAMETRIZER by_kafka_notifications SCHEMA tenant_user_id_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
         CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_kafka_notifications;
         CREATE IF NOT EXISTS SCHEMA tenant_branch ( tenant STRING );
-        CREATE IF NOT EXISTS PARAMETRIZER by_tenant_partition SCHEMA tenant_branch TTL 5m;
+        CREATE IF NOT EXISTS PARAMETRIZER by_tenant_partition SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
         CREATE RELAY tenant_notifications SCHEMA notification PARAMETRIZED BY by_tenant_partition;
         CREATE KAFKA CLIENT kafka_main
         CONFIG {
@@ -523,8 +520,7 @@ Feature: Reingestor repartitioning
         INHERIT ALL
         PARAMETRIZED BY by_kafka_notifications
         SET tenant = message.tenant, user_id = message.user_id
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE REINGESTOR tenant_partition FROM notifications
         TO tenant_notifications
         INHERIT ALL
@@ -533,8 +529,7 @@ Feature: Reingestor repartitioning
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE KAFKA TOPIC EMITTER kafka_forward FROM tenant_notifications TO kafka_main TOPIC 'notifications_out_{{test_id}}' MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING notification_codec
         INHERIT ALL
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE SUBSCRIPTION notifications_subscription TO notifications;
         START;
       """
@@ -581,10 +576,10 @@ Feature: Reingestor repartitioning
         FROM WIRE SCHEMA notification_wire
         TO SCHEMA notification;
         CREATE IF NOT EXISTS SCHEMA tenant_user_id_branch ( tenant STRING, user_id I64 );
-        CREATE IF NOT EXISTS PARAMETRIZER by_kafka_notifications SCHEMA tenant_user_id_branch TTL 5m;
+        CREATE IF NOT EXISTS PARAMETRIZER by_kafka_notifications SCHEMA tenant_user_id_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
         CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_kafka_notifications;
         CREATE IF NOT EXISTS SCHEMA tenant_branch ( tenant STRING );
-        CREATE IF NOT EXISTS PARAMETRIZER by_tenant_partition SCHEMA tenant_branch TTL 5m;
+        CREATE IF NOT EXISTS PARAMETRIZER by_tenant_partition SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
         CREATE RELAY tenant_notifications SCHEMA notification PARAMETRIZED BY by_tenant_partition;
         CREATE KAFKA CLIENT kafka_main
         CONFIG {
@@ -597,8 +592,7 @@ Feature: Reingestor repartitioning
         INHERIT ALL
         PARAMETRIZED BY by_kafka_notifications
         SET tenant = message.tenant, user_id = message.user_id
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE REINGESTOR tenant_partition FROM notifications
         DETACHED
         TO tenant_notifications
@@ -608,8 +602,7 @@ Feature: Reingestor repartitioning
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE KAFKA TOPIC EMITTER kafka_forward FROM tenant_notifications TO kafka_main TOPIC 'notifications_out_{{test_id}}' MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING notification_codec
         INHERIT ALL
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE SUBSCRIPTION notifications_subscription TO notifications;
         START;
       """
@@ -659,13 +652,13 @@ Feature: Reingestor repartitioning
         FROM WIRE SCHEMA notification_wire
         TO SCHEMA notification;
         CREATE IF NOT EXISTS SCHEMA tenant_user_id_branch ( tenant STRING, user_id I64 );
-        CREATE IF NOT EXISTS PARAMETRIZER by_reingest_default SCHEMA tenant_user_id_branch TTL 5m;
+        CREATE IF NOT EXISTS PARAMETRIZER by_reingest_default SCHEMA tenant_user_id_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
         CREATE RELAY default_preferences
         SCHEMA preference PARAMETRIZED BY by_reingest_default
         WITH MATERIALIZED STATE LAST BY TIMESTAMP;
         CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_reingest_default;
         CREATE IF NOT EXISTS SCHEMA tenant_branch ( tenant STRING );
-        CREATE IF NOT EXISTS PARAMETRIZER by_reingest_default_out SCHEMA tenant_branch TTL 5m;
+        CREATE IF NOT EXISTS PARAMETRIZER by_reingest_default_out SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
         CREATE RELAY tenant_notifications SCHEMA notification PARAMETRIZED BY by_reingest_default_out;
         CREATE VHOST edge http-reingest-default-{{test_id}}.example.com;
         CREATE HTTP ENDPOINT http_notifications_endpoint
@@ -678,8 +671,7 @@ Feature: Reingestor repartitioning
         INHERIT ALL
         PARAMETRIZED BY by_reingest_default
         SET tenant = message.tenant, user_id = message.user_id
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE REINGESTOR tenant_partition FROM notifications
         USING MATERIALIZED STATE default_preferences DEFAULT { tenant = "unknown", user_id = 0, theme = "system", hint = "unset" }
         TO tenant_notifications
@@ -706,7 +698,7 @@ Feature: Reingestor repartitioning
       | 3            | 0             |
 
   @reingestor_node_filter
-  Scenario Outline: Reingestor source and node filters drop input before its routes construct a branch
+  Scenario Outline: Reingestor source and node filters drop input before its routes parametrize it
     Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus commands
@@ -719,9 +711,9 @@ Feature: Reingestor repartitioning
       CREATE WIRE JSON SCHEMA reading_wire MODE STRICT ( tenant string, sensor string, value integer );
       CREATE WIRE JSON CODEC reading_codec FROM WIRE SCHEMA reading_wire TO SCHEMA reading;
       CREATE IF NOT EXISTS SCHEMA tenant_branch ( tenant STRING );
-      CREATE IF NOT EXISTS PARAMETRIZER by_reading_tenant SCHEMA tenant_branch TTL 5m;
+      CREATE IF NOT EXISTS PARAMETRIZER by_reading_tenant SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE IF NOT EXISTS SCHEMA sensor_branch ( sensor STRING );
-      CREATE IF NOT EXISTS PARAMETRIZER by_reading_sensor SCHEMA sensor_branch TTL 5m;
+      CREATE IF NOT EXISTS PARAMETRIZER by_reading_sensor SCHEMA sensor_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY readings SCHEMA reading PARAMETRIZED BY by_reading_tenant;
       CREATE RELAY sensor_readings SCHEMA reading PARAMETRIZED BY by_reading_sensor;
       CREATE VHOST edge http-{{test_id}}-reingestor-filters.example.com;
@@ -733,8 +725,7 @@ Feature: Reingestor repartitioning
         INHERIT ALL
         PARAMETRIZED BY by_reading_tenant
         SET tenant = message.tenant
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE REINGESTOR sensor_partition
         FROM readings WHERE input.sensor != 'ignored'
         FILTER WHERE input.value > 10

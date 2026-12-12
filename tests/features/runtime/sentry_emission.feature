@@ -16,7 +16,7 @@ Feature: Sentry emission
       CREATE HTTP ENDPOINT INGESTOR error_ingestor
         FROM error_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING declared_codec
-        TO errors INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO errors INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE SENTRY CLIENT sentry_main CONFIG {
         'dsn' = 'http://public@127.0.0.1:{{http_receiver_port.sentry}}/1',
         'timeout_ms' = 5000
@@ -27,7 +27,7 @@ Feature: Sentry emission
       CREATE SENTRY EVENT EMITTER sentry_errors FROM errors
         TO sentry_main <option> MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
         ENCODE USING declared_codec INHERIT ALL
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       DESCRIBE EMITTER sentry_errors;
       """
     Then the last command output contains
@@ -134,8 +134,7 @@ Feature: Sentry emission
       TO errors
       INHERIT ALL
       UNPARAMETRIZED
-      FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-      ON GENERAL ERROR LOG;
+      FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       CREATE SENTRY CLIENT sentry_main
       CONFIG {
         'dsn' = '{{sentry_dns_dsn}}',
@@ -149,8 +148,7 @@ Feature: Sentry emission
         WHEN now() < ('2001-01-01T00:00:00Z' AS DATETIME) THEN input.environment
         ELSE 'physical-time'
       END
-      FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-      ON GENERAL ERROR LOG;
+      FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       START AT '2000-01-01T00:00:00Z' TIME RATE 1.0;
       """
     And http payload is posted to host "sentry-{{test_id}}.example.com" path "/errors"
@@ -200,7 +198,7 @@ Feature: Sentry emission
       CREATE HTTP ENDPOINT INGESTOR error_ingestor
         FROM error_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING refused_ingest
-        TO errors INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO errors INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE SENTRY CLIENT sentry_main CONFIG {
         'dsn' = 'http://public@127.0.0.1:{{http_receiver_port.sentry}}/1',
         'timeout_ms' = 5000
@@ -213,8 +211,7 @@ Feature: Sentry emission
           SET message = input.message,
               error_code = error.class,
               operation = error.operation,
-              external_code = error.external_code
-        ON GENERAL ERROR LOG;
+              external_code = error.external_code;
       CREATE SUBSCRIPTION rejected_events_subscription TO rejected_events;
       START;
       """
@@ -264,7 +261,7 @@ Feature: Sentry emission
       CREATE HTTP ENDPOINT INGESTOR error_ingestor
         FROM error_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING retry_ingest
-        TO errors INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO errors INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE SENTRY CLIENT sentry_main CONFIG {
         'dsn' = 'http://public@127.0.0.1:{{http_receiver_port.sentry}}/1',
         'timeout_ms' = 5000
@@ -273,7 +270,7 @@ Feature: Sentry emission
         TO sentry_main MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
         ENCODE USING retry_codec INHERIT ALL
         <batch>
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     And http payload is posted to host "sentry-{{test_id}}.example.com" path "/errors"
@@ -330,7 +327,7 @@ Feature: Sentry emission
       CREATE HTTP ENDPOINT INGESTOR error_ingestor
         FROM error_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING retry_ingest
-        TO errors INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO errors INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE SENTRY CLIENT sentry_main CONFIG {
         'dsn' = 'http://public@127.0.0.1:{{http_receiver_port.sentry}}/1',
         'timeout_ms' = 5000
@@ -339,7 +336,7 @@ Feature: Sentry emission
         TO sentry_main MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
         ENCODE USING retry_codec INHERIT ALL
 
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     And http payload is posted to host "sentry-{{test_id}}.example.com" path "/errors"
@@ -392,7 +389,7 @@ Feature: Sentry emission
       CREATE HTTP ENDPOINT INGESTOR error_ingestor
         FROM error_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING retained_ingest
-        TO errors INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO errors INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE SENTRY CLIENT sentry_main CONFIG {
         'dsn' = 'https://public@127.0.0.1:{{http_receiver_port.sentry}}/1',
         'timeout_ms' = 30000,
@@ -401,7 +398,7 @@ Feature: Sentry emission
       CREATE SENTRY EVENT EMITTER sentry_errors FROM errors
         TO sentry_main MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
         ENCODE USING retained_codec INHERIT ALL
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     And http payload is posted to host "sentry-{{test_id}}.example.com" path "/errors"
@@ -449,7 +446,7 @@ Feature: Sentry emission
       CREATE HTTP ENDPOINT INGESTOR error_ingestor
         FROM error_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING declared_codec
-        TO errors INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO errors INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE SENTRY CLIENT sentry_main CONFIG {
         'dsn' = 'http://public@127.0.0.1:{{http_receiver_port.sentry}}/1',
         'timeout_ms' = 60000
@@ -457,7 +454,7 @@ Feature: Sentry emission
       CREATE SENTRY EVENT EMITTER sentry_errors FROM errors
         TO sentry_main MODE ACK RETRY POLICY BACKOFF 100ms MAX 3s
         ENCODE USING declared_codec INHERIT ALL
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     When http payload is posted to host "sentry-{{test_id}}.example.com" path "/errors"
@@ -465,7 +462,7 @@ Feature: Sentry emission
       {"message":"kept"}
       """
     Then HTTP receiver "sentry" eventually receives at least 2 requests
-    And HTTP receiver "sentry" request 2 arrived at least "3s" after request 1
+    And HTTP receiver "sentry" request 2 arrived at least "<first_retry_min>" after request 1
     And within "30s" DESCRIBE EMITTER "sentry_errors" on the leader node contains
       """
       <status_line>: Sentry envelope request returned HTTP status <answer>
@@ -473,7 +470,7 @@ Feature: Sentry emission
     And the last command output owner is saved as placeholder "sentry_owner"
     And the last command output contains
       """
-      reconnect backoff: 3s
+      reconnect backoff: <reconnect_backoff>
       """
     And the last command output contains
       """
@@ -499,19 +496,19 @@ Feature: Sentry emission
       """
 
     Examples:
-      | cluster_size | status | status_line     | answer                    | server_backoff | attempt_outcome |
-      | 1            | 401    | misconfigured   | 401 Unauthorized          | -              | misconfigured   |
-      | 3            | 401    | misconfigured   | 401 Unauthorized          | -              | misconfigured   |
-      | 1            | 403    | misconfigured   | 403 Forbidden             | -              | misconfigured   |
-      | 3            | 403    | misconfigured   | 403 Forbidden             | -              | misconfigured   |
-      | 1            | 404    | misconfigured   | 404 Not Found             | -              | misconfigured   |
-      | 3            | 404    | misconfigured   | 404 Not Found             | -              | misconfigured   |
-      | 1            | 302    | transient error | 302 Found                 | Retry-After 1h | transient       |
-      | 3            | 302    | transient error | 302 Found                 | Retry-After 1h | transient       |
-      | 1            | 429    | transient error | 429 Too Many Requests     | Retry-After 1h | transient       |
-      | 3            | 429    | transient error | 429 Too Many Requests     | Retry-After 1h | transient       |
-      | 1            | 500    | transient error | 500 Internal Server Error | Retry-After 1h | transient       |
-      | 3            | 500    | transient error | 500 Internal Server Error | Retry-After 1h | transient       |
+      | cluster_size | status | status_line     | answer                    | server_backoff | attempt_outcome | first_retry_min | reconnect_backoff |
+      | 1            | 401    | misconfigured   | 401 Unauthorized          | -              | misconfigured   | 80ms            | 100ms             |
+      | 3            | 401    | misconfigured   | 401 Unauthorized          | -              | misconfigured   | 80ms            | 100ms             |
+      | 1            | 403    | misconfigured   | 403 Forbidden             | -              | misconfigured   | 80ms            | 100ms             |
+      | 3            | 403    | misconfigured   | 403 Forbidden             | -              | misconfigured   | 80ms            | 100ms             |
+      | 1            | 404    | misconfigured   | 404 Not Found             | -              | misconfigured   | 80ms            | 100ms             |
+      | 3            | 404    | misconfigured   | 404 Not Found             | -              | misconfigured   | 80ms            | 100ms             |
+      | 1            | 302    | transient error | 302 Found                 | Retry-After 1h | transient       | 3s              | 3s                |
+      | 3            | 302    | transient error | 302 Found                 | Retry-After 1h | transient       | 3s              | 3s                |
+      | 1            | 429    | transient error | 429 Too Many Requests     | Retry-After 1h | transient       | 3s              | 3s                |
+      | 3            | 429    | transient error | 429 Too Many Requests     | Retry-After 1h | transient       | 3s              | 3s                |
+      | 1            | 500    | transient error | 500 Internal Server Error | Retry-After 1h | transient       | 3s              | 3s                |
+      | 3            | 500    | transient error | 500 Internal Server Error | Retry-After 1h | transient       | 3s              | 3s                |
 
   # An alteration first drains what the emitter holds, which an emitter whose project refuses it cannot
   # do. Once GIVE UP AFTER failed the refused event, the client is replaced in a transaction, the way
@@ -540,7 +537,7 @@ Feature: Sentry emission
       CREATE HTTP ENDPOINT INGESTOR error_ingestor
         FROM error_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING declared_codec
-        TO errors INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO errors INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE SENTRY CLIENT sentry_main CONFIG {
         'dsn' = 'http://revoked@127.0.0.1:{{http_receiver_port.refusing}}/1',
         'timeout_ms' = 5000
@@ -554,8 +551,7 @@ Feature: Sentry emission
               error_code = error.class,
               operation = error.operation,
               cause = error.message,
-              external_code = error.external_code
-        ON GENERAL ERROR LOG;
+              external_code = error.external_code;
       CREATE SUBSCRIPTION failed_events_subscription TO failed_events;
       START;
       """
@@ -639,7 +635,7 @@ Feature: Sentry emission
       CREATE HTTP ENDPOINT INGESTOR error_ingestor
         FROM error_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING declared_codec
-        TO errors INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO errors INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE SENTRY CLIENT sentry_main CONFIG {
         'dsn' = 'http://public@127.0.0.1:{{http_receiver_port.sentry}}/1',
         'timeout_ms' = 5000
@@ -647,7 +643,7 @@ Feature: Sentry emission
       CREATE SENTRY EVENT EMITTER sentry_errors FROM errors
         TO sentry_main MODE ACK RETRY POLICY BACKOFF 100ms MAX 3s
         ENCODE USING declared_codec INHERIT ALL
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     When http payload is posted to host "sentry-{{test_id}}.example.com" path "/errors"

@@ -59,6 +59,7 @@ impl MySqlTableEmitterPlan {
         };
         MySqlTableEmitterConfig {
             table: self.table.clone(),
+            columns: self.mapping.columns.clone(),
             conflict_action,
             batch: self.batch,
         }

@@ -17,9 +17,10 @@ use std::time::Duration;
 use ahash::HashMap;
 use arrow_buffer::BooleanBuffer;
 use nervix_connector::{IngestMetadataRow, NoIngestHeaders};
+use nervix_execution::{CpuSemaphore, ExecutionError};
 use nervix_models::{
     AckMode, CodecJaqFormat, CodecJaqTransformations, CodecWireFormat, CreateCodec, CreateSchema,
-    CreateWireSchema, GeneralErrorPolicy, IngestorDeclaration, JsonType, ModelKind, ParseAsType,
+    CreateWireSchema, IngestorDeclaration, JsonType, ModelKind, ParseAsType,
     ResolvedCodecWireFormat, SchemaField, Timestamp, WireSchemaField,
 };
 use nervix_primitives::{
@@ -31,11 +32,12 @@ use super::*;
 use crate::{
     runtime::{
         branch_runtime::{BranchExecutionRuntime, ENFORCED_ROUTE_STOP},
+        ingest_decoding::stopped_decoding,
         test_fixtures::{FilledCpuPlace, single_worker_executor},
     },
     runtime_ack::{AckOutcome, AckProgress, AckRootTracker, AckSet},
     runtime_schema::{
-        CodecContractError, RECORD_BUILDER_SETS_OPENED, RECORD_COLUMN_SETS_BUILT,
+        CodecContractError, DecodingStopped, RECORD_BUILDER_SETS_OPENED, RECORD_COLUMN_SETS_BUILT,
         RuntimeRecordBatch, RuntimeRecordMetadata, RuntimeValue, compile_codec, test_runtime_row,
     },
 };
@@ -168,16 +170,157 @@ fn grouped_event_ingestor_metrics() -> MessageMetricsHandle {
     )
 }
 
-/// Accepts the oldest payloads `collector` has decoded, one for each ACK set, as an ingestor
-/// does after a successful decode.
-fn accept_decoded_payloads(
+/// Decodes `payloads` through `codec` into `collector`'s open group and answers every event of the
+/// batch in order, up to `Finished`. Its group closes at 1,024 rows, more than any test below
+/// decodes, so no group fills.
+async fn decode_batch(
+    runtime: &Runtime,
     collector: &mut IngestRouteCollector,
-    acks: Vec<AckSet>,
+    codec: &Arc<CompiledCodec>,
+    payloads: &[&[u8]],
+) -> Vec<DecodeEvent> {
+    decode_batch_keeping(
+        runtime,
+        collector,
+        codec,
+        payloads,
+        RefusedPayloadBytes::Discard,
+    )
+    .await
+}
+
+/// Decodes `payloads` as [`decode_batch`] does, keeping the bytes of what the codec refuses as
+/// `refused_bytes` says.
+async fn decode_batch_keeping(
+    runtime: &Runtime,
+    collector: &mut IngestRouteCollector,
+    codec: &Arc<CompiledCodec>,
+    payloads: &[&[u8]],
+    refused_bytes: RefusedPayloadBytes,
+) -> Vec<DecodeEvent> {
+    let batch = payloads.iter().map(|payload| BatchPayload::Lent(payload));
+    let mut decoding = BatchDecoding::new(codec, batch, 1_024, refused_bytes);
+    let mut events = Vec::new();
+    loop {
+        let event = decoding
+            .next(runtime, collector)
+            .await
+            .expect("the test executor admits every job");
+        let finished = matches!(event, DecodeEvent::Finished);
+        events.push(event);
+        if finished {
+            return events;
+        }
+    }
+}
+
+/// The runs `events` holds, in order: the payload each came from and how many messages it holds.
+fn decoded_runs(events: &[DecodeEvent]) -> Vec<(usize, usize)> {
+    let mut runs = Vec::new();
+    for event in events {
+        if let DecodeEvent::Run { payload, messages } = event {
+            runs.push((*payload, *messages));
+        }
+    }
+    runs
+}
+
+/// The payloads `events` reports as failed, in order, with the codec's report of each.
+fn failed_payloads(events: &[DecodeEvent]) -> Vec<(usize, &Report<CodecError>)> {
+    let mut failed = Vec::new();
+    for event in events {
+        if let DecodeEvent::Failed {
+            payload, report, ..
+        } = event
+        {
+            failed.push((*payload, report));
+        }
+    }
+    failed
+}
+
+/// The bytes `events` hands on with each failed payload, in order.
+fn refused_bytes(events: &[DecodeEvent]) -> Vec<Option<bytes::Bytes>> {
+    let mut refused = Vec::new();
+    for event in events {
+        if let DecodeEvent::Failed { bytes, .. } = event {
+            refused.push(bytes.clone());
+        }
+    }
+    refused
+}
+
+/// A batch that keeps refused bytes hands on, with each payload its codec refused, the bytes of
+/// the value that failed: the one value of a payload read value by value, and every byte of one
+/// its codec decodes whole. A batch that discards them hands on none.
+#[nervix_primitives::test]
+async fn a_batch_hands_on_the_bytes_of_the_value_its_codec_refused() {
+    let runtime = Runtime::default();
+    let new_collector = || {
+        IngestRouteCollector::new(
+            IngestMetadataProjection::none(),
+            8,
+            grouped_event_ingestor_metrics(),
+            nervix_models::DataPlaneSettings::default().ingest_group_idle_flush(),
+        )
+    };
+    let lines: [&[u8]; 1] = [b"{\"user_id\":1}\n{\"user_id\":\"two\"}\n{\"user_id\":3}\n"];
+    let whole: [&[u8]; 1] = [br#"{"user_id":"two"}"#];
+
+    let mut collector = new_collector();
+    let by_value = decode_batch_keeping(
+        &runtime,
+        &mut collector,
+        &unfolding_event_codec("."),
+        &lines,
+        RefusedPayloadBytes::Keep,
+    )
+    .await;
+    let mut collector = new_collector();
+    let read_whole = decode_batch_keeping(
+        &runtime,
+        &mut collector,
+        &grouped_event_codec(),
+        &whole,
+        RefusedPayloadBytes::Keep,
+    )
+    .await;
+    let mut collector = new_collector();
+    let discarded = decode_batch(
+        &runtime,
+        &mut collector,
+        &unfolding_event_codec("."),
+        &lines,
+    )
+    .await;
+
+    assert_eq!(
+        refused_bytes(&by_value),
+        [Some(bytes::Bytes::from_static(br#"{"user_id":"two"}"#))]
+    );
+    assert_eq!(
+        refused_bytes(&read_whole),
+        [Some(bytes::Bytes::from_static(br#"{"user_id":"two"}"#))]
+    );
+    assert_eq!(refused_bytes(&discarded), [None]);
+}
+
+/// Accepts runs of messages, each with the ACK set beside it, as an ingestor accepts the runs its
+/// batch decoded.
+fn accept_runs(
+    collector: &mut IngestRouteCollector,
+    runs: Vec<(usize, AckSet)>,
 ) -> Result<(), String> {
     let headers = NoIngestHeaders;
-    let metadata = (0..acks.len())
-        .map(|_| IngestMetadataRow::headers(&headers, &nervix_connector::NoIngestMetadata(0)))
-        .collect::<Vec<_>>();
+    let no_metadata = nervix_connector::NoIngestMetadata(0);
+    let mut accepted = Vec::new();
+    for (messages, acks) in runs {
+        accepted.push(IngestRun {
+            metadata: IngestMetadataRow::headers(&headers, &no_metadata),
+            acks,
+            messages,
+        });
+    }
     collector
         .collect(IngestGroupContribution {
             handles: &IngestTaskHandles::detached(&domain("default")),
@@ -189,8 +332,7 @@ fn accept_decoded_payloads(
                 metadata: IngestMetadataProjection::none(),
             }),
             filter_where: None,
-            metadata: &metadata,
-            acks,
+            runs: accepted,
             ingested_at: Timestamp::from_unix_nanos(1),
         })
         .map_err(|error| error.to_string())
@@ -253,6 +395,7 @@ fn expect_failure<T, E>(result: Result<T, E>, reason: &str) -> E {
 /// a concatenation.
 #[nervix_primitives::test]
 async fn ingest_group_builds_one_record_column_set_for_all_of_its_messages() {
+    let runtime = Runtime::default();
     let codec = grouped_event_codec();
     let mut collector = IngestRouteCollector::new(
         IngestMetadataProjection::none(),
@@ -266,17 +409,9 @@ async fn ingest_group_builds_one_record_column_set_for_all_of_its_messages() {
 
     for user_id in 0..3i64 {
         let payload = format!(r#"{{"user_id":{user_id}}}"#);
-        collector
-            .decode_payload(
-                &Executor::default(),
-                &codec,
-                payload.as_bytes(),
-                usize::try_from(nervix_models::PayloadUnfoldLimit::DEFAULT)
-                    .assured("the current default fits usize"),
-            )
-            .await
-            .expect("each payload should decode into the open group");
-        accept_decoded_payloads(&mut collector, vec![AckSet::empty()])
+        let events = decode_batch(&runtime, &mut collector, &codec, &[payload.as_bytes()]).await;
+        assert_eq!(decoded_runs(&events), [(0, 1)]);
+        accept_runs(&mut collector, vec![(1, AckSet::empty())])
             .expect("each decoded payload should be accepted");
     }
 
@@ -314,10 +449,11 @@ async fn ingest_group_builds_one_record_column_set_for_all_of_its_messages() {
     }
 }
 
-/// An acknowledged poll group decodes its whole batch up front and then accepts the payloads
-/// one at a time, so a contribution covers a prefix of what the group has decoded.
+/// The runs a batch decoded wait for their acceptance together: accepting fewer messages than the
+/// group decoded is refused, and accepting all of them keeps every row in order.
 #[nervix_primitives::test]
-async fn ingest_group_accepts_its_decoded_payloads_one_at_a_time() {
+async fn ingest_group_accepts_exactly_the_runs_it_decoded() {
+    let runtime = Runtime::default();
     let codec = grouped_event_codec();
     let mut collector = IngestRouteCollector::new(
         IngestMetadataProjection::none(),
@@ -325,30 +461,42 @@ async fn ingest_group_accepts_its_decoded_payloads_one_at_a_time() {
         grouped_event_ingestor_metrics(),
         nervix_models::DataPlaneSettings::default().ingest_group_idle_flush(),
     );
+    let payloads: Vec<String> = (0..3i64)
+        .map(|user_id| format!(r#"{{"user_id":{user_id}}}"#))
+        .collect();
+    let batch: Vec<&[u8]> = payloads.iter().map(String::as_bytes).collect();
 
-    for user_id in 0..3i64 {
-        let payload = format!(r#"{{"user_id":{user_id}}}"#);
-        collector
-            .decode_payload(
-                &Executor::default(),
-                &codec,
-                payload.as_bytes(),
-                usize::try_from(nervix_models::PayloadUnfoldLimit::DEFAULT)
-                    .assured("the current default fits usize"),
-            )
-            .await
-            .expect("each payload should decode into the open group");
-    }
-    for _ in 0..3 {
-        accept_decoded_payloads(&mut collector, vec![AckSet::empty()])
-            .expect("each decoded payload should be accepted on its own");
-    }
+    let events = decode_batch(&runtime, &mut collector, &codec, &batch).await;
+    assert_eq!(decoded_runs(&events), [(0, 1), (1, 1), (2, 1)]);
+    assert_eq!(collector.decoded_rows(), 3);
 
+    let short = accept_runs(&mut collector, vec![(1, AckSet::empty())])
+        .expect_err("a contribution that covers only part of the decoded rows is refused");
+    assert!(
+        short.contains("accepted runs of 1 messages, but only 3 decoded rows wait for acceptance"),
+        "{short}"
+    );
+    assert_eq!(
+        collector.decoded_rows(),
+        0,
+        "the refused rows are dropped from the group"
+    );
+
+    let events = decode_batch(&runtime, &mut collector, &codec, &batch).await;
+    assert_eq!(decoded_runs(&events).len(), 3);
+    accept_runs(
+        &mut collector,
+        vec![
+            (1, AckSet::empty()),
+            (1, AckSet::empty()),
+            (1, AckSet::empty()),
+        ],
+    )
+    .expect("the runs of every decoded row are accepted together");
     let (_, rows) = collector
         .take_pending()
         .expect("the group must close")
         .expect("the group holds rows");
-
     assert_eq!(rows.len(), 3);
     for user_id in 0..3usize {
         assert_eq!(
@@ -362,10 +510,12 @@ async fn ingest_group_accepts_its_decoded_payloads_one_at_a_time() {
     }
 }
 
-/// A payload the codec rejects stays attributable to its own message: the group keeps the rows
-/// around it, and its records, metadata and ACKs stay row-aligned.
+/// A payload the codec rejects stays attributable to its own message: the batch keeps decoding the
+/// payloads after it, the group keeps their rows, and its records, metadata and ACKs stay
+/// row-aligned.
 #[nervix_primitives::test]
-async fn ingest_group_keeps_its_other_messages_when_one_payload_fails_to_decode() {
+async fn a_batch_keeps_decoding_after_its_codec_refuses_a_payload() {
+    let runtime = Runtime::default();
     let codec = grouped_event_codec();
     let mut collector = IngestRouteCollector::new(
         IngestMetadataProjection::none(),
@@ -373,59 +523,40 @@ async fn ingest_group_keeps_its_other_messages_when_one_payload_fails_to_decode(
         grouped_event_ingestor_metrics(),
         nervix_models::DataPlaneSettings::default().ingest_group_idle_flush(),
     );
+    let batch: [&[u8]; 3] = [
+        br#"{"user_id":1}"#,
+        br#"{"user_id":"two"}"#,
+        br#"{"user_id":3}"#,
+    ];
 
-    collector
-        .decode_payload(
-            &Executor::default(),
-            &codec,
-            br#"{"user_id":1}"#,
-            usize::try_from(nervix_models::PayloadUnfoldLimit::DEFAULT)
-                .assured("the current default fits usize"),
-        )
-        .await
-        .expect("the first payload should decode");
-    accept_decoded_payloads(&mut collector, vec![AckSet::empty()])
-        .expect("the first payload should be accepted");
+    let events = decode_batch(&runtime, &mut collector, &codec, &batch).await;
 
-    let rejected = collector
-        .decode_payload(
-            &Executor::default(),
-            &codec,
-            br#"{"user_id":"two"}"#,
-            usize::try_from(nervix_models::PayloadUnfoldLimit::DEFAULT)
-                .assured("the current default fits usize"),
-        )
-        .await
-        .expect_err("a user id of the wrong type should be rejected");
-    let PayloadDecodeFailure::Codec(rejected) = rejected else {
-        panic!("a payload its codec rejects must fail as a codec failure: {rejected:?}");
-    };
+    assert_eq!(decoded_runs(&events), [(0, 1), (2, 1)]);
+    let failed = failed_payloads(&events);
+    assert_eq!(failed.len(), 1);
+    let (payload, report) = failed[0];
+    assert_eq!(payload, 1);
     assert!(
         matches!(
-            rejected.current_context(),
+            report.current_context(),
             CodecError::ParseField { field, .. } if field == "user_id"
         ),
-        "the rejection must name the field that did not decode: {rejected:?}"
+        "the refusal keeps the codec's report: {report:?}"
     );
-
-    collector
-        .decode_payload(
-            &Executor::default(),
-            &codec,
-            br#"{"user_id":3}"#,
-            usize::try_from(nervix_models::PayloadUnfoldLimit::DEFAULT)
-                .assured("the current default fits usize"),
-        )
-        .await
-        .expect("the payload after the rejected one should decode");
-    accept_decoded_payloads(&mut collector, vec![AckSet::empty()])
-        .expect("the third payload should be accepted");
-
+    assert_eq!(
+        collector.decoded_rows(),
+        2,
+        "the group holds the two payloads that decoded, waiting for their source to accept them"
+    );
+    accept_runs(
+        &mut collector,
+        vec![(1, AckSet::empty()), (1, AckSet::empty())],
+    )
+    .expect("the decoded runs are accepted");
     let (_, rows) = collector
         .take_pending()
         .expect("the group must close")
         .expect("the group holds rows");
-
     assert_eq!(rows.len(), 2);
     assert_eq!(rows.acks.len(), 2);
     assert_eq!(rows.record_metadata.len(), 2);
@@ -439,61 +570,9 @@ async fn ingest_group_keeps_its_other_messages_when_one_payload_fails_to_decode(
     );
 }
 
-/// A batch keeps decoding after its codec refuses one payload: the payloads around it decode into
-/// the group and keep their entries in order, and the refused payload's entry comes back with the
-/// codec's report.
-#[nervix_primitives::test]
-async fn a_batch_keeps_decoding_after_its_codec_refuses_a_payload() {
-    let runtime = Runtime::default();
-    let codec = grouped_event_codec();
-    let mut collector = IngestRouteCollector::new(
-        IngestMetadataProjection::none(),
-        8,
-        grouped_event_ingestor_metrics(),
-        nervix_models::DataPlaneSettings::default().ingest_group_idle_flush(),
-    );
-    let batch = [
-        BatchPayload {
-            payload: br#"{"user_id":1}"#.as_slice(),
-            entry: "first",
-        },
-        BatchPayload {
-            payload: br#"{"user_id":"two"}"#.as_slice(),
-            entry: "second",
-        },
-        BatchPayload {
-            payload: br#"{"user_id":3}"#.as_slice(),
-            entry: "third",
-        },
-    ];
-
-    let payloads = runtime
-        .decode_raw_ingest_payload(&mut collector, &codec, batch)
-        .await
-        .expect("a codec refusal leaves the batch's other payloads to decode");
-
-    assert_eq!(payloads.decoded, ["first", "third"]);
-    assert_eq!(payloads.refused.len(), 1);
-    let refusal = &payloads.refused[0];
-    assert_eq!(refusal.entry, "second");
-    assert!(
-        matches!(
-            refusal.report.current_context(),
-            CodecError::ParseField { field, .. } if field == "user_id"
-        ),
-        "the refusal keeps the codec's report: {:?}",
-        refusal.report
-    );
-    assert_eq!(
-        collector.pending.undispatched_payloads(),
-        2,
-        "the group holds the two payloads that decoded, waiting for their source to accept them"
-    );
-}
-
-/// A payload's unfolding waits for a data-path permit instead of being refused, so a batch the
-/// node cannot unfold now is decoded once a permit frees, and its codec's refusal of one payload
-/// stays that payload's own.
+/// A payload's decoding waits for a data-path permit instead of being refused, so a batch the node
+/// cannot unfold now is decoded once a permit frees, and its codec's refusal of one payload stays
+/// that payload's own.
 #[nervix_primitives::test]
 async fn a_batch_the_node_cannot_unfold_now_waits_for_a_data_path_permit() {
     let executor = single_worker_executor();
@@ -506,24 +585,13 @@ async fn a_batch_the_node_cannot_unfold_now_waits_for_a_data_path_permit() {
         grouped_event_ingestor_metrics(),
         nervix_models::DataPlaneSettings::default().ingest_group_idle_flush(),
     );
-    let batch = [
-        BatchPayload {
-            payload: br#"{"user_id":"one"}"#.as_slice(),
-            entry: 0_usize,
-        },
-        BatchPayload {
-            payload: br#"{"user_id":2}"#.as_slice(),
-            entry: 1,
-        },
-    ];
 
     let decoding = nervix_primitives::task::spawn(async move {
-        let payloads = runtime
-            .decode_raw_ingest_payload(&mut collector, &codec, batch)
-            .await;
-        (collector, payloads)
+        let batch: [&[u8]; 2] = [br#"{"user_id":"one"}"#, br#"{"user_id":2}"#];
+        let events = decode_batch(&runtime, &mut collector, &codec, &batch).await;
+        (collector, events)
     });
-    // The first payload's memory is charged before its unfolding asks the fully held semaphore for a
+    // The first payload's piece is charged before its job asks the fully held semaphore for a
     // permit.
     timeout(Duration::from_secs(10), async {
         while executor.snapshot().relay_memory.reserved_bytes == 0 {
@@ -531,28 +599,29 @@ async fn a_batch_the_node_cannot_unfold_now_waits_for_a_data_path_permit() {
         }
     })
     .await
-    .expect("the batch's first unfolding reaches the fully held data-path semaphore");
+    .expect("the batch's first job reaches the fully held data-path semaphore");
     assert!(
         !decoding.is_finished(),
         "the batch waits while every permit is held"
     );
 
     filled.release().await;
-    let (collector, payloads) = timeout(Duration::from_secs(10), decoding)
+    let (collector, events) = timeout(Duration::from_secs(10), decoding)
         .await
         .expect("the batch decodes once a data-path permit frees")
         .expect("the decoding task does not panic");
-    let payloads = payloads.expect("an unfolding that waits for a place is never refused");
-    assert_eq!(payloads.decoded, [1]);
-    assert_eq!(payloads.refused.len(), 1);
-    assert_eq!(payloads.refused[0].entry, 0);
-    assert_eq!(collector.pending.undispatched_payloads(), 1);
+    assert_eq!(decoded_runs(&events), [(1, 1)]);
+    let failed = failed_payloads(&events);
+    assert_eq!(failed.len(), 1);
+    assert_eq!(failed[0].0, 0);
+    assert_eq!(collector.decoded_rows(), 1);
 }
 
 /// Every message a payload unfolds into takes the payload's metadata and a share of its ACK
 /// set, so the source's acknowledgement waits for all of them.
 #[nervix_primitives::test]
 async fn ingest_group_gives_every_unfolded_message_its_payload_metadata_and_an_ack_share() {
+    let runtime = Runtime::default();
     let codec = unfolding_event_codec(".[]");
     let mut collector = IngestRouteCollector::new(
         IngestMetadataProjection::none(),
@@ -563,17 +632,15 @@ async fn ingest_group_gives_every_unfolded_message_its_payload_metadata_and_an_a
     let tracker = Arc::new(AckRootTracker::default());
     let (payload_acks, completion) = AckSet::tracked_root(tracker.clone());
 
-    collector
-        .decode_payload(
-            &Executor::default(),
-            &codec,
-            br#"[{"user_id":1},{"user_id":2},{"user_id":3}]"#,
-            usize::try_from(nervix_models::PayloadUnfoldLimit::DEFAULT)
-                .assured("the current default fits usize"),
-        )
-        .await
-        .expect("the payload should unfold into the open group");
-    accept_decoded_payloads(&mut collector, vec![payload_acks])
+    let events = decode_batch(
+        &runtime,
+        &mut collector,
+        &codec,
+        &[br#"[{"user_id":1},{"user_id":2},{"user_id":3}]"#],
+    )
+    .await;
+    assert_eq!(decoded_runs(&events), [(0, 3)]);
+    accept_runs(&mut collector, vec![(3, payload_acks)])
         .expect("the unfolded payload should be accepted");
 
     assert_eq!(
@@ -615,10 +682,142 @@ async fn ingest_group_gives_every_unfolded_message_its_payload_metadata_and_an_a
     );
 }
 
-/// A payload that unfolds into no message is acknowledged when it is accepted, and it neither
-/// opens the group nor schedules its idle close.
+/// A payload whose runs span several groups keeps its acknowledgement open until every message of
+/// every run and its own share resolved: each run takes a share attached to the payload's root.
 #[nervix_primitives::test]
-async fn ingest_group_acknowledges_a_payload_that_unfolds_into_no_messages() {
+async fn a_payload_root_resolves_once_every_run_and_its_own_share_did() {
+    let tracker = Arc::new(AckRootTracker::default());
+    let (root, completion) = AckSet::tracked_root(tracker.clone());
+    let mut payload = PayloadRoot::new(root);
+    let mut shares = Vec::new();
+    payload.next_run(false).split_into(2, &mut shares);
+    payload.next_run(false).split_into(1, &mut shares);
+    for share in &shares {
+        share.ack_success();
+    }
+    assert_eq!(
+        tracker.outstanding(),
+        1,
+        "the payload stays outstanding until its own share resolves once it ended"
+    );
+    payload.into_root().ack_success();
+    assert_eq!(
+        timeout(Duration::from_secs(1), completion.wait())
+            .await
+            .expect("the payload acknowledgement should resolve"),
+        AckOutcome::Ack
+    );
+}
+
+/// A payload decoded whole, as a lookup line is, appends every message of every value of a
+/// streaming codec, and fails at the first value it cannot read.
+#[nervix_primitives::test]
+async fn a_payload_decoded_whole_appends_every_value_or_fails_at_the_value_it_cannot_read() {
+    let runtime = Runtime::default();
+    let codec = unfolding_event_codec(".[]");
+    let mut decoder = JsonDecoder::default();
+    let mut builder = codec.schema().batch_builder(3);
+
+    let decoded = decode_whole_payload(
+        runtime.executor(),
+        &codec,
+        br#"[{"user_id":1},{"user_id":2}]
+[{"user_id":3}]"#,
+        &mut decoder,
+        &mut builder,
+    )
+    .await;
+    let Ok(messages) = decoded else {
+        panic!("a well-formed payload decodes");
+    };
+    assert_eq!(messages, 3);
+    assert_eq!(builder.rows(), 3);
+
+    let failed = decode_whole_payload(
+        runtime.executor(),
+        &codec,
+        br#"[{"user_id":4}]
+[{"user_id":"#,
+        &mut decoder,
+        &mut builder,
+    )
+    .await;
+    let Err(PayloadDecodeFailure::Codec(report)) = failed else {
+        panic!("a payload with a malformed value fails at the codec");
+    };
+    let CodecError::Unfold { position, .. } = report.current_context() else {
+        panic!("the failure places its cause in the payload: {report:?}");
+    };
+    assert_eq!(
+        *position,
+        crate::runtime_schema::UnfoldPosition::Input { input: 1 }
+    );
+}
+
+/// A payload with more messages than its group has room for closes the group as soon as its
+/// messages fill it, and goes on into the next one while the rest of it is read.
+#[nervix_primitives::test]
+async fn a_payload_that_fills_its_group_goes_on_into_the_next_one() {
+    let runtime = Runtime::default();
+    let codec = unfolding_event_codec(".[]");
+    let mut collector = IngestRouteCollector::new(
+        IngestMetadataProjection::none(),
+        2,
+        grouped_event_ingestor_metrics(),
+        nervix_models::DataPlaneSettings::default().ingest_group_idle_flush(),
+    );
+    let payload = br#"[{"user_id":1},{"user_id":2}]
+[{"user_id":3},{"user_id":4}]
+[{"user_id":5}]"#;
+    let mut decoding = BatchDecoding::new(
+        &codec,
+        [BatchPayload::Lent(payload.as_slice())],
+        2,
+        RefusedPayloadBytes::Discard,
+    );
+    let mut groups = Vec::new();
+    let mut runs = Vec::new();
+    loop {
+        let event = decoding
+            .next(&runtime, &mut collector)
+            .await
+            .expect("the test executor admits every job");
+        match event {
+            DecodeEvent::Run { messages, .. } => runs.push((messages, AckSet::empty())),
+            DecodeEvent::Ended { .. } => {}
+            DecodeEvent::Failed { report, .. } => panic!("the payload is well formed: {report:?}"),
+            DecodeEvent::GroupFull | DecodeEvent::Finished => {
+                let finished = matches!(event, DecodeEvent::Finished);
+                accept_runs(&mut collector, std::mem::take(&mut runs))
+                    .expect("the decoded runs are accepted");
+                let (_, rows) = collector
+                    .take_pending()
+                    .expect("the group must close")
+                    .expect("the group holds rows");
+                let mut user_ids = Vec::new();
+                for row in 0..rows.len() {
+                    user_ids.push(rows.batch.value(row, "user_id").expect("readable"));
+                }
+                groups.push(user_ids);
+                if finished {
+                    break;
+                }
+            }
+        }
+    }
+    let id = |user_id| Some(RuntimeValue::I64(user_id));
+    assert_eq!(
+        groups,
+        [vec![id(1), id(2)], vec![id(3), id(4)], vec![id(5)]],
+        "each group closes at its bound of two rows while the payload goes on"
+    );
+}
+
+/// A payload that decodes into no message leaves no run: it neither opens the group nor schedules
+/// its idle close, and its source acknowledges it as soon as it was read.
+#[nervix_primitives::test]
+async fn a_payload_that_unfolds_into_no_messages_leaves_no_run() {
+    let runtime = Runtime::default();
     let codec = unfolding_event_codec(".[] | select(.keep)");
     let mut collector = IngestRouteCollector::new(
         IngestMetadataProjection::none(),
@@ -626,29 +825,18 @@ async fn ingest_group_acknowledges_a_payload_that_unfolds_into_no_messages() {
         grouped_event_ingestor_metrics(),
         nervix_models::DataPlaneSettings::default().ingest_group_idle_flush(),
     );
-    let tracker = Arc::new(AckRootTracker::default());
-    let (payload_acks, completion) = AckSet::tracked_root(tracker.clone());
 
-    collector
-        .decode_payload(
-            &Executor::default(),
-            &codec,
-            br#"[{"user_id":1,"keep":false}]"#,
-            usize::try_from(nervix_models::PayloadUnfoldLimit::DEFAULT)
-                .assured("the current default fits usize"),
-        )
-        .await
-        .expect("a payload the program selects nothing from should decode");
-    accept_decoded_payloads(&mut collector, vec![payload_acks])
-        .expect("the payload without messages should be accepted");
+    let events = decode_batch(
+        &runtime,
+        &mut collector,
+        &codec,
+        &[br#"[{"user_id":1,"keep":false}]"#],
+    )
+    .await;
 
-    assert_eq!(tracker.outstanding(), 0);
-    assert_eq!(
-        timeout(Duration::from_secs(1), completion.wait())
-            .await
-            .expect("the payload acknowledgement should resolve"),
-        AckOutcome::Ack
-    );
+    assert!(decoded_runs(&events).is_empty());
+    assert!(matches!(events[0], DecodeEvent::Ended { payload: 0 }));
+    accept_runs(&mut collector, Vec::new()).expect("no run is accepted");
     assert!(collector.is_empty());
     assert!(collector.next_flush().is_none());
     assert!(
@@ -659,10 +847,11 @@ async fn ingest_group_acknowledges_a_payload_that_unfolds_into_no_messages() {
     );
 }
 
-/// A payload that fails part-way through unfolding contributes no message, and the group keeps
-/// the messages of the payloads around it.
+/// A payload that fails part-way through unfolding keeps the messages before the failure, and the
+/// group keeps the messages of the payloads around it.
 #[nervix_primitives::test]
-async fn ingest_group_keeps_no_message_of_a_payload_that_fails_part_way_through_unfolding() {
+async fn ingest_group_keeps_the_messages_before_a_failure_part_way_through_a_payload() {
+    let runtime = Runtime::default();
     let codec = unfolding_event_codec(".[]");
     let mut collector = IngestRouteCollector::new(
         IngestMetadataProjection::none(),
@@ -670,57 +859,50 @@ async fn ingest_group_keeps_no_message_of_a_payload_that_fails_part_way_through_
         grouped_event_ingestor_metrics(),
         nervix_models::DataPlaneSettings::default().ingest_group_idle_flush(),
     );
+    let batch: [&[u8]; 3] = [
+        br#"[{"user_id":1}]"#,
+        br#"[{"user_id":2},{"user_id":"confidential"}]"#,
+        br#"[{"user_id":3},{"user_id":4}]"#,
+    ];
 
-    collector
-        .decode_payload(
-            &Executor::default(),
-            &codec,
-            br#"[{"user_id":1}]"#,
-            usize::try_from(nervix_models::PayloadUnfoldLimit::DEFAULT)
-                .assured("the current default fits usize"),
-        )
-        .await
-        .expect("the first payload should unfold");
-    accept_decoded_payloads(&mut collector, vec![AckSet::empty()])
-        .expect("the first payload should be accepted");
+    let events = decode_batch(&runtime, &mut collector, &codec, &batch).await;
 
-    let failure = collector
-        .decode_payload(
-            &Executor::default(),
-            &codec,
-            br#"[{"user_id":2},{"user_id":"confidential"}]"#,
-            usize::try_from(nervix_models::PayloadUnfoldLimit::DEFAULT)
-                .assured("the current default fits usize"),
-        )
-        .await
-        .expect_err("an element of the wrong type must reject its whole payload");
-    let PayloadDecodeFailure::Codec(error) = failure else {
-        panic!("a payload its codec rejects must fail as a codec failure: {failure:?}");
-    };
-    let message = error.to_string();
+    assert_eq!(decoded_runs(&events), [(0, 1), (1, 1), (2, 2)]);
+    let failed = failed_payloads(&events);
+    assert_eq!(failed.len(), 1);
+    let (payload, report) = failed[0];
+    assert_eq!(payload, 1);
+    let message = format!("{report:#}");
     assert!(message.contains("(input value 0, output 1)"), "{message}");
     assert!(!message.contains("confidential"), "{message}");
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            DecodeEvent::Failed {
+                payload: 1,
+                ran: true,
+                ..
+            }
+        )),
+        "the failed payload's message before the failure was decoded"
+    );
 
-    collector
-        .decode_payload(
-            &Executor::default(),
-            &codec,
-            br#"[{"user_id":3},{"user_id":4}]"#,
-            usize::try_from(nervix_models::PayloadUnfoldLimit::DEFAULT)
-                .assured("the current default fits usize"),
-        )
-        .await
-        .expect("the payload after the rejected one should unfold");
-    accept_decoded_payloads(&mut collector, vec![AckSet::empty()])
-        .expect("the last payload should be accepted");
-
+    accept_runs(
+        &mut collector,
+        vec![
+            (1, AckSet::empty()),
+            (1, AckSet::empty()),
+            (2, AckSet::empty()),
+        ],
+    )
+    .expect("the decoded runs are accepted");
     let (_, rows) = collector
         .take_pending()
         .expect("the group must close")
         .expect("the group holds rows");
-    assert_eq!(rows.len(), 3);
-    assert_eq!(rows.acks.len(), 3);
-    for (row, user_id) in [1i64, 3, 4].into_iter().enumerate() {
+    assert_eq!(rows.len(), 4);
+    assert_eq!(rows.acks.len(), 4);
+    for (row, user_id) in [1i64, 2, 3, 4].into_iter().enumerate() {
         assert_eq!(
             rows.batch.value(row, "user_id").expect("readable"),
             Some(RuntimeValue::I64(user_id))
@@ -728,10 +910,11 @@ async fn ingest_group_keeps_no_message_of_a_payload_that_fails_part_way_through_
     }
 }
 
-/// A rejected payload in an otherwise empty group releases the rows it abandoned instead of
-/// keeping them allocated until a message arrives.
+/// A payload rejected before its first message in an otherwise empty group releases the rows it
+/// abandoned instead of keeping them allocated until a message arrives.
 #[nervix_primitives::test]
 async fn ingest_group_releases_the_rows_a_rejected_payload_abandoned_in_an_empty_group() {
+    let runtime = Runtime::default();
     let codec = unfolding_event_codec(".[]");
     let mut collector = IngestRouteCollector::new(
         IngestMetadataProjection::none(),
@@ -740,24 +923,22 @@ async fn ingest_group_releases_the_rows_a_rejected_payload_abandoned_in_an_empty
         nervix_models::DataPlaneSettings::default().ingest_group_idle_flush(),
     );
 
-    let rejected = collector
-        .decode_payload(
-            &Executor::default(),
-            &codec,
-            br#"[{"user_id":1},{"user_id":"two"}]"#,
-            usize::try_from(nervix_models::PayloadUnfoldLimit::DEFAULT)
-                .assured("the current default fits usize"),
-        )
-        .await
-        .expect_err("an element of the wrong type must reject its whole payload");
-    let PayloadDecodeFailure::Codec(rejected) = rejected else {
-        panic!("a payload its codec rejects must fail as a codec failure: {rejected:?}");
-    };
-    assert!(
-        matches!(rejected.current_context(), CodecError::Unfold { .. }),
-        "the rejection must place its cause in the unfolding payload: {rejected:?}"
-    );
+    let events = decode_batch(
+        &runtime,
+        &mut collector,
+        &codec,
+        &[br#"[{"user_id":"one"},{"user_id":2}]"#],
+    )
+    .await;
 
+    let failed = failed_payloads(&events);
+    assert_eq!(failed.len(), 1);
+    assert!(
+        matches!(failed[0].1.current_context(), CodecError::Unfold { .. }),
+        "the rejection must place its cause in the unfolding payload: {:?}",
+        failed[0].1
+    );
+    assert!(decoded_runs(&events).is_empty());
     assert!(
         collector.pending.records.is_none(),
         "an empty group must drop the builder a rejected payload abandoned rows in"
@@ -778,36 +959,28 @@ fn ingest_group_rows_share_the_group_batch_allocation() {
 }
 
 #[test]
-fn pending_ingest_group_rejects_misaligned_payload_sidecars() {
+fn pending_ingest_group_accepts_exactly_the_rows_it_decoded() {
     let headers = NoIngestHeaders;
-    let metadata = [IngestMetadataRow::headers(
-        &headers,
-        &nervix_connector::NoIngestMetadata(0),
-    )];
+    let no_metadata = nervix_connector::NoIngestMetadata(0);
     let ingested_at = Timestamp::from_unix_nanos(1);
     let mut pending = PendingIngestGroup::new(IngestMetadataProjection::none(), 1);
 
-    let missing_ack = expect_failure(
-        pending.append(&metadata, Vec::new(), ingested_at),
-        "every payload metadata row requires an ACK set",
+    let undecoded = expect_failure(
+        pending.accept_runs(
+            vec![IngestRun {
+                metadata: IngestMetadataRow::headers(&headers, &no_metadata),
+                acks: AckSet::empty(),
+                messages: 1,
+            }],
+            ingested_at,
+        ),
+        "a run cannot accept a message that was not decoded",
     );
     assert!(matches!(
-        missing_ack.current_context(),
-        IngestGroupError::PayloadSidecarCount {
-            metadata_rows: 1,
-            ack_sets: 0,
-        }
-    ));
-
-    let missing_payload = expect_failure(
-        pending.append(&metadata, vec![AckSet::empty()], ingested_at),
-        "metadata cannot accept a payload that was not decoded",
-    );
-    assert!(matches!(
-        missing_payload.current_context(),
-        IngestGroupError::DecodedPayloadCount {
-            metadata_rows: 1,
-            decoded_payloads: 0,
+        undecoded.current_context(),
+        IngestGroupError::UnacceptedRowCount {
+            accepted: 1,
+            decoded: 0,
         }
     ));
 }
@@ -962,33 +1135,25 @@ fn ingest_group_rows_validate_views_and_selection_alignment() {
 }
 
 #[nervix_primitives::test]
-async fn ingest_route_collector_reports_identity_and_unaccepted_payloads() {
+async fn ingest_route_collector_reports_identity_and_unaccepted_rows() {
+    let runtime = Runtime::default();
     let codec = grouped_event_codec();
-    let mut undispatched = IngestRouteCollector::new(
+    let mut unaccepted = IngestRouteCollector::new(
         IngestMetadataProjection::none(),
         1,
         grouped_event_ingestor_metrics(),
         nervix_models::DataPlaneSettings::default().ingest_group_idle_flush(),
     );
-    undispatched
-        .decode_payload(
-            &Executor::default(),
-            &codec,
-            br#"{"user_id":1}"#,
-            usize::try_from(nervix_models::PayloadUnfoldLimit::DEFAULT)
-                .assured("the current default fits usize"),
-        )
-        .await
-        .expect("the fixture payload must decode");
-    let undispatched_error = expect_failure(
-        undispatched.take_pending(),
-        "decoded payloads must be accepted before the group closes",
+    decode_batch(&runtime, &mut unaccepted, &codec, &[br#"{"user_id":1}"#]).await;
+    let unaccepted_error = expect_failure(
+        unaccepted.take_pending(),
+        "decoded rows must be accepted before the group closes",
     );
     assert!(matches!(
-        undispatched_error.current_context(),
-        IngestGroupError::UndispatchedPayloads { payloads: 1 }
+        unaccepted_error.current_context(),
+        IngestGroupError::UnacceptedRows { rows: 1 }
     ));
-    assert_eq!(undispatched.pending.undispatched_payloads(), 0);
+    assert_eq!(unaccepted.decoded_rows(), 0);
 
     let mut collector = IngestRouteCollector::new(
         IngestMetadataProjection::none(),
@@ -996,28 +1161,10 @@ async fn ingest_route_collector_reports_identity_and_unaccepted_payloads() {
         grouped_event_ingestor_metrics(),
         nervix_models::DataPlaneSettings::default().ingest_group_idle_flush(),
     );
-    collector
-        .decode_payload(
-            &Executor::default(),
-            &codec,
-            br#"{"user_id":1}"#,
-            usize::try_from(nervix_models::PayloadUnfoldLimit::DEFAULT)
-                .assured("the current default fits usize"),
-        )
-        .await
-        .expect("the first fixture payload must decode");
-    accept_decoded_payloads(&mut collector, vec![AckSet::empty()])
+    decode_batch(&runtime, &mut collector, &codec, &[br#"{"user_id":1}"#]).await;
+    accept_runs(&mut collector, vec![(1, AckSet::empty())])
         .expect("the first fixture payload must be accepted");
-    collector
-        .decode_payload(
-            &Executor::default(),
-            &codec,
-            br#"{"user_id":2}"#,
-            usize::try_from(nervix_models::PayloadUnfoldLimit::DEFAULT)
-                .assured("the current default fits usize"),
-        )
-        .await
-        .expect("the second fixture payload must decode");
+    decode_batch(&runtime, &mut collector, &codec, &[br#"{"user_id":2}"#]).await;
 
     let other_domain = domain("other");
     let ingestor: IngestorName = named("grouped_event_ingestor");
@@ -1025,10 +1172,8 @@ async fn ingest_route_collector_reports_identity_and_unaccepted_payloads() {
         routes: Vec::new(),
         metadata: IngestMetadataProjection::none(),
     });
-    let metadata = [IngestMetadataRow::headers(
-        &NoIngestHeaders,
-        &nervix_connector::NoIngestMetadata(0),
-    )];
+    let headers = NoIngestHeaders;
+    let no_metadata = nervix_connector::NoIngestMetadata(0);
     let identity_error = expect_failure(
         collector.collect(IngestGroupContribution {
             handles: &IngestTaskHandles::detached(&domain("default")),
@@ -1037,8 +1182,11 @@ async fn ingest_route_collector_reports_identity_and_unaccepted_payloads() {
             timestamp_source: None,
             output_routes: &routes,
             filter_where: None,
-            metadata: &metadata,
-            acks: vec![AckSet::empty()],
+            runs: vec![IngestRun {
+                metadata: IngestMetadataRow::headers(&headers, &no_metadata),
+                acks: AckSet::empty(),
+                messages: 1,
+            }],
             ingested_at: Timestamp::from_unix_nanos(2),
         }),
         "one collector cannot mix source identities",
@@ -1057,7 +1205,11 @@ async fn ingest_route_collector_reports_identity_and_unaccepted_payloads() {
         }
         other => panic!("unexpected collector error: {other}"),
     }
-    assert_eq!(collector.pending.undispatched_payloads(), 0);
+    assert_eq!(
+        collector.decoded_rows(),
+        1,
+        "the refused rows are dropped and the accepted row stays"
+    );
 }
 
 #[nervix_primitives::test]
@@ -1274,9 +1426,10 @@ async fn parametrized_entrypoint_batch_groups_and_filters_each_branch() {
     assert_eq!(beta.key, string_branch_key("tenant", "beta"));
     assert_eq!(acme.message_count(), 1);
     assert_eq!(beta.message_count(), 1);
-    // The input's branches were built by one data-worker job, whose charge was returned with it.
+    // A two-row input is below the inline bound, so its branches were built in the caller's own
+    // poll without a data-path permit, and the charge came back with them.
     let snapshot = executor.snapshot();
-    assert_eq!(snapshot.data_cpu.completed, 1);
+    assert_eq!(snapshot.semaphore(CpuSemaphore::DataPath).admitted, 0);
     assert_eq!(snapshot.relay_memory.reserved_bytes, 0);
 }
 
@@ -1324,7 +1477,6 @@ async fn parametrized_root_without_children_acks_success() {
             Unit::SINGLE,
         ),
         root_relay: root_relay.clone(),
-        general_error_policy: GeneralErrorPolicy::Log,
         relays: [(
             root_relay.clone(),
             ConcreteRelayRuntime::new(ConcreteRelayRuntimeBuild {
@@ -1374,8 +1526,8 @@ async fn parametrized_root_without_children_acks_success() {
         AckOutcome::Ack
     );
     owner_task
-        .stop(TaskStopWait::Teardown {
-            grace: Duration::from_secs(1),
+        .stop(TaskStopWait::Finish {
+            report_after: Duration::from_secs(1),
         })
         .await
         .expect("relay owner should stop");
@@ -1426,7 +1578,6 @@ async fn branch_entrypoint_dispatches_an_ingestor_prepared_batch_immediately() {
             parametrizer: None,
             branch_ttl: None,
             branch_max_branches: None,
-            general_error_policy: GeneralErrorPolicy::Log,
             relays: [(
                 root_relay,
                 RelayProcessorRelayTemplate {
@@ -1464,8 +1615,8 @@ async fn branch_entrypoint_dispatches_an_ingestor_prepared_batch_immediately() {
 
     parametrized_runtime.stop(RouteStop::Finish).await;
     owner_task
-        .stop(TaskStopWait::Teardown {
-            grace: Duration::from_secs(1),
+        .stop(TaskStopWait::Finish {
+            report_after: Duration::from_secs(1),
         })
         .await
         .expect("relay owner should stop");
@@ -1522,7 +1673,6 @@ impl UnreadRelay {
             parametrizer: None,
             branch_ttl: None,
             branch_max_branches: None,
-            general_error_policy: GeneralErrorPolicy::Log,
             relays: [(root_relay, RelayProcessorRelayTemplate { services })]
                 .into_iter()
                 .collect(),
@@ -1680,8 +1830,8 @@ async fn a_planned_route_stop_finishes_every_delivery_however_long_it_waits() {
     }
     entrypoint
         .owner_task
-        .stop(TaskStopWait::Teardown {
-            grace: Duration::from_secs(1),
+        .stop(TaskStopWait::Finish {
+            report_after: Duration::from_secs(1),
         })
         .await
         .expect("relay owner should stop");
@@ -1709,8 +1859,78 @@ async fn an_enforced_route_stop_ends_its_deliveries_at_once_and_refuses_what_it_
     // The consumer leaves, so the relay owner stops holding what reached it before the stop.
     drop(fan_in);
     owner_task
-        .stop(TaskStopWait::Teardown {
-            grace: Duration::from_secs(1),
+        .stop(TaskStopWait::Finish {
+            report_after: Duration::from_secs(1),
+        })
+        .await
+        .expect("relay owner should stop");
+}
+
+/// A checkpoint of the branch record waits for every hand-over the entry point accepted before the
+/// request, however long the relay keeps it waiting, and for nothing accepted after it: input that
+/// keeps arriving behind a full relay never holds the answer back.
+#[nervix_primitives::test(start_paused = true)]
+async fn a_checkpoint_waits_only_for_the_hand_overs_accepted_before_it() {
+    let mut entrypoint = UnreadEntrypoint::start();
+    let before = entrypoint.send(1..=ROWS_PAST_THE_RELAY_BUFFERS).await;
+    let parametrized = entrypoint.parametrized.clone();
+    let checkpoint =
+        nervix_primitives::task::spawn(async move { parametrized.checkpoint().await.is_ok() });
+    // Every task is idle before the paused clock advances, so the supervisor has taken the
+    // request before the rows below reach it.
+    nervix_primitives::time::sleep(Duration::from_secs(1)).await;
+    let after = entrypoint
+        .send(ROWS_PAST_THE_RELAY_BUFFERS + 1..=2 * ROWS_PAST_THE_RELAY_BUFFERS)
+        .await;
+
+    nervix_primitives::time::sleep(Duration::from_secs(60)).await;
+    assert!(
+        !checkpoint.is_finished(),
+        "the checkpoint waits for the hand-overs accepted before it while the relay is full"
+    );
+
+    let mut delivered = entrypoint.receive(before.len()).await;
+    timeout(Duration::from_secs(60), checkpoint)
+        .await
+        .expect(
+            "the checkpoint is answered once the hand-overs before it are in, while later ones \
+             still wait",
+        )
+        .expect("the checkpoint requester does not panic");
+
+    delivered.extend(entrypoint.receive(after.len()).await);
+    let expected = (1..=2 * ROWS_PAST_THE_RELAY_BUFFERS)
+        .map(RuntimeValue::U32)
+        .collect::<Vec<_>>();
+    assert_eq!(delivered, expected, "every row arrives once, in order");
+    for completion in before.into_iter().chain(after) {
+        assert_eq!(
+            timeout(Duration::from_secs(60), completion.wait())
+                .await
+                .expect("each acknowledgement resolves"),
+            AckOutcome::Ack
+        );
+    }
+    // Nothing is in hand or queued any more, so the next request is answered at once. The fixture
+    // places no runtime state, so the answer is the capture's placement refusal.
+    let answer = timeout(Duration::from_secs(1), entrypoint.parametrized.checkpoint())
+        .await
+        .expect("a checkpoint with nothing admitted before it is answered at once");
+    match answer {
+        Err(error) => assert!(
+            matches!(
+                error.current_context(),
+                OwnershipHandoffError::StatePlacement { .. }
+            ),
+            "the answer is the capture's own outcome, got {error:#}"
+        ),
+        Ok(_) => panic!("the fixture places no runtime state for the branch record"),
+    }
+    entrypoint.parametrized.stop(RouteStop::Finish).await;
+    entrypoint
+        .owner_task
+        .stop(TaskStopWait::Finish {
+            report_after: Duration::from_secs(1),
         })
         .await
         .expect("relay owner should stop");
@@ -1762,8 +1982,8 @@ async fn an_enforced_route_stop_refuses_what_the_routes_flush_still_holds() {
     );
     drop(fan_in);
     owner_task
-        .stop(TaskStopWait::Teardown {
-            grace: Duration::from_secs(1),
+        .stop(TaskStopWait::Finish {
+            report_after: Duration::from_secs(1),
         })
         .await
         .expect("relay owner should stop");
@@ -1846,7 +2066,6 @@ async fn ingestor_and_reingestor_routes_apply_size_boundaries_independently_per_
                     parametrizer: None,
                     branch_ttl: None,
                     branch_max_branches: None,
-                    general_error_policy: GeneralErrorPolicy::Log,
                     relays: [(
                         root_relay,
                         RelayProcessorRelayTemplate {
@@ -1917,8 +2136,8 @@ async fn ingestor_and_reingestor_routes_apply_size_boundaries_independently_per_
 
         route_runtime.stop(RouteStop::Finish).await;
         owner_task
-            .stop(TaskStopWait::Teardown {
-                grace: Duration::from_secs(1),
+            .stop(TaskStopWait::Finish {
+                report_after: Duration::from_secs(1),
             })
             .await
             .expect("relay owner should stop");
@@ -1928,7 +2147,12 @@ async fn ingestor_and_reingestor_routes_apply_size_boundaries_independently_per_
 #[nervix_primitives::test]
 async fn accepted_work_parametrized_input_waits_for_room_and_keeps_its_acknowledgements() {
     let executor = single_worker_executor();
-    let filled = FilledCpuPlace::fill(&executor, CpuClass::Data).await;
+    let held = executor
+        .try_reserve(
+            MemoryClass::Relay,
+            executor.memory(MemoryClass::Relay).available_bytes(),
+        )
+        .assured("the idle relay class admits all its free room");
 
     let ack_timing = SharedRemoteAckTiming::default();
     let mut prepared = Box::pin(prepare_parametrized_entrypoint_input(
@@ -1940,14 +2164,13 @@ async fn accepted_work_parametrized_input_waits_for_room_and_keeps_its_acknowled
 
     assert!(
         futures_util::poll!(prepared.as_mut()).is_pending(),
-        "accepted input must wait for a worker place without failing or losing its \
-         acknowledgements"
+        "accepted input must wait for relay room without failing or losing its acknowledgements"
     );
-    filled.release().await;
+    drop(held);
 
     let branches = prepared
         .await
-        .assured("the input is valid and the data class has room again");
+        .assured("the input is valid and the relay class has room again");
     assert_eq!(branches.len(), 1);
     let batch = branches
         .into_iter()
@@ -1962,7 +2185,12 @@ async fn accepted_work_parametrized_input_waits_for_room_and_keeps_its_acknowled
 #[nervix_primitives::test]
 async fn accepted_work_branch_input_keeps_acknowledgements_alive_during_wait() {
     let executor = single_worker_executor();
-    let filled = FilledCpuPlace::fill(&executor, CpuClass::Data).await;
+    let held = executor
+        .try_reserve(
+            MemoryClass::Relay,
+            executor.memory(MemoryClass::Relay).available_bytes(),
+        )
+        .assured("the idle relay class admits all its free room");
     let (acks, mut completion) = AckSet::root();
     let row = parametrized_input("acme", 10);
     let mut input = RelayRecordBatch::concat(vec![row.clone(), row.clone(), row])
@@ -1988,10 +2216,10 @@ async fn accepted_work_branch_input_keeps_acknowledgements_alive_during_wait() {
         };
         assert_eq!(progress, AckProgress::Alive);
     }
-    filled.release().await;
+    drop(held);
     let branches = prepared
         .await
-        .assured("the input completes after worker room frees");
+        .assured("the input completes after relay room frees");
     for branch in branches {
         let branch = branch.assured("the retained branch is valid");
         assert_eq!(branch.message_count(), 3);
@@ -2005,6 +2233,7 @@ async fn accepted_work_branch_input_keeps_acknowledgements_alive_during_wait() {
 #[nervix_primitives::test]
 async fn an_unfolding_payload_runs_behind_the_data_path_semaphore() {
     let executor = Executor::default();
+    let runtime = Runtime::with_executor(executor.clone());
     let codec = unfolding_event_codec(".[]");
     let mut collector = IngestRouteCollector::new(
         IngestMetadataProjection::none(),
@@ -2013,37 +2242,36 @@ async fn an_unfolding_payload_runs_behind_the_data_path_semaphore() {
         nervix_models::DataPlaneSettings::default().ingest_group_idle_flush(),
     );
 
-    collector
-        .decode_payload(
-            &executor,
-            &codec,
-            br#"[{"user_id":1},{"user_id":2}]"#,
-            usize::try_from(nervix_models::PayloadUnfoldLimit::DEFAULT)
-                .assured("the current default fits usize"),
-        )
-        .await
-        .expect("a job behind the data-path semaphore unfolds the payload");
+    let events = decode_batch(
+        &runtime,
+        &mut collector,
+        &codec,
+        &[br#"[{"user_id":1},{"user_id":2}]"#],
+    )
+    .await;
 
-    assert_eq!(collector.pending.undispatched_payloads(), 1);
+    assert_eq!(decoded_runs(&events), [(0, 2)]);
     let snapshot = executor.snapshot();
     let data_path = snapshot.semaphore(CpuSemaphore::DataPath);
     assert_eq!(data_path.admitted, 1);
     assert_eq!(data_path.completed, 1);
-    assert_eq!(snapshot.data_cpu.admitted, 0);
-    assert_eq!(snapshot.relay_memory.reserved_bytes, 0);
+    assert_eq!(
+        snapshot.relay_memory.reserved_bytes, 0,
+        "the job's charge goes back once its messages are appended"
+    );
 }
 
 #[test]
 fn an_unfolding_that_panicked_fails_its_payload_and_a_refused_one_judges_nothing() {
     let codec = unfolding_event_codec(".[]");
 
-    let panicked = PayloadDecodeFailure::from_unfolding_execution(
+    let panicked = stopped_decoding(
         &codec,
-        Report::new(ExecutionError::JobPanicked { class: "data_path" }),
-    );
-    let PayloadDecodeFailure::Codec(panicked) = panicked else {
-        panic!("a panicked unfolding must fail its payload's decode: {panicked:?}");
-    };
+        DecodingStopped::Execution(Report::new(ExecutionError::JobPanicked {
+            class: "data_path",
+        })),
+    )
+    .expect("a panicked unfolding judged its payload");
     assert!(
         matches!(
             panicked.downcast_ref::<CodecContractError>(),
@@ -2053,24 +2281,26 @@ fn an_unfolding_that_panicked_fails_its_payload_and_a_refused_one_judges_nothing
     );
     assert!(panicked.contains::<ExecutionError>(), "{panicked:?}");
 
-    let refused = PayloadDecodeFailure::from_unfolding_execution(
+    let refused = stopped_decoding(
         &codec,
-        Report::new(ExecutionError::PoolClosed { class: "data_path" }),
+        DecodingStopped::Execution(Report::new(ExecutionError::PoolClosed {
+            class: "data_path",
+        })),
     );
     assert!(
-        matches!(refused, PayloadDecodeFailure::NotAdmitted(_)),
+        refused.is_err(),
         "an unfolding the stopping node no longer admits must not be judged: {refused:?}"
     );
 }
 
-/// A fully held data-path semaphore is backpressure: a payload's unfolding waits for a permit,
+/// A fully held data-path semaphore is backpressure: a payload's decoding waits for a permit,
 /// judging nothing meanwhile, and the payload unfolds once one frees.
 #[nervix_primitives::test]
 async fn a_node_without_room_to_unfold_a_payload_holds_it_until_a_permit_frees() {
     let executor = single_worker_executor();
+    let runtime = Runtime::with_executor(executor.clone());
     let filled = FilledCpuPlace::fill(&executor, CpuSemaphore::DataPath).await;
     let codec = unfolding_event_codec(".[]");
-    let payload = br#"[{"user_id":1},{"user_id":2}]"#;
     let mut collector = IngestRouteCollector::new(
         IngestMetadataProjection::none(),
         8,
@@ -2078,28 +2308,20 @@ async fn a_node_without_room_to_unfold_a_payload_holds_it_until_a_permit_frees()
         nervix_models::DataPlaneSettings::default().ingest_group_idle_flush(),
     );
 
-    let mut unfolding = Box::pin(
-        collector.decode_payload(
-            &executor,
-            &codec,
-            payload,
-            usize::try_from(nervix_models::PayloadUnfoldLimit::DEFAULT)
-                .assured("the current default fits usize"),
-        ),
-    );
+    let batch: [&[u8]; 1] = [br#"[{"user_id":1},{"user_id":2}]"#];
+    let mut unfolding = Box::pin(decode_batch(&runtime, &mut collector, &codec, &batch));
     let first_poll = std::future::poll_fn(|context| {
         std::task::Poll::Ready(std::future::Future::poll(unfolding.as_mut(), context))
     })
     .await;
     assert!(
         first_poll.is_pending(),
-        "a fully held data-path semaphore holds the unfolding back instead of refusing it"
+        "a fully held data-path semaphore holds the decoding back instead of refusing it"
     );
     filled.release().await;
-    unfolding
-        .await
-        .expect("the payload unfolds once a permit frees");
-    assert_eq!(collector.pending.undispatched_payloads(), 1);
+    let events = unfolding.await;
+    assert_eq!(decoded_runs(&events), [(0, 2)]);
+    assert_eq!(collector.decoded_rows(), 2);
 }
 
 /// A message whose value for a read metadata field its declared type cannot hold is refused before
@@ -2188,7 +2410,10 @@ async fn a_message_whose_read_metadata_value_its_type_cannot_hold_is_refused_bef
         Some(RuntimeValue::I64(2))
     );
     assert!(remaining.ingest_metadata.refusal(0).is_none());
-    assert!(!collector.input_refused, "no route logs the refusal");
+    assert!(
+        collector.input_refused,
+        "the ingestor writes no arm of its own, so its own list refuses the error"
+    );
     assert_eq!(
         timeout(Duration::from_secs(1), refused_completion.wait())
             .await
@@ -2216,4 +2441,54 @@ async fn a_message_whose_read_metadata_value_its_type_cannot_hold_is_refused_bef
         .await
         .expect("a group without refusals comes back whole");
     assert_eq!(untouched.len(), 2);
+}
+
+/// An open group reports exactly what its record builder holds in the node's line for ingest, as
+/// the node's own bytes, and gives them back when it closes into rows; the finished rows count
+/// through their claim instead.
+#[nervix_primitives::test]
+async fn an_open_ingest_group_reports_what_its_builder_holds_until_it_closes() {
+    let runtime = Runtime::default();
+    let memory = runtime.executor().held_memory().clone();
+    let ingest = || {
+        let report = memory.report();
+        (
+            report
+                .bytes_of(nervix_models::HeldMemoryHolder::Ingest)
+                .assured("a report lists every kind of holder"),
+            report.total_bytes,
+        )
+    };
+    let codec = grouped_event_codec();
+    let mut collector = IngestRouteCollector::new(
+        IngestMetadataProjection::none(),
+        8,
+        grouped_event_ingestor_metrics(),
+        nervix_models::DataPlaneSettings::default().ingest_group_idle_flush(),
+    )
+    .held_in(runtime.executor());
+    assert_eq!(ingest(), (0, 0));
+    for user_id in 0..3i64 {
+        let payload = format!(r#"{{"user_id":{user_id}}}"#);
+        decode_batch(&runtime, &mut collector, &codec, &[payload.as_bytes()]).await;
+        accept_runs(&mut collector, vec![(1, AckSet::empty())])
+            .expect("each decoded payload should be accepted");
+    }
+    let (open, total) = ingest();
+    assert!(open > 0, "the open group's builder holds three rows");
+    assert_eq!(open, total, "the builder is the group's own memory");
+    let (_, rows) = collector
+        .take_pending()
+        .expect("the group must close")
+        .expect("the group holds rows");
+    assert_eq!(
+        ingest().0,
+        0,
+        "the closed group gives its builder's bytes back; its rows count where they are held"
+    );
+    assert_eq!(
+        open,
+        rows.batch.held_bytes(),
+        "the builder reported exactly what its batch carries"
+    );
 }

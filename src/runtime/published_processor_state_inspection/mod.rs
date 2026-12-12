@@ -26,13 +26,13 @@ use arrow_schema::{FieldRef, Schema as ArrowSchema};
 use error_stack::{Report, ResultExt as _};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_execution::{
-    AdmissionError, Cancellation, CpuClass, Executor, MemoryClass, Reservation,
+    AdmissionError, Cancellation, CpuForm, CpuSemaphore, Executor, MemoryClass, Reservation,
 };
 use nervix_models::{ProcessorStateSection, StateInspectionBranchSelection, StateInspectionCounts};
 use nervix_primitives::sync::{Arc, StdArc};
 
 use super::{
-    BranchKey, NodeUnitRef, RelayMessage, RelayProcessorOperationTemplate, ReorderKeyPart, Runtime,
+    BranchKey, NodeUnitRef, RelayProcessorOperationTemplate, ReorderKeyPart, Runtime,
     RuntimeStateKind, Timestamp, WindowAccumulatorPlan, WindowAggregateStorageKind,
     WindowArgumentColumns, checked_add_duration_to_timestamp,
     deduplicator::PublishedDeduplicatorKey,
@@ -43,6 +43,7 @@ use super::{
         held_row_bytes, memory as page_memory, payload_columns, timestamp_column,
     },
     published_generation::Generation,
+    state_memory::{StateMemoryMeasure, slots as state_slots},
     window_state::{
         AdmittedWindowSnapshot, WindowAccumulatorSnapshot, WindowProcessorStateSnapshot,
         WindowPublishedSnapshot, WindowSnapshotError, WindowSnapshotLifetime,
@@ -50,7 +51,6 @@ use super::{
     },
     window_state_charge::WindowStateCharge,
 };
-use crate::runtime_ack::AckSet;
 
 mod capture;
 mod columns;
@@ -104,13 +104,16 @@ enum OpenState {
 
 enum WindowRead {
     Published(StdArc<Generation<Option<WindowPublishedSnapshot>>>),
-    Decoded(Box<AdmittedWindowSnapshot>),
+    Decoded {
+        admitted: Box<AdmittedWindowSnapshot>,
+        source: StdArc<Generation<Option<WindowPublishedSnapshot>>>,
+    },
 }
 
 impl WindowRead {
     fn snapshot(&self) -> ReadResult<Option<&WindowProcessorStateSnapshot>> {
         match self {
-            Self::Decoded(decoded) => Ok(Some(&decoded.snapshot)),
+            Self::Decoded { admitted, .. } => Ok(Some(&admitted.snapshot)),
             Self::Published(generation) => match &generation.value {
                 Some(WindowPublishedSnapshot::Live(snapshot)) => Ok(Some(snapshot)),
                 None => Ok(None),
@@ -201,6 +204,7 @@ struct PublishedPage {
     previous_branch: Option<nervix_models::BranchKeyFingerprint>,
     last_branch: Option<nervix_models::BranchKeyFingerprint>,
     counts: StateInspectionCounts,
+    resident: StateMemoryMeasure,
     generation: u64,
     digest: nervix_crypto::digest::Sha256,
     keys: Vec<KeyRow>,

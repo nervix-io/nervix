@@ -271,8 +271,10 @@ fn claim_through_hold_and_partition(run: ScenarioRun) -> Result<(), SimulationEr
                                                 nervix_interconnect::UnitPartitionHoldings {
                                                     entity: subject().entity,
                                                     unit: subject().holder,
-                                                    pending,
-                                                    claimed: 0,
+                                                    counts: nervix_models::UnitPartitionCounts {
+                                                        held: pending,
+                                                        ..Default::default()
+                                                    },
                                                 },
                                             ])
                                         }
@@ -450,7 +452,14 @@ fn claim_through_hold_and_partition(run: ScenarioRun) -> Result<(), SimulationEr
                     let Ok(PartitionTransitionAnswer::Holdings(units)) = holdings.result else {
                         panic!("the holder answered its holdings with another answer");
                     };
-                    let pending = units.iter().map(|unit| unit.pending).sum::<u64>();
+                    let pending = units
+                        .iter()
+                        .map(|unit| {
+                            unit.counts
+                                .pending()
+                                .assured("a fixture unit holds a handful of keys")
+                        })
+                        .sum::<u64>();
                     assert_eq!(pending, 0, "the holder still reports the forgotten key");
                     trace.record(CLAIMANT, "forget after the repair empties the holder");
                     stage.send_replace(Stage::Forgotten);

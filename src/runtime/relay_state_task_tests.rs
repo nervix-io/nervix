@@ -15,7 +15,7 @@
 
 use std::time::Duration;
 
-use nervix_execution::{CapacityWaits, CpuClass, MemoryClass};
+use nervix_execution::{CapacityWaits, MemoryClass};
 use nervix_interconnect::{
     PartitionClaimOutcome, PartitionClaimStep, PartitionClaimSubject, ReleasedKey,
     RemoteOperationFailure, RuntimeState,
@@ -28,7 +28,7 @@ use nervix_primitives::{
 
 use super::{materialized_read::MaterializedStateWait, *};
 use crate::{
-    runtime::{FilledCpuPlace, single_worker_executor},
+    runtime::single_worker_executor,
     runtime_ack::AckSet,
     runtime_schema::{RuntimeValue, test_runtime_row},
 };
@@ -49,7 +49,7 @@ async fn a_retired_transition_applies_the_batch_its_materialized_unit_parked() {
     install_unpaced_test_domain(&runtime, &domain);
     let relay = named::<RelayName>("profiles");
     let unit = Unit::partition(5);
-    // Unit 5 of a branch growing from four partitions to eight: four placed `beta` in unit 1.
+    // Unit 5 of a parametrizer growing from four partitions to eight: four placed `beta` in unit 1.
     let transition = UnitPartitionTransition {
         parametrizer: named("by_tenant"),
         epoch: nervix_models::PartitionEpochNumber::FIRST.next(),
@@ -148,8 +148,8 @@ async fn a_retired_transition_applies_the_batch_its_materialized_unit_parked() {
         held().is_empty(),
         "a retired unit withdraws the holdings it published"
     );
-    task.stop(crate::runtime::TaskStopWait::Teardown {
-        grace: Duration::from_secs(1),
+    task.stop(crate::runtime::TaskStopWait::Finish {
+        report_after: Duration::from_secs(1),
     })
     .await
     .expect("relay state task should stop");
@@ -217,7 +217,7 @@ struct PreparedHolder {
 async fn prepare_holder(
     runtime: &Runtime,
     sibling_value: Option<i64>,
-    branch_capacity: Option<NonZeroUsize>,
+    branch_capacity: NonZeroUsize,
 ) -> PreparedHolder {
     let domain = domain("default");
     install_unpaced_test_domain(runtime, &domain);
@@ -278,10 +278,10 @@ async fn prepare_holder(
         unit,
         partitioning: transition.current,
         state,
-        retention: RelayRetention {
-            branch_capacity,
-            ..RelayRetention::default()
-        },
+        retention: Some(crate::registry::PlannedRelayRetention {
+            ttl: Duration::from_secs(300),
+            max_branches: branch_capacity,
+        }),
         receiver: RelayRuntimeFanIn::new(input.new_receiver()),
         transition: Some(transition),
         parked_capacity: 2,
@@ -299,7 +299,7 @@ async fn prepare_holder(
 async fn start_holder(
     runtime: &Runtime,
     sibling_value: Option<i64>,
-    branch_capacity: Option<NonZeroUsize>,
+    branch_capacity: NonZeroUsize,
 ) -> HolderFixture {
     let PreparedHolder {
         domain,
@@ -319,18 +319,24 @@ async fn start_holder(
 }
 
 #[nervix_primitives::test]
-async fn a_materialized_row_release_waits_for_bulk_beside_other_input_and_commands() {
+async fn a_materialized_row_release_waits_for_bulk_room_beside_other_input_and_commands() {
     let budget = Duration::from_secs(30);
     let executor = single_worker_executor();
     let waits = CapacityWaits::new();
     let runtime = Runtime::with_executor(executor.reporting_waits_to(&waits));
-    let holder = start_holder(&runtime, Some(7), None).await;
+    let holder = start_holder(&runtime, Some(7), nonzero_capacity(1024)).await;
 
-    let filled = FilledCpuPlace::fill(&executor, CpuClass::Bulk).await;
+    let memory = executor
+        .reserve(
+            MemoryClass::Bulk,
+            executor.snapshot().bulk_memory.capacity_bytes,
+        )
+        .await
+        .assured("the fixture holds all bulk memory");
     let release = request_beta_release(&runtime, &holder.task.commands, &holder.subject);
     timeout(budget, waits.began())
         .await
-        .assured("the holder's release waits for the occupied worker");
+        .assured("the holder's release waits for bulk room");
 
     let mut changed = MaterializedStateWait::new(&runtime.inner.materialized_state_changed);
     holder.submit_gamma().await;
@@ -365,10 +371,10 @@ async fn a_materialized_row_release_waits_for_bulk_beside_other_input_and_comman
     .await
     .assured("the holder updates the sibling row while encoding waits");
 
-    filled.release().await;
+    drop(memory);
     let released = timeout(budget, release)
         .await
-        .assured("the release completes once the worker is available")
+        .assured("the release completes once bulk room is available")
         .assured("the request task completes")
         .assured("the holder releases the row");
     assert!(matches!(
@@ -377,8 +383,8 @@ async fn a_materialized_row_release_waits_for_bulk_beside_other_input_and_comman
     ));
     holder
         .task
-        .stop(crate::runtime::TaskStopWait::Teardown {
-            grace: Duration::from_secs(1),
+        .stop(crate::runtime::TaskStopWait::Finish {
+            report_after: Duration::from_secs(1),
         })
         .await
         .assured("the state task stops");
@@ -390,7 +396,7 @@ async fn apply_a_sibling_key_that_evicts_a_row_awaiting_release() {
     let executor = single_worker_executor();
     let waits = CapacityWaits::new();
     let runtime = Runtime::with_executor(executor.reporting_waits_to(&waits));
-    let holder = start_holder(&runtime, None, Some(NonZeroUsize::MIN)).await;
+    let holder = start_holder(&runtime, None, NonZeroUsize::MIN).await;
 
     let memory = executor
         .reserve(
@@ -448,7 +454,7 @@ async fn model_a_materialized_release_during_partition_eviction() {
         subject,
         schema,
         ..
-    } = prepare_holder(&runtime, None, Some(NonZeroUsize::MIN)).await;
+    } = prepare_holder(&runtime, None, NonZeroUsize::MIN).await;
     let RelayStateTaskSpec {
         relay,
         unit,
@@ -463,7 +469,7 @@ async fn model_a_materialized_release_during_partition_eviction() {
         .bind_domain_clock(&domain)
         .assured("the test clock is installed");
     let activated_at = clock.snapshot().assured("the test clock is running").now();
-    let branches = state.read().restored_branch_instances(activated_at);
+    let branches = state.read().restored_branches(activated_at);
     let held = branches.snapshot_entries();
     // The fixture has no catalog peers. Drive the owner events for a key that stays in this unit
     // and let the unrelated catalog result queue without scheduling its retry timer.
@@ -488,7 +494,7 @@ async fn model_a_materialized_release_during_partition_eviction() {
         partitioning,
         state,
         branches,
-        branch_capacity: retention.branch_capacity,
+        branch_capacity: retention.map(|policy| policy.max_branches),
         clock,
         moves: Some(moves),
     };
@@ -541,7 +547,7 @@ async fn a_retired_materialized_transition_ends_its_waiting_release() {
     let executor = single_worker_executor();
     let waits = CapacityWaits::new();
     let runtime = Runtime::with_executor(executor.reporting_waits_to(&waits));
-    let holder = start_holder(&runtime, None, None).await;
+    let holder = start_holder(&runtime, None, nonzero_capacity(1024)).await;
     let memory = executor
         .reserve(
             MemoryClass::Bulk,

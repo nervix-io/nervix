@@ -43,7 +43,7 @@ Feature: Duration arithmetic
       );
       CREATE JAQ JSON CODEC attempt_codec TO SCHEMA attempt WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
       CREATE SCHEMA tenant_branch (tenant STRING);
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY attempts SCHEMA attempt PARAMETRIZED BY by_tenant;
       CREATE RELAY attempt_plans SCHEMA attempt_plan PARAMETRIZED BY by_tenant;
       CREATE VHOST edge duration-arithmetic-{{test_id}}.example.com;
@@ -52,7 +52,7 @@ Feature: Duration arithmetic
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING attempt_codec
         TO attempts INHERIT ALL PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       CREATE JUNCTION plan_retries FROM attempts PARAMETRIZED BY by_tenant
         TO attempt_plans
           SET tenant = input.tenant,
@@ -127,7 +127,7 @@ Feature: Duration arithmetic
       CREATE SCHEMA span_error (tenant STRING, input_id STRING, error_message STRING);
       CREATE JAQ JSON CODEC span_codec TO SCHEMA span_event WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
       CREATE SCHEMA tenant_branch (tenant STRING);
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY span_events SCHEMA span_event PARAMETRIZED BY by_tenant;
       CREATE RELAY span_results SCHEMA span_result PARAMETRIZED BY by_tenant;
       CREATE RELAY span_errors SCHEMA span_error PARAMETRIZED BY by_tenant;
@@ -137,7 +137,7 @@ Feature: Duration arithmetic
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING span_codec
         TO span_events INHERIT ALL PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       CREATE JUNCTION measure_spans FROM span_events PARAMETRIZED BY by_tenant
         TO span_results
           SET tenant = input.tenant,

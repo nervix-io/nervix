@@ -18,14 +18,13 @@ use std::{
     time::Duration,
 };
 
+use arch_into::ArchInto as _;
 use bytes::Bytes;
 use error_stack::{Report, ResultExt as _};
 use http_body_util::BodyExt as _;
 use hyper::body::{Body as _, Incoming};
 use meticulous::{OptionExt as _, ResultExt as _};
-use nervix_execution::{
-    AdmissionError, Cancellation, CpuClass, Executor, MemoryClass, Reservation,
-};
+use nervix_execution::{AdmissionError, Executor, MemoryClass, Reservation};
 use nervix_primitives::{
     sync::{Arc, CancellationToken, blocking::Mutex},
     time::{Instant, timeout},
@@ -467,6 +466,18 @@ impl AccountedBody {
     pub(super) fn len(&self) -> usize {
         self.bytes.len()
     }
+
+    /// The same body, its charge also shown in the node's line for ingest: a payload an
+    /// endpoint holds before it is decoded, for as long as the body lives.
+    fn held_in(self, executor: &Executor) -> Self {
+        let line = executor
+            .held_memory()
+            .line(nervix_models::HeldMemoryHolder::Ingest);
+        Self {
+            bytes: self.bytes,
+            _reservation: self._reservation.held_as(&line),
+        }
+    }
 }
 
 /// The time one body has to arrive. Waiting for its frames and growing its buffer share it.
@@ -495,9 +506,11 @@ struct BodyGrowth {
     /// The body limit, which the buffer never outgrows.
     limit: usize,
     /// The most bytes the connection copies at once: one read buffer, as much as it reads from
-    /// the transport at once. Growing a body that already holds more runs on a data worker.
+    /// the transport at once. Growing a body that already holds more copies it in cooperative
+    /// units, yielding between them.
     inline_copy: usize,
-    /// The bytes a data worker copies between cancellation checks.
+    /// The most bytes one unit of a larger copy takes before it yields, at most one cooperative
+    /// unit.
     copy_unit: usize,
 }
 impl BodyGrowth {
@@ -608,8 +621,9 @@ impl BodyBuffer {
 
     /// Move the body into an allocation that holds `needed`. Both allocations exist while the
     /// bytes move, so both stay charged until the old one is released. A body of at most one
-    /// read buffer moves on the connection; a larger one moves on a data worker, whose charge
-    /// follows it until the worker exits.
+    /// read buffer moves at once; a larger one moves on the connection in cooperative units of
+    /// the copy bound, at most [`nervix_execution::COOPERATIVE_UNIT_BYTES`], with a yield between
+    /// them, while both allocations stay charged.
     ///
     /// A class with no room for the larger allocation holds the body back until room frees or
     /// the body's deadline passes, while the body keeps what it holds: its bytes cannot be read
@@ -662,37 +676,15 @@ impl BodyBuffer {
             drop(bytes);
             return Self::release_moved(moved, reservation);
         }
-        let copy_unit = growth.copy_unit;
-        let worker = executor.run_cpu(
-            CpuClass::Data,
-            reservation,
-            move |reservation, cancellation| {
-                Self::move_on_worker(bytes, capacity, copy_unit, reservation, cancellation)
-            },
-        );
-        timeout(deadline.remaining(), worker)
-            .await
-            .map_err(Report::new)
-            .change_context(InputRefusal::WorkerCapacity)?
-            .change_context(InputRefusal::WorkerCapacity)?
-    }
-
-    /// Copy the body into a new allocation in `copy_unit` steps, checking for cancellation before
-    /// each, then release the old allocation and its charge.
-    fn move_on_worker(
-        bytes: Vec<u8>,
-        capacity: usize,
-        copy_unit: usize,
-        reservation: Reservation,
-        cancellation: &Cancellation,
-    ) -> Result<Self, Report<InputRefusal>> {
+        // The copy runs on this task in cooperative units, yielding between them, so a large body
+        // never keeps the async worker from its other tasks.
+        let unit = growth
+            .copy_unit
+            .min(nervix_execution::COOPERATIVE_UNIT_BYTES.arch_into());
         let mut moved = Vec::with_capacity(capacity);
-        for chunk in bytes.chunks(copy_unit) {
-            cancellation
-                .check()
-                .map_err(Report::new)
-                .change_context(InputRefusal::WorkerCapacity)?;
+        for chunk in bytes.chunks(unit) {
             moved.extend_from_slice(chunk);
+            nervix_execution::yield_unit().await;
         }
         drop(bytes);
         Self::release_moved(moved, reservation)
@@ -838,7 +830,7 @@ pub(super) async fn collect(
             .receive(bytes, declared, growth, executor, &deadline, &guard)
             .await?;
     }
-    Ok(arrived.into_body(guard))
+    Ok(arrived.into_body(guard).held_in(executor))
 }
 
 /// Hyper passes a buffer's spare window to this owner. Admission occurs before reading into a
@@ -914,7 +906,7 @@ impl<IO: AsyncWrite + Unpin> AsyncWrite for AccountedIo<IO> {
     not(any(feature = "shuttle", feature = "loom", feature = "deloxide"))
 ))]
 mod tests {
-    use nervix_execution::ExecutionConfig;
+    use nervix_execution::{CpuForm, CpuSemaphore, ExecutionConfig};
     use nervix_recovery::{Discarded as _, NoReceiver as _};
 
     use super::*;
@@ -946,6 +938,40 @@ mod tests {
             panic!("an allocation the class has room for is charged at once");
         };
         observation.assured("the allocation is charged");
+    }
+
+    /// A collected body is a payload its endpoint holds before decoding: its charge shows in the
+    /// node's line for ingest, as the node's own bytes, for exactly as long as the body lives.
+    #[test]
+    fn a_collected_body_shows_its_charge_in_the_ingest_line_until_it_is_dropped() {
+        let executor = Executor::default();
+        let held = |executor: &Executor| {
+            let report = executor.held_memory().report();
+            let ingest = report
+                .bytes_of(nervix_models::HeldMemoryHolder::Ingest)
+                .assured("a report lists every kind of holder");
+            (ingest, report.total_bytes)
+        };
+        let reservation = executor
+            .try_reserve(MemoryClass::Intake, 4_096)
+            .assured("an idle executor's intake class has room for 4 KiB");
+        let body = AccountedBody {
+            bytes: Bytes::from_static(br#"{"user_id":7}"#),
+            _reservation: reservation,
+        }
+        .held_in(&executor);
+        assert_eq!(
+            held(&executor),
+            (4_096, 4_096),
+            "the body shows the charge that keeps it, in the line and the total"
+        );
+        assert_eq!(body.len(), 13);
+        drop(body);
+        assert_eq!(
+            held(&executor),
+            (0, 0),
+            "a dropped body gives its charge back"
+        );
     }
 
     #[nervix_primitives::test]
@@ -1064,8 +1090,8 @@ mod tests {
         assert_eq!(growth.grown(usize::MAX, 100), 100);
     }
 
-    /// Keeps the executor's only data worker busy until released, so a test can tell work that
-    /// needs a data worker from work that does not.
+    /// Keeps the executor's only data-path permit held until released, so a test can tell work
+    /// that needs a permit from work that does not.
     struct OccupiedWorker {
         release: nervix_primitives::sync::blocking::mpsc::Sender<()>,
         holder: nervix_primitives::task::AbortOnDropHandle<()>,
@@ -1084,26 +1110,26 @@ mod tests {
                     .try_reserve(MemoryClass::Intake, 0)
                     .assured("empty worker charge");
                 worker
-                    .run_cpu(
-                        CpuClass::Data,
+                    .run(
+                        CpuForm::Behind(CpuSemaphore::DataPath),
                         reservation,
                         move |_reservation, _cancellation| {
                             ready.send(()).means_peer_left(
                                 "the listener-owner test withdrew its readiness waiter",
                             );
-                            // The test keeps its sole data worker occupied until the sender
+                            // The test keeps its sole data-path permit held until the sender
                             // drops, including during unwinding; no product callback parks this
                             // way.
                             held.recv().discarded(
-                                "dropping the test's sender releases its occupied worker, \
-                                 including on unwinding",
+                                "dropping the test's sender releases its held permit, including \
+                                 on unwinding",
                             );
                         },
                     )
                     .await
-                    .assured("the occupied worker finishes when released");
+                    .assured("the occupying job finishes when released");
             }));
-            started.await.assured("the data worker is occupied");
+            started.await.assured("the data-path permit is held");
             Self { release, holder }
         }
         async fn release(self) {
@@ -1122,57 +1148,10 @@ mod tests {
         .assured("every body charge returns once its owner, or the worker holding it, ends");
     }
 
+    /// A body larger than one read buffer moves on its connection's own task, in cooperative
+    /// units, so it grows while every data-path permit is held.
     #[nervix_primitives::test]
-    async fn a_body_within_one_read_buffer_grows_without_a_data_worker() {
-        let executor = crate::runtime::single_worker_executor();
-        let occupied = OccupiedWorker::start(&executor).await;
-        let growth = BodyGrowth {
-            limit: 64,
-            inline_copy: 16,
-            copy_unit: 1,
-        };
-        let started = InputDeadline::start(std::time::Duration::from_secs(30));
-        let buffer = BodyBuffer::start(
-            &Bytes::from_static(b"left"),
-            &Bytes::from_static(b"right"),
-            None,
-            growth,
-            &executor,
-            &started,
-            CopyAdmission {
-                share: None,
-                held: 0,
-            },
-        )
-        .await
-        .assured("the first two frames are charged");
-        assert_eq!(buffer.bytes.capacity(), 18);
-        // A worker would miss this deadline; the move of nine bytes needs none.
-        let deadline = InputDeadline::start(std::time::Duration::from_millis(1));
-        let buffer = buffer
-            .append(
-                &Bytes::from_static(b"0123456789"),
-                growth,
-                &executor,
-                &deadline,
-                0,
-            )
-            .await
-            .assured("a body of at most one read buffer moves on the connection");
-        assert_eq!(buffer.bytes, b"leftright0123456789");
-        assert_eq!(buffer.bytes.capacity(), 36);
-        assert_eq!(
-            executor.memory(MemoryClass::Intake).reserved_bytes,
-            36,
-            "only the moved allocation stays charged"
-        );
-        drop(buffer);
-        occupied.release().await;
-        assert_eq!(executor.memory(MemoryClass::Intake).reserved_bytes, 0);
-    }
-
-    #[nervix_primitives::test]
-    async fn a_growth_deadline_on_a_data_worker_reports_server_capacity_and_releases_the_body() {
+    async fn a_body_grows_on_its_connection_while_every_data_path_permit_is_held() {
         let executor = crate::runtime::single_worker_executor();
         let occupied = OccupiedWorker::start(&executor).await;
         let growth = BodyGrowth {
@@ -1195,8 +1174,10 @@ mod tests {
         )
         .await
         .assured("the first two frames are charged");
+        assert_eq!(buffer.bytes.capacity(), 18);
+        // A permit would miss this deadline; the move needs none.
         let deadline = InputDeadline::start(std::time::Duration::from_millis(1));
-        let result = buffer
+        let buffer = buffer
             .append(
                 &Bytes::from_static(b"0123456789"),
                 growth,
@@ -1204,21 +1185,18 @@ mod tests {
                 &deadline,
                 0,
             )
-            .await;
-        let Err(error) = result else {
-            panic!("an occupied worker cannot move a body larger than one read buffer");
-        };
-        assert_eq!(*error.current_context(), InputRefusal::WorkerCapacity);
-        assert!(
-            error.contains::<nervix_primitives::time::error::Elapsed>(),
-            "the queued growth must expire, rather than be refused at queue admission"
-        );
+            .await
+            .assured("a body moves on its connection without a permit");
+        assert_eq!(buffer.bytes, b"leftright0123456789");
+        assert_eq!(buffer.bytes.capacity(), 36);
         assert_eq!(
-            error.current_context().status(),
-            hyper::StatusCode::SERVICE_UNAVAILABLE
+            executor.memory(MemoryClass::Intake).reserved_bytes,
+            36,
+            "only the moved allocation stays charged"
         );
+        drop(buffer);
         occupied.release().await;
-        intake_returns_to_zero(&executor).await;
+        assert_eq!(executor.memory(MemoryClass::Intake).reserved_bytes, 0);
     }
 
     /// A read allocation the whole class could never hold is refused at once, before any I/O,

@@ -64,6 +64,7 @@ use reedline::{
 use thiserror::Error;
 
 mod backup;
+mod crypto_module;
 mod interrupt;
 mod operation_wait;
 mod restore;
@@ -185,6 +186,9 @@ enum Command {
         /// Target shell
         shell: Shell,
     },
+    /// Print the AWS-LC module this executable runs as JSON: its mode, its version and whether it
+    /// runs in approved mode. A FIPS build verifies the module first and fails when a check refuses it
+    CryptoModule,
     /// Subscribe to one relay and print events until it ends or the observer is interrupted
     Subscribe {
         /// Session-local subscription name
@@ -309,6 +313,8 @@ struct GrpcCompleter {
 enum ClientError {
     #[error("invalid client connection capabilities")]
     InvalidConnectionCapabilities,
+    #[error("the AWS-LC module this executable runs failed its verification")]
+    CryptoModule,
     /// The client's report of why no session opened is beneath.
     #[error("failed to connect to the server")]
     Connect,
@@ -508,6 +514,7 @@ async fn main() -> Result<RunEnd, StackReport<ClientError>> {
             print_completions(shell);
             return Ok(RunEnd::Completed);
         }
+        Some(Command::CryptoModule) => return crypto_module::report(),
         Some(Command::Subscribe {
             name,
             relay,
@@ -2689,7 +2696,7 @@ mod tests {
                 optional: false,
                 sensitive: false,
             }],
-            branch: None,
+            parametrization: None,
         };
         SubscriptionEvent::Rows(nervix_client_core::SubscriptionRowsEvent {
             relay: nervix_models::RelayName::parse("orders").assured("a valid relay name"),
@@ -2746,19 +2753,19 @@ mod tests {
         else {
             panic!("the frame contains typed subscription rows");
         };
-        let branch = RowParametrization::new(
+        let parametrization = RowParametrization::new(
             nervix_models::ParametrizerName::parse("by_tenant")
-                .assured("the test branch name is valid"),
+                .assured("the test parametrizer name is valid"),
             vec![field("tenant", ParseAsType::String, false, false)],
         )
-        .assured("the branch has a key field");
+        .assured("the parametrization has a key field");
         let schema = nervix_client_core::RowSchema {
             fields: vec![
                 field("id", ParseAsType::U64, false, false),
                 field("note", ParseAsType::String, true, false),
                 field("secret", ParseAsType::String, false, true),
             ],
-            branch: Some(branch),
+            parametrization: Some(parametrization),
         };
         let event = SubscriptionEvent::Rows(nervix_client_core::SubscriptionRowsEvent {
             relay: nervix_models::RelayName::parse("orders").assured("the relay name is valid"),

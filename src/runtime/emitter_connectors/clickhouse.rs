@@ -10,7 +10,7 @@
     nervix::layer(data_plane, reason = "owns the data plane boundary declared above")
 )]
 
-use nervix_connector::EmitterStartResult;
+use nervix_connector::{EmitterHost, EmitterStartResult};
 use nervix_connector_clickhouse::{ClickHouseTableEmitter, ClickHouseTableEmitterConfig};
 
 use super::{
@@ -33,6 +33,12 @@ impl EmitterComposition for ClickHouseTableEmitterPlan {
     type Connector = ClickHouseTableEmitter;
     type Input = MappedRows;
 
+    async fn host(&self, unit: &EmitterUnit<'_>) -> EmitterRuntimeResult<EmitterHost> {
+        unit.context
+            .emitter_host_with_client_places(&self.client.name, self.max_requests)
+            .await
+    }
+
     fn connector_plan(
         &self,
         _unit: &EmitterUnit<'_>,
@@ -49,6 +55,7 @@ impl ClickHouseTableEmitterPlan {
         ClickHouseTableEmitterConfig {
             config: self.client.config.entries.clone(),
             table: self.table.clone(),
+            target_columns: self.mapping.columns.clone(),
             batch: self.batch,
         }
     }

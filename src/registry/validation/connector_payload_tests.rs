@@ -66,6 +66,7 @@ fn ingest_payload_rows_are_available_only_to_client_producers_in_every_clause() 
             let result = refuse_undeclared_payload_reads(
                 &domain,
                 &identifier,
+                &ModelIndex::new(),
                 &ingestor.input,
                 site,
                 &parsed.inner,
@@ -165,4 +166,86 @@ fn ingest_payload_scope_does_not_leak_into_processor_filters() {
         result.is_err(),
         "a processor has no transport payload declaration"
     );
+}
+
+/// The input of an HTTP REQUEST ingestor that decodes with `codec`.
+fn polling_ingestor(codec: &str) -> IngestorInput {
+    let bytes = vec![3; 2048];
+    let kind = IngestorEntityKind::Http(nervix_models::HttpIngestorEntity::Request);
+    let mut ingestor = Arbitrary::new(&bytes, Domain::Plexus).create_ingestor_from(kind);
+    let IngestorInput::Transport(transport) = &mut ingestor.input else {
+        panic!("an HTTP REQUEST ingestor decodes its transport's payloads");
+    };
+    transport.codec = named(codec);
+    ingestor.input
+}
+
+/// A JAQ JSON codec, which reads each payload value by value when `transforms` gives it an
+/// `ON INGESTION` program.
+fn jaq_json_codec(name: &str, transforms: bool) -> Model {
+    Model::Codec(nervix_models::CreateCodec {
+        labels: Default::default(),
+        name: named(name),
+        wire_format: nervix_models::CodecWireFormat::JaqNative {
+            format: nervix_models::CodecJaqFormat::Json,
+            transformations: nervix_models::CodecJaqTransformations {
+                on_ingestion: transforms.then(|| ".".to_string()),
+                on_emitting: (!transforms).then(|| ".".to_string()),
+                on_emitting_batch: None,
+            },
+        },
+        schema: named("input_schema"),
+        encoding_rules: Vec::new(),
+    })
+}
+
+#[test]
+fn payload_bytes_is_withheld_from_a_poll_whose_codec_reads_value_by_value() {
+    let domain = named("payload_domain");
+    let identifier = named("feed_reader");
+    let parsed = lower_route_construction(
+        &RouteConstruction {
+            where_clause: Some(predicate("bytes")),
+            ..RouteConstruction::default()
+        },
+        SemanticScopePolicy::read_only("input"),
+    )
+    .assured("a typed payload comparison lowers without a schema");
+    let mut models = ModelIndex::new();
+    models.insert(jaq_json_codec("streaming_codec", true));
+    models.insert(jaq_json_codec("whole_codec", false));
+
+    let refused = refuse_undeclared_payload_reads(
+        &domain,
+        &identifier,
+        &models,
+        &polling_ingestor("streaming_codec"),
+        IngestorPayloadReadSite::Route(named("sized_events")),
+        &parsed.inner,
+    )
+    .expect_err("an answer read value by value has no size while its messages flow");
+    assert!(
+        matches!(
+            refused.current_context(),
+            RegistryError::WithheldIngestorPayload { field, codec, .. }
+                if field.as_str() == "bytes" && codec.as_str() == "streaming_codec"
+        ),
+        "{refused:?}"
+    );
+    let text = refused.to_string();
+    assert!(
+        text.contains("reads payload.bytes in its route to 'sized_events'")
+            && text.contains("codec 'streaming_codec' reads each payload value by value"),
+        "{text}"
+    );
+
+    refuse_undeclared_payload_reads(
+        &domain,
+        &identifier,
+        &models,
+        &polling_ingestor("whole_codec"),
+        IngestorPayloadReadSite::FilterWhere,
+        &parsed.inner,
+    )
+    .assured("a codec that reads the answer whole knows its size");
 }

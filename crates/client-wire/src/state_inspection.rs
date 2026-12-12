@@ -12,15 +12,18 @@
 
 use nervix_models::{ClusterNodeName, Unit};
 pub use nervix_models::{
-    StateInspectionCounts, StateInspectionEntity, StateInspectionOrigin, StateInspectionRejection,
-    StateInspectionStage, WasmStateBinding, WasmUnitStateInspection,
+    ResidentStateMemory, StateInspectionCounts, StateInspectionEntity, StateInspectionOrigin,
+    StateInspectionRejection, StateInspectionStage, WasmStateBinding, WasmUnitStateInspection,
 };
 
 use crate::{RowSchema, StateRowFrame};
 mod codec;
+mod describe;
 mod presentation;
+pub use presentation::BoundedRendering;
 mod stream;
 mod wasm;
+pub use describe::{DescribeRecord, DescribeUnitResult, ParametrizerUnitReport};
 pub use stream::{BufferedWasmStateRead, WasmStateReadSequence, WasmStateRecord};
 pub use wasm::{
     MAX_ENCODED_WASM_BRANCH_ENTRY_BYTES, encoded_wasm_branch_entry_bytes, wasm_unit_summary_lines,

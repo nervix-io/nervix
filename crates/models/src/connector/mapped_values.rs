@@ -57,9 +57,9 @@ pub enum MappedValueType {
     Attribute,
     #[strum(serialize = "a literal string, boolean, I64, F64, null or ARRAY")]
     Literal,
-    /// Every Plexus scalar but `DURATION`, which each native store binding declares rejected
-    /// (see [`MappedValueType::declares_rejected`]), and every `ARRAY` or `VEC` of those.
-    #[strum(serialize = "a Plexus scalar other than DURATION, ARRAY or VEC")]
+    /// Every Plexus scalar and every `ARRAY` or `VEC` of those; the store's
+    /// [`crate::StoreEncodings`] then decides which of them it holds.
+    #[strum(serialize = "a Plexus scalar, ARRAY or VEC")]
     Column,
 }
 
@@ -126,7 +126,12 @@ impl MappedValueType {
                 {
                     return true;
                 }
-                if self == Self::Column && *actual == DataType::Binary {
+                if self == Self::Column
+                    && matches!(
+                        actual,
+                        DataType::Binary | DataType::Duration(TimeUnit::Nanosecond)
+                    )
+                {
                     return true;
                 }
                 if let Some(element) = Self::sequence_element(actual) {
@@ -136,20 +141,6 @@ impl MappedValueType {
                 }
             }
         }
-    }
-
-    /// Whether this declaration rejects `actual` outright rather than merely holding another type:
-    /// a destination column holds no `DURATION` losslessly, at the top level or as the element of
-    /// a list, so every native store binding declares it rejected.
-    pub fn declares_rejected(self, actual: &DataType) -> bool {
-        if self != Self::Column {
-            return false;
-        }
-        let mut innermost = actual;
-        while let Some(element) = Self::sequence_element(innermost) {
-            innermost = element;
-        }
-        *innermost == DataType::Duration(TimeUnit::Nanosecond)
     }
 
     fn sequence_element(actual: &DataType) -> Option<&DataType> {
@@ -172,9 +163,10 @@ pub struct MappedValueField {
 /// The direct value contract of an entity; a codec or native emitter declares none.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MappedValueTypes {
-    /// Destination columns take every current Plexus scalar but `DURATION`, which they declare
-    /// rejected, and recursively typed ARRAY or VEC of those.
-    Columns,
+    /// Destination columns take every current Plexus scalar and recursively typed ARRAY or VEC of
+    /// those, each held as the store's declaration states or refused when the statement is
+    /// created.
+    Columns(&'static crate::StoreEncodings),
     /// Named protocol fields have exact types; metadata uses the declared attribute family.
     Fields {
         values: &'static [MappedValueField],
@@ -187,7 +179,7 @@ impl MappedValueTypes {
     /// The type of a key in its group, or absence when that key or group is unavailable.
     pub fn value_type(self, section: MappedValueSection, key: &str) -> Option<MappedValueType> {
         match self {
-            Self::Columns => match section {
+            Self::Columns(_) => match section {
                 MappedValueSection::Values => Some(MappedValueType::Column),
                 MappedValueSection::Attributes | MappedValueSection::Resource => None,
             },
@@ -263,6 +255,16 @@ mod tests {
             (MappedValueType::Attribute, list(DataType::Boolean), true),
             (MappedValueType::Attribute, DataType::Binary, false),
             (MappedValueType::Column, DataType::Null, false),
+            (
+                MappedValueType::Column,
+                list(DataType::Duration(TimeUnit::Nanosecond)),
+                true,
+            ),
+            (
+                MappedValueType::Attribute,
+                DataType::Duration(TimeUnit::Nanosecond),
+                false,
+            ),
         ] {
             assert_eq!(rule.admits(&actual), admitted, "{rule}: {actual}");
         }

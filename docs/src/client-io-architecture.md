@@ -126,7 +126,7 @@ mapping, metadata fields, header contract, buffering and intake-ending behavior.
 
 ## Configure A Native Graph
 
-This complete graph accepts application events, constructs a branch per tenant and exports the
+This complete graph accepts application events, parametrizes them by tenant and exports the
 declared output. It requires a running Nervix cluster and authenticated session credentials;
 there is no external broker, queue, codec, resource upload or connector client to provision.
 The `private_note` value is deliberately exported through explicit leakage.
@@ -149,7 +149,7 @@ CREATE SCHEMA application_output (
   private_note STRING
 );
 CREATE SCHEMA tenant_key (tenant STRING);
-CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 10m;
+CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 10m MAX BRANCHES 100 EVICT LRU;
 CREATE RELAY application_events
   SCHEMA application_event PARAMETRIZED BY by_tenant CAPACITY 16;
 
@@ -162,8 +162,7 @@ CREATE CLIENT PRODUCER INGESTOR submit_events
   TO application_events
     INHERIT ALL
     PARAMETRIZED BY by_tenant SET tenant = input.tenant
-    FLUSH EACH 10ms MAX BATCH SIZE 1MiB
-  ON GENERAL ERROR LOG;
+    FLUSH EACH 10ms MAX BATCH SIZE 1MiB;
 
 CREATE CLIENT CONSUMER EMITTER receive_events
   FROM application_events
@@ -174,8 +173,7 @@ CREATE CLIENT CONSUMER EMITTER receive_events
   INHERIT event_id, tenant, value
   SET private_note = leak_sensitive(input.private_note)
   BATCH MAX MESSAGES 256 MAX SIZE 256KiB
-  FLUSH EACH 10ms MAX BATCH SIZE 1MiB
-  ON GENERAL ERROR LOG;
+  FLUSH EACH 10ms MAX BATCH SIZE 1MiB;
 COMMIT;
 ```
 
@@ -256,8 +254,7 @@ CREATE CLIENT CONSUMER EMITTER receive_bounded_events
   SET private_note = leak_sensitive(input.private_note)
   WHERE input.value <= relay_state.tenant_limits.maximum
   BATCH MAX MESSAGES 256 MAX SIZE 256KiB
-  FLUSH IMMEDIATE
-  ON GENERAL ERROR LOG;
+  FLUSH IMMEDIATE;
 COMMIT;
 ```
 
@@ -275,7 +272,8 @@ value, offset and validity bytes, excluding spare buffer capacity. `FLUSH EACH` 
 domain time. `FLUSH IMMEDIATE` is the physical 100 microsecond minimum batching window, with the
 normal forced-flush exceptions; it is not a guarantee of one-row output. Optional input collection
 has its own per-source/per-branch logical cadence. Each ingestor route also requires `FLUSH` and
-handles the errors of its rows with its own arms; general errors remain node-wide.
+handles the errors of its rows with its own arms, while the ingestor's own arms, written before its
+first `TO`, handle the failures before any route.
 
 A malformed native input is refused as a whole before any row enters the graph. After admission,
 row errors follow their route policy and do not make the batch an atomic transaction. On an

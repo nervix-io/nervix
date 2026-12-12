@@ -19,11 +19,12 @@ use super::*;
 use crate::registry::{
     storage::Registry,
     test_fixtures::{
-        branch_for_relay, branch_schema, client_model, codec, deduplicator, example_graph_models,
+        branch_schema, client_model, codec, deduplicator, example_graph_models,
         explicitly_unparametrized_relay, ingestor_with_params, junction, named,
-        parametrizer_name_for_relay, processor, relay, relay_parametrized_by_relay_branch,
-        relay_parametrized_like, schema, temp_db_path, unparametrized_transforming_outputs,
-        window_processor, with_inherit_all, with_output_branch,
+        parametrizer_for_relay, parametrizer_name_for_relay, processor, relay,
+        relay_parametrized_by_relay_parametrizer, relay_parametrized_like, schema, temp_db_path,
+        unparametrized_transforming_outputs, window_processor, with_inherit_all,
+        with_output_parametrization,
     },
 };
 
@@ -45,7 +46,7 @@ fn apply_batch_accepts_inferencer_generated_output() {
         CREATE RELAY features SCHEMA features PARAMETRIZED BY by_tenant_branch;
         CREATE RELAY scored SCHEMA scored PARAMETRIZED BY by_tenant_branch;
         CREATE PARAMETRIZER by_tenant_branch
-          SCHEMA tenant_branch TTL 5m;
+          SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
 
         CREATE INFERENCER score_model
           FROM features
@@ -156,7 +157,7 @@ fn apply_batch_accepts_window_processor_generated_output_schema() {
         CREATE RELAY metrics SCHEMA metric PARAMETRIZED BY by_tenant_branch;
         CREATE RELAY metric_summaries SCHEMA metric_summary PARAMETRIZED BY by_tenant_branch;
         CREATE PARAMETRIZER by_tenant_branch
-          SCHEMA tenant_branch TTL 5m;
+          SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
 
         CREATE WINDOW PROCESSOR latency_window
           FROM metrics
@@ -197,7 +198,7 @@ fn apply_batch_rejects_window_processor_unassigned_output_field() {
         CREATE RELAY metrics SCHEMA metric PARAMETRIZED BY by_tenant_branch;
         CREATE RELAY metric_summaries SCHEMA metric_summary PARAMETRIZED BY by_tenant_branch;
         CREATE PARAMETRIZER by_tenant_branch
-          SCHEMA tenant_branch TTL 5m;
+          SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
 
         CREATE WINDOW PROCESSOR latency_window
           FROM metrics
@@ -245,7 +246,7 @@ fn apply_batch_accepts_window_output_route_filter_on_generated_output() {
         CREATE RELAY high_summaries SCHEMA metric_summary PARAMETRIZED BY by_tenant_branch;
         CREATE RELAY low_summaries SCHEMA metric_summary PARAMETRIZED BY by_tenant_branch;
         CREATE PARAMETRIZER by_tenant_branch
-          SCHEMA tenant_branch TTL 5m;
+          SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
 
         CREATE WINDOW PROCESSOR first_window
           FROM metrics
@@ -349,8 +350,7 @@ fn apply_batch_accepts_wasm_output_routes_on_generated_output() {
           TO projected_metrics
             SET value = value,
                 source = source,
-                bucket = lower(bucket)
-          ON GLOBAL ERROR LOG;
+                bucket = lower(bucket);
         "#,
     );
     let path = temp_db_path();
@@ -494,8 +494,7 @@ fn apply_batch_rejects_duplicate_wasm_output_route() {
           MAX FUEL 1000000000 MAX MEMORY 64MiB MAX TABLE ELEMENTS 4096
           UNPARAMETRIZED
           TO projected_metrics SET value = value
-          TO projected_metrics SET value = value WHERE value >= 0
-          ON GLOBAL ERROR LOG;
+          TO projected_metrics SET value = value WHERE value >= 0;
         "#,
     );
     let path = temp_db_path();
@@ -544,6 +543,7 @@ fn apply_batch_accepts_unconditional_processor_output_route() {
                     mode: AckMode::Attached,
                     filter_where: None,
                     materialized_state: Vec::new(),
+                    error_arms: nervix_models::ErrorArms::NONE,
                 }),
             ],
         )
@@ -587,6 +587,7 @@ fn apply_batch_rejects_zero_input_collection_boundaries() {
             mode: AckMode::Attached,
             filter_where: None,
             materialized_state: Vec::new(),
+            error_arms: nervix_models::ErrorArms::NONE,
         });
 
         let error = registry
@@ -638,10 +639,10 @@ fn apply_batch_rejects_incompatible_deduplicator_stream_schemas() {
                         },
                     ],
                 }),
-                relay_parametrized_by_relay_branch("notifications", "event_schema"),
+                relay_parametrized_by_relay_parametrizer("notifications", "event_schema"),
                 relay_parametrized_like("wide", "wide_schema", "notifications"),
                 branch_schema("value_branch", &["value"]),
-                branch_for_relay("notifications", "value_branch"),
+                parametrizer_for_relay("notifications", "value_branch"),
                 processor("project", "notifications", "wide"),
             ],
         )
@@ -705,6 +706,7 @@ fn apply_batch_rejects_multiple_deduplicator_inputs_with_different_schemas() {
                     mode: AckMode::Attached,
                     filter_where: None,
                     materialized_state: Vec::new(),
+                    error_arms: nervix_models::ErrorArms::NONE,
                 }),
             ],
         )
@@ -752,7 +754,7 @@ fn apply_batch_rejects_incompatible_junction_stream_schemas() {
                 relay("notifications_b", "wide_schema"),
                 relay("merged", "event_schema"),
                 branch_schema("value_branch", &["value"]),
-                branch_for_relay("notifications_a", "value_branch"),
+                parametrizer_for_relay("notifications_a", "value_branch"),
                 junction(
                     "join_streams",
                     &["notifications_a", "notifications_b"],
@@ -781,10 +783,10 @@ fn apply_batch_rejects_deduplicator_field_missing_from_schema() {
             &domain,
             vec![
                 schema("event_schema"),
-                relay_parametrized_by_relay_branch("notifications", "event_schema"),
+                relay_parametrized_by_relay_parametrizer("notifications", "event_schema"),
                 relay("deduped", "event_schema"),
                 branch_schema("value_branch", &["value"]),
-                branch_for_relay("notifications", "value_branch"),
+                parametrizer_for_relay("notifications", "value_branch"),
                 deduplicator(
                     "dedup",
                     "notifications",
@@ -922,7 +924,7 @@ fn apply_batch_rejects_correlate_where_non_input_namespace() {
         CREATE RELAY right_events SCHEMA event PARAMETRIZED BY by_tenant_branch;
         CREATE RELAY correlated_events SCHEMA correlated_event PARAMETRIZED BY by_tenant_branch;
         CREATE PARAMETRIZER by_tenant_branch
-          SCHEMA tenant_branch TTL 5m;
+          SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
 
         CREATE CORRELATOR correlate_events
           LEFT FROM left_events
@@ -1080,10 +1082,10 @@ fn apply_batch_rejects_window_message_target() {
             &domain,
             vec![
                 schema("event_schema"),
-                relay_parametrized_by_relay_branch("notifications", "event_schema"),
+                relay_parametrized_by_relay_parametrizer("notifications", "event_schema"),
                 relay_parametrized_like("summaries", "event_schema", "notifications"),
                 branch_schema("value_branch", &["value"]),
-                branch_for_relay("notifications", "value_branch"),
+                parametrizer_for_relay("notifications", "value_branch"),
                 window_processor(
                     "window",
                     "notifications",
@@ -1117,10 +1119,10 @@ fn apply_batch_rejects_window_aggregate_argument_outside_input() {
             &domain,
             vec![
                 schema("event_schema"),
-                relay_parametrized_by_relay_branch("notifications", "event_schema"),
+                relay_parametrized_by_relay_parametrizer("notifications", "event_schema"),
                 relay_parametrized_like("summaries", "event_schema", "notifications"),
                 branch_schema("value_branch", &["value"]),
-                branch_for_relay("notifications", "value_branch"),
+                parametrizer_for_relay("notifications", "value_branch"),
                 window_processor(
                     "window",
                     "notifications",
@@ -1190,12 +1192,12 @@ fn apply_batch_rejects_output_predicate_missing_from_schema() {
                 }),
                 codec("event_codec", "event_schema"),
                 client_model("broker_in"),
-                relay_parametrized_by_relay_branch("notifications", "event_schema"),
-                relay_parametrized_by_relay_branch("errors", "event_schema"),
+                relay_parametrized_by_relay_parametrizer("notifications", "event_schema"),
+                relay_parametrized_by_relay_parametrizer("errors", "event_schema"),
                 relay_parametrized_like("info", "event_schema", "errors"),
                 branch_schema("tenant_branch", &["tenant"]),
-                branch_for_relay("notifications", "tenant_branch"),
-                branch_for_relay("errors", "tenant_branch"),
+                parametrizer_for_relay("notifications", "tenant_branch"),
+                parametrizer_for_relay("errors", "tenant_branch"),
                 ingestor_with_params(
                     "ing",
                     "notifications",
@@ -1207,7 +1209,7 @@ fn apply_batch_rejects_output_predicate_missing_from_schema() {
                     labels: Default::default(),
                     name: named("route_logs"),
                     from: ProcessorInputs::single(named("notifications")),
-                    output_routes: with_output_branch(
+                    output_routes: with_output_parametrization(
                         with_inherit_all(ProcessorOutputs::new(vec![
                             ProcessorOutput {
                                 relay: named("errors"),
@@ -1233,6 +1235,7 @@ fn apply_batch_rejects_output_predicate_missing_from_schema() {
                     mode: AckMode::Attached,
                     filter_where: None,
                     materialized_state: Vec::new(),
+                    error_arms: nervix_models::ErrorArms::NONE,
                 }),
             ],
         )

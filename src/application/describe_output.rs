@@ -26,15 +26,15 @@ use nervix_interconnect::{
     IngestorDescribeEnvelope, LookupDescribeEnvelope, TransportPositionEnvelope,
 };
 use nervix_models::{
-    CanonicalPlexusError, ClusterNodeName, CreateCorrelator, CreateDeduplicator, CreateEmitter,
-    CreateEndpoint, CreateIngestor, CreateJunction, CreateReingestor, CreateReorderer,
-    CreateWindowProcessor, EmitterBody, EmitterPayloadPresentation, ErrorArms, FieldPath,
-    HeaderModel, IcebergTableEmitter, IngestTimestampSource, IngestorEntity, IngestorInput,
-    KafkaIngestor, KafkaOffsetMode, KafkaTopicIngestor, Model, ModelKind, ModelName,
-    NodeParametrization, NodeRef, NodeSchedule, NodeUnitRef, PlacementName, PlacementPolicy,
-    ProcessorInputs, ProcessorOutputs, RequestedResourceVersion, ResourceDescription,
-    ResourceEntryContent, ResourceManifestEntry, ResourceUsage, ResourceVersionEntries, Unit,
-    UnitKind, WasmUnitStateInspection, expression_to_plexus,
+    CanonicalPlexusError, ClusterNodeName, ConnectorKind, CreateCorrelator, CreateDeduplicator,
+    CreateEmitter, CreateEndpoint, CreateIngestor, CreateJunction, CreateReingestor,
+    CreateReorderer, CreateWindowProcessor, EmitterBody, EmitterPayloadPresentation, ErrorArms,
+    FieldPath, HeaderModel, HttpBodyReading, IcebergTableEmitter, IngestTimestampSource,
+    IngestorEntity, IngestorInput, KafkaIngestor, KafkaOffsetMode, KafkaTopicIngestor, Model,
+    ModelKind, ModelName, NodeParametrization, NodeRef, NodeSchedule, NodeUnitRef, PlacementName,
+    PlacementPolicy, ProcessorInputs, ProcessorOutputs, RequestedResourceVersion,
+    ResourceDescription, ResourceEntryContent, ResourceManifestEntry, ResourceUsage,
+    ResourceVersionEntries, Unit, UnitKind, WasmUnitStateInspection, expression_to_plexus,
 };
 use nervix_vm::window::{WindowAggregateDemand, WindowAggregateProgram, WindowArguments};
 use sorted_vec::SortedSet;
@@ -343,12 +343,16 @@ pub(in crate::application) fn format_endpoint_describe_output(
     lines.join("\n")
 }
 
+/// The `DESCRIBE INGESTOR` text of one unit of `ingestor`. `body` is how an ingestor that polls
+/// an HTTP request reads each answer through its codec, which says what its `MAX BODY SIZE`
+/// bounds; every other ingestor has none.
 pub(in crate::application) fn format_ingestor_describe_output(
     name: impl Into<ModelName>,
     ingestor: &CreateIngestor,
     ingestor_node: &NodeSchedule,
     unit: Unit,
     summary: &RuntimeIngestorDescribe,
+    body: Option<HttpBodyReading>,
 ) -> error_stack::Result<String, CanonicalPlexusError> {
     let name = name.into();
     let mut lines = vec![
@@ -395,10 +399,6 @@ pub(in crate::application) fn format_ingestor_describe_output(
         }
     ));
     lines.push(format!(
-        "errors: {}",
-        ingestor.general_error_policy.to_canonical_plexus()
-    ));
-    lines.push(format!(
         "streams: {}",
         ingestor
             .output_routes
@@ -414,6 +414,9 @@ pub(in crate::application) fn format_ingestor_describe_output(
         IngestorInput::Client(client) => {
             lines.push(format!("schema: {}", client.schema.as_str()));
         }
+    }
+    if let Some(body) = body {
+        lines.push(format!("body: {body}"));
     }
     lines.extend([
         format!(
@@ -493,6 +496,7 @@ pub(in crate::application) fn format_ingestor_describe_output(
     if let IngestorInput::Client(_) = &ingestor.input {
         lines.extend(format_client_producer_lines(summary));
     }
+    lines.extend(format_error_arm_lines("", &ingestor.error_arms)?);
     lines.extend(format_processor_output_lines(&ingestor.output_routes)?);
     let memory_backpressure_state = if summary.memory_backpressure_paused {
         "active"
@@ -533,9 +537,10 @@ pub(in crate::application) fn format_ingestor_describe_output(
         ..
     }))) = ingestor.input.transport_entity()
     {
+        let connector = ConnectorKind::Kafka;
         if let Some(kafka) = summary.kafka_domain_offsets.as_ref() {
             lines.push(format!(
-                "kafka observed partitions: {}",
+                "{connector} observed partitions: {}",
                 kafka
                     .observed_partitions
                     .iter()
@@ -543,7 +548,10 @@ pub(in crate::application) fn format_ingestor_describe_output(
                     .collect::<Vec<_>>()
                     .join(",")
             ));
-            lines.push(format!("kafka rebalance epoch: {}", kafka.rebalance_epoch));
+            lines.push(format!(
+                "{connector} rebalance epoch: {}",
+                kafka.rebalance_epoch
+            ));
             for (instance_idx, partitions) in kafka.instance_assignments.iter().enumerate() {
                 let rendered = if partitions.is_empty() {
                     "-".to_string()
@@ -555,14 +563,14 @@ pub(in crate::application) fn format_ingestor_describe_output(
                         .join(",")
                 };
                 lines.push(format!(
-                    "kafka instance {instance_idx} partitions: {rendered}"
+                    "{connector} instance {instance_idx} partitions: {rendered}"
                 ));
             }
         } else if let KafkaOffsetMode::Domain = offset_mode {
-            lines.push("kafka observed partitions: -".to_string());
-            lines.push("kafka rebalance epoch: 0".to_string());
+            lines.push(format!("{connector} observed partitions: -"));
+            lines.push(format!("{connector} rebalance epoch: 0"));
             for instance_idx in 0..ingestor_node.placement.units.len() {
-                lines.push(format!("kafka instance {instance_idx} partitions: -"));
+                lines.push(format!("{connector} instance {instance_idx} partitions: -"));
             }
         }
     }
@@ -703,8 +711,8 @@ pub(in crate::application) fn format_relay_describe_output(
     lines.extend([
         format!("schema: {}", relay.schema.as_str()),
         format!("parametrized by: {}", {
-            if let Some(branch) = relay.parametrization.parametrizer() {
-                branch.as_str()
+            if let Some(parametrizer) = relay.parametrization.parametrizer() {
+                parametrizer.as_str()
             } else if relay.parametrization.is_unparametrized() {
                 "UNPARAMETRIZED"
             } else {
@@ -951,6 +959,7 @@ pub(in crate::application) fn format_deduplicator_describe_output(
         ),
         format!("  max time: {}", deduplicator.max_time),
     ]);
+    lines.extend(format_error_arm_lines("", &deduplicator.error_arms)?);
     lines.extend(format_processor_output_lines(&deduplicator.output_routes)?);
     append_entity_label_lines(&mut lines, &deduplicator.labels);
     Ok(lines.join("\n"))
@@ -984,6 +993,7 @@ pub(in crate::application) fn format_junction_describe_output(
         ),
         "branch-local: true".to_string(),
     ]);
+    lines.extend(format_error_arm_lines("", &junction.error_arms)?);
     lines.extend(format_processor_output_lines(&junction.output_routes)?);
     append_entity_label_lines(&mut lines, &junction.labels);
     Ok(lines.join("\n"))
@@ -1012,6 +1022,7 @@ pub(in crate::application) fn format_reingestor_describe_output(
             }
         ),
     ]);
+    lines.extend(format_error_arm_lines("", &reingestor.error_arms)?);
     lines.extend(format_processor_output_lines(&reingestor.output_routes)?);
     append_entity_label_lines(&mut lines, &reingestor.labels);
     Ok(lines.join("\n"))
@@ -1065,6 +1076,7 @@ pub(in crate::application) fn format_correlator_describe_output(
         "persistent state: false".to_string(),
         "replicated state: false".to_string(),
     ]);
+    lines.extend(format_error_arm_lines("", &correlator.error_arms)?);
     lines.extend(format_processor_output_lines(&correlator.output_routes)?);
     append_entity_label_lines(&mut lines, &correlator.labels);
     Ok(lines.join("\n"))
@@ -1109,6 +1121,7 @@ pub(in crate::application) fn format_reorderer_describe_output(
         "persistent state: false".to_string(),
         "replicated state: false".to_string(),
     ]);
+    lines.extend(format_error_arm_lines("", &reorderer.error_arms)?);
     lines.extend(format_processor_output_lines(&reorderer.output_routes)?);
     append_entity_label_lines(&mut lines, &reorderer.labels);
     Ok(lines.join("\n"))
@@ -1207,10 +1220,6 @@ pub(in crate::application) fn format_emitter_describe_output(
         emitter.flush_policy.to_canonical_plexus()
     ));
     lines.extend(format_error_arm_lines("", &emitter.error_arms)?);
-    lines.push(format!(
-        "errors: {}",
-        emitter.general_error_policy.to_canonical_plexus()
-    ));
     lines.extend([
         format!(
             "from: {}",
@@ -1332,6 +1341,7 @@ pub(in crate::application) fn format_window_processor_describe_output(
         "branch-local: true".to_string(),
         format!("aggregate structures: {}", aggregate.demands().len()),
     ]);
+    lines.extend(format_error_arm_lines("", &processor.error_arms)?);
     lines.extend(format_processor_output_lines(&processor.output_routes)?);
     let references = aggregate.demand_reference_counts();
     for demand in aggregate.demands() {
@@ -1383,6 +1393,7 @@ pub(in crate::application) fn format_wasm_processor_describe_output(
         "persistent state: true".to_string(),
         "replicated state: true".to_string(),
     ]);
+    lines.extend(format_error_arm_lines("", &processor.error_arms)?);
     lines.extend(format_processor_output_lines(&processor.output_routes)?);
     // The summary of each unit's lifetimes and counts; `SHOW WASM PROCESSOR ... STATE` pages the
     // branch entries behind them.
@@ -2000,6 +2011,7 @@ mod tests {
                 &scheduled,
                 Unit::SINGLE,
                 &summary,
+                None,
             )
             .assured("the current ingestor configuration renders");
 

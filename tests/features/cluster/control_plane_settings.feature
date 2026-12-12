@@ -40,13 +40,12 @@ Feature: Control-plane and session settings
           MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
           ON QUIESCE SUSPEND
         TIMESTAMP NOW
-        TO orders INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        TO orders INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE CLIENT CONSUMER EMITTER app_output FROM orders
         TO SCHEMA outgoing
           MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
         INHERIT id SET cents = input.amount * 100
-        BATCH MAX MESSAGES 16 MAX SIZE 1MiB FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        BATCH MAX MESSAGES 16 MAX SIZE 1MiB FLUSH IMMEDIATE;
       START;
       RELOCATE INGESTOR orders_in ONTO NODE node-1 IGNORE PREFERENCES;
       RELOCATE EMITTER app_output ONTO NODE node-1 IGNORE PREFERENCES;
@@ -96,6 +95,23 @@ Feature: Control-plane and session settings
       """
     And node "node-1" control-plane cadence metric for "membership" eventually equals 0.1
     And node "node-1" control-plane cadence metric for "scheduling" eventually equals 0.2
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
+  Scenario Outline: A configured domain clock authority retry is its own cadence, visible through inspection on a cluster of <cluster_size>
+    Given node-1 starts with control-plane-domain-clock-authority-retry-interval = 350ms
+    And a <cluster_size> node nervix cluster is started
+    When these Plexus commands are executed through the client on node "node-1"
+      """
+      DESCRIBE CLUSTER;
+      """
+    Then the last command output contains
+      """
+      control-plane-domain-clock-progress-retry-interval=200ms control-plane-domain-clock-authority-retry-interval=350ms
+      """
 
     Examples:
       | cluster_size |

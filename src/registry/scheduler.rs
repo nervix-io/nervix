@@ -644,9 +644,9 @@ impl ActiveGraph {
     /// [`Self::schedule_for_domain_with_mode`] so a scenario can pick the mode, which leaves this
     /// entry point compiled for production builds and for this crate's own tests.
     ///
-    /// `existing` is the schedule in force, which decides every branch's partition epoch: a branch
-    /// whose count changed begins its next epoch, and its nodes keep the units its previous count
-    /// placed keys in scheduled while they may still hold them.
+    /// `existing` is the schedule in force, which decides every parametrizer's partition epoch: a
+    /// parametrizer whose count changed begins its next epoch, and its nodes keep the units its
+    /// previous count placed keys in scheduled while they may still hold them.
     #[cfg(any(not(feature = "testing"), test))]
     pub(crate) fn schedule_for_domain(
         &self,
@@ -742,24 +742,26 @@ impl ActiveGraph {
         };
         let decision = super::partition_topology::decide(self, &specs, previous, &topology.sources);
         let topology = &decision.topology;
-        let changed_sources =
-            super::partition_topology::changed_source_branches(domain, &specs, topology, models)?;
+        let changed_sources = super::partition_topology::changed_source_parametrizers(
+            domain, &specs, topology, models,
+        )?;
         let graph = self.resolve_partition_topology(domain, topology, existing, restored)?;
         let epochs = match restored {
-            Some(snapshot) => {
-                PartitionEpochs::restored(snapshot, &graph.branch_partitions(topology, models))
-                    .ok_or_else(|| {
-                        Report::new(RegistryError::PartitionTopology {
-                            domain: domain.clone(),
-                        })
-                    })?
-            }
+            Some(snapshot) => PartitionEpochs::restored(
+                snapshot,
+                &graph.parametrizer_partitions(topology, models),
+            )
+            .ok_or_else(|| {
+                Report::new(RegistryError::PartitionTopology {
+                    domain: domain.clone(),
+                })
+            })?,
             None => PartitionEpochs::decide(
                 existing,
-                &graph.branch_partitions(topology, models),
+                &graph.parametrizer_partitions(topology, models),
                 topology,
                 &changed_sources,
-                &graph.branches_with_keyed_state(),
+                &graph.parametrizers_with_keyed_state(),
             ),
         };
         let candidates = candidate_records(inputs.cluster_nodes, inputs.records);
@@ -1160,6 +1162,11 @@ pub(crate) fn uniform_capabilities() -> NodeCapabilities {
         membership: nervix_arbitrary::Arbitrary::new(&[], nervix_arbitrary::Domain::Vocabulary)
             .node_membership_capabilities(),
         listeners: crate::application::ListenerSettings::default().bounds(),
+        cpu_permits: nervix_models::CpuPermitCapabilities {
+            data_path: std::num::NonZeroU64::MIN,
+            password: std::num::NonZeroU64::MIN,
+            control: std::num::NonZeroU64::MIN,
+        },
         cpu_count: Some(std::num::NonZeroU64::MIN),
         memory_bytes: Some(std::num::NonZeroU64::MIN),
         database_volume_bytes: 1 << 40,
@@ -1227,10 +1234,10 @@ mod tests {
     }
 
     use nervix_models::{
-        AckMode, CodecName, CreateIngestor, CreateJunction, EndpointName, GeneralErrorPolicy,
-        HttpEndpointIngestor, HttpIngestor, IngestorEntity, IngestorName, ModelName,
-        NodeParametrization, ProcessorInputs, SyslogIngestor, SyslogListenerIngestor,
-        WebsocketsEndpointIngestor, WebsocketsIngestor,
+        AckMode, CodecName, CreateIngestor, CreateJunction, EndpointName, HttpEndpointIngestor,
+        HttpIngestor, IngestorEntity, IngestorName, ModelName, NodeParametrization,
+        ProcessorInputs, SyslogIngestor, SyslogListenerIngestor, WebsocketsEndpointIngestor,
+        WebsocketsIngestor,
     };
     use nonzero_ext::nonzero;
 
@@ -1238,9 +1245,9 @@ mod tests {
     use crate::registry::{
         storage::Registry,
         test_fixtures::{
-            branch_for_relay, branch_schema, client_model, codec, emitter, endpoint,
-            full_graph_batch, ingestor, ingestor_with_params, named, node_placement, placement,
-            processor, reingestor, relay, relay_parametrized_by_relay_branch,
+            branch_schema, client_model, codec, emitter, endpoint, full_graph_batch, ingestor,
+            ingestor_with_params, named, node_placement, parametrizer_for_relay, placement,
+            processor, reingestor, relay, relay_parametrized_by_relay_parametrizer,
             relay_parametrized_like, schema, syslog_client, temp_db_path,
             unparametrized_transforming_outputs, vhost, wire_schema,
         },
@@ -1399,6 +1406,7 @@ mod tests {
                         mode: AckMode::Attached,
                         filter_where: None,
                         materialized_state: Vec::new(),
+                        error_arms: nervix_models::ErrorArms::NONE,
                     }),
                     placement(
                         "follow_b",
@@ -1450,14 +1458,15 @@ mod tests {
         let _ = fs::remove_dir_all(path);
     }
 
-    /// A branch of `partitions` partitions keyed by one string field, and a relay it branches.
+    /// A parametrizer of `partitions` partitions keyed by one string field, and a relay it
+    /// parametrizes.
     fn partitioned_relay_models(
         relay_name: &str,
         partitions: u16,
         materialized: bool,
     ) -> Vec<Model> {
         let Model::Parametrizer(mut by_tenant) =
-            crate::registry::test_fixtures::branch("by_tenant", "tenant_key")
+            crate::registry::test_fixtures::parametrizer("by_tenant", "tenant_key")
         else {
             unreachable!("the branch fixture builds a branch model")
         };
@@ -1517,7 +1526,7 @@ mod tests {
         junction.parametrized_by = nervix_models::NodeParametrization::parametrized_by(
             "by_tenant"
                 .try_into()
-                .assured("the fixture branch name is valid"),
+                .assured("the fixture parametrizer name is valid"),
         );
         junction
             .materialized_state
@@ -1530,7 +1539,7 @@ mod tests {
         models.push(Model::Junction(junction));
         registry
             .apply_batch(&domain, models)
-            .assured("the graph uses one exact schema and named branch");
+            .assured("the graph uses one exact schema and named parametrizer");
         let graph = registry
             .active_graph(&domain)
             .assured("the batch installed the graph");
@@ -2011,18 +2020,18 @@ mod tests {
                     client_model("broker_b"),
                     client_model("broker_c"),
                     client_model("broker_out"),
-                    relay_parametrized_by_relay_branch("root_a", "event_schema"),
-                    relay_parametrized_by_relay_branch("root_b", "event_schema"),
-                    relay_parametrized_by_relay_branch("root_c", "event_schema"),
+                    relay_parametrized_by_relay_parametrizer("root_a", "event_schema"),
+                    relay_parametrized_by_relay_parametrizer("root_b", "event_schema"),
+                    relay_parametrized_by_relay_parametrizer("root_c", "event_schema"),
                     relay_parametrized_like("branch_a", "event_schema", "root_a"),
                     relay_parametrized_like("branch_b", "event_schema", "root_b"),
                     relay_parametrized_like("branch_c", "event_schema", "root_c"),
-                    relay_parametrized_by_relay_branch("shared", "event_schema"),
+                    relay_parametrized_by_relay_parametrizer("shared", "event_schema"),
                     branch_schema("value_branch", &["value"]),
-                    branch_for_relay("root_a", "value_branch"),
-                    branch_for_relay("root_b", "value_branch"),
-                    branch_for_relay("root_c", "value_branch"),
-                    branch_for_relay("shared", "value_branch"),
+                    parametrizer_for_relay("root_a", "value_branch"),
+                    parametrizer_for_relay("root_b", "value_branch"),
+                    parametrizer_for_relay("root_c", "value_branch"),
+                    parametrizer_for_relay("shared", "value_branch"),
                     ingestor_with_params("ing_a", "root_a", "event_codec", "broker_a", &["value"]),
                     ingestor_with_params("ing_b", "root_b", "event_codec", "broker_b", &["value"]),
                     ingestor_with_params("ing_c", "root_c", "event_codec", "broker_c", &["value"]),
@@ -2128,7 +2137,7 @@ mod tests {
                             },
                         ),
                         timestamp_source: None,
-                        general_error_policy: GeneralErrorPolicy::Log,
+                        error_arms: nervix_models::ErrorArms::NONE,
 
                         filter_where: None,
                     }),
@@ -2249,7 +2258,7 @@ mod tests {
                             },
                         ),
                         timestamp_source: None,
-                        general_error_policy: GeneralErrorPolicy::Log,
+                        error_arms: nervix_models::ErrorArms::NONE,
 
                         filter_where: None,
                     }),

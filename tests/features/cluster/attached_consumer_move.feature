@@ -19,7 +19,7 @@ Feature: Attached acknowledgements across consumer moves
       CREATE WIRE JSON CODEC moved_sink_codec
         FROM WIRE SCHEMA moved_sink_wire TO SCHEMA moved_sink_event;
       CREATE SCHEMA moved_sink_key ( branch_name STRING );
-      CREATE PARAMETRIZER moved_sink_branch SCHEMA moved_sink_key TTL 5m;
+      CREATE PARAMETRIZER moved_sink_branch SCHEMA moved_sink_key TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY moved_sink_records SCHEMA moved_sink_event
         PARAMETRIZED BY moved_sink_branch CAPACITY 1;
       CREATE KAFKA CLIENT moved_sink_kafka CONFIG {
@@ -32,15 +32,14 @@ Feature: Attached acknowledgements across consumer moves
           ON QUIESCE SUSPEND DECODE USING moved_sink_codec
         TO moved_sink_records INHERIT ALL
           PARAMETRIZED BY moved_sink_branch SET branch_name = message.branch_name
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE KAFKA TOPIC EMITTER moved_emitter
         FROM moved_sink_records
         ATTACHED
         TO moved_sink_kafka TOPIC 'moved_sink_out_{{test_id}}'
           MODE ACK PARALLEL MAX 2 ACK TIMEOUT 5s
           RETRY POLICY BACKOFF 100ms MAX 1s ENCODE USING moved_sink_codec
-        INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        INHERIT ALL FLUSH IMMEDIATE;
       START;
       """
     And these Plexus commands are executed on the leader node
@@ -141,22 +140,21 @@ Feature: Attached acknowledgements across consumer moves
           MODE ACK SEQUENTIAL ACK TIMEOUT 5m RETRY POLICY BACKOFF 100ms MAX 1s
           ON QUIESCE SUSPEND DECODE USING owner_move_codec
         TO owner_move_records INHERIT ALL UNPARAMETRIZED
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE KAFKA TOPIC EMITTER owner_move_sibling
         FROM owner_move_records
         ATTACHED
         TO owner_move_kafka TOPIC 'owner_move_sibling_{{test_id}}'
           MODE ACK PARALLEL MAX 2 ACK TIMEOUT 5s
           RETRY POLICY BACKOFF 100ms MAX 1s ENCODE USING owner_move_codec
-        INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        INHERIT ALL FLUSH IMMEDIATE;
       CREATE KAFKA TOPIC EMITTER owner_move_target
         FROM owner_move_records
         ATTACHED
         TO owner_move_kafka TOPIC 'owner_move_target_{{test_id}}'
           MODE ACK PARALLEL MAX 2 ACK TIMEOUT 5s
           RETRY POLICY BACKOFF 100ms MAX 1s ENCODE USING owner_move_codec
-        INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        INHERIT ALL FLUSH IMMEDIATE;
       START;
       """
     And these Plexus commands are executed on the leader node

@@ -531,7 +531,7 @@ fn begin_branch_stops(
             ModelName::from(&template.owner.node.identifier),
             cause,
             stopping,
-            context.runtime_handle.planned_task_stop(),
+            context.runtime_handle.graceful_task_stop(),
         ),
     );
 }

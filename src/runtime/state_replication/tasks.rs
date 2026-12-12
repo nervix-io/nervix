@@ -77,12 +77,12 @@ impl SnapshotCadence {
 /// placement keeps on this node.
 ///
 /// Each task outlives the tasks that change its state. A branch's snapshot task still writes what
-/// the branch published last once its branch task is gone, whether that task stopped or was ended
-/// at its stop grace, and a placement's checkpoint writer makes its last write only once every task
-/// that changes the placement's state has ended. No such task can therefore own one to its end, so
-/// the runtime does, and none outlives the runtime with the node's storage open. Closing the owner
-/// tells every task to write its state now and end; waiting for it returns once each of them has
-/// finished.
+/// the branch published last once its branch task is gone, whether that task stopped or an
+/// enforced stop ended it, and a placement's checkpoint writer makes its last write only once every
+/// task that changes the placement's state has ended. No such task can therefore own one to its
+/// end, so the runtime does, and none outlives the runtime with the node's storage open. Closing
+/// the owner tells every task to write its state now and end; waiting for it returns once each of
+/// them has finished.
 ///
 /// Each task is also counted for its domain. A domain's stop ends every task of the domain's
 /// execution, which leaves each branch's snapshot task making its last write, then tells each
@@ -395,7 +395,10 @@ impl Runtime {
                                 "failed to publish branch state"
                             );
                         }
-                        if !cadence.poll(runtime.state_snapshot_interval(), Instant::now()) {
+                        // A window's first running copy after a final one is persisted now: until
+                        // it is, a crash leaves a copy that claims rows its window confirmed since.
+                        let due = cadence.poll(runtime.state_snapshot_interval(), Instant::now());
+                        if !due && !state.persists_promptly() {
                             continue;
                         }
                         match state
@@ -867,7 +870,7 @@ impl Runtime {
                 initial_sync_pending = false;
                 let after_lsm = state.current_lsm.current();
                 match runtime
-                    .request_state_sync_with_deadline(
+                    .request_state_snapshot_with_deadline(
                         &primary_node,
                         &state.placement,
                         Some(after_lsm),
@@ -875,7 +878,35 @@ impl Runtime {
                     )
                     .await
                 {
-                    Ok(Some(snapshot)) => {
+                    Ok(Some((received, _charge))) => {
+                        // The replica stores the copy before it decodes it into its aggregate, so
+                        // the state it holds never lives only in memory. A store that already
+                        // holds this revision or a newer one hands that one to the aggregate.
+                        let snapshot = match runtime.inner.state_store.as_ref() {
+                            Some(store) => {
+                                let stored = match store
+                                    .persist_replica_snapshot_if_newer(&state.placement, received)
+                                    .await
+                                {
+                                    Ok(Some(installed)) => Ok(Some(installed)),
+                                    Ok(None) => store.latest_snapshot(&state.placement),
+                                    Err(error) => Err(error),
+                                };
+                                match stored {
+                                    Ok(Some(snapshot)) => snapshot,
+                                    Ok(None) => continue,
+                                    Err(error) => {
+                                        warn!(
+                                            error = format!("{error:#}"),
+                                            "failed to store a replicated branch-aggregated state \
+                                             snapshot"
+                                        );
+                                        continue;
+                                    }
+                                }
+                            }
+                            None => received,
+                        };
                         if let Err(error) = state.apply_snapshot(
                             &runtime.inner.metrics,
                             snapshot.lsm,

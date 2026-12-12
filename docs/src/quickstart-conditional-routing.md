@@ -85,8 +85,7 @@ CREATE REDIS PUBSUB EMITTER redis_high_value
     MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s
     ENCODE USING order_tiered_codec
   INHERIT ALL
-  FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-  ON GENERAL ERROR LOG;
+  FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
 
 COMMIT;
 ```
@@ -110,5 +109,5 @@ Produce three orders with different amounts:
 `o-1002` appears only on `orders_out`. `o-1003` also appears on `high_value_out` with
 `"tier":"high"`, and `o-1004` with `"tier":"vip"`.
 
-Next: [Parametrized Processing](./quickstart-branched-processing.md) partitions this stream per
+Next: [Parametrized Processing](./quickstart-parametrized-processing.md) partitions this stream per
 customer.

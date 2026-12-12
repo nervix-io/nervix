@@ -19,12 +19,12 @@ Feature: RabbitMQ exchange declarations
       """
       CREATE RABBITMQ EXCHANGE EMITTER outgoing FROM events
         TO broker EXCHANGE 'Events.Éurope-01' ROUTING KEY concat('orders.', input.category)
-        MODE <mode> RETRY POLICY BACKOFF 200ms MAX 3s
+        MODE <mode> RETRY POLICY BACKOFF 200ms MAX 3s <lost_in_flight>
         ENCODE USING event_codec
         <envelope>
         INHERIT ALL
         <batch>
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       SHOW CREATE EMITTER outgoing;
       """
     Then the last command output contains
@@ -50,13 +50,13 @@ Feature: RabbitMQ exchange declarations
 
     # MANDATORY appears nowhere else in the statement, so finding it proves the envelope kept it.
     Examples:
-      | cluster_size | mode                              | envelope  | envelope_evidence | batch                                | batch_evidence                       |
-      | 1            | NO ACK                            |           | FLUSH IMMEDIATE   |                                      | FLUSH IMMEDIATE                      |
-      | 3            | NO ACK                            | MANDATORY | MANDATORY         |                                      | FLUSH IMMEDIATE                      |
-      | 1            | ACK SEQUENTIAL ACK TIMEOUT 7s     | MANDATORY | MANDATORY         |                                      | FLUSH IMMEDIATE                      |
-      | 3            | ACK SEQUENTIAL ACK TIMEOUT 7s     |           | FLUSH IMMEDIATE   |                                      | FLUSH IMMEDIATE                      |
-      | 1            | ACK PARALLEL MAX 2 ACK TIMEOUT 7s |           | FLUSH IMMEDIATE   | BATCH MAX MESSAGES 10 MAX SIZE 64KiB | BATCH MAX MESSAGES 10 MAX SIZE 64KiB |
-      | 3            | ACK PARALLEL MAX 2 ACK TIMEOUT 7s | MANDATORY | MANDATORY         | BATCH MAX MESSAGES 10 MAX SIZE 64KiB | BATCH MAX MESSAGES 10 MAX SIZE 64KiB |
+      | cluster_size | mode                              | envelope  | envelope_evidence | batch                                | batch_evidence                       | lost_in_flight           |
+      | 1            | NO ACK                            |           | FLUSH IMMEDIATE   |                                      | FLUSH IMMEDIATE                      | ON LOST IN FLIGHT RESEND |
+      | 3            | NO ACK                            | MANDATORY | MANDATORY         |                                      | FLUSH IMMEDIATE                      | ON LOST IN FLIGHT RESEND |
+      | 1            | ACK SEQUENTIAL ACK TIMEOUT 7s     | MANDATORY | MANDATORY         |                                      | FLUSH IMMEDIATE                      |                          |
+      | 3            | ACK SEQUENTIAL ACK TIMEOUT 7s     |           | FLUSH IMMEDIATE   |                                      | FLUSH IMMEDIATE                      |                          |
+      | 1            | ACK PARALLEL MAX 2 ACK TIMEOUT 7s |           | FLUSH IMMEDIATE   | BATCH MAX MESSAGES 10 MAX SIZE 64KiB | BATCH MAX MESSAGES 10 MAX SIZE 64KiB |                          |
+      | 3            | ACK PARALLEL MAX 2 ACK TIMEOUT 7s | MANDATORY | MANDATORY         | BATCH MAX MESSAGES 10 MAX SIZE 64KiB | BATCH MAX MESSAGES 10 MAX SIZE 64KiB |                          |
 
   Scenario Outline: RabbitMQ queue emission preserves MANDATORY
     Given a <cluster_size> node nervix cluster is started
@@ -73,11 +73,11 @@ Feature: RabbitMQ exchange declarations
       """
       CREATE RABBITMQ QUEUE EMITTER outgoing FROM events
         TO broker QUEUE 'Orders.Éurope-01'
-        MODE <mode> RETRY POLICY BACKOFF 200ms MAX 3s
+        MODE <mode> RETRY POLICY BACKOFF 200ms MAX 3s <lost_in_flight>
         ENCODE USING event_codec
         MANDATORY
         INHERIT ALL
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       SHOW CREATE EMITTER outgoing;
       """
     Then the last command output contains
@@ -94,9 +94,9 @@ Feature: RabbitMQ exchange declarations
       """
 
     Examples:
-      | cluster_size | mode                              |
-      | 1            | NO ACK                            |
-      | 3            | ACK PARALLEL MAX 2 ACK TIMEOUT 7s |
+      | cluster_size | mode                              | lost_in_flight           |
+      | 1            | NO ACK                            | ON LOST IN FLIGHT RESEND |
+      | 3            | ACK PARALLEL MAX 2 ACK TIMEOUT 7s |                          |
 
   Scenario Outline: RabbitMQ exchange emission refuses a routing key that is not an exact, non-null, non-sensitive STRING
     Given a <cluster_size> node nervix cluster is started
@@ -114,9 +114,9 @@ Feature: RabbitMQ exchange declarations
       """
       CREATE RABBITMQ EXCHANGE EMITTER outgoing FROM events
         TO broker EXCHANGE 'events' ROUTING KEY <routing_key>
-        MODE NO ACK RETRY POLICY BACKOFF 200ms MAX 3s ENCODE USING published_codec
+        MODE NO ACK RETRY POLICY BACKOFF 200ms MAX 3s ON LOST IN FLIGHT RESEND ENCODE USING published_codec
         INHERIT ALL EXCEPT note, token
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       """
 
     Examples:
@@ -138,8 +138,8 @@ Feature: RabbitMQ exchange declarations
       """
       CREATE RABBITMQ EXCHANGE EMITTER outgoing FROM events TO broker EXCHANGE '<exchange>'
         ROUTING KEY input.category
-        MODE NO ACK RETRY POLICY BACKOFF 200ms MAX 3s ENCODE USING event_codec
-        INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        MODE NO ACK RETRY POLICY BACKOFF 200ms MAX 3s ON LOST IN FLIGHT RESEND ENCODE USING event_codec
+        INHERIT ALL FLUSH IMMEDIATE;
       """
 
     Examples:

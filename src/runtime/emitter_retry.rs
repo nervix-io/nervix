@@ -405,6 +405,10 @@ impl EmitterGiveUp {
         self.limit.map(GiveUpClock::started)
     }
 
+    pub(super) fn measures_client_wait(&self) -> bool {
+        self.limit.is_some()
+    }
+
     /// Records an attempt that failed while `buffer` held its batches: their clocks start unless
     /// an earlier failed attempt already started them.
     pub(super) fn record_failure(
@@ -529,21 +533,16 @@ pub(super) struct EmitterRetryWait {
     pub(super) hint: Option<BackoffHint>,
 }
 
-/// A misconfiguration waits the maximum from the first failed attempt. A transient failure uses
-/// the declared backoff's next step, extended to
-/// the connector's resume wait and to the honoured back-off hint, the hint only up to the retry
-/// policy's `MAX`. The declared step itself never exceeds `MAX`, so a hint can lengthen a wait to
-/// `MAX` and no further.
+/// Every failure starts with the declared backoff's first step and grows toward its maximum. A
+/// transient failure's wait is extended to the connector's resume wait and to the honoured
+/// back-off hint. The hint is capped at the retry policy's `MAX`, as is the declared step, so a
+/// hint can lengthen the wait to `MAX` and no further.
 pub(super) fn emitter_retry_wait(
     backoff: &mut RuntimeReconnectBackoff,
     error: &Report<EmitterRuntimeError>,
 ) -> EmitterRetryWait {
     let misconfigured = error.current_context().is_misconfiguration();
-    let declared = reconnect_backoff::connector_retry_delay(
-        misconfigured,
-        backoff.take_next_delay(),
-        backoff.max_delay(),
-    );
+    let declared = backoff.take_next_delay();
     if misconfigured {
         return EmitterRetryWait {
             wait: declared,
@@ -722,6 +721,40 @@ mod tests {
             .assured("the later batch has now been retried for its whole limit");
         assert_eq!(second.batches.len(), 1);
         assert!(buffer.is_empty());
+    }
+
+    #[nervix_primitives::test(start_paused = true)]
+    async fn a_retry_counts_request_work_but_excludes_waiting_for_a_client_place() {
+        let limit = Duration::from_secs(5);
+        let queued_for = Duration::from_secs(9);
+        let request_time = Duration::from_secs(2);
+        let mut buffer = give_up_buffer(1);
+        let mut give_up = EmitterGiveUp::new(Some(limit));
+        give_up.record_failure(&mut buffer, &destination_failure());
+
+        let client = nervix_connector::ClientPlaces::new(std::num::NonZeroU32::MIN);
+        let held = client.acquire().await;
+        let release = nervix_primitives::task::spawn(async move {
+            nervix_primitives::time::sleep(queued_for).await;
+            drop(held);
+        });
+        let ((), waited) = nervix_connector::measure_client_capacity_wait(true, async {
+            let _place = client.acquire().await;
+            nervix_primitives::time::sleep(request_time).await;
+        })
+        .await;
+        buffer.exclude_client_wait(waited);
+        give_up.record_failure(&mut buffer, &destination_failure());
+        give_up.collect(&mut buffer).await;
+        assert!(give_up.take_given_up().is_none());
+
+        nervix_primitives::time::advance(Duration::from_secs(3)).await;
+        give_up.collect(&mut buffer).await;
+        assert!(give_up.take_given_up().is_some());
+        assert!(buffer.is_empty());
+        release
+            .await
+            .assured("the previous request releases its place");
     }
 
     /// A payload the emitter already wrote is retried whole, so a batch whose rows it carries
@@ -1006,18 +1039,23 @@ mod tests {
     }
 
     #[test]
-    fn a_misconfigured_destination_waits_the_maximum_from_the_first_failure() {
+    fn a_misconfigured_destination_starts_at_backoff_and_grows_to_maximum() {
         let mut backoff = backoff_with_max(Duration::from_millis(10), Duration::from_millis(100));
         let error = hinted(
             Report::new(EmitterWriteError::Misconfigured { connector: "test" }),
             Duration::from_millis(60),
         );
         assert!(error.current_context().is_misconfiguration());
-        let wait = emitter_retry_wait(&mut backoff, &error);
-        assert_eq!(wait.wait, Duration::from_millis(100));
-        assert_eq!(wait.hint, None);
-        let next = emitter_retry_wait(&mut backoff, &error);
-        assert_eq!(next, wait);
+        for expected in [10, 20, 40, 80, 100, 100] {
+            let wait = emitter_retry_wait(&mut backoff, &error);
+            assert_eq!(wait.wait, Duration::from_millis(expected));
+            assert_eq!(wait.hint, None);
+        }
+        backoff.reset();
+        assert_eq!(
+            emitter_retry_wait(&mut backoff, &error).wait,
+            Duration::from_millis(10)
+        );
     }
 
     #[test]

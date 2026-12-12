@@ -10,12 +10,13 @@
     nervix::layer(control_plane, reason = "owns the boundary declared above")
 )]
 
+use arch_into::ArchInto as _;
 use arrow_array::RecordBatch;
 use error_stack::{Report, ResultExt as _};
 use futures_util::{StreamExt as _, stream};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_execution::{
-    AdmissionError, BudgetedBuffer, ChargedBytes, Executor, MemoryClass, Reservation,
+    AdmissionError, BudgetedBuffer, ChargedBytes, CpuSemaphore, Executor, MemoryClass, Reservation,
 };
 use nervix_interconnect::{
     MaterializedStatePageBody, MaterializedStatePageDescriptor, MaterializedStatePageGroup,
@@ -34,6 +35,11 @@ use super::{
     state_inspection_read::{MaterializedInspectionPage, MaterializedReplyMemory},
 };
 use crate::runtime_schema::{ArrowBodyError, RuntimeRecordBatch, batch_payload_bytes};
+
+/// The semaphore every encoding and decoding of a page exchange waits behind once it is larger than
+/// an inline job, on the owner and on the reader. An inspection answers a statement, so its work is
+/// heavy control-plane work: it never waits behind the data work whose state it reads.
+const INSPECTION_SEMAPHORE: CpuSemaphore = CpuSemaphore::Control;
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum StatePageExchangeError {
@@ -56,36 +62,34 @@ struct IdentifiedBody {
     job: Reservation,
 }
 
-/// The identity of `body`, computed on the bulk executor beside the body it names, by a job that
-/// draws on `job`, memory the owner admitted for it ([`PageReply::DIGEST_JOB_BYTES`]) and gets back.
-///
-/// The body is a page the owner already read and encoded, so a full bulk queue holds the digest
-/// back rather than throwing the page away. The caller's reset of the page stream ends the wait.
+/// The SHA-256 of `bytes`, computed on the calling task in cooperative units, yielding between
+/// them, so a large body never keeps the async worker from its other tasks.
+async fn sha256_in_units(bytes: &[u8]) -> [u8; 32] {
+    let unit: usize = nervix_execution::COOPERATIVE_UNIT_BYTES.arch_into();
+    let mut digest = nervix_crypto::digest::Sha256::new();
+    for chunk in bytes.chunks(unit) {
+        digest.update(chunk);
+        nervix_execution::yield_unit().await;
+    }
+    digest.finish()
+}
+
+/// The identity of `body`, computed on the calling task beside the body it names, holding `job`,
+/// memory the owner admitted for it ([`PageReply::DIGEST_JOB_BYTES`]), and giving it back. The
+/// caller's reset of the page stream ends the digest between two of its units.
 async fn identified_body(
-    executor: &Executor,
     body: ChargedBytes,
     job: Reservation,
 ) -> Result<IdentifiedBody, Report<StreamHandlerError>> {
-    executor
-        .run_cpu(
-            nervix_execution::CpuClass::Bulk,
-            job,
-            move |job, cancellation| {
-                cancellation.check()?;
-                let identity = StatePageBody {
-                    bytes: u64::try_from(body.len()).assured("a bounded body fits u64"),
-                    digest: nervix_crypto::digest::sha256(&body),
-                };
-                Ok::<_, Report<nervix_execution::Cancelled>>(IdentifiedBody {
-                    identity,
-                    body,
-                    job,
-                })
-            },
-        )
-        .await
-        .map_err(StreamHandlerError::with_cause)?
-        .map_err(StreamHandlerError::with_cause)
+    let identity = StatePageBody {
+        bytes: u64::try_from(body.len()).assured("a bounded body fits u64"),
+        digest: sha256_in_units(&body).await,
+    };
+    Ok(IdentifiedBody {
+        identity,
+        body,
+        job,
+    })
 }
 
 /// Frames one encoded reply and the bodies it names as a page stream: an eight-byte little-endian
@@ -213,7 +217,7 @@ pub(crate) async fn stream_materialized_page(
     } else {
         let container = page
             .generation
-            .encode_resident_container_within(executor, container)
+            .encode_resident_container_within(executor, INSPECTION_SEMAPHORE, container)
             .await
             .map_err(StreamHandlerError::with_cause)?;
         // The container carries the page's rows now, so the views that held them go back.
@@ -223,7 +227,7 @@ pub(crate) async fn stream_materialized_page(
             (Err(StateInspectionRejection::ReplyTooLarge), None)
         } else {
             let IdentifiedBody { identity, body, .. } =
-                identified_body(executor, container.bytes, job).await?;
+                identified_body(container.bytes, job).await?;
             let groups = container
                 .layout
                 .groups
@@ -246,12 +250,12 @@ pub(crate) async fn stream_materialized_page(
     let (prefix, descriptor_charge) = share
         .split(PageReply::DESCRIPTOR_LENGTH_BYTES)
         .map_err(StreamHandlerError::with_cause)?;
-    // The reply is the owner's answer to a read it already served, so a full bulk queue holds its
-    // encoding back; the caller's reset of the page stream ends the wait.
+    // The reply is the owner's answer to a read it already served; the caller's reset of the page
+    // stream ends any wait for its encoding.
     let (header, charge) = reply
         .encode_rkyv_within(
             executor.clone(),
-            PoolClass::Bulk,
+            INSPECTION_SEMAPHORE,
             PoolClass::Bulk.payload_limit(executor),
             descriptor_charge,
         )
@@ -316,7 +320,7 @@ pub(crate) async fn stream_processor_page(
     // The reply is the owner's answer to a read it already served, so a full bulk queue holds its
     // encoding back; the caller's reset of the page stream ends the wait.
     let (header, charge) = reply
-        .encode_rkyv_within(executor.clone(), PoolClass::Bulk, limit, charge)
+        .encode_rkyv_within(executor.clone(), INSPECTION_SEMAPHORE, limit, charge)
         .await
         .map_err(StreamHandlerError::with_cause)?;
     page_stream(executor, header, charge, prefix, bodies)
@@ -342,7 +346,7 @@ async fn stream_refusal<R: RkyvMessage>(
         .split(PageReply::DESCRIPTOR_LENGTH_BYTES)
         .map_err(StreamHandlerError::with_cause)?;
     let (header, charge) = reply
-        .encode_rkyv_within(executor.clone(), PoolClass::Bulk, limit, charge)
+        .encode_rkyv_within(executor.clone(), INSPECTION_SEMAPHORE, limit, charge)
         .await
         .map_err(StreamHandlerError::with_cause)?;
     page_stream(executor, header, charge, prefix, Vec::new())
@@ -443,7 +447,7 @@ async fn processor_page_reply(
                     .await
                     .map_err(StreamHandlerError::with_cause)?,
             };
-            let identified = identified_body(executor, body, charge).await?;
+            let identified = identified_body(body, charge).await?;
             job = Some(identified.job);
             transfer.bodies.push(identified.identity);
             bodies.push(identified.body);
@@ -489,7 +493,7 @@ impl BodyCharges {
         // The part holds rows the owner already read, so a full bulk queue holds its encoding
         // back; the caller's reset of the page stream ends the wait.
         let encoded = part
-            .encode_arrow_snapshot_section_within(executor, charge)
+            .encode_arrow_snapshot_section_within(executor, INSPECTION_SEMAPHORE, charge)
             .await;
         match encoded {
             Ok(body) => Ok(PartBody::Encoded(body)),
@@ -597,34 +601,19 @@ pub(crate) struct ReceivedMaterializedPage {
     snapshot: Option<RestoredMaterializedSnapshot>,
 }
 
-/// Checks `body` against the digest its descriptor names on the bulk executor, before anything
-/// decodes it, on `charge`, memory the caller already holds for the check, and gives that charge
-/// back with the body.
-///
-/// The body is a page the owner already read, so a full bulk queue holds the check back rather
-/// than discarding it; the caller's own read deadline bounds the wait.
+/// Checks `body` against the digest its descriptor names, on the calling task in cooperative units
+/// before anything decodes it, holding `charge`, memory the caller already holds for the check, and
+/// gives that charge back with the body. The caller's own read deadline ends the check between two
+/// of its units.
 async fn verified_body_within(
-    executor: &Executor,
     body: ChargedBytes,
     identity: StatePageBody,
     charge: Reservation,
 ) -> Result<(ChargedBytes, Reservation), Report<StatePageExchangeError>> {
-    executor
-        .run_cpu(
-            nervix_execution::CpuClass::Bulk,
-            charge,
-            move |charge, cancellation| {
-                cancellation
-                    .check()
-                    .change_context(StatePageExchangeError::Receive)?;
-                if nervix_crypto::digest::sha256(&body) != identity.digest {
-                    return Err(Report::new(StatePageExchangeError::Framing));
-                }
-                Ok((body, charge))
-            },
-        )
-        .await
-        .change_context(StatePageExchangeError::Receive)?
+    if sha256_in_units(&body).await != identity.digest {
+        return Err(Report::new(StatePageExchangeError::Framing));
+    }
+    Ok((body, charge))
 }
 
 /// One received section of a processor page: every row of it the unit holds, its complete fields,
@@ -792,16 +781,21 @@ enum ReadAdmission {
 }
 
 /// Takes `bytes` of the bulk class for a read that holds nothing yet, so it may wait for room: the
-/// room it waits for can free whatever the read does. It waits until `deadline`, and a size even
+/// room it waits for can free whatever the read does. It waits until `deadline`, or for as long as
+/// room takes when the read has none, and a size even
 /// the whole class could never hold is refused at once rather than waited for.
 async fn admit_read(
     executor: &Executor,
     bytes: u64,
-    deadline: Instant,
+    deadline: Option<Instant>,
 ) -> Result<ReadAdmission, Report<StatePageExchangeError>> {
     let waiting = executor.reserve(MemoryClass::Bulk, bytes);
-    let Ok(admitted) = nervix_primitives::time::timeout_at(deadline, waiting).await else {
-        return Ok(ReadAdmission::Refused(StateInspectionRejection::Deadline));
+    let admitted = match deadline {
+        Some(deadline) => match nervix_primitives::time::timeout_at(deadline, waiting).await {
+            Ok(admitted) => admitted,
+            Err(_) => return Ok(ReadAdmission::Refused(StateInspectionRejection::Deadline)),
+        },
+        None => waiting.await,
     };
     match admitted {
         Ok(reservation) => Ok(ReadAdmission::Admitted(reservation)),
@@ -834,7 +828,7 @@ async fn read_descriptor<R: RkyvMessage>(
     executor: &Executor,
     stream: &mut impl PageStream,
     max_bytes: u64,
-    deadline: Instant,
+    deadline: Option<Instant>,
 ) -> Result<Result<PageDescriptor<R>, StateInspectionRejection>, Report<StatePageExchangeError>> {
     let framing = || Report::new(StatePageExchangeError::Framing);
     let header_bound = PoolClass::Bulk.payload_limit(executor);
@@ -873,10 +867,14 @@ async fn read_descriptor<R: RkyvMessage>(
     // The reply is the owner's answer to a read it already served, so a full bulk queue holds its
     // decoding back rather than discarding that answer; the caller's own read deadline bounds the
     // wait.
-    let (reply, decoded_charge) =
-        R::decode_rkyv_charged_within(executor.clone(), PoolClass::Bulk, header, decoded_charge)
-            .await
-            .change_context(StatePageExchangeError::Descriptor)?;
+    let (reply, decoded_charge) = R::decode_rkyv_charged_within(
+        executor.clone(),
+        INSPECTION_SEMAPHORE,
+        header,
+        decoded_charge,
+    )
+    .await
+    .change_context(StatePageExchangeError::Descriptor)?;
     drop(decoded_charge);
     let bodies = length
         .checked_sub(after_header)
@@ -902,7 +900,7 @@ pub(crate) async fn receive_materialized_page(
     mut stream: impl PageStream,
     schema: &StdArc<arrow_schema::Schema>,
     request: &ReadMaterializedStatePage,
-    deadline: Instant,
+    deadline: Option<Instant>,
 ) -> Result<
     Result<ReceivedMaterializedPage, StateInspectionRejection>,
     Report<StatePageExchangeError>,
@@ -948,7 +946,7 @@ pub(crate) async fn receive_materialized_page(
         return Err(framing());
     }
     let opening = match layout
-        .relay_opening(executor, length)
+        .relay_opening(executor, schema)
         .and_then(|opening| opening.need())
     {
         Ok(opening) => opening,
@@ -971,7 +969,7 @@ pub(crate) async fn receive_materialized_page(
     let received = read_admitted(&mut stream, receive_charge, length).await?;
     read_to_end(&mut stream).await?;
     let (received, opening_charge) =
-        verified_body_within(executor, received, body.identity, opening_charge).await?;
+        verified_body_within(received, body.identity, opening_charge).await?;
     let snapshot = RestoredMaterializedSnapshot::open_relay(
         executor,
         schema,
@@ -979,6 +977,7 @@ pub(crate) async fn receive_materialized_page(
             sealed: received,
             layout: &layout,
             memory: opening_charge,
+            semaphore: INSPECTION_SEMAPHORE,
         },
     )
     .await
@@ -1034,7 +1033,7 @@ pub(crate) async fn receive_processor_page(
     mut stream: impl PageStream,
     request: &ReadProcessorStatePage,
     payload: &[(ProcessorStateSection, Vec<SchemaField>)],
-    deadline: Instant,
+    deadline: Option<Instant>,
 ) -> Result<Result<ReceivedProcessorPage, StateInspectionRejection>, Report<StatePageExchangeError>>
 {
     let framing = || Report::new(StatePageExchangeError::Framing);
@@ -1058,7 +1057,7 @@ pub(crate) async fn receive_processor_page(
         }
     };
     let section_rows = processor_page_rows(&descriptor, request, payload)?;
-    let need = page_body_need(executor, &descriptor, &section_rows, payload)?;
+    let need = page_body_need(&descriptor, &section_rows, payload)?;
     if need.bytes > u64::from(request.max_bytes) || need.bytes != bodies {
         return Err(framing());
     }
@@ -1135,7 +1134,6 @@ struct BodyNeed {
 /// what its bodies take on the reading node: each body's exact length and the decoder's charge for
 /// it. A section names no body exactly when it returns no row, and no more bodies than rows.
 fn page_body_need(
-    executor: &Executor,
     descriptor: &ProcessorStatePageDescriptor,
     section_rows: &[u64],
     payload: &[(ProcessorStateSection, Vec<SchemaField>)],
@@ -1166,8 +1164,14 @@ fn page_body_need(
         if named > rows {
             return Err(framing());
         }
+        let schema = SchemaField::arrow_schema(&transfer.fields);
         for identity in &transfer.bodies {
-            let decoding = RuntimeRecordBatch::snapshot_section_scratch(executor, identity.bytes);
+            let Some(decoding) =
+                RuntimeRecordBatch::snapshot_section_decoding(&schema, identity.bytes)
+            else {
+                return Err(framing());
+            };
+            let decoding = decoding.total().ok_or_else(framing)?;
             need.bytes = need.bytes.checked_add(identity.bytes).ok_or_else(framing)?;
             need.total = need.total.checked_add(identity.bytes).ok_or_else(framing)?;
             need.total = need.total.checked_add(decoding).ok_or_else(framing)?;
@@ -1208,13 +1212,13 @@ impl ReceivedBodies<'_> {
             let end = self.offset.checked_add(length).ok_or_else(framing)?;
             let body = self.bytes.slice(self.offset, end).ok_or_else(framing)?;
             self.offset = end;
-            let charge = self.decoding_charge(executor, identity.bytes)?;
-            let (body, charge) =
-                verified_body_within(executor, body, identity.clone(), charge).await?;
+            let charge = self.decoding_charge(&schema, identity.bytes)?;
+            let (body, charge) = verified_body_within(body, identity.clone(), charge).await?;
             // The body holds rows the owner already read, so a full bulk queue holds its decoding
             // back; the caller's own read deadline bounds the wait.
             let (decoded, charge) = RuntimeRecordBatch::decode_arrow_snapshot_section_within(
                 executor,
+                INSPECTION_SEMAPHORE,
                 StdArc::clone(&schema),
                 body,
                 charge,
@@ -1236,13 +1240,18 @@ impl ReceivedBodies<'_> {
         Ok(batches)
     }
 
-    /// The share of the admitted memory decoding a body of `encoded` bytes takes.
+    /// The share of the admitted memory decoding a body of `encoded` bytes into a batch of
+    /// `schema` takes.
     fn decoding_charge(
         &mut self,
-        executor: &Executor,
+        schema: &arrow_schema::Schema,
         encoded: u64,
     ) -> Result<Reservation, Report<StatePageExchangeError>> {
-        let wanted = RuntimeRecordBatch::snapshot_section_scratch(executor, encoded);
+        let framing = || Report::new(StatePageExchangeError::Framing);
+        let Some(decoding) = RuntimeRecordBatch::snapshot_section_decoding(schema, encoded) else {
+            return Err(framing());
+        };
+        let wanted = decoding.total().ok_or_else(framing)?;
         let left = self
             .decoding
             .take()
@@ -1300,6 +1309,7 @@ impl ReceivedMaterializedPage {
             .records
             .get(index)
             .map(|record| MaterializedGenerationRecord {
+                _identity: None,
                 branch: record.branch.clone(),
                 row: record.row.clone(),
             })

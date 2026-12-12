@@ -3,7 +3,7 @@
 //! Layer: data plane.
 //! - **Owns.** The success acknowledgements one guest callback decides, the checkpoint of the guest
 //!   instance the callback leaves behind, releasing those acknowledgements once that checkpoint
-//!   reached its boundary, and the branch's transition when it does not.
+//!   reached its boundary, and the parametrizer's transition when it does not.
 //! - **Depends on.** Replicated WASM guest state, the runtime's checkpoint stages, the processor's
 //!   error policies and reporting, and acknowledgement sets.
 //! - **Must not know.** Plexus parsing, placement policy, connector clients, or how stable storage
@@ -67,14 +67,19 @@ pub(super) struct WasmCallbackReporting<'a> {
     pub(super) domain: &'a DomainName,
     pub(super) node_kind: ModelKind,
     pub(super) processor: &'a ModelName,
-    pub(super) general_error_policy: &'a GeneralErrorPolicy,
+    /// The domain's routing, whose processor's own error arms handle a failed callback's inputs.
+    pub(super) routing: Option<&'a DomainRoutingSnapshot>,
+    /// The branch the callback ran in, which each failed input keeps.
+    pub(super) key: &'a Option<BranchKey>,
+    pub(super) execution_now: Timestamp,
 }
 
 impl WasmCallbackReporting<'_> {
-    /// Apply the processor's general error policy to every input the branch holds, because a
-    /// callback failed without reporting lineage for any of them. A success the policy grants is
-    /// held back until the checkpoint that completes the callback.
-    pub(super) fn fail_held_inputs<C: error_stack::Context>(
+    /// Offers the failure of a callback that reported lineage for none of the inputs the branch
+    /// holds to the processor's own error arms, once for each of those inputs, with the input as
+    /// the arms' `input`. What an arm grants each input is held back until the checkpoint that
+    /// completes the callback.
+    pub(super) async fn fail_held_inputs<C: error_stack::Context>(
         self,
         ack_map: &mut WasmAckMap,
         holds: &mut WasmCheckpointHolds,
@@ -82,25 +87,56 @@ impl WasmCallbackReporting<'_> {
         error: &Report<C>,
     ) {
         let held = std::mem::take(ack_map);
-        for context in held.values() {
+        let reason = format!("{error:#}");
+        for context in held.into_values() {
+            nervix_primitives::task::consume_budget().await;
             holds.hold(&context.acks);
+            let WasmAckContext {
+                acks,
+                metadata,
+                input_batch,
+                input_row,
+            } = context;
+            let record = RuntimeRow::new(input_batch, input_row, metadata).verified(
+                "the held input's row was recorded from this very batch when the guest took it",
+            );
+            self.runtime
+                .handle_structured_message_error(MessageErrorHandling {
+                    routing: self.routing,
+                    domain: self.domain,
+                    node_kind: self.node_kind,
+                    node: self.processor,
+                    arms: Some(ErrorArmsSite::Node),
+                    message: RelayMessage {
+                        key: self.key.clone(),
+                        record,
+                        acks,
+                    },
+                    error: RaisedMessageError {
+                        reference: uuid::Uuid::now_v7(),
+                        class,
+                        message: reason.clone(),
+                        operation: MessageErrorOperation::Wasm,
+                        operation_index: None,
+                        fields: SortedSet::new(),
+                        occurred_at: self.execution_now,
+                        external_code: None,
+                    },
+                    partial_output: None,
+                    materialized_state: HashMap::default(),
+                    ingest_metadata: None,
+                    execution_now: self.execution_now,
+                })
+                .await;
         }
-        self.runtime.handle_general_error_for_acks(
-            self.domain,
-            &NodeRef::new(self.node_kind, self.processor),
-            self.general_error_policy,
-            held.values().map(|context| &context.acks),
-            class,
-            error,
-        );
     }
 
-    /// Report a guest callback that failed and decide every input the branch holds through the
-    /// processor's general error policy.
+    /// Report a guest callback that failed and offer its failure to the processor's own error
+    /// arms for every input the branch holds.
     ///
     /// A callback that exhausted an execution limit leaves the guest's store unusable, so the
     /// instance is discarded and the next work recreates it from the committed checkpoint.
-    pub(super) fn fail_callback(
+    pub(super) async fn fail_callback(
         self,
         failure: Report<nervix_wasm::WasmGuestError>,
         instance: &mut Option<Box<WasmLiveInstance>>,
@@ -120,7 +156,8 @@ impl WasmCallbackReporting<'_> {
         } else {
             MessageErrorClass::INTERNAL
         };
-        self.fail_held_inputs(ack_map, holds, class, &reported);
+        self.fail_held_inputs(ack_map, holds, class, &reported)
+            .await;
         if resource_limit_exceeded {
             *instance = None;
         }
@@ -169,7 +206,6 @@ impl WasmCallbackReporting<'_> {
                     self.domain,
                     self.node_kind,
                     self.processor,
-                    self.general_error_policy,
                     withheld,
                     &failure,
                 );

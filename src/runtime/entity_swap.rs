@@ -299,12 +299,12 @@ impl Runtime {
             )
         };
 
-        // Every previous task ends, even after one fails to stop: a task that does not stop
-        // within its grace is aborted, and a restore starts each of them again.
+        // Every previous task ends, even after one fails as it stops: each is waited for until it
+        // has ended, and a restore starts each of them again.
         let mut stop_failure = None;
         for task in previous_state_task {
             let unit = task.unit;
-            let stopped = task.stop(self.planned_task_stop()).await;
+            let stopped = task.stop(self.graceful_task_stop()).await;
             let withdrawn = registrations.counts(&relay, entity, Some(unit));
             if withdrawn {
                 services.remove_local_unit_runtime_consumer(AckMode::Detached, unit);

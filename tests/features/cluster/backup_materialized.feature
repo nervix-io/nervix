@@ -88,7 +88,10 @@ Feature: Materialized backup and archived lifecycle resumption
       RELOCATE GENERATOR produce_0 ONTO NODE node-3 IGNORE PREFERENCES;
       """
     Then node "node-3" reaches its runtime installation pause
-    When bulk memory on node "node-3" keeps only "2097152" bytes free
+    # The fetch receives in 64 KiB chunks, which the half mebibyte left free holds, but opening the
+    # fetched snapshot takes its column section of two 512 KiB rows with its decoder's scratch as
+    # one bulk charge, which it does not.
+    When bulk memory on node "node-3" keeps only "524288" bytes free
     And runtime installation on node "node-3" is released
     Then the background command request succeeds
     And within "60s" node "node-3" resumes its held materialized snapshot fetch after restore maintenance asked for bulk memory
@@ -162,7 +165,7 @@ Feature: Materialized backup and archived lifecycle resumption
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( tenant string, value integer, source string );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE SCHEMA tenant_key ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 30m;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 30m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY state SCHEMA event PARAMETRIZED BY by_tenant WITH MATERIALIZED STATE LAST BY TIMESTAMP;
       CREATE RELAY generated SCHEMA event PARAMETRIZED BY by_tenant;
       CREATE VHOST edge backup-materialized-{{test_id}}.example.com;
@@ -170,8 +173,7 @@ Feature: Materialized backup and archived lifecycle resumption
       CREATE HTTP ENDPOINT INGESTOR ingestor FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO state INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE GENERATOR produce USING MATERIALIZED STATE state EACH 100ms PARAMETRIZED BY by_tenant
         TO generated SET tenant = branch.tenant, value = relay_state.state.value, source = relay_state.state.source
           FLUSH IMMEDIATE;
@@ -306,7 +308,7 @@ Feature: Materialized backup and archived lifecycle resumption
       | 3            | 1             |
 
   @stopped_checkpoint_writes @deloxide_stress_restore @long_running
-  Scenario Outline: A stopped cut taken as soon as STOP returns holds the materialized relay whose last write outlasts the stop grace
+  Scenario Outline: A stopped cut taken as soon as STOP returns holds the materialized relay whose last write is slow
     Given runtime replication is configured with replica count <replica_count> and snapshot interval "10m"
     And the production sticky scheduler is configured
     And a <cluster_size> node nervix cluster is started
@@ -318,15 +320,14 @@ Feature: Materialized backup and archived lifecycle resumption
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( tenant string, value integer, source string );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE SCHEMA tenant_key ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 30m;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 30m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY state SCHEMA event PARAMETRIZED BY by_tenant WITH MATERIALIZED STATE LAST BY TIMESTAMP;
       CREATE VHOST edge backup-materialized-stop-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/state';
       CREATE HTTP ENDPOINT INGESTOR ingestor FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO state INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       START;
       """
     When http payload is posted to host "backup-materialized-stop-{{test_id}}.example.com" path "/state"
@@ -675,15 +676,14 @@ Feature: Materialized backup and archived lifecycle resumption
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event
         ENCODE occurred_at AS RFC3339;
       CREATE SCHEMA sequence_key ( sequence I64 );
-      CREATE PARAMETRIZER by_sequence SCHEMA sequence_key TTL 30m;
+      CREATE PARAMETRIZER by_sequence SCHEMA sequence_key TTL 30m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY state SCHEMA event PARAMETRIZED BY by_sequence WITH MATERIALIZED STATE LAST BY TIMESTAMP;
       CREATE VHOST edge backup-paced-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR ingestor FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec TIMESTAMP AT occurred_at
         TO state INHERIT ALL PARAMETRIZED BY by_sequence SET sequence = message.sequence
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       START AT '2030-01-01T00:00:00Z' TIME RATE 2.5;
       """
     Given client "driver" is connected to node "node-1"
@@ -750,8 +750,7 @@ Feature: Materialized backup and archived lifecycle resumption
       CREATE HTTP ENDPOINT ingress ON edge PATH '/state';
       CREATE HTTP ENDPOINT INGESTOR ingestor FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
-        TO state INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        TO state INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       START;
       """
     When http payload is posted to host "backup-ipc-{{test_id}}.example.com" path "/state"

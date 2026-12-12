@@ -19,22 +19,20 @@ Feature: A client reads what a DROP discarded and what a STOP cut as typed data
       """
       CREATE SCHEMA unused ( id STRING );
       CREATE SCHEMA reading ( tenant STRING, value I64 );
-      CREATE SCHEMA summary ( tenant STRING, samples I64 );
       CREATE WIRE JSON SCHEMA reading_wire MODE STRICT ( tenant string, value integer );
       CREATE WIRE JSON CODEC reading_codec FROM WIRE SCHEMA reading_wire TO SCHEMA reading;
       CREATE SCHEMA tenant_key ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 1h;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 1h MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY readings SCHEMA reading PARAMETRIZED BY by_tenant;
-      CREATE RELAY summaries SCHEMA summary PARAMETRIZED BY by_tenant;
+      CREATE RELAY summaries SCHEMA reading PARAMETRIZED BY by_tenant;
       CREATE VHOST edge drop-report-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/readings';
       CREATE HTTP ENDPOINT INGESTOR reading_ingestor FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING reading_codec
         TO readings INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
-      CREATE WINDOW PROCESSOR counted FROM readings
-        WIDTH 3 MESSAGES STEP 3 MESSAGES PARAMETRIZED BY by_tenant
-        TO summaries SET tenant = FIRST(input.tenant), samples = COUNT(input.value);
+        FLUSH IMMEDIATE;
+      CREATE REORDERER counted FROM readings BY input.value MAX TIME 1h
+        PARAMETRIZED BY by_tenant TO summaries INHERIT ALL FLUSH EACH 1h MAX BATCH SIZE 1MiB;
       START;
       """
     When http payload is posted to node "node-1" with host "drop-report-{{test_id}}.example.com" path "/readings"
@@ -53,30 +51,30 @@ Feature: A client reads what a DROP discarded and what a STOP cut as typed data
       """
       {"tenant":"globex","value":4}
       """
-    # Each branch's window needs three rows, so both windows keep their two.
+    # The reorderer holds every row until its hour-long release time.
     Then within "60s" DESCRIBE DOMAIN section "processed" metric "messages_total" "received" relay "readings" across physical nodes totals 4
-    When this Plexus command request with execution reference "drop-window" is executed on the leader node
+    When this Plexus command request with execution reference "drop-reorderer" is executed on the leader node
       """
-      DROP WINDOW PROCESSOR counted;
+      DROP REORDERER counted;
       """
     Then the last command output contains
       """
-      window_processor 'counted' discarded rows resting in a window (4), state removed
+      reorderer 'counted' discarded held rows (4), state removed
       """
     And the typed drop report is
       """
-      window_processor counted: window_rows 4
+      reorderer counted: held_rows 4
       """
     And the last command carries no stop report
     # The same command again answers from its record, which keeps the report.
-    When this Plexus command request with execution reference "drop-window" is executed on the leader node
+    When this Plexus command request with execution reference "drop-reorderer" is executed on the leader node
       """
-      DROP WINDOW PROCESSOR counted;
+      DROP REORDERER counted;
       """
     Then the last command outcome is recovered from its earlier attempt
     And the typed drop report is
       """
-      window_processor counted: window_rows 4
+      reorderer counted: held_rows 4
       """
     # An entity that held nothing is listed with nothing discarded, so a program can confirm it.
     Given client "operator" is connected to the leader node
@@ -206,7 +204,7 @@ Feature: A client reads what a DROP discarded and what a STOP cut as typed data
       CREATE SCHEMA unused ( id STRING );
       CREATE SCHEMA event ( tenant STRING, id STRING );
       CREATE SCHEMA tenant_key ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 1h;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 1h MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY incoming SCHEMA event PARAMETRIZED BY by_tenant;
       CREATE RELAY copied SCHEMA event PARAMETRIZED BY by_tenant;
       CREATE RELAY kept SCHEMA event PARAMETRIZED BY by_tenant;
@@ -276,22 +274,20 @@ Feature: A client reads what a DROP discarded and what a STOP cut as typed data
     When these Plexus commands are executed on the leader node
       """
       CREATE SCHEMA reading ( tenant STRING, value I64 );
-      CREATE SCHEMA summary ( tenant STRING, samples I64 );
       CREATE WIRE JSON SCHEMA reading_wire MODE STRICT ( tenant string, value integer );
       CREATE WIRE JSON CODEC reading_codec FROM WIRE SCHEMA reading_wire TO SCHEMA reading;
       CREATE SCHEMA tenant_key ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 1h;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 1h MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY readings SCHEMA reading PARAMETRIZED BY by_tenant;
-      CREATE RELAY summaries SCHEMA summary PARAMETRIZED BY by_tenant;
+      CREATE RELAY ordered SCHEMA reading PARAMETRIZED BY by_tenant;
       CREATE VHOST edge stop-report-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/readings';
       CREATE HTTP ENDPOINT INGESTOR reading_ingestor FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING reading_codec
         TO readings INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
-      CREATE WINDOW PROCESSOR collection_window FROM readings
-        WIDTH 3 MESSAGES STEP 3 MESSAGES PARAMETRIZED BY by_tenant
-        TO summaries SET tenant = FIRST(input.tenant), samples = COUNT(input.value);
+        FLUSH IMMEDIATE;
+      CREATE REORDERER order_rows FROM readings BY input.value MAX TIME 1h
+        PARAMETRIZED BY by_tenant TO ordered INHERIT ALL FLUSH EACH 1h MAX BATCH SIZE 1MiB;
       START;
       """
     When http payload is posted to node "node-1" with host "stop-report-{{test_id}}.example.com" path "/readings"
@@ -310,8 +306,8 @@ Feature: A client reads what a DROP discarded and what a STOP cut as typed data
       """
       {"tenant":"globex","value":4}
       """
-    # The stop carries the four rows into the windows' saved state; only their acknowledgements,
-    # which nothing saves yet, are cut.
+    # The reorderer holds the four rows until its hour-long release time. They cannot be saved yet,
+    # so the stop cuts them.
     When this Plexus command request with execution reference "plain-stop" is executed on the leader node
       """
       STOP;
@@ -324,7 +320,7 @@ Feature: A client reads what a DROP discarded and what a STOP cut as typed data
       """
       domain: {{domain}}
       completed
-      window_processor collection_window: window_acknowledgements 4
+      reorderer order_rows: reorderer_rows 4
       """
     And the typed stop report has a report of every node
     And the last command carries no drop report
@@ -338,7 +334,7 @@ Feature: A client reads what a DROP discarded and what a STOP cut as typed data
       """
       domain: {{domain}}
       completed
-      window_processor collection_window: window_acknowledgements 4
+      reorderer order_rows: reorderer_rows 4
       """
     # A STOP that stops nothing has no stop to report.
     Given client "operator" is connected to the leader node
@@ -375,22 +371,22 @@ Feature: A client reads what a DROP discarded and what a STOP cut as typed data
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( tenant string, id string );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE SCHEMA tenant_key ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 1h;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 1h MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY outgoing SCHEMA event PARAMETRIZED BY by_tenant;
       CREATE VHOST edge enforced-report-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR event_ingestor FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO outgoing INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE HTTP CLIENT stuck_api CONFIG {
         'endpoint' = '{{http_receiver.stuck}}', 'timeout_ms' = 600000
       };
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         ATTACHED
-        TO stuck_api METHOD 'POST' PATH concat('/events/', input.tenant, '/', input.id)
+        TO stuck_api METHOD 'POST' PATH '/events'
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s WITHOUT BODY
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     When http payload is posted to node "node-1" with host "enforced-report-{{test_id}}.example.com" path "/events"
@@ -445,7 +441,7 @@ Feature: A client reads what a DROP discarded and what a STOP cut as typed data
   Scenario Outline: The report of an enforced STOP leaves out a record the destination took from a batch still on the wire on <cluster_size> nodes
     Given HTTP receiver "api" is running
     And HTTP receiver "api" answers unscripted requests with "hold response until released"
-    And HTTP receiver "api" answers requests for "/events/acme/1" with "respond 200"
+    And HTTP receiver "api" answers requests whose body contains '"id": "1"' with "respond 200"
     And runtime replication is configured with replica count 0 and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus commands
@@ -457,24 +453,25 @@ Feature: A client reads what a DROP discarded and what a STOP cut as typed data
       """
       CREATE SCHEMA event ( tenant STRING, id STRING );
       CREATE JAQ JSON CODEC event_codec TO SCHEMA event
-        WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
+        WITH JAQ TRANSFORMATIONS ON INGESTION '.[]' ON EMITTING '.';
       CREATE SCHEMA tenant_key ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 1h;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 1h MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY outgoing SCHEMA event PARAMETRIZED BY by_tenant;
       CREATE VHOST edge partly-enforced-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR event_ingestor FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO outgoing INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE HTTP CLIENT api CONFIG {
         'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 600000
       };
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         ATTACHED
-        TO api METHOD 'POST' PATH concat('/events/', input.tenant, '/', input.id)
-          MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s WITHOUT BODY
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO api METHOD 'POST' PATH '/events'
+          MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s ENCODE USING event_codec
+        INHERIT ALL
+        FLUSH IMMEDIATE;
       START;
       """
     When http payload is posted to node "node-1" with host "partly-enforced-{{test_id}}.example.com" path "/events"
@@ -511,7 +508,7 @@ Feature: A client reads what a DROP discarded and what a STOP cut as typed data
   Scenario Outline: The report of a completed STOP leaves out a record the destination took from a batch its emitter retries on <cluster_size> nodes
     Given HTTP receiver "api" is running
     And HTTP receiver "api" answers unscripted requests with "respond 503"
-    And HTTP receiver "api" answers requests for "/events/acme/1" with "respond 200"
+    And HTTP receiver "api" answers requests whose body contains '"id": "1"' with "respond 200"
     And runtime replication is configured with replica count 0 and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus commands
@@ -523,24 +520,25 @@ Feature: A client reads what a DROP discarded and what a STOP cut as typed data
       """
       CREATE SCHEMA event ( tenant STRING, id STRING );
       CREATE JAQ JSON CODEC event_codec TO SCHEMA event
-        WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
+        WITH JAQ TRANSFORMATIONS ON INGESTION '.[]' ON EMITTING '.';
       CREATE SCHEMA tenant_key ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 1h;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 1h MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY outgoing SCHEMA event PARAMETRIZED BY by_tenant;
       CREATE VHOST edge partly-completed-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR event_ingestor FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO outgoing INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE HTTP CLIENT api CONFIG {
         'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 5000
       };
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         ATTACHED
-        TO api METHOD 'POST' PATH concat('/events/', input.tenant, '/', input.id)
-          MODE ACK RETRY POLICY BACKOFF 1s MAX 1m WITHOUT BODY
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO api METHOD 'POST' PATH '/events'
+          MODE ACK RETRY POLICY BACKOFF 1s MAX 1m ENCODE USING event_codec
+        INHERIT ALL
+        FLUSH IMMEDIATE;
       START;
       """
     When http payload is posted to node "node-1" with host "partly-completed-{{test_id}}.example.com" path "/events"

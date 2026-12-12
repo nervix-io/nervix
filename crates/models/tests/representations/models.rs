@@ -171,6 +171,12 @@ fn bolero_models_and_statements_round_trip_through_their_archives() {
             let statement = arbitrary.statement();
             assert_eq!(crate::archive_round_trip!(&statement, Statement), statement);
 
+            let parametrizer = Model::Parametrizer(arbitrary.create_parametrizer());
+            assert_eq!(
+                crate::archive_round_trip!(&parametrizer, Model),
+                parametrizer
+            );
+
             let preview = arbitrary.statement_of(StatementVariant::ShowNodes);
             assert_eq!(crate::archive_round_trip!(&preview, Statement), preview);
             if let Statement::ShowNodes(preview) = preview

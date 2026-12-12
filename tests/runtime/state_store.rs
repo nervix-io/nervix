@@ -194,7 +194,12 @@ fn forced_recovery_preparation_survives_reopen_and_activation_is_idempotent() {
         store
             .persist_forced_recovery_preparation(
                 &transition,
-                &[(placement.clone(), prepared.clone())],
+                &[(
+                    placement.clone(),
+                    store
+                        .held_copy_of(&placement, &prepared)
+                        .expect("the prepared copy should be written"),
+                )],
             )
             .expect("forced recovery preparation should persist");
     }
@@ -217,7 +222,23 @@ fn forced_recovery_preparation_survives_reopen_and_activation_is_idempotent() {
             )
             .expect("persisted forced recovery should activate")
             .expect("the first activation should apply its checkpoint");
-        assert_eq!(activated, vec![(placement.clone(), prepared)]);
+        assert_eq!(
+            activated
+                .iter()
+                .map(|(placement, copy)| (placement.clone(), copy.lsm, copy.length))
+                .collect::<Vec<_>>(),
+            vec![(
+                placement.clone(),
+                prepared.lsm,
+                u64::try_from(prepared.payload.len()).expect("the payload length fits")
+            )]
+        );
+        assert_eq!(
+            store
+                .latest_snapshot(&placement)
+                .expect("the activated checkpoint should load"),
+            Some(prepared)
+        );
         store
             .persist_latest_snapshot(&placement, 6, &payload)
             .expect("post-activation state should persist");
@@ -302,7 +323,12 @@ fn forced_recovery_preserves_checkpoint_after_incarnation_change() {
         store
             .persist_forced_recovery_preparation(
                 &transition,
-                &[(placement.clone(), prepared.clone())],
+                &[(
+                    placement.clone(),
+                    store
+                        .held_copy_of(&placement, &prepared)
+                        .expect("the prepared copy should be written"),
+                )],
             )
             .expect("forced recovery preparation should persist");
     }
@@ -325,7 +351,23 @@ fn forced_recovery_preserves_checkpoint_after_incarnation_change() {
             )
             .expect("persisted forced recovery should activate")
             .expect("the first activation should apply its checkpoint");
-        assert_eq!(activated, vec![(placement.clone(), prepared)]);
+        assert_eq!(
+            activated
+                .iter()
+                .map(|(placement, copy)| (placement.clone(), copy.lsm, copy.length))
+                .collect::<Vec<_>>(),
+            vec![(
+                placement.clone(),
+                prepared.lsm,
+                u64::try_from(prepared.payload.len()).expect("the payload length fits")
+            )]
+        );
+        assert_eq!(
+            store
+                .latest_snapshot(&placement)
+                .expect("the activated checkpoint should load"),
+            Some(prepared)
+        );
         store
             .persist_latest_snapshot(&placement, 6, &payload)
             .expect("post-activation state should persist");
@@ -413,7 +455,12 @@ fn forced_recovery_preserves_checkpoint_after_fingerprint_change() {
         store
             .persist_forced_recovery_preparation(
                 &transition,
-                &[(placement.clone(), prepared.clone())],
+                &[(
+                    placement.clone(),
+                    store
+                        .held_copy_of(&placement, &prepared)
+                        .expect("the prepared copy should be written"),
+                )],
             )
             .expect("forced recovery preparation should persist");
     }
@@ -436,7 +483,23 @@ fn forced_recovery_preserves_checkpoint_after_fingerprint_change() {
             )
             .expect("persisted forced recovery should activate")
             .expect("the first activation should apply its checkpoint");
-        assert_eq!(activated, vec![(placement.clone(), prepared)]);
+        assert_eq!(
+            activated
+                .iter()
+                .map(|(placement, copy)| (placement.clone(), copy.lsm, copy.length))
+                .collect::<Vec<_>>(),
+            vec![(
+                placement.clone(),
+                prepared.lsm,
+                u64::try_from(prepared.payload.len()).expect("the payload length fits")
+            )]
+        );
+        assert_eq!(
+            store
+                .latest_snapshot(&placement)
+                .expect("the activated checkpoint should load"),
+            Some(prepared)
+        );
         store
             .persist_latest_snapshot(&placement, 6, &payload)
             .expect("post-activation state should persist");
@@ -633,7 +696,7 @@ fn checkpoint_header_decodes_from_unaligned_storage() {
     assert_eq!(decoded, expected);
 }
 
-/// Guest checkpoints and replica installations go through the store's storage workers and
+/// Guest checkpoints and replica installations run as ordinary blocking calls of the store and
 /// return only once a synchronization covered them. A replica installation hands back the
 /// checkpoint it wrote, and refuses one that is not newer than the checkpoint already stored for
 /// that generation.
@@ -718,7 +781,15 @@ fn forced_recovery_publishes_staged_guest_state_in_the_committed_generation() {
         target_schedule_fingerprint: [8; 32],
     };
     store
-        .persist_forced_recovery_preparation(&transition, &[(staged.clone(), snapshot.clone())])
+        .persist_forced_recovery_preparation(
+            &transition,
+            &[(
+                staged.clone(),
+                store
+                    .held_copy_of(&staged, &snapshot)
+                    .expect("the prepared copy should be written"),
+            )],
+        )
         .expect("the recovery preparation should persist");
     let mut committed = WasmStateGenerations::first();
     committed.begin_every_branch();
@@ -733,7 +804,13 @@ fn forced_recovery_publishes_staged_guest_state_in_the_committed_generation() {
         .expect("the first activation publishes its checkpoints");
 
     let published = wasm_guest_placement("acme", 2);
-    assert_eq!(activated, vec![(published.clone(), snapshot)]);
+    assert_eq!(
+        activated
+            .iter()
+            .map(|(placement, copy)| (placement.clone(), copy.lsm))
+            .collect::<Vec<_>>(),
+        vec![(published.clone(), snapshot.lsm)]
+    );
     assert_eq!(
         store
             .latest_snapshot(&published)
@@ -1082,7 +1159,7 @@ fn an_operation_under_a_replaced_assignment_is_refused() {
 }
 
 /// A complete section stays bounded through the owned storage path, retains one revision index,
-/// and cannot be replaced by a late writer or a transferred checkpoint with a smaller revision.
+/// and cannot be replaced by a late writer with a smaller revision.
 #[nervix_primitives::test]
 async fn inferencer_checkpoint_selects_the_newest_complete_bounded_generation() {
     let dir = tempfile::tempdir().expect("temporary runtime state directory");
@@ -1135,34 +1212,14 @@ async fn inferencer_checkpoint_selects_the_newest_complete_bounded_generation() 
                 .await
                 .expect("late writer is ignored")
         );
-        for transfer in [
-            None,
-            Some(PersistedRuntimeStateEntry {
-                lsm: 6,
-                payload: vec![2],
-            }),
-        ] {
-            assert_eq!(
-                store
-                    .select_latest_snapshot(&placement, transfer, limit)
-                    .expect("bounded checkpoint selection"),
-                Some(snapshot.clone())
-            );
-        }
-        let newer = PersistedRuntimeStateEntry {
-            lsm: 8,
-            payload: vec![3; 32],
-        };
         assert_eq!(
             store
-                .select_latest_snapshot(&placement, Some(newer.clone()), limit)
-                .expect("newer transfer is selected"),
-            Some(newer)
+                .select_latest_snapshot(&placement, limit)
+                .expect("bounded checkpoint selection"),
+            Some(snapshot.clone())
         );
         assert!(
-            store
-                .select_latest_snapshot(&placement, None, limit - 1)
-                .is_err(),
+            store.select_latest_snapshot(&placement, limit - 1).is_err(),
             "a stored value above the section bound is refused before decoding"
         );
         let view = store.db.snapshot();
@@ -1180,7 +1237,7 @@ async fn inferencer_checkpoint_selects_the_newest_complete_bounded_generation() 
     let store = open_store_on(&dir, executor);
     assert_eq!(
         store
-            .select_latest_snapshot(&placement, None, limit)
+            .select_latest_snapshot(&placement, limit)
             .expect("complete checkpoint survives reopen"),
         Some(snapshot)
     );
@@ -1191,7 +1248,7 @@ async fn inferencer_checkpoint_selects_the_newest_complete_bounded_generation() 
     };
     assert_eq!(
         store
-            .select_latest_snapshot(&replaced, None, limit)
+            .select_latest_snapshot(&replaced, limit)
             .expect("replacement identity is isolated"),
         None
     );
@@ -1213,7 +1270,7 @@ async fn inferencer_checkpoint_selects_the_newest_complete_bounded_generation() 
         .expect("schedule application removes the replaced identity");
     assert_eq!(
         store
-            .select_latest_snapshot(&placement, None, limit)
+            .select_latest_snapshot(&placement, limit)
             .expect("replaced identity is purged"),
         None
     );

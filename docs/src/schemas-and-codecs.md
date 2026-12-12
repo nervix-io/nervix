@@ -712,8 +712,9 @@ record:
 | Format | Container | Three members |
 | --- | --- | --- |
 | `WIRE JSON` | Array | `[{"seq":1},{"seq":2},{"seq":3}]` |
-| JAQ-native `JSON` | Array | `[{"seq": 1}, {"seq": 2}, {"seq": 3}]` |
-| `WIRE CBOR`, JAQ-native `CBOR` | Definite-length array | Major type 4 with the member count, then the members |
+| `JAQ JSON` | Value sequence separated by newlines | One JSON value per line |
+| `WIRE CBOR` | Definite-length array | Major type 4 with the member count, then the members |
+| `JAQ CBOR` | Value sequence of consecutive CBOR items | The three encoded values back to back |
 | `YAML` | One document holding a sequence | `[{seq: 1}, {seq: 2}, {seq: 3}]` |
 | `WIRE AVRO` | One datum of type `array` whose items are the codec's record schema | One block: the member count, the members, then the terminating zero |
 | `TOML` | One document with a single key, `batch` | `[[batch]]` sections, one per member |
@@ -731,10 +732,34 @@ inside the array:
 <134>1 2026-09-24T10:15:00Z app-01 checkout - - - ["<134>1 2026-09-24T10:15:00Z app-01 checkout - - - order accepted","<134>1 2026-09-24T10:15:01Z app-01 checkout - - - order shipped"]
 ```
 
-A consumer reads a container back with the same codec: a JAQ-native codec whose `ON INGESTION`
-unfolds the array, such as `'.[]'`, yields the members as separate messages within the
-[unfolding limit](#unfolding-payloads), and a protobuf codec whose `MESSAGE` is the batch message can
-unfold its repeated field, such as `'.events[]'`.
+For example, use this codec when the emitter and ingestor exchange JSON objects with a `seq`
+field.
+
+```plexus
+CREATE SCHEMA batch_event (seq I64);
+CREATE JAQ JSON CODEC batch_event_codec TO SCHEMA batch_event
+  WITH JAQ TRANSFORMATIONS
+    ON INGESTION '.'
+    ON EMITTING '.';
+```
+
+A batching emitter writes three such records as one payload containing three values.
+
+```text
+{"seq": 1}
+{"seq": 2}
+{"seq": 3}
+```
+
+Nervix inserts one newline between JSON members. A single member or the last member has no
+trailing newline. With `JAQ CBOR`, the writer places each encoded item directly after the previous
+one. An ingestor using `ON INGESTION '.'` reads each object as a message, in payload order. The
+[streaming decoder](#unfolding-payloads) can read each complete value independently.
+
+Use `ON EMITTING BATCH` when the receiver expects one value such as an array or an object with a
+`records` field. The receiving JAQ program can then unfold that value with `'.[]'` or
+`'.records[]'`. A protobuf codec whose `MESSAGE` is the batch message can unfold its repeated
+field with `'.events[]'`.
 
 ### Unfolding Payloads
 
@@ -766,24 +791,42 @@ absent or `null` value is accepted only for an `OPTIONAL` field, and every value
 field's type exactly. Messages carry no position of their own; a program that needs one computes
 it, for example with `range(length) as $i | .[$i] + {index: $i}`.
 
-A payload is decoded as a whole or rejected as a whole. A malformed value, a program evaluation
-error, an output that is not an object or does not fit the schema, or more than 65,536 messages
-rejects the entire payload, including the messages produced before the failure. The rejection is a
-decode failure of the payload, not a route message error: it is reported as a runtime error event
-and logged, `MODE NO ACK` continues with the next payload, and acknowledged modes retry or
-redeliver it as they do any payload that fails to decode. The diagnostic names the codec, the
-cause, and the zero-based position of the input value, plus the output's position when an output
-is at fault. It never quotes payload values, so a mismatched field is described by its JSON kind
-and a program evaluation error omits the evaluator's message, which is logged at `trace` level
-instead.
+A `JSON` or `CBOR` payload is read value by value, and a value's messages move on as soon as it is
+decoded: a payload never has to be read whole before its first messages reach their routes, and a
+payload unfolds into any number of messages. A malformed value, a program evaluation error, or an
+output that is not an object or does not fit the schema ends the payload at that point. The messages
+before the failure stay and move on, nothing after it is read, and the payload is consumed as a
+decode rejection. A `YAML`, `TOML`, `XML` or `PROTOBUF` payload needs its whole text, so its messages
+are kept all or none, and any such failure rejects all of them. A decode rejection is a decode
+failure of the payload, not a route message error: it is offered to the ingestor's own error
+arms, those it writes before its first `TO`, which report it as a runtime error event when none
+handles it, and the payload is consumed rather than presented again. The diagnostic names the codec, the cause, and the zero-based position of the input
+value, plus the output's position when an output is at fault. It never quotes payload values, so a
+mismatched field is described by its JSON kind and a program evaluation error omits the evaluator's
+message, which is logged at `trace` level instead.
 
-The messages of one payload join one [ingest group](ingestors.md) together, so they share its
-domain execution snapshot, and every one of them sees the payload's ingestor metadata and headers.
-Each message is filtered, constructed, parametrized, routed, and error-handled on its own, and ingestor
-metrics count messages. Ingestor acknowledgement stays per payload: a payload is acknowledged once
-every message it unfolded into has been acknowledged, a negative acknowledgement of any of them
-negatively acknowledges the whole payload so that its already acknowledged messages are delivered
-again with it, and a payload that unfolds into no messages is acknowledged as soon as it decodes.
+Decoding charges the node's relay memory for what it holds: the part of the payload it is reading,
+the value it parsed and every message it produced. It takes that memory before it holds it, and when
+there is no room it waits, holding nothing, so its ingestor stops reading meanwhile; a full node
+never refuses a payload for its size. Only a value that, with the part of the payload it was read
+from and the messages it unfolds into, needs more than the whole relay class is refused, as a decode
+rejection that names the class, after the messages of the values before it. A payload larger than
+the class is read in parts, and a `YAML`, `TOML`, `XML` or `PROTOBUF` payload whose decoding needs
+more than the whole class is refused at its first value. A hash map reads its resource file the
+same way: value by value through a `JAQ JSON` or `JAQ CBOR` codec, and one payload per line through
+every other codec ([Lookups](lookups.md)).
+
+The messages of a `JSON` or `CBOR` payload join the open [ingest group](ingestors.md), and once the
+group is full the rest of the payload goes on into the next one, so the messages of one large
+payload move on in groups of the normal size and may see several domain execution snapshots. The
+messages of a payload of any other format join one group together, so they share its domain
+execution snapshot. Every message sees its
+payload's ingestor metadata and headers, and is filtered, constructed, parametrized, routed, and
+error-handled on its own; ingestor metrics count messages. Ingestor acknowledgement stays per
+payload: a payload is acknowledged once it was read to its end or failed and every message it
+unfolded into has been acknowledged, a negative acknowledgement of any of them negatively
+acknowledges the whole payload so that its already acknowledged messages are delivered again with
+it, and a payload that unfolds into no messages is acknowledged as soon as it was read.
 `ACK PARALLEL MAX <n>` admits `n` payloads however many messages each unfolds into.
 
 ## Why The Split Matters

@@ -48,9 +48,12 @@ async fn runtime_report_chain_branch_routing_logs() {
     branch.routing_snapshot = None;
     let mut logs = ReportLogObserver::new();
     logs.observe(async {
-        branch
-            .retry_processor_pending_materialized(&named("calculate"))
-            .await;
+        let mut calculate = branch
+            .processors
+            .remove(&named::<ModelName>("calculate"))
+            .assured("the fixture branch holds its processor");
+        branch.retry_processor_parked(Some(&mut calculate)).await;
+        branch.processors.insert(named("calculate"), calculate);
         branch.retry_materialized_waiters(&named("profiles")).await;
         branch.tick(&snapshot).await;
         branch.force_flush(&snapshot).await;
@@ -362,9 +365,12 @@ async fn a_parked_message_that_still_waits_stays_parked_through_its_re_evaluatio
     let parked = completion.remote_progress();
     assert!(parked.1, "the parked root publishes its park");
 
-    branch
-        .retry_processor_pending_materialized(&processor)
-        .await;
+    let mut node = branch
+        .processors
+        .remove(&processor)
+        .assured("the fixture branch holds its processor");
+    branch.retry_processor_parked(Some(&mut node)).await;
+    branch.processors.insert(processor.clone(), node);
     branch.retry_materialized_waiters(&profiles).await;
 
     assert!(
@@ -436,6 +442,9 @@ async fn ownership_handoff_flushes_the_route_before_freezing_its_state() {
     let (stop, stop_rx) = watch::channel(None);
     let mut route_task = IngestorRouteTask {
         remote_ack_timing: runtime.remote_ack_timing().clone(),
+        held: super::held_batches::HeldBatchLine::detached(
+            nervix_models::HeldMemoryHolder::Buffers,
+        ),
         runtime_handle: runtime.clone(),
         domain: domain.clone(),
         ingestor: ingestor.clone(),
@@ -450,7 +459,6 @@ async fn ownership_handoff_flushes_the_route_before_freezing_its_state() {
                 parametrizer: None,
                 branch_ttl: None,
                 branch_max_branches: None,
-                general_error_policy: GeneralErrorPolicy::Log,
                 relays: HashMap::default(),
                 processors: HashMap::default(),
                 wasm_state_reset: None,
@@ -587,6 +595,9 @@ async fn force_flush_releases_held_ingestor_route_buffers() {
     let (stop, stop_rx) = watch::channel(None);
     let route_task = IngestorRouteTask {
         remote_ack_timing: runtime.remote_ack_timing().clone(),
+        held: super::held_batches::HeldBatchLine::detached(
+            nervix_models::HeldMemoryHolder::Buffers,
+        ),
         runtime_handle: runtime.clone(),
         domain: domain.clone(),
         ingestor: ingestor.clone(),
@@ -601,7 +612,6 @@ async fn force_flush_releases_held_ingestor_route_buffers() {
                 parametrizer: None,
                 branch_ttl: None,
                 branch_max_branches: None,
-                general_error_policy: GeneralErrorPolicy::Log,
                 relays: HashMap::default(),
                 processors: HashMap::default(),
                 wasm_state_reset: None,
@@ -685,4 +695,106 @@ async fn force_flush_releases_held_ingestor_route_buffers() {
         .await
         .expect("the route task should stop")
         .expect("the route task should not panic");
+}
+
+/// One unacknowledged single-row batch for the lane accounting tests below.
+fn lane_batch(user_id: u32) -> EntrypointInput {
+    RelayRecordBatch::single(
+        test_schema(&[("user_id", ParseAsType::U32)]),
+        None,
+        test_runtime_row([("user_id".to_string(), RuntimeValue::U32(user_id))]),
+        AckSet::empty(),
+    )
+    .expect("lane batch should build")
+}
+
+/// A checkpoint request taken while nothing is in hand or queued is answered at once.
+#[test]
+fn a_checkpoint_with_nothing_admitted_before_it_is_answered_at_once() {
+    let mut lanes = BranchDispatchLanes::default();
+    let (reply, _answer) = oneshot::channel();
+    assert!(matches!(
+        lanes.request_checkpoint(reply),
+        BranchCheckpointRequest::AnswerNow(_)
+    ));
+    assert!(!lanes.holds_checkpoint());
+}
+
+/// A held checkpoint is released by the hand-overs admitted before it and by nothing admitted
+/// after it.
+#[test]
+fn a_held_checkpoint_counts_only_the_hand_overs_admitted_before_it() {
+    let mut lanes = BranchDispatchLanes::default();
+    let first = lanes.admit(lane_batch(1));
+    let second = lanes.admit(lane_batch(2));
+    let earlier = [first.admission, second.admission];
+    lanes.queue(None, first);
+    lanes.queue(None, second);
+    let (reply, _answer) = oneshot::channel();
+    assert!(matches!(
+        lanes.request_checkpoint(reply),
+        BranchCheckpointRequest::Held
+    ));
+    assert!(lanes.holds_checkpoint());
+
+    let later = lanes.admit(lane_batch(3));
+    assert!(later.admission > earlier[1]);
+    lanes.release(later.admission);
+    lanes.release(earlier[0]);
+    assert!(
+        lanes.take_released_checkpoint().is_none(),
+        "one hand-over admitted before the request is still queued"
+    );
+    lanes.release(earlier[1]);
+    assert!(lanes.take_released_checkpoint().is_some());
+    assert!(!lanes.holds_checkpoint());
+}
+
+/// Refusing the queued hand-overs of an expired or evicted branch releases them from a held
+/// checkpoint, the hand-overs admitted after the request alike, which it never counted.
+#[test]
+fn refusing_queued_hand_overs_releases_a_held_checkpoint() {
+    let mut lanes = BranchDispatchLanes::default();
+    let first = lanes.admit(lane_batch(1));
+    lanes.queue(None, first);
+    let (reply, _answer) = oneshot::channel();
+    assert!(matches!(
+        lanes.request_checkpoint(reply),
+        BranchCheckpointRequest::Held
+    ));
+    let later = lanes.admit(lane_batch(2));
+    lanes.queue(None, later);
+
+    lanes.reject_queued(&None, "branch generation expired before queued dispatch");
+    assert!(lanes.take_released_checkpoint().is_some());
+}
+
+/// A hand-over queued behind its branch's dispatch in hand counts as waiting for room, and
+/// leaves the line once the lanes hand it on.
+#[test]
+fn a_queued_hand_over_counts_as_waiting_until_the_lanes_hand_it_on() {
+    let memory = nervix_execution::HeldMemory::new();
+    let waiting = || {
+        memory
+            .report()
+            .bytes_of(nervix_models::HeldMemoryHolder::WaitingForRoom)
+            .expect("a report lists every kind of holder")
+    };
+    let mut lanes =
+        BranchDispatchLanes::new(memory.line(nervix_models::HeldMemoryHolder::WaitingForRoom));
+    let batch = crate::runtime::test_fixtures::input_batch();
+    let carried = batch.held_bytes();
+    let admitted = lanes.admit(batch);
+    assert_eq!(
+        waiting(),
+        0,
+        "a hand-over dispatched at once waits for nothing"
+    );
+    lanes.queue(None, admitted);
+    assert_eq!(waiting(), carried);
+    let next = lanes
+        .take_next(&None)
+        .expect("the queued hand-over is next for its branch");
+    drop(next);
+    assert_eq!(waiting(), 0);
 }

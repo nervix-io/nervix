@@ -1914,7 +1914,7 @@ struct MembershipJudgments {
     refused: RefusedRuns,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct StateMachineData {
     cluster_identity: Option<Arc<ClusterIdentityRecord>>,
     licensing: Option<Arc<LicensingRecord>>,
@@ -1943,7 +1943,43 @@ struct StateMachineData {
     command_executions: command_execution::CommandExecutionRecords,
 }
 
+#[cfg(test)]
+impl Default for StateMachineData {
+    fn default() -> Self {
+        Self::empty(Arc::default())
+    }
+}
+
 impl StateMachineData {
+    fn empty(licensing_environment: Arc<LicensingEnvironment>) -> Self {
+        Self {
+            cluster_identity: None,
+            licensing: None,
+            licensing_environment,
+            licensing_verification: None,
+            parameters: None,
+            password_work: None,
+            last_applied_log_id: None,
+            last_membership: Arc::default(),
+            runtime_revision: 0,
+            schedule: ScheduleRecords::default(),
+            domains: Records::default(),
+            domain_clock_authorities: Records::default(),
+            users: Records::default(),
+            resources: ResourceRecords::default(),
+            cordoned_node_ids: Records::default(),
+            node_admission_fences: Records::default(),
+            node_records: Records::default(),
+            node_losses: Records::default(),
+            domain_mutations: Records::default(),
+            domain_restore_installations: Records::default(),
+            transactions: Records::default(),
+            transaction_commit_plans: transaction_plan::TransactionCommitPlanRecords::default(),
+            transaction_reports: TransactionReportRecords::default(),
+            command_executions: command_execution::CommandExecutionRecords::default(),
+        }
+    }
+
     fn raise_password_work(&mut self, cost: nervix_models::PasswordCost) {
         if self
             .password_work
@@ -11320,9 +11356,9 @@ mod tests {
     /// instance.
     fn mqtt_domain(raw: &str, topic: &str) -> ScheduledDomain {
         use nervix_models::{
-            CreateIngestor, GeneralErrorPolicy, IngestQuiesceMode, IngestorEntity,
-            IngestorInstances, Model, MqttIngestMode, MqttIngestor, MqttQos, MqttSession,
-            MqttTopicFilter, MqttTopicIngestor, NodeSchedule, ProcessorOutputs, SchemaFingerprint,
+            CreateIngestor, IngestQuiesceMode, IngestorEntity, IngestorInstances, Model,
+            MqttIngestMode, MqttIngestor, MqttQos, MqttSession, MqttTopicFilter, MqttTopicIngestor,
+            NodeSchedule, ProcessorOutputs, SchemaFingerprint,
         };
         let input = MqttTopicIngestor {
             client: "broker".try_into().assured("a valid client name"),
@@ -11343,7 +11379,7 @@ mod tests {
                 codec: "codec".try_into().assured("a valid codec name"),
             }),
             timestamp_source: None,
-            general_error_policy: GeneralErrorPolicy::Log,
+            error_arms: nervix_models::ErrorArms::NONE,
             filter_where: None,
         });
         let mut node = NodeSchedule::new(ingestor, SchemaFingerprint::from_digest([1; 32]));

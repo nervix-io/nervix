@@ -147,31 +147,31 @@ its bound. TLS verifies the original host from `addr`, whichever address accepte
 new sender after a failure resolves again, so an expired answer can be replaced without restarting
 the node.
 
-Every key means one thing, and belongs to the side that reads it:
+Write shared settings in `CONFIG`. Put listener settings in `INGESTOR` and collector settings
+in `EMITTER`. A client can serve both entities when its shared settings fit both.
 
-| Config key | Read by | Required | Meaning |
+| Config key | Block | Required | Meaning |
 | --- | --- | --- | --- |
-| `protocol` | Both | Yes | `udp`, `tcp`, or `tls` |
-| `addr` | Both | Yes | `host:port`. A listener's bind address, which must be a literal IP address and port; a collector's destination, which may be a name |
-| `framing` | Both | No | TCP or TLS only: `octet-counting` or `non-transparent`, and only `octet-counting` over TLS. A collector writes `octet-counting` without it; a TCP listener reads each frame's own framing without it |
-| `connect_timeout_ms` | Both | No | For a collector, positive whole milliseconds opening a new sender may take, name resolution, address attempts and TLS included; for a listener, TLS only, how long each accepted connection's TLS handshake may take. Defaults to 30 seconds |
-| `tls_cert_file` | Both | TLS listener | TLS only: a listener's server certificate, or a collector's optional client certificate |
-| `tls_key_file` | Both | TLS listener | TLS only: the private key paired with `tls_cert_file` |
-| `max_message_size` | Listener | No | The most bytes one message may hold; defaults to `131072` |
-| `idle_timeout_ms` | Listener | No | TCP or TLS only: positive whole milliseconds an accepted connection may send nothing while the listener reads it before the listener closes it; unbounded when omitted |
-| `tls_client_ca_file` | Listener | No | TLS only: the authority client certificates must chain to, which turns on client-certificate verification |
-| `timeout_ms` | Collector | No | Positive whole milliseconds writing and flushing one frame may take; unbounded when omitted |
-| `tls_ca_file` | Collector | No | TLS only: a server trust root |
+| `protocol` | `CONFIG` | Yes | `udp`, `tcp`, or `tls` |
+| `addr` | `CONFIG` | Yes | `host:port`. A listener binds a literal IP address and port. A collector's destination may be a name |
+| `framing` | `CONFIG` | No | TCP permits `octet-counting` and `non-transparent`. TLS uses `octet-counting`. A collector defaults to `octet-counting`. A TCP listener reads each frame's own framing when omitted |
+| `connect_timeout_ms` | `CONFIG` | No | Positive whole milliseconds. A collector spends this time opening a sender, including name resolution, address attempts and TLS. A TLS listener limits each accepted connection's TLS handshake. Defaults to 30 seconds |
+| `tls_cert_file` | `CONFIG` | TLS listener | The listener's TLS server certificate or the collector's optional TLS client certificate |
+| `tls_key_file` | `CONFIG` | TLS listener | The TLS private key paired with `tls_cert_file` |
+| `max_message_size` | `INGESTOR` | No | The most bytes one message may hold. Defaults to `131072` |
+| `max_connections` | `INGESTOR` | TCP or TLS listener | The connection limit per node. The listener accepts and immediately closes additional connections. The sender retries by its own rules. The operator supplies the limit without a default |
+| `idle_timeout_ms` | `INGESTOR` | No | A TCP or TLS listener closes a connection after this many silent milliseconds while reading. Omitting it leaves the wait unbounded |
+| `tls_client_ca_file` | `INGESTOR` | No | TLS client certificates must chain to this authority when it is supplied |
+| `timeout_ms` | `EMITTER` | No | Positive whole milliseconds for writing and flushing one frame. Omitting it leaves the wait unbounded |
+| `tls_ca_file` | `EMITTER` | No | A TLS server trust root |
 
 The generated [SYSLOG client reference](connector-capabilities.md#syslog-client) states the same
 keys from the client declaration.
 
-The client alone cannot know its side, so the statement that binds it checks the keys that side
-reads: `CREATE SYSLOG LISTENER INGESTOR` and `ALTER SYSLOG LISTENER INGESTOR ... SET FROM` or
-`SET CLIENT` for a listener, `CREATE SYSLOG COLLECTOR EMITTER` and
-`ALTER SYSLOG COLLECTOR EMITTER ... SET CLIENT` for a collector, and the transaction that replaces a
-client its entities reference with `DROP CLIENT` and `CREATE SYSLOG CLIENT`. A key only the other
-side reads refuses the statement, naming the key and the side that reads it.
+A listener uses `CONFIG` and `INGESTOR`. A collector uses `CONFIG` and `EMITTER`.
+Nervix checks those settings when an entity binds to a client and whenever that client's settings
+change. For example, changing a bound listener's client from `udp` to `tcp` requires an
+`INGESTOR` connection limit in the resulting configuration.
 
 TLS file paths use normal client resource mounts. For example:
 
@@ -182,9 +182,9 @@ CREATE SYSLOG CLIENT syslog_tls
     'protocol' = 'tls',
     'addr' = '0.0.0.0:6514',
     'tls_cert_file' = '{{ syslog_identity }}/server.crt',
-    'tls_key_file' = '{{ syslog_identity }}/server.key',
-    'tls_client_ca_file' = '{{ syslog_identity }}/clients-ca.crt'
-  };
+    'tls_key_file' = '{{ syslog_identity }}/server.key'
+  }
+  INGESTOR { 'max_connections' = '64', 'tls_client_ca_file' = '{{ syslog_identity }}/clients-ca.crt' };
 ```
 
 For a TLS listener, `tls_cert_file` and `tls_key_file` are both required. Supplying
@@ -230,8 +230,8 @@ Every live Nervix node runs the listener on the client's configured `addr`. The 
 leader-owned and has no placement owner: leadership changes do not move or restart it. A restarted
 node starts its listener again after restoring the active graph, and a node joining the cluster
 starts one after receiving that graph. In Kubernetes, a Service can therefore target the syslog
-port on every Nervix pod. Routes, parametrization, flush policy, error arms, and general error
-policy follow the normal ingestor contract.
+port on every Nervix pod. Routes, parametrization, flush policy, and the ingestor's own and its
+routes' error arms follow the normal ingestor contract.
 
 Every received frame exposes this transport metadata:
 
@@ -286,9 +286,12 @@ queued, and hands every frame it completes to the listener's shared intake queue
 completed frame and reads nothing more until the queue has room, so TCP flow control holds its sender back and no
 frame is dropped.
 
-These are per-connection limits. The listener has no connection-count limit, so the total of its
-frame-assembly buffers and completed frames waiting for the queue is unbounded. The shared
-intake queue does not bound that total; the generated [capability declaration](connector-capabilities.md#syslog-listener-ingest)
+These are per-connection limits. A TCP or TLS listener holds at most its client's
+`max_connections` connections on each node, so its frame-assembly buffers and completed frames
+waiting for the queue hold at most `max_connections` times two `max_message_size` bytes, plus an
+octet count and the read chunk for each connection, and TLS record buffers for a TLS listener. A
+connection beyond the ceiling is accepted and closed at once; the connections the listener holds
+keep reading. The generated [capability declaration](connector-capabilities.md#syslog-listener-ingest)
 reports these buffers separately.
 
 A frame may arrive split across any number of reads, including inside its octet count or between
@@ -380,21 +383,21 @@ closes on its own, as [TCP](#tcp) describes.
 ## Emitter
 
 The `SYSLOG COLLECTOR` emitter requires a codec and supports only `MODE NO ACK`, with an explicit
-retry policy:
+retry policy. Over a `tcp` or `tls` client the mode also says what happens to the frames of a write
+whose connection breaks, as [Frames lost in flight](#frames-lost-in-flight) describes:
 
 ```plexus
 CREATE SYSLOG COLLECTOR EMITTER syslog_forward
   FROM syslog_events
   TO syslog_target
-  MODE NO ACK RETRY POLICY BACKOFF 1s MAX 30s
+  MODE NO ACK RETRY POLICY BACKOFF 1s MAX 30s ON LOST IN FLIGHT RESEND
   ENCODE USING syslog_codec
   INHERIT ALL
-  FLUSH IMMEDIATE
-  ON GENERAL ERROR LOG;
+  FLUSH IMMEDIATE;
 ```
 
-Here `syslog_events` is an existing relay, `syslog_target` is a collector's `SYSLOG CLIENT`, and
-`syslog_codec` is an encode-capable codec for the relay's schema. The codec may use any supported
+Here `syslog_events` is an existing relay, `syslog_target` is a collector's `SYSLOG CLIENT` over
+`tcp`, and `syslog_codec` is an encode-capable codec for the relay's schema. The codec may use any supported
 wire format; the transport does not require the predefined `SYSLOG` wire schema. The statement
 that binds the client refuses listener-only keys, as [Client](#client) describes.
 
@@ -403,8 +406,8 @@ server. A configuration it cannot open with, such as a key file that holds no ke
 domain from starting: `DESCRIBE EMITTER` shows the emitter with `status: ERROR` and the reason, as it
 does for every other emitter. Replace the client to repair it.
 
-Header invocations are not supported. Every emitter still requires its normal flush policy and
-general error policy, and may write error arms. Branch identity collapses only after successful
+Header invocations are not supported. Every emitter still requires its normal flush policy, and may
+write error arms. Branch identity collapses only after successful
 external emission.
 
 ### UDP
@@ -430,9 +433,34 @@ non-transparent TLS framing. The same ten-digit count limit applies.
 For every transport, success means the local socket accepted and flushed the complete frame. No
 remote delivery acknowledgment exists. Because every frame is flushed before its publish returns,
 the sender holds nothing between publishes, so stopping the emitter leaves it nothing of its own to
-send. Connection establishment and write failures are infrastructure errors: the current batch is
-retained, the connection is rebuilt, and delivery is retried on the declared backoff. Records
-accepted before a later failure in the same batch may be delivered more than once.
+send. A record is delivered once every frame of its write was written. Connection establishment
+and write failures are infrastructure errors: the connection is rebuilt, and the records the write
+never sent are retried on the declared backoff. Over UDP every datagram is its own transfer, so a
+failed datagram leaves every record of the write for retry, records whose datagrams were already
+sent included, and those may arrive more than once.
+
+### Frames lost in flight
+
+Over `tcp` or `tls`, the frames of one write travel one after another on one connection, and a
+server reads them as they arrive or buffers them; nothing it answers tells which. When the
+connection breaks during a write, the frames the write already put on it, and the frame it broke in
+once the socket accepted any byte of it, may or may not have reached the server. The collector
+reports those frames as lost in flight, and the emitter settles them by the statement's
+`ON LOST IN FLIGHT`, which a collector over `tcp` or `tls` must write and one over `udp` must not:
+
+- `RESEND` writes them again with the rest of the write, so a server that read them receives them
+  twice, and one that dropped a partial frame receives it whole.
+- `ASSUME DELIVERED` counts them as delivered and acknowledges them upstream, so a server that had
+  not read them never receives them.
+- `FAIL` gives each frame's record an `unavailable` error of the `publish` operation saying its
+  outcome is unknown, which the emitter's error arms handle.
+
+The frames after the one the connection broke in were never written, and they are sent again under
+every action. `GIVE UP AFTER` still limits how long they, and the frames `RESEND` keeps, are
+retried. A collector moved between a `udp` and a `tcp` or `tls` client writes its clause change in
+the same statement, such as `SET CLIENT stream, SET ON LOST IN FLIGHT RESEND`; [Lost in
+flight](emitters.md#lost-in-flight) describes the clause, its checks and how `DESCRIBE EMITTER`
+counts every occurrence.
 
 With `timeout_ms`, writing and flushing one frame that does not finish within that bound is a write
 failure: a server that stops reading fills the connection's buffers, and the write that waits on
@@ -462,7 +490,7 @@ payload values.
 | UDP payload emission | 65,507 bytes |
 | Octet-counted emission | At most 9,999,999,999 payload bytes; the prefix adds at most 10 decimal digits and one space |
 | Non-transparent TCP emission | A payload contains no LF; framing appends one LF |
-| Concurrent TCP/TLS connections | Unbounded count; each holds at most `max_message_size` bytes, plus one octet count and its space, of what it has read but not yet queued |
+| Concurrent TCP/TLS connections | `max_connections` on each node, which a TCP or TLS listener's client must write; one more is closed at once. Each holds at most `max_message_size` bytes, plus one octet count and its space, of what it has read but not yet queued |
 | TCP/TLS intake queue | The node's `syslog-intake-queue-capacity` frames, shared by a listener's connections; a full queue holds the connections back |
 | TLS handshake of an accepted connection | `connect_timeout_ms`, default 30 seconds |
 | Accepted connection sending nothing | `idle_timeout_ms`; unbounded when omitted |

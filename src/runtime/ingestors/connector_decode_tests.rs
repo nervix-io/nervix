@@ -30,7 +30,7 @@ const WHOLE_POLL: NonZeroUsize = NonZeroUsize::MAX;
 
 /// The report the fixture's ingestor logs for a payload its codec refused.
 const REJECTION: &str =
-    "ingestor 'event_source' general error in domain 'default': decode rejection ";
+    "ingestor 'event_source' message error in domain 'default': decode rejection ";
 
 fn message(payload: &[u8]) -> IngestorIntakeMessage<'_> {
     IngestorIntakeMessage {
@@ -222,11 +222,11 @@ async fn a_poll_its_codec_refuses_whole_enters_nothing() {
     let polled = host
         .intake_poll(
             IngestorPoll {
-                messages: vec![IngestorPollMessage {
+                answer: nervix_connector::IngestorPollAnswer::Messages(vec![IngestorPollMessage {
                     payload: REFUSED.to_vec(),
                     headers: RetainedIngestHeaders::none(),
                     metadata: nervix_connector::RetainedIngestMetadata::none(0),
-                }],
+                }]),
                 undecodable: Vec::new(),
                 dropped_header_values: 0,
                 observed_at: Timestamp::from_unix_nanos(1),
@@ -236,7 +236,7 @@ async fn a_poll_its_codec_refuses_whole_enters_nothing() {
         .await;
 
     assert!(
-        matches!(polled, Ok(false)),
+        matches!(polled, Ok(PollIntake { entered: false, .. })),
         "no message of the poll enters the ingest group: {polled:?}"
     );
     let report = next_error(&mut errors).await;
@@ -257,7 +257,7 @@ async fn a_poll_consumes_a_message_its_codec_refuses_and_delivers_the_rest() {
     let polled = host
         .intake_poll(
             IngestorPoll {
-                messages: vec![
+                answer: nervix_connector::IngestorPollAnswer::Messages(vec![
                     IngestorPollMessage {
                         payload: REFUSED.to_vec(),
                         headers: RetainedIngestHeaders::none(),
@@ -268,7 +268,7 @@ async fn a_poll_consumes_a_message_its_codec_refuses_and_delivers_the_rest() {
                         headers: RetainedIngestHeaders::none(),
                         metadata: nervix_connector::RetainedIngestMetadata::none(0),
                     },
-                ],
+                ]),
                 undecodable: Vec::new(),
                 dropped_header_values: 0,
                 observed_at: Timestamp::from_unix_nanos(1),
@@ -278,7 +278,7 @@ async fn a_poll_consumes_a_message_its_codec_refuses_and_delivers_the_rest() {
         .await;
 
     assert!(
-        matches!(polled, Ok(true)),
+        matches!(polled, Ok(PollIntake { entered: true, .. })),
         "the poll's other message enters the ingest group: {polled:?}"
     );
     let report = next_error(&mut errors).await;
@@ -294,7 +294,7 @@ async fn a_poll_consumes_a_message_its_codec_refuses_and_delivers_the_rest() {
 }
 
 /// A message a poll read but its connector could not decode is consumed as a decode rejection of
-/// the connector under the ingestor's `ON GENERAL ERROR`: it is reported with its class and the
+/// the connector, which no arm of the ingestor handles: it is reported with its class and the
 /// connector's whole cause, counted and described as the ingestor's last decode rejection, and the
 /// poll's other messages are delivered.
 #[nervix_primitives::test]
@@ -313,11 +313,11 @@ async fn a_poll_consumes_a_message_its_connector_could_not_decode_and_delivers_t
     let polled = host
         .intake_poll(
             IngestorPoll {
-                messages: vec![IngestorPollMessage {
+                answer: nervix_connector::IngestorPollAnswer::Messages(vec![IngestorPollMessage {
                     payload: br#"{"user_id":11}"#.to_vec(),
                     headers: RetainedIngestHeaders::none(),
                     metadata: nervix_connector::RetainedIngestMetadata::none(0),
-                }],
+                }]),
                 undecodable: vec![error_stack::Report::new(NotANumber).change_context(
                     nervix_connector::IngestorError::Decode {
                         connector: "fixture",
@@ -331,7 +331,7 @@ async fn a_poll_consumes_a_message_its_connector_could_not_decode_and_delivers_t
         .await;
 
     assert!(
-        matches!(polled, Ok(true)),
+        matches!(polled, Ok(PollIntake { entered: true, .. })),
         "the poll's decoded message enters the ingest group: {polled:?}"
     );
     let report = next_error(&mut errors).await;

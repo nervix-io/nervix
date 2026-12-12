@@ -51,7 +51,7 @@ Feature: Large native restore metadata
       CREATE WIRE JSON SCHEMA metric_wire MODE STRICT ( value integer, tenant string );
       CREATE WIRE JSON CODEC metric_codec FROM WIRE SCHEMA metric_wire TO SCHEMA metric;
       CREATE SCHEMA tenant_branch ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 30m;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 30m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY raw_metrics SCHEMA metric PARAMETRIZED BY by_tenant;
       CREATE RELAY filtered_metrics SCHEMA result PARAMETRIZED BY by_tenant;
       CREATE KAFKA CLIENT kafka_ingress CONFIG {
@@ -66,8 +66,7 @@ Feature: Large native restore metadata
           INHERIT ALL
           PARAMETRIZED BY by_tenant
           SET tenant = message.tenant
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE WASM PROCESSOR filter_even_rows FROM raw_metrics
         USING RESOURCE wasm_filter VERSION 1
         FILE 'processors/filter_even.wasm'
@@ -76,8 +75,7 @@ Feature: Large native restore metadata
         MAX TABLE ELEMENTS 4096
         PARAMETRIZED BY by_tenant
         TO filtered_metrics
-        SET tenant = branch.tenant, note = coalesce(note, "even")
-        ON GLOBAL ERROR LOG;
+        SET tenant = branch.tenant, note = coalesce(note, "even");
       CREATE SUBSCRIPTION filtered_metrics_subscription TO filtered_metrics;
       START;
       """
@@ -139,11 +137,11 @@ Feature: Large native restore metadata
       """
     Then within "120s" DESCRIBE INGESTOR "metric_ingestor" on the leader node contains
       """
-      kafka observed partitions: 0
+      KAFKA observed partitions: 0
       """
     And within "120s" DESCRIBE INGESTOR "metric_ingestor" on the leader node contains
       """
-      kafka instance 0 partitions: 0
+      KAFKA instance 0 partitions: 0
       """
     And within "120s" DESCRIBE INGESTOR "metric_ingestor" on the leader node contains
       """
@@ -188,6 +186,7 @@ Feature: Large native restore metadata
       | cluster_size | save_mib | branches | restored_inputs | restore_owners |
       | 3            | 1        | 2        | 4               | 2              |
 
+  # This archive adds 1,024 lifecycle entries to the two live branches of one owner.
   @long_running
   Scenario Outline: Native lifecycle and Kafka metadata above the bulk budget back up within it and resume exactly on <cluster_size> nodes
     Given Kafka is running
@@ -210,7 +209,7 @@ Feature: Large native restore metadata
       CREATE WIRE JSON SCHEMA metric_wire MODE STRICT ( value integer, tenant string );
       CREATE WIRE JSON CODEC metric_codec FROM WIRE SCHEMA metric_wire TO SCHEMA metric;
       CREATE SCHEMA tenant_branch ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 30m;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 30m MAX BRANCHES 2048 EVICT LRU;
       CREATE RELAY raw_metrics SCHEMA metric PARAMETRIZED BY by_tenant;
       CREATE RELAY filtered_metrics SCHEMA result PARAMETRIZED BY by_tenant;
       CREATE KAFKA CLIENT kafka_ingress CONFIG {
@@ -225,8 +224,7 @@ Feature: Large native restore metadata
           INHERIT ALL
           PARAMETRIZED BY by_tenant
           SET tenant = message.tenant
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE WASM PROCESSOR filter_even_rows FROM raw_metrics
         USING RESOURCE wasm_filter VERSION 1
         FILE 'processors/filter_even.wasm'
@@ -235,8 +233,7 @@ Feature: Large native restore metadata
         MAX TABLE ELEMENTS 4096
         PARAMETRIZED BY by_tenant
         TO filtered_metrics
-        SET tenant = branch.tenant, note = coalesce(note, "even")
-        ON GLOBAL ERROR LOG;
+        SET tenant = branch.tenant, note = coalesce(note, "even");
       START;
       """
     When round 1 of Kafka messages for 2 restore tenants is published to topic "backup_native_in_{{test_id}}"

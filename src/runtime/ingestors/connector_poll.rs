@@ -1,10 +1,12 @@
-//! A paced poll's intake: how the messages one poll returned enter the graph in bounded batches.
+//! A paced poll's intake: how the messages one poll returned enter the graph in bounded batches, or
+//! as they arrive.
 //!
 //! Layer: data plane.
 //!
 //! - **Owns.** Reporting the records a poll could not read, counting header values its connector
 //!   dropped, splitting the messages it did read into intake batches no larger than the bound the
-//!   ingestor's entity declares, and starting an ingest group of its own for each batch.
+//!   ingestor's entity declares, starting an ingest group of its own for each batch, and handing an
+//!   answer that arrives as it is read to its arriving intake.
 //! - **Depends on.** The connector ingestor contract's poll result and the ingestor host's
 //!   unacknowledged intake, quiesce control and ingest group flush.
 //! - **Must not know.** A connector driver, the domain cadence that schedules the poll, or the
@@ -15,9 +17,19 @@
     nervix::layer(data_plane, reason = "owns the data plane boundary declared above")
 )]
 
-use nervix_connector::IngestorPollMessage;
+use nervix_connector::{IngestorPollAnswer, IngestorPollMessage};
 
 use super::*;
+
+/// What taking in one poll's answer did.
+#[derive(Debug)]
+pub(super) struct PollIntake {
+    /// Whether any message entered an ingest group. The caller flushes the group holding the last.
+    pub(super) entered: bool,
+    /// How an answer read as it arrived ended, which decides the poll's outcome; none for
+    /// messages read whole, whose outcome was known when the poll returned.
+    pub(super) arriving: Option<ArrivingAnswerEnd>,
+}
 
 /// The intake batches one poll's messages enter the graph in: consecutive runs of at most `bound`
 /// messages, in the order the ingestor returned them, each observed at the poll's instant.
@@ -62,56 +74,100 @@ impl Iterator for PollIntakeBatches {
 }
 
 impl RuntimeIngestorHost {
-    /// Takes in the messages `poll` returned, in intake batches of at most `intake_batch` messages.
-    /// Each batch after the first starts an ingest group of its own: the group holding the batch
-    /// before it flushes first, so a large poll is never one group of any size. Answers whether any
-    /// message entered an ingest group; the caller flushes the group holding the last.
+    /// Takes in what `poll` answered: messages read whole in intake batches of at most
+    /// `intake_batch` messages, or one answer as it arrives. Each batch after the first starts an
+    /// ingest group of its own: the group holding the batch before it flushes first, so a large
+    /// poll is never one group of any size.
     pub(super) async fn intake_poll(
         &mut self,
         poll: IngestorPoll,
         intake_batch: NonZeroUsize,
-    ) -> IngestorIntakeResult<bool> {
-        let bytes = raw_payload_bytes(
-            poll.messages
-                .iter()
-                .map(|message| message.payload.as_slice()),
-        );
-        self.interactions.reads.payloads(poll.messages.len(), bytes);
-        if poll.dropped_header_values > 0 {
+    ) -> IngestorIntakeResult<PollIntake> {
+        let IngestorPoll {
+            answer,
+            undecodable,
+            dropped_header_values,
+            observed_at,
+        } = poll;
+        // Messages read whole count, undecoded, from now on, and each intake batch takes its
+        // messages' count with it. An answer read as it arrives counts what it holds as it reads it.
+        let mut held = self.held_payloads.hold(0);
+        if let IngestorPollAnswer::Messages(messages) = &answer {
+            let bytes =
+                raw_payload_bytes(messages.iter().map(|message| message.payload.as_slice()));
+            self.interactions.reads.payloads(messages.len(), bytes);
+            held.resize(bytes);
+        }
+        if dropped_header_values > 0 {
             self.interactions
                 .header_values_dropped
-                .inc_by(poll.dropped_header_values.arch_into());
+                .inc_by(dropped_header_values.arch_into());
         }
         // The source would answer the same message the same way on the next poll, so each message
         // the connector could not decode is consumed as a decode rejection, and the rest of the
         // poll goes on.
-        for undecodable in &poll.undecodable {
+        for undecodable in &undecodable {
             nervix_primitives::task::consume_budget().await;
-            self.consume_undecodable(undecodable, poll.observed_at);
+            self.consume_undecodable(undecodable, observed_at).await;
         }
+        let messages = match answer {
+            IngestorPollAnswer::Messages(messages) => messages,
+            IngestorPollAnswer::Arriving(arriving) => {
+                let intake = self.intake_arriving(arriving).await?;
+                self.interactions
+                    .reads
+                    .payloads(1, intake.end.bytes().arch_into());
+                return Ok(PollIntake {
+                    entered: intake.entered,
+                    arriving: Some(intake.end),
+                });
+            }
+        };
         let mut entered = false;
-        for payload in PollIntakeBatches::new(poll.messages, intake_batch, poll.observed_at) {
+        for payload in PollIntakeBatches::new(messages, intake_batch, observed_at) {
             nervix_primitives::task::consume_budget().await;
             if entered {
                 self.flush().await?;
             }
+            // The batch takes its messages' count off the poll's hold, which counted every message
+            // once, and carries it wherever it goes: its delivery ends it once its rows are
+            // decoded, a drop policy ends it with the batch, and the pause buffer that retains the
+            // batch takes it over. So the messages count once at every moment of the hand-over.
+            let taken: u64 = payload.byte_len().arch_into();
+            let payload = payload.counted_by(held.split_off(taken));
             // A paced ingestor's transport needs no service between polls.
             if self.intake_unacknowledged_payload(payload, None).await? {
                 entered = true;
             }
         }
-        Ok(entered)
+        Ok(PollIntake {
+            entered,
+            arriving: None,
+        })
     }
 
     /// Consumes one message a paced poll read and its connector could not decode, for the typed
     /// cause `report`, as a decode rejection of the poll observed at `observed_at`.
-    fn consume_undecodable(
+    async fn consume_undecodable(
         &self,
         report: &Report<nervix_connector::IngestorError>,
         observed_at: Timestamp,
     ) {
         let rejection = DecodeRejection::undecodable(self.connector, report, observed_at);
+        // The connector kept neither the message's bytes nor its transport facts, so its arms read
+        // only the error.
         self.decode_rejections
-            .consume(&self.runtime, &self.domain, &self.ingestor, rejection);
+            .consume(
+                &self.runtime,
+                &self.domain,
+                &self.ingestor,
+                rejection,
+                RefusedPayload {
+                    bytes: None,
+                    metadata: None,
+                    acks: AckSet::empty(),
+                },
+            )
+            .await;
     }
 }

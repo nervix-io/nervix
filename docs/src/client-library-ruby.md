@@ -131,8 +131,8 @@ describe the acceptance policy used by the read. `domain` is `nil` for a cluster
 
 `outcome.node_inspection` holds a `NodeInspection` for either presentation of `SHOW NODES`.
 It returns `nil` when the outcome has no node inspection. The report outlives the outcome
-and gives the ordered `names` and full `json` projection of membership, the verdict about a lost node
-and committed records.
+and gives the ordered `names` and full `json` projection of membership, the verdict about a lost node,
+each live node's held memory and committed records.
 
 ```ruby
 {{#include ../../tests/client_conformance/ruby/suite/cluster/inspection_test.rb:node_inspection}}
@@ -314,9 +314,9 @@ text in `message`. The kind says what the notice reports: `NoticeKind::MEMBERSHI
 `CLUSTER_PARAMETERS`, `RUNTIME`, `CONTROL_PLANE` or `LICENSING`. Route a notice by its `kind`,
 never by its text, which is written for people and can change.
 
-A `RUNTIME` notice that reports an error of a graph node, which a `LOG` of a route's error arms, a
-row none of them handled, a node's `ON GENERAL ERROR LOG` or a WASM processor's `ON GLOBAL ERROR
-LOG` handled on any node, names that error in typed fields: `error_class` is the lower-case name of
+A `RUNTIME` notice that reports an error of a graph node, which a `LOG` of a route's or a node's
+own error arms, a row none of them handled or a node's batch failure reported on any node, names
+that error in typed fields: `error_class` is the lower-case name of
 one of the eleven [error classes](errors-and-diagnostics.md#the-message-error-record), such as
 `'evaluation'` or `'refused'`, `error_node_kind` the kind of the node that produced it, such as
 `'junction'` or `'emitter'`, and `error_node` that node's name. They are the values an error route

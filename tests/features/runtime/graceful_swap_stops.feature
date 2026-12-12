@@ -25,7 +25,7 @@ Feature: A change stops the parts it replaces without cutting what they hold
       );
       CREATE WIRE JSON CODEC swap_event_codec FROM WIRE SCHEMA swap_event_wire TO SCHEMA swap_event;
       CREATE SCHEMA swap_tenant ( tenant STRING );
-      CREATE PARAMETRIZER by_swap_tenant SCHEMA swap_tenant TTL 1h;
+      CREATE PARAMETRIZER by_swap_tenant SCHEMA swap_tenant TTL 1h MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY swap_incoming SCHEMA swap_event PARAMETRIZED BY by_swap_tenant;
       CREATE RELAY swap_delivered SCHEMA swap_event PARAMETRIZED BY by_swap_tenant;
       CREATE VHOST edge http-{{test_id}}-swap-stops.example.com;
@@ -37,8 +37,7 @@ Feature: A change stops the parts it replaces without cutting what they hold
           INHERIT ALL
           PARAMETRIZED BY by_swap_tenant
           SET tenant = message.tenant
-          FLUSH EACH 1h MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+          FLUSH EACH 1h MAX BATCH SIZE 1MiB;
       CREATE JUNCTION swap_reader FROM swap_incoming
         PARAMETRIZED BY by_swap_tenant
         TO swap_delivered INHERIT ALL FLUSH IMMEDIATE;
@@ -117,7 +116,7 @@ Feature: A change stops the parts it replaces without cutting what they hold
       );
       CREATE WIRE JSON CODEC swap_event_codec FROM WIRE SCHEMA swap_event_wire TO SCHEMA swap_event;
       CREATE SCHEMA swap_tenant ( tenant STRING );
-      CREATE PARAMETRIZER by_swap_tenant SCHEMA swap_tenant TTL 1h;
+      CREATE PARAMETRIZER by_swap_tenant SCHEMA swap_tenant TTL 1h MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY swap_incoming SCHEMA swap_event UNPARAMETRIZED;
       CREATE RELAY swap_regrouped SCHEMA swap_event PARAMETRIZED BY by_swap_tenant;
       CREATE RELAY swap_delivered SCHEMA swap_event PARAMETRIZED BY by_swap_tenant;
@@ -126,8 +125,7 @@ Feature: A change stops the parts it replaces without cutting what they hold
       CREATE HTTP ENDPOINT INGESTOR swap_in
         FROM swap_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING swap_event_codec
-        TO swap_incoming INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        TO swap_incoming INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE REINGESTOR swap_regroup FROM swap_incoming
         TO swap_regrouped
           INHERIT ALL
@@ -172,9 +170,26 @@ Feature: A change stops the parts it replaces without cutting what they hold
       """
       {"event_id":"r-3","tenant":"acme","content":"c-r-3"}
       """
-    And http payload is posted to node "{{dedup_owner}}" with host "http-{{test_id}}-swap-stops.example.com" path "/events"
+    # A retry holds the reingestor's input from before it stops the reingestor until its swap ends,
+    # so a row posted while this failing retry waits at its pause stays upstream, and once the retry
+    # fails it reaches the reingestor the retry put back.
+    Given the entity swap in domain "{{domain}}" on node "{{dedup_owner}}" pauses while replacing reingestor "swap_regroup"
+    Then the entity swap in domain "{{domain}}" on node "{{dedup_owner}}" reaches its replacement pause
+    When http payload is posted to node "{{dedup_owner}}" with host "http-{{test_id}}-swap-stops.example.com" path "/events"
       """
       {"event_id":"r-4","tenant":"beta","content":"c-r-4"}
+      """
+    And the entity swap in domain "{{domain}}" on node "{{dedup_owner}}" is released from its replacement pause
+    # The endpoint answers a post before its row reaches the reingestor. A row still upstream when
+    # the retry that replaces the reingestor takes that hold goes to the replacement and rests in
+    # the replacement's own one-hour flush, so the fault clears only once the reingestor has
+    # received every row.
+    Then node "{{dedup_owner}}" observability metric "nervix_messages_total" with labels eventually equals 4
+      """
+      target_kind="REINGESTOR"
+      target="swap_regroup"
+      direction="received"
+      relay="swap_incoming"
       """
     When entity swaps in domain "{{domain}}" on node "{{dedup_owner}}" stop failing
     Then within "60s" the relay subscription receives payloads
@@ -206,7 +221,7 @@ Feature: A change stops the parts it replaces without cutting what they hold
       );
       CREATE WIRE JSON CODEC swap_event_codec FROM WIRE SCHEMA swap_event_wire TO SCHEMA swap_event;
       CREATE SCHEMA swap_tenant ( tenant STRING );
-      CREATE PARAMETRIZER by_swap_tenant SCHEMA swap_tenant TTL 1h;
+      CREATE PARAMETRIZER by_swap_tenant SCHEMA swap_tenant TTL 1h MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY swap_state SCHEMA swap_event PARAMETRIZED BY by_swap_tenant
         WITH MATERIALIZED STATE LAST BY TIMESTAMP;
       CREATE RELAY swap_generated SCHEMA swap_event PARAMETRIZED BY by_swap_tenant;
@@ -220,8 +235,7 @@ Feature: A change stops the parts it replaces without cutting what they hold
           INHERIT ALL
           PARAMETRIZED BY by_swap_tenant
           SET tenant = message.tenant
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE GENERATOR swap_synth
         USING MATERIALIZED STATE swap_state
         EACH 1h
@@ -257,6 +271,13 @@ Feature: A change stops the parts it replaces without cutting what they hold
       """
       {"event_id":"g-2","tenant":"beta","content":"c-g-2"}
       """
+    # The endpoint answers a post before its row reaches the state, so the change starts only once
+    # the state holds both rows: every generator a failed swap puts back then samples both.
+    Then within "30s" node "{{dedup_owner}}" eventually reports materialized state for relay "swap_state" containing
+      """
+      {"branch":{"tenant":"acme"},"fields":{"event_id":"g-1","tenant":"acme","content":"c-g-1"}}
+      {"branch":{"tenant":"beta"},"fields":{"event_id":"g-2","tenant":"beta","content":"c-g-2"}}
+      """
     # Each failed swap puts the previous generator back; its task starts again and samples both
     # branches at once, and the rows rest in its one-hour flush until the next swap stops it. The
     # replacement marks the rows it generates and sends them at once, so they stay apart from the
@@ -276,11 +297,17 @@ Feature: A change stops the parts it replaces without cutting what they hold
       COMMIT;
       """
     Then the background Plexus execution fails with "injected entity-level schedule apply failure"
-    When entity swaps in domain "{{domain}}" on node "{{dedup_owner}}" stop failing
-    Then within "60s" the relay subscription receives payloads
+    # A failed swap stops the generator the previous failed swap put back, before it holds any
+    # relay, and the generator delivers the rows it sampled as it ends. The fault clears only once
+    # those rows have come out, however late a put-back generator's task got to sample them.
+    And within "60s" the relay subscription receives payloads
       """
       "content":"c-g-1"
       "content":"c-g-2"
+      """
+    When entity swaps in domain "{{domain}}" on node "{{dedup_owner}}" stop failing
+    Then within "60s" the relay subscription receives payloads
+      """
       "content":"replaced","event_id":"g-1"
       "content":"replaced","event_id":"g-2"
       """

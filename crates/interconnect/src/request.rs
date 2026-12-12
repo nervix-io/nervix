@@ -22,7 +22,7 @@ use arch_into::ArchInto as _;
 use error_stack::Report;
 use futures_util::{Stream, StreamExt as _};
 use meticulous::ResultExt as _;
-use nervix_execution::{ChargedBytes, Executor, Reservation};
+use nervix_execution::{ChargedBytes, CpuSemaphore, Executor, Reservation};
 use nervix_models::{
     ClusterNodeIdentity, ClusterNodeName, CoordinationIdentity, DomainClockAuthorityRevision,
     DomainName,
@@ -110,8 +110,6 @@ pub enum RemoteRequestFailure {
     },
     #[error("request payload contains {actual} bytes, exceeding the {limit}-byte class limit")]
     PayloadTooLarge { actual: u64, limit: u64 },
-    #[error("the {subquota:?} request subquota is full")]
-    AdmissionFull { subquota: RequestSubquota },
     #[error("a {requested}-byte decode exceeds the {capacity}-byte {class:?} memory budget")]
     MemoryBudgetExceeded {
         class: PoolClass,
@@ -166,9 +164,9 @@ impl RemoteRequestFailure {
 
     pub(crate) fn status(&self) -> http::StatusCode {
         match self {
-            Self::AdmissionFull { .. }
-            | Self::MemoryBudgetClosed { .. }
-            | Self::ExecutionPoolClosed { .. } => http::StatusCode::SERVICE_UNAVAILABLE,
+            Self::MemoryBudgetClosed { .. } | Self::ExecutionPoolClosed { .. } => {
+                http::StatusCode::SERVICE_UNAVAILABLE
+            }
             Self::MemoryBudgetExceeded { .. } => http::StatusCode::PAYLOAD_TOO_LARGE,
             Self::PreconditionChanged => http::StatusCode::PRECONDITION_FAILED,
             _ => http::StatusCode::BAD_REQUEST,
@@ -205,8 +203,8 @@ impl RequestContext {
     }
 }
 
-/// A value that the transport can validate and encode as bounded rkyv. Each job waits for a place
-/// on its class's CPU queue like every job.
+/// A value that the transport can validate and encode as bounded rkyv. A small message is encoded or
+/// decoded inline, a larger one behind the data-path semaphore.
 #[doc(hidden)]
 pub trait RkyvMessage: Archive + Sized + Send + 'static {
     fn encode_rkyv(
@@ -219,11 +217,13 @@ pub trait RkyvMessage: Archive + Sized + Send + 'static {
     /// Serialize as [`Self::encode_rkyv`] does, into `charge`, memory of the class the caller
     /// already holds for it, instead of first waiting for room in the class. The message grows past
     /// `charge` only while the class can back it at once, and an output it cannot hold fails rather
-    /// than waiting for room while its caller holds memory.
+    /// than waiting for room while its caller holds memory. An encoding whose `charge` is larger
+    /// than an inline job waits for a permit of `semaphore`, the semaphore of the work the message
+    /// serves.
     fn encode_rkyv_within(
         self,
         executor: Executor,
-        class: PoolClass,
+        semaphore: CpuSemaphore,
         limit: u64,
         charge: Reservation,
     ) -> impl Future<Output = Result<(Vec<u8>, Reservation), Report<TransportError>>> + Send;
@@ -231,10 +231,11 @@ pub trait RkyvMessage: Archive + Sized + Send + 'static {
     /// Validate and deserialize from `payload`, bytes whose charge the caller holds, into
     /// `decoded`, memory of the class the caller already holds for the decoded value: as many bytes
     /// as the payload. Neither is reserved here, so the decoding never waits for or fails for
-    /// memory.
+    /// memory. A decoding whose `decoded` charge is larger than an inline job waits for a permit of
+    /// `semaphore`, the semaphore of the work the message serves.
     fn decode_rkyv_charged_within(
         executor: Executor,
-        class: PoolClass,
+        semaphore: CpuSemaphore,
         payload: ChargedBytes,
         decoded: Reservation,
     ) -> impl Future<Output = Result<(Self, Reservation), Report<TransportError>>> + Send;
@@ -250,7 +251,6 @@ pub trait RkyvMessage: Archive + Sized + Send + 'static {
     /// that input. Room beyond what the payload needs is given back.
     fn decode_rkyv_within(
         executor: Executor,
-        class: PoolClass,
         payload: Vec<u8>,
         room: Reservation,
     ) -> impl Future<Output = Result<(Self, Reservation), Report<TransportError>>> + Send;
@@ -268,36 +268,30 @@ where
         class: PoolClass,
         limit: u64,
     ) -> Result<(Vec<u8>, Reservation), Report<TransportError>> {
-        wire::encode_rkyv_payload(
-            &executor,
-            class.memory_class(),
-            class.cpu_class(),
-            limit,
-            self,
-        )
-        .await
-        .map(wire::EncodedPayload::into_parts)
+        wire::encode_rkyv_payload(&executor, class.memory_class(), limit, self)
+            .await
+            .map(wire::EncodedPayload::into_parts)
     }
 
     async fn encode_rkyv_within(
         self,
         executor: Executor,
-        class: PoolClass,
+        semaphore: CpuSemaphore,
         limit: u64,
         charge: Reservation,
     ) -> Result<(Vec<u8>, Reservation), Report<TransportError>> {
-        wire::encode_rkyv_payload_within(&executor, class.cpu_class(), limit, self, charge)
+        wire::encode_rkyv_payload_within(&executor, semaphore, limit, self, charge)
             .await
             .map(wire::EncodedPayload::into_parts)
     }
 
     async fn decode_rkyv_charged_within(
         executor: Executor,
-        class: PoolClass,
+        semaphore: CpuSemaphore,
         payload: ChargedBytes,
         decoded: Reservation,
     ) -> Result<(Self, Reservation), Report<TransportError>> {
-        wire::decode_rkyv_within::<Self>(&executor, class.cpu_class(), payload, decoded)
+        wire::decode_rkyv_within_behind::<Self>(&executor, semaphore, payload, decoded)
             .await
             .map(wire::Decoded::into_parts)
     }
@@ -307,23 +301,17 @@ where
         class: PoolClass,
         payload: Vec<u8>,
     ) -> Result<(Self, Reservation), Report<TransportError>> {
-        wire::decode_rkyv_payload::<Self>(
-            &executor,
-            class.memory_class(),
-            class.cpu_class(),
-            payload,
-        )
-        .await
-        .map(wire::Decoded::into_parts)
+        wire::decode_rkyv_payload::<Self>(&executor, class.memory_class(), payload)
+            .await
+            .map(wire::Decoded::into_parts)
     }
 
     async fn decode_rkyv_within(
         executor: Executor,
-        class: PoolClass,
         payload: Vec<u8>,
         room: Reservation,
     ) -> Result<(Self, Reservation), Report<TransportError>> {
-        wire::decode_rkyv_payload_within::<Self>(&executor, class.cpu_class(), payload, room)
+        wire::decode_rkyv_payload_within::<Self>(&executor, payload, room)
             .await
             .map(wire::Decoded::into_parts)
     }
@@ -831,11 +819,6 @@ pub enum RequestError {
         expected: u64,
         actual: u64,
     },
-    #[error("the {subquota:?} request subquota is full for '{request}'")]
-    AdmissionFull {
-        request: &'static str,
-        subquota: RequestSubquota,
-    },
     #[error("interconnect connection capacity is exhausted for '{request}' on node '{node}'")]
     ConnectionCapacityExhausted {
         node: ClusterNodeName,
@@ -974,12 +957,7 @@ impl RequestError {
     /// Whether this request was refused solely because a local or remote admission quota was full.
     pub fn is_capacity_exhaustion(&self) -> bool {
         match self {
-            Self::AdmissionFull { .. }
-            | Self::ConnectionCapacityExhausted { .. }
-            | Self::RemoteRejected {
-                failure: RemoteRequestFailure::AdmissionFull { .. },
-                ..
-            } => true,
+            Self::ConnectionCapacityExhausted { .. } => true,
             Self::Encode { .. }
             | Self::PeerProcessChanged { .. }
             | Self::Decode { .. }
@@ -1106,36 +1084,23 @@ fn subquota_belongs_to_class(subquota: RequestSubquota, class: PoolClass) -> boo
 }
 
 impl RequestState {
-    pub(crate) fn new(
-        options: &crate::TransportOptions,
-        observations: Arc<TransportObservations>,
-    ) -> Self {
+    pub(crate) fn new(observations: Arc<TransportObservations>) -> Self {
         Self {
             handlers: ArcSwap::from_pointee(HandlerTable::default()),
             live_nodes: ArcSwapOption::empty(),
             membership_changed: Notify::new(),
-            outbound: Arc::new(RequestAdmissions::new(options)),
-            inbound: Arc::new(RequestAdmissions::new(options)),
+            outbound: Arc::new(RequestAdmissions::new()),
+            inbound: Arc::new(RequestAdmissions::new()),
             observations,
         }
     }
 
-    pub(crate) fn try_admit_outbound(&self, subquota: RequestSubquota) -> Option<RequestAdmission> {
-        let admitted = RequestAdmissions::try_admit(&self.outbound, subquota);
-        if admitted.is_none() {
-            self.observations
-                .quota_failure(ConnectionDirection::Outbound, subquota);
-        }
-        admitted
+    pub(crate) fn admit_outbound(&self, subquota: RequestSubquota) -> RequestAdmission {
+        RequestAdmissions::admit(&self.outbound, subquota)
     }
 
-    fn try_admit_inbound(&self, subquota: RequestSubquota) -> Option<RequestAdmission> {
-        let admitted = RequestAdmissions::try_admit(&self.inbound, subquota);
-        if admitted.is_none() {
-            self.observations
-                .quota_failure(ConnectionDirection::Inbound, subquota);
-        }
-        admitted
+    fn admit_inbound(&self, subquota: RequestSubquota) -> RequestAdmission {
+        RequestAdmissions::admit(&self.inbound, subquota)
     }
 
     /// Count one finished outbound request and the round trip it took.
@@ -1305,7 +1270,7 @@ where
                 .map_err(|error| RemoteRequestFailure::ResponseEncode(error.to_string()))?;
             let frames = responses.into_stream().then(move |response| {
                 // The encoding starts here, so the answer keeps no borrow of the codec. It waits for
-                // a place on a full class, and the stream's reset ends that wait.
+                // a permit or for room in a full class, and the stream's reset ends that wait.
                 let encoding = response.map(|response| codec.encode(response));
                 async move {
                     let encoded = encoding?.await.map_err(StreamHandlerError::with_cause)?;
@@ -1560,9 +1525,7 @@ impl RequestState {
             None => return Err(RemoteRequestFailure::HandlerNotRegistered),
         };
         let subquota = handler.subquota();
-        let admission = self
-            .try_admit_inbound(subquota)
-            .ok_or(RemoteRequestFailure::AdmissionFull { subquota })?;
+        let admission = self.admit_inbound(subquota);
         let responses = handler
             .handle(
                 executor.clone(),
@@ -1617,9 +1580,7 @@ impl RequestState {
             None => return Err(RemoteRequestFailure::HandlerNotRegistered.into()),
         };
         let subquota = handler.subquota();
-        let admission = self
-            .try_admit_inbound(subquota)
-            .ok_or(RemoteRequestFailure::AdmissionFull { subquota })?;
+        let admission = self.admit_inbound(subquota);
         let response = handler
             .handle(
                 executor.clone(),
@@ -1663,23 +1624,19 @@ impl RequestState {
             }
             Some(handler) if handler.class() == request.class => {
                 let subquota = handler.subquota();
-                match self.try_admit_inbound(subquota) {
-                    Some(_admission) => {
-                        handler
-                            .handle(
-                                executor.clone(),
-                                payload_limit,
-                                RequestContext {
-                                    peer_node_id,
-                                    peer_advertised_host,
-                                    peer_process_epoch,
-                                },
-                                request.payload,
-                            )
-                            .await
-                    }
-                    None => Err(RemoteRequestFailure::AdmissionFull { subquota }),
-                }
+                let _admission = self.admit_inbound(subquota);
+                handler
+                    .handle(
+                        executor.clone(),
+                        payload_limit,
+                        RequestContext {
+                            peer_node_id,
+                            peer_advertised_host,
+                            peer_process_epoch,
+                        },
+                        request.payload,
+                    )
+                    .await
             }
             Some(handler) => Err(RemoteRequestFailure::WrongPoolClass {
                 expected: handler.class(),
@@ -1848,16 +1805,7 @@ impl Transport {
                 request: M::NAME,
             }));
         }
-        let admission = self
-            .inner
-            .requests()
-            .try_admit_outbound(M::SUBQUOTA)
-            .ok_or_else(|| {
-                Report::new(RequestError::AdmissionFull {
-                    request: M::NAME,
-                    subquota: M::SUBQUOTA,
-                })
-            })?;
+        let admission = self.inner.requests().admit_outbound(M::SUBQUOTA);
         let EncodedMessage {
             bytes: payload,
             charge: _payload_charge,
@@ -1873,7 +1821,6 @@ impl Transport {
         let body = wire::encode_rkyv(
             self.inner.executor(),
             M::CLASS.memory_class(),
-            M::CLASS.cpu_class(),
             M::CLASS.control_body_limit(self.inner.executor()),
             opening,
         )
@@ -2068,26 +2015,12 @@ impl Transport {
                 request: M::NAME,
             }));
         }
-        let admission = self
-            .inner
-            .requests()
-            .try_admit_outbound(M::SUBQUOTA)
-            .ok_or_else(|| {
-                Report::new(RequestError::AdmissionFull {
-                    request: M::NAME,
-                    subquota: M::SUBQUOTA,
-                })
-            })?;
-        // The payload's copy goes uncharged while the envelope's encoding waits for room. A request
-        // holding a place of the incoming queue is bounded by that place and leases its stream once
-        // its body is encoded. A request of a reserved kind holds no place, so it leases its stream
-        // before it encodes its payload: the streams the peer's connection has bound that copy.
-        let early_lease = if admission.holds_a_place() {
-            None
-        } else {
-            let leased = self.lease_byte_stream::<M>(node, deadline).await?;
-            Some(leased)
-        };
+        let admission = self.inner.requests().admit_outbound(M::SUBQUOTA);
+        // The payload's copy goes uncharged while the envelope's encoding waits for room, so the
+        // request leases its stream before it encodes its payload: the streams of its class and
+        // kind on the peer's connection bound that copy, and a request finding them all held waits
+        // for one until its deadline.
+        let lease = self.lease_byte_stream::<M>(node, deadline).await?;
         let (payload, payload_reservation) = message
             .encode_rkyv(
                 self.inner.executor().clone(),
@@ -2110,10 +2043,6 @@ impl Transport {
         let body = wire::encode_stream_request(self.inner.executor(), request)
             .await
             .map_err(|error| error.change_context(RequestError::Encode { request: M::NAME }))?;
-        let lease = match early_lease {
-            Some(leased) => leased,
-            None => self.lease_byte_stream::<M>(node, deadline).await?,
-        };
         self.inner
             .open_byte_stream(
                 node,
@@ -2182,30 +2111,16 @@ impl Transport {
             }));
         }
         let operation = async {
-            let admission = self
-                .inner
-                .requests()
-                .try_admit_outbound(M::SUBQUOTA)
-                .ok_or_else(|| {
-                    Report::new(RequestError::AdmissionFull {
-                        request: M::NAME,
-                        subquota: M::SUBQUOTA,
-                    })
-                })?;
+            // Counted in flight until the request resolves.
+            let _admission = self.inner.requests().admit_outbound(M::SUBQUOTA);
             // The payload's copy goes uncharged while the envelope's encoding waits for room, and so
-            // does the answer's payload while its typed decoding waits. A request holding a place of
-            // the incoming queue is bounded by that place and leases its stream only to exchange.
-            // A request of a reserved kind holds no place, so it leases its stream before it
-            // encodes its payload and keeps it until its answer is decoded: the streams the peer's
-            // connection has bound its copies.
-            let early_lease = if admission.holds_a_place() {
-                None
-            } else {
-                let lease = self
-                    .lease_control_stream::<M, F>(node, deadline, fence)
-                    .await?;
-                Some(lease)
-            };
+            // does the answer's payload while its typed decoding waits. The request therefore
+            // leases its stream before it encodes its payload and keeps it until its answer is
+            // decoded: the streams of its class and kind on the peer's connection bound its copies,
+            // and a request finding them all held waits for one until its deadline.
+            let lease = self
+                .lease_control_stream::<M, F>(node, deadline, fence)
+                .await?;
             let (payload, payload_reservation) = message
                 .encode_rkyv(
                     self.inner.executor().clone(),
@@ -2222,26 +2137,13 @@ impl Transport {
                 request: M::NAME.to_string(),
                 payload,
             });
-            let lease = match early_lease {
-                Some(lease) => lease,
-                None => {
-                    self.lease_control_stream::<M, F>(node, deadline, fence)
-                        .await?
-                }
-            };
             let response = self
                 .inner
                 .exchange_control(&lease, request, deadline)
                 .await
                 .map_err(|error| RequestError::control_with_cause(error, node, M::NAME))?;
-            // Only a request whose stream bounds its answer's copy keeps the stream while that
-            // answer decodes.
-            let held_lease = if admission.holds_a_place() {
-                drop(lease);
-                None
-            } else {
-                Some(lease)
-            };
+            // The stream bounds the answer's copy, so it is kept while that answer decodes.
+            let held_lease = lease;
             // The typed answer's decoding copies the payload this envelope carries, so the envelope's
             // charge is given back before that decoding waits for its own.
             let (response, response_reservation) = response.into_parts();
@@ -2420,8 +2322,6 @@ mod shuttle_checks;
 
 #[cfg(test)]
 mod tests {
-    use meticulous::OptionExt as _;
-
     use super::*;
 
     #[test]
@@ -2756,17 +2656,6 @@ mod tests {
     fn request_errors_distinguish_capacity_exhaustion_from_peer_failure() {
         let node = ClusterNodeName::parse("node-b")
             .assured("the test node name follows the public node-name grammar");
-        let local_capacity = RequestError::AdmissionFull {
-            request: "application_health_probe",
-            subquota: RequestSubquota::Liveness,
-        };
-        let remote_capacity = RequestError::RemoteRejected {
-            node: node.clone(),
-            request: "application_health_probe",
-            failure: RemoteRequestFailure::AdmissionFull {
-                subquota: RequestSubquota::Liveness,
-            },
-        };
         let connection_capacity = RequestError::ConnectionCapacityExhausted {
             node: node.clone(),
             request: "application_health_probe",
@@ -2777,43 +2666,31 @@ mod tests {
             deadline: crate::ExchangeDeadlineKind::Protocol,
         };
 
-        assert!(local_capacity.is_capacity_exhaustion());
-        assert!(remote_capacity.is_capacity_exhaustion());
         assert!(connection_capacity.is_capacity_exhaustion());
         assert!(!peer_timeout.is_capacity_exhaustion());
     }
 
     #[test]
-    fn a_reserved_kind_has_no_count_of_its_own_and_the_shared_queue_keeps_its_places() {
-        let options = crate::TransportOptions {
-            incoming_queue_capacity: 2,
-            ..Default::default()
-        };
-        let admissions = Arc::new(RequestAdmissions::new(&options));
+    fn every_kind_is_admitted_and_counted_in_flight_until_it_resolves() {
+        let admissions = Arc::new(RequestAdmissions::new());
         let appends: Vec<_> = (0..200)
-            .map(|_| {
-                RequestAdmissions::try_admit(&admissions, RequestSubquota::Append)
-                    .assured("a reserved kind has no count of its own that could refuse it")
-            })
+            .map(|_| RequestAdmissions::admit(&admissions, RequestSubquota::Append))
             .collect();
-        let shared: Vec<_> = (0..2)
-            .map(|_| {
-                RequestAdmissions::try_admit(&admissions, RequestSubquota::Shared)
-                    .assured("the incoming queue has two places")
-            })
+        let shared: Vec<_> = (0..2_000)
+            .map(|_| RequestAdmissions::admit(&admissions, RequestSubquota::Shared))
             .collect();
-        assert!(
-            RequestAdmissions::try_admit(&admissions, RequestSubquota::Shared).is_none(),
-            "a request without a reserved kind is refused while every place of the queue is held"
-        );
-        assert!(
-            RequestAdmissions::try_admit(&admissions, RequestSubquota::Liveness).is_some(),
-            "a full incoming queue never refuses a reserved kind"
-        );
+        drop(RequestAdmissions::admit(
+            &admissions,
+            RequestSubquota::Liveness,
+        ));
 
         let in_flight = admissions.in_flight();
         assert_eq!(in_flight[RequestSubquota::Append.index()], 200);
-        assert_eq!(in_flight[RequestSubquota::Shared.index()], 2);
+        assert_eq!(
+            in_flight[RequestSubquota::Shared.index()],
+            2_000,
+            "no count of the direction refuses a request without a reserved kind"
+        );
         assert_eq!(
             in_flight[RequestSubquota::Liveness.index()],
             0,
@@ -2823,10 +2700,6 @@ mod tests {
         drop(appends);
         drop(shared);
         assert_eq!(admissions.in_flight(), [0; RequestSubquota::COUNT]);
-        assert!(
-            RequestAdmissions::try_admit(&admissions, RequestSubquota::Shared).is_some(),
-            "a resolved request gives its place back"
-        );
     }
 
     // Worker threads of the ordinary runtime contend on one count here; a Shuttle build models its
@@ -2834,24 +2707,23 @@ mod tests {
     #[cfg(not(feature = "shuttle"))]
     #[nervix_primitives::test(flavor = "multi_thread", worker_threads = 4)]
     async fn concurrent_admissions_and_resolutions_of_one_kind_keep_its_count_exact() {
-        let admissions = Arc::new(RequestAdmissions::new(&crate::TransportOptions::default()));
+        let admissions = Arc::new(RequestAdmissions::new());
         let mut workers = Vec::new();
         for _ in 0..4 {
             let admissions = Arc::clone(&admissions);
             workers.push(nervix_primitives::task::spawn(async move {
                 for _ in 0..10_000 {
-                    let admission =
-                        RequestAdmissions::try_admit(&admissions, RequestSubquota::Append).assured(
-                            "a reserved kind has no count of its own that could refuse it",
-                        );
-                    drop(admission);
+                    drop(RequestAdmissions::admit(
+                        &admissions,
+                        RequestSubquota::Append,
+                    ));
                 }
             }));
         }
         for worker in workers {
             worker.await.assured(
-                "a worker ends: a reserved kind is never refused, and a count that loses no \
-                 update never leaves its bounds",
+                "a worker ends: an admission is never refused, and a count that loses no update \
+                 never leaves its bounds",
             );
         }
 
@@ -2864,10 +2736,7 @@ mod tests {
 
     #[test]
     fn every_target_is_live_until_membership_is_published() {
-        let requests = RequestState::new(
-            &crate::TransportOptions::default(),
-            Arc::new(TransportObservations::default()),
-        );
+        let requests = RequestState::new(Arc::new(TransportObservations::default()));
         let node_a = ClusterNodeName::parse("node-a")
             .assured("the test node name follows the public node-name grammar");
         let node_b = ClusterNodeName::parse("node-b")

@@ -10,7 +10,7 @@ Feature: HTTP client transport contract
   Scenario Outline: Without follow_redirects a <status> redirect is the answer on both sides on <cluster_size> nodes
     Given HTTP receiver "api" is running
     And HTTP receiver "api" answers requests for "/" with "respond <status>; header Location: /moved/poll"
-    And HTTP receiver "api" answers requests for "/events/1" with "respond <status>; header Location: /moved/events/1"
+    And HTTP receiver "api" answers requests for "/events" with "respond <status>; header Location: /moved/events"
     And HTTP receiver "api" answers unscripted requests with "respond 204"
     And runtime replication is configured with replica count 0 and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
@@ -37,24 +37,23 @@ Feature: HTTP client transport contract
       CREATE HTTP ENDPOINT INGESTOR outgoing_ingestor
         FROM outgoing_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING outbound_events_codec
-        TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT api CONFIG {
         'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 5000
       };
       CREATE HTTP REQUEST INGESTOR poller FROM api METHOD 'GET' EVERY 1s
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING polled_codec
-        TO polled INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO polled INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         TO api
           METHOD 'POST'
-          PATH concat('/events/', input.event_id)
+          PATH '/events'
           MODE ACK RETRY POLICY BACKOFF 250ms MAX 1s
           ENCODE USING event_body_codec
         INHERIT ALL
         FLUSH IMMEDIATE
         ON ANY ERROR SEND TO rejected_requests
-          SET event_id = input.event_id, message = error.message
-        ON GENERAL ERROR LOG;
+          SET event_id = input.event_id, message = error.message;
       CREATE SUBSCRIPTION rejected_requests_subscription TO rejected_requests;
       START;
       """
@@ -70,7 +69,7 @@ Feature: HTTP client transport contract
       """
       HTTP ingestor returned status <status>
       """
-    And HTTP receiver "api" captured no request with request line "POST /moved/events/1"
+    And HTTP receiver "api" captured no request with request line "POST /moved/events"
     And HTTP receiver "api" captured no request with request line "GET /moved/poll"
 
     Examples:
@@ -85,7 +84,7 @@ Feature: HTTP client transport contract
     Given HTTP receiver "api" is running
     And HTTP receiver "api" answers requests for "/" with "respond <status>; header Location: /moved/poll"
     And HTTP receiver "api" answers requests for "/moved/poll" with 'respond 200; header Content-Type: application/json; body {"user_id":42}'
-    And HTTP receiver "api" answers requests for "/events/1" with "respond <status>; header Location: /moved/events/1?attempt=redirected"
+    And HTTP receiver "api" answers requests for "/events" with "respond <status>; header Location: /moved/events?attempt=redirected"
     And HTTP receiver "api" answers unscripted requests with "respond 204"
     And runtime replication is configured with replica count 0 and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
@@ -110,22 +109,22 @@ Feature: HTTP client transport contract
       CREATE HTTP ENDPOINT INGESTOR outgoing_ingestor
         FROM outgoing_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING outbound_events_codec
-        TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT api CONFIG {
         'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 5000, 'follow_redirects' = true
       };
       CREATE HTTP REQUEST INGESTOR poller FROM api METHOD 'GET' EVERY 1s
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING polled_codec
-        TO polled INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO polled INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         TO api
           METHOD 'POST'
-          PATH concat('/events/', input.event_id)
+          PATH '/events'
+          HEADERS { 'x-tenant' = 'north' }
           MODE ACK RETRY POLICY BACKOFF 250ms MAX 1s
           ENCODE USING event_body_codec
         INHERIT ALL
-        INVOKE write_header('X-Tenant', 'north')
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION polled_subscription TO polled;
       START;
       """
@@ -139,14 +138,14 @@ Feature: HTTP client transport contract
       """
     Then HTTP receiver "api" eventually captures one request that is
       """
-      POST /moved/events/1?attempt=redirected
+      POST /moved/events?attempt=redirected
       X-Tenant: north
 
       {"event_id":"1","payload":"one"}
       """
     And HTTP receiver "api" captured one request that is
       """
-      POST /events/1
+      POST /events
       X-Tenant: north
 
       {"event_id":"1","payload":"one"}
@@ -168,7 +167,7 @@ Feature: HTTP client transport contract
     Given HTTP receiver "api" is running
     And HTTP receiver "elsewhere" is running
     And HTTP receiver "api" answers requests for "/" with "respond 302; header Location: {{http_receiver.elsewhere}}/moved/poll"
-    And HTTP receiver "api" answers requests for "/events/1" with "respond 307; header Location: {{http_receiver.elsewhere}}/moved/events/1"
+    And HTTP receiver "api" answers requests for "/events" with "respond 307; header Location: {{http_receiver.elsewhere}}/moved/events"
     And HTTP receiver "api" answers unscripted requests with "respond 204"
     And HTTP receiver "elsewhere" answers unscripted requests with 'respond 200; header Content-Type: application/json; body {"user_id":42}'
     And runtime replication is configured with replica count 0 and snapshot interval "100ms"
@@ -196,24 +195,23 @@ Feature: HTTP client transport contract
       CREATE HTTP ENDPOINT INGESTOR outgoing_ingestor
         FROM outgoing_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING outbound_events_codec
-        TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT api CONFIG {
         'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 5000, 'follow_redirects' = true
       };
       CREATE HTTP REQUEST INGESTOR poller FROM api METHOD 'GET' EVERY 1s
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING polled_codec
-        TO polled INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO polled INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         TO api
           METHOD 'POST'
-          PATH concat('/events/', input.event_id)
+          PATH '/events'
           MODE ACK RETRY POLICY BACKOFF 250ms MAX 1s
           ENCODE USING event_body_codec
         INHERIT ALL
         FLUSH IMMEDIATE
         ON ANY ERROR SEND TO rejected_requests
-          SET event_id = input.event_id, message = error.message
-        ON GENERAL ERROR LOG;
+          SET event_id = input.event_id, message = error.message;
       CREATE SUBSCRIPTION rejected_requests_subscription TO rejected_requests;
       START;
       """
@@ -241,7 +239,7 @@ Feature: HTTP client transport contract
     Given HTTP receiver "api" is running
     And HTTP receiver "api" answers requests for "/" with "respond 303; header Location: /moved/poll"
     And HTTP receiver "api" answers requests for "/moved/poll" with 'respond 200; header Content-Type: application/json; body {"user_id":42}'
-    And HTTP receiver "api" answers requests for "/events/1" with "respond 303; header Location: /moved/events/1"
+    And HTTP receiver "api" answers requests for "/events" with "respond 303; header Location: /moved/events"
     And HTTP receiver "api" answers unscripted requests with "respond 204"
     And runtime replication is configured with replica count 0 and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
@@ -267,24 +265,23 @@ Feature: HTTP client transport contract
       CREATE HTTP ENDPOINT INGESTOR outgoing_ingestor
         FROM outgoing_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING outbound_events_codec
-        TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT api CONFIG {
         'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 5000, 'follow_redirects' = true
       };
       CREATE HTTP REQUEST INGESTOR poller FROM api METHOD 'GET' EVERY 1s
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING polled_codec
-        TO observed INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO observed INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         TO api
           METHOD 'POST'
-          PATH concat('/events/', input.event_id)
+          PATH '/events'
           MODE ACK RETRY POLICY BACKOFF 250ms MAX 1s
           ENCODE USING event_body_codec
         INHERIT ALL
         FLUSH IMMEDIATE
         ON ANY ERROR SEND TO observed
-          SET user_id = 0, event_id = input.event_id, message = error.message
-        ON GENERAL ERROR LOG;
+          SET user_id = 0, event_id = input.event_id, message = error.message;
       CREATE SUBSCRIPTION observed_subscription TO observed;
       START;
       """
@@ -300,8 +297,8 @@ Feature: HTTP client transport contract
       """
       "event_id":"1" | "message":"HTTP endpoint answered with status 303"
       """
-    And HTTP receiver "api" captured no request with request line "POST /moved/events/1"
-    And HTTP receiver "api" captured no request with request line "GET /moved/events/1"
+    And HTTP receiver "api" captured no request with request line "POST /moved/events"
+    And HTTP receiver "api" captured no request with request line "GET /moved/events"
 
     Examples:
       | cluster_size |
@@ -311,7 +308,7 @@ Feature: HTTP client transport contract
   @http_client_transport
   Scenario Outline: With follow_redirects one request follows at most 10 redirects on <cluster_size> nodes
     Given HTTP receiver "api" is running
-    And HTTP receiver "api" answers requests for "/events/1" with "respond 307; header Location: /events/1"
+    And HTTP receiver "api" answers requests for "/events" with "respond 307; header Location: /events"
     And HTTP receiver "api" answers unscripted requests with "respond 204"
     And runtime replication is configured with replica count 0 and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
@@ -334,21 +331,20 @@ Feature: HTTP client transport contract
       CREATE HTTP ENDPOINT INGESTOR outgoing_ingestor
         FROM outgoing_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING outbound_events_codec
-        TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT api CONFIG {
         'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 5000, 'follow_redirects' = true
       };
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         TO api
           METHOD 'POST'
-          PATH concat('/events/', input.event_id)
+          PATH '/events'
           MODE ACK RETRY POLICY BACKOFF 250ms MAX 1s
           ENCODE USING event_body_codec
         INHERIT ALL
         FLUSH IMMEDIATE
         ON ANY ERROR SEND TO rejected_requests
-          SET event_id = input.event_id, message = error.message
-        ON GENERAL ERROR LOG;
+          SET event_id = input.event_id, message = error.message;
       CREATE SUBSCRIPTION rejected_requests_subscription TO rejected_requests;
       START;
       """
@@ -396,7 +392,7 @@ Feature: HTTP client transport contract
       CREATE HTTP ENDPOINT INGESTOR outgoing_ingestor
         FROM outgoing_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING outbound_events_codec
-        TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT api CONFIG {
         'endpoint' = 'http://receiver-{{test_id}}.invalid:{{http_receiver_port.api}}',
         'timeout_ms' = 5000,
@@ -404,15 +400,15 @@ Feature: HTTP client transport contract
       };
       CREATE HTTP REQUEST INGESTOR poller FROM api METHOD 'GET' EVERY 1s
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING polled_codec
-        TO polled INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO polled INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         TO api
           METHOD 'POST'
-          PATH concat('/events/', input.event_id)
+          PATH '/events'
           MODE ACK RETRY POLICY BACKOFF 250ms MAX 1s
           ENCODE USING event_body_codec
         INHERIT ALL
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION polled_subscription TO polled;
       START;
       """
@@ -425,10 +421,10 @@ Feature: HTTP client transport contract
       """
       [{"event_id":"1","payload":"one"}]
       """
-    Then HTTP proxy "edge" eventually forwards "POST http://receiver-{{test_id}}.invalid:{{http_receiver_port.api}}/events/1 HTTP/1.1"
+    Then HTTP proxy "edge" eventually forwards "POST http://receiver-{{test_id}}.invalid:{{http_receiver_port.api}}/events HTTP/1.1"
     And HTTP receiver "api" eventually captures one request that is
       """
-      POST /events/1
+      POST /events
       Host: receiver-{{test_id}}.invalid:{{http_receiver_port.api}}
 
       {"event_id":"1","payload":"one"}
@@ -477,7 +473,7 @@ Feature: HTTP client transport contract
       CREATE HTTP ENDPOINT INGESTOR outgoing_ingestor
         FROM outgoing_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING outbound_events_codec
-        TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT api MOUNT receiver_tls VERSION 1 CONFIG {
         'endpoint' = 'https://receiver-{{test_id}}.invalid:{{http_receiver_port.secure}}',
         'timeout_ms' = 5000,
@@ -486,15 +482,15 @@ Feature: HTTP client transport contract
       };
       CREATE HTTP REQUEST INGESTOR poller FROM api METHOD 'GET' EVERY 1s
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING polled_codec
-        TO polled INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO polled INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         TO api
           METHOD 'POST'
-          PATH concat('/events/', input.event_id)
+          PATH '/events'
           MODE ACK RETRY POLICY BACKOFF 250ms MAX 1s
           ENCODE USING event_body_codec
         INHERIT ALL
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION polled_subscription TO polled;
       START;
       """
@@ -509,7 +505,7 @@ Feature: HTTP client transport contract
       """
     Then HTTP receiver "secure" eventually captures one request that is
       """
-      POST /events/1
+      POST /events
       Host: receiver-{{test_id}}.invalid:{{http_receiver_port.secure}}
 
       {"event_id":"1","payload":"one"}
@@ -557,7 +553,7 @@ Feature: HTTP client transport contract
       CREATE HTTP ENDPOINT INGESTOR outgoing_ingestor
         FROM outgoing_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING outbound_events_codec
-        TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT api MOUNT receiver_tls VERSION 1 CONFIG {
         'endpoint' = 'https://127.0.0.1:{{http_receiver_port.secure}}',
         'timeout_ms' = 5000,
@@ -567,15 +563,15 @@ Feature: HTTP client transport contract
       };
       CREATE HTTP REQUEST INGESTOR poller FROM api METHOD 'GET' EVERY 1s
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING polled_codec
-        TO polled INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO polled INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         TO api
           METHOD 'POST'
-          PATH concat('/events/', input.event_id)
+          PATH '/events'
           MODE ACK RETRY POLICY BACKOFF 250ms MAX 1s
           ENCODE USING event_body_codec
         INHERIT ALL
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION polled_subscription TO polled;
       START;
       """
@@ -588,7 +584,7 @@ Feature: HTTP client transport contract
       """
       [{"event_id":"1","payload":"one"}]
       """
-    Then HTTP receiver "secure" eventually captures a request with request line "POST /events/1" over HTTP/2
+    Then HTTP receiver "secure" eventually captures a request with request line "POST /events" over HTTP/2
 
     Examples:
       | cluster_size |
@@ -633,7 +629,7 @@ Feature: HTTP client transport contract
       CREATE HTTP ENDPOINT INGESTOR outgoing_ingestor
         FROM outgoing_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING outbound_events_codec
-        TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT api MOUNT receiver_tls VERSION 1 CONFIG {
         'endpoint' = 'https://receiver-{{test_id}}.invalid:{{http_receiver_port.secure}}',
         'timeout_ms' = 5000,
@@ -642,15 +638,15 @@ Feature: HTTP client transport contract
       };
       CREATE HTTP REQUEST INGESTOR poller FROM api METHOD 'GET' EVERY 1s
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING polled_codec
-        TO polled INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO polled INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         TO api
           METHOD 'POST'
-          PATH concat('/events/', input.event_id)
+          PATH '/events'
           MODE ACK RETRY POLICY BACKOFF 250ms MAX 1s
           ENCODE USING event_body_codec
         INHERIT ALL
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION polled_subscription TO polled;
       START;
       """
@@ -664,7 +660,7 @@ Feature: HTTP client transport contract
       """
       [{"event_id":"1","payload":"one"}]
       """
-    Then HTTP receiver "secure" eventually captures a request with request line "POST /events/1" over HTTP/2
+    Then HTTP receiver "secure" eventually captures a request with request line "POST /events" over HTTP/2
 
     Examples:
       | cluster_size |
@@ -689,11 +685,11 @@ Feature: HTTP client transport contract
       };
       CREATE HTTP REQUEST INGESTOR poller FROM api METHOD 'GET' EVERY 1s
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING polled_codec
-        TO polled INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO polled INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP REQUEST EMITTER published FROM polled
         TO api METHOD 'POST' PATH '/events'
           MODE ACK RETRY POLICY BACKOFF 250ms MAX 1s ENCODE USING polled_codec
-        INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        INHERIT ALL FLUSH IMMEDIATE;
       START;
       """
     Then HTTP receiver "api" eventually captures a request with request line "GET /"
@@ -723,7 +719,7 @@ Feature: HTTP client transport contract
       };
       CREATE HTTP REQUEST INGESTOR poller FROM api METHOD 'GET' EVERY 1s
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING polled_codec
-        TO polled INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO polled INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP REQUEST EMITTER published FROM polled
         TO api
           METHOD 'POST'
@@ -731,7 +727,7 @@ Feature: HTTP client transport contract
           MODE ACK RETRY POLICY BACKOFF 250ms MAX 1s
           ENCODE USING polled_codec
         INHERIT ALL
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     Then HTTP receiver "api" eventually captures a request with request line "GET /"
@@ -765,7 +761,7 @@ Feature: HTTP client transport contract
       };
       CREATE HTTP REQUEST INGESTOR poller FROM api METHOD 'GET' EVERY 1s
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING polled_codec
-        TO polled INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO polled INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       START;
       """
     Then within "20s" DESCRIBE INGESTOR "poller" on the leader node contains

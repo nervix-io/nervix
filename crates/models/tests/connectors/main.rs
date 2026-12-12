@@ -325,7 +325,13 @@ fn source_declaration(kind: IngestorEntityKind) -> IngestorDeclaration {
             reference: IngestorReferenceKind::Client(ConnectorKind::Http),
         },
         IngestorEntityKind::Kafka(KafkaIngestorEntity::Topic) => IngestorDeclaration {
-            headers: Some(HeaderModel::exact(HeaderLayout::OrderedRepeats)),
+            headers: Some(
+                HeaderModel::exact(HeaderLayout::OrderedRepeats).with_value_reading(
+                    "Nervix reads values as UTF-8, replacing each invalid sequence with U+FFFD. A \
+                     null value reads as an empty string. Both keep the header in its original \
+                     position.",
+                ),
+            ),
             metadata: &[
                 ("topic", IngestorMetadataType::String),
                 ("partition", IngestorMetadataType::I32),
@@ -884,7 +890,6 @@ fn emitter_declaration(kind: EmitterEntityKind) -> EmitterDeclaration {
             modes: &["ClientAck"],
         },
         EmitterEntityKind::Http(HttpEmitterEntity::Request) => EmitterDeclaration {
-            headers: Some(HeaderModel::lowercase(HeaderLayout::SortedByName)),
             body: EmitterBodyForm::CodecOrWithoutBody,
             ..request(EmitterBatchLegality::Unavailable {
                 reason: BatchUnavailability::OneRequestPerRecord,
@@ -935,10 +940,7 @@ fn emitter_declaration(kind: EmitterEntityKind) -> EmitterDeclaration {
             requires_batch_transformation: true,
             ..codec(None, &["RequestAck"])
         },
-        EmitterEntityKind::Otel(
-            OtelEmitterEntity::Logs | OtelEmitterEntity::Traces | OtelEmitterEntity::Metrics,
-        )
-        | EmitterEntityKind::Iceberg(IcebergEmitterEntity::Table) => request(optional),
+        EmitterEntityKind::Iceberg(IcebergEmitterEntity::Table) => request(optional),
         EmitterEntityKind::Postgres(PostgresEmitterEntity::Table) => EmitterDeclaration {
             batch: EmitterBatchLegality::Required {
                 maximum: Some(
@@ -949,7 +951,10 @@ fn emitter_declaration(kind: EmitterEntityKind) -> EmitterDeclaration {
             },
             ..request(required)
         },
-        EmitterEntityKind::ClickHouse(ClickHouseEmitterEntity::Table)
+        EmitterEntityKind::Otel(
+            OtelEmitterEntity::Logs | OtelEmitterEntity::Traces | OtelEmitterEntity::Metrics,
+        )
+        | EmitterEntityKind::ClickHouse(ClickHouseEmitterEntity::Table)
         | EmitterEntityKind::MySql(MySqlEmitterEntity::Table)
         | EmitterEntityKind::MongoDb(MongoDbEmitterEntity::Collection) => request(required),
     }
@@ -1105,6 +1110,7 @@ fn iceberg_emitter() -> IcebergTableEmitter {
                     max_backoff: "30s".to_string(),
                 },
                 give_up_after: None,
+                lost_in_flight: None,
             },
         },
         client: named("lake"),
@@ -1183,6 +1189,7 @@ fn an_otel_emitter_names_its_signal_by_its_entity() {
                     max_backoff: "30s".to_string(),
                 },
                 give_up_after: None,
+                lost_in_flight: None,
             },
         },
         client: named("collector"),
@@ -1196,6 +1203,7 @@ fn an_otel_emitter_names_its_signal_by_its_entity() {
                     max_backoff: "30s".to_string(),
                 },
                 give_up_after: None,
+                lost_in_flight: None,
             },
         },
         client: named("collector"),
@@ -1209,6 +1217,7 @@ fn an_otel_emitter_names_its_signal_by_its_entity() {
                     max_backoff: "30s".to_string(),
                 },
                 give_up_after: None,
+                lost_in_flight: None,
             },
         },
         client: named("collector"),
@@ -1248,6 +1257,7 @@ fn direct_value_mappings_cover_all_external_value_sections() {
                         max_backoff: "30s".to_string(),
                     },
                     give_up_after: None,
+                    lost_in_flight: None,
                 },
             },
             client: client.clone(),
@@ -1266,6 +1276,7 @@ fn direct_value_mappings_cover_all_external_value_sections() {
                         max_backoff: "30s".to_string(),
                     },
                     give_up_after: None,
+                    lost_in_flight: Some(nervix_models::LostInFlightAction::Resend),
                 },
             },
             client: client.clone(),
@@ -1280,6 +1291,7 @@ fn direct_value_mappings_cover_all_external_value_sections() {
                         max_backoff: "30s".to_string(),
                     },
                     give_up_after: None,
+                    lost_in_flight: None,
                 },
             },
             client: client.clone(),
@@ -1295,6 +1307,7 @@ fn direct_value_mappings_cover_all_external_value_sections() {
                         max_backoff: "30s".to_string(),
                     },
                     give_up_after: None,
+                    lost_in_flight: None,
                 },
             },
             client: client.clone(),
@@ -1310,6 +1323,7 @@ fn direct_value_mappings_cover_all_external_value_sections() {
                         max_backoff: "30s".to_string(),
                     },
                     give_up_after: None,
+                    lost_in_flight: None,
                 },
             },
             client: client.clone(),
@@ -1325,6 +1339,7 @@ fn direct_value_mappings_cover_all_external_value_sections() {
                         max_backoff: "30s".to_string(),
                     },
                     give_up_after: None,
+                    lost_in_flight: None,
                 },
             },
             client: client.clone(),
@@ -1360,6 +1375,7 @@ fn direct_value_mappings_cover_all_external_value_sections() {
             retry_policy: nervix_models::EmitterRetryPolicy {
                 pacing: retry_policy(),
                 give_up_after: None,
+                lost_in_flight: None,
             },
         },
     }));
@@ -1377,6 +1393,7 @@ fn two_emitters_are_one_definition_when_only_their_client_differs() {
                         max_backoff: "30s".to_string(),
                     },
                     give_up_after: None,
+                    lost_in_flight: None,
                 },
             },
             client: named(client),
@@ -1395,6 +1412,7 @@ fn two_emitters_are_one_definition_when_only_their_client_differs() {
                     max_backoff: "30s".to_string(),
                 },
                 give_up_after: None,
+                lost_in_flight: None,
             },
         },
         client: named("first"),
@@ -1413,6 +1431,7 @@ fn two_emitters_are_one_definition_when_only_their_client_differs() {
                         max_backoff: "30s".to_string(),
                     },
                     give_up_after: None,
+                    lost_in_flight: None,
                 },
             },
             schema: named::<SchemaName>(schema),
@@ -1613,6 +1632,7 @@ fn an_entity_model_converts_into_every_enum_that_holds_it() {
                     max_backoff: "30s".to_string(),
                 },
                 give_up_after: None,
+                lost_in_flight: None,
             },
         },
         client: named("cache"),

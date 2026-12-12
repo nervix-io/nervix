@@ -36,7 +36,7 @@ def scoring(session: nx.Session, unique: str) -> Iterator[str]:
         f"CREATE CLIENT PRODUCER INGESTOR {prefix}_in FROM SCHEMA suite_row "
         "MODE ACK SEQUENTIAL ACK TIMEOUT 60s RETRY POLICY BACKOFF 100ms MAX 1s ON QUIESCE SUSPEND "
         f"TIMESTAMP NOW TO {prefix}_readings INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE "
-        "ON GENERAL ERROR LOG;",
+        ";",
     )
     yield prefix
     completed(session, f"DROP INGESTOR {prefix}_in;")

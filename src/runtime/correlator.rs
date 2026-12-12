@@ -15,6 +15,8 @@ use error_stack::{Report, ResultExt as _};
 
 use super::*;
 
+mod waiting;
+
 /// Every way building a correlator's matched batch fails once its pairs are chosen.
 #[derive(Debug, thiserror::Error)]
 pub(super) enum CorrelatorError {
@@ -125,7 +127,6 @@ pub(super) struct CorrelatorComparisonContext<'a> {
     pub(super) branch: &'a BranchRuntime,
     pub(super) node_kind: ModelKind,
     pub(super) processor: &'a ModelName,
-    pub(super) general_error_policy: &'a GeneralErrorPolicy,
     pub(super) execution_now: Timestamp,
 }
 
@@ -140,13 +141,12 @@ impl CorrelatorComparisonFailure {
             branch,
             node_kind,
             processor,
-            general_error_policy,
             execution_now,
         } = context;
         let Self { incoming, cause } = self;
         match cause {
             CorrelatorComparisonCause::Evaluation(error) => {
-                let materialized_state = incoming.materialized_state.as_ref().clone();
+                let materialized_state = incoming.materialized_state.values.clone();
                 let planned = planned_message_error(
                     incoming.message,
                     error,
@@ -160,7 +160,7 @@ impl CorrelatorComparisonFailure {
                         branch.routing_snapshot.as_deref(),
                         &branch.domain,
                         NodeRef::new(node_kind, processor.clone()),
-                        None,
+                        Some(ErrorArmsSite::Node),
                         vec![planned],
                     )
                     .await;
@@ -170,7 +170,6 @@ impl CorrelatorComparisonFailure {
                     &branch.domain,
                     node_kind,
                     processor,
-                    general_error_policy,
                     std::iter::once(&incoming.message.acks),
                     &error,
                 );
@@ -361,6 +360,16 @@ pub(super) enum CorrelatorSide {
     Right,
 }
 
+impl CorrelatorSide {
+    /// The side whose records a record arriving on this one is compared with.
+    pub(super) fn opposite(self) -> Self {
+        match self {
+            Self::Left => Self::Right,
+            Self::Right => Self::Left,
+        }
+    }
+}
+
 // Counted per thread so a test observes only the programs it ran itself, while the rest of the
 // suite correlates in parallel.
 #[cfg(test)]
@@ -373,22 +382,26 @@ nervix_primitives::thread_local! {
 
 #[derive(Debug, Clone)]
 pub(super) struct CorrelatorMaterializedState {
-    pub(super) left: Arc<HashMap<String, RuntimeValue>>,
-    pub(super) right: Arc<HashMap<String, RuntimeValue>>,
+    pub(super) left: Arc<CorrelatorSideInputs>,
+    pub(super) right: Arc<CorrelatorSideInputs>,
 }
 
 impl CorrelatorMaterializedState {
     pub(super) fn value(&self, name: &str) -> Option<&RuntimeValue> {
-        self.right.get(name).or_else(|| self.left.get(name))
+        self.right
+            .values
+            .get(name)
+            .or_else(|| self.left.values.get(name))
     }
 
     pub(super) fn snapshot(&self) -> HashMap<String, RuntimeValue> {
         if Arc::ptr_eq(&self.left, &self.right) {
-            return self.right.as_ref().clone();
+            return self.right.values.clone();
         }
-        let mut snapshot = self.left.as_ref().clone();
+        let mut snapshot = self.left.values.clone();
         snapshot.extend(
             self.right
+                .values
                 .iter()
                 .map(|(name, value)| (name.clone(), value.clone())),
         );
@@ -532,6 +545,42 @@ impl CorrelatorMatchedBatch {
     }
 }
 
+/// The records one correlator branch holds waiting for their partners, each side in the order its
+/// records arrived, and what an inspection reads of them.
+///
+/// Every record that starts or stops waiting does so through this state, which keeps each side's
+/// journal in step with it, so an inspection copies what the branch held at the end of any event in
+/// constant time. A comparison takes the side it compares against out of the state while it runs
+/// and gives back what still waits: those records never stop waiting, so the journal does not see
+/// them leave.
+#[derive(Debug, Default)]
+pub(super) struct CorrelatorBranchState {
+    pending_left: Vec<CorrelatorPendingMessage>,
+    pending_right: Vec<CorrelatorPendingMessage>,
+    held_left: HeldRowsJournal<HeldCorrelatorRecord>,
+    held_right: HeldRowsJournal<HeldCorrelatorRecord>,
+    line: Option<nervix_execution::HeldLine>,
+    waiting_inputs: HashMap<usize, usize>,
+    waiting_input_bytes: u64,
+}
+
+/// The materialized values a batch of records observed together at arrival.
+#[derive(Debug, Default)]
+pub(super) struct CorrelatorSideInputs {
+    values: HashMap<String, RuntimeValue>,
+    memory: Option<nervix_execution::HeldBytes>,
+}
+
+/// One record of a correlator branch, from its arrival until it pairs, times out or is released.
+#[derive(Debug)]
+pub(super) struct CorrelatorPendingMessage {
+    pub(super) received_at: Timestamp,
+    pub(super) message: RelayMessage,
+    pub(super) materialized_state: Arc<CorrelatorSideInputs>,
+    /// Where its side's journal lists the record while it waits, and `None` before it waits.
+    held: Option<HeldEntry>,
+}
+
 pub(super) fn take_correlator_opposite_pending(
     state: &mut CorrelatorBranchState,
     incoming_side: CorrelatorSide,
@@ -563,20 +612,10 @@ pub(super) fn store_correlator_unmatched_incoming(
     state: &mut CorrelatorBranchState,
     incoming_side: CorrelatorSide,
     incoming: CorrelatorPendingMessage,
-    mut opposite_pending: Vec<CorrelatorPendingMessage>,
+    opposite_pending: Vec<CorrelatorPendingMessage>,
 ) {
-    match incoming_side {
-        CorrelatorSide::Left => {
-            opposite_pending.extend(std::mem::take(&mut state.pending_right));
-            state.pending_right = opposite_pending;
-            state.pending_left.push(incoming);
-        }
-        CorrelatorSide::Right => {
-            opposite_pending.extend(std::mem::take(&mut state.pending_left));
-            state.pending_left = opposite_pending;
-            state.pending_right.push(incoming);
-        }
-    }
+    restore_correlator_opposite_pending(state, incoming_side, opposite_pending);
+    state.wait_on(incoming_side, incoming);
 }
 
 impl CorrelatorBranchState {
@@ -615,8 +654,10 @@ impl CorrelatorBranchState {
             }
         };
 
+        // Every candidate but the few that match stays waiting, so the list they go back in is
+        // taken once at its full size.
         let mut matching = Vec::new();
-        let mut remaining = Vec::new();
+        let mut remaining = Vec::with_capacity(candidates.len());
         for (pending, matched) in candidates.into_iter().zip(matched.iter()) {
             if matched {
                 matching.push(pending);
@@ -635,7 +676,10 @@ impl CorrelatorBranchState {
             CorrelatorMatchPolicy::Latest => matching.len() - 1,
         };
         let selected = matching.remove(selected_index);
+        let opposite = incoming_side.opposite();
+        self.stop_waiting(opposite, &selected);
         for duplicate in matching {
+            self.stop_waiting(opposite, &duplicate);
             duplicate.message.acks.ack_success();
         }
         restore_correlator_opposite_pending(self, incoming_side, remaining);
@@ -1244,7 +1288,6 @@ pub(super) struct CorrelatorOutputContext<'a> {
     pub(super) branch: &'a mut BranchRuntime,
     pub(super) node_kind: ModelKind,
     pub(super) processor: &'a ModelName,
-    pub(super) general_error_policy: &'a GeneralErrorPolicy,
     pub(super) output_routes: &'a mut RelayProcessorOutputsNode,
 }
 
@@ -1258,7 +1301,6 @@ pub(super) async fn enqueue_correlator_output(
         branch,
         node_kind,
         processor,
-        general_error_policy,
         output_routes,
     } = context;
     if messages.is_empty() {
@@ -1311,7 +1353,6 @@ pub(super) async fn enqueue_correlator_output(
                 &branch.domain,
                 node_kind,
                 processor,
-                general_error_policy,
                 failure.preserved.iter(),
                 &failure.error.change_context(CorrelatorError::OutputBatch),
             );
@@ -1326,7 +1367,6 @@ pub(super) async fn enqueue_correlator_output(
                 &branch.domain,
                 node_kind,
                 processor,
-                general_error_policy,
                 batch.acks.iter(),
                 &error.change_context(RouteOutputError::BufferClock),
             );
@@ -1345,7 +1385,6 @@ pub(super) async fn enqueue_correlator_output(
                 &branch.domain,
                 node_kind,
                 processor,
-                general_error_policy,
                 acks.iter(),
                 &error.change_context(RouteOutputError::StartFlushDeadline {
                     relay: output_relay.clone(),
@@ -1369,7 +1408,6 @@ pub(super) async fn enqueue_correlator_output(
                 &branch.domain,
                 node_kind,
                 processor,
-                general_error_policy,
                 pending_acks.iter(),
                 &error.change_context(RouteOutputError::Concatenate {
                     relay: output_relay.clone(),
@@ -1396,7 +1434,6 @@ pub(super) async fn enqueue_correlator_output(
             &branch.domain,
             node_kind,
             processor,
-            general_error_policy,
             forwarded.acks.iter(),
             &Report::new(RouteOutputError::Forward {
                 relay: output_relay.clone(),
@@ -1409,7 +1446,6 @@ pub(super) struct CorrelatorTimeoutContext<'a> {
     pub(super) branch: &'a mut BranchRuntime,
     pub(super) node_kind: ModelKind,
     pub(super) processor: &'a ModelName,
-    pub(super) general_error_policy: &'a GeneralErrorPolicy,
     pub(super) execution_now: Timestamp,
 }
 
@@ -1422,7 +1458,6 @@ pub(super) async fn handle_correlator_timeout_action(
         branch,
         node_kind,
         processor,
-        general_error_policy,
         execution_now,
     } = context;
     match action {
@@ -1440,6 +1475,11 @@ pub(super) async fn handle_correlator_timeout_action(
                 pending: Vec::new(),
                 flush_timer: BranchBufferTimer::default(),
                 compiled_program: None,
+                held: super::held_batches::HeldBatchLine::of(
+                    branch.runtime.executor(),
+                    nervix_models::HeldMemoryHolder::Buffers,
+                )
+                .buffer(),
             };
             let output_schema = match branch.relay_schema(relay) {
                 Ok(schema) => schema,
@@ -1477,7 +1517,6 @@ pub(super) async fn handle_correlator_timeout_action(
                             &branch.domain,
                             node_kind,
                             processor,
-                            general_error_policy,
                             failure.preserved.iter(),
                             &failure.error.change_context(CorrelatorError::TimeoutBatch {
                                 relay: relay.clone(),
@@ -1504,7 +1543,6 @@ pub(super) async fn handle_correlator_timeout_action(
                     &branch.domain,
                     node_kind,
                     processor,
-                    general_error_policy,
                     batch.acks.iter(),
                     &Report::new(CorrelatorError::ForwardTimeout {
                         relay: relay.clone(),
@@ -1523,7 +1561,7 @@ pub(super) async fn handle_correlator_timeout_action(
 mod tests {
     use ahash::HashMap;
     use futures_util::FutureExt as _;
-    use nervix_models::{CorrelationTimeoutAction, GeneralErrorPolicy, ParseAsType};
+    use nervix_models::{CorrelationTimeoutAction, ParseAsType};
     use nervix_primitives::sync::{Arc, StdArc};
 
     use super::*;
@@ -1548,8 +1586,8 @@ mod tests {
         let right = RuntimeRecordBatch::from_rows(right.batch().schema(), std::iter::once(&right))
             .expect("right batch should build");
         let materialized_state = [CorrelatorMaterializedState {
-            left: Arc::new(HashMap::default()),
-            right: Arc::new(HashMap::default()),
+            left: Arc::new(CorrelatorSideInputs::default()),
+            right: Arc::new(CorrelatorSideInputs::default()),
         }];
         let combined = correlator_input_batch(&left, &right, &[], &materialized_state)
             .expect("correlator inputs should form one Arrow batch")
@@ -1598,13 +1636,12 @@ mod tests {
                 ]),
                 acks: AckSet::empty(),
             },
-            materialized_state: Arc::new(HashMap::default()),
+            materialized_state: Arc::new(CorrelatorSideInputs::default()),
+            held: None,
         };
-        let mut state = CorrelatorBranchState {
-            pending_left: vec![pending(7, 1), pending(8, 2), pending(7, 3)],
-            pending_right: Vec::new(),
-        };
-        state.pending_left.extend((0..1022).map(|_| pending(9, 99)));
+        let mut waiting = vec![pending(7, 1), pending(8, 2), pending(7, 3)];
+        waiting.extend((0..1022).map(|_| pending(9, 99)));
+        let mut state = CorrelatorBranchState::waiting_on(waiting, Vec::new());
         let incoming = CorrelatorPendingMessage {
             received_at: now,
             message: RelayMessage {
@@ -1612,14 +1649,15 @@ mod tests {
                 record: test_runtime_row([("id".to_string(), RuntimeValue::U32(7))]),
                 acks: AckSet::empty(),
             },
-            materialized_state: Arc::new(HashMap::default()),
+            materialized_state: Arc::new(CorrelatorSideInputs::default()),
+            held: None,
         };
         CORRELATOR_WHERE_VM_EXECUTIONS.with(|executions| executions.set(0));
 
         let executor = single_worker_executor();
         let (matched_left, _matched_right) = accepted_work_after_cpu_room(
             &executor,
-            nervix_execution::CpuClass::Data,
+            nervix_execution::CpuSemaphore::DataPath,
             correlate_incoming_message(
                 ProgramRun {
                     executor: &executor,
@@ -1668,7 +1706,8 @@ mod tests {
                 record: test_runtime_row([("id".to_string(), RuntimeValue::U32(id))]),
                 acks: AckSet::empty(),
             },
-            materialized_state: Arc::new(HashMap::default()),
+            materialized_state: Arc::new(CorrelatorSideInputs::default()),
+            held: None,
         };
         let mut right_candidates = vec![right_candidate(7), right_candidate(8), right_candidate(7)];
         right_candidates.extend((0..1022).map(|_| right_candidate(9)));
@@ -1676,7 +1715,7 @@ mod tests {
 
         let matching = accepted_work_after_cpu_room(
             &executor,
-            nervix_execution::CpuClass::Data,
+            nervix_execution::CpuSemaphore::DataPath,
             evaluate_correlator_where_matches(
                 ProgramRun {
                     executor: &executor,
@@ -1747,7 +1786,8 @@ mod tests {
                 ),
                 acks,
             },
-            materialized_state: Arc::new(HashMap::default()),
+            materialized_state: Arc::new(CorrelatorSideInputs::default()),
+            held: None,
         };
         (pending, completion)
     }
@@ -1837,14 +1877,11 @@ mod tests {
         Vec<AckCompletion>,
     ) {
         let now = Timestamp::now();
-        let mut state = CorrelatorBranchState {
-            pending_left: Vec::new(),
-            pending_right: Vec::new(),
-        };
+        let mut state = CorrelatorBranchState::default();
         let mut completions = Vec::new();
         for order in orders {
             let (pending, completion) = observed_pending(now, order);
-            state.pending_left.push(pending);
+            state.wait_on(CorrelatorSide::Left, pending);
             completions.push(completion);
         }
         let (incoming, incoming_completion) = observed_pending(now, payment);
@@ -1867,7 +1904,7 @@ mod tests {
             ComparisonWork::OnWorkers => {
                 accepted_work_after_cpu_room(
                     &executor,
-                    nervix_execution::CpuClass::Data,
+                    nervix_execution::CpuSemaphore::DataPath,
                     correlation,
                 )
                 .await
@@ -2105,7 +2142,6 @@ mod tests {
                 Unit::SINGLE,
             ),
             root_relay,
-            general_error_policy: GeneralErrorPolicy::Log,
             relays: HashMap::default(),
             materialized_states: HashMap::default(),
             relay_state_epoch: None,
@@ -2157,7 +2193,6 @@ mod tests {
                     branch: &branch,
                     node_kind: ModelKind::Correlator,
                     processor: &processor,
-                    general_error_policy: &GeneralErrorPolicy::Log,
                     execution_now: now,
                 })
                 .await;
@@ -2208,7 +2243,6 @@ mod tests {
                 branch: &mut branch,
                 node_kind: ModelKind::Correlator,
                 processor: &processor,
-                general_error_policy: &GeneralErrorPolicy::Log,
                 execution_now: Timestamp::now(),
             },
             &CorrelationTimeoutAction::SendTo { relay: unpaid },
@@ -2381,10 +2415,7 @@ mod tests {
             .with_max_len(256)
             .for_each(|bytes: &[u8]| {
                 let now = Timestamp::now();
-                let mut state = CorrelatorBranchState {
-                    pending_left: Vec::new(),
-                    pending_right: Vec::new(),
-                };
+                let mut state = CorrelatorBranchState::default();
                 let mut reference = WaitingReference::default();
                 let mut completions = BTreeMap::new();
                 // Two bytes script one arrival; a last odd byte scripts nothing.
@@ -2519,10 +2550,7 @@ mod tests {
             observed_pending(now, vec![("id", RuntimeValue::U32(1))]);
         let (incoming, mut incoming_completion) =
             observed_pending(now, vec![("id", RuntimeValue::U32(2))]);
-        let mut state = CorrelatorBranchState {
-            pending_left: vec![first, second],
-            pending_right: Vec::new(),
-        };
+        let mut state = CorrelatorBranchState::waiting_on(vec![first, second], Vec::new());
         let candidates = take_correlator_opposite_pending(&mut state, CorrelatorSide::Right);
 
         // One answer for two waiting records, which only Nervix breaking its contract gives.
@@ -2632,10 +2660,13 @@ mod tests {
         let now = Timestamp::now();
         let key = string_branch_key("tenant", "acme");
         let correlation = |row, status: &str| {
-            let state = Arc::new(HashMap::from_iter([(
-                "relay_state.profiles.status".to_string(),
-                RuntimeValue::String(status.to_string()),
-            )]));
+            let state = Arc::new(CorrelatorSideInputs {
+                values: HashMap::from_iter([(
+                    "relay_state.profiles.status".to_string(),
+                    RuntimeValue::String(status.to_string()),
+                )]),
+                memory: None,
+            });
             (
                 CorrelatorPendingMessage {
                     received_at: now,
@@ -2649,7 +2680,8 @@ mod tests {
                         .expect("left row should exist"),
                         acks: AckSet::empty(),
                     },
-                    materialized_state: Arc::new(HashMap::default()),
+                    materialized_state: Arc::new(CorrelatorSideInputs::default()),
+                    held: None,
                 },
                 CorrelatorPendingMessage {
                     received_at: now,
@@ -2664,6 +2696,7 @@ mod tests {
                         acks: AckSet::empty(),
                     },
                     materialized_state: state,
+                    held: None,
                 },
             )
         };
@@ -2677,7 +2710,7 @@ mod tests {
         let executor = single_worker_executor();
         let outcomes = accepted_work_after_cpu_room(
             &executor,
-            nervix_execution::CpuClass::Data,
+            nervix_execution::CpuSemaphore::DataPath,
             evaluate_correlator_output_batch(
                 ProgramRun {
                     executor: &executor,
@@ -2840,7 +2873,8 @@ mod tests {
                 record: test_runtime_row([("id".to_string(), RuntimeValue::U32(7))]),
                 acks: AckSet::empty(),
             },
-            materialized_state: Arc::new(HashMap::default()),
+            materialized_state: Arc::new(CorrelatorSideInputs::default()),
+            held: None,
         };
         let fingerprint = |tenant: &str| {
             string_branch_key("tenant", tenant)

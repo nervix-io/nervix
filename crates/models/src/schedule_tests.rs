@@ -5,12 +5,12 @@ use nonzero_ext::nonzero;
 use crate::{
     AckMode, BranchKeyFingerprint, ClusterNodeName, ClusterSchedule, CommandExecutionReference,
     CreateIngestor, CreateJunction, CreateRelay, CreateSchema, DomainName, DomainSchedule,
-    DomainWrites, EndpointIngestMode, FlushPolicy, GeneralErrorPolicy, HttpEndpointIngestor,
-    HttpIngestor, IngestQuiesceMode, IngestorEntity, Model, ModelKind, NodeParametrization,
-    NodeRef, NodeSchedule, OwnershipStateComponent, PlacementGroup, ProcessorInputs,
-    ProcessorOutput, ProcessorOutputs, RelayParametrization, ResolvedParametrization,
-    ScheduledDomain, ScheduledNode, SchemaFingerprint, SyslogIngestMode, SyslogIngestor,
-    SyslogListenerIngestor, Unit, UnitRecord, WasmStateResetReason, WasmStateResetScope,
+    DomainWrites, EndpointIngestMode, FlushPolicy, HttpEndpointIngestor, HttpIngestor,
+    IngestQuiesceMode, IngestorEntity, Model, ModelKind, NodeParametrization, NodeRef,
+    NodeSchedule, OwnershipStateComponent, PlacementGroup, ProcessorInputs, ProcessorOutput,
+    ProcessorOutputs, RelayParametrization, ResolvedParametrization, ScheduledDomain,
+    ScheduledNode, SchemaFingerprint, SyslogIngestMode, SyslogIngestor, SyslogListenerIngestor,
+    Unit, UnitRecord, WasmStateResetReason, WasmStateResetScope,
 };
 
 #[test]
@@ -272,7 +272,7 @@ fn a_node_is_defined_otherwise_by_anything_but_its_labels() {
     assert!(before.nodes_defined_otherwise_than(&before).is_empty());
 }
 
-/// A branch's partition count of one to sixteen partitions, the boundaries included.
+/// A parametrizer's partition count of one to sixteen partitions, the boundaries included.
 fn generated_partitions(arbitrary: &mut Arbitrary<'_>) -> crate::ResolvedParametrizerPartitions {
     let count = arbitrary.entropy().boundary_biased(1..=16);
     let count = u16::try_from(count).assured("a count of at most sixteen fits u16");
@@ -281,8 +281,8 @@ fn generated_partitions(arbitrary: &mut Arbitrary<'_>) -> crate::ResolvedParamet
     )
 }
 
-/// The partition epochs of up to two branches: each in a later epoch, settled or in a transition
-/// from another count.
+/// The partition epochs of up to two parametrizers: each in a later epoch, settled or in a
+/// transition from another count.
 fn generated_partition_epochs(
     arbitrary: &mut Arbitrary<'_>,
 ) -> std::collections::BTreeMap<crate::ParametrizerName, crate::ParametrizerPartitionEpoch> {
@@ -431,6 +431,7 @@ fn scheduled_node_execution_uses_primary_except_for_server_listener_ingestors() 
             mode: AckMode::Attached,
             filter_where: None,
             materialized_state: Vec::new(),
+            error_arms: crate::ErrorArms::NONE,
         }),
         SchemaFingerprint::from_digest([1; 32]),
     )
@@ -464,7 +465,7 @@ fn scheduled_node_execution_uses_primary_except_for_server_listener_ingestors() 
                 codec: named("codec"),
             }),
             timestamp_source: None,
-            general_error_policy: GeneralErrorPolicy::Log,
+            error_arms: crate::ErrorArms::NONE,
 
             filter_where: None,
         }),
@@ -498,7 +499,7 @@ fn scheduled_node_execution_uses_primary_except_for_server_listener_ingestors() 
                 codec: named("codec"),
             }),
             timestamp_source: None,
-            general_error_policy: GeneralErrorPolicy::Log,
+            error_arms: crate::ErrorArms::NONE,
             filter_where: None,
         }),
         SchemaFingerprint::from_digest([1; 32]),

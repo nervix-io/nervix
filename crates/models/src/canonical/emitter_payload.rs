@@ -22,6 +22,7 @@ use crate::{
 pub enum EmitterPayloadContainer {
     Record,
     Array,
+    ValueSequence,
     Table,
     Root,
     SyslogFrame,
@@ -88,6 +89,10 @@ impl EmitterPayloadPresentation {
                 }
                 CodecBatchContainer::Format { .. } => match format {
                     CodecWireFormat::JaqNative {
+                        format: CodecJaqFormat::Json | CodecJaqFormat::Cbor,
+                        ..
+                    } => EmitterPayloadContainer::ValueSequence,
+                    CodecWireFormat::JaqNative {
                         format: CodecJaqFormat::Toml,
                         ..
                     } => EmitterPayloadContainer::Table,
@@ -117,6 +122,7 @@ impl Display for EmitterPayloadPresentation {
                 match container {
                     EmitterPayloadContainer::Record => f.write_str("record"),
                     EmitterPayloadContainer::Array => f.write_str("array"),
+                    EmitterPayloadContainer::ValueSequence => f.write_str("value sequence"),
                     EmitterPayloadContainer::Table => f.write_str("batch table"),
                     EmitterPayloadContainer::Root => f.write_str("batch root"),
                     EmitterPayloadContainer::SyslogFrame => {
@@ -182,8 +188,8 @@ mod tests {
             ));
         }
         for (format, expected) in [
-            (CodecJaqFormat::Json, "JSON array"),
-            (CodecJaqFormat::Cbor, "CBOR array"),
+            (CodecJaqFormat::Json, "JSON value sequence"),
+            (CodecJaqFormat::Cbor, "CBOR value sequence"),
             (CodecJaqFormat::Yaml, "YAML array"),
             (CodecJaqFormat::Toml, "TOML batch table"),
             (CodecJaqFormat::Xml, "XML batch root"),

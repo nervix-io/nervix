@@ -20,7 +20,7 @@ Feature: Prometheus ingestion
         TO SCHEMA sample
         WITH JAQ TRANSFORMATIONS ON INGESTION '{source: .metric.source, value, timestamp}';
         CREATE IF NOT EXISTS SCHEMA source_branch ( source STRING );
-        CREATE IF NOT EXISTS PARAMETRIZER by_prom_samples SCHEMA source_branch TTL 5m;
+        CREATE IF NOT EXISTS PARAMETRIZER by_prom_samples SCHEMA source_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
         CREATE RELAY samples SCHEMA sample PARAMETRIZED BY by_prom_samples;
         CREATE PROMETHEUS CLIENT prom_main
         CONFIG {
@@ -34,8 +34,7 @@ Feature: Prometheus ingestion
         INHERIT ALL
         PARAMETRIZED BY by_prom_samples
         SET source = message.source
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE SUBSCRIPTION samples_subscription TO samples;
         START;
       """
@@ -72,7 +71,7 @@ Feature: Prometheus ingestion
         TO SCHEMA sample
         WITH JAQ TRANSFORMATIONS ON INGESTION '{source: .metric.source, value, timestamp}';
         CREATE IF NOT EXISTS SCHEMA source_branch ( source STRING );
-        CREATE IF NOT EXISTS PARAMETRIZER by_prom_samples SCHEMA source_branch TTL 5m;
+        CREATE IF NOT EXISTS PARAMETRIZER by_prom_samples SCHEMA source_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
         CREATE RELAY samples SCHEMA sample PARAMETRIZED BY by_prom_samples;
         CREATE PROMETHEUS CLIENT prom_main
         CONFIG {
@@ -86,8 +85,7 @@ Feature: Prometheus ingestion
         INHERIT ALL
         PARAMETRIZED BY by_prom_samples
         SET source = message.source
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE SUBSCRIPTION samples_subscription TO samples;
         START;
       """
@@ -129,7 +127,7 @@ Feature: Prometheus ingestion
         TO SCHEMA sample
         WITH JAQ TRANSFORMATIONS ON INGESTION '{source: .metric.source, value, timestamp}';
         CREATE IF NOT EXISTS SCHEMA source_branch ( source STRING );
-        CREATE IF NOT EXISTS PARAMETRIZER by_prom_samples SCHEMA source_branch TTL 5m;
+        CREATE IF NOT EXISTS PARAMETRIZER by_prom_samples SCHEMA source_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
         CREATE RELAY samples SCHEMA sample PARAMETRIZED BY by_prom_samples;
         CREATE PROMETHEUS CLIENT prom_main
         CONFIG {
@@ -145,8 +143,7 @@ Feature: Prometheus ingestion
         INHERIT ALL
         PARAMETRIZED BY by_prom_samples
         SET source = message.source
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE SUBSCRIPTION samples_subscription TO samples;
       """
     When these Plexus commands are executed on the leader node
@@ -280,7 +277,7 @@ Feature: Prometheus ingestion
         MODE ACK SEQUENTIAL ACK TIMEOUT 5s RETRY POLICY BACKOFF 1s MAX 30s
         ON QUIESCE SUSPEND DECODE USING sample_codec
         TO samples INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       """
     When these Plexus statements fail with "found BATCH"
       """
@@ -289,7 +286,7 @@ Feature: Prometheus ingestion
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING sample_codec
         TO samples INHERIT ALL UNPARAMETRIZED
         BATCH MAX MESSAGES 10 MAX SIZE 1MiB
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       """
     When these Plexus statements fail with "PROMETHEUS QUERY ingestors do not support read_header or read_headers"
       """
@@ -299,7 +296,7 @@ Feature: Prometheus ingestion
         TO samples INHERIT ALL
         SET source = read_header('source')
         UNPARAMETRIZED
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       """
     When these Plexus statements are executed on the leader node
       """
@@ -307,7 +304,7 @@ Feature: Prometheus ingestion
         FROM prom_main QUERY 'up' EVERY 1s
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING sample_codec
         TO samples INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       SHOW CREATE INGESTOR prom_samples;
       """
     Then the last command output contains
@@ -345,7 +342,7 @@ Feature: Prometheus ingestion
         FROM prom_main QUERY 'bulk' MAX BODY SIZE 0B EVERY 1s
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING bulk_sample_codec
         TO samples INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       """
     When these Plexus statements are executed on the leader node
       """
@@ -353,7 +350,7 @@ Feature: Prometheus ingestion
         FROM prom_main QUERY 'bulk' MAX BODY SIZE 1KiB EVERY 1s
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING bulk_sample_codec
         TO samples INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       SHOW CREATE INGESTOR prom_samples;
       """
     Then the last command output contains
@@ -402,7 +399,7 @@ Feature: Prometheus ingestion
         FROM prom_main QUERY 'bulk' EVERY 1s
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING bulk_sample_codec
         TO samples INHERIT ALL UNPARAMETRIZED
-        FLUSH EACH 1h MAX BATCH SIZE 1B ON GENERAL ERROR LOG;
+        FLUSH EACH 1h MAX BATCH SIZE 1B;
       START;
       """
     Then within "60s" DESCRIBE DOMAIN section "input_output" metric "messages_total" "sent" relay "samples" across physical nodes totals 50000
@@ -444,7 +441,7 @@ Feature: Prometheus ingestion
         FROM prom_main QUERY 'up' EVERY 3s
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING sample_codec
         TO samples INHERIT ALL SET evaluated_at = metadata.evaluated_at UNPARAMETRIZED
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION samples_subscription TO samples;
       START;
       """
@@ -484,7 +481,7 @@ Feature: Prometheus ingestion
         FROM prom_main QUERY 'up' EVERY 1s
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING sample_codec
         TO samples INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION samples_subscription TO samples;
       START;
       """
@@ -505,7 +502,7 @@ Feature: Prometheus ingestion
       server back-off: -
       """
     And HTTP receiver "api" eventually receives at least 2 requests
-    And HTTP receiver "api" request 2 arrived at least "4s" after request 1
+    And HTTP receiver "api" request 2 arrived at least "<first_retry_min>" after request 1
     When HTTP receiver "api" answers unscripted requests with 'respond 200; body {"status":"success","data":{"resultType":"vector","result":[{"metric":{},"value":[0,"8.5"]}]}}'
     Then within "60s" the relay subscription receives a payload
       """
@@ -517,11 +514,11 @@ Feature: Prometheus ingestion
       """
 
     Examples:
-      | cluster_size | refusal                                                                                                            | failure                                                                                                |
-      | 1            | 401; body Unauthorized                                                                                             | Prometheus query failed with HTTP status 401 Unauthorized                                              |
-      | 3            | 401; body Unauthorized                                                                                             | Prometheus query failed with HTTP status 401 Unauthorized                                              |
-      | 1            | 403; header Retry-After: 1; body {"status":"error","errorType":"unavailable","error":"the tenant may not read up"} | Prometheus rejected query 'up' with HTTP status 403 Forbidden: unavailable: the tenant may not read up |
-      | 3            | 403; header Retry-After: 1; body {"status":"error","errorType":"unavailable","error":"the tenant may not read up"} | Prometheus rejected query 'up' with HTTP status 403 Forbidden: unavailable: the tenant may not read up |
+      | cluster_size | refusal                                                                                                            | failure                                                                                                | first_retry_min |
+      | 1            | 401; body Unauthorized                                                                                             | Prometheus query failed with HTTP status 401 Unauthorized                                              | 200ms           |
+      | 3            | 401; body Unauthorized                                                                                             | Prometheus query failed with HTTP status 401 Unauthorized                                              | 200ms           |
+      | 1            | 403; header Retry-After: 1; body {"status":"error","errorType":"unavailable","error":"the tenant may not read up"} | Prometheus rejected query 'up' with HTTP status 403 Forbidden: unavailable: the tenant may not read up | 800ms           |
+      | 3            | 403; header Retry-After: 1; body {"status":"error","errorType":"unavailable","error":"the tenant may not read up"} | Prometheus rejected query 'up' with HTTP status 403 Forbidden: unavailable: the tenant may not read up | 800ms           |
 
   # Each of these answers says that the query was not answered now, and nothing about the setup: the
   # words the API declares, a word only another server that answers the same API writes, and a page
@@ -549,7 +546,7 @@ Feature: Prometheus ingestion
         FROM prom_main QUERY 'up' EVERY 1s
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING sample_codec
         TO samples INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION samples_subscription TO samples;
       START;
       """

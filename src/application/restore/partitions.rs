@@ -1,12 +1,12 @@
-//! Where a restore stages one domain's archived per-key state when a branch's partitions divide
-//! its entities: in the unit the restored partition count places each key in.
+//! Where a restore stages one domain's archived per-key state when a parametrizer's partitions
+//! divide its entities: in the unit the restored partition count places each key in.
 //!
 //! Layer: control plane.
 //! - **Owns.** Recomputing, under the restored schedule, the unit of each archived per-key section
-//!   and branch lifecycle entry of an entity a branch's partitions divide; choosing which copy of a
-//!   key archived in two units the restore keeps; and the lifecycle each unit restores.
-//! - **Depends on.** The verified archive description, the restored schedule's units and branch
-//!   partitions, the runtime's typed branch key and the bounded executor.
+//!   and branch lifecycle entry of an entity a parametrizer's partitions divide; choosing which
+//!   copy of a key archived in two units the restore keeps; and the lifecycle each unit restores.
+//! - **Depends on.** The verified archive description, the restored schedule's units and
+//!   parametrizer partitions, the runtime's typed branch key and the bounded executor.
 //! - **Must not know.** Checkpoint encoding, staging, placement or publication.
 
 #![cfg_attr(
@@ -23,7 +23,6 @@ use ahash::{HashMap, HashMapExt as _};
 use error_stack::{Report, ResultExt as _};
 use indexmap::IndexMap;
 use nervix_backup::{BranchLifecycleRecord, DescribedRuntimeState};
-use nervix_execution::{CpuClass, Executor, MemoryClass};
 use nervix_models::{
     BranchKeyFingerprint, ModelKind, NodeRef, PlacedNode, ScheduledDomain, SchemaFingerprint, Unit,
 };
@@ -206,8 +205,8 @@ impl<'a> RestoredPartitions<'a> {
         Ok(Self { scheduled, placed })
     }
 
-    /// The restored node of `entity` when a branch's partitions divide it, so the units its state
-    /// was archived in give way to the units the restored count places its keys in.
+    /// The restored node of `entity` when a parametrizer's partitions divide it, so the units its
+    /// state was archived in give way to the units the restored count places its keys in.
     pub(in crate::application) fn divided(&self, entity: &NodeRef) -> Option<PlacedNode<'a>> {
         let node = self.scheduled.node(entity)?;
         node.node.partition_parametrizer()?;
@@ -247,7 +246,8 @@ impl<'a> RestoredPartitions<'a> {
     }
 }
 
-/// The branch lifecycle a restore installs for one unit of an entity a branch's partitions divide.
+/// The branch lifecycle a restore installs for one unit of an entity a parametrizer's partitions
+/// divide.
 #[derive(Debug, Clone)]
 pub(in crate::application) struct RegroupedLifecycle {
     pub(in crate::application) unit: Unit,
@@ -298,12 +298,11 @@ impl RegroupedLifecycle {
         Ok(Arc::new(artifact))
     }
 
-    /// Regroups `lifecycles`, every archived lifecycle of `node`, a node a branch's partitions
-    /// divide, by the unit the restored count places each entry's key in. A key archived in two
-    /// units keeps the entry of its own unit, or else the entry it was last active in. The work
-    /// runs as one admitted job off the async workers, bounded by the entries the archive holds.
+    /// Regroups `lifecycles`, every archived lifecycle of `node`, a node a parametrizer's
+    /// partitions divide, by the unit the restored count places each entry's key in. A key archived
+    /// in two units keeps the entry of its own unit, or else the entry it was last active in. The
+    /// work runs on the calling task in cooperative units of entries, yielding between them.
     pub(in crate::application) async fn regroup(
-        executor: &Executor,
         node: PlacedNode<'_>,
         lifecycles: Vec<BranchLifecycleRecord>,
     ) -> Result<Vec<Self>, Report<RestoredPartitionError>> {
@@ -313,90 +312,93 @@ impl RegroupedLifecycle {
         let entity = first.entity.clone();
         let schema = first.schema;
         let node = node.cloned();
-        let charge = executor.charge_nothing(MemoryClass::Bulk);
-        executor
-            .run_cpu(CpuClass::Bulk, charge, move |_charge, cancellation| {
-                let node = node.placed();
-                let mut revision = 0_u64;
-                #[cfg_attr(nervix_lint, expect(nervix::branch_inversion, reason = "this branch collection supports checkpoints, partition transfers or state recovery; use the owning partition in https://app.clickup.com/t/86bd1z3ng"))]
-                let mut selected = IndexMap::<BranchKeyFingerprint, PlacedEntry>::new();
-                for lifecycle in &lifecycles {
-                    revision = revision.max(lifecycle.revision);
-                    for archived in &lifecycle.branches {
-                        cancellation
-                            .check()
-                            .change_context(RestoredPartitionError::Admission)?;
-                        let remote = remote_branch_key(&archived.key);
-                        let key = BranchKey::from_remote_key(remote.clone()).change_context_lazy(
-                            || RestoredPartitionError::LifecycleKey {
+        // The regrouping runs on this task in cooperative units of entries, yielding between them.
+        let mut cooperative = nervix_execution::CooperativeUnits::new();
+        {
+            let node = node.placed();
+            let mut revision = 0_u64;
+            #[cfg_attr(
+                nervix_lint,
+                expect(
+                    nervix::branch_inversion,
+                    reason = "this branch collection supports checkpoints, partition transfers or state recovery; use the owning partition in https://app.clickup.com/t/86bd1z3ng"
+                )
+            )]
+            let mut selected = IndexMap::<BranchKeyFingerprint, PlacedEntry>::new();
+            for lifecycle in &lifecycles {
+                revision = revision.max(lifecycle.revision);
+                for archived in &lifecycle.branches {
+                    cooperative.item().await;
+                    let remote = remote_branch_key(&archived.key);
+                    let key =
+                        BranchKey::from_remote_key(remote.clone()).change_context_lazy(|| {
+                            RestoredPartitionError::LifecycleKey {
                                 entity: entity.clone(),
-                            },
-                        )?;
-                        // A branch's partitions divide only concrete keys.
-                        let Some(key) = key else {
-                            return Err(Report::new(RestoredPartitionError::LifecycleKey {
-                                entity: entity.clone(),
-                            }));
-                        };
-                        let fingerprint = key.fingerprint();
-                        let Some(unit) = node
-                            .unit_of_key(Some(&fingerprint), key.inherited_origin())
-                            .or_else(|| {
-                                (key.inherited_origin().is_none()
-                                    && node.placement.unit(lifecycle.unit).is_some())
-                                .then_some(lifecycle.unit)
-                            })
-                        else {
-                            return Err(Report::new(RestoredPartitionError::LifecycleUnit {
-                                entity: entity.clone(),
-                            }));
-                        };
-                        let placed = PlacedEntry {
-                            entry: BackupBranchLifecycleEntry {
-                                key: remote,
-                                last_ingestion: archived.last_ingestion,
-                                incarnation: archived.incarnation,
-                            },
-                            in_own_unit: unit == lifecycle.unit,
-                            unit,
-                            origin_rank: holder_rank(
-                                node,
-                                lifecycle.unit,
-                                &fingerprint,
-                                key.inherited_origin(),
-                            ),
-                        };
-                        if let Some(present) = selected.get(&fingerprint) {
-                            let present_wins = present.origin_rank > placed.origin_rank
-                                || (present.origin_rank == placed.origin_rank
-                                    && (present.in_own_unit
-                                        || (!placed.in_own_unit
-                                            && present.entry.last_ingestion
-                                                >= placed.entry.last_ingestion)));
-                            if present_wins {
-                                continue;
                             }
-                        }
-                        selected.insert(fingerprint, placed);
-                    }
-                }
-                let mut units = BTreeMap::<Unit, Vec<BackupBranchLifecycleEntry>>::new();
-                for placed in selected.into_values() {
-                    units.entry(placed.unit).or_default().push(placed.entry);
-                }
-                let mut regrouped = Vec::with_capacity(units.len());
-                for (unit, entries) in units {
-                    regrouped.push(RegroupedLifecycle {
+                        })?;
+                    // A parametrizer's partitions divide only concrete keys.
+                    let Some(key) = key else {
+                        return Err(Report::new(RestoredPartitionError::LifecycleKey {
+                            entity: entity.clone(),
+                        }));
+                    };
+                    let fingerprint = key.fingerprint();
+                    let Some(unit) = node
+                        .unit_of_key(Some(&fingerprint), key.inherited_origin())
+                        .or_else(|| {
+                            (key.inherited_origin().is_none()
+                                && node.placement.unit(lifecycle.unit).is_some())
+                            .then_some(lifecycle.unit)
+                        })
+                    else {
+                        return Err(Report::new(RestoredPartitionError::LifecycleUnit {
+                            entity: entity.clone(),
+                        }));
+                    };
+                    let placed = PlacedEntry {
+                        entry: BackupBranchLifecycleEntry {
+                            key: remote,
+                            last_ingestion: archived.last_ingestion,
+                            incarnation: archived.incarnation,
+                        },
+                        in_own_unit: unit == lifecycle.unit,
                         unit,
-                        schema,
-                        revision,
-                        entries,
-                    });
+                        origin_rank: holder_rank(
+                            node,
+                            lifecycle.unit,
+                            &fingerprint,
+                            key.inherited_origin(),
+                        ),
+                    };
+                    if let Some(present) = selected.get(&fingerprint) {
+                        let present_wins = present.origin_rank > placed.origin_rank
+                            || (present.origin_rank == placed.origin_rank
+                                && (present.in_own_unit
+                                    || (!placed.in_own_unit
+                                        && present.entry.last_ingestion
+                                            >= placed.entry.last_ingestion)));
+                        if present_wins {
+                            continue;
+                        }
+                    }
+                    selected.insert(fingerprint, placed);
                 }
-                Ok::<_, Report<RestoredPartitionError>>(regrouped)
-            })
-            .await
-            .change_context(RestoredPartitionError::Admission)?
+            }
+            let mut units = BTreeMap::<Unit, Vec<BackupBranchLifecycleEntry>>::new();
+            for placed in selected.into_values() {
+                units.entry(placed.unit).or_default().push(placed.entry);
+            }
+            let mut regrouped = Vec::with_capacity(units.len());
+            for (unit, entries) in units {
+                regrouped.push(RegroupedLifecycle {
+                    unit,
+                    schema,
+                    revision,
+                    entries,
+                });
+            }
+            Ok(regrouped)
+        }
     }
 }
 
@@ -416,10 +418,9 @@ mod tests {
     };
 
     use super::*;
-    use crate::runtime::single_worker_executor;
 
     fn parametrizer() -> ParametrizerName {
-        ParametrizerName::parse("by_tenant").assured("the test branch name is valid")
+        ParametrizerName::parse("by_tenant").assured("the test parametrizer name is valid")
     }
 
     fn relay_node(count: u16) -> NodeSchedule {
@@ -598,7 +599,6 @@ mod tests {
 
     #[nervix_primitives::test]
     async fn regrouped_lifecycles_hold_each_key_in_its_unit_under_the_newest_archived_revision() {
-        let executor = single_worker_executor();
         let node = relay_node(8);
         // Each key was archived in a unit of the previous count of four, each unit's lifecycle
         // at its own revision.
@@ -617,7 +617,7 @@ mod tests {
             ),
         ];
         let tenants = ["eta", "omega", "beta", "lambda", "xi", "kappa"];
-        let regrouped = RegroupedLifecycle::regroup(&executor, node.placed(), archived)
+        let regrouped = RegroupedLifecycle::regroup(node.placed(), archived)
             .await
             .assured("the archived lifecycles regroup");
         let mut restored = 0;
@@ -645,7 +645,6 @@ mod tests {
 
     #[nervix_primitives::test]
     async fn a_key_in_two_archived_lifecycles_keeps_the_entry_of_its_own_unit() {
-        let executor = single_worker_executor();
         let node = relay_node(8);
         let own = unit_of(&node, "beta");
         let other = if own == Unit::partition(0) {
@@ -659,7 +658,7 @@ mod tests {
             lifecycle(other, 7, vec![entry("beta", 900, 3)]),
             lifecycle(own, 9, vec![entry("beta", 500, 4)]),
         ];
-        let regrouped = RegroupedLifecycle::regroup(&executor, node.placed(), archived)
+        let regrouped = RegroupedLifecycle::regroup(node.placed(), archived)
             .await
             .assured("the archived lifecycles regroup");
         assert_eq!(regrouped.len(), 1);

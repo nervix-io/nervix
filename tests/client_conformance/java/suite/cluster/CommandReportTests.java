@@ -21,24 +21,24 @@ public final class CommandReportTests {
     @Test
     void aDropReportSaysWhatTheDroppedEntityDiscarded() throws Exception {
         var cluster = new Cluster();
-        String window = cluster.unique("resting");
+        String reorderer = cluster.unique("held");
         try (var session = cluster.connect();
-                var writing = rowsRestingInAWindow(session, cluster.domain, window); var cancel = deadline()) {
+                var writing = rowsHeldByAReorderer(session, cluster.domain, reorderer); var cancel = deadline()) {
             // ANCHOR: drop_report
             Nervix.DropReport report;
-            try (var outcome = session.command("DROP WINDOW PROCESSOR " + window + ";", cancel)) {
+            try (var outcome = session.command("DROP REORDERER " + reorderer + ";", cancel)) {
                 report = outcome.dropReport();
             }
             assertNotNull(report);
             assertEquals(1, report.entities().size());
             Nervix.DroppedEntity entity = report.entities().getFirst();
-            assertEquals("WINDOW PROCESSOR", entity.kind());
-            assertEquals(window, entity.name());
-            assertEquals(Map.of(Nervix.DiscardedWorkKind.WINDOW_ROWS, 2L), entity.discarded());
+            assertEquals("REORDERER", entity.kind());
+            assertEquals(reorderer, entity.name());
+            assertEquals(Map.of(Nervix.DiscardedWorkKind.HELD_ROWS, 2L), entity.discarded());
             assertEquals(List.of(), report.unreported());
             // ANCHOR_END: drop_report
             assertNotNull(writing);
-            try (var outcome = session.command("DROP RELAY summaries_" + window + ";", cancel)) {
+            try (var outcome = session.command("DROP RELAY ordered_" + reorderer + ";", cancel)) {
                 assertEquals(Map.of(), outcome.dropReport().entities().getFirst().discarded());
             }
             try (var outcome = session.command("SHOW NODES;", cancel)) {
@@ -51,14 +51,14 @@ public final class CommandReportTests {
     @Test
     void aStopReportSaysHowTheStopEndedAndWhatItCut() throws Exception {
         var cluster = new Cluster();
-        String window = cluster.unique("resting");
+        String reorderer = cluster.unique("held");
         String domain = cluster.domain + "_" + cluster.unique("stop");
         try (var session = cluster.connect()) {
             completed(session, "CREATE UNPACED DOMAIN " + domain + ";");
         }
         try (var owner = cluster.connect(cluster.server, domain); var cancel = deadline()) {
             completed(owner, "START;");
-            try (var writing = rowsRestingInAWindow(owner, domain, window)) {
+            try (var writing = rowsHeldByAReorderer(owner, domain, reorderer)) {
                 assertNotNull(writing);
                 // ANCHOR: stop_report
                 Nervix.StopReport report;
@@ -78,9 +78,9 @@ public final class CommandReportTests {
                 }
                 assertEquals(1, cuts.size());
                 Nervix.StopCut cut = cuts.getFirst();
-                assertEquals("WINDOW PROCESSOR", cut.entityKind());
-                assertEquals(window, cut.entity());
-                assertEquals(Nervix.StopCutKind.WINDOW_ACKNOWLEDGEMENTS, cut.kind());
+                assertEquals("REORDERER", cut.entityKind());
+                assertEquals(reorderer, cut.entity());
+                assertEquals(Nervix.StopCutKind.REORDERER_ROWS, cut.kind());
                 assertEquals(Nervix.StopCutReason.NOT_SAVED_YET, cut.reason());
                 assertEquals(2, cut.items());
                 // ANCHOR_END: stop_report
@@ -94,28 +94,26 @@ public final class CommandReportTests {
     }
 
     /**
-     * Two rows resting in a window that needs a hundred, published through a client ingestor whose
-     * producer stays open with their submission pending.
+     * Two rows a reorderer holds back until its route's hourly flush, published through a client
+     * ingestor whose producer stays open with their submission pending.
      */
-    private static Nervix.Producer rowsRestingInAWindow(Nervix.Session owner, String domain, String window) {
+    private static Nervix.Producer rowsHeldByAReorderer(Nervix.Session owner, String domain, String reorderer) {
         for (String statement : List.of(
-                "CREATE SCHEMA reading_" + window + " ( id U32 );",
-                "CREATE SCHEMA summary_" + window + " ( samples I64 );",
-                "CREATE RELAY readings_" + window + " SCHEMA reading_" + window + " UNPARAMETRIZED;",
-                "CREATE RELAY summaries_" + window + " SCHEMA summary_" + window + " UNPARAMETRIZED;",
-                "CREATE CLIENT PRODUCER INGESTOR readings_in_" + window + " FROM SCHEMA reading_" + window + " "
+                "CREATE SCHEMA reading_" + reorderer + " ( id U32 );",
+                "CREATE RELAY readings_" + reorderer + " SCHEMA reading_" + reorderer + " UNPARAMETRIZED;",
+                "CREATE RELAY ordered_" + reorderer + " SCHEMA reading_" + reorderer + " UNPARAMETRIZED;",
+                "CREATE CLIENT PRODUCER INGESTOR readings_in_" + reorderer + " FROM SCHEMA reading_" + reorderer + " "
                     + "MODE ACK SEQUENTIAL ACK TIMEOUT 60s RETRY POLICY BACKOFF 100ms MAX 1s ON QUIESCE SUSPEND "
-                    + "TIMESTAMP NOW TO readings_" + window + " INHERIT ALL UNPARAMETRIZED "
-                    + "FLUSH IMMEDIATE ON GENERAL ERROR LOG;",
-                "CREATE WINDOW PROCESSOR " + window + " FROM readings_" + window + " "
-                    + "WIDTH 100 MESSAGES STEP 100 MESSAGES UNPARAMETRIZED "
-                    + "TO summaries_" + window + " SET samples = COUNT(input.id);")) {
+                    + "TIMESTAMP NOW TO readings_" + reorderer + " INHERIT ALL UNPARAMETRIZED "
+                    + "FLUSH IMMEDIATE;",
+                "CREATE REORDERER " + reorderer + " FROM readings_" + reorderer + " BY input.id MAX TIME 1h "
+                    + "UNPARAMETRIZED TO ordered_" + reorderer + " INHERIT ALL FLUSH EACH 1h MAX BATCH SIZE 1MiB;")) {
             completed(owner, statement);
         }
         Nervix.Producer writing;
         try (var fields = new Nervix.Fields(); var cancel = deadline()) {
             fields.add("id", Nervix.FieldType.U32, 0, false, false);
-            writing = owner.openProducer(domain, "readings_in_" + window, fields, 1, BYTES, cancel);
+            writing = owner.openProducer(domain, "readings_in_" + reorderer, fields, 1, BYTES, cancel);
         }
         try (var schema = writing.schema(); var builder = new Nervix.BatchBuilder(schema, 2)) {
             builder.fixed(0, 0, ByteBuffer.allocate(8).order(ByteOrder.nativeOrder()).putInt(1).putInt(2).array());
@@ -123,13 +121,13 @@ public final class CommandReportTests {
                 writing.submit(batch, cancel);
             }
         }
-        waitUntil(() -> retainedRows(owner, window) == 2, "the window did not retain both rows");
+        waitUntil(() -> heldRows(owner, reorderer) == 2, "the reorderer did not hold both rows");
         return writing;
     }
 
-    private static long retainedRows(Nervix.Session owner, String window) {
+    private static long heldRows(Nervix.Session owner, String reorderer) {
         try (var cancel = deadline();
-                var outcome = owner.command("SHOW WINDOW PROCESSOR " + window + " STATE FOR UNPARAMETRIZED FORMAT JSON;", cancel);
+                var outcome = owner.command("SHOW REORDERER " + reorderer + " STATE FOR UNPARAMETRIZED FORMAT JSON;", cancel);
                 var inspection = outcome.stateInspection()) {
             var counts = inspection == null ? null : inspection.counts();
             return counts == null ? 0 : counts.rows();

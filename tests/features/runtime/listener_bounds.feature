@@ -19,7 +19,7 @@ Feature: Declared public listener bounds
       CREATE HTTP ENDPOINT intake ON edge PATH '/ingest';
       CREATE HTTP ENDPOINT INGESTOR intake_ingestor FROM intake MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       START;
       """
     Then within "30s" node "node-1" eventually reports describe ingestor "intake_ingestor" as "ready: true"
@@ -45,7 +45,7 @@ Feature: Declared public listener bounds
       CREATE HTTP ENDPOINT intake ON edge PATH '/ingest';
       CREATE HTTP ENDPOINT INGESTOR intake_ingestor FROM intake MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       START;
       """
     Then within "30s" node "node-1" eventually reports describe ingestor "intake_ingestor" as "ready: true"
@@ -82,7 +82,7 @@ Feature: Declared public listener bounds
       CREATE HTTP ENDPOINT intake ON edge PATH '/ingest';
       CREATE HTTP ENDPOINT INGESTOR intake_ingestor FROM intake MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       START;
       """
     Then within "30s" node "node-1" eventually reports describe ingestor "intake_ingestor" as "ready: true"
@@ -148,7 +148,7 @@ Feature: Declared public listener bounds
       CREATE HTTP ENDPOINT intake ON edge PATH '/ingest';
       CREATE HTTP ENDPOINT INGESTOR intake_ingestor FROM intake MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       START;
       """
     Then within "30s" node "node-1" eventually reports describe ingestor "intake_ingestor" as "ready: true"
@@ -174,7 +174,7 @@ Feature: Declared public listener bounds
       CREATE HTTP ENDPOINT intake ON edge PATH '/ingest';
       CREATE HTTP ENDPOINT INGESTOR intake_ingestor FROM intake MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION received_bodies TO events;
       START;
       """
@@ -211,6 +211,112 @@ Feature: Declared public listener bounds
       | 3            | console       |
       | 1            | observability |
       | 3            | observability |
+
+  # The idle deadline ends a connection whose client stopped talking, never a request whose answer
+  # the endpoint still owes: that wait ends at ACK TIMEOUT, the client's disconnect or the intake's
+  # end. The held request's node runs no client session through the hold, which its idle deadline
+  # would end.
+  @endpoint_ack
+  Scenario Outline: An acknowledged HTTP request held past the idle deadline still gets its answer on <cluster_size> nodes
+    Given node-1 starts with listener-idle-timeout = 2s
+    And runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And the active domain is "{{domain}}"
+    And the leader node is configured with these Plexus statements
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA event ( tenant STRING, value I64 );
+      CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( tenant string, value integer );
+      CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
+      CREATE SCHEMA tenant_key ( tenant STRING );
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m MAX BRANCHES 1024 EVICT LRU;
+      CREATE RELAY releases SCHEMA event PARAMETRIZED BY by_tenant
+        WITH MATERIALIZED STATE LAST BY TIMESTAMP;
+      CREATE RELAY events SCHEMA event PARAMETRIZED BY by_tenant;
+      CREATE RELAY released SCHEMA event PARAMETRIZED BY by_tenant;
+      CREATE VHOST edge idle-ack-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT intake ON edge PATH '/events';
+      CREATE HTTP ENDPOINT release_intake ON edge PATH '/release';
+      CREATE HTTP ENDPOINT INGESTOR acknowledged
+        FROM intake MODE ACK MAX 1 ACK TIMEOUT 30s
+        ON QUIESCE REJECT RETRY AFTER 1s DECODE USING event_codec
+        TO events INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE;
+      CREATE HTTP ENDPOINT INGESTOR release_ingestor
+        FROM release_intake MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
+        TO releases INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE;
+      CREATE JUNCTION release_gate FROM events PARAMETRIZED BY by_tenant
+        USING MATERIALIZED STATE releases REQUIRED WAIT
+        TO released INHERIT ALL FLUSH IMMEDIATE;
+      START;
+      """
+    Then within "30s" node "node-1" eventually reports describe ingestor "acknowledged" as "ready: true"
+    When endpoint request "held" is posted on node "node-1" host "idle-ack-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"held","value":42}
+      """
+    And physical time passes for "5s"
+    And http payload is posted to node "node-1" with host "idle-ack-{{test_id}}.example.com" path "/release"
+      """
+      {"tenant":"held","value":0}
+      """
+    Then endpoint request "held" answers HTTP 200 with "completed" cause "none"
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
+  # The node also serves the background alteration and the subscription; keepalive pings carry
+  # their connections through the hold.
+  Scenario Outline: An HTTP request buffered past the idle deadline is answered when its ingestor resumes on <cluster_size> nodes
+    Given <intake_node> starts with listener-idle-timeout = 5s
+    And <intake_node> starts with grpc-keepalive-interval = 500ms
+    And entity gate deadline is configured as "60s"
+    And a <cluster_size> node nervix cluster is started
+    And the active domain is "{{domain}}"
+    And the leader node is configured with these Plexus statements
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA event ( value I64 );
+      CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( value integer );
+      CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
+      CREATE WIRE JSON CODEC next_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
+      CREATE VHOST edge idle-resume-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT intake ON edge PATH '/events';
+      CREATE HTTP ENDPOINT INGESTOR incoming FROM intake MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND AFTER RESUME DECODE USING event_codec
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
+      CREATE SUBSCRIPTION event_subscription TO events;
+      START;
+      """
+    And the entity gate for domain "{{domain}}" pauses after engagement
+    When these Plexus commands begin executing in the background
+      """
+      ALTER HTTP ENDPOINT INGESTOR incoming SET DECODE USING next_codec;
+      """
+    Then the entity gate pause for domain "{{domain}}" is reached
+    When endpoint request "buffered" is posted on node "<intake_node>" host "idle-resume-{{test_id}}.example.com" path "/events"
+      """
+      {"value":41}
+      """
+    Then within "5s" node "<intake_node>" eventually reports describe ingestor "incoming" as "nervix_ingestor_quiesce_buffered_records: 1"
+    When physical time passes for "8s"
+    And the entity gate pause for domain "{{domain}}" is released
+    Then the background Plexus execution succeeds
+    And endpoint request "buffered" answers HTTP 202
+    And the relay subscription receives a payload
+      """
+      {"value":41}
+      """
+
+    Examples:
+      | cluster_size | intake_node |
+      | 1            | node-1      |
+      | 3            | node-2      |
 
   Scenario Outline: A stalled console TLS handshake ends at its declared deadline on <cluster_size> nodes
     Given the web console listener is configured for HTTPS
@@ -392,7 +498,7 @@ Feature: Declared public listener bounds
       CREATE HTTP ENDPOINT intake ON edge PATH '/ingest';
       CREATE HTTP ENDPOINT INGESTOR intake_ingestor FROM intake MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION received_bodies TO events;
       START;
       """
@@ -431,7 +537,7 @@ Feature: Declared public listener bounds
       CREATE WEBSOCKETS ENDPOINT intake ON edge PATH '/ws';
       CREATE WEBSOCKETS ENDPOINT INGESTOR intake_ingestor FROM intake MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION received_events TO events;
       START;
       """
@@ -468,7 +574,7 @@ Feature: Declared public listener bounds
       CREATE WEBSOCKETS ENDPOINT intake ON edge PATH '/ws';
       CREATE WEBSOCKETS ENDPOINT INGESTOR intake_ingestor FROM intake MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       START;
       """
     Then within "30s" node "node-1" eventually reports describe ingestor "intake_ingestor" as "ready: true"

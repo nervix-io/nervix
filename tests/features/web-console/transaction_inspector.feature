@@ -314,15 +314,15 @@ Feature: Web console transaction inspector
     And selector ".prompt-row input" is pressed with "Enter"
     Then selector ".terminal" contains "CREATE SCHEMA retained_after_reconnect"
 
-  Scenario: A parametrized affected graph names its exact branch group
+  Scenario: A parametrized affected graph names its exact parametrizer group
     Given a 1 node nervix cluster is started
     When these Plexus commands are executed on the leader node
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA branch_event (value I64);
       CREATE SCHEMA branch_key (tenant STRING);
-      CREATE PARAMETRIZER by_tenant SCHEMA branch_key TTL 5m;
-      CREATE PARAMETRIZER by_user SCHEMA branch_key TTL 5m;
+      CREATE PARAMETRIZER by_tenant SCHEMA branch_key TTL 5m MAX BRANCHES 1024 EVICT LRU;
+      CREATE PARAMETRIZER by_user SCHEMA branch_key TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY a_tenant SCHEMA branch_event PARAMETRIZED BY by_tenant;
       CREATE RELAY b_user SCHEMA branch_event PARAMETRIZED BY by_user;
       CREATE RELAY c_tenant SCHEMA branch_event PARAMETRIZED BY by_tenant;
@@ -356,17 +356,17 @@ Feature: Web console transaction inspector
     Then selector ".terminal" contains "DROP RELAY d_user"
     When selector ".transaction-indicator" is pressed with "Enter"
     Then selector ".transaction-inspector .inspector-summary" contains "4 accepted"
-    And selector ".transaction-inspector .inspector-branch[data-branch='by_tenant']" exists
-    And selector ".transaction-inspector .inspector-branch-label" contains "by_tenant"
-    And selector ".transaction-inspector .inspector-branch[data-branch='by_user']" exists
-    And inspector branch group "by_tenant" contains item "a_tenant"
-    And inspector branch group "by_tenant" contains item "c_tenant"
-    And inspector branch group "by_tenant" does not contain item "b_user"
-    And inspector branch group "by_tenant" does not contain item "d_user"
-    And inspector branch group "by_user" contains item "b_user"
-    And inspector branch group "by_user" contains item "d_user"
-    And inspector branch group "by_user" does not contain item "a_tenant"
-    And inspector branch group "by_user" does not contain item "c_tenant"
+    And selector ".transaction-inspector .inspector-parametrizer[data-parametrizer='by_tenant']" exists
+    And selector ".transaction-inspector .inspector-parametrizer-label" contains "by_tenant"
+    And selector ".transaction-inspector .inspector-parametrizer[data-parametrizer='by_user']" exists
+    And inspector parametrizer group "by_tenant" contains item "a_tenant"
+    And inspector parametrizer group "by_tenant" contains item "c_tenant"
+    And inspector parametrizer group "by_tenant" does not contain item "b_user"
+    And inspector parametrizer group "by_tenant" does not contain item "d_user"
+    And inspector parametrizer group "by_user" contains item "b_user"
+    And inspector parametrizer group "by_user" contains item "d_user"
+    And inspector parametrizer group "by_user" does not contain item "a_tenant"
+    And inspector parametrizer group "by_user" does not contain item "c_tenant"
 
   Scenario: A retained inspection shows an applying prefix and final actual outcomes
     Given a 1 node nervix cluster is started

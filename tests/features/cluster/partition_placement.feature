@@ -11,7 +11,7 @@ Feature: Placement policies apply to corresponding execution units
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (tenant string, id integer);
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE SCHEMA tenant_key (tenant STRING);
-      CREATE PARAMETRIZER tenants SCHEMA tenant_key TTL 5m PARTITIONS 2;
+      CREATE PARAMETRIZER tenants SCHEMA tenant_key TTL 5m PARTITIONS 2 MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY incoming SCHEMA event PARAMETRIZED BY tenants;
       CREATE RELAY outgoing SCHEMA event PARAMETRIZED BY tenants;
       CREATE VHOST edge placement-{{test_id}}.example.com;
@@ -19,7 +19,7 @@ Feature: Placement policies apply to corresponding execution units
       CREATE HTTP ENDPOINT INGESTOR reader FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO incoming INHERIT ALL PARAMETRIZED BY tenants SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE JUNCTION forward FROM incoming PARAMETRIZED BY tenants
         TO outgoing INHERIT ALL FLUSH IMMEDIATE;
       CREATE PLACEMENT partition_corridor FROM incoming TO outgoing
@@ -198,14 +198,14 @@ Feature: Placement policies apply to corresponding execution units
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (tenant string, id integer);
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE SCHEMA tenant_key (tenant STRING);
-      CREATE PARAMETRIZER tenants SCHEMA tenant_key TTL 5m PARTITIONS 2;
+      CREATE PARAMETRIZER tenants SCHEMA tenant_key TTL 5m PARTITIONS 2 MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY incoming SCHEMA event PARAMETRIZED BY tenants;
       CREATE KAFKA CLIENT broker CONFIG { 'bootstrap.servers' = '127.0.0.1:9092' };
       CREATE KAFKA TOPIC INGESTOR reader FROM broker TOPIC 'events'
         OFFSET BY CONSUMER GROUP 'readers' START AT LATEST INSTANCES 2
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING event_codec
         TO incoming INHERIT ALL PARAMETRIZED BY tenants SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       """
     When these Plexus commands fail
       """
@@ -263,7 +263,7 @@ Feature: Placement policies apply to corresponding execution units
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA event (tenant STRING, id I64);
       CREATE SCHEMA tenant_key (tenant STRING);
-      CREATE PARAMETRIZER tenants SCHEMA tenant_key TTL 5m PARTITIONS 2;
+      CREATE PARAMETRIZER tenants SCHEMA tenant_key TTL 5m PARTITIONS 2 MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY incoming SCHEMA event PARAMETRIZED BY tenants;
       CREATE RELAY collapsed SCHEMA event UNPARAMETRIZED;
       CREATE REINGESTOR collapse FROM incoming
@@ -322,7 +322,7 @@ Feature: Placement policies apply to corresponding execution units
         OFFSET BY CONSUMER GROUP 'readers' START AT LATEST INSTANCES 1
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING event_codec
         TO incoming INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE PLACEMENT intake_local FROM reader TO incoming REQUIRE COLOCATION;
       """
     When these Plexus commands fail
@@ -446,7 +446,7 @@ Feature: Placement policies apply to corresponding execution units
     And the production sticky scheduler is configured
     And a 3 node nervix cluster is started
     And node "node-1" has state-counting WASM processor fixture resource directory "wasm_processor"
-    And a state-counting WASM reset graph with 2 branch partitions is running
+    And a state-counting WASM reset graph with 2 parametrizer partitions is running
     When these Plexus commands are executed on the leader node
       """
       CREATE PLACEMENT guest_partitions FROM counted_input_events TO counted_events

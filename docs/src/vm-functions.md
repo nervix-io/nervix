@@ -49,8 +49,8 @@ separately from [execution and concurrency evidence](./execution-primitives.md#v
 | --- | --- | --- |
 | Vocabulary | Expression Models in `nervix-models` | `Expression`, `RouteConstruction`, `Assignment`, `Invocation`, and `JsonPath`. A builtin name is a validated `BuiltinFunctionName` identifier, not a closed set, and a UDF name is a `UdfName`. |
 | Language | `nervix-plexus` | Parsing a call as a generic `name(args)` or `udf::name(args)` into those Models. The grammar has no function-name table; completion emits a typed builtin or UDF expectation at a call position. |
-| Engines and infrastructure | `nervix-vm` | Lowering Models into VM programs, the semantic catalog of every operator, cast, and builtin, type and sensitivity checking, compilation into instructions over typed registers, every kernel, window aggregate lowering and route compilation, and where an execution runs: inline, on the node's data workers, or behind its data-path semaphore, admitted through the bounded executor. |
-| Engines and infrastructure | `nervix-roto` | Compiling a typed UDF program on the node's bulk workers, and the `FunctionInjector` that answers the VM's UDF calls over Arrow arrays under a watchdog. |
+| Engines and infrastructure | `nervix-vm` | Lowering Models into VM programs, the semantic catalog of every operator, cast, and builtin, type and sensitivity checking, compilation into instructions over typed registers, every kernel, window aggregate lowering and route compilation, and where an execution runs: inline, or behind the node's data-path semaphore, admitted through the bounded executor. |
+| Engines and infrastructure | `nervix-roto` | Compiling a typed UDF program behind the node's control semaphore, and the `FunctionInjector` that answers the VM's UDF calls over Arrow arrays under a watchdog. |
 | Decisions | Registry validation and resource planning | Compiling every expression it can check with the same compiler the runtime uses when a statement is applied, then selecting scheduled UDF programs and lowering generator and emitter routes, source filters, HTTP fields, ordering groups and emitter mappings against their declared scopes. |
 | Data plane | Runtime plan binding and hosts | Binding runtime programs against installed schemas once per typed node revision, projecting carrier batches into VM input, supplying the execution context and injectors, turning row errors into structured message errors, and owning branch-local window accumulators. |
 | Control plane | Subscriptions | Compiling a session subscription's `WHERE` into a read-only predicate when the subscription is created. |
@@ -364,7 +364,7 @@ The VM has no notion of plan activation. The host holds each program as a shared
 `Arc<CompiledProgram>`, the primitive boundary's `nervix_primitives::sync::Arc`, inside a published
 typed processor plan. A prepared artifact lives exactly as long as that plan. An unchanged scheduled
 node reuses the exact plan allocation across a domain revision. A change to its topology, schema
-fingerprint, resolved branch contract or processor specification binds a fresh plan before
+fingerprint, resolved parametrization or processor specification binds a fresh plan before
 publication. Existing branches adopt it by its typed revision identity between batches, while a
 newly appearing branch starts from the same published allocation.
 
@@ -384,7 +384,7 @@ revision and its publication.
 | `DEDUPLICATE ON`, reorderer `BY`, and `CORRELATE WHERE` | Once when the installed typed processor revision is bound, then shared by every branch |
 | Ingestor `FILTER WHERE`, routes, and `PARAMETRIZED BY ... SET` | Lowered once by the domain's entrypoint plans, then bound when the ingestor starts, before its connector opens. Each ingestor unit binds its programs once; that unit's ingest groups share the bound programs. |
 | Reingestor `FROM ... WHERE`, `FILTER WHERE`, routes, and `PARAMETRIZED BY ... SET` | Lowered once by the domain's entrypoint plans, then bound for each input relay before that input's task starts |
-| Emitter `FROM ... WHERE`, routes, computed envelope values, HTTP request fields, SQS `FIFO GROUP`, `VALUES`, and OpenTelemetry mappings | Lowered once into the domain's typed emitter execution plans, then bound against installed schemas and UDFs when the task starts or swaps. Reconnects reuse the bound programs. |
+| Emitter `FROM ... WHERE`, routes, computed envelope values, SQS `FIFO GROUP`, `VALUES`, and OpenTelemetry mappings | Lowered once into the domain's typed emitter execution plans, then bound against installed schemas and UDFs when the task starts or swaps. Reconnects reuse the bound programs. |
 | Window aggregate argument and output programs, inferencer `INPUTS`, and inferencer output routes | Once when the installed typed processor revision is bound, then shared by every branch |
 | Generator routes | Lowered into typed ordered route plans from the committed schedule, then compiled once when the domain's execution is built or the generator is swapped; each branch task retains those compiled programs and the exact materialized source branch. |
 | Materialized-state `DEFAULT` | Compiled and executed in one step when the default binds |
@@ -392,19 +392,13 @@ revision and its publication.
 | Subscription `WHERE` | When the subscription is created |
 
 Emitter `KEY` programs and branch-dependent SQS `FIFO GROUP` programs bind separately for each
-input relay against its resolved branch contract. Those source contracts belong to the typed
+input relay against its resolved parametrization. Those source parametrizations belong to the typed
 emitter revision, so a source schema or partition-count change binds fresh programs.
 `PARTITION FROM BRANCH` alone carries that resolved partition contract and needs no value program.
 
-An HTTP emitter's route compiles without its `write_header` invocations, which are request fields.
-The emitter compiles its `METHOD`, `PATH` and header writes as one more program: `METHOD` and `PATH`
-are assignments into an internal, write-only request namespace, so neither is an input of the
-program, and the header writes are its invocations. It reads `input` as the original source record
-and, with a codec, `output` and `message` as the finalized record; without a body `message` is the
-source record. It runs once for each admitted batch over only the rows the route kept, with the
-batch's execution snapshot and materialized state, so a filtered record evaluates no request field,
-and a volatile call such as `uuid_v4()` yields the value the retained request resends on every
-retry.
+An HTTP emitter compiles no program for its request: its method, path and headers are literals of
+its statement, which the decision layer checks and hands its connector unchanged. With a codec body
+its route always compiles, because the route finalizes the record the codec encodes.
 
 ### The Runtime Bridge
 
@@ -453,10 +447,10 @@ and invocation argument.
    names its fields.
 4. It passes every remaining row on as output. The rows it exports are set in a filter bitmap
    directly from their indices.
-5. A returned `RuntimeError` fails the whole batch through the node's general error handling. The
-   host keeps its report beneath a `PlannedGeneralError` that names the program by its clause and
-   the step that failed, and hands back the acknowledgements of every message of the batch with
-   it; the report is rendered only when the error policy reports the failure.
+5. A returned `RuntimeError` fails the whole batch, which no error arm handles. The host keeps its
+   report beneath a `PlannedGeneralError` that names the program by its clause and the step that
+   failed, and hands back the acknowledgements of every message of the batch with it; the report is
+   rendered only when the node reports the failure.
 
 A parametrization program keeps the same split. A row whose key assignment failed keeps its
 `SideError` as a typed outcome for its route. A `RuntimeError` fails the whole batch.
@@ -495,7 +489,7 @@ All paths are relative to the repository root.
 | `crates/nervix-roto/src/lib.rs` | The UDF injector and its watchdog |
 | `src/registry/validation/` | Apply-time compilation, including `window_route.rs` and the sketch budget in `processor/sketch.rs` |
 | `src/registry/entrypoint_plan.rs` | Lowering ingestor and reingestor filters, routes, and parametrizations before a node binds them |
-| `src/registry/message_error_plan.rs` | Resolving the scopes error arms read and the schemas, branch contracts and flush policies of what they send, and lowering their conditions and ordered assignments from scheduled Models |
+| `src/registry/message_error_plan.rs` | Resolving the scopes error arms read and the schemas, parametrizations and flush policies of what they send, and lowering their conditions and ordered assignments from scheduled Models |
 | `src/runtime/entrypoint_routes.rs` | Binding lowered ingestor and reingestor programs to a node's schemas, state, lookups, and UDFs |
 | `src/runtime/message_error_plan.rs` | Binding each error-route VM program once to installed relay services and node-local capabilities |
 | `src/runtime/vm_compile.rs` | Runtime compilation and message-error sites |
@@ -506,6 +500,7 @@ All paths are relative to the repository root.
 | `src/runtime/window_processor.rs`, `window_accumulator/`, `window_state.rs` | Branch-local windows, their aggregate structures, and their snapshots |
 | `benches/window_sketches.rs` | The cost of admitting retained rows into pane sketches, from a new pane for every row to a thousand rows per pane |
 | `benches/window_collection.rs` | Complete collection-route emission at 64 and 4,096 retained rows, including Arrow gathering and IPC qualification |
+| `benches/window_row_admission.rs` | Admitting one batch of 64 or 4,096 rows, each with its own acknowledgement root, into an empty `SUM` window and stepping past them; the window confirms each row as it takes it in |
 | `src/runtime/window_archive.rs` | A captured window as bounded archive Arrow groups, and the window snapshot rebuilt from them |
 | `src/runtime/subscription_predicate.rs` | Session subscription filters |
 
@@ -804,39 +799,38 @@ The VM's entry point alone decides where a program runs:
 | Condition | Where it runs |
 | --- | --- |
 | At most `vm-inline-row-limit` rows (1,024 by default), and no injected function whose `FunctionExecutionPolicy` is `Unbounded` | Inline, on the caller's task |
-| More than the configured inline row limit, and no such function | On the node's data workers, admitted through the bounded executor |
+| More than the configured inline row limit, and no such function | Behind the node's data-path semaphore, on a blocking thread, admitted through the bounded executor |
 | Any `Inject` instruction whose injector's `FunctionExecutionPolicy` is `Unbounded` | Behind the node's data-path semaphore, on a blocking thread, admitted through the bounded executor, whatever the batch size. Every UDF call does this. |
 
-The node resolves worker, queue and memory capacities once at startup;
+The node resolves its semaphore permits and memory capacities once at startup;
 [Execution Capabilities](node-settings.md#execution-capabilities) defines the local bounds.
 A caller binds the operation to request work or to `AcceptedWork` and awaits the result; it chooses
-neither the class or semaphore nor the charge. An admitted execution is charged to the relay memory class for
+neither the semaphore nor the charge. An admitted execution is charged to the relay memory class for
 the bytes the batch's columns hold, the usual order of what the program builds from them, and never more
 than one relay batch may decode into. A batch Arrow cannot measure is charged that bound. A UDF
 runs operator-supplied native code the node cannot bound, so its executions run behind the
-data-path semaphore: one that never returns holds one data-path permit and leaves the data workers,
-which relay bodies are encoded and decoded on, their whole capacity.
+data-path semaphore whatever the batch size: one that never returns holds only its own data-path
+permit, and every other permit stays free for the rest of the node's data-path work.
 
-Programs for accepted data wait when every worker of their class is busy, or every data-path permit
-is held. This includes processor
+Programs for accepted data that run behind the semaphore wait when every data-path permit is held. This includes processor
 keys, filters, routes and window programs; ingestor, emitter, reingestor and generator programs;
-inference inputs; WASM output routes; and error-record assignments. Busy workers produce no
-runtime error, error-policy outcome or retry, and neither do held permits. The branch keeps its input and state, takes no more
+inference inputs; WASM output routes; and error-record assignments. Held permits produce no
+runtime error, error-policy outcome or retry. The branch keeps its input and state, takes no more
 input while waiting, and passes backpressure towards its source. The owner ends the wait on
 teardown under its existing lifecycle deadline. Logical timers due meanwhile are applied in order
 afterwards.
 
 Request programs, including statement constants and session subscription predicates, wait for a
-worker or a permit the same way, within their own limit (a statement's deadline, a request's
+permit the same way, within their own limit (a statement's deadline, a request's
 lifetime); `RuntimeError::ExecutionNotAdmitted` answers one only when the executor admits no more
-work or its charge is larger than its whole memory class. Workers and permits go to the jobs that
-asked first, so a waiting accepted job takes a freed place ahead of a later request. An admitted job's
+work or its charge is larger than its whole memory class. Permits go to the jobs that asked first,
+so a waiting accepted job takes a freed permit ahead of a later request. An admitted job's
 panic still returns `RuntimeError::ExecutionPanicked`; actual cancellation and evaluation failures
 keep the planned step's existing handling.
 
 The compiling node resolves these admission and cache capabilities once and carries them in the
-compiled program. Set `--vm-inline-row-limit 0` to admit every nonempty batch to Data workers;
-programs that call a UDF keep running behind the data-path semaphore. Cache capacities affect reuse and admission affects
+compiled program. Set `--vm-inline-row-limit 0` to run every nonempty batch behind the data-path
+semaphore; programs that call a UDF run behind it at every limit. Cache capacities affect reuse and admission affects
 where work runs; neither changes row errors or expression results. See
 [Engine And Connector Host Capabilities](node-settings.md#engine-and-connector-host-capabilities).
 
@@ -969,8 +963,8 @@ These are three different claims, and the implementation makes them separately:
 - **Compiler vectorization.** A buffer loop is written so that LLVM *can* widen it to the vector
   instructions of the CPU the binary targets, and its result is the same whether or not it does.
   The effective compiler flags determine the baseline: local `target-cpu=native` builds use the
-  compiling host's features, while untuned builds use the compiler target's baseline. The Debian
-  image builds its x86-64 payloads for `x86-64-v3` through cargo-sonic. A
+  compiling host's features, while untuned builds use the compiler target's baseline. The Amazon
+  Linux 2023 image builds its x86-64 payloads for `x86-64-v3` through cargo-sonic. A
   compiler-vectorized loop needs inspection of the generated instructions for the particular build
   before claiming a specific instruction set.
 - **Explicit SIMD.** The VM hands typed buffers to `nervix-simd-kernels` for failure packing and
@@ -996,7 +990,8 @@ guidance:
 - **Failures.** Dense failures made checked arithmetic about six times slower, because each failed
   row builds an error.
 - **The executor hop.** Crossing the configured inline threshold (1,024 rows in these measurements)
-  admits the execution onto the data workers, which costs more than executing a small batch.
+  admits the execution behind the data-path semaphore onto a blocking thread, which costs more than
+  executing a small batch.
 - **Conditional arms.** A regular expression in an arm that selects half the batch costs about
   twelve times one that selects none.
 - **JSON sharing.** Four extractions from one document cost less than a third of four extractions
@@ -1314,7 +1309,9 @@ For each batch, the task works through these steps:
    row holds its sequence, its timestamp, and a row view of the Arc'd input and argument batches.
    The normalized mean is clamped to its operand range before rescaling; a constant finite run
    keeps its exact mean and zero M2 and cross moment even when its sum overflows.
-5. It emits while the width is met, and then steps the window. Stepped rows are acknowledged.
+5. It emits while the width is met, and then steps the window. The window completed each row's
+   acknowledgement as it admitted the row, so stepping answers nothing, and each result row starts
+   an acknowledgement root of its own on the domain's root tracker.
 
 Tumbling and sliding windows use this same path, with different `WIDTH` and `STEP`.
 
@@ -1375,7 +1372,7 @@ with fixed axes mapped to the corresponding fixed dimensions. [Inferencer](proce
 
 `CollectedSequence` measures selected Arrow slices and reserves their complete gather payload
 and metadata together from relay memory. It captures immutable row addresses cooperatively
-and waits for a place on the bounded data workers under the branch task's lifetime. The worker
+and waits for a data-path permit under the branch task's lifetime. The job, on a blocking thread,
 sorts the addresses by `(timestamp, sequence)`, gathers consecutive runs from their Arrow columns
 and checks cancellation between runs. Exact child capacities keep a selected empty vector from
 allocating space for absent values. The gather preserves nested types and floating-point bits.
@@ -1389,14 +1386,16 @@ uses a fixed-size Arrow list.
 | Fixed shape | Arrow's `i32::MAX` bounds each fixed width and the product of the necessarily present consecutive fixed levels in a fixed collection. `ArrayDimensions` checks the positive literal widths and addressable product of a reshape, which must equal the input element count. Flattening two fixed levels checks their product against the same fixed-width limit. |
 | Collected values | `CollectedSequence` requires the retained count to fit `i32`. During measurement, `SelectionShape` checks cumulative string bytes and variable-list offsets at each represented level against `i32::MAX`. Child capacities and byte charges use checked arithmetic. |
 | List statistic arguments | `ListPercentile` accepts literal percentiles in the inclusive range 0–100. Numeric elements and results follow the exact type and finite-result rules of the respective list functions. |
-| Expression execution and gather admission | `VmInlineRowLimit` defaults to 1,024 rows for inline VM execution. The gather reserves from `RelayMemory` and runs in the executor's data class, whose queue is bounded by `DataCpuPendingJobs`. |
+| Expression execution and gather admission | `VmInlineRowLimit` defaults to 1,024 rows for inline VM execution. The gather reserves from `RelayMemory` and runs behind the data-path semaphore, whose permits default to one for each CPU (`--execution-data-path-permits`). |
 | Emitted batch | `RelayDecodedBytes` bounds the final decoded output. A bounded Arrow IPC writer applies `RelayEncodedBytes`. Both defaults take a sixth of the resolved relay memory, capped at 32 MiB. [Node Settings](node-settings.md#execution-capabilities). |
 
 The `window_collection` benchmark measures full emission, including IPC size qualification.
-A typed gather, admission or output-size failure uses the window emission failure path. It fails
-every retained acknowledgement and clears the window. Routes that already emitted keep their
-output. A session subscription independently checks its negotiated row and frame limits, and
-reports `RowsSkippedCause::EncodingFailed` if a qualifying relay record cannot fit them.
+A typed gather, admission or output-size failure uses the window emission failure path: the
+failed result is offered to its route's error arms, no input row's acknowledgement is affected,
+since the window confirmed each row as it admitted it, and the window keeps its rows. Routes that
+already emitted keep their output. A session subscription independently checks its negotiated row
+and frame limits, and reports `RowsSkippedCause::EncodingFailed` if a qualifying relay record
+cannot fit them.
 
 Collection derives its output from the same retained input and evaluated argument columns the
 window already publishes. Those columns, their watermarks and admission order are sufficient to
@@ -1443,10 +1442,10 @@ When the processor is applied, `processor/sketch.rs` requires these declarations
 
 - `MAX STATE SIZE`
 - duration `WIDTH` and `STEP`
-- for a parametrized window, `MAX BRANCHES` on its parametrizer
 
 It rejects a route when `1024 + reservations * (maximum panes + 1)` bytes exceed that size. The
-extra pane is the merged sketch built at emission.
+extra pane is the merged sketch built at emission. The parametrizer's required `MAX BRANCHES`
+bounds how many live windows a partition can hold.
 
 At run time, `check_admission` charges a branch before any state changes. The charge covers:
 
@@ -1517,21 +1516,28 @@ How each ending treats the window:
 | --- | --- |
 | Handoff or detach | Flushes a window whose width is met, then publishes what remains. |
 | Eviction | Resets the window first, so its final publication is empty and a later branch with the same key starts fresh. |
-| Quiesced backup cut | Publishes any change since the window's last publication when the cut's lifecycle checkpoint asks. The retained rows' acknowledgement shares stay parked, so they do not hold the cut open; the cut captures them as window state. |
-| A task aborted after its shutdown grace period | Loses the changes made after its last publication. |
+| Stop | Publishes a final copy, even when nothing changed since the window's last publication. |
+| Quiesced backup cut | Publishes any change since the window's last publication when the cut's lifecycle checkpoint asks. The retained rows hold no acknowledgement, so they do not hold the cut open; the archive records the cut's window as a final copy. |
+| A task an enforced stop or a forced exit ends | Loses the changes made after its last publication. |
 
 Snapshot transfer between nodes follows the bulk transfer rules of the [Cluster
 Interconnect](./interconnect.md#membership-consensus-and-bulk-transfer). The save and its forced
 flush at shutdown follow [Shutdown And Recovery](./shutdown.md#saving-what-the-node-holds).
 
-A result that does not fit its type fails the window when it emits:
+A result that does not fit its type fails that result when the window emits:
 
 - a `SUM` outside its argument type
 - a statistic that overflows `F64`
 - a sketch estimate outside `I64`
 
-That failure fails every retained row's acknowledgement and clears the window. The routes the
-window emitted before the failing one keep their output.
+The failure is an `evaluation` error of operation `window`, offered to the route's error arms. No
+input row's acknowledgement is affected, since the window confirmed each row as it admitted it, and
+the window keeps its rows and steps as after any result. The routes the window emitted before the
+failing one keep their output. A failure after admission never empties the window: a window that
+cannot compute its results reports the failure, which names no row and so meets no error rule, and
+keeps its rows, and a publication of the live window that fails keeps every row, is reported as an
+`INTERNAL` error the same way and is tried again at the next publication. Only the eviction or
+expiry of a branch, and a window whose routes are all gone, clear rows the window accepted.
 
 ## Adding An Internal Type
 
@@ -1697,7 +1703,7 @@ Treat this as the checklist for a new builtin, or for a new family.
 **Limits:**
 
 - Column limits: 2,147,483,647 bytes of text or bytes in one column. The node's `vm-inline-row-limit`
-  controls admission to its data workers.
+  decides which batches run inline and which run behind its data-path semaphore.
 - Regular expressions: 10 MiB compiled. Search caches and retained field-supplied patterns follow
   `vm-regex-search-cache-bytes` and `vm-dynamic-pattern-cache-capacity`.
 - Pattern sets: 128 patterns and 64 KiB per constant `contains_any` list. The node's

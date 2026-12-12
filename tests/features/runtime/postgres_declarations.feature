@@ -15,7 +15,7 @@ Feature: Postgres declarations describe the table and client Nervix can execute
       CREATE POSTGRES TABLE EMITTER outgoing FROM events TO db TABLE '<table>'
         MODE ACK RETRY POLICY BACKOFF 10ms MAX 1s VALUES { 'seq' = input.seq }
         BATCH MAX MESSAGES 2 MAX SIZE 1MiB
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       """
 
     Examples:
@@ -44,7 +44,7 @@ Feature: Postgres declarations describe the table and client Nervix can execute
       CREATE POSTGRES TABLE EMITTER outgoing FROM events TO db TABLE 'sales.Orders'
         MODE <mode> RETRY POLICY BACKOFF 10ms MAX 1s VALUES { <values> } <conflict>
         BATCH MAX MESSAGES 2 MAX SIZE <size>
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       """
 
     Examples:
@@ -78,6 +78,10 @@ Feature: Postgres declarations describe the table and client Nervix can execute
     Then the last command error does not contain
       """
       private-pg-credential
+      """
+    And the last command error does not contain
+      """
+      private-port
       """
 
     Examples:
@@ -197,7 +201,7 @@ Feature: Postgres declarations describe the table and client Nervix can execute
         MODE ACK RETRY POLICY BACKOFF 10ms MAX 1s
         VALUES { 'seq' = input.seq, 'note' = input.note } ON CONFLICT <conflict>
         BATCH MAX MESSAGES 2 MAX SIZE 1073741822B
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       SHOW CREATE EMITTER outgoing;
       """
     Then the last command output contains

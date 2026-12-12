@@ -4,8 +4,8 @@ use std::num::NonZeroU32;
 
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_models::{
-    ClientConfigEntry, ClientName, ClientPoolBounds, ClientResourceMount, CreateClientWebsockets,
-    RequestedResourceVersion,
+    ClientConfig, ClientConfigEntry, ClientName, ClientPoolBounds, ClientResourceMount,
+    CreateClientWebsockets, RequestedResourceVersion,
 };
 
 use crate::Arbitrary;
@@ -18,7 +18,7 @@ const CONFIG_ENTRIES: usize = 4;
 pub struct ClientParts {
     pub name: ClientName,
     pub mount: Option<ClientResourceMount<RequestedResourceVersion>>,
-    pub config: Vec<ClientConfigEntry>,
+    pub config: ClientConfig,
 }
 
 impl Arbitrary<'_> {
@@ -33,7 +33,15 @@ impl Arbitrary<'_> {
         } else {
             None
         };
-        let config = self.config_entries();
+        let global = self.config_entries();
+        let ingestor = self.entropy.flag().then(|| self.config_entries());
+        let emitter = self.entropy.flag().then(|| self.config_entries());
+        let config = ClientConfig {
+            global,
+            ingestor,
+            emitter,
+            query: None,
+        };
         ClientParts {
             name,
             mount,
@@ -65,6 +73,21 @@ impl Arbitrary<'_> {
             NonZeroU32::new(maximum).verified("the range above starts at one"),
         )
         .verified("the minimum was drawn from zero through the maximum")
+    }
+
+    /// A configured positive capacity, including the smallest and largest accepted counts.
+    pub fn client_request_count(&mut self) -> NonZeroU32 {
+        let count = self.entropy.boundary_biased(1..=u64::from(u32::MAX));
+        let count = u32::try_from(count).verified("the range above ends at u32::MAX");
+        NonZeroU32::new(count).verified("the range above starts at one")
+    }
+
+    pub fn client_max_requests(&mut self) -> Option<NonZeroU32> {
+        if self.entropy.flag() {
+            Some(self.client_request_count())
+        } else {
+            None
+        }
     }
 
     /// A WebSockets client, which may name the signaling protocol it connects with.

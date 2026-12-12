@@ -38,15 +38,13 @@ Feature: Pulsar clients authenticate to their broker
         TO notifications
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE PULSAR TOPIC EMITTER authenticated_out FROM notifications
         TO authenticated TOPIC 'authenticated_out_{{test_id}}'
           MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 250ms MAX 5s
           ENCODE USING notification_codec
         INHERIT ALL
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     And authenticated Pulsar message is published to topic "authenticated_in_{{test_id}}"
@@ -67,9 +65,11 @@ Feature: Pulsar clients authenticate to their broker
       | 1            | a client certificate and a token | 'addr' = '{{pulsar_auth_tls_addr}}', 'auth_token' = '{{pulsar_auth_token}}', 'tls_ca_file' = '{{dev_tls}}/ca.pem', 'tls_cert_file' = '{{dev_tls}}/node.pem', 'tls_key_file' = '{{dev_tls}}/node-key.pem' |
       | 3            | a client certificate and a token | 'addr' = '{{pulsar_auth_tls_addr}}', 'auth_token' = '{{pulsar_auth_token}}', 'tls_ca_file' = '{{dev_tls}}/ca.pem', 'tls_cert_file' = '{{dev_tls}}/node.pem', 'tls_key_file' = '{{dev_tls}}/node-key.pem' |
 
-  # An emitter that cannot connect reports why as its transient status on whichever node runs it,
-  # and opens again on its RETRY POLICY, so the refusal shows the same way on any topology.
-  Scenario Outline: A broker's refusal of <credential> is a Pulsar emitter's transient status and says why
+  # An emitter that cannot connect reports why on whichever node runs it, so the refusal shows the
+  # same way on any topology. A credential the broker refuses is the emitter's setup, which an
+  # operator repairs, while a handshake that never completes is transient, and the emitter opens
+  # again on its RETRY POLICY either way.
+  Scenario Outline: A broker's refusal of <credential> is a Pulsar emitter's <status> and says why
     Given Pulsar with authentication is running
     And a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus commands
@@ -99,23 +99,108 @@ Feature: Pulsar clients authenticate to their broker
           MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 250ms MAX 5s
           ENCODE USING notification_codec
         INHERIT ALL
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     Then within "60s" DESCRIBE EMITTER "refused_out" on the leader node contains
       """
-      transient error: <reported>
+      <state>: <reported>
       """
 
     Examples:
-      | cluster_size | credential            | client_config                                                                                                     | reported                                                                          |
-      | 1            | a missing token       | 'addr' = '{{pulsar_auth_addr}}'                                                                                   | the PULSAR broker refused the connection with AuthenticationError                 |
-      | 3            | a missing token       | 'addr' = '{{pulsar_auth_addr}}'                                                                                   | the PULSAR broker refused the connection with AuthenticationError                 |
-      | 1            | a forged token        | 'addr' = '{{pulsar_auth_addr}}', 'auth_token' = '{{pulsar_auth_forged_token}}'                                    | the PULSAR broker refused the connection with AuthenticationError                 |
-      | 3            | a forged token        | 'addr' = '{{pulsar_auth_addr}}', 'auth_token' = '{{pulsar_auth_forged_token}}'                                    | the PULSAR broker refused the connection with AuthenticationError                 |
-      | 1            | a missing certificate | 'addr' = '{{pulsar_auth_tls_addr}}', 'tls_ca_file' = '{{dev_tls}}/ca.pem', 'auth_token' = '{{pulsar_auth_token}}' | no connection to the PULSAR broker opened: Connection error: received fatal alert |
-      | 3            | a missing certificate | 'addr' = '{{pulsar_auth_tls_addr}}', 'tls_ca_file' = '{{dev_tls}}/ca.pem', 'auth_token' = '{{pulsar_auth_token}}' | no connection to the PULSAR broker opened: Connection error: received fatal alert |
+      | cluster_size | credential            | status           | state           | client_config                                                                                                     | reported                                                                          |
+      | 1            | a missing token       | misconfiguration | misconfigured   | 'addr' = '{{pulsar_auth_addr}}'                                                                                   | the PULSAR broker refused the connection with AuthenticationError                 |
+      | 3            | a missing token       | misconfiguration | misconfigured   | 'addr' = '{{pulsar_auth_addr}}'                                                                                   | the PULSAR broker refused the connection with AuthenticationError                 |
+      | 1            | a forged token        | misconfiguration | misconfigured   | 'addr' = '{{pulsar_auth_addr}}', 'auth_token' = '{{pulsar_auth_forged_token}}'                                    | the PULSAR broker refused the connection with AuthenticationError                 |
+      | 3            | a forged token        | misconfiguration | misconfigured   | 'addr' = '{{pulsar_auth_addr}}', 'auth_token' = '{{pulsar_auth_forged_token}}'                                    | the PULSAR broker refused the connection with AuthenticationError                 |
+      | 1            | a missing certificate | transient status | transient error | 'addr' = '{{pulsar_auth_tls_addr}}', 'tls_ca_file' = '{{dev_tls}}/ca.pem', 'auth_token' = '{{pulsar_auth_token}}' | no connection to the PULSAR broker opened: Connection error: received fatal alert |
+      | 3            | a missing certificate | transient status | transient error | 'addr' = '{{pulsar_auth_tls_addr}}', 'tls_ca_file' = '{{dev_tls}}/ca.pem', 'auth_token' = '{{pulsar_auth_token}}' | no connection to the PULSAR broker opened: Connection error: received fatal alert |
+
+  # The broker refuses a token it did not sign when the ingestor's client connects, which no retry
+  # repairs, so the ingestor reports its setup until an operator gives it a credential the broker
+  # accepts.
+  Scenario Outline: A broker's refusal of a token is a Pulsar ingestor's misconfiguration and says why
+    Given Pulsar with authentication is running
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    When these Plexus commands are executed
+      """
+      CREATE SCHEMA notification ( user_id I64 );
+      CREATE WIRE JSON SCHEMA notification_wire MODE STRICT ( user_id integer );
+      CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
+      CREATE PULSAR CLIENT forged CONFIG { 'addr' = '{{pulsar_auth_addr}}', 'auth_token' = '{{pulsar_auth_forged_token}}' };
+      CREATE PULSAR TOPIC INGESTOR forged_in
+        FROM forged TOPIC 'forged_in_{{test_id}}'
+          SUBSCRIPTION 'forged_in_{{test_id}}' OWNED BY INGESTOR START AT EARLIEST TYPE SHARED
+          MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 250ms MAX 5s
+        ON QUIESCE SUSPEND DECODE USING notification_codec
+        TO notifications
+          INHERIT ALL
+          UNPARAMETRIZED
+          FLUSH IMMEDIATE;
+      START;
+      """
+    Then within "60s" DESCRIBE INGESTOR "forged_in" on the leader node contains
+      """
+      misconfigured: the PULSAR broker refused the connection with AuthenticationError
+      """
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
+  # The broker authenticates the token and grants its role nothing, so it refuses the role the
+  # lookup of the topic that comes before a producer or a consumer. Each entity names what it was
+  # refused, as its setup, without asking whether the topic exists.
+  Scenario Outline: A role its broker grants nothing is a Pulsar emitter's and ingestor's misconfiguration
+    Given Pulsar with authentication is running
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    When these Plexus commands are executed
+      """
+      CREATE SCHEMA notification ( user_id I64 );
+      CREATE WIRE JSON SCHEMA notification_wire MODE STRICT ( user_id integer );
+      CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
+      CREATE PULSAR CLIENT outsider CONFIG { 'addr' = '{{pulsar_auth_addr}}', 'auth_token' = '{{pulsar_auth_unauthorized_token}}' };
+      CREATE PULSAR TOPIC EMITTER denied_out FROM notifications
+        TO outsider TOPIC 'denied_out_{{test_id}}'
+          MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 250ms MAX 5s
+          ENCODE USING notification_codec
+        INHERIT ALL
+        FLUSH IMMEDIATE;
+      CREATE PULSAR TOPIC INGESTOR denied_in
+        FROM outsider TOPIC 'denied_in_{{test_id}}'
+          SUBSCRIPTION 'denied_in_{{test_id}}' OWNED BY INGESTOR START AT EARLIEST TYPE SHARED
+          MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 250ms MAX 5s
+        ON QUIESCE SUSPEND DECODE USING notification_codec
+        TO notifications
+          INHERIT ALL
+          UNPARAMETRIZED
+          FLUSH IMMEDIATE;
+      START;
+      """
+    Then within "60s" DESCRIBE EMITTER "denied_out" on the leader node contains
+      """
+      misconfigured: access to topic 'persistent://public/default/denied_out_{{test_id}}' was refused: the PULSAR broker answered AuthorizationError
+      """
+    And within "60s" DESCRIBE INGESTOR "denied_in" on the leader node contains
+      """
+      misconfigured: the PULSAR broker refused a consumer of subscription 'denied_in_{{test_id}}' of topic 'persistent://public/default/denied_in_{{test_id}}' with AuthorizationError
+      """
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
 
   Scenario Outline: A Pulsar client refuses a broker certificate <reason>
     Given Pulsar is running
@@ -147,8 +232,7 @@ Feature: Pulsar clients authenticate to their broker
           MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 250ms MAX 5s
           ENCODE USING notification_codec
         INHERIT ALL
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     Then within "60s" DESCRIBE EMITTER "checked_out" on the leader node contains
@@ -197,8 +281,7 @@ Feature: Pulsar clients authenticate to their broker
         TO notifications
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION notifications_subscription TO notifications;
       START;
       """
@@ -248,8 +331,7 @@ Feature: Pulsar clients authenticate to their broker
         TO notifications
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION notifications_subscription TO notifications;
       START;
       """
@@ -283,11 +365,8 @@ Feature: Pulsar clients authenticate to their broker
       | 1            |
       | 3            |
 
-  # Nothing answers the connection while the endpoint is paused, so the domain's start fails on the
-  # node that runs the ingestor. Which node that is decides what START itself reports, so the
-  # scenario accepts its outcome and observes the subscription instead: what brings the ingestor up
-  # is the node's own retry of the start, without a further statement.
-  Scenario Outline: A Pulsar ingestor whose broker is away when its domain starts joins once the broker returns
+  @pulsar_offline_start @deloxide_stress
+  Scenario Outline: START succeeds while a new Pulsar subscription waits for its broker
     Given Pulsar is running
     And a stallable Pulsar endpoint is configured
     And runtime replication is configured with replica count 0 and snapshot interval "100ms"
@@ -305,28 +384,46 @@ Feature: Pulsar clients authenticate to their broker
       CREATE PULSAR CLIENT pulsar_ingress CONFIG { 'addr' = '{{pulsar_stallable_addr}}' };
       CREATE PULSAR TOPIC INGESTOR returning
         FROM pulsar_ingress TOPIC 'returning_{{test_id}}'
-          SUBSCRIPTION 'returning_{{test_id}}' OWNED BY INGESTOR START AT EARLIEST TYPE SHARED
+          SUBSCRIPTION 'returning_{{test_id}}' OWNED BY INGESTOR START AT LATEST TYPE SHARED
           MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 2s
         ON QUIESCE SUSPEND DECODE USING notification_codec
         TO notifications
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
+      CREATE SUBSCRIPTION notifications_subscription TO notifications;
       """
     And the stallable endpoint "pulsar" is paused
-    # While a node cannot start the ingestor, START keeps its client waiting and the node keeps
-    # trying. START answers once the domain runs on every node, or with the failure of the node that
-    # serves it, so its outcome depends on where the ingestor runs.
-    And these Plexus commands begin executing in the background
+    And these Plexus commands are executed on the active session
       """
       START;
       """
-    # A second connection means the ingestor's first attempt ended while the broker was away.
-    Then the stallable endpoint "pulsar" eventually accepts 2 connections
-    When the stallable endpoint "pulsar" is resumed
+    Then within "45s" DESCRIBE INGESTOR "returning" on the leader node contains
+      """
+      transient error: timeout connecting to the Pulsar server
+      """
+    When Pulsar message is published to topic "returning_{{test_id}}"
+      """
+      {"user_id":41}
+      """
+    And the stallable endpoint "pulsar" is resumed
     Then within "120s" Pulsar subscription "returning_{{test_id}}" of topic "returning_{{test_id}}" has 1 consumer
-    And within "120s" the background Plexus execution reaches a terminal outcome
+    When Pulsar message is published to topic "returning_{{test_id}}"
+      """
+      {"user_id":42}
+      """
+    Then within "30s" the relay subscription receives exactly one payload for each fragment set
+      """
+      "user_id":42
+      """
+    And the relay subscription does not receive a payload containing fragments within "2s"
+      """
+      "user_id":41
+      """
+    And within "30s" DESCRIBE INGESTOR "returning" on the leader node contains
+      """
+      transient error: -
+      """
 
     Examples:
       | cluster_size |

@@ -16,11 +16,12 @@ pub(in crate::runtime) mod layout;
 
 use std::io::Write as _;
 
+use arch_into::ArchInto as _;
 use arrow_schema::Schema as ArrowSchema;
 use error_stack::{Report, ResultExt as _};
 use meticulous::OptionExt as _;
 use nervix_execution::{
-    BudgetedBuffer, ChargedBytes, CpuClass, Executor, MemoryClass, Reservation,
+    BudgetedBuffer, ChargedBytes, CpuForm, CpuSemaphore, Executor, MemoryClass, Reservation,
 };
 use nervix_models::Timestamp;
 use nervix_primitives::sync::{Arc, StdArc};
@@ -69,10 +70,64 @@ pub(super) enum WindowAccumulatorSnapshot {
 
 #[derive(Debug, Clone)]
 pub(super) struct WindowProcessorStateSnapshot {
+    /// Private heap storage of the live state as of this publication. Checkpoints only persist
+    /// the state needed for recovery, so a decoded copy starts without a live owner's reading.
+    pub(super) live_private_bytes: u64,
+    pub(super) retained: Option<Arc<super::state_memory::ObserveStateMemory>>,
+    pub(super) private: Option<nervix_execution::HeldBytes>,
     pub(super) entries: Vec<WindowEntrySnapshot>,
     pub(super) next_sequence: u64,
     pub(super) incarnation: Option<u64>,
     pub(super) accumulators: Vec<WindowAccumulatorSnapshot>,
+    /// Whether this copy holds every row the window confirmed, which its checkpoint keeps.
+    pub(super) copy: WindowCopy,
+    /// When the snapshot task persists this copy. A checkpoint never carries it: a decoded copy
+    /// is already persisted.
+    pub(super) pace: WindowSavePace,
+}
+
+/// Whether a window copy holds every row its window confirmed to a source.
+///
+/// A window confirms a row as it takes the row in, so a branch that continues from a copy missing
+/// some of those rows has lost them; no source sends them again. A branch that continues from a
+/// running copy is reported as a recovery, with the copy's age.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Archive, RkyvSerialize, RkyvDeserialize)]
+pub(crate) enum WindowCopy {
+    /// The branch's last copy before it stopped or handed over, or the copy a quiesced backup cut
+    /// took: the window confirmed nothing after it.
+    Final,
+    /// A copy the branch published while it kept running, at `published_at` in its domain's time:
+    /// rows the window confirmed after it are not in it.
+    Running { published_at: Timestamp },
+}
+
+/// The live window a branch task restored, and the running copy it continued from.
+#[derive(Debug)]
+pub(super) struct RestoredWindow {
+    pub(super) state: WindowProcessorState,
+    /// When the branch continued from a running copy, the domain time the copy was published at.
+    /// The rows its window confirmed after that copy are lost.
+    pub(super) continued_from: Option<Timestamp>,
+}
+
+impl RestoredWindow {
+    /// An empty window for a branch with no copy of its lifetime to continue from.
+    fn empty(plan: &WindowAccumulatorPlan, incarnation: u64) -> Self {
+        Self {
+            state: WindowProcessorState::new(plan, incarnation),
+            continued_from: None,
+        }
+    }
+}
+
+/// When the snapshot task persists a window's newest copy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum WindowSavePace {
+    /// On the snapshot interval, as every branch state.
+    Interval,
+    /// At the snapshot task's next poll: the first running copy after a final one, which the
+    /// window must not leave marked final on disk while it confirms rows the copy does not hold.
+    Prompt,
 }
 
 /// What one window processor branch keeps beyond the branch task that processes it.
@@ -87,10 +142,42 @@ pub(super) type ReplicatedWindowProcessorState = ReplicatedBranchState<WindowSna
 #[derive(Debug)]
 pub(super) struct WindowSnapshotCodec;
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub(super) enum WindowPublishedSnapshot {
     Live(WindowProcessorStateSnapshot),
-    Sealed(Vec<u8>),
+    Sealed(SealedWindowSnapshot),
+}
+
+/// The checkpoint stays sealed for readers until the branch publishes its next live copy.
+/// Opening it for a branch adds the resident measurement without replacing the checkpoint.
+#[derive(Debug)]
+pub(super) struct SealedWindowSnapshot {
+    payload: StdArc<SealedWindowBytes>,
+    pub(super) restored: Option<WindowProcessorStateSnapshot>,
+}
+
+#[derive(Debug)]
+struct SealedWindowBytes {
+    bytes: Vec<u8>,
+    _held: Option<nervix_execution::HeldBytes>,
+}
+
+impl SealedWindowSnapshot {
+    pub(super) fn new(bytes: Vec<u8>, line: Option<&nervix_execution::HeldLine>) -> Self {
+        let held = line.map(|line| line.hold(super::state_memory::slots::<u8>(bytes.capacity())));
+        Self {
+            payload: StdArc::new(SealedWindowBytes { bytes, _held: held }),
+            restored: None,
+        }
+    }
+
+    pub(super) fn bytes(&self) -> &[u8] {
+        &self.payload.bytes
+    }
+
+    pub(super) fn private_bytes(&self) -> u64 {
+        super::state_memory::slots::<u8>(self.payload.bytes.capacity())
+    }
 }
 
 const WINDOW_SNAPSHOT_MAGIC: [u8; 8] = *b"NVXWIN64";
@@ -176,6 +263,7 @@ pub(in crate::runtime) struct WindowSnapshotHeader {
     pub(in crate::runtime) argument_bytes: u64,
     pub(in crate::runtime) accumulators: Vec<WindowAccumulatorDescriptor>,
     pub(in crate::runtime) typed_sections: u32,
+    pub(in crate::runtime) copy: WindowCopy,
 }
 
 #[derive(Debug, Archive, RkyvSerialize, RkyvDeserialize)]
@@ -215,10 +303,12 @@ impl WindowGenerations {
         let mut argument_records = Vec::with_capacity(entries.len());
         for entry in entries {
             input_records.push(MaterializedGenerationRecord {
+                _identity: None,
                 branch: entry.key.clone(),
                 row: entry.record.clone(),
             });
             argument_records.push(MaterializedGenerationRecord {
+                _identity: None,
                 branch: None,
                 row: entry.arguments.clone(),
             });
@@ -374,6 +464,60 @@ impl WindowSnapshotHeader {
 }
 
 impl WindowProcessorStateSnapshot {
+    fn retain_memory(
+        &mut self,
+        line: Option<&nervix_execution::HeldLine>,
+        observations: Option<&super::state_memory::StateMemoryObservations>,
+    ) {
+        self.private = line.map(|line| line.hold(self.private_snapshot_bytes()));
+        if let Some(observations) = observations {
+            let mut columns = super::state_memory::StateMemoryMeasure::default();
+            self.measure_columns(&mut columns);
+            self.retained = Some(Arc::new(observations.observe(None, move |memory| {
+                memory.include(&columns);
+            })));
+        }
+    }
+
+    fn measure_columns(&self, memory: &mut super::state_memory::StateMemoryMeasure) {
+        let mut inputs = ahash::HashSet::default();
+        let mut arguments = ahash::HashSet::default();
+        for entry in &self.entries {
+            if inputs.insert(Arc::as_ptr(entry.record.batch())) {
+                memory.include_input(entry.record.batch());
+            }
+            if arguments.insert(Arc::as_ptr(entry.arguments.batch())) {
+                memory.include_argument_batch(entry.arguments.batch());
+            }
+        }
+    }
+
+    fn claim_restored_buffers(&self, executor: &Executor) {
+        let mut allocation = crate::runtime_schema::ArrowBackings::default();
+        let mut batches = ahash::HashSet::default();
+        for entry in &self.entries {
+            for batch in [entry.record.batch(), entry.arguments.batch()] {
+                if batches.insert(Arc::as_ptr(batch)) {
+                    allocation.include_batch(batch.batch());
+                }
+            }
+        }
+        allocation.claim(&crate::runtime_schema::HeldArrowPool::of(executor));
+    }
+
+    fn private_snapshot_bytes(&self) -> u64 {
+        use super::state_memory::slots;
+        let mut bytes = slots::<WindowEntrySnapshot>(self.entries.capacity())
+            + slots::<WindowAccumulatorSnapshot>(self.accumulators.capacity());
+        for accumulator in &self.accumulators {
+            if let WindowAccumulatorSnapshot::LinearHistogram { delayed_removals } = accumulator {
+                bytes +=
+                    slots::<LinearHistogramDelayedRemovalSnapshot>(delayed_removals.capacity());
+            }
+        }
+        bytes
+    }
+
     /// Whether the retained rows' input and argument columns, as their Arrow slices measure them,
     /// occupy more than `limit` bytes. A total past u64::MAX is past every limit.
     /// The bytes the window's rows retain, or nothing when they are beyond counting.
@@ -504,6 +648,7 @@ async fn encode_window_processor_snapshot_within(
         )?,
         accumulators: typed.descriptors,
         typed_sections: typed_count,
+        copy: snapshot.copy,
     };
     let framed = header.framed(executor)?;
     let length_error = || {
@@ -531,51 +676,53 @@ async fn encode_window_processor_snapshot_within(
         .reserve(MemoryClass::Bulk, length_u64)
         .await
         .change_context(WindowSnapshotError::Admission)?;
-    let sealed = executor
-        .run_cpu(CpuClass::Bulk, reservation, move |charge, cancellation| {
-            cancellation
-                .check()
-                .change_context(WindowSnapshotError::Execution)?;
-            let mut buffer = BudgetedBuffer::with_limit(charge, length_u64);
-            buffer
-                .write_all(&framed)
-                .change_context(WindowSnapshotError::Encode {
-                    section: WindowSnapshotSection::Header,
-                })?;
-            buffer
-                .write_all(input.as_ref())
-                .change_context(WindowSnapshotError::Encode {
-                    section: WindowSnapshotSection::Input,
-                })?;
-            buffer
-                .write_all(arguments.as_ref())
-                .change_context(WindowSnapshotError::Encode {
-                    section: WindowSnapshotSection::Arguments,
-                })?;
-            for section in typed_sections {
-                cancellation
-                    .check()
-                    .change_context(WindowSnapshotError::Execution)?;
-                let section_length =
-                    u32::try_from(section.len()).change_context(WindowSnapshotError::Encode {
-                        section: WindowSnapshotSection::DelayedRemovals,
-                    })?;
-                buffer
-                    .write_all(&section_length.to_le_bytes())
-                    .change_context(WindowSnapshotError::Encode {
-                        section: WindowSnapshotSection::DelayedRemovals,
-                    })?;
-                buffer
-                    .write_all(section.as_ref())
-                    .change_context(WindowSnapshotError::Encode {
-                        section: WindowSnapshotSection::DelayedRemovals,
-                    })?;
-            }
-            Ok::<_, Report<WindowSnapshotError>>(ChargedBytes::from_buffer(buffer))
-        })
-        .await
-        .change_context(WindowSnapshotError::Execution)??;
+    // Copying the sections runs on this task in cooperative units, yielding between them, so a
+    // large window never keeps the async worker from its other tasks.
+    let mut buffer = BudgetedBuffer::with_limit(reservation, length_u64);
+    write_in_units(&mut buffer, &framed, WindowSnapshotSection::Header).await?;
+    write_in_units(&mut buffer, input.as_ref(), WindowSnapshotSection::Input).await?;
+    write_in_units(
+        &mut buffer,
+        arguments.as_ref(),
+        WindowSnapshotSection::Arguments,
+    )
+    .await?;
+    for section in typed_sections {
+        let section_length =
+            u32::try_from(section.len()).change_context(WindowSnapshotError::Encode {
+                section: WindowSnapshotSection::DelayedRemovals,
+            })?;
+        write_in_units(
+            &mut buffer,
+            &section_length.to_le_bytes(),
+            WindowSnapshotSection::DelayedRemovals,
+        )
+        .await?;
+        write_in_units(
+            &mut buffer,
+            section.as_ref(),
+            WindowSnapshotSection::DelayedRemovals,
+        )
+        .await?;
+    }
+    let sealed = ChargedBytes::from_buffer(buffer);
     Ok(sealed.as_ref().to_vec())
+}
+
+/// Write `bytes` into `buffer` one cooperative unit at a time, yielding between units.
+async fn write_in_units(
+    buffer: &mut BudgetedBuffer,
+    bytes: &[u8],
+    section: WindowSnapshotSection,
+) -> Result<(), Report<WindowSnapshotError>> {
+    let unit: usize = nervix_execution::COOPERATIVE_UNIT_BYTES.arch_into();
+    for chunk in bytes.chunks(unit) {
+        buffer
+            .write_all(chunk)
+            .change_context(WindowSnapshotError::Encode { section })?;
+        nervix_execution::yield_unit().await;
+    }
+    Ok(())
 }
 
 /// A window checkpoint staged group by group on quota-owned disk.
@@ -714,12 +861,13 @@ impl WindowCheckpointPieces {
     }
 
     /// The finished checkpoint in one quota-owned artifact, whose window resumes at
-    /// `next_sequence` with `accumulators`.
+    /// `next_sequence` with `accumulators`, as a copy of kind `copy`.
     pub(super) async fn finish(
         self,
         executor: &Executor,
         next_sequence: u64,
         accumulators: &[WindowAccumulatorSnapshot],
+        copy: WindowCopy,
     ) -> Result<StagedArtifact, Report<WindowSnapshotError>> {
         let input =
             self.input
@@ -747,6 +895,7 @@ impl WindowCheckpointPieces {
             argument_bytes: arguments.length(),
             typed_sections: typed.count()?,
             accumulators: typed.descriptors,
+            copy,
         };
         let framed = header.framed(executor)?;
         let framed = executor
@@ -803,7 +952,12 @@ pub(super) async fn seal_window_processor_snapshot(
     let mut pieces = WindowCheckpointPieces::new(staging, revision, snapshot.incarnation);
     pieces.append_entries(executor, &snapshot.entries).await?;
     pieces
-        .finish(executor, snapshot.next_sequence, &snapshot.accumulators)
+        .finish(
+            executor,
+            snapshot.next_sequence,
+            &snapshot.accumulators,
+            snapshot.copy,
+        )
         .await
 }
 
@@ -838,7 +992,7 @@ pub(super) struct WindowSnapshotSchemas<'a> {
 }
 
 /// Decode a sealed window checkpoint for the branch lifetime `lifetime` names, its decoding jobs
-/// waiting for places on the bulk workers.
+/// above the inline size waiting for data-path permits.
 pub(super) async fn decode_window_processor_snapshot(
     payload: &[u8],
     executor: &Executor,
@@ -869,15 +1023,22 @@ struct WindowShares {
 impl WindowOpening {
     fn of_sections(
         executor: &Executor,
+        schemas: &WindowSnapshotSchemas<'_>,
         input: &[u8],
         arguments: &[u8],
     ) -> Result<Self, Report<WindowSnapshotError>> {
-        let input = ContainerOpening::of_container(executor, input, RestoredRows::Window)
-            .change_context(WindowSnapshotError::Decode {
-                section: WindowSnapshotSection::Input,
-            })?;
-        let arguments = ContainerOpening::of_container(executor, arguments, RestoredRows::Window)
-            .change_context(WindowSnapshotError::Decode {
+        let input =
+            ContainerOpening::of_container(executor, schemas.input, input, RestoredRows::Window)
+                .change_context(WindowSnapshotError::Decode {
+                    section: WindowSnapshotSection::Input,
+                })?;
+        let arguments = ContainerOpening::of_container(
+            executor,
+            schemas.arguments,
+            arguments,
+            RestoredRows::Window,
+        )
+        .change_context(WindowSnapshotError::Decode {
             section: WindowSnapshotSection::Arguments,
         })?;
         Ok(Self { input, arguments })
@@ -914,6 +1075,45 @@ impl WindowOpening {
     }
 }
 
+/// The state-read share the restore of the stored window `payload` admits as one charge before it
+/// opens either section: what both sections' openings declare their rows keep, a bound the opened
+/// rows give back the rest of.
+#[cfg(test)]
+pub(in crate::runtime) fn window_restore_share(
+    payload: &[u8],
+    executor: &Executor,
+    schemas: &WindowSnapshotSchemas<'_>,
+) -> u64 {
+    use meticulous::ResultExt as _;
+
+    let layout = layout::WindowCheckpointLayout::parse(
+        payload,
+        executor,
+        WindowSnapshotLifetime::Recorded,
+        None,
+    )
+    .assured("a stored test window's layout parses")
+    .assured("a stored test window has a lifetime");
+    let opening = WindowOpening::of_sections(
+        executor,
+        schemas,
+        &payload[layout.input.clone()],
+        &payload[layout.arguments.clone()],
+    )
+    .assured("a stored test window declares its opening");
+    let input = opening
+        .input
+        .kept()
+        .assured("a test window's input rows fit u64");
+    let arguments = opening
+        .arguments
+        .kept()
+        .assured("a test window's argument rows fit u64");
+    input
+        .checked_add(arguments)
+        .assured("a test window's rows fit u64")
+}
+
 /// Retains decoded input and argument admission while an observer holds their Arrow views.
 pub(in crate::runtime) struct AdmittedWindowSnapshot {
     pub(in crate::runtime) snapshot: WindowProcessorStateSnapshot,
@@ -922,8 +1122,8 @@ pub(in crate::runtime) struct AdmittedWindowSnapshot {
     pub(in crate::runtime) metadata: Option<nervix_execution::Reservation>,
 }
 
-/// Open the two Arrow sections of a parsed window checkpoint, their decoding jobs waiting for
-/// places on the bulk workers.
+/// Open the two Arrow sections of a parsed window checkpoint, their decoding jobs above the inline
+/// size waiting for data-path permits.
 ///
 /// The rows of both sections keep their state-read memory until the window is dropped, and the
 /// opening takes it as one share before it opens either section. So any number of windows reopen
@@ -942,7 +1142,7 @@ pub(in crate::runtime) async fn decode_window_processor_layout(
     let header = &layout.header;
     let input = &payload[layout.input.clone()];
     let arguments = &payload[layout.arguments.clone()];
-    let opening = WindowOpening::of_sections(executor, input, arguments)?;
+    let opening = WindowOpening::of_sections(executor, &schemas, input, arguments)?;
     let shares = opening.admit(executor).await?;
     let mut input = RestoredMaterializedSnapshot::open_window(
         executor,
@@ -1005,10 +1205,15 @@ pub(in crate::runtime) async fn decode_window_processor_layout(
         return Err(invalid(WindowSnapshotIssue::Sequence));
     }
     let snapshot = WindowProcessorStateSnapshot {
+        live_private_bytes: 0,
+        retained: None,
+        private: None,
         entries,
         next_sequence: header.next_sequence,
         incarnation: header.incarnation,
         accumulators: layout.accumulators,
+        copy: header.copy,
+        pace: WindowSavePace::Interval,
     };
     Ok(AdmittedWindowSnapshot {
         snapshot,
@@ -1019,16 +1224,52 @@ pub(in crate::runtime) async fn decode_window_processor_layout(
 }
 
 impl ReplicatedWindowProcessorState {
+    pub(super) fn counted(
+        placement: RuntimeStatePlacement,
+        initial: Option<PersistedRuntimeStateEntry>,
+        runtime: &super::Runtime,
+    ) -> Self {
+        let line = super::state_memory::line(runtime.executor());
+        Self::from_checkpoint(placement, initial, Some(&line)).account(
+            runtime,
+            |generation, memory| match &generation.value {
+                Some(WindowPublishedSnapshot::Live(snapshot)) => {
+                    memory.add_private(snapshot.live_private_bytes);
+                    snapshot.measure_columns(memory);
+                }
+                Some(WindowPublishedSnapshot::Sealed(sealed)) => {
+                    memory.add_private(sealed.private_bytes());
+                    if let Some(restored) = &sealed.restored {
+                        memory.add_private(restored.live_private_bytes);
+                        restored.measure_columns(memory);
+                    }
+                }
+                None => {}
+            },
+        )
+    }
+
     /// The window state of `placement`, publishing `initial` as its sealed snapshot. The snapshot
     /// is opened only when a branch restores its window from it.
     pub(super) fn new(
         placement: RuntimeStatePlacement,
         initial: Option<PersistedRuntimeStateEntry>,
     ) -> Self {
+        Self::from_checkpoint(placement, initial, None)
+    }
+
+    fn from_checkpoint(
+        placement: RuntimeStatePlacement,
+        initial: Option<PersistedRuntimeStateEntry>,
+        line: Option<&nervix_execution::HeldLine>,
+    ) -> Self {
         let generations = match initial {
             Some(initial) => PublishedGenerations::restored(
                 initial.lsm,
-                Some(WindowPublishedSnapshot::Sealed(initial.payload)),
+                Some(WindowPublishedSnapshot::Sealed(SealedWindowSnapshot::new(
+                    initial.payload,
+                    line,
+                ))),
             ),
             None => PublishedGenerations::restored(0, None),
         };
@@ -1036,25 +1277,26 @@ impl ReplicatedWindowProcessorState {
     }
 
     /// Build the live window a branch task owns from the window published last, opening a sealed
-    /// window on `executor`, whose decoding jobs wait for places on the bulk workers. The rows of a
-    /// window reopened this way give their state-read memory back once they are the live window's.
+    /// window on `executor`, whose decoding jobs above the inline size wait for data-path permits.
+    /// The rows of a window reopened this way give their state-read memory back once they are the
+    /// live window's.
     pub(super) async fn restore_state(
         &self,
         plan: &WindowAccumulatorPlan,
         input_schema: &crate::runtime_schema::CompiledSchema,
         incarnation: u64,
         executor: &Executor,
-    ) -> error_stack::Result<WindowProcessorState, WindowProcessorError> {
+    ) -> error_stack::Result<RestoredWindow, WindowProcessorError> {
         let published = self.generations.load();
-        let Some(snapshot) = &published.value else {
-            return Ok(WindowProcessorState::new(plan, incarnation));
+        let Some(source) = &published.value else {
+            return Ok(RestoredWindow::empty(plan, incarnation));
         };
-        let snapshot = match snapshot {
+        let mut snapshot = match source {
             WindowPublishedSnapshot::Live(snapshot) => snapshot.clone(),
-            WindowPublishedSnapshot::Sealed(payload) => {
+            WindowPublishedSnapshot::Sealed(sealed) => {
                 let arguments = super::WindowArgumentColumns::snapshot_schema(plan);
                 let decoded = decode_window_processor_snapshot(
-                    payload,
+                    sealed.bytes(),
                     executor,
                     WindowSnapshotSchemas {
                         input: &input_schema.arrow_schema(),
@@ -1066,14 +1308,17 @@ impl ReplicatedWindowProcessorState {
                 .change_context(WindowProcessorError::RestoreSnapshotEntry)?;
                 let Some(decoded) = decoded else {
                     self.generations.mark_live_dirty();
-                    return Ok(WindowProcessorState::new(plan, incarnation));
+                    return Ok(RestoredWindow::empty(plan, incarnation));
                 };
+                if self.held_state.is_some() {
+                    decoded.claim_restored_buffers(executor);
+                }
                 decoded
             }
         };
         if snapshot.incarnation != Some(incarnation) {
             self.generations.mark_live_dirty();
-            return Ok(WindowProcessorState::new(plan, incarnation));
+            return Ok(RestoredWindow::empty(plan, incarnation));
         }
         if snapshot
             .entries
@@ -1082,19 +1327,56 @@ impl ReplicatedWindowProcessorState {
         {
             return Err(Report::new(WindowProcessorError::SnapshotBranchKey));
         }
-        WindowProcessorState::from_snapshot(plan, input_schema, &snapshot)
+        let pool = crate::runtime_schema::HeldArrowPool::of(executor);
+        let accounting = self.held_state.as_ref().map(|line| (line, &pool));
+        let state = WindowProcessorState::restore(plan, input_schema, &snapshot, accounting)?;
+        let continued_from = match snapshot.copy {
+            WindowCopy::Final => None,
+            WindowCopy::Running { published_at } => Some(published_at),
+        };
+        if let WindowPublishedSnapshot::Sealed(sealed) = source
+            && self.held_state.is_some()
+        {
+            snapshot.live_private_bytes = state.restored_private_state_bytes();
+            snapshot.retain_memory(self.held_state.as_ref(), self.state_observations.as_ref());
+            self.generations.update_restored(
+                &published,
+                Some(WindowPublishedSnapshot::Sealed(SealedWindowSnapshot {
+                    payload: sealed.payload.clone(),
+                    restored: Some(snapshot),
+                })),
+            );
+        }
+        Ok(RestoredWindow {
+            state,
+            continued_from,
+        })
     }
 
-    /// Publish the owning branch task's live window as the window everything else reads.
+    /// Publish the owning branch task's live window as the window everything else reads, as a copy
+    /// of kind `copy` the snapshot task persists at `pace`.
     pub(super) fn replace_state(
         &self,
         state: &WindowProcessorState,
+        copy: WindowCopy,
+        pace: WindowSavePace,
     ) -> error_stack::Result<(), RuntimePersistenceError> {
-        let snapshot = state
-            .to_snapshot()
+        let mut snapshot = state
+            .to_snapshot(copy, pace)
             .change_context(RuntimePersistenceError::WindowSnapshot)?;
+        snapshot.retain_memory(self.held_state.as_ref(), self.state_observations.as_ref());
         self.publish(Some(WindowPublishedSnapshot::Live(snapshot)));
         Ok(())
+    }
+
+    /// Whether the window published last asks to be persisted at the snapshot task's next poll
+    /// rather than on its interval.
+    pub(super) fn persists_promptly(&self) -> bool {
+        let published = self.generations.load();
+        let Some(WindowPublishedSnapshot::Live(snapshot)) = &published.value else {
+            return false;
+        };
+        snapshot.pace == WindowSavePace::Prompt
     }
 
     /// Encode the window published last, stamped with the revision it stands at.
@@ -1162,13 +1444,18 @@ impl ReplicatedWindowProcessorState {
                     .await
                     .change_context(RuntimePersistenceError::WindowSnapshot)?
             }
-            Some(WindowPublishedSnapshot::Sealed(payload)) => payload.clone(),
+            Some(WindowPublishedSnapshot::Sealed(sealed)) => sealed.bytes().to_vec(),
             None => encode_window_processor_snapshot(
                 &WindowProcessorStateSnapshot {
+                    live_private_bytes: 0,
+                    retained: None,
+                    private: None,
                     entries: Vec::new(),
                     next_sequence: 0,
                     incarnation: None,
                     accumulators: Vec::new(),
+                    copy: WindowCopy::Final,
+                    pace: WindowSavePace::Interval,
                 },
                 published.revision,
                 executor,
@@ -1318,6 +1605,9 @@ mod tests {
         let arguments = RuntimeRow::new(Arc::new(argument_batch), 0, metadata)
             .expect("the argument batch has one row");
         let snapshot = WindowProcessorStateSnapshot {
+            live_private_bytes: 0,
+            retained: None,
+            private: None,
             entries: vec![WindowEntrySnapshot {
                 sequence: 5,
                 timestamp: at,
@@ -1328,6 +1618,8 @@ mod tests {
             next_sequence: 6,
             incarnation: Some(7),
             accumulators: vec![WindowAccumulatorSnapshot::Retained],
+            copy: WindowCopy::Final,
+            pace: WindowSavePace::Interval,
         };
         let executor = Executor::default();
         let payload = encode_window_processor_snapshot(&snapshot, 3, &executor)
@@ -1398,12 +1690,17 @@ mod tests {
             bucket: 3,
         };
         let snapshot = WindowProcessorStateSnapshot {
+            live_private_bytes: 0,
+            retained: None,
+            private: None,
             entries: Vec::new(),
             next_sequence: 12,
             incarnation: Some(9),
             accumulators: vec![WindowAccumulatorSnapshot::LinearHistogram {
                 delayed_removals: vec![removal],
             }],
+            copy: WindowCopy::Final,
+            pace: WindowSavePace::Interval,
         };
         let executor = Executor::default();
         let payload = encode_window_processor_snapshot(&snapshot, 4, &executor)
@@ -1568,12 +1865,17 @@ mod tests {
             }
             let rows = u64::try_from(rows).assured("a test window's row count fits u64");
             WindowProcessorStateSnapshot {
+                live_private_bytes: 0,
+                retained: None,
+                private: None,
                 entries,
                 next_sequence: 100_u64
                     .checked_add(rows)
                     .assured("a test window stays far below u64::MAX"),
                 incarnation: Some(incarnation),
                 accumulators: vec![WindowAccumulatorSnapshot::Retained],
+                copy: WindowCopy::Final,
+                pace: WindowSavePace::Interval,
             }
         }
 
@@ -1722,11 +2024,23 @@ mod tests {
                     WindowAccumulatorSnapshot::LinearHistogram { delayed_removals }
                 }),
             };
+            let copy = if arbitrary.entropy().flag() {
+                WindowCopy::Final
+            } else {
+                WindowCopy::Running {
+                    published_at: arbitrary.timestamp(),
+                }
+            };
             let snapshot = WindowProcessorStateSnapshot {
+                live_private_bytes: 0,
+                retained: None,
+                private: None,
                 entries,
                 next_sequence,
                 incarnation: Some(incarnation),
                 accumulators,
+                copy,
+                pace: WindowSavePace::Interval,
             };
             GeneratedWindow {
                 snapshot,
@@ -2454,6 +2768,10 @@ mod tests {
         }
         assert_eq!(restored.next_sequence, expected.next_sequence);
         assert_eq!(restored.incarnation, expected.incarnation);
+        assert_eq!(
+            restored.copy, expected.copy,
+            "the copy kind and its instant survive"
+        );
         assert_eq!(restored.accumulators.len(), expected.accumulators.len());
         for (restored, expected) in restored.accumulators.iter().zip(&expected.accumulators) {
             match (restored, expected) {

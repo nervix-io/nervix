@@ -1,9 +1,16 @@
 //! Text and JSON projections of the same verified inspection envelope.
+//!
+//! Each projection is written within a byte limit: a writer that refuses to grow past it holds the
+//! rendering, so a projection that does not fit is never built whole. A projection that fits is
+//! byte for byte the one written without a limit.
 
-use std::fmt::Write as _;
+use std::{
+    fmt::{self, Write as _},
+    io,
+};
 
 use error_stack::Report;
-use meticulous::ResultExt as _;
+use meticulous::{OptionExt as _, ResultExt as _};
 use serde::{
     Serialize, Serializer,
     ser::{SerializeMap as _, SerializeSeq as _},
@@ -12,77 +19,196 @@ use serde::{
 use super::*;
 use crate::{CellView, CellsView, RowBatchView, WireDecodeError};
 
+/// A projection of an inspection written within a byte limit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BoundedRendering {
+    /// The whole projection, at most the limit's bytes long.
+    Within(String),
+    /// The projection needs more than `limit` bytes; the writer stopped at the limit.
+    Exceeds { limit: usize },
+}
+
+impl BoundedRendering {
+    /// The whole projection, unless it exceeded its limit.
+    pub fn within(self) -> Option<String> {
+        match self {
+            Self::Within(text) => Some(text),
+            Self::Exceeds { .. } => None,
+        }
+    }
+}
+
+/// Why a text projection stopped: its rows did not decode, or its writer reached the limit.
+enum TextStop {
+    Rows(Report<WireDecodeError>),
+    Exceeded,
+}
+
+impl From<Report<WireDecodeError>> for TextStop {
+    fn from(error: Report<WireDecodeError>) -> Self {
+        Self::Rows(error)
+    }
+}
+
+/// Text that refuses to grow past `limit` bytes, so nothing beyond the limit is ever allocated.
+struct BoundedText {
+    text: String,
+    limit: usize,
+}
+
+impl BoundedText {
+    fn new(limit: usize) -> Self {
+        Self {
+            text: String::new(),
+            limit,
+        }
+    }
+
+    /// Writes `arguments`, or stops at the limit.
+    fn put(&mut self, arguments: fmt::Arguments<'_>) -> Result<(), TextStop> {
+        // The writer refuses only at its limit, so a failed write means the limit was reached.
+        self.write_fmt(arguments)
+            .map_err(|_limit| TextStop::Exceeded)
+    }
+
+    fn rendering(
+        result: Result<Self, TextStop>,
+        limit: usize,
+    ) -> Result<BoundedRendering, Report<WireDecodeError>> {
+        match result {
+            Ok(written) => Ok(BoundedRendering::Within(written.text)),
+            Err(TextStop::Exceeded) => Ok(BoundedRendering::Exceeds { limit }),
+            Err(TextStop::Rows(error)) => Err(error),
+        }
+    }
+}
+
+impl fmt::Write for BoundedText {
+    fn write_str(&mut self, text: &str) -> fmt::Result {
+        let Some(end) = self.text.len().checked_add(text.len()) else {
+            return Err(fmt::Error);
+        };
+        if end > self.limit {
+            return Err(fmt::Error);
+        }
+        self.text.push_str(text);
+        Ok(())
+    }
+}
+
+/// JSON bytes that refuse to grow past `limit` bytes, so nothing beyond the limit is ever
+/// allocated.
+struct BoundedJson {
+    bytes: Vec<u8>,
+    limit: usize,
+    exceeded: bool,
+}
+
+impl io::Write for BoundedJson {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let fits = match self.bytes.len().checked_add(bytes.len()) {
+            Some(end) => end <= self.limit,
+            None => false,
+        };
+        if !fits {
+            self.exceeded = true;
+            return Err(io::Error::other("the rendering reached its byte limit"));
+        }
+        self.bytes.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 impl StateInspection {
     pub fn display_text(&self) -> Result<String, Report<WireDecodeError>> {
-        let mut output = match &self.entity {
-            StateInspectionEntity::DomainNode(entity) => format!(
+        let rendering = self.display_text_within(usize::MAX)?;
+        Ok(rendering
+            .within()
+            .assured("no text is longer than usize::MAX bytes"))
+    }
+
+    /// The text projection, written within `limit` bytes.
+    pub fn display_text_within(
+        &self,
+        limit: usize,
+    ) -> Result<BoundedRendering, Report<WireDecodeError>> {
+        let written = self.write_text(BoundedText::new(limit));
+        BoundedText::rendering(written, limit)
+    }
+
+    fn write_text(&self, mut output: BoundedText) -> Result<BoundedText, TextStop> {
+        if let StateInspectionEntity::DomainNode(entity) = &self.entity {
+            output.put(format_args!(
                 "kind: {}\nentity: {}\ndomain: {}\n",
                 entity.node.kind.keyword_phrase(),
                 entity.node.identifier,
                 entity.domain
-            ),
-            StateInspectionEntity::ClusterLicense | StateInspectionEntity::ClusterOperations => {
-                String::new()
-            }
-        };
+            ))?;
+        }
         let page = match &self.result {
             StateInspectionResult::Page(page) => page,
             StateInspectionResult::Rejected(reason) => {
-                writeln!(output, "inspection refused: {}", reason.as_ref())
-                    .assured("writing text to a String cannot fail");
+                output.put(format_args!("inspection refused: {}\n", reason.as_ref()))?;
                 return Ok(output);
             }
         };
         if self.entity == StateInspectionEntity::ClusterLicense {
-            return license_text(page);
+            return license_text(page, output);
         }
         if self.entity == StateInspectionEntity::ClusterOperations {
-            return operations_text(page);
+            return operations_text(page, output);
         }
-        writeln!(
-            output,
-            "branches: {}\nrows: {}\nbytes: {}\nunits: {}",
+        output.put(format_args!(
+            "branches: {}\nrows: {}\nbytes: {}\nunits: {}\n",
             page.counts.branches, page.counts.rows, page.counts.bytes, page.unit_count
-        )
-        .assured("writing text to a String cannot fail");
+        ))?;
         if let Some(binding) = &page.wasm_binding {
-            writeln!(output, "{}", super::wasm::binding_line(binding))
-                .assured("writing text to a String cannot fail");
+            output.put(format_args!("{}\n", super::wasm::binding_line(binding)))?;
         }
         for unit in &page.units {
-            writeln!(
-                output,
-                "unit: {}\nowner: {}\nreplicas: {}\norigin: {} generation={} revision={} stage={}",
-                match unit.unit.kind() {
-                    nervix_models::UnitKind::Single => "single".to_string(),
-                    _ => unit.unit.label_suffix().trim_start().to_string(),
-                },
+            let label = match unit.unit.kind() {
+                nervix_models::UnitKind::Single => "single".to_string(),
+                _ => unit.unit.label_suffix().trim_start().to_string(),
+            };
+            let replicas = unit
+                .replicas
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ");
+            output.put(format_args!(
+                "unit: {}\nowner: {}\nreplicas: {}\norigin: {} generation={} revision={} \
+                 stage={}\n",
+                label,
                 unit.owner,
-                unit.replicas
-                    .iter()
-                    .map(ToString::to_string)
-                    .collect::<Vec<_>>()
-                    .join(", "),
+                replicas,
                 unit.origin.node,
                 unit.origin.generation,
                 unit.origin.revision,
                 unit.origin.stage.as_ref()
-            )
-            .assured("writing text to a String cannot fail");
+            ))?;
+            if let Some(memory) = unit.counts.resident_memory {
+                output.put(format_args!(
+                    "private state bytes: {}\nshared memory held by node: {}\n",
+                    memory.private_bytes, memory.shared_input_bytes
+                ))?;
+            }
             if let Some(state) = &unit.wasm {
                 let mut lines = super::wasm::wasm_unit_summary_lines(state);
                 lines.extend(super::wasm::entry_lines(state));
                 for line in lines {
-                    writeln!(output, "{line}").assured("writing text to a String cannot fail");
+                    output.put(format_args!("{line}\n"))?;
                 }
             }
             for section in &unit.sections {
-                writeln!(
-                    output,
-                    "section: {} omitted_rows={}",
+                output.put(format_args!(
+                    "section: {} omitted_rows={}\n",
                     section.name, section.omitted_rows
-                )
-                .assured("writing text to a String cannot fail");
+                ))?;
                 for frame in &section.frames {
                     let lines = frame
                         .batch()
@@ -94,26 +220,44 @@ impl StateInspection {
                             })
                         })?;
                     for line in lines {
-                        writeln!(output, "{line}").assured("writing text to a String cannot fail");
+                        output.put(format_args!("{line}\n"))?;
                     }
                 }
             }
         }
         if let Some(continuation) = &page.continuation {
-            writeln!(output, "continuation: {continuation}")
-                .assured("writing text to a String cannot fail");
+            output.put(format_args!("continuation: {continuation}\n"))?;
         }
         Ok(output)
     }
 
     pub fn to_json(&self) -> String {
-        serde_json::to_string_pretty(self)
-            .assured("the inspection serializer writes only valid JSON values")
+        self.to_json_within(usize::MAX)
+            .within()
+            .assured("no JSON text is longer than usize::MAX bytes")
+    }
+
+    /// The JSON projection, pretty-printed, written within `limit` bytes.
+    pub fn to_json_within(&self, limit: usize) -> BoundedRendering {
+        let mut output = BoundedJson {
+            bytes: Vec::new(),
+            limit,
+            exceeded: false,
+        };
+        let serialized = serde_json::to_writer_pretty(&mut output, self);
+        if output.exceeded {
+            return BoundedRendering::Exceeds { limit };
+        }
+        serialized.assured("the inspection serializer writes only valid JSON values");
+        let text = String::from_utf8(output.bytes).assured("serde_json writes UTF-8 text");
+        BoundedRendering::Within(text)
     }
 }
 
-fn license_text(page: &StateInspectionPage) -> Result<String, Report<WireDecodeError>> {
-    let mut output = String::new();
+fn license_text(
+    page: &StateInspectionPage,
+    mut output: BoundedText,
+) -> Result<BoundedText, TextStop> {
     for unit in &page.units {
         for section in &unit.sections {
             for frame in &section.frames {
@@ -132,15 +276,16 @@ fn license_text(page: &StateInspectionPage) -> Result<String, Report<WireDecodeE
                                 deadline @ Some(CellView::Datetime(_)),
                             ) => format!("permitted until {}", display_cell(deadline)?),
                             _ => {
-                                return Err(Report::new(WireDecodeError::InvalidValue {
-                                    field: "StateInspection.capabilities",
-                                    kind: "an enabled, disabled or deadline-bound permitted \
-                                           capability",
-                                }));
+                                return Err(TextStop::Rows(Report::new(
+                                    WireDecodeError::InvalidValue {
+                                        field: "StateInspection.capabilities",
+                                        kind: "an enabled, disabled or deadline-bound permitted \
+                                               capability",
+                                    },
+                                )));
                             }
                         };
-                        writeln!(output, "capability {condition}: {state}")
-                            .assured("writing to a String succeeds");
+                        output.put(format_args!("capability {condition}: {state}\n"))?;
                     } else {
                         for (index, field) in section.schema.fields.iter().enumerate() {
                             if field.name.as_str() == "cluster_key_generation" {
@@ -149,15 +294,12 @@ fn license_text(page: &StateInspectionPage) -> Result<String, Report<WireDecodeE
                             let label = field.name.as_str().replace('_', " ");
                             let value = display_cell(row.get(index))?;
                             if field.name.as_str() == "cluster_key" {
-                                writeln!(
-                                    output,
-                                    "{label}: {value} (generation {})",
-                                    display_cell(row.get(index + 1))?
-                                )
-                                .assured("writing to a String succeeds");
+                                let generation = display_cell(row.get(index + 1))?;
+                                output.put(format_args!(
+                                    "{label}: {value} (generation {generation})\n"
+                                ))?;
                             } else {
-                                writeln!(output, "{label}: {value}")
-                                    .assured("writing to a String succeeds");
+                                output.put(format_args!("{label}: {value}\n"))?;
                             }
                         }
                     }
@@ -170,8 +312,11 @@ fn license_text(page: &StateInspectionPage) -> Result<String, Report<WireDecodeE
 
 /// One line per waiting operation, then one per entity it waits for, each a `name=value` list of
 /// the row's columns.
-fn operations_text(page: &StateInspectionPage) -> Result<String, Report<WireDecodeError>> {
-    let mut output = String::new();
+fn operations_text(
+    page: &StateInspectionPage,
+    mut output: BoundedText,
+) -> Result<BoundedText, TextStop> {
+    let mut written = false;
     for unit in &page.units {
         for section in &unit.sections {
             for frame in &section.frames {
@@ -182,13 +327,14 @@ fn operations_text(page: &StateInspectionPage) -> Result<String, Report<WireDeco
                         write!(line, " {}={value}", field.name)
                             .assured("writing to a String succeeds");
                     }
-                    writeln!(output, "{line}").assured("writing to a String succeeds");
+                    output.put(format_args!("{line}\n"))?;
+                    written = true;
                 }
             }
         }
     }
-    if output.is_empty() {
-        output.push_str("no operation waits\n");
+    if !written {
+        output.put(format_args!("no operation waits\n"))?;
     }
     Ok(output)
 }
@@ -277,18 +423,22 @@ impl Serialize for SchemaJson<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let mut output = serializer.serialize_map(Some(2))?;
         output.serialize_entry("fields", &self.0.fields)?;
-        let branch = self.0.branch.as_ref().map(|branch| BranchJson {
-            name: branch.parametrizer(),
-            fields: branch.fields(),
-        });
-        output.serialize_entry("branch", &branch)?;
+        let parametrization =
+            self.0
+                .parametrization
+                .as_ref()
+                .map(|parametrization| ParametrizationJson {
+                    parametrizer: parametrization.parametrizer(),
+                    fields: parametrization.fields(),
+                });
+        output.serialize_entry("parametrization", &parametrization)?;
         output.end()
     }
 }
 
 #[derive(Serialize)]
-struct BranchJson<'a> {
-    name: &'a nervix_models::ParametrizerName,
+struct ParametrizationJson<'a> {
+    parametrizer: &'a nervix_models::ParametrizerName,
     fields: &'a [nervix_models::SchemaField],
 }
 

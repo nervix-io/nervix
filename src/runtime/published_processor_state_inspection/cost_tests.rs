@@ -70,7 +70,7 @@ fn read_plan(plan: &WindowAccumulatorPlan, input: StdArc<ArrowSchema>) -> ReadPl
     }
 }
 
-/// One bounded page of the window published last, built on the bulk workers as an owner does.
+/// One bounded page of the window published last, built inline as an owner does.
 async fn page(
     state: &ReplicatedWindowProcessorState,
     plan: &WindowAccumulatorPlan,
@@ -90,17 +90,21 @@ async fn page(
         .try_reserve(MemoryClass::Bulk, 1)
         .assured("the measurement admits its page");
     executor
-        .run_cpu(CpuClass::Bulk, memory, move |memory, cancellation| {
-            PublishedPage::build(
-                vec![branch],
-                read_plan,
-                Timestamp::from_unix_nanos(1),
-                None,
-                bounds,
-                memory,
-                cancellation,
-            )
-        })
+        .run(
+            nervix_execution::CpuForm::Inline,
+            memory,
+            move |memory, cancellation| {
+                PublishedPage::build(
+                    vec![branch],
+                    read_plan,
+                    Timestamp::from_unix_nanos(1),
+                    None,
+                    bounds,
+                    memory,
+                    cancellation,
+                )
+            },
+        )
         .await
         .assured("the bounded page job finishes")
         .assured("the published window pages")
@@ -152,6 +156,9 @@ async fn measure() {
     }
     let input = entries[0].record.batch().schema();
     let snapshot = WindowProcessorStateSnapshot {
+        live_private_bytes: 0,
+        retained: None,
+        private: None,
         entries,
         next_sequence: ROWS,
         incarnation: Some(7),
@@ -159,6 +166,8 @@ async fn measure() {
             WindowAccumulatorSnapshot::Retained,
             WindowAccumulatorSnapshot::Retained,
         ],
+        copy: crate::runtime::WindowCopy::Final,
+        pace: crate::runtime::window_state::WindowSavePace::Interval,
     };
     let live = WindowProcessorState::from_snapshot(
         &plan,
@@ -183,7 +192,11 @@ async fn measure() {
         None,
     ));
     state
-        .replace_state(&live)
+        .replace_state(
+            &live,
+            crate::runtime::WindowCopy::Final,
+            crate::runtime::WindowSavePace::Interval,
+        )
         .assured("the branch task publishes its window");
     let config = ExecutionSettings::resolve(
         ExecutionOverrides::default(),
@@ -249,7 +262,11 @@ async fn measure() {
             for _ in 0..PUBLICATIONS {
                 let started = Instant::now();
                 state
-                    .replace_state(&live)
+                    .replace_state(
+                        &live,
+                        crate::runtime::WindowCopy::Final,
+                        crate::runtime::WindowSavePace::Interval,
+                    )
                     .assured("the branch task publishes every measured window");
                 timings.push(started.elapsed().as_nanos());
                 nervix_primitives::task::consume_budget().await;

@@ -278,7 +278,6 @@ fn materialize_nodes(
             processor: node.processor.clone(),
             input_relays: node.input_relays.clone(),
             input_collect_policies,
-            general_error_policy: node.general_error_policy.clone(),
             from_where: node.from_where.clone(),
             compiled_from_where: HashMap::default(),
             filter_where: node.filter_where.clone(),
@@ -639,7 +638,6 @@ pub(in crate::runtime) fn materialize_ingestor_route_template(
         parametrizer: None,
         branch_ttl: None,
         branch_max_branches: None,
-        general_error_policy: route.general_error_policy.clone(),
         relays,
         processors: HashMap::default(),
         wasm_state_reset: None,
@@ -648,7 +646,7 @@ pub(in crate::runtime) fn materialize_ingestor_route_template(
     if let Some(retention) = route.parametrization.retention() {
         branch.parametrizer = Some(retention.parametrizer.clone());
         branch.branch_ttl = Some(retention.ttl);
-        branch.branch_max_branches = retention.max_branches;
+        branch.branch_max_branches = Some(retention.max_branches);
     }
     Ok(IngestorRouteTemplate {
         branch,
@@ -697,6 +695,7 @@ pub(in crate::runtime) fn materialize_processor_instance_template(
     .verified("materialize_nodes answers one template per spec and this call passes one spec");
     let mut processors = HashMap::default();
     processors.insert(spec.processor.clone(), template);
+    let branch_policy = node.branch_policy.as_ref();
     Ok(BranchTemplate {
         revision: ProcessorPlanRevision::new(),
         owner: NodeUnitRef::new(
@@ -704,14 +703,13 @@ pub(in crate::runtime) fn materialize_processor_instance_template(
             unit,
         ),
         root_relay,
-        parametrizer: node.parametrizer.clone(),
+        parametrizer: branch_policy.map(|policy| policy.parametrizer.clone()),
         branch_ttl: parse_branch_ttl_setting(
-            node.branch_ttl.as_deref(),
+            branch_policy.map(|policy| policy.ttl.as_str()),
             spec.kind,
             &spec.processor,
         )?,
-        branch_max_branches: node.branch_max_branches.map(addressable_count),
-        general_error_policy: spec.general_error_policy.clone(),
+        branch_max_branches: branch_policy.map(|policy| addressable_count(policy.max_branches)),
         relays,
         processors,
         wasm_state_reset: unit_revision.reset().cloned(),

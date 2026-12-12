@@ -21,8 +21,8 @@ use error_stack::ResultExt as _;
 use nervix_connector::{
     EmitterFinish, EmitterFinishResult, EmitterLifecycle, EmitterRecordPosition,
     EmitterStagedCommit, EmitterWriteError, PerRecordOutcome, PerRecordOutcomeParts,
-    RejectedEmitterMember, RowRequestOutcome, RowRequestOutcomeParts,
-    physical_time::PhysicalDeadline,
+    RejectedEmitterMember, RowRequestOutcome, RowRequestOutcomeParts, RowRequestWriteEnd,
+    measure_client_capacity_wait, physical_time::PhysicalDeadline,
 };
 use nervix_models::{ConnectorKind, ConnectorOutcome, ExternalErrorCode};
 
@@ -396,13 +396,7 @@ impl EmitterConnectorState {
     /// connector can open, its decided entity supplies the initialization diagnostic label.
     pub(super) fn connector_label(&self, planned: &str) -> String {
         match self {
-            Self::Open(open) => open
-                .connector
-                .lifecycle()
-                .kind()
-                .connector()
-                .keyword()
-                .to_ascii_lowercase(),
+            Self::Open(open) => open.connector.lifecycle().kind().connector().to_string(),
             Self::Unavailable { .. } => planned.to_string(),
         }
     }
@@ -428,20 +422,13 @@ impl EmitterConnectorState {
             Ok(Err(error)) => return EmitterStopDrainOutcome::Failed(error),
             Err(_) => return EmitterStopDrainOutcome::DeadlineElapsed,
         };
-        // The supervisor already waits through this grace for the stop answer. Reserve half for
-        // receiving the emitter's deadline report, and half for delivering it to the supervisor.
-        // The emitter still receives only the original deadline.
-        let finish_bound = deadline + context.runtime.task_stop_grace() / 2;
-        match nervix_primitives::time::timeout_at(
-            finish_bound,
-            self.finish_transport(context, deadline),
-        )
-        .await
-        {
-            Ok(Ok(finished)) if Instant::now() <= deadline => {
+        // The emitter's finish answers by the deadline it is given, which bounds it; the host
+        // waits for that answer, with no limit of its own, and judges it against the deadline.
+        match self.finish_transport(context, deadline).await {
+            Ok(finished) if Instant::now() <= deadline => {
                 EmitterStopDrainOutcome::Finished { report, finished }
             }
-            Ok(Err(error)) => {
+            Err(error) => {
                 self.retain_after_stop_failure();
                 let description = error.current_context().to_string();
                 EmitterStopDrainOutcome::Failed(
@@ -450,7 +437,8 @@ impl EmitterConnectorState {
                         .attach_printable(description),
                 )
             }
-            Ok(Ok(_)) | Err(_) => {
+            // The finish answered after its deadline.
+            Ok(_) => {
                 self.retain_after_stop_failure();
                 EmitterStopDrainOutcome::DeadlineElapsed
             }
@@ -686,13 +674,9 @@ impl EmitterConnectorState {
             Self::Open(open) => open.resume_failure.as_ref().map(|failure| failure.wait),
             Self::Unavailable { .. } => None,
         };
-        reconnect_backoff::connector_retry_delay(
-            self.installation_retry_kind() == EmitterRetryKind::Misconfigured,
-            backoff
-                .take_next_delay()
-                .max(resume_wait.unwrap_or_default()),
-            backoff.max_delay(),
-        )
+        backoff
+            .take_next_delay()
+            .max(resume_wait.unwrap_or_default())
     }
 
     pub(super) fn installation_retry_kind(&self) -> EmitterRetryKind {
@@ -790,26 +774,21 @@ impl EmitterConnectorState {
         resumed
     }
 
+    /// Ends the open connector's instance. A close only ends what the connector holds, never
+    /// waiting on its outside system, so it is waited for with no limit of its own.
     pub(super) async fn close_transport(&mut self, context: &EmitterConnectorContext) {
         let Self::Open(open) = self else {
             return;
         };
-        match nervix_primitives::time::timeout(
-            context.runtime.task_stop_grace(),
-            open.lifecycle
-                .close(open.connector.lifecycle_mut(), context),
-        )
-        .await
-        {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => context.report_close_error(
+        let closed = open
+            .lifecycle
+            .close(open.connector.lifecycle_mut(), context)
+            .await;
+        if let Err(error) = closed {
+            context.report_close_error(
                 open.connector.lifecycle().kind(),
                 &error.change_context(EmitterRuntimeError::CloseConnector),
-            ),
-            Err(error) => context.report_close_error(
-                open.connector.lifecycle().kind(),
-                &Report::new(error).change_context(EmitterRuntimeError::CloseConnector),
-            ),
+            );
         }
     }
 
@@ -1131,6 +1110,22 @@ impl EmitterConnectorState {
         if buffer.is_empty() {
             return Ok(None);
         }
+        let (published, waited) = measure_client_capacity_wait(
+            control.give_up.measures_client_wait(),
+            self.publish_buffer(context, control, buffer, kind),
+        )
+        .await;
+        buffer.exclude_client_wait(waited);
+        published
+    }
+
+    async fn publish_buffer(
+        &mut self,
+        context: &EmitterConnectorContext,
+        control: &mut EmitterPublishControl<'_>,
+        buffer: &mut EmitterBatchBuffer,
+        kind: EmitterPublishAttemptKind,
+    ) -> EmitterRuntimeResult<Option<PublishReport>> {
         if self.needs_resume() {
             let acks = self.pending_acks(buffer);
             await_until_emitter_stop_deadline(
@@ -1261,11 +1256,7 @@ impl EmitterConnectorState {
         give_up_at: Option<PhysicalDeadline>,
     ) -> EmitterRuntimeResult<bool> {
         let reason = emitter_error_message(error);
-        let wait = reconnect_backoff::connector_retry_delay(
-            error.current_context().is_misconfiguration(),
-            control.backoff.take_next_delay(),
-            control.backoff.max_delay(),
-        );
+        let wait = control.backoff.take_next_delay();
         context.record_retry(
             reason.clone(),
             wait,
@@ -1511,7 +1502,9 @@ impl<Id: Copy> EmitterAnswer<Id> {
 /// The answers of an outcome as they arrive from an emitter of `connector` that stalled after it
 /// resolved `resolved` records: the answers for every record after the first `resolved`, in the
 /// order the host handed them over, never arrive, and the write fails as one whose outcome is
-/// unknown.
+/// unknown. The stall replaces whatever failure the emitter reported, records it said a broken
+/// transfer wrote included, so those stay unresolved like every other record the stall left
+/// unanswered.
 fn stalled_after_resolving<Id: Copy + Ord>(
     parts: PerRecordOutcomeParts<Id>,
     resolved: usize,
@@ -1558,7 +1551,7 @@ fn stalled_row_requests_after_resolving(
     resolved: usize,
     connector: ConnectorKind,
 ) -> RowRequestOutcome {
-    let RowRequestOutcomeParts { answers, division } = outcome.into_parts();
+    let RowRequestOutcomeParts { answers, end } = outcome.into_parts();
     let answers = answers.into_parts();
     let answered = answers
         .delivered
@@ -1567,10 +1560,13 @@ fn stalled_row_requests_after_resolving(
         .assured("both counts total answers this node already holds in memory");
     let mut stalled =
         RowRequestOutcome::from(stalled_after_resolving(answers, resolved, connector));
-    if let Some(division) = division
+    if let Some(end) = end
         && answered < resolved
     {
-        stalled.divide(division);
+        match end {
+            RowRequestWriteEnd::Divide(division) => stalled.divide(division),
+            RowRequestWriteEnd::Unavailable(request) => stalled.unavailable(*request),
+        }
     }
     stalled
 }
@@ -1612,69 +1608,98 @@ pub(super) async fn finish_rejected_records(
     let mut outcomes = context.interactions.record_outcomes();
     for rejected in rejected {
         nervix_primitives::task::consume_budget().await;
-        let EmitterRecordPosition {
-            batch_index,
-            row_index,
-        } = rejected.position;
-        let batch = batches.get_mut(batch_index).ok_or_else(|| {
-            Report::new(EmitterRuntimeError::EncodeBatch).attach_printable(format!(
-                "record rejection references missing emitter batch {batch_index}"
-            ))
-        })?;
-        let execution_now = batch.execution_now();
+        let position = rejected.position;
         let class = rejected.class();
+        let execution_now = row_execution_time(batches, position)?;
         let error = rejected.into_error(execution_now, operation);
-        let RejectedRecordInput {
-            record,
-            partial_output,
-            materialized_state,
-        } = batch.rejected_record_input(row_index)?;
-        let key = batch
-            .relay_batch()
-            .keys
-            .get(row_index)
-            .cloned()
-            .ok_or_else(|| {
-                Report::new(EmitterRuntimeError::EncodeBatch).attach_printable(format!(
-                    "record rejection row {row_index} has no branch key"
-                ))
-            })?;
-        let acks = batch
-            .relay_batch()
-            .acks
-            .get(row_index)
-            .cloned()
-            .ok_or_else(|| {
-                Report::new(EmitterRuntimeError::EncodeBatch).attach_printable(format!(
-                    "record rejection row {row_index} has no acknowledgment set"
-                ))
-            })?;
-        let newly_rejected = batch
-            .mark_rejected_after_delivery(row_index, async {
-                // The arms resolve the row however they end, so every outcome rejects it here.
-                context
-                    .runtime
-                    .handle_structured_message_error(MessageErrorHandling {
-                        routing: Some(&context.routing.load()),
-                        domain: &context.domain,
-                        node_kind: ModelKind::Emitter,
-                        node: &ModelName::from(&context.emitter),
-                        arms: Some(ErrorArmsSite::Emitter),
-                        message: RelayMessage { key, record, acks },
-                        error,
-                        partial_output,
-                        materialized_state,
-                        ingest_metadata: None,
-                        execution_now,
-                    })
-                    .await;
-            })
-            .await?;
+        let newly_rejected = route_row_error(context, batches, position, error).await?;
         if newly_rejected {
             outcomes.reject(class);
         }
     }
     Ok(())
+}
+
+/// The execution time of the batch the row at `position` came from, which the message error a row
+/// is given carries as its time.
+pub(super) fn row_execution_time(
+    batches: &[EmitterPublishBatch],
+    position: EmitterRecordPosition,
+) -> EmitterRuntimeResult<Timestamp> {
+    let batch = batches.get(position.batch_index).ok_or_else(|| {
+        Report::new(EmitterRuntimeError::EncodeBatch).attach_printable(format!(
+            "record rejection references missing emitter batch {}",
+            position.batch_index
+        ))
+    })?;
+    Ok(batch.execution_now())
+}
+
+/// Hands `error` to the emitter's error arms for the row at `position`, and resolves the row once
+/// the arms have handled it, however they end. Answers whether this resolved the row: a row an
+/// earlier answer resolved stays as it was.
+pub(super) async fn route_row_error(
+    context: &EmitterConnectorContext,
+    batches: &mut [EmitterPublishBatch],
+    position: EmitterRecordPosition,
+    error: RaisedMessageError,
+) -> EmitterRuntimeResult<bool> {
+    let EmitterRecordPosition {
+        batch_index,
+        row_index,
+    } = position;
+    let batch = batches.get_mut(batch_index).ok_or_else(|| {
+        Report::new(EmitterRuntimeError::EncodeBatch).attach_printable(format!(
+            "record rejection references missing emitter batch {batch_index}"
+        ))
+    })?;
+    let execution_now = batch.execution_now();
+    let RejectedRecordInput {
+        record,
+        partial_output,
+        materialized_state,
+    } = batch.rejected_record_input(row_index)?;
+    let key = batch
+        .relay_batch()
+        .keys
+        .get(row_index)
+        .cloned()
+        .ok_or_else(|| {
+            Report::new(EmitterRuntimeError::EncodeBatch).attach_printable(format!(
+                "record rejection row {row_index} has no branch key"
+            ))
+        })?;
+    let acks = batch
+        .relay_batch()
+        .acks
+        .get(row_index)
+        .cloned()
+        .ok_or_else(|| {
+            Report::new(EmitterRuntimeError::EncodeBatch).attach_printable(format!(
+                "record rejection row {row_index} has no acknowledgment set"
+            ))
+        })?;
+    batch
+        .mark_rejected_after_delivery(row_index, async {
+            // The arms resolve the row however they end, so every outcome rejects it here.
+            context
+                .runtime
+                .handle_structured_message_error(MessageErrorHandling {
+                    routing: Some(&context.routing.load()),
+                    domain: &context.domain,
+                    node_kind: ModelKind::Emitter,
+                    node: &ModelName::from(&context.emitter),
+                    arms: Some(ErrorArmsSite::Node),
+                    message: RelayMessage { key, record, acks },
+                    error,
+                    partial_output,
+                    materialized_state,
+                    ingest_metadata: None,
+                    execution_now,
+                })
+                .await;
+        })
+        .await
 }
 
 #[cfg(test)]
@@ -1693,6 +1718,34 @@ mod tests {
         emitter_context, input_batch, input_batch_with, input_value, test_domain_clock_authority,
         unpaced_domain_state,
     };
+
+    #[test]
+    fn a_misconfigured_open_retries_from_backoff_and_grows_to_maximum() {
+        let unavailable = EmitterConnectorState::Unavailable {
+            reason: "refused setup".to_owned(),
+            external_code: None,
+            retry_open: Some(EmitterRetryKind::Misconfigured),
+        };
+        let mut backoff = RuntimeReconnectBackoff::from_policy(
+            ParsedRetryPolicy {
+                backoff: Duration::from_millis(10),
+                max_backoff: Duration::from_millis(40),
+            },
+            nervix_connector::RetryBackoffSettings::default(),
+        );
+
+        for expected in [10, 20, 40, 40] {
+            assert_eq!(
+                unavailable.installation_retry_delay(&mut backoff),
+                Duration::from_millis(expected)
+            );
+        }
+        backoff.reset();
+        assert_eq!(
+            unavailable.installation_retry_delay(&mut backoff),
+            Duration::from_millis(10)
+        );
+    }
 
     #[nervix_primitives::test]
     async fn queued_stop_bounds_an_active_infrastructure_retry() {
@@ -1739,7 +1792,12 @@ mod tests {
 
         let started = Instant::now();
         let failed = scheduled
-            .stop(Duration::from_millis(40))
+            .stop(
+                Duration::from_millis(40),
+                crate::runtime::TaskStopWait::Finish {
+                    report_after: Duration::from_millis(5),
+                },
+            )
             .await
             .expect_err("the active infrastructure retry must fail the bounded drain");
         assert_eq!(
@@ -1787,6 +1845,7 @@ mod tests {
                 nervix_models::ConnectorKind::ClickHouse,
             ),
             &values,
+            None,
         )
         .assured("the fixture maps its integer input unchanged");
         let projection = super::super::emitter_values::MappedValuesProjection::compile(
@@ -2168,14 +2227,17 @@ mod tests {
                 parts: Vec::new(),
             });
 
-            let RowRequestOutcomeParts { answers, division } =
+            let RowRequestOutcomeParts { answers, end } =
                 stalled_row_requests_after_resolving(outcome, resolved, ConnectorKind::Otel)
                     .into_parts();
 
             let answers = answers.into_parts();
             assert_eq!(answers.delivered, delivered, "stalled after {resolved}");
             assert_eq!(
-                division.map(|division| division.id),
+                end.map(|end| match end {
+                    RowRequestWriteEnd::Divide(division) => division.id,
+                    RowRequestWriteEnd::Unavailable(request) => request.id,
+                }),
                 divided.then_some(EmitterRecordId::new(2)),
                 "stalled after {resolved}"
             );
@@ -2211,7 +2273,7 @@ mod tests {
             .received_row_request_outcome(ConnectorKind::Otel, 0, divided_write())
             .into_parts();
         assert!(
-            empty.division.is_some(),
+            empty.end.is_some(),
             "a write that handed over no request arrives as the emitter reported it"
         );
 
@@ -2219,7 +2281,7 @@ mod tests {
             .received_row_request_outcome(ConnectorKind::Otel, 2, divided_write())
             .into_parts();
         assert!(
-            stalled.division.is_none(),
+            stalled.end.is_none(),
             "the emitter stalled before it divided request 1"
         );
         let answers = stalled.answers.into_parts();
@@ -2232,7 +2294,7 @@ mod tests {
         let after = context
             .received_row_request_outcome(ConnectorKind::Otel, 2, divided_write())
             .into_parts();
-        assert!(after.division.is_some(), "the stall cut one write");
+        assert!(after.end.is_some(), "the stall cut one write");
         assert!(after.answers.into_parts().infrastructure_error.is_none());
     }
 

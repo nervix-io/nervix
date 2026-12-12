@@ -38,7 +38,9 @@ use nervix_backup::{
     ArchiveContents, ArchiveReadError, DescribedRuntimeState, DescribedSection, SectionPath,
     read_archive_contents,
 };
-use nervix_execution::{Cancellation, ChargedBytes, CpuClass, Executor, MemoryClass, Reservation};
+use nervix_execution::{
+    Cancellation, ChargedBytes, CpuForm, CpuSemaphore, Executor, MemoryClass, Reservation,
+};
 use nervix_models::{
     CreateStatement, DomainName, Model, ModelKind, ModelName, PlacedNode, RequestedResourceVersion,
     ResourceUpload, ResourceUploadState, ResourceUploads, ResourceUploadsError, Restore,
@@ -474,40 +476,44 @@ impl SessionServiceImpl {
             .change_context(RestoreRefusal::Unreadable)?;
         let (contents, description) = read.change_context(RestoreRefusal::InvalidArchive)?;
         let data = executor
-            .run_cpu(CpuClass::Bulk, description, move |charge, cancellation| {
-                let mut models = BTreeMap::new();
-                let policies = contents
-                    .description
-                    .manifest
-                    .domains
-                    .iter()
-                    .map(|capture| (&capture.domain, &capture.entity_label_policy))
-                    .collect::<BTreeMap<_, _>>();
-                for (domain, text) in &contents.models {
-                    cancellation
-                        .check()
-                        .change_context(RestoreRefusal::Unreadable)?;
-                    let parsed = parse_models(domain, text)?;
-                    let policy = policies.get(domain).ok_or_else(|| {
-                        Report::new(RestoreRefusal::MissingLabelPolicy {
-                            domain: domain.clone(),
-                        })
-                    })?;
-                    for model in &parsed {
-                        model.labels().validate(&policy.limits).change_context(
-                            RestoreRefusal::InvalidLabels {
+            .run(
+                CpuForm::Behind(CpuSemaphore::Control),
+                description,
+                move |charge, cancellation| {
+                    let mut models = BTreeMap::new();
+                    let policies = contents
+                        .description
+                        .manifest
+                        .domains
+                        .iter()
+                        .map(|capture| (&capture.domain, &capture.entity_label_policy))
+                        .collect::<BTreeMap<_, _>>();
+                    for (domain, text) in &contents.models {
+                        cancellation
+                            .check()
+                            .change_context(RestoreRefusal::Unreadable)?;
+                        let parsed = parse_models(domain, text)?;
+                        let policy = policies.get(domain).ok_or_else(|| {
+                            Report::new(RestoreRefusal::MissingLabelPolicy {
                                 domain: domain.clone(),
-                            },
-                        )?;
+                            })
+                        })?;
+                        for model in &parsed {
+                            model.labels().validate(&policy.limits).change_context(
+                                RestoreRefusal::InvalidLabels {
+                                    domain: domain.clone(),
+                                },
+                            )?;
+                        }
+                        models.insert(domain.clone(), parsed);
                     }
-                    models.insert(domain.clone(), parsed);
-                }
-                Ok::<_, Report<RestoreRefusal>>(VerifiedArchiveData {
-                    contents,
-                    models,
-                    description: charge,
-                })
-            })
+                    Ok::<_, Report<RestoreRefusal>>(VerifiedArchiveData {
+                        contents,
+                        models,
+                        description: charge,
+                    })
+                },
+            )
             .await
             .change_context(RestoreRefusal::Unreadable)??;
         Ok(VerifiedArchive {
@@ -545,23 +551,27 @@ impl SessionServiceImpl {
         let executor = self.inner.runtime.executor();
         let charge = executor.charge_nothing(MemoryClass::Bulk);
         executor
-            .run_cpu(CpuClass::Bulk, charge, move |_charge, cancellation| {
-                cancellation.check().change_context(RestoreRefusal::Plan)?;
-                RestorePlan::new(
-                    &restore,
-                    ArchiveToRestore {
-                        description: &data.contents.description,
-                        models: &data.models,
-                    },
-                    &ExistingState {
-                        users: &users,
-                        domains: &domains,
-                        recorded: &recorded,
-                        label_limits,
-                    },
-                )
-                .change_context(RestoreRefusal::Plan)
-            })
+            .run(
+                CpuForm::Behind(CpuSemaphore::Control),
+                charge,
+                move |_charge, cancellation| {
+                    cancellation.check().change_context(RestoreRefusal::Plan)?;
+                    RestorePlan::new(
+                        &restore,
+                        ArchiveToRestore {
+                            description: &data.contents.description,
+                            models: &data.models,
+                        },
+                        &ExistingState {
+                            users: &users,
+                            domains: &domains,
+                            recorded: &recorded,
+                            label_limits,
+                        },
+                    )
+                    .change_context(RestoreRefusal::Plan)
+                },
+            )
             .await
             .change_context(RestoreRefusal::Plan)?
     }
@@ -665,7 +675,7 @@ impl SessionServiceImpl {
                     });
                 if let Some(scheduled) = scheduled {
                     archive
-                        .validate_branch_keys(&self.inner.runtime, &domain.source, scheduled)
+                        .validate_branch_keys(&domain.source, scheduled)
                         .await?;
                 }
                 self.validate_branch_states(domain, archive, &room, scheduled)
@@ -693,8 +703,8 @@ impl SessionServiceImpl {
                     let Some(PlacedNode { node, placement }) = scheduled.node(&reference) else {
                         continue;
                     };
-                    // A relay a branch's partitions divide restores its rows regrouped by unit,
-                    // which validation of the regrouped conversion covers.
+                    // A relay a parametrizer's partitions divide restores its rows regrouped by
+                    // unit, which validation of the regrouped conversion covers.
                     if node.schema_fingerprint != descriptor.schema
                         || placement.unit(descriptor.unit).is_none()
                         || node.partition_parametrizer().is_some()
@@ -733,8 +743,8 @@ impl SessionServiceImpl {
 
 impl SessionServiceImpl {
     /// Validates the same bounded conversion installation runs for every unit of each materialized
-    /// relay a branch's partitions divide: the rows of every archived unit regrouped by the unit
-    /// the restored count places each key in. Their temporary files drop here; no checkpoint
+    /// relay a parametrizer's partitions divide: the rows of every archived unit regrouped by the
+    /// unit the restored count places each key in. Their temporary files drop here; no checkpoint
     /// namespace is published.
     async fn validate_regrouped_materialized(
         &self,
@@ -830,8 +840,8 @@ impl SessionServiceImpl {
                     let Some(PlacedNode { node, placement }) = placed else {
                         continue;
                     };
-                    // A branch's partitions place an archived key in the unit the restored count
-                    // gives it, whichever unit archived it.
+                    // A parametrizer's partitions place an archived key in the unit the restored
+                    // count gives it, whichever unit archived it.
                     if node.schema_fingerprint != descriptor.schema
                         || (placement.unit(descriptor.unit).is_none()
                             && node.partition_parametrizer().is_none())

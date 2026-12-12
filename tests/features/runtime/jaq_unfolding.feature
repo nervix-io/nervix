@@ -25,8 +25,7 @@ Feature: JAQ codec unfolding
         TO order_lines
         INHERIT ALL
         UNPARAMETRIZED
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       CREATE SUBSCRIPTION order_lines_subscription TO order_lines;
       START;
       """
@@ -72,8 +71,7 @@ Feature: JAQ codec unfolding
         TO order_lines
         INHERIT ALL
         UNPARAMETRIZED
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       CREATE SUBSCRIPTION order_lines_subscription TO order_lines;
       START;
       """
@@ -95,7 +93,7 @@ Feature: JAQ codec unfolding
       | 1            |
       | 3            |
 
-  Scenario Outline: A payload whose unfolded element does not fit the schema is rejected as a whole
+  Scenario Outline: A message that does not fit the schema ends its payload there and keeps the messages before it
     Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus commands
@@ -119,8 +117,7 @@ Feature: JAQ codec unfolding
         TO events
         INHERIT ALL
         UNPARAMETRIZED
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       CREATE SUBSCRIPTION events_subscription TO events;
       START;
       """
@@ -128,7 +125,11 @@ Feature: JAQ codec unfolding
       """
       [{"user_id":1},{"user_id":"secret-two"},{"user_id":3}]
       """
-    Then within "10s" the active session observes a server error
+    Then within "10s" the relay subscription receives payloads in order
+      """
+      "user_id":1
+      """
+    And within "10s" the active session observes a server error
     And the last server error contains
       """
       codec 'events_codec' failed to parse field 'user_id'
@@ -141,6 +142,7 @@ Feature: JAQ codec unfolding
       """
       secret-two
       """
+    # Nothing after the message that failed is read, so the payload's third message never arrives.
     When http payload is posted to host "unfold-{{test_id}}.example.com" path "/events"
       """
       [{"user_id":4}]
@@ -155,7 +157,7 @@ Feature: JAQ codec unfolding
       | 1            |
       | 3            |
 
-  Scenario Outline: A payload that unfolds beyond the limit is rejected and the ingestor keeps serving
+  Scenario Outline: A payload that unfolds into more than 65,536 messages delivers every one of them
     Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus commands
@@ -169,7 +171,7 @@ Feature: JAQ codec unfolding
       );
       CREATE JAQ JSON CODEC flood_codec
         TO SCHEMA event
-        WITH JAQ TRANSFORMATIONS ON INGESTION 'if .flood then range(65537) | {user_id: .} else . end';
+        WITH JAQ TRANSFORMATIONS ON INGESTION 'if .flood then range(70000) | {user_id: .} else . end';
       CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE VHOST edge unfold-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT flood_endpoint ON edge PATH '/flood';
@@ -179,27 +181,18 @@ Feature: JAQ codec unfolding
         TO events
         INHERIT ALL
         UNPARAMETRIZED
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
-      CREATE SUBSCRIPTION events_subscription TO events;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
+      CREATE SUBSCRIPTION last_events_subscription TO events WHERE user_id >= 69998;
       START;
       """
     And http payload is posted to host "unfold-{{test_id}}.example.com" path "/flood"
       """
       {"flood":true}
       """
-    Then within "20s" the active session observes a server error
-    And the last server error contains
+    Then within "60s" the relay subscription receives payloads in order
       """
-      codec 'flood_codec' payload exceeds the unfold limit of 65536 messages
-      """
-    When http payload is posted to host "unfold-{{test_id}}.example.com" path "/flood"
-      """
-      {"user_id":7}
-      """
-    Then within "10s" the relay subscription receives payloads in order
-      """
-      "user_id":7
+      "user_id":69998
+      "user_id":69999
       """
 
     Examples:
@@ -237,8 +230,7 @@ Feature: JAQ codec unfolding
         TO events
         INHERIT ALL
         UNPARAMETRIZED
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       CREATE SUBSCRIPTION events_subscription TO events;
       START;
       """
@@ -308,12 +300,10 @@ Feature: JAQ codec unfolding
           INHERIT ALL
           WHERE message.target = 'held'
           UNPARAMETRIZED
-          FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+          FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       CREATE KAFKA TOPIC EMITTER held_events_forward FROM held_events TO kafka_main TOPIC 'held_events_out_{{test_id}}' MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING split_event_wire_codec
         INHERIT ALL
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       CREATE SUBSCRIPTION delivered_events_subscription TO delivered_events;
       START;
       """
@@ -390,12 +380,10 @@ Feature: JAQ codec unfolding
           INHERIT ALL
           WHERE message.target = 'held'
           UNPARAMETRIZED
-          FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+          FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       CREATE KAFKA TOPIC EMITTER held_events_forward FROM held_events TO kafka_main TOPIC 'held_events_out_{{test_id}}' MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING split_event_wire_codec
         INHERIT ALL
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       CREATE SUBSCRIPTION delivered_events_subscription TO delivered_events;
       START;
       """
@@ -446,7 +434,7 @@ Feature: JAQ codec unfolding
         TO SCHEMA tenant_event
         WITH JAQ TRANSFORMATIONS ON INGESTION '.events[]';
       CREATE IF NOT EXISTS SCHEMA tenant_branch ( tenant STRING );
-      CREATE IF NOT EXISTS PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m;
+      CREATE IF NOT EXISTS PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY tenant_events SCHEMA sourced_tenant_event PARAMETRIZED BY by_tenant;
       CREATE KAFKA CLIENT kafka_main
         CONFIG {
@@ -463,8 +451,7 @@ Feature: JAQ codec unfolding
             source_offset = metadata.offset,
             route = coalesce(read_header('route'), 'absent')
         PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       CREATE SUBSCRIPTION tenant_events_subscription TO tenant_events;
       START;
       """
@@ -508,8 +495,7 @@ Feature: JAQ codec unfolding
         TO notifications
         INHERIT ALL
         UNPARAMETRIZED
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       CREATE SUBSCRIPTION notifications_subscription TO notifications;
       START;
       """
@@ -528,3 +514,283 @@ Feature: JAQ codec unfolding
       | 3            | CBOR   | cbor_notification_sequence      | .                                                                                                                      |
       | 1            | XML    | xml_declared_notification_batch | .c[] \| {user_id: (.c[] \| select(.t == "user_id").c[0] \| tonumber), payload: (.c[] \| select(.t == "payload").c[0])} |
       | 3            | XML    | xml_declared_notification_batch | .c[] \| {user_id: (.c[] \| select(.t == "user_id").c[0] \| tonumber), payload: (.c[] \| select(.t == "payload").c[0])} |
+
+  Scenario Outline: A Kafka payload's first messages reach the relay before its last value is read
+    Given Kafka is running
+    And runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And node-1 starts with runtime-ingest-group-max-rows = 2
+    And node-2 starts with runtime-ingest-group-max-rows = 2
+    And node-3 starts with runtime-ingest-group-max-rows = 2
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    And Kafka topic "streamed_events_{{test_id}}" exists with 1 partitions
+    When these Plexus commands are executed
+      """
+      CREATE SCHEMA tenant_event (
+        tenant STRING,
+        user_id I64
+      );
+      CREATE JAQ JSON CODEC tenant_event_codec
+        TO SCHEMA tenant_event
+        WITH JAQ TRANSFORMATIONS ON INGESTION '.';
+      CREATE IF NOT EXISTS SCHEMA tenant_branch ( tenant STRING );
+      CREATE IF NOT EXISTS PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
+      CREATE RELAY tenant_events SCHEMA tenant_event PARAMETRIZED BY by_tenant;
+      CREATE KAFKA CLIENT kafka_main
+        CONFIG {
+          'bootstrap.servers' = '{{kafka_addr}}'
+        };
+      CREATE KAFKA TOPIC INGESTOR streamed_ingestor
+        FROM kafka_main TOPIC 'streamed_events_{{test_id}}'
+        OFFSET BY CONSUMER GROUP 'nervix_cucumber_streamed_{{test_id}}' START AT EARLIEST
+        MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 5s
+        ON QUIESCE SUSPEND DECODE USING tenant_event_codec
+        TO tenant_events
+        INHERIT ALL
+        PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
+      CREATE SUBSCRIPTION tenant_events_subscription TO tenant_events;
+      START;
+      """
+    And the decoding through codec "tenant_event_codec" holds before value 3
+    And Kafka message is published to topic "streamed_events_{{test_id}}" partition 0
+      """
+      {"tenant":"acme","user_id":1}
+      {"tenant":"globex","user_id":2}
+      {"tenant":"acme","user_id":3}
+      {"tenant":"globex","user_id":4}
+      """
+    Then the decoding through codec "tenant_event_codec" reaches its hold
+    # The first two values fill an ingest group of two rows, which moves on while the decoding
+    # holds before the payload's fourth value.
+    And within "20s" the relay subscription receives payloads containing all fragments
+      """
+      key={"tenant":"acme"} | "user_id":1
+      key={"tenant":"globex"} | "user_id":2
+      """
+    When the decoding through codec "tenant_event_codec" leaves its hold
+    Then within "20s" the relay subscription receives payloads containing all fragments
+      """
+      key={"tenant":"acme"} | "user_id":3
+      key={"tenant":"globex"} | "user_id":4
+      """
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
+  Scenario Outline: A malformed value ends a Kafka payload there, keeps the messages before it and the payload is consumed
+    Given Kafka is running
+    And runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    And Kafka topic "malformed_events_{{test_id}}" exists with 1 partitions
+    When these Plexus commands are executed
+      """
+      CREATE SCHEMA tenant_event (
+        tenant STRING,
+        user_id I64
+      );
+      CREATE JAQ JSON CODEC tenant_event_codec
+        TO SCHEMA tenant_event
+        WITH JAQ TRANSFORMATIONS ON INGESTION '.';
+      CREATE IF NOT EXISTS SCHEMA tenant_branch ( tenant STRING );
+      CREATE IF NOT EXISTS PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
+      CREATE RELAY tenant_events SCHEMA tenant_event PARAMETRIZED BY by_tenant;
+      CREATE KAFKA CLIENT kafka_main
+        CONFIG {
+          'bootstrap.servers' = '{{kafka_addr}}'
+        };
+      CREATE KAFKA TOPIC INGESTOR malformed_ingestor
+        FROM kafka_main TOPIC 'malformed_events_{{test_id}}'
+        OFFSET BY CONSUMER GROUP 'nervix_cucumber_malformed_{{test_id}}' START AT EARLIEST
+        MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 5s
+        ON QUIESCE SUSPEND DECODE USING tenant_event_codec
+        TO tenant_events
+        INHERIT ALL
+        PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
+      CREATE SUBSCRIPTION tenant_events_subscription TO tenant_events;
+      START;
+      """
+    And Kafka message is published to topic "malformed_events_{{test_id}}" partition 0
+      """
+      {"tenant":"acme","user_id":1}
+      {"tenant":"globex","user_id":2}
+      {"tenant":"acme","user_id":
+      {"tenant":"globex","user_id":4}
+      """
+    Then within "20s" the relay subscription receives payloads containing all fragments
+      """
+      key={"tenant":"acme"} | "user_id":1
+      key={"tenant":"globex"} | "user_id":2
+      """
+    And within "20s" the active session observes a server error
+    And the last server error contains
+      """
+      (input value 2)
+      """
+    # The ingestor takes the next payload of the partition only once the first is settled: the
+    # malformed one is consumed as a decode rejection, never presented again.
+    When Kafka message is published to topic "malformed_events_{{test_id}}" partition 0
+      """
+      {"tenant":"acme","user_id":5}
+      """
+    Then within "20s" the relay subscription receives payloads containing all fragments
+      """
+      key={"tenant":"acme"} | "user_id":5
+      """
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
+  Scenario Outline: A CBOR sequence keeps the items before a malformed one
+    Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    When these Plexus commands are executed
+      """
+      CREATE SCHEMA notification (
+        user_id I64,
+        payload STRING
+      );
+      CREATE JAQ CBOR CODEC notification_codec
+        TO SCHEMA notification
+        WITH JAQ TRANSFORMATIONS ON INGESTION '.';
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
+      CREATE VHOST edge unfold-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT notifications_endpoint ON edge PATH '/notifications';
+      CREATE HTTP ENDPOINT INGESTOR notifications_ingestor
+        FROM notifications_endpoint MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
+        TO notifications
+        INHERIT ALL
+        UNPARAMETRIZED
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
+      CREATE SUBSCRIPTION notifications_subscription TO notifications;
+      START;
+      """
+    And JAQ native payload fixture "cbor_notification_sequence_with_truncated_third_item" is posted to host "unfold-{{test_id}}.example.com" path "/notifications"
+    Then within "10s" the relay subscription receives payloads in order
+      """
+      "payload":"first"
+      "payload":"second"
+      """
+    And within "10s" the active session observes a server error
+    And the last server error contains
+      """
+      (input value 2)
+      """
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
+  Scenario Outline: A Kafka ACK SEQUENTIAL payload whose messages span ingest groups is committed only after its last message is acknowledged
+    Given Kafka is running
+    And runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And node-1 starts with runtime-ingest-group-max-rows = 2
+    And node-2 starts with runtime-ingest-group-max-rows = 2
+    And node-3 starts with runtime-ingest-group-max-rows = 2
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    And Kafka topic "spanning_events_{{test_id}}" exists with 1 partitions
+    And Kafka topic "spanning_held_out_{{test_id}}" exists with 1 partitions
+    When these Plexus commands are executed
+      """
+      CREATE SCHEMA split_event (
+        tenant STRING,
+        user_id I64,
+        target STRING
+      );
+      CREATE WIRE JSON SCHEMA split_event_wire MODE STRICT (
+        tenant string,
+        user_id integer,
+        target string
+      );
+      CREATE WIRE JSON CODEC split_event_wire_codec
+        FROM WIRE SCHEMA split_event_wire
+        TO SCHEMA split_event;
+      CREATE JAQ JSON CODEC split_events_codec
+        TO SCHEMA split_event
+        WITH JAQ TRANSFORMATIONS ON INGESTION '.';
+      CREATE IF NOT EXISTS SCHEMA tenant_branch ( tenant STRING );
+      CREATE IF NOT EXISTS PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
+      CREATE RELAY delivered_events SCHEMA split_event PARAMETRIZED BY by_tenant;
+      CREATE RELAY held_events SCHEMA split_event PARAMETRIZED BY by_tenant;
+      CREATE KAFKA CLIENT kafka_main
+        CONFIG {
+          'bootstrap.servers' = '{{kafka_addr}}'
+        };
+      CREATE KAFKA TOPIC INGESTOR spanning_ingestor
+        FROM kafka_main TOPIC 'spanning_events_{{test_id}}'
+        OFFSET BY CONSUMER GROUP 'nervix_cucumber_spanning_{{test_id}}' START AT EARLIEST
+        MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 200ms
+        ON QUIESCE SUSPEND DECODE USING split_events_codec
+        TO delivered_events
+          INHERIT ALL
+          WHERE message.target = 'delivered'
+          PARAMETRIZED BY by_tenant SET tenant = message.tenant
+          FLUSH EACH 100ms MAX BATCH SIZE 1MiB
+        TO held_events
+          INHERIT ALL
+          WHERE message.target = 'held'
+          PARAMETRIZED BY by_tenant SET tenant = message.tenant
+          FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
+      CREATE KAFKA TOPIC EMITTER held_events_forward FROM held_events TO kafka_main TOPIC 'spanning_held_out_{{test_id}}' MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING split_event_wire_codec
+        INHERIT ALL
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
+      CREATE SUBSCRIPTION delivered_events_subscription TO delivered_events;
+      START;
+      """
+    And emitter "held_events_forward" enters stall mode
+    # Five values in groups of two rows: the payload's last message, which the stalled emitter holds,
+    # joins the payload's third group.
+    And Kafka message is published to topic "spanning_events_{{test_id}}" partition 0
+      """
+      {"tenant":"acme","user_id":1,"target":"delivered"}
+      {"tenant":"globex","user_id":2,"target":"delivered"}
+      {"tenant":"acme","user_id":3,"target":"delivered"}
+      {"tenant":"globex","user_id":4,"target":"delivered"}
+      {"tenant":"acme","user_id":5,"target":"held"}
+      """
+    Then within "20s" the relay subscription receives payloads containing all fragments
+      """
+      key={"tenant":"acme"} | "user_id":1
+      key={"tenant":"globex"} | "user_id":2
+      key={"tenant":"acme"} | "user_id":3
+      key={"tenant":"globex"} | "user_id":4
+      """
+    When Kafka message is published to topic "spanning_events_{{test_id}}" partition 0
+      """
+      {"tenant":"globex","user_id":6,"target":"delivered"}
+      """
+    # The stalled emitter holds the first payload's last message for as long as the stall lasts,
+    # so the second payload must not be taken at all before the stall is released.
+    Then the relay subscription does not receive a payload within "2s"
+    When emitter "held_events_forward" leaves stall mode
+    Then within "20s" the relay subscription receives payloads containing all fragments
+      """
+      key={"tenant":"globex"} | "user_id":6
+      """
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |

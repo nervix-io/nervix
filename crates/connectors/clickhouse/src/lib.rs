@@ -3,10 +3,10 @@
 //! Layer: engines and infrastructure.
 //!
 //! - **Owns.** The table entity with the plan it opens from, the client its inserts travel
-//!   through, the `JSONEachRow` body each insert carries, and what ClickHouse's answer to an insert
+//!   through, the `RowBinaryWithNamesAndTypes` body of each insert, and what ClickHouse's answer
 //!   means for its rows.
 //! - **Depends on.** The connector contract, vocabulary values, the node's DNS resolver and outward
-//!   TLS policy, the shared columnar JSON writer, the primitives boundary, `async-trait`,
+//!   TLS policy, Arrow, the RowBinary writer, the primitives boundary, `async-trait`,
 //!   `error-stack`, `thiserror`, and its driver stack: the `clickhouse` driver, `hyper-util`,
 //!   `hyper-rustls` and `bytes`.
 //! - **Must not know.** Models or Plexus, graph routing, registry state, placement, the cadence the

@@ -118,15 +118,16 @@ Feature: Drain node
         FROM drain_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING drain_event_codec
         TO stalled_output INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE ZEROMQ CLIENT drain_sink CONFIG {
         'addr' = '{{zeromq_emit_addr}}',
-        'bind' = 'false'
+        'bind' = 'false',
+        'max_message_size' = '16777216'
       };
       CREATE ZEROMQ PUSH EMITTER stalled_emitter FROM stalled_output
         TO drain_sink MODE NO ACK RETRY POLICY BACKOFF 10ms MAX 100ms
           ENCODE USING drain_event_codec
-        INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        INHERIT ALL FLUSH IMMEDIATE;
       CREATE JUNCTION movable_junction FROM control_input UNPARAMETRIZED
         TO control_output INHERIT ALL FLUSH IMMEDIATE;
       START;
@@ -211,7 +212,7 @@ Feature: Drain node
 
       CREATE IF NOT EXISTS SCHEMA transaction_id_branch ( transaction_id STRING );
 
-      CREATE IF NOT EXISTS PARAMETRIZER by_source_txns SCHEMA transaction_id_branch TTL 5m;
+      CREATE IF NOT EXISTS PARAMETRIZER by_source_txns SCHEMA transaction_id_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
 
       CREATE RELAY inbound SCHEMA transaction PARAMETRIZED BY by_source_txns;
 
@@ -230,8 +231,7 @@ Feature: Drain node
         INHERIT ALL
         PARAMETRIZED BY by_source_txns
         SET transaction_id = message.transaction_id
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
 
       CREATE DEDUPLICATOR dedup_txns FROM inbound
         DEDUPLICATE ON input.transaction_id
@@ -279,6 +279,8 @@ Feature: Drain node
     And Kafka is running
     And the production sticky scheduler is configured
     And a 3 node nervix cluster is started
+    And Kafka topic "wait_events_{{test_id}}" exists with 1 partitions
+    And Kafka topic "wait_state_{{test_id}}" exists with 1 partitions
     When these Plexus commands are executed through the client on node "node-1"
       """
       CORDON NODE node-2;
@@ -312,8 +314,7 @@ Feature: Drain node
         TO waiting_input
         INHERIT ALL
         UNPARAMETRIZED
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE KAFKA TOPIC INGESTOR state_ingestor
         FROM wait_kafka TOPIC 'wait_state_{{test_id}}'
           OFFSET BY CONSUMER GROUP 'nervix_cucumber_wait_state_{{test_id}}' START AT EARLIEST
@@ -322,8 +323,7 @@ Feature: Drain node
         TO event_state
         INHERIT ALL
         UNPARAMETRIZED
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE JUNCTION wait_for_state FROM waiting_input UNPARAMETRIZED
         USING MATERIALIZED STATE event_state REQUIRED WAIT
         TO waiting_output
@@ -432,8 +432,7 @@ Feature: Drain node
         TO notifications
         INHERIT ALL
         UNPARAMETRIZED
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
 
       CREATE KAFKA TOPIC INGESTOR kafka_b
         FROM kafka_main TOPIC 'notifications_b_{{test_id}}' OFFSET BY CONSUMER GROUP 'nervix_cucumber_b_{{test_id}}' START AT EARLIEST MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 5s
@@ -441,8 +440,7 @@ Feature: Drain node
         TO notifications
         INHERIT ALL
         UNPARAMETRIZED
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
 
       CREATE KAFKA TOPIC INGESTOR kafka_c
         FROM kafka_main TOPIC 'notifications_c_{{test_id}}' OFFSET BY CONSUMER GROUP 'nervix_cucumber_c_{{test_id}}' START AT EARLIEST MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 5s
@@ -450,8 +448,7 @@ Feature: Drain node
         TO notifications
         INHERIT ALL
         UNPARAMETRIZED
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
 
       DRAIN NODE node-2;
       """

@@ -29,6 +29,7 @@ use async_trait::async_trait;
 use error_stack::{Report, ResultExt as _};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_connector::{IngestorError, IngestorReadHold};
+use nervix_models::ConnectorKind;
 use nervix_primitives::{
     sync::{Notify, StdArc},
     time::{Instant, sleep_until},
@@ -38,7 +39,7 @@ use rdkafka::{
     topic_partition_list::TopicPartitionList,
 };
 
-use super::{InstanceOffsetMode, KAFKA, KafkaTopicIngestor, KafkaTopicIngestorError};
+use super::{InstanceOffsetMode, KafkaTopicIngestor, KafkaTopicIngestorError};
 
 /// rust-rdkafka's stream consumer wakes every reader waiting on its stream twice per
 /// `max.poll.interval.ms`, so a reader waiting for records polls the driver at least every half
@@ -126,7 +127,9 @@ impl Wake for GroupPollWake {
 impl IngestorReadHold for KafkaTopicIngestor {
     async fn maintain(&mut self, until: Option<Instant>) -> Report<IngestorError> {
         match self.service_held_group(until).await {
-            Err(error) => error.change_context(IngestorError::Read { connector: KAFKA }),
+            Err(error) => error.change_context(IngestorError::Read {
+                connector: ConnectorKind::Kafka.keyword(),
+            }),
             Ok(never) => match never {},
         }
     }
@@ -157,6 +160,7 @@ impl KafkaTopicIngestor {
         {
             return pending().await;
         }
+        self.control.finish_rebalance(&self.consumer).await?;
         hold.paused.get_or_insert_with(BTreeSet::new);
 
         let topic = self.topic.clone();
@@ -227,6 +231,7 @@ impl KafkaTopicIngestor {
                     let mut context = Context::from_waker(&poll_waker);
                     match read.as_mut().poll(&mut context) {
                         Poll::Pending => {
+                            consumer.finish_rebalance();
                             budget.remaining()?;
                             let assignment = consumer.assignment().change_context_lazy(|| {
                                 KafkaTopicIngestorError::ReadAssignment {
@@ -245,9 +250,9 @@ impl KafkaTopicIngestor {
         }
     }
 
-    /// A settlement or lifecycle operation can follow a measured hold without another read.
-    /// Complete any callback already admitted by the hold before touching the consumer.
-    pub(super) async fn finish_allowance_poll(
+    /// A settlement or lifecycle operation can follow a cancelled read or hold without another
+    /// read. Give its poll or rebalance a chance to finish before touching the consumer.
+    pub(super) async fn finish_read_control(
         &mut self,
     ) -> Result<(), Report<KafkaTopicIngestorError>> {
         if let Some(hold) = &mut self.allowance_hold
@@ -256,7 +261,7 @@ impl KafkaTopicIngestor {
             self.control.wait_for_turn().await?;
             hold.poll_in_flight = false;
         }
-        Ok(())
+        self.control.finish_rebalance(&self.consumer).await
     }
 
     /// Release only this hold's pauses and wait for its admitted control poll before reading.

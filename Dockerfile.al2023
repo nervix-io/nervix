@@ -1,0 +1,722 @@
+# syntax=docker/dockerfile:1.7
+
+ARG RUST_VERSION=1.100
+ARG KACHE_VERSION=2.5.1
+# The checksums of the pinned version's release archive for each build architecture.
+ARG KACHE_SHA256_AMD64=af8c4f205bde66cf650efd35d9d912f9d631e3a19cbe410850600186cb9d00f1
+ARG KACHE_SHA256_ARM64=183f6c69006fe37741bd0c2deb56747815349f7760695262dbca71b1bb83de93
+ARG TRUNK_VERSION=0.21.14
+# Trunk's musl archives, statically linked as kache's are: its GNU archives need glibc 2.35, and
+# Amazon Linux 2023 has 2.34.
+ARG TRUNK_SHA256_AMD64=a67f4054b249fe9acc5fabc25de1aebf19783aca3ad6ff64bf34d7da44d0ea20
+ARG TRUNK_SHA256_ARM64=e8e2a2bb423ce6702ab9f4f02f8c9ae99d790f0301f7634e986b2dd8706019cc
+ARG CARGO_AUDITABLE_VERSION=0.7.7
+ARG CARGO_SONIC_VERSION=0.2.1
+# Every image builds on and runs Amazon Linux 2023, the operating system the AWS-LC module's FIPS
+# certificate names. The builder takes the standard image, whose dnf downloads the arm64 sysroot's
+# packages; every runtime target takes the minimal one.
+ARG AL2023_IMAGE=public.ecr.aws/amazonlinux/amazonlinux:2023.12.20261204.0@sha256:3e7b0ffe7af430d7af252a12ecb419209afb008e3a3552fab7474ae3e513bbda
+ARG AL2023_MINIMAL_IMAGE=public.ecr.aws/amazonlinux/amazonlinux:2023.12.20261204.0-minimal@sha256:2e4204014461fc46abcd28b6d2bf6e90ede7b4bd43b83d4a43b5bf8a55abc2b2
+ARG LLVM_VERSION=23
+# The release of LLVM_VERSION whose archive the builder unpacks, with the checksum of the archive
+# of each build architecture and the fingerprint of the LLVM release key that signs them.
+ARG LLVM_RELEASE=23.1.7
+ARG LLVM_SHA256_AMD64=bfee2ae6c504a25959214f4af7bfaa7e29b4aaef54f98f59daa3385449c5baf0
+ARG LLVM_SHA256_ARM64=c857d14fc85529a275f37299592886b6e15054200c33694527a07f34fc216260
+ARG LLVM_SIGNING_KEY=FFB3368980F3E6BB5737145A316C56D064CACBA5
+ARG FLATBUFFERS_VERSION=25.12.19
+ARG FLATBUFFERS_SHA256=f81c3162b1046fe8b84b9a0dbdd383e24fdbcf88583b9cb6028f90d04d90696a
+ARG SYSBENCH_VERSION=1.0.20
+ARG SYSBENCH_SHA256=e8ee79b1f399b2d167e6a90de52ccc90e52408f7ade1b9b7135727efe181347f
+
+ARG SONIC_PARALLELISM=2
+ARG SONIC_TARGET_CPUS=x86-64-v3
+# Empty builds the release artifacts. A Deloxide selection, deloxide, deloxide-order or
+# deloxide-stress, builds the artifacts of the diagnostic image instead, which only the diagnostic
+# target packages: the release targets copy from /artifacts/release and the diagnostic target from
+# /artifacts/diagnostic, so a build of either kind cannot produce an image of the other.
+ARG NERVIX_DIAGNOSTIC_SELECTION=
+# Empty builds the image artifacts above. Otherwise the builder compiles what a local chaos recipe
+# lays over an available image, in this Amazon Linux build environment with its kache, and with
+# the workspace's own cargo profiles rather than the release image's fat LTO: debug or release
+# builds the server and CLI in that profile, a Deloxide selection builds its diagnostic server
+# with the CLI and the evidence report tool in the release profile, all into /artifacts/local,
+# which only the local-artifacts target exports; chaos-client compiles nothing here, and the
+# chaos-client target then packages a debug wheel.
+ARG NERVIX_LOCAL_BUILD=
+
+FROM --platform=$BUILDPLATFORM ${AL2023_IMAGE} AS builder
+
+ARG BUILDPLATFORM
+ARG TARGETPLATFORM
+ARG BUILDARCH
+ARG TARGETARCH
+ARG RUST_VERSION
+ARG KACHE_VERSION
+ARG KACHE_SHA256_AMD64
+ARG KACHE_SHA256_ARM64
+ARG TRUNK_VERSION
+ARG TRUNK_SHA256_AMD64
+ARG TRUNK_SHA256_ARM64
+ARG CARGO_AUDITABLE_VERSION
+ARG CARGO_SONIC_VERSION
+ARG LLVM_VERSION
+ARG LLVM_RELEASE
+ARG LLVM_SHA256_AMD64
+ARG LLVM_SHA256_ARM64
+ARG LLVM_SIGNING_KEY
+ARG FLATBUFFERS_VERSION
+ARG FLATBUFFERS_SHA256
+ARG SYSBENCH_VERSION
+ARG SYSBENCH_SHA256
+ARG SONIC_PARALLELISM
+ARG SONIC_TARGET_CPUS
+ARG NERVIX_DIAGNOSTIC_SELECTION
+ARG KACHE_S3_BUCKET
+ARG KACHE_S3_REGION
+ARG KACHE_S3_ENDPOINT
+ARG KACHE_S3_ACCESS_KEY
+ARG KACHE_S3_SECRET_KEY
+
+ENV RUSTUP_HOME=/usr/local/rustup
+ENV CARGO_HOME=/usr/local/cargo
+ENV PATH=/usr/local/cargo/bin:$PATH
+ENV CARGO_INCREMENTAL=0
+# The arm64 cross sysroot, built below from Amazon Linux 2023's own aarch64 packages.
+ENV AARCH64_SYSROOT=/usr/aarch64-amazon-linux/sys-root
+
+# GCC 14, whose libstdc++ the runtime images ship, takes the compiler names the build uses, and
+# clang selects its installation for libstdc++ and the C runtime objects. Python 3.13 takes the
+# python3 name the build's scripts use, which need at least 3.12; dnf keeps the system's Python 3.9
+# by its full path. The full GnuPG replaces the image's minimal one, which has no agent to import
+# keys with. Go, beside CMake and Perl, builds AWS-LC's FIPS module from aws-lc-fips-sys's source.
+RUN dnf --releasever=latest install -y --setopt=install_weak_deps=False --allowerasing \
+    autoconf \
+    automake \
+    ca-certificates \
+    cmake \
+    cpio \
+    dnf-plugins-core \
+    findutils \
+    fio \
+    gcc14 \
+    gcc14-c++ \
+    git \
+    glibc-devel \
+    glibc-static \
+    gnupg2 \
+    golang \
+    gzip \
+    libaio-devel \
+    libtool \
+    make \
+    openssl-devel \
+    perl \
+    pkgconf-pkg-config \
+    protobuf-compiler \
+    python3.13 \
+    tar \
+    util-linux \
+    which \
+    zstd \
+    && dnf clean all \
+    && ln -s /usr/bin/gcc14-gcc /usr/local/bin/cc \
+    && ln -s /usr/bin/gcc14-gcc /usr/local/bin/gcc \
+    && ln -s /usr/bin/gcc14-g++ /usr/local/bin/c++ \
+    && ln -s /usr/bin/gcc14-g++ /usr/local/bin/g++ \
+    && ln -s /usr/bin/python3.13 /usr/local/bin/python3
+
+# The runner diagnostics' sysbench, which Amazon Linux 2023 does not package: its release, checked
+# against its pinned checksum, built with the GCC above.
+RUN curl -L --proto '=https' --tlsv1.2 -sSf --retry 5 \
+    "https://github.com/akopytov/sysbench/archive/refs/tags/${SYSBENCH_VERSION}.tar.gz" \
+    -o /tmp/sysbench.tar.gz \
+    && echo "${SYSBENCH_SHA256}  /tmp/sysbench.tar.gz" | sha256sum --check - \
+    && mkdir -p /tmp/sysbench \
+    && tar -xzf /tmp/sysbench.tar.gz -C /tmp/sysbench --strip-components=1 \
+    && cd /tmp/sysbench \
+    && ./autogen.sh \
+    && ./configure --prefix=/usr/local --without-mysql \
+    && make -j"$(nproc)" \
+    && make install \
+    && cd / \
+    && test "$(sysbench --version)" = "sysbench ${SYSBENCH_VERSION}" \
+    && rm -rf /tmp/sysbench.tar.gz /tmp/sysbench
+
+# The arm64 cross sysroot holds Amazon Linux 2023's own aarch64 C library and its static archives,
+# kernel headers, GCC 14 runtime objects and libgcc, and libstdc++, each checked against the Amazon
+# Linux key the image trusts. The aarch64 libgcc installs into /lib64, so the links of the merged
+# /usr exist before any package is unpacked. Clang finds the GCC installation only by its triple,
+# which its built-in list for aarch64 lacks, so the build names it with --gcc-triple.
+RUN mkdir -p "${AARCH64_SYSROOT}/usr/lib" "${AARCH64_SYSROOT}/usr/lib64" /tmp/aarch64-packages \
+    && ln -s usr/lib "${AARCH64_SYSROOT}/lib" \
+    && ln -s usr/lib64 "${AARCH64_SYSROOT}/lib64" \
+    && dnf --releasever=latest download --forcearch=aarch64 --arch=aarch64 \
+        --destdir /tmp/aarch64-packages \
+        gcc14 \
+        gcc14-libstdc++-devel \
+        glibc \
+        glibc-devel \
+        glibc-static \
+        kernel-headers \
+        libatomic \
+        libgcc \
+        libstdc++ \
+    && rpmkeys --checksig /tmp/aarch64-packages/*.rpm \
+    && for package in /tmp/aarch64-packages/*.rpm; do \
+        rpm2cpio "${package}" | (cd "${AARCH64_SYSROOT}" && cpio -idm --quiet) || exit 1; \
+    done \
+    && rm -rf /tmp/aarch64-packages "${AARCH64_SYSROOT}/usr/bin" "${AARCH64_SYSROOT}/usr/libexec" \
+        "${AARCH64_SYSROOT}/usr/sbin" \
+    && dnf clean all
+
+RUN curl -L --proto '=https' --tlsv1.2 -sSf \
+    "https://github.com/google/flatbuffers/archive/refs/tags/v${FLATBUFFERS_VERSION}.tar.gz" \
+    -o /tmp/flatbuffers.tar.gz \
+    && echo "${FLATBUFFERS_SHA256}  /tmp/flatbuffers.tar.gz" | sha256sum --check - \
+    && mkdir -p /tmp/flatbuffers-src /tmp/flatbuffers-build \
+    && tar -xzf /tmp/flatbuffers.tar.gz -C /tmp/flatbuffers-src --strip-components=1 \
+    && cmake -S /tmp/flatbuffers-src -B /tmp/flatbuffers-build \
+        -DFLATBUFFERS_BUILD_FLATLIB=OFF \
+        -DFLATBUFFERS_BUILD_GRPCTEST=OFF \
+        -DFLATBUFFERS_BUILD_SHAREDLIB=OFF \
+        -DFLATBUFFERS_BUILD_TESTS=OFF \
+        -DFLATBUFFERS_INSTALL=OFF \
+    && cmake --build /tmp/flatbuffers-build --target flatc --parallel \
+    && install -m 0755 /tmp/flatbuffers-build/flatc /usr/local/bin/flatc \
+    && test "$(flatc --version)" = "flatc version ${FLATBUFFERS_VERSION}" \
+    && rm -rf /tmp/flatbuffers.tar.gz /tmp/flatbuffers-src /tmp/flatbuffers-build
+
+RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+    | sh -s -- -y --profile minimal --default-toolchain "${RUST_VERSION}" \
+    && rustup component add clippy
+
+# Amazon Linux 2023 packages no LLVM newer than 18, so LLVM_VERSION's compiler, linker, archiver,
+# symbol and ELF readers and libclang come from LLVM's release archive of the build platform. The
+# archive must match its pinned checksum and carry a valid signature by the pinned LLVM release key,
+# read from the release keys LLVM publishes. Only the parts the build uses are unpacked, under
+# /usr/lib/llvm-${LLVM_VERSION}, with the names the build calls: clang-${LLVM_VERSION},
+# clang++-${LLVM_VERSION}, llvm-ar-${LLVM_VERSION}, and llvm-nm-${LLVM_VERSION} and
+# llvm-readelf-${LLVM_VERSION}, with which a FIPS build inspects the executables of either
+# architecture, while -fuse-ld=lld finds lld beside clang. A link that a build drives
+# itself for aarch64, such as CMake's compiler check, passes no -fuse-ld: clang then looks for
+# aarch64-unknown-linux-gnu-ld, which is lld here, as Debian's cross binutils supplied one. The
+# archive needs zstd's 1 GiB window.
+COPY scripts/vendor/llvm/release-keys.asc /tmp/llvm-release-keys.asc
+RUN case "${BUILDARCH}" in \
+        amd64) llvm_platform=X64; llvm_sha256="${LLVM_SHA256_AMD64}" ;; \
+        arm64) llvm_platform=ARM64; llvm_sha256="${LLVM_SHA256_ARM64}" ;; \
+        *) echo "no pinned LLVM archive for build architecture ${BUILDARCH}" >&2; exit 1 ;; \
+    esac \
+    && if [ "${LLVM_RELEASE%%.*}" != "${LLVM_VERSION}" ]; then \
+        echo "LLVM ${LLVM_RELEASE} is not a release of LLVM ${LLVM_VERSION}" >&2; exit 1; \
+    fi \
+    && llvm_archive="LLVM-${LLVM_RELEASE}-Linux-${llvm_platform}" \
+    && llvm_url="https://github.com/llvm/llvm-project/releases/download/llvmorg-${LLVM_RELEASE}/${llvm_archive}.tar.zst" \
+    && curl -L --proto '=https' --tlsv1.2 -sSf --retry 5 "${llvm_url}" -o /tmp/llvm.tar.zst \
+    && curl -L --proto '=https' --tlsv1.2 -sSf --retry 5 "${llvm_url}.sig" -o /tmp/llvm.tar.zst.sig \
+    && echo "${llvm_sha256}  /tmp/llvm.tar.zst" | sha256sum --check - \
+    && export GNUPGHOME="$(mktemp -d)" \
+    && gpg --batch --quiet --import /tmp/llvm-release-keys.asc \
+    && gpg --batch --status-fd 1 --verify /tmp/llvm.tar.zst.sig /tmp/llvm.tar.zst \
+        | grep -q "^\[GNUPG:\] VALIDSIG ${LLVM_SIGNING_KEY} " \
+    && llvm_prefix="/usr/lib/llvm-${LLVM_VERSION}" \
+    && mkdir -p "${llvm_prefix}" \
+    && zstd -d --long=30 -c /tmp/llvm.tar.zst \
+    | tar -x -C "${llvm_prefix}" --strip-components=1 --wildcards \
+        "${llvm_archive}/bin/clang" \
+        "${llvm_archive}/bin/clang++" \
+        "${llvm_archive}/bin/clang-${LLVM_VERSION}" \
+        "${llvm_archive}/bin/ld.lld" \
+        "${llvm_archive}/bin/lld" \
+        "${llvm_archive}/bin/llvm-ar" \
+        "${llvm_archive}/bin/llvm-nm" \
+        "${llvm_archive}/bin/llvm-ranlib" \
+        "${llvm_archive}/bin/llvm-readelf" \
+        "${llvm_archive}/bin/llvm-readobj" \
+        "${llvm_archive}/lib/clang/${LLVM_VERSION}/include" \
+        "${llvm_archive}/lib/libclang.so*" \
+    && ln -s "${llvm_prefix}/bin/clang-${LLVM_VERSION}" "/usr/local/bin/clang-${LLVM_VERSION}" \
+    && ln -s "${llvm_prefix}/bin/clang++" "/usr/local/bin/clang++-${LLVM_VERSION}" \
+    && ln -s "${llvm_prefix}/bin/llvm-ar" "/usr/local/bin/llvm-ar-${LLVM_VERSION}" \
+    && ln -s "${llvm_prefix}/bin/llvm-nm" "/usr/local/bin/llvm-nm-${LLVM_VERSION}" \
+    && ln -s "${llvm_prefix}/bin/llvm-readelf" "/usr/local/bin/llvm-readelf-${LLVM_VERSION}" \
+    && ln -s "${llvm_prefix}/bin/ld.lld" /usr/local/bin/aarch64-unknown-linux-gnu-ld \
+    && clang-${LLVM_VERSION} --version | grep -q "^clang version ${LLVM_RELEASE} " \
+    && rm -rf "${GNUPGHOME}" /tmp/llvm.tar.zst /tmp/llvm.tar.zst.sig /tmp/llvm-release-keys.asc
+
+# kache and trunk come from the release archive of their pinned version, checked against its pinned
+# checksum. Each builds its release with fat LTO in one codegen unit, which takes minutes to
+# compile, and every image build runs this step. Kache's archive holds its client and the engine
+# the client runs only with, so both are installed and must report the pinned version. Both are the
+# static musl builds.
+RUN case "${BUILDARCH}" in \
+        amd64) tool_arch=x86_64; kache_sha256="${KACHE_SHA256_AMD64}"; trunk_sha256="${TRUNK_SHA256_AMD64}" ;; \
+        arm64) tool_arch=aarch64; kache_sha256="${KACHE_SHA256_ARM64}"; trunk_sha256="${TRUNK_SHA256_ARM64}" ;; \
+        *) echo "no pinned kache or trunk archive for build architecture ${BUILDARCH}" >&2; exit 1 ;; \
+    esac \
+    && curl -L --proto '=https' --tlsv1.2 -sSf --retry 5 \
+        "https://github.com/kunobi-ninja/kache/releases/download/v${KACHE_VERSION}/kache-${tool_arch}-unknown-linux-musl.tar.gz" \
+        -o /tmp/kache.tar.gz \
+    && echo "${kache_sha256}  /tmp/kache.tar.gz" | sha256sum --check - \
+    && curl -L --proto '=https' --tlsv1.2 -sSf --retry 5 \
+        "https://github.com/trunk-rs/trunk/releases/download/v${TRUNK_VERSION}/trunk-${tool_arch}-unknown-linux-musl.tar.gz" \
+        -o /tmp/trunk.tar.gz \
+    && echo "${trunk_sha256}  /tmp/trunk.tar.gz" | sha256sum --check - \
+    && mkdir -p /tmp/release-tools \
+    && tar -xzf /tmp/kache.tar.gz -C /tmp/release-tools kache kache-engine \
+    && tar -xzf /tmp/trunk.tar.gz -C /tmp/release-tools trunk \
+    && install -m 0755 /tmp/release-tools/kache /tmp/release-tools/kache-engine /tmp/release-tools/trunk /usr/local/bin/ \
+    && test "$(kache --version)" = "kache ${KACHE_VERSION}" \
+    && test "$(kache-engine --version)" = "kache ${KACHE_VERSION}" \
+    && test "$(trunk --version)" = "trunk ${TRUNK_VERSION}" \
+    && rm -rf /tmp/kache.tar.gz /tmp/trunk.tar.gz /tmp/release-tools
+
+# cargo-auditable and cargo-sonic compile in seconds, at their pinned version against the lockfile
+# each crate published, so a later compatible release of one of their dependencies can neither
+# change nor break them. The build below mounts its own registry cache, so the sources fetched here
+# are not kept in the layer.
+RUN cargo install --locked \
+    "cargo-auditable@${CARGO_AUDITABLE_VERSION}" \
+    "cargo-sonic@${CARGO_SONIC_VERSION}" \
+    && rm -rf "${CARGO_HOME}/registry" "${CARGO_HOME}/git"
+
+WORKDIR /app
+
+COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
+COPY benches/*.rs ./benches/
+COPY src ./src
+COPY crates ./crates
+COPY examples/paced-simulation/rust ./examples/paced-simulation/rust
+COPY tests/Cargo.toml ./tests/Cargo.toml
+COPY scripts/kache_remote.py ./scripts/kache_remote.py
+COPY scripts/publish_kache_report.py ./scripts/publish_kache_report.py
+COPY scripts/wasm_bindgen.py ./scripts/wasm_bindgen.py
+COPY scripts/runner_diagnostics.py scripts/record_runner_load.py ./scripts/
+# A FIPS build inspects its executables and records how its module was built against the manifest.
+COPY scripts/fips_module.py ./scripts/fips_module.py
+COPY tests/fips-module.toml ./tests/fips-module.toml
+
+ENV CARGO_PROFILE_RELEASE_LTO=fat
+ENV CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1
+ENV RUSTC_WRAPPER=kache
+# `kache_remote.py configure` lets the builder's store hold a quarter of its cache mount's volume,
+# and keeps the store's index from synchronizing with the disk, as every CI job's store does.
+# BuildKit does not inherit the workflow's environment; opt into the same 64 GiB recovery floor.
+ENV KACHE_AUTO_RECOVER_MIN_FREE_BYTES=68719476736
+ENV KACHE_CACHE_EXECUTABLES=true
+ENV KACHE_REMOTE_KEY_LISTING=false
+
+# Declared here rather than with the other arguments, so that a local build shares every
+# toolchain layer above with the image builds: a declared argument enters the cache key of each
+# later RUN.
+ARG NERVIX_LOCAL_BUILD
+# `fips` builds the release executables of the FIPS images on AWS-LC's FIPS module, the server's and
+# the CLI's `fips` features, into /artifacts/fips; empty builds the ordinary release. Declared here
+# for the same reason.
+ARG NERVIX_CRYPTO_MODULE
+
+# Cargo judges a workspace crate fresh when its files are older than its last build in the target
+# cache, which every build on this builder shares. A file changed after an earlier build took its
+# context, but before that build compiled the file, is older than that build: Cargo would skip its
+# new content and the image would carry older code under this revision. The build therefore makes
+# every copied file newer than any earlier build first, and kache answers each crate whose content
+# did not change from its cache.
+RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \
+    --mount=type=cache,target=/app/target,sharing=locked \
+    --mount=type=cache,target=/root/.cache/kache,sharing=locked \
+    if [ -z "${KACHE_S3_BUCKET}${KACHE_S3_REGION}${KACHE_S3_ENDPOINT}${KACHE_S3_ACCESS_KEY}${KACHE_S3_SECRET_KEY}" ]; then \
+      unset KACHE_S3_BUCKET KACHE_S3_REGION KACHE_S3_ENDPOINT KACHE_S3_ACCESS_KEY KACHE_S3_SECRET_KEY; \
+    fi \
+    && export KACHE_CONFIG=/tmp/kache.toml \
+    && python3 scripts/kache_remote.py configure "${KACHE_CONFIG}" \
+    && export KACHE_DAEMON_IDLE_TIMEOUT=0 \
+    && export KACHE_MANIFEST_KEY="docker-${TARGETARCH}${NERVIX_DIAGNOSTIC_SELECTION:+-${NERVIX_DIAGNOSTIC_SELECTION}}${NERVIX_LOCAL_BUILD:+-local-${NERVIX_LOCAL_BUILD}}${NERVIX_CRYPTO_MODULE:+-${NERVIX_CRYPTO_MODULE}}" \
+    && export KACHE_NAMESPACE="${KACHE_MANIFEST_KEY}" \
+    && kache daemon start \
+    && trap 'build_status=$?; python3 scripts/publish_kache_report.py /tmp/kache-report || true; kache stats || true; kache daemon stop >/dev/null 2>&1 || true; exit "${build_status}"' EXIT \
+    && case "${TARGETARCH}" in \
+    amd64) export RUST_TARGET=x86_64-unknown-linux-gnu ;; \
+    arm64) export RUST_TARGET=aarch64-unknown-linux-gnu ;; \
+    *) echo "unsupported TARGETARCH=${TARGETARCH}" >&2; exit 1 ;; \
+    esac \
+    && case "${TARGETARCH}" in \
+    amd64) \
+      export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=clang-${LLVM_VERSION}; \
+      export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-Dwarnings -C link-arg=--target=x86_64-unknown-linux-gnu -C link-arg=-fuse-ld=lld"; \
+      export CC_x86_64_unknown_linux_gnu=clang-${LLVM_VERSION}; \
+      export CXX_x86_64_unknown_linux_gnu=clang++-${LLVM_VERSION}; \
+      export AR_x86_64_unknown_linux_gnu=llvm-ar-${LLVM_VERSION}; \
+      export CFLAGS_x86_64_unknown_linux_gnu="--target=x86_64-unknown-linux-gnu"; \
+      export CARGO_SONIC_LOADER_RUSTFLAGS="-C link-arg=--target=x86_64-unknown-linux-gnu -C link-arg=-fuse-ld=lld";; \
+    arm64) \
+      export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=clang-${LLVM_VERSION}; \
+      export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-Dwarnings -C link-arg=--target=aarch64-unknown-linux-gnu -C link-arg=--sysroot=${AARCH64_SYSROOT} -C link-arg=--gcc-toolchain=${AARCH64_SYSROOT}/usr -C link-arg=--gcc-triple=aarch64-amazon-linux -C link-arg=-fuse-ld=lld"; \
+      export CC_aarch64_unknown_linux_gnu=clang-${LLVM_VERSION}; \
+      export CXX_aarch64_unknown_linux_gnu=clang++-${LLVM_VERSION}; \
+      export AR_aarch64_unknown_linux_gnu=llvm-ar-${LLVM_VERSION}; \
+      export CFLAGS_aarch64_unknown_linux_gnu="--target=aarch64-unknown-linux-gnu --sysroot=${AARCH64_SYSROOT} --gcc-toolchain=${AARCH64_SYSROOT}/usr --gcc-triple=aarch64-amazon-linux"; \
+      export CXXFLAGS_aarch64_unknown_linux_gnu="--target=aarch64-unknown-linux-gnu --sysroot=${AARCH64_SYSROOT} --gcc-toolchain=${AARCH64_SYSROOT}/usr --gcc-triple=aarch64-amazon-linux"; \
+      export BINDGEN_EXTRA_CLANG_ARGS_aarch64_unknown_linux_gnu="--target=aarch64-unknown-linux-gnu --sysroot=${AARCH64_SYSROOT} --gcc-toolchain=${AARCH64_SYSROOT}/usr --gcc-triple=aarch64-amazon-linux"; \
+      export CARGO_SONIC_LOADER_RUSTFLAGS="-C link-arg=--target=aarch64-unknown-linux-gnu -C link-arg=--sysroot=${AARCH64_SYSROOT} -C link-arg=--gcc-toolchain=${AARCH64_SYSROOT}/usr -C link-arg=--gcc-triple=aarch64-amazon-linux -C link-arg=-fuse-ld=lld";; \
+    esac \
+    && export LIBCLANG_PATH="$(dirname "$(find /usr -type f \
+      \( -name 'libclang.so' -o -name 'libclang.so.*' -o -name 'libclang-*.so' -o -name 'libclang-*.so.*' \) \
+      | head -n1)")" \
+    && if [ -z "${LIBCLANG_PATH}" ] || [ "${LIBCLANG_PATH}" = "." ]; then \
+      echo "failed to locate libclang shared library under /usr" >&2; \
+      find /usr -type f | grep -E 'clang|llvm' || true; \
+      exit 1; \
+    fi \
+    && echo "building on ${BUILDPLATFORM} for ${TARGETPLATFORM} (${RUST_TARGET})" \
+    && echo "using LIBCLANG_PATH=${LIBCLANG_PATH}" \
+    && echo "using cargo-sonic target CPUs: ${SONIC_TARGET_CPUS}" \
+    && find /app/Cargo.toml /app/Cargo.lock /app/benches /app/src /app/crates /app/examples /app/tests \
+      -type f -exec touch -c {} + \
+    && python3 -m scripts.runner_diagnostics --label "${KACHE_MANIFEST_KEY}" --output /tmp/runner-diagnostics --storage-path /app/target \
+    && rustup target add "${RUST_TARGET}" wasm32-unknown-unknown \
+    && wasm_bindgen_bin="$(python3 scripts/wasm_bindgen.py install)" \
+    && cd crates/web-console \
+    && PATH="${wasm_bindgen_bin}:${PATH}" RUSTFLAGS="-D warnings" trunk build --release --offline \
+    && cd /app \
+    && case "${NERVIX_LOCAL_BUILD}" in \
+    "") \
+      case "${NERVIX_DIAGNOSTIC_SELECTION}" in \
+      "") \
+        case "${NERVIX_CRYPTO_MODULE}" in \
+        "") release_features=; release_artifacts=/artifacts/release ;; \
+        fips) \
+          release_features=fips; release_artifacts=/artifacts/fips \
+          && export AWS_LC_FIPS_SYS_USE_SYSTEM=0 ;; \
+        *) echo "unknown NERVIX_CRYPTO_MODULE=${NERVIX_CRYPTO_MODULE}" >&2; exit 1 ;; \
+        esac \
+        && cargo sonic --target-cpus="${SONIC_TARGET_CPUS}" --parallelism="${SONIC_PARALLELISM}" --loader bundle --auditable build --release --target "${RUST_TARGET}" --package nervix-server --bin nervix-server ${release_features:+--features ${release_features}} \
+        && cargo auditable build --release --target "${RUST_TARGET}" --package nervix-cli ${release_features:+--features ${release_features}} \
+        && cargo auditable build --release --target "${RUST_TARGET}" --package nervix-plexus-format \
+        && mkdir -p "${release_artifacts}" \
+        && cp "/app/target/sonic/${RUST_TARGET}/release/nervix-server" "${release_artifacts}/nervix-server" \
+        && cp -R "/app/target/sonic/${RUST_TARGET}/release/nervix-server.bundle" "${release_artifacts}/nervix-server.bundle" \
+        && cp "/app/target/${RUST_TARGET}/release/nervix-cli" "${release_artifacts}/nervix-cli" \
+        && cp "/app/target/${RUST_TARGET}/release/nervix-plexus-format" "${release_artifacts}/nervix-plexus-format" \
+        && if [ "${NERVIX_CRYPTO_MODULE}" = fips ]; then \
+          python3 -m scripts.fips_module inspect --build fips --require-module \
+            --nm "llvm-nm-${LLVM_VERSION}" --readelf "llvm-readelf-${LLVM_VERSION}" \
+            "${release_artifacts}/nervix-server.bundle" "${release_artifacts}/nervix-cli" \
+          && python3 -m scripts.fips_module inspect --build fips \
+            --nm "llvm-nm-${LLVM_VERSION}" --readelf "llvm-readelf-${LLVM_VERSION}" \
+            "${release_artifacts}/nervix-server" "${release_artifacts}/nervix-plexus-format" \
+          && python3 -m scripts.fips_module build-record --target-dir /app/target \
+            --output "${release_artifacts}/fips-build.toml"; \
+        fi;; \
+      deloxide | deloxide-order | deloxide-stress) \
+        cargo auditable build --release --target "${RUST_TARGET}" --package nervix-server --bin nervix-server --features "${NERVIX_DIAGNOSTIC_SELECTION}" \
+        && cargo auditable build --release --target "${RUST_TARGET}" --package nervix-cli \
+        && cargo auditable build --release --target "${RUST_TARGET}" --package nervix-plexus-format \
+        && cargo auditable build --release --target "${RUST_TARGET}" --package nervix-deadlock --features report-tool --bin nervix-deadlock-report \
+        && mkdir -p /artifacts/diagnostic \
+        && cp "/app/target/${RUST_TARGET}/release/nervix-server" /artifacts/diagnostic/nervix-server \
+        && cp "/app/target/${RUST_TARGET}/release/nervix-cli" /artifacts/diagnostic/nervix-cli \
+        && cp "/app/target/${RUST_TARGET}/release/nervix-plexus-format" /artifacts/diagnostic/nervix-plexus-format \
+        && cp "/app/target/${RUST_TARGET}/release/nervix-deadlock-report" /artifacts/diagnostic/nervix-deadlock-report;; \
+      *) echo "unknown NERVIX_DIAGNOSTIC_SELECTION=${NERVIX_DIAGNOSTIC_SELECTION}" >&2; exit 1 ;; \
+      esac;; \
+    debug | release) \
+      unset CARGO_PROFILE_RELEASE_LTO CARGO_PROFILE_RELEASE_CODEGEN_UNITS \
+      && profile_flag= \
+      && if [ "${NERVIX_LOCAL_BUILD}" = release ]; then profile_flag=--release; fi \
+      && CARGO_TARGET_DIR=/app/target/local cargo build ${profile_flag} --target "${RUST_TARGET}" \
+        --package nervix-server --bin nervix-server --package nervix-cli --bin nervix-cli \
+      && mkdir -p /artifacts/local \
+      && cp "/app/target/local/${RUST_TARGET}/${NERVIX_LOCAL_BUILD}/nervix-server" /artifacts/local/nervix-server \
+      && cp "/app/target/local/${RUST_TARGET}/${NERVIX_LOCAL_BUILD}/nervix-cli" /artifacts/local/nervix-cli;; \
+    deloxide | deloxide-order | deloxide-stress) \
+      unset CARGO_PROFILE_RELEASE_LTO CARGO_PROFILE_RELEASE_CODEGEN_UNITS \
+      && CARGO_TARGET_DIR=/app/target/local/deloxide cargo build --release --target "${RUST_TARGET}" \
+        --package nervix-server --bin nervix-server --features "${NERVIX_LOCAL_BUILD}" \
+      && CARGO_TARGET_DIR=/app/target/local cargo build --release --target "${RUST_TARGET}" \
+        --package nervix-cli --bin nervix-cli \
+      && CARGO_TARGET_DIR=/app/target/local cargo build --release --target "${RUST_TARGET}" \
+        --package nervix-deadlock --features report-tool --bin nervix-deadlock-report \
+      && mkdir -p /artifacts/local \
+      && cp "/app/target/local/deloxide/${RUST_TARGET}/release/nervix-server" /artifacts/local/nervix-server \
+      && cp "/app/target/local/${RUST_TARGET}/release/nervix-cli" /artifacts/local/nervix-cli \
+      && cp "/app/target/local/${RUST_TARGET}/release/nervix-deadlock-report" /artifacts/local/nervix-deadlock-report;; \
+    chaos-client) ;; \
+    *) echo "unknown NERVIX_LOCAL_BUILD=${NERVIX_LOCAL_BUILD}" >&2; exit 1 ;; \
+    esac \
+    && python3 scripts/kache_remote.py publish --job-status success /tmp/kache-report
+
+FROM builder AS chaos-client-build
+
+# This image is external test tooling. Its wheel uses the same source and compiler boundary as
+# the product image; the released runtime targets never copy it or its Python interpreter. CI
+# packages a release wheel; the local chaos-client build packages a debug one.
+ARG TARGETARCH
+ARG NERVIX_LOCAL_BUILD
+
+COPY LICENSE.md ./
+
+RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \
+    --mount=type=cache,target=/app/target,sharing=locked \
+    --mount=type=cache,target=/root/.cache/kache,sharing=locked \
+    test "${TARGETARCH}" = amd64 \
+    && case "${NERVIX_LOCAL_BUILD}" in \
+    "") wheel_profile=--release; export KACHE_MANIFEST_KEY=docker-amd64 ;; \
+    chaos-client) wheel_profile=; export CARGO_TARGET_DIR=/app/target/local KACHE_MANIFEST_KEY=docker-amd64-local-chaos-client ;; \
+    *) echo "no chaos client wheel for NERVIX_LOCAL_BUILD=${NERVIX_LOCAL_BUILD}" >&2; exit 1 ;; \
+    esac \
+    && export KACHE_CONFIG=/tmp/kache.toml KACHE_NAMESPACE="${KACHE_MANIFEST_KEY}" \
+    && kache daemon start \
+    && trap 'build_status=$?; python3 scripts/publish_kache_report.py /tmp/kache-report || true; kache stats || true; kache daemon stop >/dev/null 2>&1 || true; exit "${build_status}"' EXIT \
+    && cargo install --locked maturin --version 1.16.0 \
+    && maturin build --manifest-path crates/client-python/Cargo.toml --interpreter python3 \
+        --target x86_64-unknown-linux-gnu ${wheel_profile} --auditwheel skip --out /artifacts/chaos-client \
+    && python3 scripts/kache_remote.py publish --job-status success /tmp/kache-report
+
+FROM ${AL2023_MINIMAL_IMAGE} AS chaos-client-runtime
+
+# Python 3.13 under the python3 name, since the client's wheel needs at least 3.12; its venv and
+# ensurepip come with the interpreter.
+RUN microdnf --releasever=latest install -y --setopt=install_weak_deps=0 ca-certificates python3.13 \
+    && microdnf clean all \
+    && ln -s /usr/bin/python3.13 /usr/local/bin/python3
+
+COPY scripts/chaos/install_binding.py /opt/install-binding.py
+
+ENV PATH=/opt/nervix-client/bin:$PATH
+ENV PYTHONDONTWRITEBYTECODE=1
+
+FROM chaos-client-runtime AS chaos-client
+
+ARG NERVIX_SOURCE_REVISION
+
+COPY --from=chaos-client-build /artifacts/chaos-client /wheels
+RUN python3 /opt/install-binding.py --wheels /wheels --destination /opt/nervix-client \
+    --revision "${NERVIX_SOURCE_REVISION}" && rm -rf /wheels
+
+LABEL io.nervix.chaos.client=python
+
+# What a local chaos recipe lays over an available image, as NERVIX_LOCAL_BUILD selected it. The
+# recipe exports these files to the host only to package them; the host never runs them.
+FROM scratch AS local-artifacts
+
+COPY --from=builder /artifacts/local/ /
+
+FROM --platform=$BUILDPLATFORM ${AL2023_MINIMAL_IMAGE} AS onnxruntime-base
+
+ARG TARGETARCH
+
+WORKDIR /tmp
+
+# The minimal image has curl; the download script also unpacks with tar and gzip.
+RUN microdnf --releasever=latest install -y --setopt=install_weak_deps=0 \
+    ca-certificates \
+    gzip \
+    tar \
+    && microdnf clean all
+
+COPY scripts/download_onnxruntime.sh /usr/local/bin/download-onnxruntime
+
+FROM onnxruntime-base AS onnxruntime-cpu
+
+RUN --mount=type=bind,source=scripts/vendor/onnxruntime,target=/usr/local/bin/vendor/onnxruntime \
+    case "${TARGETARCH}" in \
+        amd64) ort_platform=linux-x64 ;; \
+        arm64) ort_platform=linux-aarch64 ;; \
+        *) echo "unsupported TARGETARCH=${TARGETARCH}" >&2; exit 1 ;; \
+    esac \
+    && dylib_path="$(bash /usr/local/bin/download-onnxruntime \
+        --flavor cpu \
+        --platform "${ort_platform}")" \
+    && mkdir -p /onnxruntime \
+    && library_dir="$(dirname "${dylib_path}")" \
+    && cp -a "${library_dir}/libonnxruntime.so"* /onnxruntime/ \
+    && cp -a "${library_dir}/libonnxruntime_providers_shared.so" /onnxruntime/ \
+    && rm -rf /tmp/.nervix-deps
+
+FROM onnxruntime-base AS onnxruntime-cuda
+
+RUN case "${TARGETARCH}" in \
+        amd64) ;; \
+        *) echo "CUDA images require TARGETARCH=amd64" >&2; exit 1 ;; \
+    esac \
+    && dylib_path="$(bash /usr/local/bin/download-onnxruntime \
+        --flavor gpu_cuda13 \
+        --platform linux-x64)" \
+    && mkdir -p /onnxruntime \
+    && library_dir="$(dirname "${dylib_path}")" \
+    && cp -a "${library_dir}/libonnxruntime.so"* /onnxruntime/ \
+    && cp -a "${library_dir}/libonnxruntime_providers_shared.so" /onnxruntime/ \
+    && cp -a "${library_dir}/libonnxruntime_providers_cuda.so" /onnxruntime/ \
+    && rm -rf /tmp/.nervix-deps
+
+FROM ${AL2023_MINIMAL_IMAGE} AS al2023-base
+
+# CUDA is the first filesystem layer above Amazon Linux 2023. This stage has no Nervix inputs, so
+# changes to the server or ONNX Runtime reuse the large CUDA layer. NVIDIA's repository is signed by
+# its key, checked against its pinned checksum, and is disabled once the pinned packages are
+# installed, so the update layer above cannot replace them.
+FROM al2023-base AS cuda-base
+
+ARG TARGETARCH
+
+RUN case "${TARGETARCH}" in \
+        amd64) ;; \
+        *) echo "CUDA images require TARGETARCH=amd64" >&2; exit 1 ;; \
+    esac \
+    && . /etc/os-release \
+    && if [ "${ID}/${VERSION_ID}" != "amzn/2023" ]; then \
+        echo "CUDA images require Amazon Linux 2023" >&2; exit 1; \
+    fi \
+    && curl -L --proto '=https' --tlsv1.2 -sSf \
+        https://developer.download.nvidia.com/compute/cuda/repos/amzn2023/x86_64/D42D0685.pub \
+        -o /etc/pki/rpm-gpg/RPM-GPG-KEY-NVIDIA-CUDA \
+    && echo "27e46a2d43e125859fb8a62c3b75bf798aeb95fa6f7d9bf790c1167ed9a0b39c  /etc/pki/rpm-gpg/RPM-GPG-KEY-NVIDIA-CUDA" | sha256sum --check - \
+    && rpmkeys --import /etc/pki/rpm-gpg/RPM-GPG-KEY-NVIDIA-CUDA \
+    && printf '%s\n' \
+        '[cuda-amzn2023-x86_64]' \
+        'name=cuda-amzn2023-x86_64' \
+        'baseurl=https://developer.download.nvidia.com/compute/cuda/repos/amzn2023/x86_64' \
+        'enabled=1' \
+        'gpgcheck=1' \
+        'gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-NVIDIA-CUDA' \
+        >/etc/yum.repos.d/cuda-amzn2023.repo \
+    && microdnf --releasever=latest install -y --setopt=install_weak_deps=0 \
+        cuda-cudart-13-2-13.2.86-1 \
+        cuda-nvrtc-13-2-13.2.86-1 \
+        cuda-toolkit-13-2-config-common-13.2.86-1 \
+        cuda-toolkit-13-config-common-13.2.86-1 \
+        cuda-toolkit-config-common-13.2.86-1 \
+        libcublas-13-2-13.4.1.3-1 \
+        libcudnn9-cuda-13-9.25.1.1-1 \
+        libcurand-13-2-10.4.2.66-1 \
+        libnvjitlink-13-2-13.2.86-1 \
+    && sed -i 's/^enabled=1$/enabled=0/' /etc/yum.repos.d/cuda-amzn2023.repo \
+    && microdnf clean all \
+    && ldconfig
+
+ENV CUDA_VERSION=13.2.2
+ENV PATH=/usr/local/nvidia/bin:/usr/local/cuda/bin:$PATH
+ENV LD_LIBRARY_PATH=/usr/local/nvidia/lib:/usr/local/nvidia/lib64:/usr/local/cuda/lib64
+ENV NVIDIA_VISIBLE_DEVICES=all
+ENV NVIDIA_DRIVER_CAPABILITIES=compute,utility
+ENV NVIDIA_REQUIRE_CUDA="cuda>=13.2"
+
+FROM al2023-base AS runtime-cpu
+
+# The update layer also puts /usr/local/lib, where ONNX Runtime's libraries go, on the dynamic
+# linker's path, so the ldconfig below indexes them. shadow-utils adds the user and group.
+RUN microdnf --releasever=latest upgrade -y \
+    && microdnf --releasever=latest install -y --setopt=install_weak_deps=0 \
+        ca-certificates \
+        libstdc++ \
+        shadow-utils \
+        zlib \
+    && microdnf clean all \
+    && echo /usr/local/lib >/etc/ld.so.conf.d/usr-local-lib.conf
+RUN groupadd --system --gid 10001 nervix \
+    && useradd --system --uid 10001 --gid nervix --home-dir /var/lib/nervix --shell /usr/sbin/nologin nervix \
+    && mkdir -p /var/lib/nervix \
+    && chown -R nervix:nervix /var/lib/nervix
+VOLUME ["/var/lib/nervix"]
+ENV NERVIX_DB_PATH=/var/lib/nervix/db
+ENV ORT_DYLIB_PATH=/usr/local/lib/libonnxruntime.so
+
+COPY --from=onnxruntime-cpu /onnxruntime/ /usr/local/lib/
+RUN ldconfig
+
+FROM cuda-base AS runtime-cuda
+
+RUN microdnf --releasever=latest upgrade -y \
+    && microdnf --releasever=latest install -y --setopt=install_weak_deps=0 \
+        ca-certificates \
+        libstdc++ \
+        shadow-utils \
+        zlib \
+    && microdnf clean all \
+    && echo /usr/local/lib >/etc/ld.so.conf.d/usr-local-lib.conf
+RUN groupadd --system --gid 10001 nervix \
+    && useradd --system --uid 10001 --gid nervix --home-dir /var/lib/nervix --shell /usr/sbin/nologin nervix \
+    && mkdir -p /var/lib/nervix \
+    && chown -R nervix:nervix /var/lib/nervix
+VOLUME ["/var/lib/nervix"]
+ENV NERVIX_DB_PATH=/var/lib/nervix/db
+ENV ORT_DYLIB_PATH=/usr/local/lib/libonnxruntime.so
+
+COPY --from=onnxruntime-cuda /onnxruntime/ /usr/local/lib/
+RUN ldconfig
+
+# cuda builds Nervix above the reusable CUDA/cuDNN base.
+FROM runtime-cuda AS cuda
+
+COPY --link --from=builder /artifacts/release/nervix-server /usr/local/bin/nervix-server
+COPY --link --from=builder /artifacts/release/nervix-server.bundle /usr/local/bin/nervix-server.bundle
+COPY --link --from=builder /artifacts/release/nervix-cli /usr/local/bin/nervix-cli
+COPY --link --from=builder /artifacts/release/nervix-plexus-format /usr/local/bin/nervix-plexus-format
+
+USER nervix:nervix
+
+CMD ["/usr/local/bin/nervix-server"]
+
+# cuda-fips is the CUDA image of the FIPS build, from a builder run with NERVIX_CRYPTO_MODULE=fips:
+# the same CUDA/cuDNN base with the executables built on AWS-LC's FIPS module, which the builder
+# inspected, and the record of how the module was built. It stays a candidate, and its build
+# recipe labels it so, until release qualification.
+FROM runtime-cuda AS cuda-fips
+
+COPY --link --from=builder /artifacts/fips/nervix-server /usr/local/bin/nervix-server
+COPY --link --from=builder /artifacts/fips/nervix-server.bundle /usr/local/bin/nervix-server.bundle
+COPY --link --from=builder /artifacts/fips/nervix-cli /usr/local/bin/nervix-cli
+COPY --link --from=builder /artifacts/fips/nervix-plexus-format /usr/local/bin/nervix-plexus-format
+COPY --link --from=builder /artifacts/fips/fips-build.toml /usr/share/nervix/fips/build.toml
+
+USER nervix:nervix
+
+CMD ["/usr/local/bin/nervix-server"]
+
+# diagnostic packages the Deloxide diagnostic server, never a release: a test artifact of the
+# selection NERVIX_DIAGNOSTIC_SELECTION names, which its label declares, with the ordinary CLI and
+# formatter and the evidence report tool beside it. The chaos runner reads the label and judges
+# the deadlock evidence every node records.
+FROM runtime-cpu AS diagnostic
+
+ARG NERVIX_DIAGNOSTIC_SELECTION
+
+LABEL io.nervix.diagnostic.selection="${NERVIX_DIAGNOSTIC_SELECTION}"
+
+COPY --link --from=builder /artifacts/diagnostic/nervix-server /usr/local/bin/nervix-server
+COPY --link --from=builder /artifacts/diagnostic/nervix-cli /usr/local/bin/nervix-cli
+COPY --link --from=builder /artifacts/diagnostic/nervix-plexus-format /usr/local/bin/nervix-plexus-format
+COPY --link --from=builder /artifacts/diagnostic/nervix-deadlock-report /usr/local/bin/nervix-deadlock-report
+
+USER nervix:nervix
+
+CMD ["/usr/local/bin/nervix-server"]
+
+# cpu-fips is the CPU image of the FIPS build, from a builder run with NERVIX_CRYPTO_MODULE=fips,
+# as cuda-fips is the CUDA one.
+FROM runtime-cpu AS cpu-fips
+
+COPY --link --from=builder /artifacts/fips/nervix-server /usr/local/bin/nervix-server
+COPY --link --from=builder /artifacts/fips/nervix-server.bundle /usr/local/bin/nervix-server.bundle
+COPY --link --from=builder /artifacts/fips/nervix-cli /usr/local/bin/nervix-cli
+COPY --link --from=builder /artifacts/fips/nervix-plexus-format /usr/local/bin/nervix-plexus-format
+COPY --link --from=builder /artifacts/fips/fips-build.toml /usr/share/nervix/fips/build.toml
+
+USER nervix:nervix
+
+CMD ["/usr/local/bin/nervix-server"]
+
+# cpu builds Nervix on Amazon Linux 2023 and is the default target.
+FROM runtime-cpu AS cpu
+
+COPY --link --from=builder /artifacts/release/nervix-server /usr/local/bin/nervix-server
+COPY --link --from=builder /artifacts/release/nervix-server.bundle /usr/local/bin/nervix-server.bundle
+COPY --link --from=builder /artifacts/release/nervix-cli /usr/local/bin/nervix-cli
+COPY --link --from=builder /artifacts/release/nervix-plexus-format /usr/local/bin/nervix-plexus-format
+
+USER nervix:nervix
+
+CMD ["/usr/local/bin/nervix-server"]

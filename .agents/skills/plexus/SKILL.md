@@ -1,6 +1,6 @@
 ---
 name: plexus
-description: Design, author, explain, review, and troubleshoot Nervix configurations written in Plexus. Use when a user wants to configure domains, schemas, codecs, branches, relays, resources, clients, ingestors, processors, emitters, placement policies, lookups, Roto UDFs, subscriptions, lifecycle commands, or complete Nervix streaming graphs. Produce current, valid Plexus and identify required external provisioning.
+description: Design, author, explain, review, and troubleshoot Nervix configurations written in Plexus. Use for parametrization and branch keys, unparametrized processing, domains, schemas, codecs, relays, resources, clients, ingestors, processors, emitters, placement policies, lookups, Roto UDFs, subscriptions, lifecycle commands, and complete Nervix streaming graphs. Produce current, valid Plexus and identify required external provisioning.
 license: FCL-1.0-ALv2
 ---
 
@@ -10,6 +10,10 @@ Use Plexus, the Nervix graph definition language, to turn a user's streaming req
 [Nervix Plexus documentation index](https://docs.nervix.io/llms.txt), then read the linked Markdown
 needed for the request. Treat that versioned documentation as the authority; never reconstruct
 clause order or connector options from memory.
+
+For keyed processing, open the Relay chapter in the selected documentation version and follow its
+Parametrization link. It defines the vocabulary and the lifecycle. Use the Ingestors, Runtime
+Nodes and Emitters manuals for the clauses that apply at each boundary.
 
 For Plexus connector choices, read [Connector Capabilities](https://docs.nervix.io/connector-capabilities.md)
 alongside the entity's Ingestors or Emitters section. Its generated tables show modes, option
@@ -27,10 +31,15 @@ peer Close diagnostics during signaling, which refusals and closes are shown as 
 how inspection redacts an endpoint. Offer
 subprotocols only through `HEADERS { 'sec-websocket-protocol' = '...' }`, and expect the peer to
 select one of them: any other answer fails the connection.
-For ClickHouse HTTP connection tuning, client certificates, compression and which insert failures
-reject a row rather than retry, read the ClickHouse Emitters section and the generated client key
-reference. `DESCRIBE CLIENT <name>` shows effective defaults and configured values;
-`SHOW CREATE CLIENT <name>` preserves authored configuration. Both redact secrets.
+Write `ON LOST IN FLIGHT RESEND`, `ASSUME DELIVERED` or `FAIL` after the retry policy of every
+ClickHouse table emitter. The action handles the rows of one insert whose upload starts and whose
+answer is then lost. Match each `VALUES` expression to its ClickHouse column type. Use an
+explicit conversion such as `input.code AS U32` when text will be stored as a number.
+[ClickHouse emitters](../../../docs/src/emitters.md#clickhouse) describes the actions, the replies
+that reject rows, and the client connection settings.
+`DESCRIBE CLIENT <name>` shows configured values and defaults by block.
+`SHOW CREATE CLIENT <name>` preserves authored blocks. Both redact secrets. Put shared settings
+in `CONFIG` and use-specific settings in the sibling block the connector declares.
 For changes to individual client settings, follow
 [Altering client settings](../../../docs/src/plexus-overview.md#altering-client-settings).
 
@@ -50,8 +59,8 @@ For MQTT retained publication, typed publish properties and user-property header
 [Emitters → MQTT](../../../docs/src/emitters.md#mqtt) for their exact types, limits and retry contract.
 For an MQTT broker refusal, check the outcome tables in the MQTT sections for the affected ingestor or
 emitter before changing the record, the broker settings or the retry policy.
-For Pulsar topic names, subscription ownership, creation position, TYPE and instances, read
-[Ingestors → Pulsar](../../../docs/src/ingestors.md#pulsar) before choosing the ingestor. Its client
+For Pulsar topic names, subscription ownership, creation position, startup readiness, `TYPE` and
+instances, read [Ingestors → Pulsar](../../../docs/src/ingestors.md#pulsar). Its client
 reference owns the shared authentication and TLS keys, and its metadata table owns message identity,
 keys, redelivery and event-time windows. Choose
 `TIMESTAMP AT metadata.event_time` or `TIMESTAMP AT metadata.publish_time` deliberately: an absent
@@ -63,14 +72,17 @@ before carrying an option from one direction to the other.
 For NATS consumption, choose `NATS SUBJECT INGESTOR` for a Core NATS queue subscription, which
 reads in `MODE NO ACK` with a required `QUEUE GROUP` and `INSTANCES` and never sees what is
 published while it is not subscribed, or `NATS STREAM INGESTOR` for a JetStream stream and durable
-pull consumer an operator provisioned, which acknowledges each delivery. Read
+pull consumer an operator provisioned, which acknowledges each delivery. Give the STREAM
+ingestor's client a positive `max_pull_bytes` in its `INGESTOR` block. Read
 [Ingestors → NATS](../../../docs/src/ingestors.md#nats) for the client's authentication and TLS
-keys, the consumer checks, redelivery and what a stream keeps.
-For NATS publication, choose `NATS SUBJECT EMITTER` with `MODE NO ACK` for Core NATS, or
-`NATS STREAM EMITTER` with a provisioned `STREAM`, a literal `SUBJECT` captured by that stream,
-and `MODE ACK SEQUENTIAL` or `MODE ACK PARALLEL MAX <n>` for a JetStream PubAck. The stream
-emitter may set `MESSAGE ID <expression>`, which JetStream deduplicates across retries within the
-stream's duplicate window. Read [Emitters → NATS](../../../docs/src/emitters.md#nats) for both
+keys, the consumer checks, the pull byte limit, redelivery and what a stream keeps.
+For NATS publication, choose `NATS SUBJECT EMITTER` with `MODE NO ACK` and a required
+`ON LOST IN FLIGHT` action after its retry policy for Core NATS. Choose `RESEND`,
+`ASSUME DELIVERED` or `FAIL`. Choose `NATS STREAM EMITTER` with a provisioned `STREAM`, a literal
+`SUBJECT` captured by that stream, and `MODE ACK SEQUENTIAL` or `MODE ACK PARALLEL MAX <n>` for a
+JetStream PubAck. The stream emitter refuses `ON LOST IN FLIGHT` and may set
+`MESSAGE ID <expression>`, which JetStream deduplicates across retries within the stream's
+duplicate window. Read [Emitters → NATS](../../../docs/src/emitters.md#nats) for both
 entities' complete clause order, failure outcomes and retry boundary.
 
 For RabbitMQ consumption, read [Ingestors → RabbitMQ](../../../docs/src/ingestors.md#rabbitmq)
@@ -89,6 +101,12 @@ and the entity's generated capability reference before interpreting delivery.
 For connector calls waiting on a node, read
 [Node Settings → Execution Capabilities](../../../docs/src/node-settings.md#execution-capabilities)
 before interpreting the blocking capacity in `DESCRIBE CLUSTER`.
+`DESCRIBE CLUSTER` and `SHOW NODES` show each live node's `held memory`: the total its graphs hold
+and a line per kind of holder, read from that node when the command asks it; the lines overlap where
+holders share a batch and need not add up to the total. Read
+[Reading DESCRIBE CLUSTER During A Roll](../../../docs/src/sizing.md#reading-describe-cluster-during-a-roll)
+and [Metrics And Observability](../../../docs/src/metrics-and-observability.md) before judging how
+full a node is from them.
 
 For applications submitting Plexus, use [Client Libraries](../../../docs/src/client-libraries.md)
 to select the host guide; Python programs follow [Python Client Library](../../../docs/src/client-library-python.md),
@@ -126,7 +144,7 @@ For interactive authoring, the [CLI](https://docs.nervix.io/client-tools-cli.htm
 contract. Refer users to those chapters for cursor edits, transaction-aware candidates, codec and
 relay candidates narrowed to what the statement can accept, and completion status messages, and
 completing multi-word creation heads. For connector expression
-completion, including filters, HTTP request expressions, ALTER constructions, metadata fields and
+completion, including filters, ALTER constructions, metadata fields and
 entity-specific header functions, and for the collection aggregates a window route's bound admits,
 follow the CLI's Completion section.
 For live subscription, clock and notice output while editing, and terminal omission notices,
@@ -139,6 +157,8 @@ For VM admission/cache limits, WASM engine resources and connector-host cadences
 Keep external-system timing and pool choices in the connector's declared client configuration.
 For secure CLI connections and console leader redirects, follow those chapters' connection
 sections and [Native session TLS](../../../docs/src/installation-cargo.md#native-session-tls).
+For topology notices while the browser reconnects, see
+[Opening The Console](../../../docs/src/client-tools-web-console.md#opening-the-console).
 For scripted CLI use, read [Modes](../../../docs/src/client-tools-cli.md#modes) and
 [Exit Status](../../../docs/src/client-tools-cli.md#exit-status) for completion JSON, transaction
 inspection JSON, event output and partial drain outcomes. For browser access and transaction
@@ -152,8 +172,8 @@ TLS_KEY_EXCHANGE_GROUPS = ('fips');`. Read that chapter before choosing exact na
 changing both lists, or promising which connector handshakes are governed. The interconnect keeps
 its fixed provider; existing connections retain their negotiation and connector trust/identity
 remain with their declared client keys.
-For backend validation claims, follow that chapter's P-256 signing and backend-status guidance;
-selecting an approved algorithm does not establish a validated deployment.
+For backend validation claims, follow the chapter's backend-status guidance. For licensing
+document signatures, read [ML-DSA-65 Signing And Licensing Keys](../../../docs/src/cryptography.md#ml-dsa-65-signing-and-licensing-keys).
 For cluster continuity and public identity inspection, read
 [Node Settings → Permanent Cluster Identity](../../../docs/src/node-settings.md#permanent-cluster-identity).
 For node tags and detected properties, read [Selecting Nodes](../../../docs/src/placement.md#selecting-nodes)
@@ -170,6 +190,8 @@ For activation, refresh, `ROTATE LICENSE CLUSTER KEY`, `RELEASE LICENSE`, `DESCR
 effective policy, capabilities and credential handling, read
 [Node Settings → Cluster Licensing](../../../docs/src/node-settings.md#cluster-licensing) and
 [Licensing Metrics](../../../docs/src/metrics-and-observability.md#licensing-metrics).
+Use `DESCRIBE LICENSE` on the node you want to inspect and read reported policy, capabilities
+and transitions together.
 For grace periods, also read
 [Licensing Transition Warnings](../../../docs/src/errors-and-diagnostics.md#licensing-transition-warnings).
 A removed capability such as `storage.encryption` stays permitted until its removal grace ends,
@@ -177,9 +199,9 @@ which `DESCRIBE LICENSE` shows on every node; a lost connection to the service n
 For notification freshness, reconnects and polling fallback, use that chapter’s event-stream contract.
 Treat notification hints as requests to obtain a verified decision, never as permissions.
 Keep licensing commands cluster-scoped and obtain credentials and trust provisioning externally;
-Plexus supplies no service-address or trust-anchor override. The same section owns ephemeral
-expiry and the stop gate: an expired ephemeral cluster refuses `START` until a new
-`ACTIVATE LICENSE`, and the domains licensing stopped still need an explicit `START` afterwards.
+Plexus supplies no service-address or trust-anchor override. With the ephemeral stop gate closed,
+use `RESTORE` without `RESUME` to restore stopped domains. After a new `ACTIVATE LICENSE`, use
+an explicit `START` for each domain that should run.
 For source UUID inspection and restore behavior, read
 [Backup And Restore](../../../docs/src/backup-and-restore.md#what-a-restore-recreates).
 For authentication refusals and retry behavior, follow
@@ -200,7 +222,7 @@ For emitter recovery and shutdown inspection, read
 for record outcomes, retry causes and waits, acquisition, pool waits, finish outcomes and the
 current failure gauge in `/metrics` and `DESCRIBE EMITTER`.
 The web console's visual Create forms also cover internal schemas, declared JSON/CBOR/AVRO wire
-schemas, branches, relays, codecs, signaling protocols, clients, VHOSTs, endpoints, hash maps,
+schemas, parametrizers, relays, codecs, signaling protocols, clients, VHOSTs, endpoints, hash maps,
 Roto UDFs, ingestors and emitters for every connector and entity pair, junctions, deduplicators,
 reorderers, window processors, correlators, reingestors, generators, inferencers, WASM processors,
 domain-wide, corridor and node placement rules, and session subscriptions; use the same web-console
@@ -239,16 +261,18 @@ the graph; otherwise use conspicuous placeholders and state the assumptions.
   LATEST creation position, the subscription's TYPE, endpoints, delivery/ACK expectations,
   emitter publishing mode, confirmation window and timeout where applicable, retry pacing,
   ordering, and offsets.
-- Isolation: unparametrized or a branch key, the parametrizer's branch TTL, optional branch
-  limit, and partition count when one relay owner per branch would funnel too much traffic (see
-  [Relay Partitions](https://docs.nervix.io/relay.html#relay-partitions)). For external partition
+- Isolation: decide which routes are unparametrized and which use a parametrizer. For each
+  parametrizer, use the Parametrization chapter to choose the key fields, TTL, branch limit and
+  partition policy. For external partition
   inheritance and producer eligibility, read [Inherited Partitions](../../../docs/src/partitioning.md).
-  Check `DESCRIBE PARAMETRIZER` before another recount. Decide an ingestor's `INSTANCES` too: a count of
-  competing readers, or, on Kafka `OFFSET BY DOMAIN` and Pulsar only, `PER TRANSPORT PARTITION`,
-  which deals the topic's partitions among one reader per branch partition. NATS, RabbitMQ, SQS,
-  MQTT and Redis have no transport partitions, so they take a count; read
-  [Ingestors → Instancing](../../../docs/src/ingestors.md#instancing). When one emitter would funnel
-  a partitioned branch back into one node, decide its `INSTANCES` (a count or `PER PARTITION`); read
+  Check `DESCRIBE PARAMETRIZER` before another recount. During a repartition, it shows each owner's
+  progress as it answers and finishes with the totals. Ctrl-C stops the read. Decide an ingestor's
+  `INSTANCES` too: a count of competing readers, or, on Kafka `OFFSET BY DOMAIN` and Pulsar only,
+  `PER TRANSPORT PARTITION`, which deals the topic's partitions among one reader per parametrizer
+  partition. NATS, RabbitMQ, SQS, MQTT and Redis have no transport partitions, so they take a count;
+  read [Ingestors → Instancing](../../../docs/src/ingestors.md#instancing). When one emitter would
+  funnel a partitioned parametrizer back into one node, decide its `INSTANCES` (a count or
+  `PER PARTITION`); read
   [Emitters → Emitter instances](../../../docs/src/emitters.md#emitter-instances) for the per-key
   ordering it keeps, the entities that run one instance, and placement. Where a Kafka emitter under
   `MODE NO ACK` or `MODE ACK PARALLEL MAX <n>` must keep each key's order, check that its client's
@@ -292,19 +316,19 @@ For Kafka domain offsets, retain the documented native checkpoint quorum budget 
 retry boundary when explaining ingestor recovery.
 For intake parallelism, read [Ingestors → Instancing](../../../docs/src/ingestors.md#instancing).
 Check the entity's instancing capability, Pulsar subscription type, Kafka offset mode and constructing
-routes before setting a count or following branch partitions. Use `DESCRIBE INGESTOR` to verify
-the planned instance placement.
-To cap how fast an ingestor takes from its source, read
-[Ingestors → Rate Limits](../../../docs/src/ingestors.md#rate-limits) first: write `RATE LIMIT`
-clauses between `MODE` and `ON QUIESCE` only for an entity and mode its table says holds the source
-back, remember that each instance keeps its own allowance, and give an `OF` measure an exact,
-required `U64` over payload facts, metadata and headers.
-For payload sizes, client batch row counts or peer-address keys, read
-[Ingestors → Payload Facts](../../../docs/src/ingestors.md#payload-facts) and the entity's declaration
-in `Connector Capabilities`. Every ingestor exposes required `payload.bytes: U64`; only
-`CLIENT PRODUCER` exposes required `payload.rows: U64`. Keep these original transport/batch facts
-when filtering or constructing rows. On HTTP, WebSocket and Syslog listeners, use
-`metadata.remote_ip` for an IP without a port, including IPv6.
+routes before setting a count or following parametrizer partitions. Use `DESCRIBE INGESTOR` to
+verify the planned instance placement.
+To cap how fast an ingestor takes from its source, read [Ingestors → Rate
+Limits](../../../docs/src/ingestors.md#rate-limits) first: write `RATE LIMIT` clauses between `MODE`
+and `ON QUIESCE` only for an entity and mode its table says holds the source back, remember that
+each instance keeps its own allowance, and give an `OF` measure an exact, required `U64` over
+payload facts, metadata and headers.
+For payload sizes, client batch row counts or peer-address keys, read [Ingestors → Payload
+Facts](../../../docs/src/ingestors.md#payload-facts) and the entity's declaration in `Connector
+Capabilities`. Every ingestor exposes required `payload.bytes: U64`; only `CLIENT PRODUCER` exposes
+required `payload.rows: U64`. Keep these original transport/batch facts when filtering or
+constructing rows. On HTTP, WebSocket and Syslog listeners, use `metadata.remote_ip` for an IP
+without a port, including IPv6.
 
 ## Assemble the graph
 
@@ -572,7 +596,12 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   is not polled again. `read_header` retains non-ASCII UTF-8 values; invalid UTF-8 header values
   are omitted and counted in `nervix_ingestor_header_values_dropped_total`. A `gzip`, `deflate` or
   `br` response arrives decompressed, without its `content-encoding` and `content-length`
-  headers, and `MAX BODY SIZE` counts the decompressed body. Read the
+  headers, and `MAX BODY SIZE` counts the decompressed body. With a `JAQ JSON` or `JAQ CBOR` codec
+  that has an `ON INGESTION` program, an answer is decoded value by value as it arrives, its
+  messages move on before it ends, `MAX BODY SIZE` limits each value rather than the answer, and a
+  larger or malformed value is a decode rejection at its position. Such an ingestor's client must
+  set `idle_timeout_ms`, which bounds each silence of the answer while `timeout_ms` ends at its
+  head, and its programs cannot read `payload.bytes`. Read the
   [HTTP REQUEST ingestor contract](../../../docs/src/ingestors.md#http-request) for its
   declaration, header model and failures.
 - For RABBITMQ QUEUE, `metadata.timestamp` reads the AMQP timestamp as whole seconds. A publisher
@@ -616,6 +645,12 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   consequence of changing the module, and it cannot select a branch.
 - Declare exact schema types and nullability. Use explicit conversions; never invent implicit
   casts between wire, internal, branch, processor, lookup, state, and emitter values.
+- Before mapping database or Iceberg `VALUES`, read `Emitters` → `Values a store does not hold`:
+  a value its store does not hold exactly refuses its row (for example a top-level `DATETIME`
+  finer than a MySQL microsecond or a `DATETIME` finer than a MongoDB millisecond), so write the
+  conversion, such as
+  `date_trunc('microsecond', input.at)` for MySQL, and route the store's `validation` errors with
+  the emitter's error arms.
 - Declare a length of time as a `DURATION`, never as a number whose unit only its name says. Read
   `Schemas And Codecs` → `Durations` for what one holds and calculates, the form it takes in each
   codec, client, guest and UDF, and the edges that refuse it: database, Iceberg and OTEL `VALUES`,
@@ -696,14 +731,19 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   `ON EMITTING`, or both in that order. At least one direction is required.
 - An `ON INGESTION` program runs once per value a payload holds, and every object it yields becomes
   one message: `.[]` unfolds an array, and a program that yields nothing acknowledges the payload
-  without a message. A payload is decoded or rejected as a whole, unfolds into at most 65,536
-  messages, and stays the unit of ingestor acknowledgement. `ON EMITTING` must yield exactly one
-  value per record.
-- A payload its codec refuses is consumed, never redelivered: the ingestor's `ON GENERAL ERROR LOG`
-  reports it as a decode rejection, `IGNORE` only counts it, and an acknowledged ingestor commits past
-  it. Read `Ingestors` → `When The Codec Refuses A Payload` before relying on a broker's
-  redelivery or dead-lettering for malformed payloads.
-- Unfolding runs behind the node's data-path semaphore, shared with UDF calls and model runs.
+  without a message. A `JAQ JSON` or `JAQ CBOR` payload is read value by value: its messages move
+  on in ingest groups while the rest of it is read, it unfolds into any number of messages, and a
+  failure ends it there, keeping the messages before it. A payload stays the unit of ingestor
+  acknowledgement. `ON EMITTING` must yield exactly one value per record.
+- A payload its codec refuses is consumed, never redelivered, whatever the ingestor's own error arms
+  do: they keep only what they send, and an acknowledged ingestor commits past it once that is
+  accepted. To keep the bytes, write an ingestor arm before the first `TO`, such as
+  `ON CODEC ERROR SEND TO undecodable SET body = error.payload`, into an optional `SENSITIVE`
+  `BYTES` field; never read `input` in an arm whose class covers `CODEC`. Read `Ingestors` →
+  `Errors Before The Routes` before relying on a broker's redelivery or dead-lettering for malformed
+  payloads.
+- Unfolding runs behind the node's data-path semaphore, shared with UDF calls and model runs, and
+  charges relay memory for what it holds, waiting when there is no room.
   Before relying on a `MODE NO ACK` ingestor to keep its payloads while every permit is held, read
   `Ingestors` → `When Every Data-Path Permit Is Held`: what each transport keeps or drops while a
   payload waits is the transport's own.
@@ -749,7 +789,8 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
 - Never design a loop: no route, `SEND TO` error route, correlation timeout or `USING MATERIALIZED
   STATE` read may lead data back to a relay it already passed, so a node never writes into a relay
   it reads, and a retry or feedback path goes through an outside system. Nervix refuses such a
-  graph; see [Runtime Nodes](../../../docs/src/processors.md#shared-input-and-branch-contracts).
+  graph; see [Runtime
+  Nodes](../../../docs/src/processors.md#shared-input-and-parametrization-contracts).
 - Treat placement rules as path-gated overlays, not connectivity-independent groups. Use
   `REQUIRE COLOCATION` only for a hard same-cluster-node constraint; `PREFER COLOCATION` and
   `SUGGEST SEPARATION` are soft, `NEUTRAL` leaves scheduler heuristics active, and no hard
@@ -759,7 +800,7 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   and [Placement Policies](../../../docs/src/placement.md). Verify the owner and replicas of every
   unit with `SHOW CLUSTER STATUS` or the node's `DESCRIBE`; size branch retention and buffering for
   all declared partitions. The chapters own locality, materialized reads and whole-node relocation.
-- Treat every relay unit as scheduled work with one owner. A direct branch's `PARTITIONS n`
+- Treat every relay unit as scheduled work with one owner. A direct parametrizer's `PARTITIONS n`
   gives its relay one unit per partition. `CAPACITY` bounds each unit's owner buffer, while each
   producer node and remote consumer node contributes one fixed in-flight dispatch slot. Materialized
   state adds state replicas to that relay; it does not add a
@@ -791,9 +832,21 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   `publish` through the emitter's error arms, and `GIVE UP AFTER 0s` never retries. Suggest it only
   when the user would rather handle the rows than wait. Never write it on an ingestor's retry
   policy, where it is a parse error. When an external setup prevents an operation, `DESCRIBE
-  EMITTER` and `DESCRIBE INGESTOR` show the cause as `misconfigured:`. The host retries at the
-  configured maximum from the first failure. Read [Giving
+  EMITTER` and `DESCRIBE INGESTOR` show the cause as `misconfigured:`. The host retries from
+  `BACKOFF`, growing the delay up to the configured `MAX`. Read [Giving
   up](../../../docs/src/emitters.md#giving-up).
+- Check every emitter against its entity's `ON LOST IN FLIGHT` row in Connector Capabilities and
+  the table in [Lost in flight](../../../docs/src/emitters.md#lost-in-flight). Where a transfer of
+  several messages can break after part of it was written, in the statement's mode and over its
+  client's transport, the mode must end with `ON LOST IN FLIGHT RESEND|ASSUME DELIVERED|FAIL`, after
+  the retry policy and its `GIVE UP AFTER`; every other emitter refuses the clause, such as a
+  `SYSLOG COLLECTOR` over `udp` while one over `tcp` or `tls` requires it. Ask the user which
+  outcome hurts less: `RESEND` writes what may already have arrived again (duplicates), `ASSUME
+  DELIVERED` counts it as delivered (it may be missing), and `FAIL` hands each message to the error
+  arms as `unavailable` / `publish` with its outcome unknown. A change that makes the clause
+  required or refused, such as moving a collector between `udp` and `tcp` or a RabbitMQ emitter to
+  `MODE NO ACK`, writes the clause change in the same `ALTER`, such as `SET CLIENT stream, SET ON
+  LOST IN FLIGHT RESEND`.
 - When an application receives constructed graph output, use `CREATE CLIENT CONSUMER EMITTER <name> FROM <relays> TO SCHEMA <output_schema>
   MODE ACK SEQUENTIAL|ACK PARALLEL MAX <n> ACK TIMEOUT <d> RETRY POLICY BACKOFF <d> MAX <d>`.
   Follow route construction with required `BATCH MAX MESSAGES <1..65536> MAX SIZE <bytes>` and an
@@ -810,6 +863,11 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   replacement attempt. Design
   application effects for duplicates and uncertain ACK confirmation. Read `Emitters` → `Client emitters`,
   `Sessions` → `Emitter Consumers`, and the Client Implementation Manual for limits and recovery.
+- Use `MAX REQUESTS <positive count>` after an HTTP or ClickHouse client name to limit simultaneous
+  requests through that named client on each node. Local emitters share the places, and waiting for
+  a place uses none of the request deadline or `GIVE UP AFTER`. Use `ALTER CLIENT <name> SET MAX
+  REQUESTS <count>` to change the limit and `DESCRIBE CLIENT` to inspect the answering node's use.
+  See [Limiting active requests](../../../docs/src/database-client-pools.md#limiting-active-requests).
 - Request/response emitters do not take `ACK TIMEOUT`. ClickHouse, OTEL and Sentry clients require a
   positive `timeout_ms`; SQS or Iceberg object-store clients use it when a request
   needs an explicit bound, which for SQS bounds every request of both directions. A ClickHouse HTTPS address also requires `tls_ca_file` from a mounted
@@ -827,7 +885,7 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   the HTTPS certificate name. An endpoint that does not resolve or answer is a publish failure
   retried on the emitter's declared retry policy, never an initialization error.
 - For a ZeroMQ PULL/PUSH pair, use `MODE NO ACK` on both sides and the typed `ZEROMQ CLIENT`
-  `addr` and `bind` keys. A PULL ingestor reads frame 0 only and skips messages with no frames;
+  `addr`, `bind` and required `max_message_size` keys. A PULL ingestor reads frame 0 only and skips messages with no frames;
   PUSH sends one payload frame without a receiver receipt. TCP hostnames use the ZeroMQ driver's
   system resolver. Read [Ingestors](../../../docs/src/ingestors.md#zeromq) and
   [Emitters](../../../docs/src/emitters.md#zeromq) before setting bind direction and deadlines.
@@ -842,7 +900,8 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   and the full release of a JetStream pull during suspension or close. A Syslog emitter's client
   bounds each frame write by `timeout_ms`. A TLS Syslog listener's client bounds each accepted
   handshake by `connect_timeout_ms`, 30 seconds without it. A TCP or TLS listener's client may close
-  idle connections with `idle_timeout_ms`. Put each key only on a client whose direction performs the
+  idle connections with `idle_timeout_ms`. An `HTTP` client needs `idle_timeout_ms` exactly when an
+  `HTTP REQUEST` ingestor reads its answers value by value. Put each key only on a client whose direction performs the
   wait it bounds. Read `Ingestors` or
   `Emitters` → `Client Deadlines`, and `Connector Capabilities` for each entity's waits and what
   bounds them.
@@ -855,27 +914,38 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   query included, so declare one client for each polled resource; a client an `HTTP REQUEST`
   emitter also uses must name an origin, and
   [`HTTP CLIENT`](../../../docs/src/ingestors.md#http-client) lists the keys both directions share.
-- For an HTTP emitter, write `CREATE HTTP REQUEST EMITTER <name> FROM <relay> TO <client> METHOD <string_expression> PATH
-  <string_expression> MODE ACK RETRY POLICY BACKOFF <duration> MAX <duration>` followed by exactly
-  one of `ENCODE USING <codec>` or `WITHOUT BODY`. Do not add an ACK window, `ACK TIMEOUT`,
-  `NO ACK` or `BATCH`; see [Emitters](../../../docs/src/emitters.md#http-request-configuration)
-  for client origin and timeout requirements, request-field types and sensitivity, bodyless
-  construction, and ALTER rules. Each record is one request: route `WHERE` filters before any
-  request field is evaluated, a failed method, path, header write or body encoding rejects the
-  record through the emitter's error arms before any part of its request is sent, and a retry
-  resends the prepared request unchanged. Declare `Content-Type` and any idempotency key with
-  `write_header`, whose valid UTF-8 value reaches the request as the same bytes, including non-ASCII
-  characters; see [HTTP requests](../../../docs/src/emitters.md#http-requests). Complete valid `2xx`
-  response headers deliver the record without waiting for the response body. `401`, `403`, `407`,
-  `408`, `425`, `429`, and `5xx` retain it for retry; other `3xx`/`4xx` statuses and `101` reject
-  that record through the emitter's error arms. An HTTP client follows a redirect, on both sides,
-  only with `'follow_redirects' = true` and only to its own origin, and uses only its declared
+- A driver's byte bound is a client key that defaults to the driver's own value, which Nervix
+  writes explicitly: `http2_stream_window_bytes` (2 MiB) and `http2_connection_window_bytes`
+  (5 MiB) on `HTTP`, `PROMETHEUS`, `SENTRY` and `OTEL` clients, and on a `KAFKA` client the
+  consumer's `max.partition.fetch.bytes`, `queued.max.messages.kbytes` and `queued.min.messages`
+  and the producer's `queue.buffering.max.kbytes`. Lower them on a node that runs many such
+  entities; each entity's manual lists its buffers and the key that bounds each one.
+- For an HTTP emitter, write `CREATE HTTP REQUEST EMITTER <name> FROM <relay> TO <client> METHOD
+  '<method>' PATH '<path>' [HEADERS { … }] MODE ACK RETRY POLICY BACKOFF <duration> MAX <duration>`
+  followed by exactly one of `ENCODE USING <codec>` or `WITHOUT BODY`. `METHOD` and `PATH` are
+  string literals and `HEADERS` has the polling ingestor's form, so the statement fixes the head of
+  every request and a record supplies only the body: send different paths through separate emitters
+  with their own `WHERE`. Do not add an ACK window, `ACK TIMEOUT`, `NO ACK`, `BATCH` or
+  `write_header`; see [Emitters](../../../docs/src/emitters.md#http-request-configuration) for client
+  origin and timeout requirements, the method, path and header rules `CREATE` and `ALTER` check,
+  bodyless construction, and ALTER rules, which change the head with `SET METHOD`, `SET PATH` and
+  `SET|DROP HEADERS`. Declare `Content-Type` in `HEADERS`, and keep a credential out of the
+  statement: `SHOW CREATE` prints a literal, so write `'authorization' = CLIENT SECRET
+  'secret.<name>'` against a `secret.<name>` key of the client. Each record is one request: route
+  `WHERE` filters before any request is prepared, a body the codec cannot encode rejects the record
+  through the emitter's error arms before any part of its request is sent, and a retry resends the
+  prepared body unchanged with the same head; see
+  [HTTP requests](../../../docs/src/emitters.md#http-requests). Complete valid `2xx` response
+  headers deliver the record without waiting for the response body. `401`, `403`, `407`, `408`,
+  `425`, `429`, and `5xx` retain it for retry; other `3xx`/`4xx` statuses and `101` reject that
+  record through the emitter's error arms. An HTTP client follows a redirect, on both sides, only
+  with `'follow_redirects' = true` and only to its own origin, and uses only its declared
   `'proxy'`, never one from the environment; see [HTTP client
   transport](../../../docs/src/emitters.md#http-client-transport). A retained request holds later
   records behind it, and an `ATTACHED` emitter keeps every unresolved record's upstream
   acknowledgement open. One valid `Retry-After`, in whole seconds or as an HTTP date, can lengthen
   the physical wait up to `MAX`. A lost response can repeat a request the endpoint applied, so give
-  the endpoint a stable key such as `write_header('Idempotency-Key', input.event_id)`; see
+  the endpoint a stable key in the body, such as an `event_id` field the codec writes; see
   [HTTP retries](../../../docs/src/emitters.md#http-retries-and-acknowledgements). While a request
   is pending after a failed attempt, `DESCRIBE EMITTER` shows that failure's status or transport
   cause as its transient error until the request is delivered. Sent counters count each delivered
@@ -902,6 +972,10 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
 - Give every hash map an explicit `FROM RESOURCE <resource> VERSION <u64>|LATEST` clause. `LATEST`
   is resolved when the statement is applied, and the stored hash map and `SHOW CREATE HASH MAP`
   contain the resulting number.
+- Pick a hash map's codec by how its file is written: a `JAQ JSON` or `JAQ CBOR` codec reads the
+  file value by value (pretty-printed JSON, values over several lines, CBOR sequences), every other
+  codec one non-blank line per payload. See
+  [Lookups](../../../docs/src/lookups.md).
 - Declare connection-pool bounds on every `POSTGRES`, `MYSQL`, `MONGODB`, and `REDIS` client, after
   the client name and before an optional `MOUNT`: `POOL SIZE MIN <u32> MAX <positive_u32>`, in that order,
   with the minimum no greater than the maximum. The clause is required even when only ingestors
@@ -918,7 +992,9 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   ingestor's subscription connection. A `POSTGRES` client also takes `pool_acquire_timeout_ms`, 30
   seconds by default, and `pool_test_before_acquire`, `true` by default. Read `Connection lifetimes`
   in that same pools entry before choosing values; `DESCRIBE CLIENT <name>` shows them, marking an
-  omitted one `(default)`.
+  omitted one `(default)`. In a `REDIS` client's `EMITTER` block, `timeout_ms` bounds Redis's answer
+  to each `PING` and `PUBLISH` of the command pool, with a default of 500 ms. See `Emitters` →
+  `Redis Pub/Sub`.
 - Give a `POSTGRES` client an absolute `postgres://` or `postgresql://` `addr` URL that sets
   `sslmode` once, to either `disable` or `verify-full`; no other mode is accepted and there is no
   opportunistic fallback. Mounted `tls_ca_file`, `tls_cert_file`, and `tls_key_file` are the
@@ -926,12 +1002,11 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   `verify-full`. A `POSTGRES TABLE` names `'Orders'` or `'sales.Orders'`, each part sent with its
   case kept; `ON CONFLICT (...) DO UPDATE` needs a target and a mapped column outside it, and
   `MAX SIZE` is at most `1073741822B`. Keep its optional statement `timeout_ms` separate from
-  `pool_acquire_timeout_ms`; read their bounds and retry semantics in
-  [Emitters → Postgres](../../../docs/src/emitters.md#postgres). Write every connection part in
+  `pool_acquire_timeout_ms`. Read their bounds, native array column requirements and SQLSTATE
+  diagnostics in [Emitters → Postgres](../../../docs/src/emitters.md#postgres). Write every connection part in
   `addr`: the driver fills a missing port, user, password or database from the node's `PG*`
   environment and password file, and ignores a query option it does not know. `verify-full` trusts
-  the driver's bundled Mozilla roots as well as `tls_ca_file`. Map an `ARRAY` or `VEC` value to a
-  `json`, `jsonb` or `text` column, never a native array column. Only SQLSTATE classes 21, 22 and
+  the driver's bundled Mozilla roots as well as `tls_ca_file`. Only SQLSTATE classes 21, 22 and
   23 reject a row; a missing table or column, an unmatched conflict target or a missing privilege
   retries on `RETRY POLICY` until it is fixed.
 - Give a `RABBITMQ` client an `amqp://` or `amqps://` `addr` that names a host and no port 0; Nervix
@@ -940,10 +1015,14 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   be supplied together, and the connection presents them to a broker that requires a client
   certificate. Read
   [Ingestors → RabbitMQ](../../../docs/src/ingestors.md#rabbitmq).
+- For `RABBITMQ QUEUE` and `RABBITMQ EXCHANGE` emitters in `MODE NO ACK`, ask what to do when the
+  broker's answer is lost and write the chosen `ON LOST IN FLIGHT` action after the retry policy.
+  When changing an emitter to `NO ACK`, include the choice in that `ALTER` statement. Follow the
+  [RabbitMQ publishing contract](../../../docs/src/emitters.md#unroutable-messages-and-publishing-outcomes).
 - Treat every route as a newly constructed output. Add `INHERIT` only where that node permits it,
   and initialize every required output field on set-only routes.
-- Write the route's error arms for the failures the user wants handled, most specific first. Add the
-  required general/global policy for the chosen node.
+- Write the route's error arms for the failures the user wants handled, most specific first, and the
+  node's own arms, before its first `TO`, for failures before any route.
 - Add `COLLECT FOR <duration> [MAX BATCH SIZE <bytes>]` after a relay input list only when the node
   should assemble input batches before execution. Omission means no additional input collection.
   The policy is per source relay and branch; correlators configure each side
@@ -984,17 +1063,17 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   its codec, `VALUES` mapping or `WITHOUT BODY`. Client consumers use `TO SCHEMA <schema> MODE ACK`.
   Iceberg resolves its storage backend from its client; put required `NAMESPACE`, then `LOCATION`,
   `CATALOG` and `COMMIT EACH` before `MODE`. Put OTEL attributes, resource and scope with `VALUES`
-  after `MODE`.
+  after `MODE`, then the required `BATCH MAX MESSAGES <n> MAX SIZE <bytes>`.
   Use the stored kind in every emitter ALTER head. `SET TO` requires that entity's complete body,
   including its payload selection; changing the connector or entity requires drop and create. Change
   one part in place with `SET <locator>`, `SET|DROP <option>`, `SET MODE`, `SET|DROP <envelope
-  clause>`, the construction operations and `SET GENERAL ERROR`; see `Emitters` → `Altering
+  clause>`, the construction operations and the error arm changes; see `Emitters` → `Altering
   emitters`.
   External table and collection names retain case. Keep client/schema/codec references as identifiers.
 - Put an explicit processor or emitter `ATTACHED | DETACHED` mode after the complete inputs and
   optional `COLLECT FOR`; on a correlator use the position after `RIGHT FROM`. Read `Processors`
-  → `Shared input and branch contracts` and `Emitters` → `Statement heads and external names`
-  for clause order and defaults.
+  → `Shared input and parametrization contracts` and `Emitters` → `Statement heads and external
+  names` for clause order and defaults.
 - Name the connector and entity in every ingestor head, such as `CREATE KAFKA TOPIC INGESTOR`,
   `CREATE HTTP ENDPOINT INGESTOR`, or `CREATE SYSLOG LISTENER INGESTOR`, and write the body after
   `FROM` without a connector keyword. Reference a client of the head's connector, and pair
@@ -1036,16 +1115,18 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
 - Declare all three required WASM limits immediately after `FILE`, in order: `MAX FUEL
   <positive_u64> MAX MEMORY <positive_byte_size> MAX TABLE ELEMENTS <u64>`. Fuel is reset per
   logical guest operation; memory caps each branch guest's Wasmtime linear memory, and table
-  elements cap its table's slots.
+  elements cap its table's slots. Every live guest's memory and table also count against its
+  node's state-read memory, where a guest waits for room; see
+  [Guest Memory On A Node](../../../docs/src/wasm-processor-guests.md#guest-memory-on-a-node).
   If you are checking a guest module for upload, use the required exports listed in
   [WASM Processor Guests](../../../docs/src/wasm-processor-guests.md#contract-summary).
-- Write the optional `ON REJECTED STATE PRESERVE|RESET` between the last `TO` clause and
-  `ON GLOBAL ERROR`. It answers only a guest's own verdict on the snapshot it was handed, and it
-  defaults to `PRESERVE`. Offer `RESET` only when the user accepts losing that branch's computation
-  state, and say that it replaces the lifetime once rather than retrying. Never present it as a
-  recovery for a compile, initialization, fuel, memory, storage, replication, or authority failure;
-  the policy discards state for none of those under either value. Only an owner loss whose forced
-  recovery cannot prepare the new owner recreates guest state without the guest's verdict.
+- Write the optional `ON REJECTED STATE PRESERVE|RESET` after the last `TO` clause. It answers only
+  a guest's own verdict on the snapshot it was handed, and it defaults to `PRESERVE`. Offer `RESET`
+  only when the user accepts losing that branch's computation state, and say that it replaces the
+  lifetime once rather than retrying. Never present it as a recovery for a compile, initialization,
+  fuel, memory, storage, replication, or authority failure; the policy discards state for none of
+  those under either value. Only an owner loss whose forced recovery cannot prepare the new owner
+  recreates guest state without the guest's verdict.
 - To intentionally replace an existing WASM processor's guest state, use
   `RESET WASM PROCESSOR <processor> STATE FOR UNPARAMETRIZED|ALL BRANCHES|BRANCH KEY { <field> = <literal>, ... };`.
   It acts on the session's active domain, so `USE` that domain first.
@@ -1064,7 +1145,11 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   `DESCRIBE WASM PROCESSOR <processor>;` prints only the binding and per-unit summary counts. See
   `Runtime Nodes` and `WASM Processor Guests` for the meaning of each stage.
 - Write error arms as `ON <class> ERROR [WHERE <condition>] <action> ... [RETHROW]` after a route's
-  `FLUSH`, or an emitter's, with the class always written: `ANY`, `REJECTED`, `FAILED` or one error
+  `FLUSH`, or an emitter's, or once before a node's first `TO` for the node's own failures before
+  any route (codec, `RATE LIMIT`, admission, `FILTER WHERE`, keys, `CORRELATE WHERE`, window
+  admission, WASM guest failures); a generator has no list of its own. The two lists are
+  independent: what a route's arms rethrow or miss never reaches the node's arms. Always write the
+  class: `ANY`, `REJECTED`, `FAILED` or one error
   class. The first arm whose class covers the error and whose `WHERE` holds runs, so put a narrower
   arm above a wider one; an arm that can never run is refused. A route needs no arm: what none
   handles is reported and not acknowledged. `DROP` and a completed `SEND TO` acknowledge the row,
@@ -1072,11 +1157,14 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   every required field of the error relay's schema in each `SEND TO ... SET`, because an arm that
   leaves one unset is refused; an optional field left unset is null. Change
   single arms by the number `DESCRIBE` shows, with `ALTER ROUTE TO <relay> ADD <arm> AT <n>`, `DROP
-  ON ERROR <n>` or `REPLACE ON ERROR <n> <arm>`. See [Message
+  ON ERROR <n>` or `REPLACE ON ERROR <n> <arm>` for a route, and the same operations written
+  directly for the node's own list; window processors, correlators, inferencers and WASM processors
+  accept only these in their `ALTER`. See [Message
   errors](../../../docs/src/processors.md#message-errors).
 - On a flush-based route, treat an error arm's `SEND TO` as a separately buffered error output
-  governed by that route's same interval and maximum batch-size boundaries. General/global errors
-  are node-wide and do not inherit route-local `FLUSH`.
+  governed by that route's same interval and maximum batch-size boundaries. What a node's own arms
+  send is delivered at once, under no route's `FLUSH`. A failure that names no row reaches no arm
+  and is always reported.
 - Declare the error relay with the input route's exact parametrizer, or unparametrized for an
   unparametrized input. See `Runtime Nodes` for the branch and error-record contract.
 - Write an emitter's error arms against the emitter's input: every row error, a destination's or
@@ -1095,7 +1183,9 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   client transport, and use only the documented `SYSLOG LISTENER INGESTOR ... MODE NO ACK` ingestor
   and `SYSLOG COLLECTOR EMITTER ... MODE NO ACK` forms. Read its `Client`, `Quiesce` and `Emitter`
   sections before choosing direction-specific keys, promising retention across a suspension, or
-  sizing a frame; a successful collector write confirms local socket acceptance and flush.
+  sizing a frame; a successful collector write confirms local socket acceptance and flush. A
+  `tcp` or `tls` client a listener reads must write `max_connections`, the most connections the
+  listener holds on each node; it has no default, and a collector refuses the key.
 - For a Sentry emitter, reference a `SENTRY CLIENT` containing the project DSN and a positive
   `timeout_ms`, and use a codec that emits one Sentry event JSON object per record. Do not add header
   writes to the Sentry route.
@@ -1129,6 +1219,8 @@ unsatisfied.
 
 Before returning the configuration, trace every reference to its declaration and check schema,
 branch, construction, flush, error, sensitivity, transaction, and external-provisioning contracts.
+Check that every streaming or batching emitter whose entity can break a transfer partway, in its
+mode and over its client's transport, states `ON LOST IN FLIGHT`, and that no other emitter does.
 If the public docs do not establish a requested capability, say it is not documented as supported
 instead of inventing syntax.
 
@@ -1136,11 +1228,13 @@ For password creation policy, read [Node Settings → Password Creation Policy](
 and [Cryptography → Password Credentials](../../../docs/src/cryptography.md#password-credentials).
 Use the committed cluster setting for creation cost; preserve the documented startup, replay and restore rules.
 
-For node CPU admission, memory ceilings, native runtime threads and derived watermarks, read [Node Settings → Execution Capabilities](../../../docs/src/node-settings.md#execution-capabilities)
+For node CPU semaphore permits, memory ceilings, native runtime threads and derived
+watermarks, read [Node Settings → Execution Capabilities](../../../docs/src/node-settings.md#execution-capabilities)
 before suggesting local overrides or interpreting DESCRIBE CLUSTER capacity lines.
 
 For domain drain, entity gates, remote acknowledgement timing, local relay and replica cadences,
-payload unfolding or local ingest and snapshot capacity, read
+when a stop still under way is reported, payload unfolding or local ingest and snapshot capacity,
+read
 [Node Settings → Data-Plane Runtime Policy And Capacity](../../../docs/src/node-settings.md#data-plane-runtime-policy-and-capacity).
 Use its class and live-change rules before suggesting server options or an `ALTER CLUSTER SET`
 statement. Related remote acknowledgement timings must form one valid committed group.

@@ -12,6 +12,8 @@
 )]
 
 mod codec_encoding;
+mod codec_reading;
+mod ingestor_alteration;
 mod parametrization;
 
 use std::{
@@ -87,6 +89,10 @@ pub enum Statement {
     AlterIngestor(AlterIngestor),
     AlterReingestor(AlterReingestor),
     AlterGenerator(AlterGenerator),
+    AlterWindowProcessor(crate::AlterWindowProcessor),
+    AlterCorrelator(crate::AlterCorrelator),
+    AlterInferencer(crate::AlterInferencer),
+    AlterWasmProcessor(crate::AlterWasmProcessor),
     AlterPlacement(AlterPlacement),
     Drop(DropModel),
     DropNode(DropNode),
@@ -175,6 +181,10 @@ impl Statement {
             | Self::AlterIngestor(_)
             | Self::AlterReingestor(_)
             | Self::AlterGenerator(_)
+            | Self::AlterWindowProcessor(_)
+            | Self::AlterCorrelator(_)
+            | Self::AlterInferencer(_)
+            | Self::AlterWasmProcessor(_)
             | Self::AlterPlacement(_)
             | Self::AlterParametrizer(_)
             | Self::RebindResource(_)
@@ -1123,7 +1133,7 @@ pub struct DescribeLookup {
     pub name: LookupName,
 }
 
-/// `DESCRIBE PARAMETRIZER <branch>`: a branch's declaration, its partition epoch and, while keys placed
+/// `DESCRIBE PARAMETRIZER <name>`: a parametrizer's declaration, its partition epoch and, while keys placed
 /// under its previous partition count may lie outside their partition, how many still do.
 #[derive(
     Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
@@ -1367,7 +1377,7 @@ macro_rules! declare_models {
                 }
             }
 
-            pub(crate) fn client_config_mut(&mut self) -> Option<&mut Vec<ClientConfigEntry>> {
+            pub(crate) fn client_config_mut(&mut self) -> Option<&mut crate::ClientConfig> {
                 match self {
                     $(Self::$Variant(model) => declare_models!(@client_config $Kind model),)+
                 }
@@ -1513,7 +1523,7 @@ impl Model {
 
     /// Whether this model keeps durable state per branch key: a deduplicator, window or WASM
     /// processor, an inferencer that declares state, or a materialized relay. A change of its
-    /// branch's partition count moves that state between the model's units.
+    /// parametrizer's partition count moves that state between the model's units.
     pub fn keeps_state_per_key(&self) -> bool {
         match self {
             Self::Deduplicator(_) | Self::WindowProcessor(_) | Self::WasmProcessor(_) => true,
@@ -1567,6 +1577,25 @@ impl<Version> Model<Version> {
     /// How this model is addressed: the kind it is and the name it carries, together.
     pub fn node_ref(&self) -> NodeRef {
         NodeRef::new(self.kind(), self.name())
+    }
+
+    /// The arms the node writes for itself, which handle the errors that happen before a row
+    /// reaches a route, or none for a kind that writes no such list. An emitter's one list is its
+    /// own; a generator, whose failures all happen inside its routes, writes none.
+    pub fn node_error_arms(&self) -> Option<&crate::ErrorArms> {
+        match self {
+            Self::Ingestor(model) => Some(&model.error_arms),
+            Self::Reingestor(model) => Some(&model.error_arms),
+            Self::Junction(model) => Some(&model.error_arms),
+            Self::Deduplicator(model) => Some(&model.error_arms),
+            Self::Reorderer(model) => Some(&model.error_arms),
+            Self::WindowProcessor(model) => Some(&model.error_arms),
+            Self::Correlator(model) => Some(&model.error_arms),
+            Self::Inferencer(model) => Some(&model.error_arms),
+            Self::WasmProcessor(model) => Some(&model.error_arms),
+            Self::Emitter(model) => Some(&model.error_arms),
+            _ => None,
+        }
     }
 }
 
@@ -1990,22 +2019,15 @@ impl CreateGenerator {
 #[derive(
     Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
 )]
-pub enum GeneralErrorPolicy {
-    Ignore,
-    Log,
-}
-
-#[derive(
-    Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
-)]
 pub struct CreateParametrizer {
     pub labels: crate::EntityLabels,
     pub name: ParametrizerName,
     pub schema: SchemaName,
     pub ttl: String,
     pub partitions: ParametrizerPartitions,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub eviction: Option<ParametrizerEviction>,
+    /// The maximum live branches in each partition. A full partition evicts its least recently
+    /// used branch.
+    pub max_branches: NonZeroU64,
 }
 
 impl CreateParametrizer {
@@ -2058,7 +2080,7 @@ impl PartitionSeed {
     }
 }
 
-/// `ALTER PARAMETRIZER <name> <operation>, …`: changes the declaration of an existing branch.
+/// `ALTER PARAMETRIZER <name> <operation>, …`: changes the declaration of an existing parametrizer.
 #[derive(
     Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
 )]
@@ -2071,22 +2093,22 @@ pub struct AlterParametrizer {
     Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
 )]
 pub enum AlterParametrizerOperation {
-    /// `SET PARTITIONS n`: begins the branch's next partition epoch, on a running domain as on a
-    /// stopped one. Keys the previous count placed elsewhere move to their new partition when
+    /// `SET PARTITIONS n`: begins the parametrizer's next partition epoch, on a running domain as
+    /// on a stopped one. Keys the previous count placed elsewhere move to their new partition when
     /// their next record reaches it.
     SetPartitions { partitions: ParametrizerPartitions },
 }
 
 impl AlterParametrizer {
-    /// Whether this alteration changes the branch's partition count, which begins a new partition
-    /// epoch.
+    /// Whether this alteration changes the parametrizer's partition count, which begins a new
+    /// partition epoch.
     pub fn sets_partitions(&self) -> bool {
         self.operations
             .iter()
             .any(|operation| matches!(operation, AlterParametrizerOperation::SetPartitions { .. }))
     }
 
-    /// The partition count this alteration leaves the branch with, when it sets one: the last
+    /// The partition count this alteration leaves the parametrizer with, when it sets one: the last
     /// count it sets, since its operations apply in written order.
     pub fn requested_partitions(&self) -> Option<ParametrizerPartitions> {
         let mut requested = None;
@@ -2105,21 +2127,6 @@ pub enum AlterParametrizerError {
         stored: ParametrizerName,
         requested: ParametrizerName,
     },
-}
-
-#[derive(
-    Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
-)]
-pub enum ParametrizerEviction {
-    Lru { max_branches: NonZeroU64 },
-}
-
-impl ParametrizerEviction {
-    pub const fn max_branches(&self) -> NonZeroU64 {
-        match self {
-            Self::Lru { max_branches } => *max_branches,
-        }
-    }
 }
 
 #[derive(
@@ -2163,10 +2170,10 @@ impl std::fmt::Display for NodeParametrization {
     }
 }
 
-/// The branch contract after the registry has resolved every referenced model.
+/// The parametrization after the registry has resolved every referenced model.
 ///
 /// A parametrized declaration retains both identities and the complete key schema so execution does
-/// not have to reconstruct branch semantics from parallel fields or model lookups.
+/// not have to reconstruct the parametrization from parallel fields or model lookups.
 #[derive(
     Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
 )]
@@ -2193,185 +2200,11 @@ pub struct CreateIngestor {
     /// What the ingestor reads, and how what it reads becomes records of its input schema.
     pub input: crate::IngestorInput,
     pub timestamp_source: Option<IngestTimestampSource>,
-    pub general_error_policy: GeneralErrorPolicy,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub filter_where: Option<crate::Expression>,
-}
-
-impl CreateIngestor {
-    /// Applies an alteration whose head names the pair this ingestor reads, operation by
-    /// operation, and keeps the result only when every operation applies.
-    pub fn apply_alter(
-        &mut self,
-        alter: &AlterIngestor,
-    ) -> error_stack::Result<(), AlterIngestorError> {
-        if self.name != alter.ingestor {
-            return Err(Report::new(AlterIngestorError::IngestorNameMismatch {
-                stored: self.name.clone(),
-                requested: alter.ingestor.clone(),
-            }));
-        }
-        let stored = self.input.entity_kind();
-        let requested = alter.alteration.kind();
-        if stored != requested {
-            return Err(Report::new(AlterIngestorError::KindMismatch {
-                stored,
-                requested,
-            }));
-        }
-
-        let mut candidate = self.clone();
-        alter.alteration.apply_to(&mut candidate)?;
-        *self = candidate;
-        Ok(())
-    }
-
-    /// Applies the operations of an alteration of a transport's pair in order.
-    pub(crate) fn apply_transport_operations<Source>(
-        &mut self,
-        operations: &[AlterTransportIngestorOperation<Source>],
-    ) -> error_stack::Result<(), AlterIngestorError>
-    where
-        Source: crate::connector::AlteredIngestorEntity,
-    {
-        for operation in operations {
-            match operation {
-                AlterTransportIngestorOperation::Ingestor(operation) => {
-                    self.apply_operation(operation)?;
-                }
-                AlterTransportIngestorOperation::SetDecodeUsing { codec } => {
-                    let held = self
-                        .input
-                        .codec_mut()
-                        .verified(crate::connector::ALTERED_PAIR_CHECKED);
-                    *held = codec.clone();
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// Applies the operations of an alteration in order.
-    pub(crate) fn apply_operations<Source>(
-        &mut self,
-        operations: &[AlterIngestorOperation<Source>],
-    ) -> error_stack::Result<(), AlterIngestorError>
-    where
-        Source: crate::connector::AlteredIngestorEntity,
-    {
-        for operation in operations {
-            self.apply_operation(operation)?;
-        }
-        Ok(())
-    }
-
-    fn apply_operation<Source>(
-        &mut self,
-        operation: &AlterIngestorOperation<Source>,
-    ) -> error_stack::Result<(), AlterIngestorError>
-    where
-        Source: crate::connector::AlteredIngestorEntity,
-    {
-        match operation {
-            AlterIngestorOperation::SetSource { source } => {
-                source.set_into(&mut self.input);
-            }
-            AlterIngestorOperation::Change { change } => {
-                crate::IngestorEntityChange::apply_to(
-                    change,
-                    Source::entity_of_mut(&mut self.input),
-                )?;
-            }
-            AlterIngestorOperation::SetClient { client } => {
-                let Some(held) = Source::client_of_mut(&mut self.input) else {
-                    return Err(Report::new(AlterIngestorError::ClientUnsupported {
-                        kind: Source::KIND,
-                    }));
-                };
-                *held = client.clone();
-            }
-            AlterIngestorOperation::SetQuiesce { quiesce } => {
-                Source::set_quiesce_of(&mut self.input, quiesce.clone())?;
-            }
-            AlterIngestorOperation::SetRateLimit { limits } => {
-                *crate::RateLimits::altered::<Source>(&mut self.input)? = limits.clone();
-            }
-            AlterIngestorOperation::DropRateLimit => {
-                *crate::RateLimits::altered::<Source>(&mut self.input)? = crate::RateLimits::NONE;
-            }
-            AlterIngestorOperation::SetTimestamp { source } => {
-                self.timestamp_source = Some(source.clone());
-            }
-            AlterIngestorOperation::DropTimestamp => {
-                self.timestamp_source = None;
-            }
-            AlterIngestorOperation::SetFilterWhere { where_clause } => {
-                self.filter_where = Some(where_clause.clone());
-            }
-            AlterIngestorOperation::DropFilterWhere => {
-                self.filter_where = None;
-            }
-            AlterIngestorOperation::AddRoute { route } => {
-                self.output_routes.routes.push(route.clone());
-            }
-            AlterIngestorOperation::DropRoute { relay } => {
-                let index = self.unique_route_index(relay)?;
-                if self.output_routes.routes.len() == 1 {
-                    return Err(Report::new(AlterIngestorError::CannotDropLastRoute));
-                }
-                self.output_routes.routes.remove(index);
-            }
-            AlterIngestorOperation::ReplaceRoute { route } => {
-                let index = self.unique_route_index(&route.relay)?;
-                self.output_routes.routes[index] = route.clone();
-            }
-            AlterIngestorOperation::AlterRoute { relay, alteration } => {
-                let index = self.unique_route_index(relay)?;
-                self.output_routes.routes[index]
-                    .construction
-                    .apply_alteration(alteration)
-                    .change_context(AlterIngestorError::RouteConstruction {
-                        relay: relay.clone(),
-                    })?;
-            }
-            AlterIngestorOperation::AlterRouteErrorArms { relay, alteration } => {
-                let index = self.unique_route_index(relay)?;
-                self.output_routes.routes[index]
-                    .error_arms
-                    .apply_alteration(alteration)
-                    .change_context(AlterIngestorError::RouteErrorArms {
-                        relay: relay.clone(),
-                    })?;
-            }
-            AlterIngestorOperation::SetGeneralError { policy } => {
-                self.general_error_policy = policy.clone();
-            }
-        }
-        Ok(())
-    }
-
-    fn unique_route_index(
-        &self,
-        relay: &RelayName,
-    ) -> error_stack::Result<usize, AlterIngestorError> {
-        let mut indexes = self
-            .output_routes
-            .routes
-            .iter()
-            .enumerate()
-            .filter_map(|(index, route)| (route.relay == *relay).then_some(index));
-        let Some(index) = indexes.next() else {
-            return Err(Report::new(AlterIngestorError::RouteTargetNotFound {
-                relay: relay.clone(),
-            }));
-        };
-        if indexes.next().is_some() {
-            return Err(Report::new(AlterIngestorError::RouteTargetAmbiguous {
-                relay: relay.clone(),
-            }));
-        }
-        Ok(index)
-    }
+    /// What the ingestor does with the errors that happen before a payload reaches a route, tried
+    /// in the order it writes them.
+    pub error_arms: crate::ErrorArms,
 }
 
 /// `ALTER <CONNECTOR> <ENTITY> INGESTOR <name> <operation>, …`: operations on the ingestor the
@@ -2448,8 +2281,10 @@ pub enum AlterIngestorOperation<Source: crate::IngestorEntityModel> {
         relay: RelayName,
         alteration: crate::ErrorArmsAlteration,
     },
-    SetGeneralError {
-        policy: GeneralErrorPolicy,
+    /// `ADD ON …`, `DROP ON ERROR …`, `REPLACE ON ERROR …`, `SET ON …` or `DROP ON ERROR`: one
+    /// change to the ingestor's own error arms where they stand.
+    AlterErrorArms {
+        alteration: crate::ErrorArmsAlteration,
     },
 }
 
@@ -2523,6 +2358,8 @@ pub enum AlterIngestorError {
     RouteConstruction { relay: RelayName },
     #[error("ALTER ROUTE TO `{relay}` cannot change that route's error arms")]
     RouteErrorArms { relay: RelayName },
+    #[error("the ingestor's own error arms cannot take this alteration")]
+    ErrorArms,
 }
 
 #[derive(
@@ -2806,6 +2643,9 @@ pub struct EmitterRetryPolicy {
     pub pacing: RetryPolicy,
     /// The `GIVE UP AFTER` duration, absent when the emitter retries without a limit.
     pub give_up_after: Option<String>,
+    /// The `ON LOST IN FLIGHT` action for a transfer that broke after part of it was written, present
+    /// exactly where the emitter's entity takes it in this mode and over its client's transport.
+    pub lost_in_flight: Option<crate::LostInFlightAction>,
 }
 
 /// How many acknowledgements an acknowledging mode keeps outstanding at once: one for

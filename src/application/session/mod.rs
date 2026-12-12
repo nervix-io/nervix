@@ -77,7 +77,7 @@ use nervix_client_wire::{
     SubscriptionRefusal, SubscriptionType, SuggestRequest, UnsubscribeDisposition,
     UnsubscribeOutcome, UnsubscribeRequest, VerifiedFrame, WireDecodeError, WireEncodeError,
 };
-use nervix_execution::{CpuClass, ExecutionError, MemoryClass};
+use nervix_execution::{CpuForm, CpuSemaphore, ExecutionError, MemoryClass};
 use nervix_models::{
     CommandExecutionReference, CreateSubscription, DeleteSubscription, DomainName,
     TransactionInspectionRequest, UserName,
@@ -107,7 +107,7 @@ use self::{
 };
 use super::{
     client_traffic::{ClientTraffic, ReplyEnding},
-    command_result::CommandResult,
+    command_result::{CommandRecord, CommandResult},
     model_mutation::command_error,
     session_service::{SessionServiceImpl, rejected_source_response},
     statement_grammar::with_statement_grammar,
@@ -297,7 +297,7 @@ enum QueuedReply {
 enum ReplyEncodingFailure {
     /// The reply does not fit the session limits.
     Encoding(Report<WireEncodeError>),
-    /// The bulk workers did not run the job: the node is stopping, or the job failed.
+    /// The executor did not run the job: the node is stopping, or the job failed.
     Workers(Report<ExecutionError>),
 }
 
@@ -353,34 +353,35 @@ impl SessionShared {
         self.delivery.outbound.send(frame).await
     }
 
-    async fn send_wasm_state_record(
+    async fn send_command_record(
         &self,
         request_id: RequestId,
-        record: nervix_client_wire::WasmStateRecord,
-        deadline: nervix_primitives::time::Instant,
+        record: CommandRecord,
+        deadline: Option<nervix_primitives::time::Instant>,
     ) -> Result<(), nervix_models::StateInspectionRejection> {
         use nervix_models::StateInspectionRejection;
 
-        let reply = Reply {
-            request_id,
-            body: ReplyBody::WasmStateRecord(Box::new(record)),
+        let body = match record {
+            CommandRecord::WasmState(record) => ReplyBody::WasmStateRecord(Box::new(record)),
+            CommandRecord::Describe(record) => ReplyBody::DescribeRecord(Box::new(record)),
         };
+        let reply = Reply { request_id, body };
         let delivery = match self.encode_reply(reply, None).await {
             Ok(delivery) => delivery,
             Err(ReplyEncodingFailure::Encoding(error)) => {
-                debug!(%request_id, error = %format_args!("{error:#}"), "could not encode a WASM state record");
+                debug!(%request_id, error = %format_args!("{error:#}"), "could not encode a command record");
                 return Err(StateInspectionRejection::ReplyTooLarge);
             }
             Err(ReplyEncodingFailure::Workers(error)) => {
-                debug!(%request_id, error = %format_args!("{error:#}"), "could not prepare a WASM state record");
+                debug!(%request_id, error = %format_args!("{error:#}"), "could not prepare a command record");
                 return Err(StateInspectionRejection::NotReady);
             }
         };
         match delivery {
-            ReplyDelivery::Frame(frame) => self.send_wasm_state_frame(frame, deadline).await,
+            ReplyDelivery::Frame(frame) => self.send_record_frame(frame, deadline).await,
             ReplyDelivery::Transfer(parts) => {
                 for part in parts {
-                    self.send_wasm_state_frame(part, deadline).await?;
+                    self.send_record_frame(part, deadline).await?;
                     self.traffic().transfer_part(self.transport);
                 }
                 Ok(())
@@ -388,14 +389,22 @@ impl SessionShared {
         }
     }
 
-    async fn send_wasm_state_frame(
+    /// Queues one frame of a command record. A record written under a deadline is refused once the
+    /// deadline passes; one without a deadline waits for room for as long as the session lives.
+    async fn send_record_frame(
         &self,
         frame: EncodedFrame<ServerFrame>,
-        deadline: nervix_primitives::time::Instant,
+        deadline: Option<nervix_primitives::time::Instant>,
     ) -> Result<(), nervix_models::StateInspectionRejection> {
         use nervix_models::StateInspectionRejection;
         use nervix_primitives::time::{Instant, sleep_until};
 
+        let Some(deadline) = deadline else {
+            return self
+                .send_frame(frame)
+                .await
+                .map_err(|_| StateInspectionRejection::OwnerUnavailable);
+        };
         if Instant::now() >= deadline {
             return Err(StateInspectionRejection::Deadline);
         }
@@ -488,8 +497,9 @@ impl SessionShared {
         queued
     }
 
-    /// Encodes a reply. A reply carrying an impact report can be large, so it is encoded on the
-    /// bulk workers under the bulk memory class; every other reply is small and encoded in place.
+    /// Encodes a reply. A reply carrying an impact report can be large, so it is encoded behind the
+    /// control semaphore under the bulk memory class; every other reply is small and encoded in
+    /// place.
     async fn encode_reply(
         &self,
         reply: Reply,
@@ -502,6 +512,10 @@ impl SessionShared {
                     nervix_client_wire::WasmStateRecord::Branch { .. }
                 )
             }
+            ReplyBody::DescribeRecord(record) => matches!(
+                record.as_ref(),
+                nervix_client_wire::DescribeRecord::ParametrizerOwner { .. }
+            ),
             ReplyBody::Inspection(InspectionOutcome::Inspected(_)) => true,
             ReplyBody::Command(outcome) => {
                 outcome.inspection.is_some()
@@ -523,8 +537,8 @@ impl SessionShared {
         let reservation = executor.charge_nothing(MemoryClass::Bulk);
         let limits = *self.limits();
         let encoded = executor
-            .run_cpu(
-                CpuClass::Bulk,
+            .run(
+                CpuForm::Behind(CpuSemaphore::Control),
                 reservation,
                 move |_charge, _cancellation| {
                     encode_presented_state_reply(reply, &limits, state_format)
@@ -1415,7 +1429,7 @@ async fn serve_command(
     #[cfg(feature = "testing")]
     let reply_script_request = command.clone();
     let mut output = |record, deadline| -> futures_util::future::BoxFuture<'_, _> {
-        Box::pin(shared.send_wasm_state_record(request_id, record, deadline))
+        Box::pin(shared.send_command_record(request_id, record, deadline))
     };
     let processing = shared
         .service

@@ -92,7 +92,9 @@ impl Runtime {
             };
             let had_old_task = old_task.is_some();
             if let Some(old_task) = old_task
-                && let Err(failure) = old_task.stop(self.domain_drain_timeout()).await
+                && let Err(failure) = old_task
+                    .stop(self.domain_drain_timeout(), self.graceful_task_stop())
+                    .await
             {
                 let drain = failure.drain_description();
                 let (error, old_task) = failure.into_parts();

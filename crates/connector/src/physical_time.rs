@@ -73,6 +73,19 @@ impl PhysicalDeadlineCapability {
         Ok(PhysicalDeadline(deadline))
     }
 
+    /// Extends an existing deadline by time its policy excluded, even if it elapsed meanwhile.
+    pub fn postpone(
+        self,
+        deadline: PhysicalDeadline,
+        excluded: Duration,
+    ) -> PhysicalDeadlineResult<PhysicalDeadline> {
+        let postponed = deadline
+            .0
+            .checked_add(excluded)
+            .ok_or_else(|| Report::new(PhysicalDeadlineError::OutOfRange))?;
+        Ok(PhysicalDeadline(postponed))
+    }
+
     pub async fn wait_until(self, deadline: PhysicalDeadline) {
         sleep_until(deadline.0).await;
     }

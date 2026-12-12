@@ -73,8 +73,11 @@ mod explicit_commit;
 mod forced_recovery;
 mod handoff_gate_link;
 mod health_links;
+mod health_rounds;
 mod ingestor_fault;
 pub(crate) use ingestor_fault::IngestorResumeFault;
+mod ingestor_quiesce_hold;
+pub(crate) use ingestor_quiesce_hold::IngestorHoldTurn;
 mod interest_visibility;
 mod licensing;
 mod listener_accept;
@@ -93,6 +96,7 @@ mod ownership_handoff_commit;
 mod ownership_handoff_reads;
 mod ownership_handoff_release;
 mod pause;
+mod payload_decoding_hold;
 mod processor_branch_restore;
 mod processor_flush;
 mod relay_memory;
@@ -121,6 +125,9 @@ mod session_backpressure;
 mod shutdown_handoff;
 mod standalone_transaction;
 mod start_placement;
+mod state_count_answer;
+mod stop_delays;
+mod storage_keys;
 mod subscription_opening;
 mod subscription_response;
 #[cfg(test)]
@@ -156,6 +163,7 @@ pub use model_publication::ModelPublicationRefusalKind;
 pub use ownership_handoff_commit::ObservedOwnershipHandoffReconciliations;
 pub use ownership_handoff_release::OwnershipHandoffReleaseEvent;
 use pause::TestPause;
+use payload_decoding_hold::PayloadDecodingHold;
 use relay_memory::RelayMemoryFill;
 use relocation_commit::RelocationCommitRefusal;
 use resource_publication::ResourcePublicationRefusal;
@@ -304,6 +312,8 @@ struct FaultInjectionState {
     /// Entity-swap failures armed for one node and domain, met while a swap replaces the named
     /// processor, until the scenario clears them.
     entity_swap_replacement_failures: DashMap<EntitySwapFaultKey, NodeRef, RandomState>,
+    /// A relay capacity change that exercises the window replacement path without repartitioning.
+    window_swaps_on_relay_capacity: DashMap<EntitySwapFaultKey, (RelayName, NodeRef), RandomState>,
     /// One-swap pauses armed for one node and domain, held while a swap replaces the named entity.
     entity_swap_replacement_pauses: EntitySwapPauses,
     /// One-swap pauses armed for one node and domain, held once a swap rebound the named entity.
@@ -360,6 +370,9 @@ struct FaultInjectionState {
     /// One-shot failures, consumed by the next HTTPS listener configuration a node installs.
     failed_https_listener_installations: DashMap<ClusterNodeName, (), RandomState>,
     consensus_probes: DashMap<ClusterNodeName, ConsensusProbeState, RandomState>,
+    /// Each started node's published storage key provider, which a scenario reads to compare what
+    /// nodes derive.
+    storage_keys: DashMap<ClusterNodeName, nervix_storage_keys::StorageKeys, RandomState>,
     /// Consensus storage failures armed as each named node builds its storage, before it answers
     /// any Raft traffic.
     startup_consensus_faults: DashMap<ClusterNodeName, StartupConsensusFault, RandomState>,
@@ -398,6 +411,8 @@ struct FaultInjectionState {
     remote_relay_dispatch_pauses: DashMap<String, Arc<TestPause>, RandomState>,
     relay_before_grant_pauses:
         DashMap<String, Arc<relay_slicing::RelayCapabilityProbe>, RandomState>,
+    /// One exact sender and domain whose next relay body stream is reset after its grant.
+    interrupted_relay_bodies: DashMap<(ClusterNodeName, String), (), RandomState>,
     /// One-shot losses of the terminal record acknowledgement a node returns to the node that
     /// registered it. Each keeps whether it fired, so a scenario waits for the loss instead of
     /// assuming it.
@@ -410,6 +425,12 @@ struct FaultInjectionState {
     /// for a node to stop counting a stopped peer live instead of assuming when its application
     /// health gives that peer up.
     published_live_targets: watch::Sender<live_targets::PublishedLiveTargets>,
+    /// The peers each node's health rounds do not hear of from gossip, as at the start of a run
+    /// whose gossip has not introduced them yet.
+    withheld_gossip_peers: DashMap<health_rounds::WithheldGossipPeer, (), RandomState>,
+    /// The next health round each node holds before it begins, until a scenario releases it.
+    /// Runtime and harness waiters clone a hold so it remains alive after its map guard drops.
+    health_round_holds: DashMap<ClusterNodeName, Arc<TestPause>, RandomState>,
     /// Nodes whose relay memory a scenario fills, at once or just before their relay work reaches
     /// an armed point, and the memory each fill holds.
     relay_memory_fills: DashMap<ClusterNodeName, RelayMemoryFill, RandomState>,
@@ -430,11 +451,20 @@ struct FaultInjectionState {
     owner_relay_fanout_delays: DashMap<String, Duration, RandomState>,
     /// Every ownership handoff checkpoint read in a domain first waits this long.
     ownership_handoff_checkpoint_read_delays: DashMap<String, Duration, RandomState>,
+    /// The tasks of these entities wait this long at the end of every stop, before the work their
+    /// stop asks of them.
+    stop_delays: DashMap<stop_delays::StopDelayPoint, Duration, RandomState>,
     /// A local schedule swap pauses after removing one attached emitter from its relay.
     emitter_swap_after_detach_pauses:
         DashMap<(DomainName, EmitterName), Arc<TestPause>, RandomState>,
     /// A source pauses once inside dispatch so a test can engage quiesce while its loop awaits.
     ingestor_dispatch_pauses: DashMap<DomainNodeRef, Arc<TestPause>, RandomState>,
+    /// Ingestors a scenario holds in an entity hold, and whether their hosts engaged it.
+    ingestor_holds: DashMap<DomainNodeRef, ingestor_quiesce_hold::IngestorHoldState, RandomState>,
+    /// The next payload decoding through a codec holds once before the value of the given
+    /// position, so a test observes what the values before it delivered while the rest of the
+    /// payload is unread.
+    payload_decoding_holds: DashMap<ModelName, Arc<PayloadDecodingHold>, RandomState>,
     /// Runtime and harness waiters clone a pause so it remains alive after its map guard drops.
     ownership_handoff_preparation_pauses: DashMap<String, Arc<TestPause>, RandomState>,
     /// A destination pauses after making a handoff preparation durable but before returning its
@@ -646,6 +676,7 @@ impl Default for FaultInjection {
                 stale_owner_buffer_drain_reports: DashMap::default(),
                 forced_domain_drain_timeouts: DashMap::default(),
                 entity_swap_replacement_failures: DashMap::default(),
+                window_swaps_on_relay_capacity: DashMap::default(),
                 entity_swap_replacement_pauses: EntitySwapPauses::default(),
                 entity_rebind_pauses: EntitySwapPauses::default(),
                 transaction_binding_drops: DashMap::default(),
@@ -665,6 +696,7 @@ impl Default for FaultInjection {
                 guest_save_interruptions: DashMap::default(),
                 failed_https_listener_installations: DashMap::default(),
                 consensus_probes: DashMap::default(),
+                storage_keys: DashMap::default(),
                 startup_consensus_faults: DashMap::default(),
                 node_database_flushes: DashMap::default(),
                 executions: DashMap::default(),
@@ -682,17 +714,23 @@ impl Default for FaultInjection {
                 remote_relay_admission_pauses: DashMap::default(),
                 remote_relay_dispatch_pauses: DashMap::default(),
                 relay_before_grant_pauses: DashMap::default(),
+                interrupted_relay_bodies: DashMap::default(),
                 lost_remote_acknowledgements: DashMap::default(),
                 live_view_gaps: DashMap::default(),
                 published_live_targets,
+                withheld_gossip_peers: DashMap::default(),
+                health_round_holds: DashMap::default(),
                 relay_memory_fills: DashMap::default(),
                 relay_memory_owners: DashMap::default(),
                 owner_relay_fanout_pauses: DashMap::default(),
                 owner_relay_partition_fanout_pauses: DashMap::default(),
                 owner_relay_fanout_delays: DashMap::default(),
                 ownership_handoff_checkpoint_read_delays: DashMap::default(),
+                stop_delays: DashMap::default(),
                 emitter_swap_after_detach_pauses: DashMap::default(),
                 ingestor_dispatch_pauses: DashMap::default(),
+                ingestor_holds: DashMap::default(),
+                payload_decoding_holds: DashMap::default(),
                 ownership_handoff_preparation_pauses: DashMap::default(),
                 ownership_handoff_prepare_response_pauses: DashMap::default(),
                 ownership_handoff_reconciliations: Default::default(),
@@ -1363,8 +1401,8 @@ impl FaultInjection {
     /// snapshot task of every branch of a deduplicator or window processor, after its branch
     /// stopped, and the checkpoint writer of the state `node`'s placement keeps, such as a
     /// materialized relay's records, on each cluster node that keeps it, after its domain's stop
-    /// told it to write. A wait longer than a stop grace leaves that write running after the task
-    /// that owned the state was ended.
+    /// told it to write. A branch that stops gracefully waits for that write; an enforced stop
+    /// leaves it running after the task that owned the state was ended.
     pub fn delay_stopped_state_writes(&self, node: DomainNodeRef, delay: Duration) {
         self.inner.delayed_stopped_state_writes.insert(node, delay);
     }

@@ -21,7 +21,7 @@ Feature: Memory pressure
         FROM WIRE SCHEMA notification_wire
         TO SCHEMA notification;
         CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
-        CREATE IF NOT EXISTS PARAMETRIZER by_memory_pressure_source SCHEMA user_id_branch TTL 5m;
+        CREATE IF NOT EXISTS PARAMETRIZER by_memory_pressure_source SCHEMA user_id_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
         CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_memory_pressure_source;
         CREATE VHOST edge http-{{test_id}}.example.com;
         CREATE HTTP ENDPOINT memory_pressure_ingress
@@ -34,8 +34,7 @@ Feature: Memory pressure
         INHERIT ALL
         PARAMETRIZED BY by_memory_pressure_source
         SET user_id = message.user_id
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         START;
       """
     Then within "5s" node "node-1" eventually reports describe ingestor "memory_pressure_ingestor" as "status: quiesced"

@@ -1,10 +1,10 @@
 //! The programs one emitter task compiles when it starts and evaluates for every batch it admits.
 //!
 //! Layer: data plane.
-//! - **Owns.** Compiling an emitter's route, HTTP request fields, ordering group, envelope and
-//!   source filters once per task, against the task's input and output schemas and its compile
-//!   context, and which part of the emitter a program that does not compile belongs to.
-//! - **Depends on.** The emitter's execution and start plans, its codec, and the VM compile API.
+//! - **Owns.** Compiling an emitter's route, ordering group, envelope and source filters once per
+//!   task, against the task's input and output schemas and its compile context, and which part of
+//!   the emitter a program that does not compile belongs to.
+//! - **Depends on.** The emitter's execution plan and the VM compile API.
 //! - **Must not know.** How the task evaluates the programs for each batch, when it publishes, or
 //!   which connector it publishes through.
 
@@ -21,8 +21,6 @@ use super::*;
 /// every batch the task admits.
 pub(super) struct EmitterTaskPrograms {
     pub(super) filter_map: Option<CompiledEmitterFilterMapProgram>,
-    /// Absent for every emitter but an HTTP request emitter.
-    pub(super) http_requests: Option<CompiledHttpRequestFields>,
     pub(super) ordering_group: Option<CompiledOrderingGroup>,
     /// Absent where the emitter writes no envelope.
     pub(super) envelope: Option<CompiledEnvelope>,
@@ -35,8 +33,6 @@ impl EmitterTaskPrograms {
     /// fails the start, naming the part of the emitter it belongs to.
     pub(super) fn compile(
         emitter: &EmitterExecutionPlan,
-        plan: &EmitterStartPlan,
-        codec: Option<&Arc<CompiledCodec>>,
         input_schema: &CompiledSchema,
         output_schema: &CompiledSchema,
         compile_context: RuntimeVmCompileContext<'_>,
@@ -53,33 +49,6 @@ impl EmitterTaskPrograms {
             compile_context,
         )
         .change_context(EmitterStartError::Route)?;
-        let http_requests = match &plan.connector {
-            EmitterConnectorPlan::Http(HttpEmitterPlan::Request(connector)) => {
-                let output = codec.map(|codec| RuntimeVmSchema {
-                    schema: codec.schema().arrow_schema(),
-                    sensitivity: codec.schema().vm_sensitivity(),
-                });
-                let compiled = CompiledHttpRequestFields::compile(
-                    &emitter.name,
-                    connector,
-                    emitter
-                        .http_request
-                        .as_ref()
-                        .verified("the decision gives every HTTP emitter its request program"),
-                    HttpRequestSchemas {
-                        input: RuntimeVmSchema {
-                            schema: input_schema.arrow_schema(),
-                            sensitivity: input_schema.vm_sensitivity(),
-                        },
-                        output,
-                    },
-                    compile_context,
-                )
-                .change_context(EmitterStartError::HttpRequests)?;
-                Some(compiled)
-            }
-            _ => None,
-        };
         let ordering_group = match emitter.ordering_group.as_ref() {
             None => None,
             Some(declared) => Some(
@@ -130,7 +99,6 @@ impl EmitterTaskPrograms {
         }
         Ok(Self {
             filter_map,
-            http_requests,
             ordering_group,
             envelope,
             source_filters,

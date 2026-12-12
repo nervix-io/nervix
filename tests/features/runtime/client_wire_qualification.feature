@@ -12,7 +12,7 @@ Feature: Integrated client wire qualification
       CREATE WIRE JSON SCHEMA wire_record_json MODE STRICT (tenant string, sequence integer);
       CREATE WIRE JSON CODEC wire_record_codec FROM WIRE SCHEMA wire_record_json TO SCHEMA wire_record;
       CREATE SCHEMA tenant_key (tenant STRING);
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY wire_records SCHEMA wire_record PARAMETRIZED BY by_tenant;
       CREATE VHOST edge qualified-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT wire_ingress ON edge PATH '/records';
@@ -21,7 +21,7 @@ Feature: Integrated client wire qualification
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING wire_record_codec
         TO wire_records INHERIT ALL
         PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     Then the current leader node is saved as placeholder "old_leader"

@@ -61,6 +61,7 @@ fn indexed_records(
     let mut records = Vec::with_capacity(count);
     for index in 0..count {
         records.push(MaterializedGenerationRecord {
+            _identity: None,
             branch: Some(tenant_branch(&tenant(index))),
             row: test_runtime_row([("index".to_string(), RuntimeValue::I64(test_index(index)))]),
         });
@@ -254,269 +255,6 @@ async fn an_open_waits_for_bulk_room_while_it_holds_none_of_the_class() {
     assert_eq!(restored.records.len(), 4, "every record is restored");
 }
 
-/// What opening `payload`, a container another node transferred, takes on `executor`: the bulk
-/// charge of the container with its decoders' scratch, and the state-read share its rows keep.
-fn transferred_need(executor: &Executor, payload: &[u8]) -> (u64, u64) {
-    let opening = ContainerOpening::of_container(executor, payload, RestoredRows::Relay)
-        .assured("a sealed container declares what its opening takes");
-    let length: u64 = payload.len().arch_into();
-    let bulk = length
-        .checked_add(opening.scratch)
-        .assured("a bounded container and its scratch fit u64");
-    let state_read = opening.kept().assured("a bounded container's rows fit u64");
-    (bulk, state_read)
-}
-
-/// Holds every byte of `class` but `room`.
-fn hold_all_but(executor: &Executor, class: MemoryClass, room: u64) -> Reservation {
-    let held = executor
-        .memory(class)
-        .available_bytes()
-        .checked_sub(room)
-        .assured("the class has more room than the test leaves");
-    executor
-        .try_reserve(class, held)
-        .assured("the test holds the class but the room it leaves")
-}
-
-/// A container another node transferred opens within exactly the state-read share its frames
-/// declare and one bulk charge of the container with its decoders' scratch, so with exactly that
-/// room left of both classes its open waits for nothing. It ends holding exactly the charges its
-/// rows keep.
-#[nervix_primitives::test]
-async fn a_transferred_container_opens_within_exactly_the_room_it_declares() {
-    let executor = Executor::new(ExecutionConfig::default()).assured("default bounds are valid");
-    let records = indexed_records(64, |index| format!("{index:04}-{}", "t".repeat(200)));
-    let (schema, payload) = sealed_payload(&executor, records).await;
-    let (bulk, state_read) = transferred_need(&executor, &payload);
-    let held_bulk = hold_all_but(&executor, MemoryClass::Bulk, bulk);
-    let held_state_read = hold_all_but(&executor, MemoryClass::StateRead, state_read);
-    let before = executor.memory(MemoryClass::StateRead);
-    let restored = nervix_primitives::time::timeout(
-        std::time::Duration::from_secs(30),
-        RestoredMaterializedSnapshot::open_relay(
-            &executor,
-            &schema,
-            RelayContainerSource::Transferred(payload),
-        ),
-    )
-    .await
-    .assured("the open needs no more room than its container declares")
-    .assured("the snapshot opens");
-    assert_eq!(restored.records.len(), 64, "every record is restored");
-    let after = executor.memory(MemoryClass::StateRead);
-    assert_eq!(
-        after.granted - before.granted,
-        1,
-        "the open takes one state-read share"
-    );
-    assert_eq!(
-        kept_bytes(&restored),
-        state_read,
-        "the share is exactly what the rows keep"
-    );
-    assert_eq!(
-        after.reserved_bytes - before.reserved_bytes,
-        state_read,
-        "the open keeps exactly the snapshot's own charges"
-    );
-    assert_eq!(
-        executor.memory(MemoryClass::Bulk).reserved_bytes,
-        held_bulk.bytes(),
-        "the open gave back its whole bulk charge"
-    );
-    drop(restored);
-    assert_eq!(
-        executor.memory(MemoryClass::StateRead).reserved_bytes,
-        held_state_read.bytes(),
-        "closing the snapshot gives back what its rows kept"
-    );
-}
-
-/// A transferred container's open waits for its state-read share while it holds nothing of the
-/// bulk class, and takes the container's bulk charge once it has the share.
-#[nervix_primitives::test]
-async fn a_transferred_open_waits_for_state_read_room_while_it_holds_no_bulk_charge() {
-    let executor = Executor::new(ExecutionConfig::default()).assured("default bounds are valid");
-    let (schema, payload) = sealed_payload(
-        &executor,
-        indexed_records(4, |index| format!("tenant-{index}")),
-    )
-    .await;
-    let (_bulk, state_read) = transferred_need(&executor, &payload);
-    let one_byte_short = state_read
-        .checked_sub(1)
-        .assured("four records keep more than a byte");
-    let held = hold_all_but(&executor, MemoryClass::StateRead, one_byte_short);
-    let waits = nervix_execution::CapacityWaits::new();
-    let reporting = executor.reporting_waits_to(&waits);
-    let opening = nervix_primitives::task::spawn(async move {
-        RestoredMaterializedSnapshot::open_relay(
-            &reporting,
-            &schema,
-            RelayContainerSource::Transferred(payload),
-        )
-        .await
-    });
-    nervix_primitives::time::timeout(std::time::Duration::from_secs(30), waits.began())
-        .await
-        .assured("the open waits for state-read room");
-    assert_eq!(
-        executor.memory(MemoryClass::Bulk).reserved_bytes,
-        0,
-        "an open waits for state-read room while it holds nothing of the bulk class"
-    );
-    drop(held);
-    let restored = nervix_primitives::time::timeout(std::time::Duration::from_secs(30), opening)
-        .await
-        .assured("the open finishes once room frees")
-        .assured("the opening task joins")
-        .assured("the snapshot opens once room frees");
-    assert_eq!(restored.records.len(), 4, "every record is restored");
-}
-
-/// A transferred container's open waits for its bulk charge rather than being refused, holding the
-/// state-read share it took first, and opens once room frees.
-#[nervix_primitives::test]
-async fn a_transferred_open_waits_for_bulk_room() {
-    let executor = Executor::new(ExecutionConfig::default()).assured("default bounds are valid");
-    let (schema, payload) = sealed_payload(
-        &executor,
-        indexed_records(4, |index| format!("tenant-{index}")),
-    )
-    .await;
-    let (bulk, state_read) = transferred_need(&executor, &payload);
-    let one_byte_short = bulk
-        .checked_sub(1)
-        .assured("a container takes more than a byte");
-    let held = hold_all_but(&executor, MemoryClass::Bulk, one_byte_short);
-    let waits = nervix_execution::CapacityWaits::new();
-    let reporting = executor.reporting_waits_to(&waits);
-    let opening = nervix_primitives::task::spawn(async move {
-        RestoredMaterializedSnapshot::open_relay(
-            &reporting,
-            &schema,
-            RelayContainerSource::Transferred(payload),
-        )
-        .await
-    });
-    nervix_primitives::time::timeout(std::time::Duration::from_secs(30), waits.began())
-        .await
-        .assured("the open waits for bulk room");
-    assert_eq!(
-        executor.memory(MemoryClass::StateRead).reserved_bytes,
-        state_read,
-        "the open took its state-read share before it waited for the bulk class"
-    );
-    drop(held);
-    let restored = nervix_primitives::time::timeout(std::time::Duration::from_secs(30), opening)
-        .await
-        .assured("the open finishes once room frees")
-        .assured("the opening task joins")
-        .assured("the snapshot opens once room frees");
-    assert_eq!(restored.records.len(), 4, "every record is restored");
-}
-
-/// A transferred container that is not a sealed snapshot, ends early, carries bytes its header does
-/// not declare, or declares sections past their bounds is refused before its open charges anything.
-#[nervix_primitives::test]
-async fn a_malformed_transferred_container_is_refused_before_any_charge() {
-    let executor = Executor::new(ExecutionConfig::default()).assured("default bounds are valid");
-    let (schema, payload) = sealed_payload(
-        &executor,
-        indexed_records(4, |index| format!("tenant-{index}")),
-    )
-    .await;
-    let mut foreign = payload.clone();
-    foreign[0] ^= 1;
-    let mut trailing = payload.clone();
-    trailing.push(0);
-    let header_length = SEALED_SNAPSHOT_MAGIC.len();
-    let mut overstated = payload.clone();
-    overstated[header_length..header_length + LENGTH_PREFIX_BYTES]
-        .copy_from_slice(&u32::MAX.to_le_bytes());
-    let refused: [(&str, Vec<u8>); 5] = [
-        ("a foreign container", foreign),
-        (
-            "a container cut short",
-            payload[..payload.len() - 1].to_vec(),
-        ),
-        (
-            "a container cut in its header",
-            payload[..header_length].to_vec(),
-        ),
-        ("a container with bytes left over", trailing),
-        ("a header longer than its bound", overstated),
-    ];
-    let granted = |class: MemoryClass| executor.memory(class).granted;
-    for (case, container) in refused {
-        nervix_primitives::task::consume_budget().await;
-        let state_read = granted(MemoryClass::StateRead);
-        let bulk = granted(MemoryClass::Bulk);
-        let refused = RestoredMaterializedSnapshot::open_relay(
-            &executor,
-            &schema,
-            RelayContainerSource::Transferred(container),
-        )
-        .await
-        .expect_err(case);
-        assert!(
-            !matches!(
-                refused.current_context(),
-                MaterializedSnapshotError::Admission | MaterializedSnapshotError::Execution
-            ),
-            "{case} is refused for its bytes: {refused:?}"
-        );
-        assert_eq!(granted(MemoryClass::StateRead), state_read, "{case}");
-        assert_eq!(granted(MemoryClass::Bulk), bulk, "{case}");
-    }
-}
-
-/// A transferred container whose rows keep more than the whole state-read class could ever hold is
-/// refused at once, since no wait could grant it, and takes nothing of the bulk class.
-#[nervix_primitives::test]
-async fn a_transferred_container_larger_than_the_state_read_class_is_refused_at_once() {
-    let sealing = Executor::new(ExecutionConfig::default()).assured("default bounds are valid");
-    let records = indexed_records(64, |index| format!("{index:04}-{}", "t".repeat(200)));
-    let (schema, payload) = sealed_payload(&sealing, records).await;
-    let (_bulk, state_read) = transferred_need(&sealing, &payload);
-    // A state-read class holds at least a pair of relay operations, so a small one needs small
-    // relay operations.
-    let executor = Executor::new(ExecutionConfig {
-        budgets: MemoryBudgets {
-            state_read: ByteUnit::Byte(state_read - 1),
-            ..MemoryBudgets::default()
-        },
-        limits: OperationLimits {
-            relay_encoded_bytes: ByteUnit::Kibibyte(1),
-            relay_decoded_bytes: ByteUnit::Kibibyte(1),
-            relay_scratch_bytes: ByteUnit::Kibibyte(1),
-            ..OperationLimits::default()
-        },
-        ..ExecutionConfig::default()
-    })
-    .assured("a state-read class one byte short of the container is valid");
-    let refusal = nervix_primitives::time::timeout(
-        std::time::Duration::from_secs(30),
-        RestoredMaterializedSnapshot::open_relay(
-            &executor,
-            &schema,
-            RelayContainerSource::Transferred(payload),
-        ),
-    )
-    .await
-    .assured("a share the class could never hold is not waited for")
-    .expect_err("the class could never hold the rows");
-    assert!(
-        matches!(
-            refusal.current_context(),
-            MaterializedSnapshotError::Admission
-        ),
-        "{refusal:?}"
-    );
-    assert_eq!(executor.memory(MemoryClass::Bulk).reserved_bytes, 0);
-}
-
 /// What a container held in memory declares of its own opening is what the layout it was encoded in
 /// names for it.
 #[nervix_primitives::test]
@@ -525,6 +263,7 @@ async fn a_container_in_memory_declares_the_opening_its_layout_names() {
     let mut records = Vec::new();
     for index in 0..12 {
         records.push(MaterializedGenerationRecord {
+            _identity: None,
             branch: Some(tenant_branch(&format!("tenant-{index}"))),
             row: test_runtime_row([(
                 "payload".to_string(),
@@ -533,7 +272,7 @@ async fn a_container_in_memory_declares_the_opening_its_layout_names() {
         });
     }
     let schema = records[0].row.arrow_schema();
-    let container = MaterializedGeneration::new(7, 3, 5, schema, records)
+    let container = MaterializedGeneration::new(7, 3, 5, StdArc::clone(&schema), records)
         .encode_resident_container(&executor)
         .await
         .assured("a bounded generation encodes");
@@ -541,17 +280,16 @@ async fn a_container_in_memory_declares_the_opening_its_layout_names() {
         container.layout.groups.len() > 1,
         "the records fill more than one group"
     );
-    let length: u64 = container.bytes.len().arch_into();
     assert_eq!(
-        ContainerOpening::of_container(&executor, &container.bytes, RestoredRows::Relay)
+        ContainerOpening::of_container(&executor, &schema, &container.bytes, RestoredRows::Relay)
             .assured("the container declares its opening"),
         container
             .layout
-            .relay_opening(&executor, length)
+            .relay_opening(&executor, &schema)
             .assured("the layout is within the node's bounds"),
     );
     let empty = empty_sealed_container().assured("an empty generation seals");
-    let opening = ContainerOpening::of_container(&executor, &empty, RestoredRows::Relay)
+    let opening = ContainerOpening::of_container(&executor, &schema, &empty, RestoredRows::Relay)
         .assured("an empty container declares its opening");
     assert_eq!((opening.sections, opening.metadata), (0, 1));
 }
@@ -570,10 +308,10 @@ async fn snapshot_decoder_refuses_bulk_wait_while_retaining_its_metadata_input()
         groups: 0,
     };
     let charge = executor
-        .reserve(MemoryClass::Bulk, limit)
+        .reserve(MemoryClass::Bulk, header_bytes())
         .await
         .assured("an idle pool admits the header's encoding");
-    let input = encode_rkyv_within(&executor, expected.clone(), limit, charge)
+    let input = encode_header_within(&executor, expected.clone(), charge)
         .await
         .assured("the current snapshot header encodes");
     let input_bytes: u64 = input.len().arch_into();
@@ -607,15 +345,16 @@ async fn snapshot_decoder_refuses_bulk_wait_while_retaining_its_metadata_input()
     drop(occupied);
 
     let charge = executor
-        .reserve(MemoryClass::Bulk, limit)
+        .reserve(MemoryClass::Bulk, header_bytes())
         .await
         .assured("an idle pool admits the header's encoding");
-    let input = encode_rkyv_within(&executor, expected.clone(), limit, charge)
+    let input = encode_header_within(&executor, expected.clone(), charge)
         .await
         .assured("the current snapshot header encodes after contention ends");
-    let decoded = decode_rkyv::<SealedSnapshotHeader>(&executor, input, limit)
+    let (decoded, scratch) = decode_rkyv::<SealedSnapshotHeader>(&executor, input, limit)
         .await
         .assured("the complete header remains readable once bulk room is available");
+    drop(scratch);
     assert_eq!(decoded, expected);
     assert_eq!(executor.memory(MemoryClass::Bulk).reserved_bytes, 0);
 }
@@ -858,6 +597,7 @@ fn bolero_materialized_archive_columns_preserve_the_exact_schema_and_rows() {
             });
             let records = (0..2)
                 .map(|index| MaterializedGenerationRecord {
+                    _identity: None,
                     branch: Some(tenant_branch(if index == 0 { "alpha" } else { "beta" })),
                     row: RuntimeRow::new(batch.clone(), index, metadata.clone())
                         .assured("row exists"),
@@ -1002,7 +742,7 @@ fn bolero_materialized_archive_columns_preserve_the_exact_schema_and_rows() {
                 let restored = RestoredMaterializedSnapshot::open_relay(
                     &executor,
                     &batch.schema(),
-                    RelayContainerSource::Transferred(bytes),
+                    RelayContainerSource::Sealed(SealedSource::borrowed(&executor, &bytes)),
                 )
                 .await
                 .assured("native generation opens");
@@ -1043,14 +783,16 @@ fn bolero_materialized_archive_columns_preserve_the_exact_schema_and_rows() {
         });
 }
 
-/// Memory a reader admitted for a relay container's layout opens it on its own: exactly the need
-/// the layout names suffices while every other byte of the bulk and state-read pools is taken, one
-/// byte less runs short, and the opened snapshot keeps only its rows' share.
+/// Memory a reader admitted for a relay container's layout opens it on its own: the need the
+/// layout names, a bound from its sections' lengths that the opened content never passes, suffices
+/// while every other byte of the bulk and state-read pools is taken, and the opened snapshot keeps
+/// only its rows' share.
 #[nervix_primitives::test]
-async fn a_relay_container_opens_within_exactly_the_need_its_layout_names() {
+async fn a_relay_container_opens_within_the_need_its_layout_names() {
     let executor = narrow_executor();
     let records = (0..3)
         .map(|index| MaterializedGenerationRecord {
+            _identity: None,
             branch: Some(tenant_branch(&format!("tenant-{index}"))),
             row: test_runtime_row([
                 ("index".to_string(), RuntimeValue::I64(test_index(index))),
@@ -1067,35 +809,12 @@ async fn a_relay_container_opens_within_exactly_the_need_its_layout_names() {
         .encode_resident_container(&executor)
         .await
         .assured("a bounded generation encodes");
-    let container_bytes: u64 = container.bytes.len().arch_into();
     let need = container
         .layout
-        .relay_opening(&executor, container_bytes)
+        .relay_opening(&executor, &schema)
         .assured("the layout is within the node's bounds")
         .need()
         .assured("the opening's parts add up within u64");
-
-    let short = executor
-        .try_reserve(MemoryClass::Bulk, need - 1)
-        .assured("an idle pool admits the short opening");
-    let error = RestoredMaterializedSnapshot::open_relay(
-        &executor,
-        &schema,
-        RelayContainerSource::Received {
-            sealed: container.bytes.clone(),
-            layout: &container.layout,
-            memory: short,
-        },
-    )
-    .await
-    .expect_err("one byte less than the need runs short at the opening's peak");
-    assert!(
-        matches!(
-            error.current_context(),
-            MaterializedSnapshotError::Admission
-        ),
-        "{error:?}"
-    );
 
     let memory = executor
         .try_reserve(MemoryClass::Bulk, need)
@@ -1118,6 +837,7 @@ async fn a_relay_container_opens_within_exactly_the_need_its_layout_names() {
                 sealed: container.bytes,
                 layout: &container.layout,
                 memory,
+                semaphore: nervix_execution::CpuSemaphore::Control,
             },
         ),
     )
@@ -1139,7 +859,7 @@ async fn a_relay_container_opens_within_exactly_the_need_its_layout_names() {
     assert!(
         kept > 0 && kept < need,
         "the snapshot keeps its rows' share of the {need} admitted bytes and the received \
-         {container_bytes}-byte container went back, found {kept}"
+         container went back, found {kept}"
     );
     drop(restored);
     assert_eq!(
@@ -1196,6 +916,7 @@ fn wide_generation() -> MaterializedGeneration {
                 ),
             ]);
             MaterializedGenerationRecord {
+                _identity: None,
                 branch: Some(tenant_branch(&format!("tenant-{index:02}"))),
                 row,
             }
@@ -1224,6 +945,7 @@ async fn admitted_handoff_preserves_the_generation_and_validates_its_frames() {
         5,
         schema.clone(),
         vec![MaterializedGenerationRecord {
+            _identity: None,
             branch: branch.clone(),
             row,
         }],
@@ -1566,12 +1288,143 @@ async fn a_corrupted_transfer_is_refused_before_anything_reads_it() {
     assert!(writer.finish([0; 32]).await.is_err());
 }
 
+/// A container of one small record sets aside what encoding that record takes. Its identity
+/// section is a few dozen bytes and its columns a few hundred, so the plan of its encoding stays
+/// far below one identity record bound instead of setting aside three of them for the job that
+/// seals the record's identity.
+#[test]
+fn a_one_record_container_sets_aside_less_than_one_identity_record_bound() {
+    let executor = Executor::new(ExecutionConfig::default()).assured("default bounds are valid");
+    let records = indexed_records(1, |_| "north".to_string());
+    let schema = records[0].row.arrow_schema();
+    let plan = ResidentEncodingPlan::new(&executor, &schema)
+        .assured("the plan of a container of a small schema is counted")
+        .with(&records[0])
+        .assured("one small record fits a container");
+    let need = plan.need().assured("a one-record plan's need fits u64");
+    let record_bound = executor.limits().snapshot_record_bytes.as_u64();
+    assert!(
+        need < record_bound,
+        "a one-record container sets aside {need} bytes, past one identity record bound of \
+         {record_bound}"
+    );
+}
+
+/// Sealing a group's columns charges at least the most gathering its rows holds at once. A
+/// thousand records that each arrived in a batch of their own make the gather build every column
+/// from a thousand sources, and every source costs the gather its own working memory beside the
+/// rows' bytes while it builds that column, so a charge that counts only the rows' payload falls
+/// short of it.
+#[test]
+fn a_column_seal_charges_at_least_what_gathering_rows_from_their_own_batches_holds() {
+    let records = (0..1000)
+        .map(|index| MaterializedGenerationRecord {
+            _identity: None,
+            branch: Some(tenant_branch(&format!("tenant-{index}"))),
+            row: test_runtime_row([
+                (
+                    "tenant".to_string(),
+                    RuntimeValue::String(format!("tenant-{index}")),
+                ),
+                ("value".to_string(), RuntimeValue::I64(test_index(index))),
+                ("message".to_string(), RuntimeValue::String("m".repeat(16))),
+            ]),
+        })
+        .collect::<Vec<_>>();
+    let schema = records[0].row.arrow_schema();
+    let mut layout = RowsLayout::new(&schema).assured("a test schema has a layout");
+    for record in &records {
+        layout
+            .add(&record.row)
+            .assured("a row of the schema is counted");
+    }
+    let framing = container_memory::empty_section_length(&schema)
+        .assured("an empty section of a test schema encodes");
+    let charge =
+        container_memory::column_encoding(&layout, framing).assured("a test group's charge fits");
+    let (gathered, projected) = crate::test_allocator::peak_of(|| {
+        RuntimeRecordBatch::from_rows_in_layout(
+            StdArc::clone(&schema),
+            records.iter().map(|record| &record.row),
+            &layout,
+        )
+        .assured("rows of one schema gather")
+    });
+    assert_eq!(
+        projected.batch().num_rows(),
+        records.len(),
+        "every row is gathered"
+    );
+    assert!(
+        charge.projection >= gathered,
+        "the projection is charged {} bytes while gathering the rows holds {gathered} at once",
+        charge.projection
+    );
+}
+
+/// Opening a container of one record whose column holds a mebibyte sets aside what decoding it
+/// takes: the decoded columns keep about the section's bytes, and decoding a section borrows
+/// about as much again, so the opening stays within three times the container rather than
+/// counting each section's bytes twice for what it keeps and twice again for its decoding.
+#[nervix_primitives::test]
+async fn opening_a_container_sets_aside_less_than_three_times_its_bytes() {
+    let executor = Executor::new(ExecutionConfig::default()).assured("default bounds are valid");
+    let records = vec![MaterializedGenerationRecord {
+        _identity: None,
+        branch: Some(tenant_branch("north")),
+        row: test_runtime_row([(
+            "payload".to_string(),
+            RuntimeValue::String("p".repeat(1024 * 1024)),
+        )]),
+    }];
+    let schema = records[0].row.arrow_schema();
+    let container = MaterializedGeneration::new(7, 3, 5, StdArc::clone(&schema), records)
+        .encode_resident_container(&executor)
+        .await
+        .assured("one record of a mebibyte encodes");
+    let length = u64::try_from(container.bytes.len()).assured("a container's length fits u64");
+    let need = container
+        .layout
+        .relay_opening(&executor, &schema)
+        .and_then(|opening| opening.need())
+        .assured("the opening of a valid layout is named");
+    assert!(
+        need < length * 3,
+        "opening a container of {length} bytes sets aside {need} bytes"
+    );
+}
+
+/// Opening a container of one small record sets aside what its small sections take to decode,
+/// not one identity record bound for decoding a record section of a few dozen bytes.
+#[nervix_primitives::test]
+async fn opening_a_one_record_container_sets_aside_less_than_one_identity_record_bound() {
+    let executor = Executor::new(ExecutionConfig::default()).assured("default bounds are valid");
+    let records = indexed_records(1, |_| "north".to_string());
+    let schema = records[0].row.arrow_schema();
+    let container = MaterializedGeneration::new(7, 3, 5, StdArc::clone(&schema), records)
+        .encode_resident_container(&executor)
+        .await
+        .assured("one small record encodes");
+    let length = u64::try_from(container.bytes.len()).assured("a container's length fits u64");
+    let need = container
+        .layout
+        .relay_opening(&executor, &schema)
+        .and_then(|opening| opening.need())
+        .assured("the opening of a valid layout is named");
+    let record_bound = executor.limits().snapshot_record_bytes.as_u64();
+    assert!(
+        need < record_bound,
+        "opening a container of {length} bytes sets aside {need} bytes, past one identity record \
+         bound of {record_bound}"
+    );
+}
+
 #[cfg(feature = "shuttle")]
 #[cfg_attr(
     nervix_lint,
     nervix::layer(
         harness,
-        reason = "checks the order a transferred container's opening takes its memory classes in"
+        reason = "checks the order a sealed container's opening takes its memory classes in"
     )
 )]
 mod shuttle_checks {
@@ -1579,9 +1432,9 @@ mod shuttle_checks {
 
     use super::*;
 
-    /// The opening of a container another node transferred, beside work that holds the whole
-    /// state-read class and then needs the whole bulk class. Each ends, whichever of the two takes
-    /// room first.
+    /// The opening of a sealed container, as a copy another node transferred is opened from where
+    /// the transfer stored it, beside work that holds the whole state-read class and then needs the
+    /// whole bulk class. Each ends, whichever of the two takes room first.
     fn transferred_open_beside_a_state_read_holder() {
         shuttle::future::block_on(async {
             let executor =
@@ -1600,7 +1453,7 @@ mod shuttle_checks {
                     RestoredMaterializedSnapshot::open_relay(
                         &executor,
                         &schema,
-                        RelayContainerSource::Transferred(payload),
+                        RelayContainerSource::Sealed(SealedSource::borrowed(&executor, &payload)),
                     )
                     .await
                 }
@@ -1626,7 +1479,7 @@ mod shuttle_checks {
             let restored = opening
                 .await
                 .assured("a failing model participant fails the entire execution")
-                .assured("the transferred container opens");
+                .assured("the sealed container opens");
             assert_eq!(restored.records.len(), 2, "every record is restored");
             drop(restored);
             holder

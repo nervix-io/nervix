@@ -56,7 +56,7 @@ pub use entropy::Entropy;
 pub use expression::{EXPRESSION_DEPTH, ExpressionForm};
 pub use model::ModelVariant;
 pub use remote::assert_remote_keys_eq;
-pub use route::{RouteBranch, RouteFlush, RouteShape};
+pub use route::{ParametrizationScope, RouteFlush, RouteShape};
 pub use schema::fields_of_every_type;
 pub use statement::StatementVariant;
 pub use text::{GeneratedName, KEYWORDS};
@@ -112,7 +112,9 @@ impl<'bytes> Arbitrary<'bytes> {
 
 #[cfg(test)]
 mod tests {
-    use nervix_models::{EmitterEntityKind, IngestorEntityKind, PostgresEmitterEntity};
+    use nervix_models::{
+        EmitterEntityKind, IngestorEntityKind, NatsEmitterEntity, PostgresEmitterEntity,
+    };
     use strum::IntoEnumIterator as _;
 
     use super::{Arbitrary, Domain, Entropy, ExpressionForm, ModelVariant, StatementVariant};
@@ -158,6 +160,17 @@ mod tests {
                         None,
                         "{domain:?} {kind:?}"
                     );
+                    if kind == EmitterEntityKind::Nats(NatsEmitterEntity::Subject) {
+                        assert!(
+                            emitter
+                                .connector
+                                .publishing()
+                                .retry_policy()
+                                .lost_in_flight
+                                .is_some(),
+                            "a current NATS SUBJECT emitter must write its action: {domain:?}"
+                        );
+                    }
                 }
             }
         }

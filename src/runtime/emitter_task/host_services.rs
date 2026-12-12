@@ -4,7 +4,7 @@
 //! - **Owns.** The emitter host's side of each host-handle service: record acknowledgement, the
 //!   transient-error and misconfiguration status, readiness, error events, the staging directory,
 //!   connector event counters, payload observation, the bounded executor, the node resolver, the
-//!   outward TLS policy, the task's end and the general error policy.
+//!   outward TLS policy, the task's end and the report of a batch failure.
 //! - **Depends on.** The emitter task's connector context, the connector contract's host-handle
 //!   traits, the node's runtime services, events and metrics, and acknowledgement sets.
 //! - **Must not know.** Which emitter crate the connector is, how its records are encoded, or the
@@ -26,19 +26,18 @@
 use std::{path::PathBuf, time::Duration};
 
 use nervix_connector::{
-    EmitterBoundedExecution, EmitterEventReporter, EmitterGeneralErrorHandler,
+    EmitterBatchFailureHandler, EmitterBoundedExecution, EmitterEventReporter,
     EmitterNameResolution, EmitterOutwardTls, EmitterRecordAcknowledgementServices,
     EmitterRecordAcknowledgements, EmitterStagingDirectory, EmitterTaskEnd,
     EmitterTransientErrorStatus, HostServiceError, OutwardTlsPolicy,
 };
 use nervix_dns::DnsResolver;
-use nervix_execution::Executor;
-use nervix_models::{GeneralErrorPolicy, MessageErrorClass, ModelKind, NodeRef, ReportedError};
+use nervix_execution::{Executor, HeldLine};
+use nervix_models::{HeldMemoryHolder, MessageErrorClass, ModelKind, NodeRef};
 use nervix_primitives::{
     sync::{CancellationToken, atomic::Ordering},
     time::Instant,
 };
-use tracing::warn;
 
 use super::EmitterConnectorContext;
 use crate::{
@@ -189,6 +188,15 @@ impl EmitterBoundedExecution for EmitterConnectorContext {
     fn executor(&self) -> Executor {
         self.runtime.executor().clone()
     }
+
+    fn held_buffer_line(&self) -> Option<HeldLine> {
+        Some(
+            self.runtime
+                .executor()
+                .held_memory()
+                .line(HeldMemoryHolder::Emitters),
+        )
+    }
 }
 
 impl EmitterNameResolution for EmitterConnectorContext {
@@ -209,38 +217,19 @@ impl EmitterTaskEnd for EmitterConnectorContext {
     }
 }
 
-impl EmitterGeneralErrorHandler for EmitterConnectorContext {
-    fn handle_general_error(
+impl EmitterBatchFailureHandler for EmitterConnectorContext {
+    fn handle_batch_failure(
         &self,
         acks: &EmitterRecordAcknowledgements,
         class: MessageErrorClass,
         reason: String,
     ) {
-        match self.general_error_policy {
-            GeneralErrorPolicy::Ignore => acks.acknowledge(),
-            GeneralErrorPolicy::Log => {
-                let report = format!(
-                    "emitter '{}' general error in domain '{}': {}",
-                    self.emitter.as_str(),
-                    self.domain.as_str(),
-                    reason
-                );
-                self.runtime.events().report_node_error(
-                    report.clone(),
-                    ReportedError {
-                        class,
-                        node: NodeRef::new(ModelKind::Emitter, self.emitter.clone()),
-                    },
-                );
-                warn!(
-                    domain = self.domain.as_str(),
-                    emitter = self.emitter.as_str(),
-                    error_class = class.as_str(),
-                    reason = %reason,
-                    "runtime node handled general error"
-                );
-                acks.reject(report);
-            }
-        }
+        let report = self.runtime.report_batch_failure_reason(
+            &self.domain,
+            &NodeRef::new(ModelKind::Emitter, self.emitter.clone()),
+            class,
+            &reason,
+        );
+        acks.reject(report);
     }
 }

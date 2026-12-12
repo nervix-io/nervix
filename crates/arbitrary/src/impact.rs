@@ -18,8 +18,8 @@ use std::{
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_models::{
     ActivationAction, ActivationImpact, ActualExecutionStepImpact, ActualQuiescence,
-    AffectedTopology, AttributedGateBoundary, AttributedImpactNode, BranchKeyFingerprint,
-    CanonicalImpactSet, ChangeDependencies, CommandExecutionReference, ConcreteBranchCoverage,
+    AffectedTopology, AttributedGateBoundary, AttributedImpactNode, BranchCoverage,
+    BranchKeyFingerprint, CanonicalImpactSet, ChangeDependencies, CommandExecutionReference,
     ConfigurationImpact, ConfigurationTransition, DomainName, DomainWrites,
     ExecutionStepImpactReport, ExecutionStepOutcome, ForceFlushImpact, ImpactAttribution,
     ImpactDiagnostic, ImpactDiagnosticKind, ImpactEdgeKind, ImpactEffects, ImpactGateBoundary,
@@ -100,7 +100,7 @@ const EXECUTION_FAMILIES: [ModelVariant; 13] = [
 
 /// Every aspect of a Model change, in declaration order. The vocabulary declares no iterator over
 /// the aspects, so the tests below read every archived aspect back to keep this list complete.
-const MODEL_CHANGE_ASPECTS: [ModelChangeAspect; 80] = [
+const MODEL_CHANGE_ASPECTS: [ModelChangeAspect; 79] = [
     ModelChangeAspect::EntityLabels,
     ModelChangeAspect::RelayCapacity,
     ModelChangeAspect::RelaySchema,
@@ -134,7 +134,6 @@ const MODEL_CHANGE_ASPECTS: [ModelChangeAspect; 80] = [
     ModelChangeAspect::EmitterBatchPolicy,
     ModelChangeAspect::EmitterConstruction,
     ModelChangeAspect::EmitterErrorArms,
-    ModelChangeAspect::EmitterGeneralError,
     ModelChangeAspect::EmitterMaterializedState,
     ModelChangeAspect::EmitterInstances,
     ModelChangeAspect::IngestorSource,
@@ -142,12 +141,13 @@ const MODEL_CHANGE_ASPECTS: [ModelChangeAspect; 80] = [
     ModelChangeAspect::IngestorTimestamp,
     ModelChangeAspect::IngestorFilter,
     ModelChangeAspect::IngestorRoutes,
-    ModelChangeAspect::IngestorGeneralError,
+    ModelChangeAspect::IngestorErrorArms,
     ModelChangeAspect::ReingestorInputs,
     ModelChangeAspect::ReingestorRoutes,
     ModelChangeAspect::ReingestorMode,
     ModelChangeAspect::ReingestorFilter,
     ModelChangeAspect::ReingestorMaterializedState,
+    ModelChangeAspect::ReingestorErrorArms,
     ModelChangeAspect::GeneratorMaterializedState,
     ModelChangeAspect::GeneratorCadence,
     ModelChangeAspect::GeneratorParametrization,
@@ -161,7 +161,6 @@ const MODEL_CHANGE_ASPECTS: [ModelChangeAspect; 80] = [
     ModelChangeAspect::InferencerTensors,
     ModelChangeAspect::WasmBinding,
     ModelChangeAspect::WasmLimits,
-    ModelChangeAspect::WasmGlobalError,
     ModelChangeAspect::WasmRejectedState,
     ModelChangeAspect::SchemaDefinition,
     ModelChangeAspect::WireSchemaDefinition,
@@ -354,22 +353,22 @@ impl Arbitrary<'_> {
     }
 
     /// Which concrete executions of a node an impact covers: the unparametrized one, every one, every
-    /// key of a declared branch, or one through three fingerprinted keys of it.
-    pub fn branch_coverage(&mut self) -> ConcreteBranchCoverage {
+    /// key of a parametrizer, or one through three fingerprinted keys of it.
+    pub fn branch_coverage(&mut self) -> BranchCoverage {
         match self.entropy.byte() % 4 {
-            0 => ConcreteBranchCoverage::Unparametrized,
-            1 => ConcreteBranchCoverage::All,
-            2 => ConcreteBranchCoverage::AllOfParametrizer {
+            0 => BranchCoverage::Unparametrized,
+            1 => BranchCoverage::All,
+            2 => BranchCoverage::AllOfParametrizer {
                 parametrizer: self.name(),
             },
             _ => {
-                let branch = self.name();
+                let parametrizer = self.name();
                 let count = self.some_items();
                 let mut keys = Vec::with_capacity(count);
                 for _ in 0..count {
                     keys.push(BranchKeyFingerprint::new(self.digest()));
                 }
-                ConcreteBranchCoverage::selected(branch, keys)
+                BranchCoverage::selected(parametrizer, keys)
                     .assured("at least one key was drawn above")
             }
         }
@@ -1355,16 +1354,15 @@ mod tests {
 
     use meticulous::{OptionExt as _, ResultExt as _};
     use nervix_models::{
-        ActivationAction, ActualExecutionStepImpact, ConcreteBranchCoverage,
-        ConfigurationTransition, DomainName, DomainWrites, ExecutionStepImpactReport,
-        ExecutionStepOutcome, ImpactAttribution, ImpactDiagnostic, ImpactDiagnosticKind,
-        ImpactEdgeKind, ImpactEffects, ImpactNodeCoverage, ImpactReportCompleteness,
-        ImpactTopology, ModelChangeAspect, ModelKind, ModelsWrite, NodeRef, OperationImpactReason,
-        OperationImpactReport, PauseRequirement, QuiesceSubgraph, QuiescenceOutcome, RebuildReason,
-        RequestedResourceVersion, ResourceCatalogAction, StatePurge, TransactionCommitPlan,
-        TransactionCommitStepKind, TransactionEntityGatePlan, TransactionImpactReport,
-        TransactionModelTransition, TransactionOperation, TransactionOperationNumber,
-        TransactionOperationRange, UnitWrite,
+        ActivationAction, ActualExecutionStepImpact, BranchCoverage, ConfigurationTransition,
+        DomainName, DomainWrites, ExecutionStepImpactReport, ExecutionStepOutcome,
+        ImpactAttribution, ImpactDiagnostic, ImpactDiagnosticKind, ImpactEdgeKind, ImpactEffects,
+        ImpactNodeCoverage, ImpactReportCompleteness, ImpactTopology, ModelChangeAspect, ModelKind,
+        ModelsWrite, NodeRef, OperationImpactReason, OperationImpactReport, PauseRequirement,
+        QuiesceSubgraph, QuiescenceOutcome, RebuildReason, RequestedResourceVersion,
+        ResourceCatalogAction, StatePurge, TransactionCommitPlan, TransactionCommitStepKind,
+        TransactionEntityGatePlan, TransactionImpactReport, TransactionModelTransition,
+        TransactionOperation, TransactionOperationNumber, TransactionOperationRange, UnitWrite,
     };
     use rkyv::{
         Archive, Deserialize,
@@ -1418,10 +1416,10 @@ mod tests {
         "PauseRequirement::Subgraph",
         "PauseRequirement::Domain",
         "QuiesceSubgraph::gate_boundaries",
-        "ConcreteBranchCoverage::All",
-        "ConcreteBranchCoverage::Unparametrized",
-        "ConcreteBranchCoverage::AllOfParametrizer",
-        "ConcreteBranchCoverage::Selected",
+        "BranchCoverage::All",
+        "BranchCoverage::Unparametrized",
+        "BranchCoverage::AllOfParametrizer",
+        "BranchCoverage::Selected",
         "ImpactNodeCoverage::configuration",
         "ImpactNodeCoverage::execution",
         "ImpactTopology::nodes",
@@ -1588,22 +1586,20 @@ mod tests {
             assert_eq!(&rebuilt, attribution);
         }
 
-        fn branches(&mut self, branches: &ConcreteBranchCoverage) {
+        fn branches(&mut self, branches: &BranchCoverage) {
             match branches {
-                ConcreteBranchCoverage::All => self.see("ConcreteBranchCoverage::All"),
-                ConcreteBranchCoverage::Unparametrized => {
-                    self.see("ConcreteBranchCoverage::Unparametrized");
+                BranchCoverage::All => self.see("BranchCoverage::All"),
+                BranchCoverage::Unparametrized => {
+                    self.see("BranchCoverage::Unparametrized");
                 }
-                ConcreteBranchCoverage::AllOfParametrizer { .. } => {
-                    self.see("ConcreteBranchCoverage::AllOfParametrizer");
+                BranchCoverage::AllOfParametrizer { .. } => {
+                    self.see("BranchCoverage::AllOfParametrizer");
                 }
-                ConcreteBranchCoverage::Selected { parametrizer, keys } => {
-                    self.see("ConcreteBranchCoverage::Selected");
-                    let rebuilt = ConcreteBranchCoverage::selected(
-                        parametrizer.clone(),
-                        keys.as_slice().to_vec(),
-                    )
-                    .assured("a generated selection names a key");
+                BranchCoverage::Selected { parametrizer, keys } => {
+                    self.see("BranchCoverage::Selected");
+                    let rebuilt =
+                        BranchCoverage::selected(parametrizer.clone(), keys.as_slice().to_vec())
+                            .assured("a generated selection names a key");
                     assert_eq!(&rebuilt, branches);
                 }
             }
@@ -1794,7 +1790,7 @@ mod tests {
             self.topology(&effects.topology.after, within);
             for moved in &effects.ownership_moves {
                 self.see("ImpactEffects::ownership_moves");
-                assert_eq!(moved.node.branches, Some(ConcreteBranchCoverage::All));
+                assert_eq!(moved.node.branches, Some(BranchCoverage::All));
                 self.execution(&moved.node);
                 self.attribution(&moved.attribution, within);
             }

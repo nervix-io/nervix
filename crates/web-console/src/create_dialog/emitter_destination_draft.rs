@@ -24,6 +24,7 @@ use super::{
     emitter_draft::{EmitterDraftError, required},
     emitter_envelope_draft::ValueDraft,
     emitter_publication_draft::PublicationDraft,
+    ingestor_source_draft::RequestHeaderDraft,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -57,6 +58,8 @@ pub(super) struct EmitterDestinationDraft {
     pub(super) subject: String,
     pub(super) method: String,
     pub(super) path: String,
+    /// The `HEADERS` an HTTP request emitter fixes for every request it sends.
+    pub(super) request_headers: Vec<RequestHeaderDraft>,
     pub(super) routing_key: String,
     pub(super) qos: Option<vocabulary::MqttQos>,
     pub(super) send: Option<vocabulary::SqsSend>,
@@ -268,6 +271,35 @@ impl EmitterDestinationDraft {
         }
     }
 
+    /// Whether the entity offers `ON LOST IN FLIGHT` in the publishing mode the draft selected.
+    pub(super) fn lost_in_flight_offered(&self) -> bool {
+        let Some(kind) = self.kind else {
+            return false;
+        };
+        let Some(mode) = self.publication.kind else {
+            return false;
+        };
+        kind.capabilities().lost_in_flight.offered_in(mode)
+    }
+
+    /// Whether the action must be chosen independently of the client's transport.
+    pub(super) fn lost_in_flight_required(&self) -> bool {
+        let (Some(kind), Some(mode)) = (self.kind, self.publication.kind) else {
+            return false;
+        };
+        kind.capabilities()
+            .lost_in_flight
+            .requires_in_every_transport(mode)
+    }
+
+    /// Selects the publishing mode `mode`, dropping an `ON LOST IN FLIGHT` action it does not take.
+    pub(super) fn select_publishing(&mut self, mode: vocabulary::EmitterPublishingModeKind) {
+        self.publication.kind = Some(mode);
+        if !self.lost_in_flight_offered() {
+            self.publication.lost_in_flight = None;
+        }
+    }
+
     pub(super) fn publication_allowed(&self, mode: vocabulary::EmitterPublishingModeKind) -> bool {
         let Some(kind) = self.kind else {
             return false;
@@ -289,6 +321,11 @@ impl EmitterDestinationDraft {
             .ok_or_else(|| Report::new(EmitterDraftError::Missing("publishing mode")))?;
         if !kind.capabilities().accepts_publishing_mode_kind(publishing) {
             return Err(Report::new(EmitterDraftError::Invalid("publishing mode")));
+        }
+        if self.lost_in_flight_required() && self.publication.lost_in_flight.is_none() {
+            return Err(Report::new(EmitterDraftError::Missing(
+                "ON LOST IN FLIGHT action",
+            )));
         }
         let entity = self.build_entity(kind)?;
         if let Some(requirement) = entity.unmet_publishing() {
@@ -374,10 +411,13 @@ impl EmitterDestinationDraft {
             vocabulary::HttpRequestEmitter {
                 mode: self.publication.http()?,
                 client: self.client()?,
-                method: parse_expression(&self.method)
-                    .change_context(EmitterDraftError::Invalid("HTTP method expression"))?,
-                path: parse_expression(&self.path)
-                    .change_context(EmitterDraftError::Invalid("HTTP path expression"))?,
+                method: required(&self.method, "HTTP method")?,
+                path: required(&self.path, "HTTP path")?,
+                headers: self
+                    .request_headers
+                    .iter()
+                    .map(vocabulary::HttpRequestHeader::from)
+                    .collect(),
             },
         )))
     }

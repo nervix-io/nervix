@@ -3,7 +3,8 @@
 //! Layer: vocabulary.
 //!
 //! - **Owns.** The ClickHouse client and table emitter Models, their configuration and locator
-//!   rules, and the public mapped-value encoding contract.
+//!   rules, the public mapped-value encoding contract, and what each exception ClickHouse answers
+//!   with means for an insert.
 //! - **Depends on.** The shared emitter declarations and the names a body references.
 //! - **Must not know.** The ClickHouse driver or the row writer's implementation.
 
@@ -25,10 +26,11 @@ use crate::{
     ClientConfigEntry, ClientConfigSchemaError, ClientName, ConnectorKind, EmitterBatchLegality,
     EmitterBodyForm, EmitterClientReference, EmitterDeclaration, EmitterEntityBody,
     EmitterEntityCapabilities, EmitterReference, EmitterReferenceKind, EmitterValueMapping,
-    EmitterValueMappings, LocatorDeclaration, LocatorName,
+    EmitterValueMappings, LocatorDeclaration, LocatorName, ScalarEncoding, StoreEncoding,
+    StoreEncodings, StoreScalar,
 };
 
-configured_client!(ClickHouse: unpooled, config CLIENT_CONFIG, CreateClientClickHouse => ClickHouseConfigEntry);
+configured_client!(ClickHouse: request_limit, config CLIENT_CONFIG, CreateClientClickHouse => ClickHouseConfigEntry);
 
 /// The current keys this connector reads, shared by validation, completion and inspection.
 const CLIENT_CONFIG: crate::ClientConfigSchema = {
@@ -74,56 +76,38 @@ pub fn validate_clickhouse_client_config(
     CLIENT_CONFIG.validate_rendered(entries)
 }
 
-/// The public encoding of one family of mapped Plexus values in ClickHouse `JSONEachRow`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ClickHouseValueEncoding {
-    pub plexus_type: &'static str,
-    pub json_each_row: &'static str,
-}
-
-/// The types a `CLICKHOUSE TABLE` mapping admits and the bytes its row writer emits, and the one
-/// it declares rejected. `MappedValueType::Column` rejects any other inferred Arrow type before the
-/// emitter opens, including null-only, decimal, structured, dictionary, large-string and
-/// non-nanosecond timestamp values. A list is admitted only when its element type is admitted
-/// recursively.
-pub const CLICKHOUSE_VALUE_ENCODINGS: &[ClickHouseValueEncoding] = &[
-    ClickHouseValueEncoding {
-        plexus_type: "BOOL",
-        json_each_row: "JSON boolean",
-    },
-    ClickHouseValueEncoding {
-        plexus_type: "U8, I8, U16, I16, U32, I32, U64, I64",
-        json_each_row: "JSON integer number, including the full U64 range",
-    },
-    ClickHouseValueEncoding {
-        plexus_type: "F32",
-        json_each_row: "JSON number widened to F64; non-finite values are null",
-    },
-    ClickHouseValueEncoding {
-        plexus_type: "F64",
-        json_each_row: "JSON number; non-finite values are null",
-    },
-    ClickHouseValueEncoding {
-        plexus_type: "STRING",
-        json_each_row: "escaped JSON string",
-    },
-    ClickHouseValueEncoding {
-        plexus_type: "BYTES",
-        json_each_row: "raw octets in a JSON string, including inside lists",
-    },
-    ClickHouseValueEncoding {
-        plexus_type: "DATETIME",
-        json_each_row: "RFC 3339 JSON string",
-    },
-    ClickHouseValueEncoding {
-        plexus_type: "ARRAY<T>, VEC<T>",
-        json_each_row: "JSON array with recursive element encoding",
-    },
-    ClickHouseValueEncoding {
-        plexus_type: "DURATION, and a list of it",
-        json_each_row: "rejected: no ClickHouse column holds a DURATION losslessly",
-    },
-];
+/// The native types of values in a `CLICKHOUSE TABLE` insert, including array elements.
+/// The emitter checks each value against the destination column's declared type and precision.
+pub const CLICKHOUSE_STORE_ENCODINGS: StoreEncodings = {
+    use StoreEncoding as E;
+    use StoreScalar as S;
+    const VALUES: [ScalarEncoding; StoreScalar::COUNT] = [
+        ScalarEncoding::new(S::Bool, E::exact("Bool")),
+        ScalarEncoding::new(S::U8, E::exact("UInt8")),
+        ScalarEncoding::new(S::I8, E::exact("Int8")),
+        ScalarEncoding::new(S::U16, E::exact("UInt16")),
+        ScalarEncoding::new(S::I16, E::exact("Int16")),
+        ScalarEncoding::new(S::U32, E::exact("UInt32")),
+        ScalarEncoding::new(S::I32, E::exact("Int32")),
+        ScalarEncoding::new(S::U64, E::exact("UInt64")),
+        ScalarEncoding::new(S::I64, E::exact("Int64")),
+        ScalarEncoding::new(S::F32, E::exact("Float32, including NaN and infinities")),
+        ScalarEncoding::new(S::F64, E::exact("Float64, including NaN and infinities")),
+        ScalarEncoding::new(S::String, E::exact("UTF-8 bytes in String")),
+        ScalarEncoding::new(S::Bytes, E::exact("raw octets in String")),
+        ScalarEncoding::new(
+            S::Datetime,
+            E::exact("DateTime64, checked against the destination column's precision"),
+        ),
+        ScalarEncoding::new(
+            S::Duration,
+            E::Rejected {
+                reason: "no ClickHouse column holds a DURATION losslessly",
+            },
+        ),
+    ];
+    StoreEncodings::new(VALUES, "ClickHouse Array", VALUES)
+};
 
 pub type ClickHouseValueMapping = EmitterValueMapping;
 
@@ -138,30 +122,183 @@ pub struct ClickHouseTableEmitter {
     pub values: Vec<ClickHouseValueMapping>,
 }
 
+/// One answer of the exception table and what it means for the rows of an insert.
+const fn exception(
+    answer: &'static str,
+    outcome: crate::ConnectorOutcome,
+) -> crate::ExternalOutcomeDeclaration {
+    crate::ExternalOutcomeDeclaration {
+        answer: crate::ExternalResponseCode::Text(answer),
+        outcome,
+    }
+}
+
+/// What each answer ClickHouse gives a ClickHouse table emitter means, by the exception it names.
+///
+/// ClickHouse's HTTP interface answers a refusal with text only, which names its exception in
+/// parentheses after the message, such as `Table default.orders does not exist. (UNKNOWN_TABLE)`.
+/// Each row names one exception that way, and the emitter reads the exception the answer names
+/// last, because the message before it can quote the refused row. The name without its
+/// parentheses is what an error route reads as `error.external_code`.
+///
+/// A row the table will never take is refused for its rows: a value ClickHouse cannot parse as its
+/// column's type (the `CANNOT_PARSE_*` exceptions of a row's value), a null for a column that holds
+/// none, a string longer than its column and a violated constraint. A body larger than the HTTP
+/// interface accepts is refused as over the destination's limit, and names no exception. A setup the
+/// operator has to repair is a misconfiguration: a refused login (`AUTHENTICATION_FAILED`, and
+/// `REQUIRED_PASSWORD`, which ClickHouse answers a wrong password of its `default` user with), a
+/// missing privilege, a read-only user, and a database, table or mapped column that does not exist.
+/// Every other answer, and every failure ClickHouse did not answer, is transient.
+pub const CLICKHOUSE_EXCEPTION_NAMES: crate::ExternalCodeDeclaration =
+    crate::ExternalCodeDeclaration {
+        space: "ClickHouse exception name",
+        form: "upper-case words joined by underscores, the exception ClickHouse refused a row or \
+               the write with",
+        example: "VIOLATED_CONSTRAINT",
+        outcomes: &[
+            exception(
+                "(CANNOT_PARSE_TEXT)",
+                crate::ConnectorOutcome::RecordRejection,
+            ),
+            exception(
+                "(CANNOT_PARSE_ESCAPE_SEQUENCE)",
+                crate::ConnectorOutcome::RecordRejection,
+            ),
+            exception(
+                "(CANNOT_PARSE_QUOTED_STRING)",
+                crate::ConnectorOutcome::RecordRejection,
+            ),
+            exception(
+                "(CANNOT_PARSE_INPUT_ASSERTION_FAILED)",
+                crate::ConnectorOutcome::RecordRejection,
+            ),
+            exception(
+                "(CANNOT_PARSE_DATE)",
+                crate::ConnectorOutcome::RecordRejection,
+            ),
+            exception(
+                "(CANNOT_PARSE_DATETIME)",
+                crate::ConnectorOutcome::RecordRejection,
+            ),
+            exception(
+                "(CANNOT_PARSE_NUMBER)",
+                crate::ConnectorOutcome::RecordRejection,
+            ),
+            exception(
+                "(CANNOT_PARSE_UUID)",
+                crate::ConnectorOutcome::RecordRejection,
+            ),
+            exception(
+                "(CANNOT_PARSE_DOMAIN_VALUE_FROM_STRING)",
+                crate::ConnectorOutcome::RecordRejection,
+            ),
+            exception(
+                "(CANNOT_PARSE_BOOL)",
+                crate::ConnectorOutcome::RecordRejection,
+            ),
+            exception(
+                "(CANNOT_PARSE_IPV4)",
+                crate::ConnectorOutcome::RecordRejection,
+            ),
+            exception(
+                "(CANNOT_PARSE_IPV6)",
+                crate::ConnectorOutcome::RecordRejection,
+            ),
+            exception(
+                "(CANNOT_INSERT_NULL_IN_ORDINARY_COLUMN)",
+                crate::ConnectorOutcome::RecordRejection,
+            ),
+            exception(
+                "(TOO_LARGE_STRING_SIZE)",
+                crate::ConnectorOutcome::RecordRejection,
+            ),
+            exception(
+                "(VIOLATED_CONSTRAINT)",
+                crate::ConnectorOutcome::RecordRejection,
+            ),
+            exception(
+                CLICKHOUSE_PAYLOAD_TOO_LARGE,
+                crate::ConnectorOutcome::RecordRejection,
+            ),
+            exception(
+                CLICKHOUSE_REQUEST_ENTITY_TOO_LARGE,
+                crate::ConnectorOutcome::RecordRejection,
+            ),
+            exception(
+                "(AUTHENTICATION_FAILED)",
+                crate::ConnectorOutcome::Misconfiguration,
+            ),
+            exception(
+                "(REQUIRED_PASSWORD)",
+                crate::ConnectorOutcome::Misconfiguration,
+            ),
+            exception("(ACCESS_DENIED)", crate::ConnectorOutcome::Misconfiguration),
+            exception("(READONLY)", crate::ConnectorOutcome::Misconfiguration),
+            exception(
+                "(UNKNOWN_DATABASE)",
+                crate::ConnectorOutcome::Misconfiguration,
+            ),
+            exception("(UNKNOWN_TABLE)", crate::ConnectorOutcome::Misconfiguration),
+            exception(
+                "(NO_SUCH_COLUMN_IN_TABLE)",
+                crate::ConnectorOutcome::Misconfiguration,
+            ),
+            exception("(INCORRECT_DATA)", crate::ConnectorOutcome::Transient),
+            exception("(TYPE_MISMATCH)", crate::ConnectorOutcome::Transient),
+        ],
+    };
+
+/// The answer of an HTTP interface that refused an insert body as larger than it accepts, as the
+/// driver renders a `413` that carries no ClickHouse exception, under each name HTTP gives it.
+pub const CLICKHOUSE_PAYLOAD_TOO_LARGE: &str = "413 Payload Too Large";
+/// See [`CLICKHOUSE_PAYLOAD_TOO_LARGE`].
+pub const CLICKHOUSE_REQUEST_ENTITY_TOO_LARGE: &str = "413 Request Entity Too Large";
+
 /// What the connector of a CLICKHOUSE TABLE holds and how long it waits.
 const CLICKHOUSE_BOUNDS: DeclaredBounds = DeclaredBounds {
     buffers: &[],
-    waits: &[DeclaredWait {
-        wait: "an insert: connection, TLS, upload and the response",
-        bound: WaitBound::Key {
-            key: DeadlineKey::Timeout,
-            omitted: OmittedDeadline::Required,
+    waits: &[
+        DeclaredWait {
+            wait: "room to run a request when the client sets MAX REQUESTS",
+            bound: WaitBound::Unbounded,
         },
-    }],
+        DeclaredWait {
+            wait: "an insert: connection, TLS, upload and the response",
+            bound: WaitBound::Key {
+                key: DeadlineKey::Timeout,
+                omitted: OmittedDeadline::Required,
+            },
+        },
+        DeclaredWait {
+            wait: "the table's column description, a DESCRIBE TABLE query: connection, TLS and \
+                   the response",
+            bound: WaitBound::Key {
+                key: DeadlineKey::Timeout,
+                omitted: OmittedDeadline::Required,
+            },
+        },
+    ],
     driver_limits: &[],
 };
 
 impl EmitterDeclaration for ClickHouseTableEmitter {
+    const STORE_ENCODINGS: Option<&'static StoreEncodings> = Some(&CLICKHOUSE_STORE_ENCODINGS);
+
     const CAPABILITIES: EmitterEntityCapabilities = EmitterEntityCapabilities {
         events: crate::DeclaredEvents::NONE,
         instancing: crate::EmitterInstancingCapability::Instances,
         headers: None,
         reference: EmitterReferenceKind::Client(ConnectorKind::ClickHouse),
         body: EmitterBodyForm::Values,
-        payload: super::EmitterPayloadFormat::JsonEachRow,
+        payload: super::EmitterPayloadFormat::ClickHouseRowBinary,
         batch: EmitterBatchLegality::Required { maximum: None },
         requires_batch_transformation: false,
         publishing_modes: ClickHouseTablePublishingMode::KINDS,
+        lost_in_flight: crate::LostInFlightDeclaration::Partial(crate::PartialTransfers {
+            unit: crate::TransferUnit::ClickHouseInsertRows,
+            modes: &[crate::EmitterPublishingModeKind::RequestAck],
+            transports: crate::LostInFlightTransports::Any,
+        }),
         locator: Some(LocatorDeclaration {
             keywords: "TABLE",
             name: LocatorName::External(ClickHouseTableName::DECLARATION),
@@ -169,13 +306,7 @@ impl EmitterDeclaration for ClickHouseTableEmitter {
         options: &[],
         envelope: &[],
         properties: &[],
-        external_code: Some(crate::ExternalCodeDeclaration {
-            space: "ClickHouse exception name",
-            form: "upper-case words joined by underscores, the exception ClickHouse refused a row \
-                   with",
-            example: "VIOLATED_CONSTRAINT",
-            outcomes: &[],
-        }),
+        external_code: Some(CLICKHOUSE_EXCEPTION_NAMES),
         bounds: CLICKHOUSE_BOUNDS,
     };
 }
@@ -193,7 +324,7 @@ impl EmitterEntityBody for ClickHouseTableEmitter {
     }
 
     fn mapped_value_types(&self) -> Option<crate::MappedValueTypes> {
-        Some(crate::MappedValueTypes::Columns)
+        Self::STORE_ENCODINGS.map(crate::MappedValueTypes::Columns)
     }
 
     fn value_mappings(&self) -> EmitterValueMappings<'_> {

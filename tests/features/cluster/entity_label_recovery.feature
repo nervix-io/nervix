@@ -689,16 +689,14 @@ Feature: Entity labels through faults and recovery
       """
       CREATE SCHEMA event (tenant STRING, id STRING);
       CREATE SCHEMA tenant_key (tenant STRING);
-      CREATE PARAMETRIZER tenants SCHEMA tenant_key TTL 5m PARTITIONS 2;
+      CREATE PARAMETRIZER tenants SCHEMA tenant_key TTL 5m PARTITIONS 2 MAX BRANCHES 1024 EVICT LRU;
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (tenant string, id string);
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE RELAY events SCHEMA event PARAMETRIZED BY tenants;
       CREATE RELAY distinct_events SCHEMA event PARAMETRIZED BY tenants;
       CREATE KAFKA CLIENT kafka_main CONFIG {
-        'bootstrap.servers' = '{{kafka_addr}}',
-        'session.timeout.ms' = '6000',
-        'heartbeat.interval.ms' = '500'
-      };
+        'bootstrap.servers' = '{{kafka_addr}}'
+      } INGESTOR { 'session.timeout.ms' = '6000', 'heartbeat.interval.ms' = '500' };
       CREATE KAFKA TOPIC INGESTOR limited
         FROM kafka_main TOPIC 'labelled_rate_{{test_id}}'
         OFFSET BY CONSUMER GROUP 'labelled_rate_{{test_id}}' START AT EARLIEST
@@ -706,8 +704,7 @@ Feature: Entity labels through faults and recovery
         RATE LIMIT 2 PER 1s BURST 2
         ON QUIESCE SUSPEND DECODE USING event_codec
         TO events INHERIT ALL PARAMETRIZED BY tenants SET tenant = message.tenant
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE DEDUPLICATOR distinct_ids FROM events
         DEDUPLICATE ON input.id MAX TIME 5m PARAMETRIZED BY tenants
         TO distinct_events INHERIT ALL FLUSH IMMEDIATE;
@@ -815,7 +812,7 @@ Feature: Entity labels through faults and recovery
       CREATE SCHEMA metric ( value I32, tenant STRING );
       CREATE SCHEMA result ( tenant STRING OPTIONAL, note STRING OPTIONAL );
       CREATE SCHEMA tenant_branch ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 30m;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 30m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY raw_metrics SCHEMA metric PARAMETRIZED BY by_tenant;
       CREATE RELAY filtered_metrics SCHEMA result PARAMETRIZED BY by_tenant;
       CREATE CLIENT PRODUCER INGESTOR metric_in
@@ -824,8 +821,7 @@ Feature: Entity labels through faults and recovery
           ON QUIESCE SUSPEND
         TIMESTAMP NOW
         TO raw_metrics INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE WASM PROCESSOR filter_even_rows FROM raw_metrics
         USING RESOURCE wasm_filter VERSION LATEST
         FILE 'processors/filter_even.wasm'
@@ -834,8 +830,7 @@ Feature: Entity labels through faults and recovery
         MAX TABLE ELEMENTS 4096
         PARAMETRIZED BY by_tenant
         TO filtered_metrics
-        SET tenant = branch.tenant, note = coalesce(note, "even")
-        ON GLOBAL ERROR LOG;
+        SET tenant = branch.tenant, note = coalesce(note, "even");
       START;
       """
     When these Plexus commands are executed on the leader node

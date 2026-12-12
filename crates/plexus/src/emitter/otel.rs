@@ -132,7 +132,7 @@ fn mappings<'src>()
 }
 pub(super) fn logs_mode<'src>()
 -> impl Parser<'src, &'src [Token], OtelLogsPublishingMode, extra::Err<ParseError<'src>>> + Clone {
-    request_mode!(OtelLogsPublishingMode)
+    request_mode!(OtelLogsPublishingMode, OtelLogsEmitter)
 }
 pub(super) fn logs_body<'src>()
 -> impl Parser<'src, &'src [Token], ParsedDestination<OtelLogsEmitter>, extra::Err<ParseError<'src>>>
@@ -152,7 +152,7 @@ pub(super) fn logs_body<'src>()
 pub(super) fn traces_mode<'src>()
 -> impl Parser<'src, &'src [Token], OtelTracesPublishingMode, extra::Err<ParseError<'src>>> + Clone
 {
-    request_mode!(OtelTracesPublishingMode)
+    request_mode!(OtelTracesPublishingMode, OtelTracesEmitter)
 }
 pub(super) fn traces_body<'src>()
 -> impl Parser<'src, &'src [Token], ParsedDestination<OtelTracesEmitter>, extra::Err<ParseError<'src>>>
@@ -172,7 +172,7 @@ pub(super) fn traces_body<'src>()
 pub(super) fn metrics_mode<'src>()
 -> impl Parser<'src, &'src [Token], OtelMetricsPublishingMode, extra::Err<ParseError<'src>>> + Clone
 {
-    request_mode!(OtelMetricsPublishingMode)
+    request_mode!(OtelMetricsPublishingMode, OtelMetricsEmitter)
 }
 pub(super) fn metrics_body<'src>()
 -> impl Parser<'src, &'src [Token], ParsedDestination<OtelMetricsEmitter>, extra::Err<ParseError<'src>>>
@@ -269,9 +269,48 @@ mod tests {
 
     use meticulous::ResultExt as _;
     use nervix_models::{
-        OTEL_HISTOGRAM_VALUE_FIELDS, OTEL_LOG_VALUE_FIELDS, OTEL_NUMBER_VALUE_FIELDS,
-        OTEL_TRACE_VALUE_FIELDS, OtelValueField,
+        EmitterEntity, OTEL_HISTOGRAM_VALUE_FIELDS, OTEL_LOG_VALUE_FIELDS,
+        OTEL_NUMBER_VALUE_FIELDS, OTEL_TRACE_VALUE_FIELDS, OtelAggregationTemporality, OtelEmitter,
+        OtelLogsEmitter, OtelMetric, OtelMetricKind, OtelMetricsEmitter, OtelValueField,
     };
+
+    use crate::emitter::parse_create_emitter;
+
+    /// An Export request holds every record it carries while it is sent, so each OTEL emitter
+    /// bounds it with its own `BATCH`: a statement without one is refused.
+    #[test]
+    fn otel_emitters_require_a_batch_clause() {
+        for (entity, metric, values) in [
+            (
+                "LOGS",
+                "",
+                "'time' = input.event_ts, 'body' = input.message",
+            ),
+            ("TRACES", "", "'trace_id' = input.trace_id"),
+            (
+                "METRICS",
+                "METRIC 'requests' UNIT '1' GAUGE",
+                "'time' = input.event_ts, 'value' = input.value",
+            ),
+        ] {
+            let statement = |batch: &str| {
+                format!(
+                    "CREATE OTEL {entity} EMITTER telemetry FROM events TO collector {metric} \
+                     MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s VALUES {{{values}}} {batch} \
+                     FLUSH IMMEDIATE;"
+                )
+            };
+            let error = parse_create_emitter(&statement(""))
+                .expect_err("an OTEL emitter without BATCH is refused");
+            assert!(
+                format!("{error:?}").contains("BATCH"),
+                "{entity}: {error:?}"
+            );
+            let parsed = parse_create_emitter(&statement("BATCH MAX MESSAGES 100 MAX SIZE 1MiB"))
+                .assured("a batched OTEL emitter parses");
+            assert!(parsed.batch.is_some(), "{entity}");
+        }
+    }
 
     #[test]
     fn every_declared_otel_value_key_parses_and_keeps_its_written_order() {
@@ -320,11 +359,11 @@ mod tests {
             let text = format!(
                 "CREATE OTEL {signal} EMITTER outgoing FROM events TO collector {metric} MODE ACK \
                  RETRY POLICY BACKOFF 1s MAX 30s VALUES {{ {} }} ATTRIBUTES {{'nested' = [true, \
-                 false]}} RESOURCE {{'service.name' = 'nervix'}} SCOPE 'nervix' VERSION '1' FLUSH \
-                 IMMEDIATE ON GENERAL ERROR LOG;",
+                 false]}} RESOURCE {{'service.name' = 'nervix'}} SCOPE 'nervix' VERSION '1' BATCH \
+                 MAX MESSAGES 100 MAX SIZE 1MiB FLUSH IMMEDIATE;",
                 values.join(", ")
             );
-            let emitter = crate::emitter::parse_create_emitter(&text)
+            let emitter = parse_create_emitter(&text)
                 .assured("every declared signal field belongs to its VALUES grammar");
             let nervix_models::EmitterEntity::Otel(connector) = emitter.connector.as_ref() else {
                 panic!("the selected OTEL grammar produces its connector");
@@ -338,5 +377,146 @@ mod tests {
             let expected: Vec<_> = fields.iter().map(|field| field.key).collect();
             assert_eq!(keys, expected);
         }
+    }
+
+    fn otel_emitter(signal: &str, values: &str, tail: &str) -> String {
+        let (entity, option) = match signal {
+            "LOGS" | "TRACES" => (signal, ""),
+            _ => ("METRICS", signal),
+        };
+        format!(
+            "CREATE OTEL {entity} EMITTER telemetry FROM telemetry_relay TO otel_main {option} \
+             MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s VALUES {{{values}}} {tail} BATCH MAX \
+             MESSAGES 100 MAX SIZE 1MiB FLUSH IMMEDIATE;"
+        )
+    }
+
+    #[test]
+    fn parses_otel_logs_traces_and_metric_shapes() {
+        let logs = parse_create_emitter(&otel_emitter(
+            "LOGS",
+            "'time' = input.event_ts, 'body' = input.message",
+            "ATTRIBUTES {'service.instance.id' = input.instance_id} RESOURCE {'service.name' = \
+             'checkout'} SCOPE 'nervix/audit' VERSION '1.0'",
+        ))
+        .expect("OTEL logs emitter should parse");
+        let EmitterEntity::Otel(OtelEmitter::Logs(OtelLogsEmitter { mappings, .. })) =
+            logs.connector.as_ref()
+        else {
+            panic!("expected OTEL logs emitter");
+        };
+        assert_eq!(mappings.attributes.len(), 1);
+        assert_eq!(mappings.resource.len(), 1);
+        assert_eq!(
+            mappings.scope.as_ref().map(|scope| scope.name.as_str()),
+            Some("nervix/audit")
+        );
+
+        let traces = parse_create_emitter(&otel_emitter(
+            "TRACES",
+            "'trace_id' = input.trace_id, 'span_id' = input.span_id, 'name' = input.name, \
+             'start_time' = input.started_at, 'end_time' = input.finished_at",
+            "",
+        ))
+        .expect("OTEL traces emitter should parse");
+        assert!(matches!(
+            traces.connector.as_ref(),
+            EmitterEntity::Otel(OtelEmitter::Traces(_))
+        ));
+
+        let gauge = parse_create_emitter(&otel_emitter(
+            "METRIC 'queue.depth' UNIT '1' DESCRIPTION 'Pending work' GAUGE",
+            "'time' = input.observed_at, 'value' = input.depth",
+            "",
+        ))
+        .expect("OTEL gauge emitter should parse");
+        assert!(matches!(
+            gauge.connector.as_ref(),
+            EmitterEntity::Otel(OtelEmitter::Metrics(OtelMetricsEmitter {
+                metric: OtelMetric {
+                    kind: OtelMetricKind::Gauge,
+                    ..
+                },
+                ..
+            }))
+        ));
+
+        let sum = parse_create_emitter(&otel_emitter(
+            "METRIC 'http.requests' UNIT '1' SUM MONOTONIC DELTA",
+            "'time' = input.finished_at, 'start_time' = input.started_at, 'value' = input.count",
+            "",
+        ))
+        .expect("OTEL sum emitter should parse");
+        assert!(matches!(
+            sum.connector.as_ref(),
+            EmitterEntity::Otel(OtelEmitter::Metrics(OtelMetricsEmitter {
+                metric: OtelMetric {
+                    kind: OtelMetricKind::Sum {
+                        monotonic: true,
+                        temporality: OtelAggregationTemporality::Delta,
+                    },
+                    ..
+                },
+                ..
+            }))
+        ));
+
+        let histogram = parse_create_emitter(&otel_emitter(
+            "METRIC 'http.duration' UNIT 'ms' HISTOGRAM CUMULATIVE",
+            "'time' = input.observed_at, 'count' = input.count, 'bucket_counts' = \
+             input.bucket_counts, 'explicit_bounds' = input.bounds",
+            "",
+        ))
+        .expect("OTEL histogram emitter should parse");
+        assert!(matches!(
+            histogram.connector.as_ref(),
+            EmitterEntity::Otel(OtelEmitter::Metrics(OtelMetricsEmitter {
+                metric: OtelMetric {
+                    kind: OtelMetricKind::Histogram {
+                        temporality: OtelAggregationTemporality::Cumulative,
+                    },
+                    ..
+                },
+                ..
+            }))
+        ));
+    }
+
+    #[test]
+    fn rejects_invalid_otel_emitter_clause_surfaces() {
+        assert!(
+            parse_create_emitter(
+                "CREATE OTEL LOGS EMITTER telemetry FROM telemetry_relay TO otel_main  MODE ACK \
+                 RETRY POLICY BACKOFF 250ms MAX 30s BATCH MAX MESSAGES 100 MAX SIZE 1MiB FLUSH \
+                 IMMEDIATE;"
+            )
+            .is_err()
+        );
+        assert!(
+            parse_create_emitter(&otel_emitter(
+                "LOGS",
+                "'time' = input.event_ts, 'body' = input.message",
+                "RESOURCE {'service.name' = input.service_name}",
+            ))
+            .is_err()
+        );
+        assert!(
+            parse_create_emitter(
+                "CREATE OTEL LOGS EMITTER telemetry FROM telemetry_relay TO otel_main  MODE NO \
+                 ACK RETRY POLICY BACKOFF 250ms MAX 30s VALUES {'time' = input.event_ts, 'body' = \
+                 input.message} BATCH MAX MESSAGES 100 MAX SIZE 1MiB FLUSH IMMEDIATE ON GENERAL \
+                 ERROR LOG;"
+            )
+            .is_err()
+        );
+        assert!(
+            parse_create_emitter(
+                "CREATE OTEL LOGS EMITTER telemetry FROM telemetry_relay TO otel_main  MODE ACK \
+                 RETRY POLICY BACKOFF 250ms MAX 30s VALUES {'time' = input.event_ts, 'body' = \
+                 input.message} ENCODE USING telemetry_codec BATCH MAX MESSAGES 100 MAX SIZE 1MiB \
+                 FLUSH IMMEDIATE;"
+            )
+            .is_err()
+        );
     }
 }

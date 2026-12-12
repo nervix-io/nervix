@@ -23,7 +23,8 @@ Feature: Committed outward TLS algorithm policy
       ALTER CLUSTER SET TLS_CIPHER_SUITES = ('fips'), TLS_KEY_EXCHANGE_GROUPS = ('fips');
       """
     Then every native and console listener refuses the ChaCha20 and X25519 peer
-    And the retained restricted TLS connections still carry application traffic
+    When the next transport write on each retained connection has to wait once
+    Then the retained restricted TLS connections still carry application traffic
 
     Examples:
       | cluster_size |
@@ -59,7 +60,7 @@ Feature: Committed outward TLS algorithm policy
       CREATE HTTP ENDPOINT INGESTOR policy_ingestor
         FROM policy_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING policy_codec
-        TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT policy_client MOUNT policy_tls VERSION 1 CONFIG {
         'endpoint' = '{{http_receiver.policy_peer}}', 'timeout_ms' = 5000,
         'tls_ca_file' = '{{policy_tls}}/ca.pem'
@@ -67,7 +68,7 @@ Feature: Committed outward TLS algorithm policy
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         TO policy_client METHOD 'POST' PATH '/events'
         MODE ACK RETRY POLICY BACKOFF 250ms MAX 1s WITHOUT BODY
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       """
     Given constructions of emitter "published" are observed
     When these Plexus commands are executed
@@ -124,8 +125,7 @@ Feature: Committed outward TLS algorithm policy
       CREATE HTTP ENDPOINT INGESTOR http_notifications
         FROM notifications_endpoint MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
-        TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE REDIS CLIENT redis_main POOL SIZE MIN 0 MAX 1 MOUNT policy_tls VERSION 1 CONFIG {
         'addr' = '{{redis_restricted_tls_addr}}',
         'tls_ca_file' = '{{policy_tls}}/ca.pem',
@@ -136,13 +136,11 @@ Feature: Committed outward TLS algorithm policy
       CREATE REDIS PUBSUB INGESTOR redis_in
         FROM redis_main CHANNEL 'policy_in_{{test_id}}' MODE NO ACK
         ON QUIESCE DROP DECODE USING notification_codec
-        TO incoming INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        TO incoming INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE REDIS PUBSUB EMITTER redis_out FROM outgoing
         TO redis_main CHANNEL 'policy_out_{{test_id}}'
         MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 1s ENCODE USING notification_codec
-        INHERIT ALL FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        INHERIT ALL FLUSH IMMEDIATE;
       """
     Given constructions of emitter "redis_out" are observed
     When these Plexus commands are executed

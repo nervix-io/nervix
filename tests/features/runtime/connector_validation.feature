@@ -15,7 +15,7 @@ Feature: Nervix refuses connector declarations that cannot execute
         MODE ACK RETRY POLICY BACKOFF 10ms MAX 1s
         VALUES { 'time' = input.event_ts, 'body' = input.body }
         RESOURCE { 'service.name' = input.body }
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        BATCH MAX MESSAGES 100 MAX SIZE 1MiB FLUSH IMMEDIATE;
       """
 
     Examples:
@@ -39,7 +39,7 @@ Feature: Nervix refuses connector declarations that cannot execute
         VALUES { 'time' = input.event_ts, 'body' = input.body, 'severity_number' = input.severity }
         ATTRIBUTES { 'codes' = [1, 2], 'service' = input.body }
         RESOURCE { 'service.name' = 'example', 'attempts' = [1, 2] }
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        BATCH MAX MESSAGES 100 MAX SIZE 1MiB FLUSH IMMEDIATE;
       SHOW CREATE EMITTER outgoing;
       """
     Then the last command output contains
@@ -84,7 +84,7 @@ Feature: Nervix refuses connector declarations that cannot execute
         MODE ACK PARALLEL MAX 2 BATCH TIMEOUT <batch_timeout> ACK TIMEOUT <ack_timeout>
         RETRY POLICY BACKOFF <backoff> MAX <ceiling>
         ON QUIESCE SUSPEND DECODE USING event_codec
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       """
 
     Examples:
@@ -109,22 +109,22 @@ Feature: Nervix refuses connector declarations that cannot execute
       """
       CREATE <connector> <entity> EMITTER outgoing FROM events
         TO destination <entity> 'events'
-        MODE ACK RETRY POLICY BACKOFF 10ms MAX 1s
+        MODE ACK RETRY POLICY BACKOFF 10ms MAX 1s <lost_in_flight>
         VALUES { 'seq' = input.seq, 'seq' = input.seq }
         BATCH MAX MESSAGES 2 MAX SIZE 1MiB
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       """
 
     Examples:
-      | nodes | connector  | entity     | pool                  | address                                     | config                  |
-      | 1     | CLICKHOUSE | TABLE      |                       | http://127.0.0.1:8123                       | , 'timeout_ms' = '5000' |
-      | 3     | CLICKHOUSE | TABLE      |                       | http://127.0.0.1:8123                       | , 'timeout_ms' = '5000' |
-      | 1     | POSTGRES   | TABLE      | POOL SIZE MIN 1 MAX 2 | postgres://127.0.0.1/events?sslmode=disable |                         |
-      | 3     | POSTGRES   | TABLE      | POOL SIZE MIN 1 MAX 2 | postgres://127.0.0.1/events?sslmode=disable |                         |
-      | 1     | MYSQL      | TABLE      | POOL SIZE MIN 1 MAX 2 | mysql://127.0.0.1/events                    |                         |
-      | 3     | MYSQL      | TABLE      | POOL SIZE MIN 1 MAX 2 | mysql://127.0.0.1/events                    |                         |
-      | 1     | MONGODB    | COLLECTION | POOL SIZE MIN 1 MAX 2 | mongodb://127.0.0.1:27017                   | , 'database' = 'events' |
-      | 3     | MONGODB    | COLLECTION | POOL SIZE MIN 1 MAX 2 | mongodb://127.0.0.1:27017                   | , 'database' = 'events' |
+      | nodes | connector  | entity     | pool                  | address                                     | config                  | lost_in_flight           |
+      | 1     | CLICKHOUSE | TABLE      |                       | http://127.0.0.1:8123                       | , 'timeout_ms' = '5000' | ON LOST IN FLIGHT RESEND |
+      | 3     | CLICKHOUSE | TABLE      |                       | http://127.0.0.1:8123                       | , 'timeout_ms' = '5000' | ON LOST IN FLIGHT RESEND |
+      | 1     | POSTGRES   | TABLE      | POOL SIZE MIN 1 MAX 2 | postgres://127.0.0.1/events?sslmode=disable |                         |                          |
+      | 3     | POSTGRES   | TABLE      | POOL SIZE MIN 1 MAX 2 | postgres://127.0.0.1/events?sslmode=disable |                         |                          |
+      | 1     | MYSQL      | TABLE      | POOL SIZE MIN 1 MAX 2 | mysql://127.0.0.1/events                    |                         |                          |
+      | 3     | MYSQL      | TABLE      | POOL SIZE MIN 1 MAX 2 | mysql://127.0.0.1/events                    |                         |                          |
+      | 1     | MONGODB    | COLLECTION | POOL SIZE MIN 1 MAX 2 | mongodb://127.0.0.1:27017                   | , 'database' = 'events' |                          |
+      | 3     | MONGODB    | COLLECTION | POOL SIZE MIN 1 MAX 2 | mongodb://127.0.0.1:27017                   | , 'database' = 'events' |                          |
 
   Scenario Outline: OTEL mapped values require the declared exact type on <nodes> nodes
     Given a <nodes> node nervix cluster is started
@@ -140,7 +140,7 @@ Feature: Nervix refuses connector declarations that cannot execute
       CREATE OTEL LOGS EMITTER outgoing FROM events TO destination
         MODE ACK RETRY POLICY BACKOFF 10ms MAX 1s
         VALUES { 'time' = input.event_ts, 'body' = input.body, 'severity_number' = 9 }
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        BATCH MAX MESSAGES 100 MAX SIZE 1MiB FLUSH IMMEDIATE;
       """
 
     Examples:
@@ -162,7 +162,7 @@ Feature: Nervix refuses connector declarations that cannot execute
         FROM broker TOPIC 'Orders' OFFSET BY CONSUMER GROUP 'Readers' START AT LATEST
         MODE ACK SEQUENTIAL ACK TIMEOUT 1s RETRY POLICY BACKOFF 10ms MAX 1s
         ON QUIESCE SUSPEND DECODE USING event_codec
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       """
     When these Plexus statements fail with "BATCH TIMEOUT"
       """
@@ -201,7 +201,7 @@ Feature: Nervix refuses connector declarations that cannot execute
         FROM broker TOPIC 'Orders' OFFSET BY CONSUMER GROUP 'Readers' START AT LATEST
         MODE ACK SEQUENTIAL ACK TIMEOUT 1s RETRY POLICY BACKOFF 10ms MAX 1s
         ON QUIESCE SUSPEND DECODE USING event_codec
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       """
     When these Plexus statements fail with "ACK TIMEOUT must be greater than zero"
       """
@@ -244,7 +244,7 @@ Feature: Nervix refuses connector declarations that cannot execute
       CREATE KAFKA TOPIC EMITTER outgoing FROM events TO broker TOPIC 'Orders'
         MODE NO ACK RETRY POLICY BACKOFF 10ms MAX 1s ENCODE USING published_codec
         TIMESTAMP input.event_at SET seq = input.seq
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       """
     When these Plexus statements fail with "envelope TIMESTAMP requires an exact, non-null, non-sensitive DATETIME value"
       """
@@ -283,19 +283,19 @@ Feature: Nervix refuses connector declarations that cannot execute
       CREATE HTTP CLIENT api CONFIG { 'endpoint' = 'http://127.0.0.1:8080', 'timeout_ms' = 5000 };
       CREATE HTTP REQUEST EMITTER accepted_request FROM events TO api
         METHOD 'GET' PATH '/' MODE ACK RETRY POLICY BACKOFF 10ms MAX 1s WITHOUT BODY
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE KAFKA CLIENT broker CONFIG { 'bootstrap.servers' = '127.0.0.1:9092' };
       CREATE KAFKA TOPIC EMITTER outgoing FROM events TO broker TOPIC 'Orders'
         MODE NO ACK RETRY POLICY BACKOFF 10ms MAX 1s ENCODE USING event_codec
         INHERIT ALL BATCH MAX MESSAGES 2 MAX SIZE 1MiB
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       """
     When these Plexus statements fail with "found BATCH"
       """
       CREATE HTTP REQUEST EMITTER request FROM events TO api
         METHOD 'GET' PATH '/' MODE ACK RETRY POLICY BACKOFF 10ms MAX 1s WITHOUT BODY
         BATCH MAX MESSAGES 2 MAX SIZE 1MiB
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       """
     And these Plexus statements are executed on the leader node
       """

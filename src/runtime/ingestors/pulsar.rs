@@ -15,6 +15,8 @@
     nervix::layer(data_plane, reason = "owns the data plane boundary declared above")
 )]
 
+use std::borrow::Cow;
+
 use error_stack::ResultExt as _;
 use nervix_connector::{
     IngestorAckPolicy, IngestorConnector as _, IngestorHost, ResolvedClientConfig,
@@ -57,11 +59,10 @@ impl IngestorComposition for PulsarTopicIngestorStartPlan {
         self,
         unit: &ComposedUnit<'_>,
         client: ResolvedClientConfig,
-        host: &IngestorHost,
+        _host: &IngestorHost,
     ) -> error_stack::Result<PulsarTopicIngestorPlan, IngestorStartError> {
-        PulsarTopicIngestorPlan::connect(self.settings(&client.entries, unit.ingestor), host)
-            .await
-            .change_context_lazy(|| unit.ingestor.initialize_failure())
+        let settings = self.settings(Cow::Owned(client.entries), unit.ingestor);
+        Ok(PulsarTopicIngestorPlan::new(settings))
     }
 }
 
@@ -79,7 +80,8 @@ struct RetiringPulsarSubscription<'a> {
 
 impl RetiringPulsarSubscription<'_> {
     fn settings(&self) -> PulsarTopicIngestorSettings<'_> {
-        self.source.settings(&self.client.entries, self.ingestor)
+        self.source
+            .settings(Cow::Borrowed(&self.client.entries), self.ingestor)
     }
 
     /// The failure of this ingestor's retirement.
@@ -133,9 +135,7 @@ impl Runtime {
     async fn remove_pulsar_subscription(&self, owners: Vec<&RetiringPulsarSubscription<'_>>) {
         let connecting = owners
             .iter()
-            .map(|owner| {
-                PulsarTopicIngestorPlan::connect_removal(owner.settings(), owner.host.handle())
-            })
+            .map(|owner| PulsarSubscriptionRemoval::connect(owner.settings(), owner.host.handle()))
             .collect();
         let removed = PulsarSubscriptionRemoval::remove_each(connecting).await;
         for (owner, removed) in owners.iter().zip(removed) {
@@ -179,9 +179,9 @@ impl Runtime {
                 .change_context(IngestorConnectorStartError::ClientConfiguration)
                 .change_context_lazy(context)?;
             let retained = source
-                .settings(&client.entries, ingestor)
+                .settings(Cow::Borrowed(&client.entries), ingestor)
                 .reads_same_subscription(
-                    &replacement.settings(&replacement_client.entries, ingestor),
+                    &replacement.settings(Cow::Borrowed(&replacement_client.entries), ingestor),
                 )
                 .change_context_lazy(context)?;
             if retained {
@@ -204,7 +204,7 @@ impl PulsarTopicIngestorStartPlan {
     /// on the broker.
     fn settings<'a>(
         &'a self,
-        config: &'a [ClientConfigEntry],
+        config: Cow<'a, [ClientConfigEntry]>,
         ingestor: &IngestorSpec,
     ) -> PulsarTopicIngestorSettings<'a> {
         // A mode without an acknowledgement tree reads one message at a time, so only an

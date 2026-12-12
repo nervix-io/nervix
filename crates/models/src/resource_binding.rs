@@ -80,7 +80,7 @@ macro_rules! impl_client_resource_versions {
 impl_client_resource_versions! {
     CreateClientKafka {};
     CreateClientPulsar {};
-    CreateClientHttp {};
+    CreateClientHttp { max_requests };
     CreateClientSentry {};
     CreateClientOtel {};
     CreateClientPrometheus {};
@@ -90,7 +90,7 @@ impl_client_resource_versions! {
     CreateClientZeroMq {};
     CreateClientSqs {};
     CreateClientSyslog {};
-    CreateClientClickHouse {};
+    CreateClientClickHouse { max_requests };
     CreateClientS3 {};
     CreateClientGcs {};
     CreateClientAzureBlob {};
@@ -308,6 +308,7 @@ impl<Version> CreateInferencer<Version> {
             mode: self.mode,
             filter_where: self.filter_where,
             materialized_state: self.materialized_state,
+            error_arms: self.error_arms,
         })
     }
 }
@@ -331,11 +332,11 @@ impl<Version> CreateWasmProcessor<Version> {
             resource_version,
             file: self.file,
             limits: self.limits,
-            global_error_policy: self.global_error_policy,
             rejected_state_policy: self.rejected_state_policy,
             mode: self.mode,
             filter_where: self.filter_where,
             materialized_state: self.materialized_state,
+            error_arms: self.error_arms,
         })
     }
 }

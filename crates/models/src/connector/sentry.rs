@@ -51,6 +51,8 @@ const CLIENT_CONFIG: crate::ClientConfigSchema = {
     ClientConfigSchema::new(
         &[
             K::required("dsn", V::Url(&["http", "https"])).secret(),
+            K::HTTP2_CONNECTION_WINDOW,
+            K::HTTP2_STREAM_WINDOW,
             K::required("timeout_ms", V::Milliseconds),
             K::TLS_CA,
             K::TLS_CERT,
@@ -90,7 +92,7 @@ impl SentryEventEmitter {
 
 /// What the connector of a SENTRY EVENT holds and how long it waits.
 const SENTRY_BOUNDS: DeclaredBounds = DeclaredBounds {
-    buffers: &[],
+    buffers: &[super::bounds::HTTP2_RESPONSE_WINDOW],
     waits: &[DeclaredWait {
         wait: "a request: name resolution, connection, TLS and the response headers",
         bound: WaitBound::Key {
@@ -155,6 +157,7 @@ impl EmitterDeclaration for SentryEventEmitter {
         batch: EmitterBatchLegality::Optional { maximum: None },
         requires_batch_transformation: true,
         publishing_modes: SentryEventPublishingMode::KINDS,
+        lost_in_flight: crate::LostInFlightDeclaration::Refused,
         locator: None,
         options: &[OptionDeclaration {
             keywords: "PLATFORM",

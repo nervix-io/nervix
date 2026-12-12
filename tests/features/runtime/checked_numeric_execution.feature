@@ -39,8 +39,7 @@ Feature: Checked numeric execution
         TO operands
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+          FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       CREATE JUNCTION compute
         FROM operands
         UNPARAMETRIZED
@@ -141,8 +140,7 @@ Feature: Checked numeric execution
         TO narrow_operands
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+          FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       CREATE JUNCTION compute_narrow
         FROM narrow_operands
         UNPARAMETRIZED
@@ -240,8 +238,7 @@ Feature: Checked numeric execution
         TO measurements
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+          FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       CREATE JUNCTION derive
         FROM measurements
         UNPARAMETRIZED
@@ -309,7 +306,7 @@ Feature: Checked numeric execution
       CREATE SCHEMA operand_id_branch (
         id STRING
       );
-      CREATE PARAMETRIZER by_operand_id SCHEMA operand_id_branch TTL 5m;
+      CREATE PARAMETRIZER by_operand_id SCHEMA operand_id_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY operands SCHEMA operand UNPARAMETRIZED;
       CREATE RELAY partitioned_operands SCHEMA operand PARAMETRIZED BY by_operand_id;
       CREATE RELAY numeric_errors SCHEMA numeric_error UNPARAMETRIZED;
@@ -321,8 +318,7 @@ Feature: Checked numeric execution
         TO operands
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+          FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       CREATE REINGESTOR partition_operands
         FROM operands
         TO partitioned_operands
@@ -337,7 +333,8 @@ Feature: Checked numeric execution
       CREATE ZEROMQ CLIENT zeromq_main
         CONFIG {
           'addr' = '{{zeromq_emit_addr}}',
-          'bind' = 'false'
+          'bind' = 'false',
+          'max_message_size' = '16777216'
         };
       CREATE ZEROMQ PUSH EMITTER operand_emitter
         FROM operands
@@ -347,8 +344,7 @@ Feature: Checked numeric execution
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
         ON ANY ERROR SEND TO numeric_errors
         SET input_id = input.id,
-            error_message = error.message
-        ON GENERAL ERROR LOG;
+            error_message = error.message;
       CREATE SUBSCRIPTION partitioned_operands_subscription TO partitioned_operands;
       CREATE SUBSCRIPTION numeric_errors_subscription TO numeric_errors;
       START;

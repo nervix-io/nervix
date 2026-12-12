@@ -21,7 +21,7 @@ use super::*;
 use crate::{
     ClientConfigEntry, ClientConfigPresence, ClientConfigSchemaError, ClientConfigValue,
     ClientPooling, EmitterEntityKind, EmitterPublishingModeKind, ExternalNameError,
-    IngestorEntityKind, RuntimeCapability, ZeroMqIngestorEntity,
+    IngestorEntityKind, LostInFlightAction, RuntimeCapability, ZeroMqIngestorEntity,
 };
 
 #[rstest]
@@ -205,10 +205,18 @@ fn queue_ingestion_declares_current_consumer_modes_and_transport_bounds() {
             name: LocatorName::External(RabbitMqQueueName::DECLARATION),
         })
     );
-    assert_eq!(declaration.bounds.buffers.len(), 2);
-    assert_eq!(declaration.bounds.buffers[0].bound, BufferBound::Unbounded);
+    assert_eq!(declaration.bounds.buffers.len(), 4);
     assert_eq!(
-        declaration.bounds.buffers[1].bound,
+        declaration.bounds.buffers[0].bound,
+        BufferBound::Bounded {
+            capacity: BufferCapacity::Setting("32 times frame_max each way"),
+            overflow: BufferOverflow::Backpressure,
+        }
+    );
+    assert_eq!(declaration.bounds.buffers[1].bound, BufferBound::Unbounded);
+    assert_eq!(declaration.bounds.buffers[2].bound, BufferBound::Unbounded);
+    assert_eq!(
+        declaration.bounds.buffers[3].bound,
         BufferBound::Bounded {
             capacity: BufferCapacity::Setting(
                 "1 under NO ACK and ACK SEQUENTIAL; ACK PARALLEL MAX otherwise, at most 65,535",
@@ -258,6 +266,16 @@ fn queue_emission_declares_codec_batches_and_broker_confirmation_modes() {
             EmitterPublishingModeKind::BrokerAck,
         ]
     );
+    assert!(
+        declaration
+            .lost_in_flight
+            .requires_in_every_transport(EmitterPublishingModeKind::NoAck)
+    );
+    assert!(
+        !declaration
+            .lost_in_flight
+            .offered_in(EmitterPublishingModeKind::BrokerAck)
+    );
     assert_eq!(
         declaration.headers,
         Some(HeaderModel::exact(HeaderLayout::SortedByName))
@@ -306,19 +324,34 @@ fn assert_emitter_envelope(declaration: EmitterEntityCapabilities) {
     );
 }
 
-/// Both emitter entities hold the same two buffers: the confirmation window, and the messages the
-/// broker returns under MANDATORY, which a write reads before it ends.
+/// Both emitter entities hold the same buffers: Lapin's receive and send buffers, the frames of the
+/// publishes it queues, the confirmation window, and the messages the broker returns under
+/// MANDATORY, which a write reads before it ends.
 fn assert_emitter_buffers(bounds: DeclaredBounds) {
-    assert_eq!(bounds.buffers.len(), 2);
+    assert_eq!(bounds.buffers.len(), 4);
     assert_eq!(
         bounds.buffers[0].bound,
+        BufferBound::Bounded {
+            capacity: BufferCapacity::Setting("32 times frame_max each way"),
+            overflow: BufferOverflow::Backpressure,
+        }
+    );
+    assert_eq!(
+        bounds.buffers[1].bound,
+        BufferBound::Bounded {
+            capacity: BufferCapacity::Setting("the publishes awaiting confirmation"),
+            overflow: BufferOverflow::Backpressure,
+        }
+    );
+    assert_eq!(
+        bounds.buffers[2].bound,
         BufferBound::Bounded {
             capacity: BufferCapacity::Setting("ACK PARALLEL MAX, 1 under ACK SEQUENTIAL"),
             overflow: BufferOverflow::Backpressure,
         }
     );
     assert_eq!(
-        bounds.buffers[1].bound,
+        bounds.buffers[3].bound,
         BufferBound::Bounded {
             capacity: BufferCapacity::Setting("the messages of one write"),
             overflow: BufferOverflow::Backpressure,
@@ -380,6 +413,7 @@ fn exchange_emission_declares_its_locator_routing_key_and_the_queue_emitters_con
     assert_eq!(declaration.batch, queue.batch);
     assert!(!declaration.requires_batch_transformation);
     assert_eq!(declaration.publishing_modes, queue.publishing_modes);
+    assert_eq!(declaration.lost_in_flight, queue.lost_in_flight);
     assert_eq!(declaration.headers, queue.headers);
     assert_eq!(
         declaration.locator,
@@ -420,6 +454,9 @@ fn exchange_emission_declares_its_locator_routing_key_and_the_queue_emitters_con
             RuntimeCapability::Publishing(EmitterPublishingModeKind::NoAck),
             RuntimeCapability::Publishing(EmitterPublishingModeKind::BrokerAck),
             RuntimeCapability::GiveUp,
+            RuntimeCapability::LostInFlight(LostInFlightAction::Resend),
+            RuntimeCapability::LostInFlight(LostInFlightAction::AssumeDelivered),
+            RuntimeCapability::LostInFlight(LostInFlightAction::Fail),
             RuntimeCapability::Option {
                 keywords: "ROUTING KEY"
             },
@@ -461,6 +498,7 @@ fn only_an_exchange_emitter_computes_a_routing_key() {
                     max_backoff: "30s".to_string(),
                 },
                 give_up_after: None,
+                lost_in_flight: Some(crate::LostInFlightAction::Resend),
             },
         },
         client: ClientName::parse("broker").assured("broker is a client name"),
@@ -481,6 +519,7 @@ fn only_an_exchange_emitter_computes_a_routing_key() {
                     max_backoff: "30s".to_string(),
                 },
                 give_up_after: None,
+                lost_in_flight: Some(crate::LostInFlightAction::Resend),
             },
         },
         client: ClientName::parse("broker").assured("broker is a client name"),

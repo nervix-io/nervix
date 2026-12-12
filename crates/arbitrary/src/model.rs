@@ -9,11 +9,12 @@ use crate::Arbitrary;
 
 /// Builds an unpooled client of the named type from the parts every client declares.
 macro_rules! unpooled_client {
-    ($arbitrary:ident, $Variant:ident, $Client:ident) => {{
+    ($arbitrary:ident, $Variant:ident, $Client:ident $(, $field:ident = $value:expr)?) => {{
         let parts = $arbitrary.client_parts();
         Model::$Variant(nervix_models::$Client {
             labels: Default::default(),
             name: parts.name,
+            $($field: $value,)?
             mount: parts.mount,
             config: parts.config,
         })
@@ -210,7 +211,14 @@ impl Arbitrary<'_> {
             ModelVariant::Codec => Model::Codec(self.create_codec()),
             ModelVariant::ClientKafka => unpooled_client!(self, ClientKafka, CreateClientKafka),
             ModelVariant::ClientPulsar => unpooled_client!(self, ClientPulsar, CreateClientPulsar),
-            ModelVariant::ClientHttp => unpooled_client!(self, ClientHttp, CreateClientHttp),
+            ModelVariant::ClientHttp => {
+                unpooled_client!(
+                    self,
+                    ClientHttp,
+                    CreateClientHttp,
+                    max_requests = self.client_max_requests()
+                )
+            }
             ModelVariant::ClientSentry => unpooled_client!(self, ClientSentry, CreateClientSentry),
             ModelVariant::ClientOtel => unpooled_client!(self, ClientOtel, CreateClientOtel),
             ModelVariant::ClientPrometheus => {
@@ -227,7 +235,12 @@ impl Arbitrary<'_> {
             ModelVariant::ClientWebsockets => Model::ClientWebsockets(self.websockets_client()),
             ModelVariant::ClientSyslog => unpooled_client!(self, ClientSyslog, CreateClientSyslog),
             ModelVariant::ClientClickHouse => {
-                unpooled_client!(self, ClientClickHouse, CreateClientClickHouse)
+                unpooled_client!(
+                    self,
+                    ClientClickHouse,
+                    CreateClientClickHouse,
+                    max_requests = self.client_max_requests()
+                )
             }
             ModelVariant::ClientPostgres => {
                 pooled_client!(self, ClientPostgres, CreateClientPostgres)

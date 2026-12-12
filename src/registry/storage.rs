@@ -28,9 +28,10 @@ use meticulous::OptionExt;
 #[cfg(test)]
 use nervix_models::{AlterRelay, DropModel};
 use nervix_models::{
-    ClusterSchedule, CreateAvroWireSchema, CreateCodec, CreateDeduplicator, CreateEmitter,
-    CreateGenerator, CreateIngestor, CreateJunction, CreateParametrizer, CreatePlacement,
-    CreateReingestor, CreateRelay, CreateReorderer, CreateSchema, DomainName,
+    ClusterSchedule, CreateAvroWireSchema, CreateCodec, CreateCorrelator, CreateDeduplicator,
+    CreateEmitter, CreateGenerator, CreateInferencer, CreateIngestor, CreateJunction,
+    CreateParametrizer, CreatePlacement, CreateReingestor, CreateRelay, CreateReorderer,
+    CreateSchema, CreateWasmProcessor, CreateWindowProcessor, DomainName,
     EmitterPayloadPresentation, Model, ModelIndex, ModelKind, ModelName, NodeRef,
     RequestedResourceVersion, TransactionModelTransition, UniquelyKindedModel,
 };
@@ -604,10 +605,10 @@ impl Registry {
                         domain = domain.as_str(),
                         model = alter.parametrizer.as_str(),
                         kind = ModelKind::Parametrizer.as_str(),
-                        "staging branch alter from batch"
+                        "staging parametrizer alter from batch"
                     );
 
-                    let Some(branch) =
+                    let Some(parametrizer) =
                         candidate.configured_mut::<CreateParametrizer>(alter.parametrizer.clone())
                     else {
                         return Err(Report::new(RegistryError::NotFound {
@@ -615,7 +616,7 @@ impl Registry {
                             identifier: alter.parametrizer.as_str().to_string(),
                         }));
                     };
-                    branch.apply_alter(alter).map_err(|rejection| {
+                    parametrizer.apply_alter(alter).map_err(|rejection| {
                         RegistryError::invalid_model(domain, alter.parametrizer.as_str(), rejection)
                     })?;
                 }
@@ -677,6 +678,94 @@ impl Registry {
                     };
                     reorderer.apply_alter(alter).map_err(|rejection| {
                         RegistryError::invalid_model(domain, alter.reorderer.as_str(), rejection)
+                    })?;
+                }
+                RegistryMutation::AlterWindowProcessor(alter) => {
+                    info!(
+                        domain = domain.as_str(),
+                        model = alter.window_processor.as_str(),
+                        kind = ModelKind::WindowProcessor.as_str(),
+                        "staging window processor alter from batch"
+                    );
+
+                    let Some(window_processor) = candidate
+                        .configured_mut::<CreateWindowProcessor>(alter.window_processor.clone())
+                    else {
+                        return Err(Report::new(RegistryError::NotFound {
+                            domain: domain.as_str().to_string(),
+                            identifier: alter.window_processor.as_str().to_string(),
+                        }));
+                    };
+                    window_processor.apply_alter(alter).map_err(|rejection| {
+                        RegistryError::invalid_model(
+                            domain,
+                            alter.window_processor.as_str(),
+                            rejection,
+                        )
+                    })?;
+                }
+                RegistryMutation::AlterCorrelator(alter) => {
+                    info!(
+                        domain = domain.as_str(),
+                        model = alter.correlator.as_str(),
+                        kind = ModelKind::Correlator.as_str(),
+                        "staging correlator alter from batch"
+                    );
+
+                    let Some(correlator) =
+                        candidate.configured_mut::<CreateCorrelator>(alter.correlator.clone())
+                    else {
+                        return Err(Report::new(RegistryError::NotFound {
+                            domain: domain.as_str().to_string(),
+                            identifier: alter.correlator.as_str().to_string(),
+                        }));
+                    };
+                    correlator.apply_alter(alter).map_err(|rejection| {
+                        RegistryError::invalid_model(domain, alter.correlator.as_str(), rejection)
+                    })?;
+                }
+                RegistryMutation::AlterInferencer(alter) => {
+                    info!(
+                        domain = domain.as_str(),
+                        model = alter.inferencer.as_str(),
+                        kind = ModelKind::Inferencer.as_str(),
+                        "staging inferencer alter from batch"
+                    );
+
+                    let Some(inferencer) =
+                        candidate.configured_mut::<CreateInferencer>(alter.inferencer.clone())
+                    else {
+                        return Err(Report::new(RegistryError::NotFound {
+                            domain: domain.as_str().to_string(),
+                            identifier: alter.inferencer.as_str().to_string(),
+                        }));
+                    };
+                    inferencer.apply_alter(alter).map_err(|rejection| {
+                        RegistryError::invalid_model(domain, alter.inferencer.as_str(), rejection)
+                    })?;
+                }
+                RegistryMutation::AlterWasmProcessor(alter) => {
+                    info!(
+                        domain = domain.as_str(),
+                        model = alter.wasm_processor.as_str(),
+                        kind = ModelKind::WasmProcessor.as_str(),
+                        "staging WASM processor alter from batch"
+                    );
+
+                    let Some(wasm_processor) = candidate
+                        .configured_mut::<CreateWasmProcessor>(alter.wasm_processor.clone())
+                    else {
+                        return Err(Report::new(RegistryError::NotFound {
+                            domain: domain.as_str().to_string(),
+                            identifier: alter.wasm_processor.as_str().to_string(),
+                        }));
+                    };
+                    wasm_processor.apply_alter(alter).map_err(|rejection| {
+                        RegistryError::invalid_model(
+                            domain,
+                            alter.wasm_processor.as_str(),
+                            rejection,
+                        )
                     })?;
                 }
                 RegistryMutation::AlterEmitter(alter) => {
@@ -1686,7 +1775,7 @@ fn deserialize_value(bytes: &[u8]) -> Result<Model, Report<RegistryError>> {
 }
 
 // The header identifies the current persisted Model shape before archive decoding.
-const MODEL_ARCHIVE_HEADER: &[u8; 16] = b"NERVIX ERROR ARM";
+const MODEL_ARCHIVE_HEADER: &[u8; 16] = b"NERVIX ARMS CCFG";
 #[cfg_attr(
     nervix_lint,
     nervix::constant(

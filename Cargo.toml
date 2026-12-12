@@ -24,6 +24,7 @@ benchmarks = ["dep:nervix-connector-fake"]
 # recorded and ends the process. A diagnostic artifact, never a release product.
 deloxide = [
   "nervix-tls/deloxide",
+  "nervix-storage-keys/deloxide",
   "dep:nervix-deadlock",
   "nervix-deadlock/deloxide",
   "nervix-primitives/deloxide",
@@ -44,9 +45,15 @@ deloxide-stress = [
   "nervix-primitives/deloxide-stress",
   "nervix-rate-limit/deloxide-stress",
 ]
+# Builds the FIPS server: every crate that links AWS-LC selects AWS-LC's FIPS module from
+# aws-lc-fips-sys in place of aws-lc-sys (aws-lc-rs, the crypto boundary and librdkafka), and the
+# server refuses to start unless that module runs in approved mode. `just ratchet` holds the
+# selection; docs/src/cryptography.md owns the rule.
+fips = ["nervix-crypto/fips", "nervix-connector-kafka/fips"]
 # Selects Loom's primitives for the whole graph, and runs the Loom models of the server's owners.
 loom = [
   "nervix-tls/loom",
+  "nervix-storage-keys/loom",
   "nervix-connector-fake?/loom",
   "nervix-interconnect/loom",
   "nervix-consensus/loom",
@@ -59,6 +66,7 @@ loom = [
 # I/O modules remain Tokio's real implementations, outside every model.
 shuttle = [
   "nervix-tls/shuttle",
+  "nervix-storage-keys/shuttle",
   "nervix-connector-fake?/shuttle",
   "dep:shuttle",
   "nervix-client-core/shuttle",
@@ -93,6 +101,7 @@ shuttle = [
 # Test-only feature used by the standard test recipes for fault injection, random multinode
 # scheduling, and lower intentionally expensive password hashing parameters.
 testing = [
+  "nervix-interconnect/testing",
   "dep:nervix-connector-fake",
   "nervix-connector-kafka/testing",
   "nervix-connector-syslog/testing",
@@ -105,9 +114,9 @@ anyhow = { workspace = true }
 apache-avro = { workspace = true }
 arch-into = { workspace = true }
 arrow-arith = { workspace = true }
-arrow-array = { workspace = true }
-arrow-buffer = { workspace = true }
-arrow-data = { workspace = true }
+arrow-array = { workspace = true, features = ["pool"] }
+arrow-buffer = { workspace = true, features = ["pool"] }
+arrow-data = { workspace = true, features = ["pool"] }
 arrow-ipc = { workspace = true }
 arrow-ord = { workspace = true }
 arrow-schema = { workspace = true }
@@ -197,11 +206,13 @@ nervix-rate-limit = { workspace = true }
 nervix-recovery = { workspace = true }
 nervix-roto = { workspace = true }
 nervix-simd-kernels = { workspace = true }
+nervix-storage-keys = { workspace = true }
 nervix-tls = { workspace = true }
 nervix-vm = { workspace = true }
 nervix-wasm = { workspace = true }
 nix = { workspace = true, features = ["fs"] }
 nonzero_ext = { workspace = true }
+notify = { workspace = true }
 num-rational = { workspace = true }
 nvml-wrapper = { workspace = true }
 opentelemetry = { workspace = true }
@@ -329,12 +340,22 @@ required-features = ["benchmarks"]
 
 [[bench]]
 harness = false
+name = "processor_branches"
+required-features = ["benchmarks"]
+
+[[bench]]
+harness = false
 name = "window_sketches"
 required-features = ["benchmarks"]
 
 [[bench]]
 harness = false
 name = "window_collection"
+required-features = ["benchmarks"]
+
+[[bench]]
+harness = false
+name = "window_row_admission"
 required-features = ["benchmarks"]
 
 [[bench]]
@@ -412,6 +433,7 @@ members = [
   "crates/recovery",
   "crates/relay-channel",
   "crates/simd-kernels",
+  "crates/storage-keys",
   "crates/test-environment",
   "crates/nervix-cli",
   "examples/paced-simulation/rust",
@@ -429,6 +451,7 @@ version = "0.1.0-dev"
 unexpected_cfgs = { level = "warn", check-cfg = [
   "cfg(tokio_unstable)",
   "cfg(nervix_lint)",
+  "cfg(kani)",
 ] }
 
 [workspace.lints.clippy]
@@ -470,9 +493,8 @@ axum = { version = "0.8.9", default-features = false, features = [
   "json",
   "tokio",
 ] }
-jose-b64 = { version = "0.1.2", default-features = false, features = ["json"] }
-jose-jws = { version = "0.1.2", default-features = false }
-jsonwebtoken = { version = "11.1.0", default-features = false, features = [
+# RFC 9964 support and key-import fixes live in the maintained Nervix integration branch.
+jsonwebtoken = { git = "https://github.com/nervix-io/jsonwebtoken.git", rev = "2529d56b4769837a11e29e9375827db1cb60f6f3", default-features = false, features = [
   "aws_lc_rs",
 ] }
 num-rational = { version = "0.4.2", default-features = false, features = [
@@ -526,9 +548,10 @@ ciborium = "0.2"
 ciborium-ll = "0.2"
 clap = "4.6.0"
 clap_complete = "4.6.0"
-# The maintained fork uploads external tables with a query. Query 07 tracks returning to a
-# released driver once the support lands upstream.
-clickhouse = { git = "https://github.com/nervix-io/clickhouse-rs.git", rev = "b31185dfac025735ffc312954b96ed4f421fd7d9", default-features = true }
+# The maintained fork uploads external tables with a query and reports when a formatted insert
+# starts uploading. Query 07 tracks returning to a released driver once it supports both.
+clickhouse = { git = "https://github.com/nervix-io/clickhouse-rs.git", rev = "e5a3c5b9c37a1aa90b3c04cd3463b0fc7f7adc84", default-features = true }
+clickhouse_rowbinary = "0.1"
 combine = { version = "4.6.8", features = ["tokio"] }
 concurrent-queue = "2.5.0"
 console_error_panic_hook = "0.1"
@@ -567,6 +590,8 @@ hickory-proto = { version = "0.26.3", default-features = false, features = [
 hickory-resolver = { version = "0.26.3", default-features = false, features = [
   "tokio",
 ] }
+# The lexer jaq's JSON reader reads with, which tells where the space before a value ends.
+hifijson = { version = "0.5.0", default-features = false, features = ["alloc"] }
 http = "1"
 http-body = "1"
 http-body-util = "0.1"
@@ -693,6 +718,7 @@ nervix-recovery = { package = "nervix-recovery", path = "crates/recovery" }
 nervix-roto = { package = "nervix-roto", path = "crates/nervix-roto" }
 nervix-server = { package = "nervix-server", path = "." }
 nervix-simd-kernels = { package = "nervix-simd-kernels", path = "crates/simd-kernels" }
+nervix-storage-keys = { package = "nervix-storage-keys", path = "crates/storage-keys" }
 nervix-test-environment = { package = "nervix-test-environment", path = "crates/test-environment" }
 nervix-tls = { path = "crates/tls" }
 nervix-vm = { package = "nervix-vm", path = "crates/nervix-vm" }
@@ -702,6 +728,9 @@ nix = "0.30"
 # Compile-time checked non-zero literals, so a constant that must not be zero is rejected by the
 # compiler rather than by a runtime guard.
 nonzero_ext = "0.3"
+# File-change notifications (inotify, FSEvents, kqueue) that start a re-read of the storage key
+# document and its secret files.
+notify = "8"
 nvml-wrapper = "0.13.0"
 opendal = "0.58"
 # The Reqwest transport an Iceberg object-store operator carries in its context, built over the
@@ -747,8 +776,10 @@ pyo3-build-config = "0.30"
 # the broker's optional redelivery count; a complete rustls client configuration taken from the
 # caller, a connection failure returned as it happened, and no credential in a trace; a producer
 # that sends only under a registration its broker took, registers again when its caller asks and
-# ends with its broker's close, and a connection attempt that outlives the caller that started it.
-pulsar = { git = "https://github.com/nervix-io/pulsar-rs.git", branch = "nervix-rustls-client-config", default-features = false, features = [
+# ends with its broker's close, and a connection attempt that outlives the caller that started it;
+# a registration lost on a connection the driver stopped using ends that connection instead of
+# waiting for the producer's close there.
+pulsar = { git = "https://github.com/nervix-io/pulsar-rs.git", branch = "nervix-end-stalled-connection", default-features = false, features = [
   "compression",
   "tokio-rustls-runtime",
 ] }
@@ -757,12 +788,23 @@ rcgen = { version = "0.13", default-features = false, features = [
   "aws_lc_rs",
   "pem",
 ] }
+# The cluster test fixture uses the newer maintained generator for ML-DSA-65 certificates.
+rcgen-pq = { package = "rcgen", version = "0.14.10", default-features = false }
 # Keep the AWS-LC support from PR #850 and the librdkafka 2.12.1 backport of duplicate FETCH_STOP fix #5574.
 # The fork builds librdkafka's TLS on the aws-lc-sys that aws-lc-rs links, so an aws-lc-rs upgrade
-# that moves to another aws-lc-sys moves the fork too; `just ratchet` refuses a second AWS-LC.
+# that moves to another aws-lc-sys or aws-lc-fips-sys moves the fork too; `just ratchet` refuses a
+# second AWS-LC.
 # It also names an error code as librdkafka's rd_kafka_err2name does, which the Kafka emitter
 # reports to its error routes, and tells a broker's codes from librdkafka's own. And it flushes a
-# producer on its own polling thread, which lets the Kafka emitter's finish park no thread.
+# producer on its own polling thread, which lets the Kafka emitter's finish park no thread. It reads
+# a header's whole name, zero bytes included, through the fork's librdkafka read that returns the
+# name's size, and skips a name that is not UTF-8 instead of panicking (upstream PRs
+# confluentinc/librdkafka#5706 and fede1024/rust-rdkafka#884). And it gives every failed
+# OAUTHBEARER OIDC token request a message, which librdkafka needs to report the failure and ask
+# again; without one a client stayed without a token, silently.
+# Its `fips` feature builds librdkafka, and libcurl's Rustls backend beneath its OIDC token
+# requests, on aws-lc-fips-sys, the FIPS module aws-lc-rs selects with its own `fips`, and takes
+# precedence over `aws-lc` as aws-lc-rs's does, so a FIPS server links that module alone.
 rdkafka = { git = "https://github.com/nervix-io/rust-rdkafka.git", branch = "nervix-aws-lc-fetch-stop-error-names", default-features = false }
 redis = { version = "1.1.0", default-features = false, features = [
   "aio",
@@ -919,6 +961,10 @@ rumqttc-v5-next = { git = "https://github.com/nervix-io/rumqtt.git", rev = "1c9d
 tonic = { git = "https://github.com/nervix-io/grpc-rust.git", rev = "dba49c9fc39bfbecf6ed42e9a42e797527150b68" }
 # Capture a live immutable algorithm policy once per connection, including SDK reconnects.
 rustls = { git = "https://github.com/nervix-io/rustls.git", rev = "3a454c70e431a25b88cd117e8f7458fb74f7e0b3" }
+# curl-sys 0.4.91 defines the obsolete HAVE_POLL_FINE for bundled libcurl 8.22.
+# Its select() fallback rejects sockets at descriptor 1024 and above, so Kafka
+# OIDC token requests can fail before sending. Pin the same release with poll().
+curl-sys = { git = "https://github.com/nervix-io/curl-rust.git", rev = "d4680bb841c388f15aeeca44279673f4ccb2b8b6" }
 # The alpha.33 heartbeat worker stopped waiting after one heartbeat interval, discarding follower
 # answers that still arrived inside the leader lease. Keep its response wait aligned with that lease.
 openraft = { git = "https://github.com/nervix-io/openraft.git", rev = "1fa0ac5345475d6f00d219ad55bea39b7f40a87d" }
@@ -927,12 +973,21 @@ openraft = { git = "https://github.com/nervix-io/openraft.git", rev = "1fa0ac534
 # Header pairs retain their wire order, including interleaved names; JetStream metadata can be
 # parsed from an acknowledgement subject without constructing another client context.
 # The same maintained driver also exposes borrowed credentials for external nonce signers.
-async-nats = { git = "https://github.com/nervix-io/nats.rs.git", rev = "572ef042d3afaeb2eff67896843599cd7ee5c6f7" }
+async-nats = { git = "https://github.com/nervix-io/nats.rs.git", rev = "3d010776b60461cd523444226ce91e5c32d1799e" }
 # Chitchat 0.10.1 lists every run it knows in a digest and fits nothing but the delta after it into
 # one 65,507-byte message: a digest close to that size panics the gossip server task, and a larger
 # one makes a message too large to send. Pin the 0.10.1 fork whose digests leave out the oldest dead
 # runs rather than outgrow the message, until a release bounds them.
 chitchat = { git = "https://github.com/nervix-io/chitchat.git", rev = "381e6888e128d6d9b4279e2e2daaaba1c1f66c01" }
+# zeromq 0.4.1 reserves whatever frame length a peer announces, before any of the frame arrives:
+# one connection announcing a terabyte aborts the node. Its decoder also calls itself once per
+# frame, so a burst of empty frames overflows the stack of the task that reads them, and a command
+# after a peer's handshake, or one whose lengths overrun its frame, panics that task. Pin the 0.4.1
+# fork whose SocketOptions::max_message_size refuses a frame that would take its message past the
+# limit before reserving it, whose decoder steps through frames in a loop and checks a command's
+# lengths, and whose PULL socket drops a peer that sends a command after its handshake: each drops
+# only that peer, until a release does the same.
+zeromq = { git = "https://github.com/nervix-io/zmq.rs.git", rev = "ba134a1df44410f6feebffe346aabfec570baf94" }
 # rkyv 0.8.18 leaks partial allocations when semantic deserialization refuses
 # an element. Pin its 0.8.18 ownership fix until https://github.com/rkyv/rkyv/pull/710 ships.
 rkyv = { git = "https://github.com/glebpom/rkyv.git", rev = "868fa9c3c268560ad3459ddb95e271c7167bc097" }
@@ -947,6 +1002,15 @@ fjall = { git = "https://github.com/glebpom/fjall.git", rev = "f2fad4eeb774943c0
 # failure. Pin the 1.2.4 fix that sends vectored TCP writes with MSG_NOSIGNAL on Linux and Android
 # until a release carries one.
 mio = { git = "https://github.com/glebpom/mio.git", rev = "2d7c39e458c66c958c95a0f261c5ee4f452f3cbc" }
+# jaq-json 2.0.3's slice reader never says where a value it read ends, so a reader that goes on from
+# that value, such as a payload decoded in pieces, had to find it again with jaq's slower byte
+# reader. Pin the v3.1.2 fork whose `read::Values` reports how far it read until a release carries
+# it; jaq-core, jaq-std and jaq-fmts come from the same commit, so every jaq crate shares one
+# jaq-core.
+jaq-core = { git = "https://github.com/nervix-io/jaq.git", rev = "6459f05f7d47458739e3090dd9d82c13024a72ab" }
+jaq-fmts = { git = "https://github.com/nervix-io/jaq.git", rev = "6459f05f7d47458739e3090dd9d82c13024a72ab" }
+jaq-json = { git = "https://github.com/nervix-io/jaq.git", rev = "6459f05f7d47458739e3090dd9d82c13024a72ab" }
+jaq-std = { git = "https://github.com/nervix-io/jaq.git", rev = "6459f05f7d47458739e3090dd9d82c13024a72ab" }
 
 [profile.release]
 panic = "unwind"

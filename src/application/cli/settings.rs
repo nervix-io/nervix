@@ -88,7 +88,6 @@ impl SettingsArgs {
                 .licensing_stream_idle_timeout
                 .map(|duration| duration.0),
 
-            payload_unfold_limit: self.cluster_parameters.payload_unfold_limit,
             tls_cipher_suites: self.cluster_parameters.tls_cipher_suites,
             tls_key_exchange_groups: self.cluster_parameters.tls_key_exchange_groups,
             password_iterations: self.cluster_parameters.password_iterations,

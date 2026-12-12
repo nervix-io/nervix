@@ -41,8 +41,7 @@ Feature: Processor output routing
         TO source_events
         INHERIT ALL
         UNPARAMETRIZED
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE JUNCTION project_events
         FROM source_events
         UNPARAMETRIZED
@@ -113,8 +112,7 @@ Feature: Processor output routing
         TO incoming_events
         INHERIT ALL
         UNPARAMETRIZED
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE JUNCTION route_events
         FROM incoming_events
         UNPARAMETRIZED
@@ -191,8 +189,7 @@ Feature: Processor output routing
         TO incoming_events
         INHERIT ALL
         UNPARAMETRIZED
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE JUNCTION route_events
         FROM incoming_events
         UNPARAMETRIZED
@@ -298,8 +295,7 @@ Feature: Processor output routing
           SET route = "audit",
               normalized = lower(trim(input.raw))
           UNPARAMETRIZED
-          FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+          FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
 
       CREATE SUBSCRIPTION error_events_subscription TO error_events;
       CREATE SUBSCRIPTION audit_events_subscription TO audit_events;
@@ -363,8 +359,7 @@ Feature: Processor output routing
         INHERIT ALL
         SET amount = 1, amount = amount + 1
         UNPARAMETRIZED
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION projected_events_subscription TO projected_events;
       START;
       """
@@ -442,7 +437,7 @@ Feature: Processor output routing
         FROM WIRE SCHEMA notification_wire
         TO SCHEMA notification;
         CREATE IF NOT EXISTS SCHEMA id_branch ( id STRING );
-        CREATE IF NOT EXISTS PARAMETRIZER by_source_logs_a SCHEMA id_branch TTL 5m;
+        CREATE IF NOT EXISTS PARAMETRIZER by_source_logs_a SCHEMA id_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
         CREATE RELAY incoming_logs_a SCHEMA notification PARAMETRIZED BY by_source_logs_a;
         CREATE RELAY incoming_logs_b SCHEMA notification PARAMETRIZED BY by_source_logs_a;
         CREATE RELAY errors_ss SCHEMA notification PARAMETRIZED BY by_source_logs_a;
@@ -462,8 +457,7 @@ Feature: Processor output routing
         INHERIT ALL
         PARAMETRIZED BY by_source_logs_a
         SET id = message.id
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE HTTP ENDPOINT INGESTOR ingestor_logs_b
         FROM ingress_b MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
@@ -471,8 +465,7 @@ Feature: Processor output routing
         INHERIT ALL
         PARAMETRIZED BY by_source_logs_a
         SET id = message.id
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE DEDUPLICATOR log_splitter FROM incoming_logs_a WHERE input.level != "skip", incoming_logs_b WHERE input.level != "hold" FILTER WHERE input.active
         DEDUPLICATE ON input.id
         MAX TIME 10m
@@ -566,7 +559,7 @@ Feature: Processor output routing
         FROM WIRE SCHEMA notification_wire
         TO SCHEMA notification_in;
         CREATE IF NOT EXISTS SCHEMA tenant_user_id_branch ( tenant STRING, user_id I64 );
-        CREATE IF NOT EXISTS PARAMETRIZER by_http_notifications SCHEMA tenant_user_id_branch TTL 5m;
+        CREATE IF NOT EXISTS PARAMETRIZER by_http_notifications SCHEMA tenant_user_id_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
         CREATE RELAY notifications SCHEMA notification_in PARAMETRIZED BY by_http_notifications;
         CREATE RELAY projected_notifications SCHEMA notification_out PARAMETRIZED BY by_http_notifications;
         CREATE VHOST edge http-output-route-{{test_id}}.example.com;
@@ -581,8 +574,7 @@ Feature: Processor output routing
           PARAMETRIZED BY by_http_notifications
           SET tenant = message.tenant,
               user_id = message.user_id
-          FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+          FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE DEDUPLICATOR project_notifications
         FROM notifications
         FILTER WHERE input.active
@@ -656,7 +648,7 @@ Feature: Processor output routing
         FROM WIRE SCHEMA notification_wire
         TO SCHEMA notification_in;
         CREATE IF NOT EXISTS SCHEMA id_branch ( id STRING );
-        CREATE IF NOT EXISTS PARAMETRIZER by_source_logs SCHEMA id_branch TTL 5m;
+        CREATE IF NOT EXISTS PARAMETRIZER by_source_logs SCHEMA id_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
         CREATE RELAY incoming_logs SCHEMA notification_in PARAMETRIZED BY by_source_logs;
         CREATE RELAY errors_ss SCHEMA notification_out PARAMETRIZED BY by_source_logs;
         CREATE RELAY warnings_ss SCHEMA notification_out PARAMETRIZED BY by_source_logs;
@@ -672,8 +664,7 @@ Feature: Processor output routing
           INHERIT ALL
           PARAMETRIZED BY by_source_logs
           SET id = message.id
-          FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+          FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE DEDUPLICATOR project_by_destination
         FROM incoming_logs
         FILTER WHERE input.active
@@ -774,7 +765,7 @@ Feature: Processor output routing
         FROM WIRE SCHEMA preference_wire
         TO SCHEMA preference;
         CREATE IF NOT EXISTS SCHEMA tenant_branch ( tenant STRING );
-        CREATE IF NOT EXISTS PARAMETRIZER by_branch_state SCHEMA tenant_branch TTL 5m;
+        CREATE IF NOT EXISTS PARAMETRIZER by_branch_state SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
         CREATE RELAY tenant_preferences
         SCHEMA preference PARAMETRIZED BY by_branch_state
         WITH MATERIALIZED STATE LAST BY TIMESTAMP;
@@ -791,8 +782,7 @@ Feature: Processor output routing
         INHERIT ALL
         PARAMETRIZED BY by_branch_state
         SET tenant = message.tenant
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE HTTP ENDPOINT INGESTOR notification_ingestor
         FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
@@ -800,8 +790,7 @@ Feature: Processor output routing
         INHERIT ALL
         PARAMETRIZED BY by_branch_state
         SET tenant = message.tenant
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE DEDUPLICATOR branch_state_fanout FROM incoming
         DEDUPLICATE ON input.id
         MAX TIME 10m

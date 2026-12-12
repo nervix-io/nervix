@@ -52,7 +52,8 @@ BACKUP CLUSTER TO './cluster-config.nvxb' WITHOUT STATE;
   checksums and sizes. It omits the version bytes.
 - `WITHOUT STATE` omits runtime state, retains configuration and labels, and takes no domain mutation lease.
 - `WITHOUT PAUSE` includes published runtime checkpoints without pausing a running domain. Its
-  state and configuration need not be from one quiesced cut.
+  state and configuration need not be from one quiesced cut, and a window restored from it
+  continues as after a crash, without the rows it confirmed after the copy it had published.
 - `TIMEOUT <duration>` bounds each running domain's cut, from the wait for its mutation lease
   through its owners' staging, the cluster's application of the cut's pause included; the resume
   that follows is not bounded. It is valid with the normal quiesced capture, and without it the cut
@@ -72,14 +73,15 @@ Each domain records the applied configuration revision and Raft log entry of its
 every owner applies that revision before it reads state. For a quiesced running domain, the leader
 holds a replicated domain mutation lease, pauses the domain and drains its admitted work across the
 live nodes and every node the schedule assigns the domain's work to, asks the scheduled state owners
-to publish and stage their checkpoints, and reads the configuration while the cut is held. Messages parked by `REQUIRED WAIT` and the rows a window retains do not hold
-the drain: the cut captures them as state. The leader resumes the domain and releases its lease
-before it copies the staged state into the final archive, and other domains continue
-independently. A stopped domain needs no pause: its owners read their stored checkpoints. A
-stopping domain refuses the lease until its stop ends or is called off, so a backup that meets one
-is refused as one that meets any other held domain. A `WITHOUT PAUSE` capture takes no lease and
-reads the latest published checkpoints while the domain runs, and reports a live cut even for a
-stopped domain.
+to publish and stage their checkpoints, and reads the configuration while the cut is held. Messages
+parked by `REQUIRED WAIT` do not hold the drain, and the rows a window retains hold no
+acknowledgement: the cut captures them as state, each window as a final copy that holds every row
+the window confirmed. The leader resumes the domain and releases its lease before it copies the
+staged state into the final archive, and other domains continue independently. A stopped domain
+needs no pause: its owners read their stored checkpoints. A stopping domain refuses the lease until
+its stop ends or is called off, so a backup that meets one is refused as one that meets any other
+held domain. A `WITHOUT PAUSE` capture takes no lease and reads the latest published checkpoints
+while the domain runs, and reports a live cut even for a stopped domain.
 
 Every state a cut archives comes from the node the domain's schedule names as that placement's
 primary, never from a replica's copy. A cut whose scheduled state owner the cluster does not report
@@ -355,10 +357,10 @@ RESTORE DOMAIN payments FROM './payments.nvxb' WITHOUT SOURCE OFFSETS;
 - `RESUME` makes each restored domain running after its complete state set is published on every
   assigned owner and replica. Its start generation and latest start point stay exactly as archived.
   Omit it to leave the restored domain stopped. It precedes `ON EXISTING USER` and `DRY RUN`.
-  While the [licensing stop gate](node-settings.md#cluster-licensing) is closed, `RESUME` is
-  refused. A `RESUME` the gate closes under still completes: each domain it leaves stopped by
-  licensing is reported stopped, and the message reports `restored domains are stopped by
-  licensing: <reason>`, or names those domains when others already run.
+  A closed [licensing stop gate](licensing-architecture.md#grace-and-ephemeral-expiry) refuses a
+  new `RESTORE ... RESUME`. Omit `RESUME` to restore the domains stopped. A restore that began with
+  `RESUME` before the gate closed still completes. Its report says `restored domains are stopped
+  by licensing: <reason>`, or names the affected domains when other restored domains already run.
 - `WITHOUT STATE` restores the configuration and purges state for the target domain.
 - `WITHOUT SOURCE OFFSETS` restores WASM, branch lifecycle, materialized, deduplicator, window and
   inferencer state but starts ingestors without the archived Kafka positions.
@@ -448,11 +450,17 @@ archived window model, and its branch must be the lifetime the restored branch l
 otherwise the restore reports a warning and that branch's window starts empty. Branch keys,
 admission sequences, watermarks and aggregate argument values are preserved exactly.
 
-Archived Kafka positions follow acknowledged records, and a window acknowledges a row only when it
-steps past it. The positions of a domain that reads Kafka records into a window therefore stand
-before the rows its windows retain at the cut, and an ingestor that resumes from them reads those rows
-again, which the restored window then admits beside the rows it restored. A restart has the same
-effect; see [Shutdown And Recovery](shutdown.md).
+Archived Kafka positions follow acknowledged records, and a window acknowledges a row as soon as it
+admits it. A quiesced cut archives each window as a final copy that holds every row the window
+confirmed, so the positions of a domain that reads Kafka records into a window stand after the rows
+its windows retain at the cut, and an ingestor that resumes from them reads none of them again. A
+`WITHOUT PAUSE` capture, and a stopped domain's capture, archive the kind of copy each window branch
+last published: a final copy, or a running copy with the domain time it was published at. A
+running copy lacks the rows the window confirmed after it, which no source sends again, so the
+restored window counts nothing twice and loses those rows; the restore installs the archived kind,
+and the branch reports the recovery when it reopens, as [Window Acknowledgements And
+Recovery](processors.md#window-acknowledgements-and-recovery) describes. A graceful restart carries
+every row the same way a quiesced cut does; see [Shutdown And Recovery](shutdown.md).
 
 For a paced `RESUME`, the archived wall/logical origin and time rate are installed verbatim. The
 mapping projects elapsed downtime; the leader chooses a fresh clock authority for this cluster.
@@ -516,8 +524,8 @@ as misframed, and one that declares a field type Nervix does not carry, a dictio
 compression, or a record batch at odds with its own schema, as undecodable, when planning reads it,
 a dry run included. Nothing is allocated from a length the section only declares.
 
-A full memory class or worker queue never fails a restore: it holds the conversion back until it
-has room. Each deduplicator, window or materialized relay conversion takes its memory as shares of
+A full memory class or held CPU permits never fail a restore: they hold the conversion back until
+it has room and a permit. Each deduplicator, window or materialized relay conversion takes its memory as shares of
 the classes it uses, which it waits for while it holds nothing of them, so it never waits behind its
 own charges. A conversion that needs more than its share gives everything back and converts again
 from its first group within a share at least twice as large. A staging quota that cannot hold
@@ -563,7 +571,7 @@ after completed sweeps, and reads zero until the first sweep completes:
 | `nervix_restore_staging_bytes` | Current unpublished checkpoint key and value bytes |
 | `nervix_restore_staging_keys` | Current unpublished checkpoint key count |
 | `nervix_restore_staging_limit_bytes` | Unpublished checkpoint allowance, as configured or derived from the database volume at startup |
-| `nervix_restore_staging_reclaimed_bytes_total` | Unpublished and unreferenced active checkpoint key/value bytes removed by completed sweeps since node start |
+| `nervix_restore_staging_reclaimed_bytes_total` | Unpublished and unreferenced active checkpoint key/value bytes removed by completed sweeps since node start, including the chunk sets a newer checkpoint replaced, which its header switch removes and the next completed sweep reports |
 | `nervix_restore_staging_sweeps_total` | Completed sweeps since node start |
 | `nervix_restore_keyspaces_disk_bytes` | SST allocation of shared checkpoint and publication keyspaces |
 
@@ -835,7 +843,7 @@ arrives.
 | `manifest.rkyv` | The manifest record | Always |
 | `users.rkyv` | The users record | Cluster archives |
 | `domains/<domain>/domain.rkyv` | The domain record | Every domain |
-| `domains/<domain>/partitions.rkyv` | Captured external sets, branch epochs, grouping, retained holding units and installed intake counts | Domains with inherited partitions or a retained inherited transition |
+| `domains/<domain>/partitions.rkyv` | Captured external sets, parametrizer epochs, grouping, retained holding units and installed intake counts | Domains with inherited partitions or a retained inherited transition |
 | `domains/<domain>/models.plexus` | The domain's models as Plexus | Every domain |
 | `domains/<domain>/resources/<resource>/<version>/version.rkyv` | One resource version record | Every resource version |
 | `domains/<domain>/resources/<resource>/<version>/archive.tar` | The version's original upload | Published versions, unless `WITHOUT RESOURCES` |
@@ -850,7 +858,7 @@ arrives.
 | `domains/<domain>/state/materialized_relay/<relay>/<unit>/groups/<group>/columns.arrow` | Exact-schema Arrow IPC columns in identity order | With each identity group |
 | `domains/<domain>/state/deduplicator/<deduplicator>/<unit>/<branch>/descriptor.rkyv` | Deduplicator identity, schema fingerprint, typed branch key, revision, key count and group count | Every captured deduplicator branch unless `WITHOUT STATE` |
 | `domains/<domain>/state/deduplicator/<deduplicator>/<unit>/<branch>/groups/<group>/keys.arrow` | Arrow IPC with one typed column per `DEDUPLICATE ON` expression and the `seen_at` timestamp of each key | Every nonempty deduplicator group |
-| `domains/<domain>/state/window_processor/<processor>/<unit>/<branch>/descriptor.rkyv` | Window identity, schema fingerprint, window model digest, typed branch key, revision, branch incarnation, row sequences and watermarks, group count and delayed histogram removals | Every captured window branch with a branch lifetime unless `WITHOUT STATE` |
+| `domains/<domain>/state/window_processor/<processor>/<unit>/<branch>/descriptor.rkyv` | Window identity, schema fingerprint, window model digest, typed branch key, revision, branch incarnation, row sequences and watermarks, group count, delayed histogram removals and whether the window is a final copy or a running copy with the domain time it was published at | Every captured window branch with a branch lifetime unless `WITHOUT STATE` |
 | `domains/<domain>/state/window_processor/<processor>/<unit>/<branch>/groups/<group>/input.arrow` | The retained input rows as Arrow IPC of the window's input relay schema | Every nonempty window group |
 | `domains/<domain>/state/window_processor/<processor>/<unit>/<branch>/groups/<group>/arguments.arrow` | Each retained row's aggregate argument values, one nullable column per argument in demand order, row-aligned with the input rows | With each window input group |
 
@@ -873,9 +881,9 @@ The `<unit>` path portion is `single`, `partition/<number>`, or `instance/<numbe
 descriptor carries the same typed unit; sections of separate units of one entity have distinct
 paths and restore destinations. For a direct branch, restore places each key's deduplicator,
 window, WASM, inferencer, lifecycle and materialized state in the partition its field fingerprint
-selects under the restored count, and starts the branch's first partition epoch. An inherited
-branch restores its captured topology and epochs; each key's immutable external origin places its
-state, while a retained key that has no inherited origin stays in its captured holding unit.
+selects under the restored count, and starts the parametrizer's first partition epoch. An inherited
+parametrizer restores its captured topology and epochs; each key's immutable external origin places
+its state, while a retained key that has no inherited origin stays in its captured holding unit.
 Captured intake counts keep Kafka next offsets addressable before a fresh broker observation.
 See [Inherited Partitions](partitioning.md#topology-changes-and-state). Every other section restores
 into its archived unit.
@@ -924,9 +932,9 @@ its format version, each a little-endian 16-bit integer. The rest is an
 | Materialized relay descriptor | 8 | 4 | Domain and relay names, scheduled unit, schema fingerprint, revision, ownership fence, branch generation, row count and group count |
 | Materialized record identities | 9 | 5 | The scheduled unit and ordered row identities: an unparametrized identity or typed branch fields, and low/high ingestion watermarks |
 | Deduplicator keyspace descriptor | 10 | 5 | Domain and deduplicator names, scheduled unit, schema fingerprint, branch fingerprint and typed branch fields, revision, key count and group count |
-| Window state descriptor | 11 | 5 | Domain and window processor names, scheduled unit, schema fingerprint, window model digest, branch fingerprint and typed branch fields, revision, branch incarnation, first and next admission sequence, each retained row's low/high ingestion watermarks, group count, and each aggregate's structure: rebuilt from the retained rows, or a linear histogram with its delayed removals as expiry time and bucket |
+| Window state descriptor | 11 | 6 | Domain and window processor names, scheduled unit, schema fingerprint, window model digest, branch fingerprint and typed branch fields, revision, branch incarnation, first and next admission sequence, each retained row's low/high ingestion watermarks, group count, each aggregate's structure: rebuilt from the retained rows, or a linear histogram with its delayed removals as expiry time and bucket, and the copy kind: final, holding every row the window confirmed, or running, with the domain time it was published at |
 | Inferencer state descriptor | 12 | 2 | Domain and inferencer names, scheduled unit, schema and pinned model fingerprints, typed branch key and fingerprint, nonzero branch incarnation, revision, ordered shapes and the exact raw section byte length and BLAKE3 digest |
-| Partition topology | 13 | 1 | The domain's captured external partition sets, each inherited branch's partition epoch and grouping, the units still holding keys of a previous count, and the installed intake count of each per-partition ingestor |
+| Partition topology | 13 | 1 | The domain's captured external partition sets, each inherited parametrizer's partition epoch and grouping, the units still holding keys of a previous count, and the installed intake count of each per-partition ingestor |
 
 The archive format major version is `10`. Archives in this format use the current Plexus
 parametrization clauses in `models.plexus` and use `unparametrized` for state section paths without
@@ -955,8 +963,7 @@ that compare restored and re-exported state.
 | Limit | Value |
 | --- | --- |
 | One record section | 64 MiB |
-| One archive | 64 GiB, the largest artifact a node stages |
-| Archives and snapshot transfers a node stages at once | 128 GiB |
+| Archives and snapshot transfers a node stages at once, one archive included | 128 GiB |
 | Download chunk | 256 KiB |
 | Frames a download queues ahead of its client | 4 |
 | Retention | Until a download has queued all of it, or the retry validity of the execution reference ends, counted from when the reference was issued |
@@ -979,7 +986,7 @@ that compare restored and re-exported state.
 | Stored window structure conversion | `restore_metadata` admits a conservative eight times the native length plus 256 KiB for typed removals, descriptor projection and header scratch, independently of the mapping and bounded column buffers. A checkpoint that cannot fit these reservations is refused with its entity named. |
 | One archived deduplicator keyspace or window | Not bounded by the bulk budget. A keyspace's keys are charged to `restore_metadata` while it converts, each with its entry, parts, values and encoding, beside the archive's metadata; a window conversion holds one archived section at a time |
 | Window checkpoint identity record | 1 MiB of row identities; a larger archived group splits into groups that fit |
-| Restore conversion staging wait | 30 seconds after the staging quota first refuses a deduplicator or window conversion for room. The conversion is tried again every 50 ms. A full memory class or worker queue holds a conversion back without limit and never ends it |
+| Restore conversion staging wait | 30 seconds after the staging quota first refuses a deduplicator or window conversion for room. The conversion is tried again every 50 ms. A full memory class or held CPU permits hold a conversion back without limit and never end it |
 | Restored window rows a branch reopens | No row ceiling of their own; the rows and their views are charged to the independent state-read memory class while the branch reopens the window. The branch takes them as one charge, so the class holds at least the largest window |
 | Physical checkpoint placement encoding | 60 KiB, including domain and installation namespace |
 | Unpublished restore checkpoint keys and values per node | The smaller of 128 GiB and the size of the volume that holds the node database by default; configurable with `--restore-staging-max-bytes`, up to that size |
@@ -1022,8 +1029,9 @@ budget. An individual job that cannot be admitted fails with the start gate stil
 
 A restored deduplicator keyspace, window or guest save larger than one 2 MiB replication message is
 installed on every assigned owner and replica, and its replicas follow the revisions the owner
-publishes after `RESUME` through a bulk checkpoint transfer, up to the 256 MiB transfer bound. The
-owner persists them: a window whose retained rows exceed one 8 MiB snapshot section is sealed in
+publishes after `RESUME` through a bulk checkpoint transfer, which has no size bound: the owner
+reads each chunk from its store and the replica writes it to its own as it arrives. The owner
+persists them: a window whose retained rows exceed one 8 MiB snapshot section is sealed in
 pieces on quota-owned disk and published as a segmented checkpoint, so it survives a restart at
 any size the node's snapshot staging quota holds rather than only within the bulk budget.
 

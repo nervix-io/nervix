@@ -14,6 +14,8 @@
     nervix::layer(harness, reason = "owns the test harness boundary declared above")
 )]
 
+use nervix_models::{ClusterNodeIdentity, ClusterNodeIncarnation};
+
 use super::*;
 
 fn progress_payload(sender: &ClusterNodeName, sequence: u64) -> RelayPayload {
@@ -102,6 +104,81 @@ async fn a_relay_send_that_reached_its_receiver_records_the_exchange() {
         .await;
 }
 
+/// Membership can temporarily take a peer out of its live set while retaining its endpoint for
+/// health probes. The first relay delivery after it returns must reach that live peer.
+#[nervix_primitives::test]
+async fn a_relay_delivery_reaches_a_peer_whose_endpoint_stayed_during_its_absence() {
+    let mut pair = connected_transports().await;
+    let endpoint = NodeEndpoint::new("localhost", pair.transport_b.local_addr().port());
+    let targets = BTreeMap::from([(pair.node_b.clone(), endpoint)]);
+    let receiver = ClusterNodeIdentity::new(pair.node_b.clone(), ClusterNodeIncarnation::new(1));
+    let probe_identity = receiver.clone();
+    pair.transport_b
+        .register_handler::<ApplicationHealthProbe, _, _>(move |_, _| {
+            let identity = probe_identity.clone();
+            async move { identity }
+        })
+        .expect("the receiver registers its health probe");
+    assert_eq!(
+        pair.transport_a
+            .probe_health(&pair.node_b)
+            .await
+            .expect("the first probe establishes a management connection"),
+        receiver
+    );
+    assert_eq!(
+        pair.transport_a.peer_run(&pair.node_b),
+        Some(run_of(&pair.transport_b))
+    );
+
+    pair.transport_a.keep_outbound_targets(&targets);
+    pair.transport_a
+        .replace_live_nodes(&BTreeSet::from([pair.node_a.clone()]));
+    pair.transport_a.replace_outbound_targets(&BTreeMap::new());
+    assert_eq!(pair.transport_a.peer_run(&pair.node_b), None);
+    assert_eq!(
+        pair.transport_a
+            .probe_health(&pair.node_b)
+            .await
+            .expect("the retained management connection still carries health probes"),
+        receiver
+    );
+
+    pair.transport_a.keep_outbound_targets(&BTreeMap::new());
+    pair.transport_a
+        .replace_live_nodes(&BTreeSet::from([pair.node_a.clone(), pair.node_b.clone()]));
+    pair.transport_a.replace_outbound_targets(&targets);
+
+    let progress = RelaySendProgress::default();
+    let payload = progress_payload(&pair.node_a, 0);
+    timeout(
+        Duration::from_secs(10),
+        pair.transport_a
+            .send_relay(&pair.node_b, payload, &progress),
+    )
+    .await
+    .expect("the returning peer accepts a relay send within the fixture deadline")
+    .expect("the relay reaches the live peer at its retained endpoint");
+    let received = timeout(Duration::from_secs(10), pair.incoming_b.recv())
+        .await
+        .expect("the first relay body reaches the peer within the fixture deadline")
+        .expect("the receiver remains connected");
+    assert_eq!(
+        received
+            .relay_admission
+            .expect("the relay body carries its admission")
+            .admit(),
+        RelayAdmissionDecision::Admitted
+    );
+
+    pair.transport_a
+        .shutdown(crate::test_teardown_ceiling())
+        .await;
+    pair.transport_b
+        .shutdown(crate::test_teardown_ceiling())
+        .await;
+}
+
 /// A pair whose application queues hold one item each, connected both ways.
 async fn one_item_pair() -> ConnectedTransports {
     let pair = connected_transports_with_options(TransportOptions {
@@ -168,18 +245,49 @@ async fn open_channel(pair: &mut ConnectedTransports) {
     drained.expect("the admission outcome returns within the fixture deadline");
 }
 
-/// Sends the channel's second batch while the receiver's one-item application queue is full, so the
-/// receiver takes the body and refuses it, and the send fails without learning that.
-async fn send_into_a_full_queue(pair: &ConnectedTransports, progress: &RelaySendProgress) {
-    pair.transport_a
-        .send(&pair.node_b, Envelope::Control(ControlEnvelope::Terminate))
+/// Sends the channel's second batch while the receiver's one-item application queue is full, and
+/// closes that queue while the body waits for a place in it, so the receiver takes the body and
+/// refuses it, and the send fails without learning that.
+async fn send_into_a_queue_its_application_closes(
+    pair: &mut ConnectedTransports,
+    progress: &RelaySendProgress,
+) {
+    let ConnectedTransports {
+        transport_a,
+        node_a,
+        node_b,
+        incoming_b,
+        ..
+    } = pair;
+    let (transport_a, node_b) = (&*transport_a, &*node_b);
+    transport_a
+        .send(node_b, Envelope::Control(ControlEnvelope::Terminate))
         .await
         .expect("the general message fills the receiver's application queue");
-    let error = pair
-        .transport_a
-        .send_relay(&pair.node_b, progress_payload(&pair.node_a, 1), progress)
+    let payload = progress_payload(node_a, 1);
+    let delivery = payload.delivery;
+    let timing = payload.ack_timing;
+    let sending = transport_a.send_relay(node_b, payload, progress);
+    let closing = async {
+        timeout(Duration::from_secs(10), async {
+            loop {
+                nervix_primitives::task::consume_budget().await;
+                let status = transport_a
+                    .relay_admission_status(node_b, delivery, timing)
+                    .await
+                    .expect("the receiver answers the delivery's status");
+                if status == RelayAdmissionStatus::BodyReceived {
+                    break;
+                }
+                nervix_primitives::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
         .await
-        .expect_err("a full application queue takes no body");
+        .expect("the receiver holds the body while its application queue is full");
+        incoming_b.close();
+    };
+    let (sent, ()) = futures_util::future::join(sending, closing).await;
+    let error = sent.expect_err("a closed application queue takes no body");
     assert!(
         matches!(
             error.current_context(),
@@ -198,7 +306,7 @@ async fn a_body_its_receiver_refused_is_undecided_until_the_refusal_is_answered(
     let progress = RelaySendProgress::default();
     assert_eq!(progress.undecided_run(), None);
 
-    send_into_a_full_queue(&pair, &progress).await;
+    send_into_a_queue_its_application_closes(&mut pair, &progress).await;
     assert_eq!(
         progress.undecided_run(),
         Some(run_of(&pair.transport_b)),
@@ -235,7 +343,7 @@ async fn a_body_whose_run_ended_stays_undecided_with_that_run() {
     let mut pair = one_item_pair().await;
     open_channel(&mut pair).await;
     let progress = RelaySendProgress::default();
-    send_into_a_full_queue(&pair, &progress).await;
+    send_into_a_queue_its_application_closes(&mut pair, &progress).await;
     let ended = run_of(&pair.transport_b);
     pair.transport_b
         .shutdown(crate::test_teardown_ceiling())

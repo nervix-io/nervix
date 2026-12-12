@@ -20,6 +20,7 @@
 
 use std::future::Future;
 
+use bytes::Bytes;
 use nervix_connector::{
     IngestMetadataRow, IngestRowHeaders, RetainedIngestHeaders, RetainedIngestMetadata,
 };
@@ -470,7 +471,7 @@ impl BufferedIngestMetadata {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 #[cfg_attr(
     nervix_lint,
     nervix::context(
@@ -480,10 +481,14 @@ impl BufferedIngestMetadata {
     )
 )]
 pub(in crate::runtime) struct BufferedIngestPayload {
-    pub(super) payloads: Vec<Vec<u8>>,
+    /// The payloads' bytes, which a delivery decoding them shares rather than copies.
+    pub(super) payloads: Vec<Bytes>,
     /// Row-aligned with `payloads`.
     pub(super) metadata: Vec<BufferedIngestMetadata>,
     observed_at: Timestamp,
+    /// The bytes' count in the node's line for ingest, kept since their ingestor read them whole.
+    /// It goes wherever the bytes go, and the pause buffer that retains them takes it over.
+    count: Option<nervix_execution::HeldBytes>,
 }
 
 impl BufferedIngestPayload {
@@ -493,9 +498,10 @@ impl BufferedIngestPayload {
         observed_at: Timestamp,
     ) -> Self {
         Self {
-            payloads: vec![payload.to_vec()],
+            payloads: vec![Bytes::copy_from_slice(payload)],
             metadata: vec![metadata],
             observed_at,
+            count: None,
         }
     }
 
@@ -503,11 +509,17 @@ impl BufferedIngestPayload {
         entries: Vec<(Vec<u8>, BufferedIngestMetadata)>,
         observed_at: Timestamp,
     ) -> Self {
-        let (payloads, metadata) = entries.into_iter().unzip();
+        let mut payloads = Vec::with_capacity(entries.len());
+        let mut metadata = Vec::with_capacity(entries.len());
+        for (payload, entry) in entries {
+            payloads.push(Bytes::from(payload));
+            metadata.push(entry);
+        }
         Self {
             payloads,
             metadata,
             observed_at,
+            count: None,
         }
     }
 
@@ -529,24 +541,21 @@ impl BufferedIngestPayload {
             .row()
     }
 
-    /// The payloads this buffer holds, each with its place in the buffer, which
-    /// [`Self::metadata_row`] reads the payload's metadata at.
-    pub(super) fn indexed_payloads(&self) -> impl Iterator<Item = BatchPayload<'_, usize>> {
+    /// The payloads this buffer holds, in order, for a delivery that decodes them: the payload at
+    /// a place in the buffer has its metadata at the same place in [`Self::metadata_rows`]. Each
+    /// shares this buffer's bytes, so the delivery outlives whatever holds the buffer.
+    pub(super) fn kept_payloads(&self) -> impl Iterator<Item = BatchPayload<'static>> + '_ {
         self.payloads
             .iter()
-            .enumerate()
-            .map(|(index, payload)| BatchPayload {
-                payload,
-                entry: index,
-            })
+            .map(|payload| BatchPayload::Kept(payload.clone()))
     }
 
-    /// The metadata row of the payload at `index` in this buffer.
-    pub(super) fn metadata_row(&self, index: usize) -> IngestMetadataRow<'_> {
+    /// The metadata row of every payload this buffer holds, in order.
+    pub(super) fn metadata_rows(&self) -> Vec<IngestMetadataRow<'_>> {
         self.metadata
-            .get(index)
-            .assured("the metadata is row-aligned with the payloads every index names")
-            .row()
+            .iter()
+            .map(BufferedIngestMetadata::row)
+            .collect()
     }
 
     pub(super) const fn observed_at(&self) -> Timestamp {
@@ -554,7 +563,7 @@ impl BufferedIngestPayload {
     }
 
     pub(super) fn byte_len(&self) -> usize {
-        self.payloads.iter().map(Vec::len).sum()
+        self.payloads.iter().map(Bytes::len).sum()
     }
 }
 
@@ -565,6 +574,10 @@ pub(in crate::runtime) enum IngestorQuiesceIntake {
     Dropped,
     Rejected,
 }
+
+#[path = "ingestor_quiesce_arriving.rs"]
+mod arriving;
+pub(in crate::runtime) use arriving::ArrivingQuiesceIntake;
 
 pub(super) enum EndpointPauseIntake<'a> {
     Live,
@@ -633,10 +646,23 @@ pub(in crate::runtime) enum LiveDeliveryEnd<T> {
 }
 
 impl IngestorQuiesceControl {
+    /// A control whose pause buffer reports to no node's held memory, for a test.
+    #[cfg(test)]
     pub(super) fn new(
         mode: IngestQuiesceMode,
         metrics: RuntimeMetrics,
         metric_labels: IngestorQuiesceMetrics,
+    ) -> Self {
+        Self::held(mode, metrics, metric_labels, None)
+    }
+
+    /// A control whose pause buffer shows what it retains in `held`, the node's line for ingest:
+    /// payloads the ingestor holds before decoding.
+    pub(super) fn held(
+        mode: IngestQuiesceMode,
+        metrics: RuntimeMetrics,
+        metric_labels: IngestorQuiesceMetrics,
+        held: Option<&nervix_execution::HeldLine>,
     ) -> Self {
         let endpoint = matches!(
             mode,
@@ -648,11 +674,13 @@ impl IngestorQuiesceControl {
             active_supported_by_connector: true,
         };
         let publication = IngestorQuiescePublication::new(IngestorQuiesceReasons::default(), modes);
+        let mut buffer = IngestorQuiesceBuffer::new(endpoint);
+        if let Some(held) = held {
+            buffer.held_in(held);
+        }
         Self {
             published: ArcSwap::from_pointee(publication),
-            buffer: nervix_primitives::sync::blocking::Mutex::new(IngestorQuiesceBuffer::new(
-                endpoint,
-            )),
+            buffer: nervix_primitives::sync::blocking::Mutex::new(buffer),
             changed: Notify::new(),
             buffered_records: AtomicUsize::new(0),
             buffered_bytes: AtomicUsize::new(0),
@@ -1315,10 +1343,17 @@ impl Runtime {
             dispatcher.as_deref().map(RemoteDispatcher::local_node_id),
             ingestor.declared_input.entity_kind(),
         );
-        let control = Arc::new(IngestorQuiesceControl::new(
+        // What the ingestor retains while it is paused is a payload held before decoding.
+        let control = Arc::new(IngestorQuiesceControl::held(
             ingestor.declared_input.quiesce_mode().clone(),
             self.inner.metrics.clone(),
             metric_labels,
+            Some(
+                &self
+                    .executor()
+                    .held_memory()
+                    .line(nervix_models::HeldMemoryHolder::Ingest),
+            ),
         ));
         self.inner.ingestor_quiescence.insert(key, control.clone());
         // Read after the control is visible, and under the lock a pause marks itself under, so a

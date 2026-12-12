@@ -1,10 +1,10 @@
-//! Ending a branch's retired partition transition where the branch's units run.
+//! Ending a parametrizer's retired partition transition where the parametrizer's units run.
 //!
 //! Layer: data plane.
 //!
-//! - **Owns.** Telling every local unit of an entity that keeps state per key that its branch's
-//!   transition retired, and ending each local unit the retired schedule no longer holds, with
-//!   its placement tasks and its materialized relay owner route.
+//! - **Owns.** Telling every local unit of an entity that keeps state per key that its
+//!   parametrizer's transition retired, and ending each local unit the retired schedule no longer
+//!   holds, with its placement tasks and its materialized relay owner route.
 //! - **Depends on.** The installed execution's processor supervisors, materialized relay state
 //!   tasks and placement tasks, and the revision the retirement installs.
 //! - **Must not know.** How the leader decides that a transition retired, how a unit parks input or
@@ -18,7 +18,7 @@
     nervix_lint,
     nervix::context(
         lifecycle,
-        reason = "a branch's partition transition retires once per partition epoch"
+        reason = "a parametrizer's partition transition retires once per partition epoch"
     )
 )]
 
@@ -53,7 +53,7 @@ struct RetiringEntity {
 }
 
 impl Runtime {
-    /// Retires the partition transition of `node`'s branch on this cluster node, as `desired`
+    /// Retires the partition transition of `node`'s parametrizer on this cluster node, as `desired`
     /// schedules it after the retirement. Every local unit `desired` keeps stops claiming keys
     /// and runs the input it parked, and every local unit it no longer holds ends.
     ///
@@ -95,13 +95,13 @@ impl Runtime {
                 }
                 RetiringUnit::EndedRelay(task) => {
                     let unit = task.unit;
-                    if let Err(error) = task.stop(self.planned_task_stop()).await {
+                    if let Err(error) = task.stop(self.graceful_task_stop()).await {
                         warn!(
                             domain = domain.as_str(),
                             relay = node.identifier.as_str(),
                             ?unit,
                             error = %format_args!("{error:#}"),
-                            "a retired transition's holding unit did not stop within its grace"
+                            "a retired transition's holding unit did not stop cleanly"
                         );
                     }
                 }

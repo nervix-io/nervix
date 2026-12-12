@@ -17,20 +17,64 @@ use rstest::rstest;
 use super::*;
 use crate::{
     ClientConfigEntry, ClientConfigNamespace, ClientConfigOwner, ClientConfigPresence,
-    ClientConfigSchemaError, ClientConfigValue, ClientPooling, CreateClientKafka,
+    ClientConfigSchemaError, ClientConfigValue, ClientPooling, ConnectorOutcome, CreateClientKafka,
     EmitterEntityKind, EmitterPublishingModeKind, IngestDeliveryKind, IngestQuiesceKind,
     IngestorEntityKind,
 };
 
 /// The keys Nervix sets on every Kafka consumer or producer it runs.
-const NERVIX_OWNED: [&str; 6] = [
-    "allow.auto.create.topics",
+const NERVIX_OWNED: [&str; 5] = [
     "auto.offset.reset",
     "delivery.report.only.error",
     "enable.auto.commit",
     "enable.partition.eof",
     "group.id",
 ];
+
+/// The Kafka outcome table is its sections, row for row and in their order. The emitter declares
+/// the whole table, and the ingestor every row after a produced record's own refusals, which are
+/// the only record rejections. The authentication section a connector reads apart is a section of
+/// that one table, and each of its rows a misconfiguration.
+#[test]
+fn the_kafka_outcome_table_is_its_sections_in_order() {
+    let mut rows = Vec::new();
+    for section in KAFKA_OUTCOME_SECTIONS {
+        rows.extend_from_slice(section);
+    }
+
+    assert_eq!(KAFKA_OUTCOMES, rows.as_slice());
+    let emitter = KafkaTopicEmitter::CAPABILITIES
+        .external_code
+        .assured("the Kafka emitter declares the codes its broker answers with");
+    assert_eq!(emitter.outcomes, rows.as_slice());
+    let (record_refusals, ingestor) = rows.split_at(KAFKA_RECORD_REFUSALS.len());
+    assert_eq!(KafkaTopicIngestor::EXTERNAL_OUTCOMES, ingestor);
+    for row in record_refusals {
+        assert_eq!(
+            row.outcome,
+            ConnectorOutcome::RecordRejection,
+            "{}",
+            row.answer
+        );
+    }
+    for row in ingestor {
+        assert_ne!(
+            row.outcome,
+            ConnectorOutcome::RecordRejection,
+            "{}",
+            row.answer
+        );
+    }
+    assert!(KAFKA_OUTCOME_SECTIONS.contains(&KAFKA_AUTHENTICATION_REFUSALS));
+    for row in KAFKA_AUTHENTICATION_REFUSALS {
+        assert_eq!(
+            row.outcome,
+            ConnectorOutcome::Misconfiguration,
+            "{}",
+            row.answer
+        );
+    }
+}
 
 #[test]
 fn topic_declarations_match_the_replayable_log_and_its_producer() {
@@ -106,10 +150,20 @@ fn both_topic_directions_share_the_topic_rule_and_the_client() {
 fn records_carry_ordered_repeated_headers_and_their_log_position() {
     let ingest = IngestorEntityKind::Kafka(KafkaIngestorEntity::Topic).capabilities();
     let emit = EmitterEntityKind::Kafka(KafkaEmitterEntity::Topic).capabilities();
-    let headers = Some(HeaderModel::exact(HeaderLayout::OrderedRepeats));
+    let ordered = HeaderModel::exact(HeaderLayout::OrderedRepeats);
+    let read = ingest
+        .headers
+        .assured("Kafka topic ingestors declare a header model");
 
-    assert_eq!(ingest.headers, headers);
-    assert_eq!(emit.headers, headers);
+    assert_eq!(read.layout, ordered.layout);
+    assert_eq!(read.names, ordered.names);
+    assert_eq!(read.values, ordered.values);
+    let rule = read
+        .value_reading
+        .assured("Kafka declares how its header values are converted to text");
+    assert!(rule.contains("each invalid sequence with U+FFFD"));
+    assert!(rule.contains("A null value reads as an empty string."));
+    assert_eq!(emit.headers, Some(ordered));
     assert_eq!(
         ingest.metadata.fields(),
         [
@@ -270,6 +324,19 @@ fn client_schema_refuses_every_key_nervix_sets() {
             }
             refusal => panic!("'{key}' is refused for the wrong reason: {refusal}"),
         }
+    }
+}
+
+#[test]
+fn client_schema_accepts_the_drivers_topic_creation_setting() {
+    for value in ["true", "false"] {
+        CreateClientKafka::<u64>::DECLARATION
+            .config
+            .validate(&[
+                config_entry("bootstrap.servers", "127.0.0.1:9092"),
+                config_entry("allow.auto.create.topics", value),
+            ])
+            .assured("the Kafka client passes topic creation policy to librdkafka");
     }
 }
 

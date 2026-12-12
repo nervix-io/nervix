@@ -24,7 +24,7 @@ Feature: Partitioned processor state in backup archives
         pairs ARRAY<I64, 2, 2>
       );
       CREATE SCHEMA tenant_key ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 30m PARTITIONS 2;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 30m PARTITIONS 2 MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY payments SCHEMA payment PARAMETRIZED BY by_tenant;
       CREATE RELAY unique_payments SCHEMA payment PARAMETRIZED BY by_tenant;
       CREATE RELAY metrics SCHEMA metric PARAMETRIZED BY by_tenant;
@@ -35,13 +35,11 @@ Feature: Partitioned processor state in backup archives
       CREATE HTTP ENDPOINT INGESTOR payment_ingestor FROM payment_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING payment_codec
         TO payments INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE HTTP ENDPOINT INGESTOR metric_ingestor FROM metric_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING metric_codec
         TO metrics INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE DEDUPLICATOR unique_payment_filter FROM payments
         DEDUPLICATE ON input.transaction_id, input.amount
         MAX TIME 3m

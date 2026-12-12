@@ -22,7 +22,7 @@ Feature: Stateful inferencer acknowledgements
       CREATE WIRE JSON SCHEMA scored_wire MODE STRICT ( tenant string, score array );
       CREATE WIRE JSON CODEC scored_codec FROM WIRE SCHEMA scored_wire TO SCHEMA scored;
       CREATE SCHEMA tenant_branch ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY features SCHEMA features PARAMETRIZED BY by_tenant;
       CREATE RELAY scored SCHEMA scored PARAMETRIZED BY by_tenant;
       CREATE KAFKA CLIENT infer_kafka CONFIG {
@@ -34,8 +34,7 @@ Feature: Stateful inferencer acknowledgements
           MODE ACK PARALLEL MAX 32 BATCH TIMEOUT 100ms ACK TIMEOUT 5s RETRY POLICY BACKOFF 100ms MAX 1s
           ON QUIESCE SUSPEND DECODE USING features_codec
         TO features INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE INFERENCER running FROM features
         USING RESOURCE inference VERSION 1 FILE 'models/running_sum.onnx' WORKING MEMORY RELEASED
         INPUTS { 'features' <tensor_type>[2] = input.vector }
@@ -49,7 +48,7 @@ Feature: Stateful inferencer acknowledgements
         TO infer_kafka TOPIC 'infer_ack_out_{{test_id}}'
           MODE ACK SEQUENTIAL ACK TIMEOUT 5s
           RETRY POLICY BACKOFF 100ms MAX 1s ENCODE USING scored_codec
-        INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        INHERIT ALL FLUSH IMMEDIATE;
       START;
       """
     And these Kafka messages are rapidly published to topic "infer_ack_in_{{test_id}}"
@@ -95,7 +94,7 @@ Feature: Stateful inferencer acknowledgements
       CREATE WIRE JSON SCHEMA scored_wire MODE STRICT ( tenant string, score array );
       CREATE WIRE JSON CODEC scored_codec FROM WIRE SCHEMA scored_wire TO SCHEMA scored;
       CREATE SCHEMA tenant_branch ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY features SCHEMA features PARAMETRIZED BY by_tenant;
       CREATE RELAY scored SCHEMA scored PARAMETRIZED BY by_tenant;
       CREATE KAFKA CLIENT infer_kafka CONFIG {
@@ -107,8 +106,7 @@ Feature: Stateful inferencer acknowledgements
           MODE ACK PARALLEL MAX 32 BATCH TIMEOUT 100ms ACK TIMEOUT 5s RETRY POLICY BACKOFF 100ms MAX 1s
           ON QUIESCE SUSPEND DECODE USING features_codec
         TO features INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE INFERENCER running FROM features
         USING RESOURCE inference VERSION 1 FILE 'models/running_sum.onnx' WORKING MEMORY RELEASED
         INPUTS { 'features' DENSE TENSOR<F32>[2] = input.vector }
@@ -122,7 +120,7 @@ Feature: Stateful inferencer acknowledgements
         TO infer_kafka TOPIC 'infer_ack_out_{{test_id}}'
           MODE ACK SEQUENTIAL ACK TIMEOUT 5s
           RETRY POLICY BACKOFF 100ms MAX 1s ENCODE USING scored_codec
-        INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        INHERIT ALL FLUSH IMMEDIATE;
       START;
       """
     And these Plexus commands are executed on the leader node
@@ -194,7 +192,7 @@ Feature: Stateful inferencer acknowledgements
       CREATE WIRE JSON SCHEMA scored_wire MODE STRICT ( tenant string, score array );
       CREATE WIRE JSON CODEC scored_codec FROM WIRE SCHEMA scored_wire TO SCHEMA scored;
       CREATE SCHEMA tenant_branch ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY features SCHEMA features PARAMETRIZED BY by_tenant;
       CREATE RELAY scored SCHEMA scored PARAMETRIZED BY by_tenant;
       CREATE KAFKA CLIENT infer_kafka CONFIG {
@@ -209,8 +207,7 @@ Feature: Stateful inferencer acknowledgements
           <ingestor_mode> ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
           ON QUIESCE SUSPEND DECODE USING features_codec
         TO features INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE INFERENCER running FROM features
         USING RESOURCE inference VERSION 1 FILE 'models/running_sum.onnx' WORKING MEMORY RELEASED
         INPUTS { 'features' <tensor_type>[2] = input.vector }
@@ -224,7 +221,7 @@ Feature: Stateful inferencer acknowledgements
         TO infer_sink TOPIC 'infer_hold_out_{{test_id}}'
           MODE ACK SEQUENTIAL ACK TIMEOUT 5s
           RETRY POLICY BACKOFF 100ms MAX 1s ENCODE USING scored_codec
-        INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        INHERIT ALL FLUSH IMMEDIATE;
       START;
       """
     And these Kafka messages are rapidly published to topic "infer_hold_in_{{test_id}}"

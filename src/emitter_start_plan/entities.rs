@@ -41,9 +41,13 @@ macro_rules! single_client_emitter_plan {
 }
 
 single_client_emitter_plan! {
-    /// An HTTP emitter: the origin its client sends every request to.
+    /// An HTTP emitter: the head its statement fixes for every request, the method, the target on
+    /// its client's origin and the declared headers, and how many requests its client takes at once.
     HttpRequestEmitterPlan {
-        origin: HttpOrigin,
+        method: HttpMethod,
+        target: HttpTarget,
+        headers: Vec<HttpRequestHeader>,
+        max_requests: Option<std::num::NonZeroU32>,
     }
 }
 
@@ -186,7 +190,7 @@ single_client_emitter_plan! {
         attributes: Vec<String>,
         resource: Vec<OtelResourcePlan>,
         scope: Option<nervix_models::OtelScope>,
-        batch: Option<EmitterBatchPolicy>,
+        batch: EmitterBatchPolicy,
     }
 }
 
@@ -258,6 +262,7 @@ single_client_emitter_plan! {
     /// A ClickHouse emitter: the table it inserts into, the mapping of each column, and the most rows
     /// one insert carries.
     ClickHouseTableEmitterPlan {
+        max_requests: Option<std::num::NonZeroU32>,
         table: nervix_models::ClickHouseTableName,
         mapping: MappedValuesPlan,
         batch: EmitterBatchPolicy,

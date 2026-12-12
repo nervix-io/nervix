@@ -290,7 +290,12 @@ impl TransportSettings {
         setting: &'static str,
         value: Duration,
     ) -> Result<(), Report<TransportSettingsError>> {
-        let largest = value.checked_mul(12);
+        let largest = nervix_primitives::expect_lint!(
+            nervix::hidden_tunable,
+            "a deadline must fit the clock twelve times over until its repair task validates the \
+             use the twelve stands for https://app.clickup.com/t/86bd8j4cy",
+            value.checked_mul(12)
+        );
         let fits = match largest {
             Some(largest) => Instant::now().checked_add(largest).is_some(),
             None => false,

@@ -179,6 +179,7 @@ impl TestDependencies {
 
     dependency_starters! {
         start_kafka => "kafka",
+        start_kafka_token_server => "kafka-token-server",
         start_pulsar => "pulsar",
         start_pulsar_auth => "pulsar-auth",
         start_rabbitmq => "rabbitmq",
@@ -206,6 +207,41 @@ impl TestDependencies {
         start_otel_collector => "otel-collector",
         start_jaeger => "jaeger",
         start_sentry => "sentry",
+    }
+
+    /// Gives `user` a SCRAM-SHA-512 credential for `password` on the suite's Kafka broker.
+    pub(crate) async fn create_kafka_scram_user(
+        &self,
+        user: &str,
+        password: &str,
+    ) -> io::Result<()> {
+        let suite = SUITE_DEPENDENCIES.get().ok_or_else(|| {
+            io::Error::other("Kafka test container is unavailable; add 'Given Kafka is running'")
+        })?;
+        suite
+            .lock()
+            .await
+            .create_kafka_scram_user(user, password)
+            .await
+    }
+
+    /// Admits `client` with `secret` to the token endpoint of the Kafka token server.
+    pub(crate) async fn admit_kafka_token_client(
+        &self,
+        client: &str,
+        secret: &str,
+    ) -> io::Result<()> {
+        let suite = SUITE_DEPENDENCIES.get().ok_or_else(|| {
+            io::Error::other(
+                "the Kafka token server is unavailable; add 'Given the Kafka token server is \
+                 running'",
+            )
+        })?;
+        suite
+            .lock()
+            .await
+            .admit_kafka_token_client(client, secret)
+            .await
     }
 
     pub(crate) async fn sentry_event(

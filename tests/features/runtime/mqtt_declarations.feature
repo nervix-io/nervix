@@ -20,8 +20,7 @@ Feature: MQTT TOPIC declarations
       CREATE MQTT TOPIC INGESTOR intake
         FROM mqtt_main TOPIC '<filter>' INSTANCES 2 <subscription>
         ON QUIESCE <quiesce> DECODE USING event_codec
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       SHOW CREATE INGESTOR intake;
       """
     Then the last command output contains
@@ -35,7 +34,7 @@ Feature: MQTT TOPIC declarations
         MODE <publishing>
         ENCODE USING event_codec INHERIT ALL
         <batch>
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       SHOW CREATE EMITTER publishing;
       """
     Then the last command output contains
@@ -76,8 +75,7 @@ Feature: MQTT TOPIC declarations
       CREATE MQTT TOPIC INGESTOR refused
         FROM mqtt_main TOPIC 'devices/+' <subscription>
         ON QUIESCE <quiesce> DECODE USING event_codec
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       """
     Then the last command error contains
       """
@@ -142,8 +140,7 @@ Feature: MQTT TOPIC declarations
       CREATE MQTT TOPIC INGESTOR refused
         FROM mqtt_main TOPIC 'devices/+' <subscription>
         ON QUIESCE DROP DECODE USING event_codec
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       """
     Then the last command error contains
       """
@@ -175,8 +172,7 @@ Feature: MQTT TOPIC declarations
         FROM mqtt_main TOPIC 'devices/+' SESSION PERSISTENT QOS 2
         MODE ACK SEQUENTIAL ACK TIMEOUT 5s RETRY POLICY BACKOFF 1s MAX 30s
         ON QUIESCE SUSPEND DECODE USING event_codec
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       """
     When these Plexus commands fail
       """
@@ -222,8 +218,7 @@ Feature: MQTT TOPIC declarations
       CREATE MQTT TOPIC INGESTOR refused
         FROM mqtt_main TOPIC '<filter>' SESSION CLEAN QOS 0 MODE NO ACK
         ON QUIESCE DROP DECODE USING event_codec
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       """
     Then the last command error contains
       """
@@ -258,7 +253,7 @@ Feature: MQTT TOPIC declarations
         TO mqtt_main TOPIC '<topic>'
         QOS 0 MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s
         ENCODE USING event_codec INHERIT ALL
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       """
     Then the last command error contains
       """
@@ -287,7 +282,7 @@ Feature: MQTT TOPIC declarations
       """
       CREATE MQTT TOPIC EMITTER refused FROM events TO mqtt_main TOPIC 'devices/orders'
         <publishing> ENCODE USING event_codec INHERIT ALL
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       """
     Then the last command error contains
       """
@@ -320,7 +315,7 @@ Feature: MQTT TOPIC declarations
       CREATE MQTT TOPIC EMITTER publishing FROM events TO mqtt_main TOPIC 'devices/orders'
         QOS 1 MODE ACK SEQUENTIAL ACK TIMEOUT 5s RETRY POLICY BACKOFF 1s MAX 30s
         ENCODE USING event_codec INHERIT ALL
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       """
     When these Plexus commands fail
       """
@@ -536,8 +531,8 @@ Feature: MQTT TOPIC declarations
     When these Plexus commands fail
       """
       CREATE MQTT CLIENT refused_client CONFIG {
-        'addr' = 'mqtt://127.0.0.1:1883', <config>
-      };
+        'addr' = 'mqtt://127.0.0.1:1883'<shared_settings>
+      } <ingestor_settings>;
       """
     Then the last command error contains
       """
@@ -545,18 +540,18 @@ Feature: MQTT TOPIC declarations
       """
 
     Examples:
-      | cluster_size | config                          | error                                                                                        |
-      | 1            | 'keep_alive_ms' = '1500'        | 'keep_alive_ms' must be whole seconds from 1 s through 65535 s                               |
-      | 3            | 'keep_alive_ms' = '1500'        | 'keep_alive_ms' must be whole seconds from 1 s through 65535 s                               |
-      | 1            | 'keep_alive_ms' = '65536000'    | 'keep_alive_ms' must be whole seconds from 1 s through 65535 s                               |
-      | 3            | 'keep_alive_ms' = '65536000'    | 'keep_alive_ms' must be whole seconds from 1 s through 65535 s                               |
-      | 1            | 'keep_alive_ms' = '0'           | invalid client config key 'keep_alive_ms': expected positive, schedulable whole milliseconds |
-      | 3            | 'keep_alive_ms' = '0'           | invalid client config key 'keep_alive_ms': expected positive, schedulable whole milliseconds |
-      | 1            | 'max_packet_size' = '0'         | invalid client config key 'max_packet_size': expected positive integer                       |
-      | 3            | 'max_packet_size' = '0'         | invalid client config key 'max_packet_size': expected positive integer                       |
-      | 1            | 'max_packet_size' = '268435461' | 'max_packet_size' must be at most 268435460                                                  |
-      | 3            | 'max_packet_size' = '268435461' | 'max_packet_size' must be at most 268435460                                                  |
-      | 1            | 'client_id' = ''                | 'client_id' must not be empty                                                                |
-      | 3            | 'client_id' = ''                | 'client_id' must not be empty                                                                |
-      | 1            | 'keepalive' = '30'              | unknown client config key 'keepalive'                                                        |
-      | 3            | 'keepalive' = '30'              | unknown client config key 'keepalive'                                                        |
+      | cluster_size | shared_settings                | ingestor_settings                            | error                                                                                        |
+      | 1            | , 'keep_alive_ms' = '1500'     |                                              | 'keep_alive_ms' must be whole seconds from 1 s through 65535 s                               |
+      | 3            | , 'keep_alive_ms' = '1500'     |                                              | 'keep_alive_ms' must be whole seconds from 1 s through 65535 s                               |
+      | 1            | , 'keep_alive_ms' = '65536000' |                                              | 'keep_alive_ms' must be whole seconds from 1 s through 65535 s                               |
+      | 3            | , 'keep_alive_ms' = '65536000' |                                              | 'keep_alive_ms' must be whole seconds from 1 s through 65535 s                               |
+      | 1            | , 'keep_alive_ms' = '0'        |                                              | invalid client config key 'keep_alive_ms': expected positive, schedulable whole milliseconds |
+      | 3            | , 'keep_alive_ms' = '0'        |                                              | invalid client config key 'keep_alive_ms': expected positive, schedulable whole milliseconds |
+      | 1            |                                | INGESTOR { 'max_packet_size' = '0' }         | invalid client config key 'max_packet_size': expected positive integer                       |
+      | 3            |                                | INGESTOR { 'max_packet_size' = '0' }         | invalid client config key 'max_packet_size': expected positive integer                       |
+      | 1            |                                | INGESTOR { 'max_packet_size' = '268435461' } | 'max_packet_size' must be at most 268435460                                                  |
+      | 3            |                                | INGESTOR { 'max_packet_size' = '268435461' } | 'max_packet_size' must be at most 268435460                                                  |
+      | 1            | , 'client_id' = ''             |                                              | 'client_id' must not be empty                                                                |
+      | 3            | , 'client_id' = ''             |                                              | 'client_id' must not be empty                                                                |
+      | 1            | , 'keepalive' = '30'           |                                              | unknown client config key 'keepalive'                                                        |
+      | 3            | , 'keepalive' = '30'           |                                              | unknown client config key 'keepalive'                                                        |

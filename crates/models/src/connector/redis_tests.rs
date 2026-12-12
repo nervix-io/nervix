@@ -15,10 +15,10 @@ use rstest::rstest;
 
 use super::*;
 use crate::{
-    ClientConfigEntry, ClientConfigKey, ClientConfigOwner, ClientConfigPresence,
-    ClientConfigReaders, ClientConfigSchemaError, ClientConfigValue, ClientPooling,
-    CreateClientRedis, EmitterEntityKind, IngestDeliveryKind, IngestQuiesceKind,
-    IngestorEntityKind,
+    ClientConfig, ClientConfigBlock, ClientConfigEntity, ClientConfigEntry, ClientConfigKey,
+    ClientConfigOwner, ClientConfigPresence, ClientConfigReaders, ClientConfigSchemaError,
+    ClientConfigValue, ClientPooling, CreateClientRedis, EmitterEntityKind, IngestDeliveryKind,
+    IngestQuiesceKind, IngestorEntityKind,
 };
 
 #[test]
@@ -171,9 +171,10 @@ fn pubsub_declares_its_read_ahead_bound_connection_deadlines_and_server_limits()
     let ingest = IngestorEntityKind::Redis(RedisIngestorEntity::PubSub).capabilities();
     let emit = EmitterEntityKind::Redis(RedisEmitterEntity::PubSub).capabilities();
 
-    assert_eq!(ingest.bounds.buffers.len(), 1);
+    assert_eq!(ingest.bounds.buffers.len(), 2);
+    assert_eq!(ingest.bounds.buffers[0].bound, BufferBound::Unbounded);
     assert_eq!(
-        ingest.bounds.buffers[0].bound,
+        ingest.bounds.buffers[1].bound,
         BufferBound::Bounded {
             capacity: BufferCapacity::Setting("subscription_buffer_messages"),
             overflow: BufferOverflow::Backpressure,
@@ -207,16 +208,26 @@ fn pubsub_declares_its_read_ahead_bound_connection_deadlines_and_server_limits()
     );
     assert_eq!(
         emit.bounds.deadline_keys(),
-        vec![DeadlineKey::ConnectTimeout]
+        vec![DeadlineKey::Timeout, DeadlineKey::ConnectTimeout]
     );
+    assert_eq!(emit.bounds.waits[0].bound, WaitBound::Unbounded);
     assert_eq!(
-        emit.bounds.waits[0].bound,
+        emit.bounds.waits[1].bound,
         WaitBound::Key {
             key: DeadlineKey::ConnectTimeout,
             omitted: OmittedDeadline::Default(DEFAULT_CONNECT_TIMEOUT),
         }
     );
-    assert_eq!(emit.bounds.waits[1].bound, WaitBound::Driver("500 ms"));
+    // Redis's answer to each command is the client's own deadline, half a second where it leaves
+    // the key out, as the driver allows of its own accord.
+    assert_eq!(
+        emit.bounds.waits[2].bound,
+        WaitBound::Key {
+            key: DeadlineKey::Timeout,
+            omitted: OmittedDeadline::Default(DEFAULT_REDIS_COMMAND_TIMEOUT),
+        }
+    );
+    assert_eq!(DEFAULT_REDIS_COMMAND_TIMEOUT, Duration::from_millis(500));
     assert_eq!(
         emit.bounds.driver_limits,
         &[
@@ -267,7 +278,9 @@ fn client_schema_declares_the_command_pool_lifetimes_with_defaults() {
             value: ClientConfigValue::Milliseconds,
             owner: ClientConfigOwner::Nervix,
             confidential: false,
-            readers: ClientConfigReaders::Every,
+            block: crate::ClientConfigBlock::Global,
+            readers: ClientConfigReaders::All,
+            choice: None,
         };
         assert_eq!(schema.key(name), Some(&declared));
     }
@@ -290,8 +303,64 @@ fn client_schema_declares_the_command_pool_lifetimes_with_defaults() {
         .assured("declared lifetimes are positive, schedulable milliseconds");
 }
 
+#[test]
+fn client_schema_lets_its_emitters_bound_how_long_redis_takes_to_answer() {
+    let schema = CreateClientRedis::<u64>::DECLARATION.config;
+    const EMITTER: ClientConfigEntity =
+        ClientConfigEntity::Emitter(EmitterEntityKind::Redis(RedisEmitterEntity::PubSub));
+    assert_eq!(
+        schema.key("timeout_ms"),
+        Some(&ClientConfigKey::TIMEOUT.in_block(
+            ClientConfigBlock::Emitter,
+            ClientConfigReaders::Only(&[EMITTER]),
+        ))
+    );
+    let address = config_entry("addr", "redis://localhost:6379");
+    // Left out, the key adds nothing: the emitter reads the declared default where it waits.
+    assert_eq!(
+        schema.effective_entries(std::slice::from_ref(&address)),
+        vec![
+            address.clone(),
+            config_entry("pool_idle_timeout_ms", "600000"),
+            config_entry("pool_max_lifetime_ms", "1800000"),
+        ]
+    );
+    let timeout = config_entry("timeout_ms", "60000");
+    let config = ClientConfig {
+        global: vec![address.clone()],
+        emitter: Some(vec![timeout.clone()]),
+        ..ClientConfig::default()
+    };
+    schema
+        .validate_blocks(ConnectorKind::Redis, &config)
+        .assured("a positive, schedulable answer deadline is valid in EMITTER");
+    let emitted = config.entries_for(ClientConfigBlock::Emitter);
+    schema
+        .validate_entity_readers(&emitted, EMITTER)
+        .assured("the Pub/Sub emitter reads the shared address and the command deadline");
+    assert_eq!(emitted.as_ref(), [address.clone(), timeout.clone()]);
+    assert_eq!(
+        config.entries_for(ClientConfigBlock::Ingestor).as_ref(),
+        std::slice::from_ref(&address),
+    );
+    let misplaced = ClientConfig::from(vec![address, timeout]);
+    let refusal = schema
+        .validate_blocks(ConnectorKind::Redis, &misplaced)
+        .expect_err("the deadline for command replies belongs in EMITTER");
+    assert!(matches!(
+        refusal.current_context(),
+        ClientConfigSchemaError::WrongBlock {
+            key,
+            expected: ClientConfigBlock::Emitter,
+            found: ClientConfigBlock::Global,
+        } if key == "timeout_ms"
+    ));
+}
+
 #[rstest]
 #[case("connect_timeout_ms", "0")]
+#[case("timeout_ms", "0")]
+#[case("timeout_ms", "1.5s")]
 #[case("idle_timeout_ms", "not-a-duration")]
 #[case("pool_idle_timeout_ms", "0")]
 #[case("pool_idle_timeout_ms", "1.5s")]

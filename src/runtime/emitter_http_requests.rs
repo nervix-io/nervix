@@ -1,15 +1,14 @@
-//! Publishing an HTTP emitter's rows as the requests its HTTP emitter sends.
+//! Publishing an HTTP emitter's rows as the request bodies its HTTP emitter sends.
 //!
 //! Layer: data plane.
-//! - **Owns.** Preparing every row a flush released as one request — the fields the row was
-//!   admitted with and its body, the exact bytes the codec produced or none — rejecting a row whose
-//!   body cannot be encoded, retaining every prepared request until the emitter answers for it, and
-//!   handing the retained requests to the emitter in the order they were prepared.
-//! - **Depends on.** The emitter's buffered batches and the request fields each row carries, the
-//!   codec's per-row encoding, the retained payloads and the answers they apply, and the connector
-//!   contract's HTTP request emitter.
-//! - **Must not know.** How the request fields were evaluated, which endpoint the emitter sends to, or
-//!   when the emitter retries.
+//! - **Owns.** Preparing every row a flush released as the body of one request, the exact bytes
+//!   the codec produced or none; rejecting a row whose body cannot be encoded; retaining every
+//!   prepared body until the emitter answers for its request; and handing the retained requests to
+//!   the emitter in the order they were prepared.
+//! - **Depends on.** The emitter's buffered batches, the codec's per-row encoding, the retained
+//!   payloads and the answers they apply, and the connector contract's HTTP request emitter.
+//! - **Must not know.** The head the connector sends every body with, which endpoint the emitter
+//!   sends to, or when the emitter retries.
 
 #![cfg_attr(
     nervix_lint,
@@ -33,7 +32,8 @@ pub(super) enum HttpRequestBody {
     Absent,
 }
 
-/// An HTTP emitter and the body the host prepares each of its requests with.
+/// An HTTP emitter and the body the host prepares each of its requests with, which the emitter
+/// sends with the head its plan fixes.
 pub(super) struct PreparedRequestEmitter {
     connector: Box<dyn HttpRequestEmitter>,
     body: HttpRequestBody,
@@ -46,8 +46,9 @@ impl PreparedRequestEmitter {
 }
 
 impl HttpRequestBody {
-    /// One request for every row the batches still hold that no retained request carries yet, in
-    /// row order. A row whose body cannot be encoded is rejected here and prepares no request.
+    /// One request body for every row the batches still hold that no retained request carries
+    /// yet, in row order. A row whose body cannot be encoded is rejected here and prepares no
+    /// request.
     async fn prepare_pending(
         &self,
         context: &EmitterConnectorContext,
@@ -84,10 +85,7 @@ impl HttpRequestBody {
                 prepared.push(PreparedPayload {
                     members: vec![position],
                     occurred_at: batch.execution_now(),
-                    content: PreparedHttpRequest {
-                        fields: batch.http_request(row_index)?.clone(),
-                        body,
-                    },
+                    content: PreparedHttpRequest { body },
                 });
             }
         }
@@ -181,7 +179,7 @@ impl EmitterConnector for PreparedRequestEmitter {
             let outcome =
                 context.received_outcome(self.connector.kind().connector(), request_count, outcome);
             requests
-                .answers(batches, payloads, outcome)?
+                .answers(batches, payloads, outcome, context.lost_in_flight)?
                 .apply(context, batches, DeliveredAcknowledgements::Host)
                 .await?;
         }
@@ -200,12 +198,9 @@ mod tests {
         EmitterFinish, EmitterFinishResult, EmitterHttpRequest, EmitterRecordId, PerRecordOutcome,
         RejectedEmitterMember,
     };
-    use nervix_connector_fake::{
-        FakeEmitter, HttpContent as SentRequest, HttpRequests, PublishAnswer as Answer,
-    };
+    use nervix_connector_fake::{FakeEmitter, HttpRequests, PublishAnswer as Answer};
     use nervix_models::{
-        CodecWireFormat, CreateCodec, CreateWireSchema, HttpApplicationHeaders, HttpBodyMode,
-        HttpHeaderName, HttpHeaderValue, HttpMethod, HttpOrigin, JsonType, ResolvedCodecWireFormat,
+        CodecWireFormat, CreateCodec, CreateWireSchema, JsonType, ResolvedCodecWireFormat,
         WireSchemaField,
     };
 
@@ -246,43 +241,10 @@ mod tests {
         .expect("the test codec and Arrow schema both define one required integer field")
     }
 
-    fn request_fields(method: &str, path: &str, key: &str) -> HttpRequestFields {
-        let origin = HttpOrigin::parse("https://api.example.com")
-            .expect("the test origin has an HTTPS scheme and a host");
-        let mut headers = HttpApplicationHeaders::default();
-        headers
-            .insert(
-                HttpHeaderName::parse("Idempotency-Key").expect("a valid field name"),
-                HttpHeaderValue::parse(key).expect("a valid field value"),
-            )
-            .expect("one short header is within the envelope");
-        HttpRequestFields {
-            method: HttpMethod::parse(method, HttpBodyMode::WithoutBody)
-                .expect("the test method is a valid token"),
-            target: origin
-                .target(path)
-                .expect("the test target is origin-relative"),
-            headers,
-        }
-    }
-
-    /// One buffered batch whose rows carry `values`, each with an acknowledgement root and the
-    /// request fields `/events/<value>` with an idempotency key of its own.
+    /// One buffered batch whose rows carry `values`, each with an acknowledgement root.
     fn batch(values: &[i64]) -> (EmitterPublishBatch, Vec<AckCompletion>) {
-        batch_admitted(values, |requests, _| {
-            AdmittedHttpRequests::published(requests)
-        })
-    }
-
-    /// The same batch, admitted with the requests `admit` builds from its request fields and its
-    /// published rows.
-    fn batch_admitted(
-        values: &[i64],
-        admit: impl FnOnce(Vec<HttpRequestFields>, &RelayRecordBatch) -> AdmittedHttpRequests,
-    ) -> (EmitterPublishBatch, Vec<AckCompletion>) {
         let mut messages = Vec::with_capacity(values.len());
         let mut completions = Vec::with_capacity(values.len());
-        let mut requests = Vec::with_capacity(values.len());
         for value in values {
             let (acks, completion) = AckSet::root();
             messages.push(RelayMessage {
@@ -291,26 +253,23 @@ mod tests {
                 acks,
             });
             completions.push(completion);
-            requests.push(request_fields(
-                "POST",
-                &format!("/events/{value}"),
-                &format!("key-{value}"),
-            ));
         }
         let batch = RelayRecordBatch::from_messages(input_schema(), messages)
             .expect("the test rows match the emitter input schema");
-        let admitted = admit(requests, &batch);
-        let batch = EmitterPublishBatch::from_batch(batch, Timestamp::from_unix_nanos(100))
-            .with_http_requests(admitted)
-            .expect("one request for each row");
+        let batch = EmitterPublishBatch::from_batch(batch, Timestamp::from_unix_nanos(100));
         (batch, completions)
+    }
+
+    /// The body the test codec encodes for a row carrying `value`.
+    fn encoded(value: i64) -> Option<Vec<u8>> {
+        Some(format!(r#"{{"value":{value}}}"#).into_bytes())
     }
 
     fn publication<'a>(
         batches: &'a mut [EmitterPublishBatch],
         requests: &'a mut PreparedPayloads<PreparedHttpRequest>,
         payloads: &'a mut PreparedPayloads<EncodedPayload>,
-        row_requests: &'a mut PreparedPayloads<RowRequestBody>,
+        row_requests: &'a mut RowRequestStore,
         client_payloads: &'a mut PreparedPayloads<super::emitter_client::ClientPayload>,
     ) -> EmitterPublication<'a> {
         EmitterPublication {
@@ -348,7 +307,7 @@ mod tests {
                     &mut batches,
                     &mut requests,
                     &mut payloads,
-                    &mut PreparedPayloads::default(),
+                    &mut RowRequestStore::default(),
                     &mut PreparedPayloads::default(),
                 ),
             )
@@ -367,22 +326,21 @@ mod tests {
                     &mut batches,
                     &mut requests,
                     &mut payloads,
-                    &mut PreparedPayloads::default(),
+                    &mut RowRequestStore::default(),
                     &mut PreparedPayloads::default(),
                 ),
             )
             .await
             .expect("the retry is delivered");
 
-        let sent = |value: i64| SentRequest {
-            method: "POST".to_string(),
-            target: format!("/events/{value}"),
-            headers: vec![("idempotency-key".to_string(), format!("key-{value}"))],
-            body: Some(format!(r#"{{"value":{value}}}"#).into_bytes()),
-        };
         assert_eq!(
-            writes.lock().contents(),
-            vec![vec![sent(1)], vec![sent(1)], vec![sent(2)], vec![sent(3)]],
+            writes.lock().bodies(),
+            vec![
+                vec![encoded(1)],
+                vec![encoded(1)],
+                vec![encoded(2)],
+                vec![encoded(3)]
+            ],
             "each request is sent alone, and the one that failed before everything behind it"
         );
         assert!(requests.is_empty());
@@ -403,7 +361,7 @@ mod tests {
         let mut connector =
             PreparedRequestEmitter::new(Box::new(publisher), HttpRequestBody::Absent);
         let (only, completions) = batch(&[7, 8]);
-        let mut batches = vec![only];
+        let mut batches = vec![only.published_without_body()];
         let mut requests = PreparedPayloads::default();
         let mut payloads = PreparedPayloads::default();
 
@@ -414,22 +372,22 @@ mod tests {
                     &mut batches,
                     &mut requests,
                     &mut payloads,
-                    &mut PreparedPayloads::default(),
+                    &mut RowRequestStore::default(),
                     &mut PreparedPayloads::default(),
                 ),
             )
             .await
             .expect("a rejection resolves its row and the other row is delivered");
 
-        let written = writes.lock().contents();
+        let written = writes.lock().bodies();
         let [refused, accepted] = written.as_slice() else {
             panic!("each request is sent alone");
         };
         for write in [refused, accepted] {
-            let [request] = write.as_slice() else {
+            let [body] = write.as_slice() else {
                 panic!("each request is sent alone");
             };
-            assert!(request.body.is_none());
+            assert!(body.is_none());
         }
         assert_eq!(batches[0].resolved_rows(), vec![true, true]);
         assert!(requests.is_empty());
@@ -453,7 +411,7 @@ mod tests {
                     batches,
                     requests,
                     &mut PreparedPayloads::default(),
-                    &mut PreparedPayloads::default(),
+                    &mut RowRequestStore::default(),
                     &mut PreparedPayloads::default(),
                 ),
             )
@@ -585,8 +543,10 @@ mod tests {
             Answer::ConfirmAll,
         ]);
         let writes = publisher.observations();
-        let mut connector =
-            PreparedRequestEmitter::new(Box::new(publisher), HttpRequestBody::Absent);
+        let mut connector = PreparedRequestEmitter::new(
+            Box::new(publisher),
+            HttpRequestBody::Encoded(json_codec()),
+        );
         let (only, completions) = batch(&[1, 2, 3, 4]);
         let mut batches = vec![only];
         let mut requests = PreparedPayloads::default();
@@ -606,20 +566,14 @@ mod tests {
             .expect("the retry is delivered");
         assert!(requests.is_empty());
         let mut sent = Vec::new();
-        for write in writes.lock().contents() {
-            for request in write {
-                sent.push(request.target);
+        for write in writes.lock().bodies() {
+            for body in write {
+                sent.push(body);
             }
         }
         assert_eq!(
             sent,
-            [
-                "/events/1",
-                "/events/2",
-                "/events/3",
-                "/events/3",
-                "/events/4"
-            ]
+            [encoded(1), encoded(2), encoded(3), encoded(3), encoded(4)]
         );
         let [first, second, third, fourth] =
             <[AckCompletion; 4]>::try_from(completions).expect("the batch has four rows");
@@ -715,17 +669,18 @@ mod tests {
     #[nervix_primitives::test]
     async fn a_flush_sends_its_delivered_request_once_and_counts_only_a_codec_body_as_payload() {
         let (bodyless, _completions) = batch(&[7, 8]);
-        let sent = sent_by_a_flush_refusing_the_first(HttpRequestBody::Absent, bodyless)
-            .await
-            .expect("the second request was delivered");
+        let sent = sent_by_a_flush_refusing_the_first(
+            HttpRequestBody::Absent,
+            bodyless.published_without_body(),
+        )
+        .await
+        .expect("the second request was delivered");
         assert_eq!(sent.messages, 1, "the refused request is not sent");
         assert_eq!(sent.bytes, 0, "a request without a body carries no payload");
 
-        let (encoded, _completions) = batch_admitted(&[7, 8], |requests, _| {
-            AdmittedHttpRequests::encoded(requests)
-        });
+        let (with_bodies, _completions) = batch(&[7, 8]);
         let sent =
-            sent_by_a_flush_refusing_the_first(HttpRequestBody::Encoded(json_codec()), encoded)
+            sent_by_a_flush_refusing_the_first(HttpRequestBody::Encoded(json_codec()), with_bodies)
                 .await
                 .expect("the second request was delivered");
         assert_eq!(sent.messages, 1, "the refused request is not sent");
@@ -733,44 +688,7 @@ mod tests {
         assert_eq!(
             sent.bytes,
             delivered_alone.relay_batch().estimated_bytes(),
-            "only the delivered record counts, without its method, target or headers"
-        );
-    }
-
-    #[test]
-    fn a_row_without_request_fields_cannot_be_published() {
-        let (with_fields, _completions) = batch(&[1]);
-        assert!(with_fields.http_request(0).is_ok());
-        let error = with_fields
-            .http_request(1)
-            .expect_err("row 1 is outside the batch");
-        assert_eq!(
-            *error.current_context(),
-            EmitterRuntimeError::MissingHttpRequest { row: 1 }
-        );
-
-        let without_fields = EmitterPublishBatch::from_batch(
-            crate::runtime::test_fixtures::input_batch(),
-            Timestamp::from_unix_nanos(100),
-        );
-        let error = without_fields
-            .http_request(0)
-            .expect_err("a batch of another emitter carries no request fields");
-        assert_eq!(
-            *error.current_context(),
-            EmitterRuntimeError::MissingHttpRequest { row: 0 }
-        );
-        let Err(error) =
-            without_fields.with_http_requests(AdmittedHttpRequests::published(Vec::new()))
-        else {
-            panic!("every row needs its request fields");
-        };
-        assert_eq!(
-            *error.current_context(),
-            EmitterRuntimeError::HttpRequestCountMismatch {
-                request_count: 0,
-                row_count: 1,
-            }
+            "only the delivered record counts, without the head its request was sent with"
         );
     }
 }

@@ -25,7 +25,7 @@ CREATE SCHEMA user_id_branch (
   user_id U32
 );
 
-CREATE PARAMETRIZER by_user SCHEMA user_id_branch TTL 5m;
+CREATE PARAMETRIZER by_user SCHEMA user_id_branch TTL 5m MAX BRANCHES 100 EVICT LRU;
 
 CREATE SCHEMA notification (
   user_id U32,
@@ -62,8 +62,7 @@ CREATE KAFKA TOPIC INGESTOR kafka_notifications
   TO notifications
     INHERIT ALL
     PARAMETRIZED BY by_user SET user_id = message.user_id
-    FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-  ON GENERAL ERROR LOG;
+    FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
 ```
 
 The route output is explicitly inherited from the decoded input. The branch key is constructed only
@@ -159,7 +158,7 @@ CREATE GENERATOR synth_notifications
     FLUSH EACH 1s MAX BATCH SIZE 1MiB;
 ```
 
-A generator declares exactly one materialized relay. Every concrete materialized branch starts an
+A generator declares exactly one materialized relay. Every materialized branch starts an
 independent task, and every route sees the same immutable state snapshot for a tick.
 
 ## Codec emission with staged headers
@@ -176,8 +175,7 @@ CREATE KAFKA TOPIC EMITTER kafka_notifications
   WHERE output.active
   INVOKE write_header('tenant', input.tenant),
          write_header('trace-id', input.trace_id)
-  FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-  ON GENERAL ERROR LOG;
+  FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
 ```
 
 Header calls execute in order only after payload construction and filtering. Payload and header

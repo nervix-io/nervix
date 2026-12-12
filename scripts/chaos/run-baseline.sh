@@ -64,7 +64,7 @@ Options:
                          ${fault}). backup-fault requires one of owner-crash, leader-crash,
                          owner-partition or rolling-restart, and restore-fault one of
                          leader-crash, leader-partition, owner-crash or reclamation-owner-crash.
-  --state-partitions N   Stateful fixture branch partitions: 1 or 4 (default: 1).
+  --state-partitions N   Stateful fixture parametrizer partitions: 1 or 4 (default: 1).
   --inspect-state        Read every state inspection family of the stateful graph, beside a
                          reorderer and a correlator, before, during and after a three-node
                          owner-crash, and judge the owner and origin each report names.
@@ -127,6 +127,7 @@ declare -A scenario_verdict_symptoms=(
         negative-acknowledgements emitter-failures error-events unreported-failures unexpected-message-errors'
     [window-result]='window-totals window-ratios window-error-records
         negative-acknowledgements emitter-failures source-replay source-unread'
+    [window-terminal]='window-results negative-acknowledgements emitter-failures'
 )
 
 # Prints the symptoms the verdict of SCENARIO can name, one per line, or nothing.
@@ -246,6 +247,9 @@ while [[ "$#" -gt 0 ]]; do
             elif [[ "${scenario}" == window-result ]]; then
                 record_count=180
                 overall_timeout=600
+            elif [[ "${scenario}" == window-terminal ]]; then
+                record_count=180
+                overall_timeout=1800
             elif [[ "${scenario}" == capability-roll || "${scenario}" == parameter-return \
                 || "${scenario}" == parameter-live || "${scenario}" == prerequisite-refusal ]]; then
                 record_count=1000
@@ -514,7 +518,7 @@ if [[ "${scenario}" == binding-endpoints && -z "${binding_image_ref}" ]]; then
 fi
 case "${scenario}" in
     baseline | rolling-restart | leader-crash | follower-crash | ingestor-owner-crash | ingestor-instances-owner-crash | emitter-owner-crash | pause-resume | partition-recovery | degraded-links | backup | backup-cycles | backup-fault | restore-fresh-cluster | restore-fault | restore-volume | stale-follower | former-owner-restart | cluster-restart | stateful | endpoints | binding-endpoints | lifetimes | domain-time | mixed-instability | graceful-stop | alteration-handover | key-failures) ;;
-    correlator-comparison | window-result) ;;
+    correlator-comparison | window-result | window-terminal) ;;
     capability-roll | parameter-return | parameter-live | prerequisite-refusal) ;;
     *) setup_error "unknown scenario: ${scenario}" ;;
 esac
@@ -565,7 +569,7 @@ case "${stateful_partitions}" in
 esac
 case "${scenario}" in
     stale-follower | former-owner-restart | cluster-restart | stateful | endpoints | binding-endpoints | lifetimes | domain-time | mixed-instability | backup-fault | restore-fresh-cluster | restore-fault | restore-volume | graceful-stop | alteration-handover | key-failures) recovery_scenario=true ;;
-    correlator-comparison | window-result) recovery_scenario=true ;;
+    correlator-comparison | window-result | window-terminal) recovery_scenario=true ;;
 esac
 if [[ "${node_settings_scenario}" == true ]]; then
     recovery_scenario=true
@@ -833,6 +837,9 @@ teardown_reserve_seconds=900
 # file; a node keeps at most this many files and the run at most this many bytes of evidence, and a
 # run that recorded more fails instead of growing its artifacts.
 diagnostic_selection=""
+interconnect_key_algorithm="rsa:2048"
+interconnect_digest_args=(-sha256)
+interconnect_leaf_key_usage="digitalSignature,keyEncipherment"
 deadlock_evidence_files_per_node=64
 deadlock_evidence_bytes_limit=67108864
 # Qualifying the evidence takes a second or two a file; within the teardown reserve it gets this
@@ -879,7 +886,7 @@ case "${scenario}" in
         # One record every two seconds keeps the bounded fixture flowing through all four cases.
         load_interval_ms=2000
         ;;
-    pause-resume | stale-follower | former-owner-restart | cluster-restart | stateful | endpoints | binding-endpoints | lifetimes | domain-time | backup-fault | restore-fresh-cluster | restore-fault | restore-volume | graceful-stop | alteration-handover | key-failures | correlator-comparison | window-result | capability-roll | parameter-return | parameter-live | prerequisite-refusal)
+    pause-resume | stale-follower | former-owner-restart | cluster-restart | stateful | endpoints | binding-endpoints | lifetimes | domain-time | backup-fault | restore-fresh-cluster | restore-fault | restore-volume | graceful-stop | alteration-handover | key-failures | correlator-comparison | window-result | window-terminal | capability-roll | parameter-return | parameter-live | prerequisite-refusal)
         # One record a second keeps the bounded fixture flowing through the slowest case.
         load_interval_ms=1000
         ;;
@@ -1183,9 +1190,16 @@ helper_request() {
     compose exec -T --interactive=false "${service}" timeout -k 5s "${limit}s" "$@" </dev/null
 }
 
+# Runs COMMAND_TEXT through the packaged CLI in the administration helper, in DOMAIN when one is
+# named, and prints what the CLI printed. Docker carries the CLI's stdout and stderr as two streams
+# and keeps no order between them, so a caller that reads the answer names a STDERR file: only the
+# CLI's stdout, which holds the answer, is then printed, and its stderr is kept in that file.
+# Without one, both streams are printed as they arrived. Fails with the CLI's status, or with 1 when
+# the CLI succeeded but either stream reports an error.
 run_cli() {
     local domain="$1"
     local command_text="$2"
+    local stderr_file="${3:-}"
     local cli_output
     cli_output="$(mktemp "${artifact_dir}/.cli.XXXXXX")"
     local cli_status=0
@@ -1193,16 +1207,19 @@ run_cli() {
     if [[ -n "${domain}" ]]; then
         domain_args=(--domain "${domain}")
     fi
-    helper_request admin \
-        nervix-cli \
-        --server "http://${cli_host}:47391" \
-        "${domain_args[@]}" \
-        --password "${CHAOS_PASSWORD}" \
-        --command "${command_text}" </dev/null >"${cli_output}" 2>&1 || cli_status=$?
+    local client=(nervix-cli --server "http://${cli_host}:47391" "${domain_args[@]}"
+        --password "${CHAOS_PASSWORD}" --command "${command_text}")
+    local transcripts=("${cli_output}")
+    if [[ -n "${stderr_file}" ]]; then
+        helper_request admin "${client[@]}" </dev/null >"${cli_output}" 2>"${stderr_file}" || cli_status=$?
+        transcripts+=("${stderr_file}")
+    else
+        helper_request admin "${client[@]}" </dev/null >"${cli_output}" 2>&1 || cli_status=$?
+    fi
     cat "${cli_output}"
     if [[ "${cli_status}" -eq 0 ]] \
-        && ! grep -Fq 'Error:' "${cli_output}" \
-        && ! grep -Eq '^error:' "${cli_output}"; then
+        && ! grep -Fq 'Error:' "${transcripts[@]}" \
+        && ! grep -Eq '^error:' "${transcripts[@]}"; then
         rm -f "${cli_output}"
         return 0
     fi
@@ -1213,17 +1230,21 @@ run_cli() {
     return "${cli_status}"
 }
 
+# Runs COMMAND_TEXT outside any domain, as run_cli does, keeping the CLI's stderr in the optional
+# STDERR file.
 cli_command() {
     local command_text="$1"
-    run_cli "" "${command_text}"
+    run_cli "" "${command_text}" "${2:-}"
 }
 
 # shellcheck source=cluster-parameters.sh
 source "${script_dir}/cluster-parameters.sh"
 
+# Runs COMMAND_TEXT in the baseline domain, as run_cli does, keeping the CLI's stderr in the
+# optional STDERR file.
 domain_cli_command() {
     local command_text="$1"
-    run_cli chaos_baseline "${command_text}"
+    run_cli chaos_baseline "${command_text}" "${2:-}"
 }
 
 broker_admin() {
@@ -1313,21 +1334,30 @@ capture_diagnostics() {
     set -e
 }
 
-# Reads the labels of the resolved image and records its revision. An image that declares a Deloxide
+# Reads the labels of the resolved image and records its revision. A FIPS image uses an ML-DSA-65
+# authority and node keys. An image that declares a Deloxide
 # diagnostic selection runs every node as a diagnostic node: the compose overlay mounts a directory
 # of this run into each node, which records its deadlock evidence there, and the run judges that
 # evidence with the image's own report tool before it removes anything.
-prepare_diagnostic_evidence() {
+prepare_image_evidence() {
     local labels
     labels="$(run_bounded 30 docker image inspect --format '{{json .Config.Labels}}' "${image_id}")" \
         || setup_error "image '${image_ref}' cannot be inspected for its labels"
     diagnostic_selection="$(jq -r '(. // {})["io.nervix.diagnostic.selection"] // ""' <<<"${labels}")"
+    local crypto_module
+    crypto_module="$(jq -r '(. // {})["io.nervix.crypto.module"] // ""' <<<"${labels}")"
+    if [[ "${crypto_module}" == aws-lc-fips-sys\ * ]]; then
+        interconnect_key_algorithm="ML-DSA-65"
+        interconnect_digest_args=()
+        interconnect_leaf_key_usage="digitalSignature"
+    fi
     local revision
     revision="$(jq -r '(. // {})["org.opencontainers.image.revision"] // ""' <<<"${labels}")"
     # The dollars in this jq filter are jq variables, not shell expansion.
     # shellcheck disable=SC2016
     update_manifest '.image_revision = (if $revision == "" then null else $revision end)
-        | .diagnostic = null' --arg revision "${revision}"
+        | .interconnect_key_algorithm = $key_algorithm | .diagnostic = null' \
+        --arg revision "${revision}" --arg key_algorithm "${interconnect_key_algorithm}"
     case "${diagnostic_selection}" in
         "") return 0 ;;
         deloxide | deloxide-order | deloxide-stress) ;;
@@ -1704,8 +1734,9 @@ finish() {
             if [[ "${inspect_state}" == true ]]; then
                 reproducer+=' --inspect-state'
             fi
-        elif [[ "${scenario}" == alteration-handover || "${scenario}" == correlator-comparison || "${scenario}" == window-result ]]; then
-            # These runs take no fault or outage. An expected failure is part of their reproduction.
+        elif [[ "${scenario}" == alteration-handover || "${scenario}" == correlator-comparison || "${scenario}" == window-result || "${scenario}" == window-terminal ]]; then
+            # These runs take no option beyond their records; window-terminal's restart is part of
+            # the scenario. An expected failure is part of their reproduction.
             reproducer="$(printf 'just chaos run %q --image %q --nodes %q --records %q' \
                 "${scenario}" "${reproducer_image}" "${node_count}" "${record_count}")"
             if ((${#expected_failure_symptoms[@]} > 0)); then
@@ -1883,7 +1914,7 @@ finish() {
             done
             local case_directory
             for case_directory in stale former-owner restart stateful endpoints lifetimes domain-time mixed graceful-stop \
-                alteration-handover key-failures correlator-comparison window-result capability-roll parameter-return \
+                alteration-handover key-failures correlator-comparison window-result window-terminal capability-roll parameter-return \
                 parameter-live prerequisite-refusal; do
                 [[ -d "${artifact_dir}/${case_directory}" ]] || continue
                 while IFS= read -r evidence_path; do
@@ -2125,13 +2156,36 @@ select_run_network() {
         --arg three "${CHAOS_NODE_3_ADDRESS}"
 }
 
+issue_interconnect_certificate() {
+    local cluster="$1" node_id="$2" hostname="$3" diagnostics="$4"
+    local tls_dir="${artifact_dir}/tls"
+    local extension="${tls_dir}/${node_id}.ext"
+    cat >"${extension}" <<EOF
+basicConstraints=critical,CA:FALSE
+keyUsage=critical,${interconnect_leaf_key_usage}
+extendedKeyUsage=serverAuth,clientAuth
+subjectAltName=DNS:${hostname},URI:nervix://cluster/${cluster}/node/${node_id}
+EOF
+    run_bounded 30 openssl req -newkey "${interconnect_key_algorithm}" "${interconnect_digest_args[@]}" -nodes \
+        -subj "/CN=${hostname}" \
+        -keyout "${tls_dir}/${node_id}-key.pem" \
+        -out "${tls_dir}/${node_id}.csr" >>"${diagnostics}" 2>&1
+    run_bounded 30 openssl x509 -req "${interconnect_digest_args[@]}" -days 2 \
+        -in "${tls_dir}/${node_id}.csr" \
+        -CA "${tls_dir}/ca.pem" \
+        -CAkey "${tls_dir}/ca-key.pem" \
+        -CAcreateserial \
+        -extfile "${extension}" \
+        -out "${tls_dir}/${node_id}.pem" >>"${diagnostics}" 2>&1
+}
+
 generate_tls() {
     local tls_dir="${artifact_dir}/tls"
     # A subject attribute holds at most 64 characters and a run ID up to 96, so the CA names its run
     # by a digest of the run ID.
     local run_digest
     run_digest="$(printf '%s' "${run_id}" | openssl dgst -sha256 -r | cut -c1-16)"
-    run_bounded 30 openssl req -x509 -newkey rsa:2048 -sha256 -nodes -days 2 \
+    run_bounded 30 openssl req -x509 -newkey "${interconnect_key_algorithm}" "${interconnect_digest_args[@]}" -nodes -days 2 \
         -subj "/CN=Nervix Chaos CA ${run_digest}" \
         -keyout "${tls_dir}/ca-key.pem" \
         -out "${tls_dir}/ca.pem" \
@@ -2139,28 +2193,8 @@ generate_tls() {
 
     local number
     for number in 1 2 3; do
-        local hostname="nervix-${number}"
-        local node_id="node-${number}"
-        local extension="${tls_dir}/${node_id}.ext"
-        cat >"${extension}" <<EOF
-basicConstraints=critical,CA:FALSE
-keyUsage=critical,digitalSignature,keyEncipherment
-extendedKeyUsage=serverAuth,clientAuth
-subjectAltName=DNS:${hostname},URI:nervix://cluster/${cluster_id}/node/${node_id}
-EOF
-        run_bounded 30 openssl req -newkey rsa:2048 -sha256 -nodes \
-            -subj "/CN=${hostname}" \
-            -keyout "${tls_dir}/${node_id}-key.pem" \
-            -out "${tls_dir}/${node_id}.csr" \
-            >>"${artifact_dir}/diagnostics/openssl-nodes.txt" 2>&1
-        run_bounded 30 openssl x509 -req -sha256 -days 2 \
-            -in "${tls_dir}/${node_id}.csr" \
-            -CA "${tls_dir}/ca.pem" \
-            -CAkey "${tls_dir}/ca-key.pem" \
-            -CAcreateserial \
-            -extfile "${extension}" \
-            -out "${tls_dir}/${node_id}.pem" \
-            >>"${artifact_dir}/diagnostics/openssl-nodes.txt" 2>&1
+        issue_interconnect_certificate "${cluster_id}" "node-${number}" "nervix-${number}" \
+            "${artifact_dir}/diagnostics/openssl-nodes.txt"
     done
     chmod 0644 "${tls_dir}/"*.pem
 }
@@ -2433,7 +2467,7 @@ verify_image_package || image_package_status=$?
 if ((image_package_status != 0)); then
     setup_error "image-package probe for '${image_ref}' failed with status ${image_package_status}; see diagnostics/image-package"
 fi
-prepare_diagnostic_evidence
+prepare_image_evidence
 if [[ -n "${binding_image_ref}" ]]; then
     binding_revision="$(jq -r '.image_revision // ""' "${artifact_dir}/manifest.json")"
     binding_labels="$(run_bounded 30 docker image inspect --format '{{json .Config.Labels}}' "${CHAOS_BINDING_IMAGE}")"
@@ -2677,6 +2711,8 @@ elif [[ "${scenario}" == correlator-comparison ]]; then
 elif [[ "${scenario}" == window-result ]]; then
     scenario_topics=(chaos_window_ack_input chaos_window_no_ack_input chaos_window_totals
         chaos_window_ratios chaos_window_failures)
+elif [[ "${scenario}" == window-terminal ]]; then
+    scenario_topics=(chaos_terminal_ack_input chaos_terminal_no_ack_input chaos_terminal_totals)
 elif [[ "${backup_state_graph}" == true ]]; then
     scenario_topics=(chaos_unique_output chaos_window_output)
     if [[ -n "${restore_guest_bytes}" ]]; then
@@ -3059,6 +3095,10 @@ if [[ "${scenario}" != "baseline" ]]; then
         # shellcheck source=window-result-scenario.sh
         source "${script_dir}/window-result-scenario.sh"
         run_window_result
+    elif [[ "${scenario}" == window-terminal ]]; then
+        # shellcheck source=window-terminal-scenario.sh
+        source "${script_dir}/window-terminal-scenario.sh"
+        run_window_terminal
     elif [[ "${node_settings_scenario}" == true ]]; then
         # shellcheck source=node-settings-scenario.sh
         source "${script_dir}/node-settings-scenario.sh"

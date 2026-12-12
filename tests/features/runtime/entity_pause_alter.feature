@@ -15,7 +15,7 @@ Feature: Entity-pause model alterations
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( tenant string, seq integer );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE SCHEMA tenant_branch_schema ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch_schema TTL 5m;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch_schema TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY incoming SCHEMA event PARAMETRIZED BY by_tenant;
       CREATE RELAY outgoing SCHEMA routed_event PARAMETRIZED BY by_tenant;
       CREATE VHOST edge http-{{test_id}}-entity-swap.example.com;
@@ -25,7 +25,7 @@ Feature: Entity-pause model alterations
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO incoming INHERIT ALL
         PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE JUNCTION altered_path FROM incoming PARAMETRIZED BY by_tenant
         TO outgoing
         SET tenant = input.tenant, seq = input.seq, route = 'altered'
@@ -128,16 +128,17 @@ Feature: Entity-pause model alterations
         FROM event_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO incoming INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE JUNCTION altered_path FROM incoming UNPARAMETRIZED
         TO outgoing INHERIT ALL FLUSH IMMEDIATE;
       CREATE ZEROMQ CLIENT emitter CONFIG {
         'addr' = '{{zeromq_emit_addr}}',
-        'bind' = 'false'
+        'bind' = 'false',
+        'max_message_size' = '16777216'
       };
       CREATE ZEROMQ PUSH EMITTER blocked_emitter FROM outgoing
         TO emitter MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING event_codec INHERIT ALL
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     And emitter "blocked_emitter" enters stall mode
@@ -240,12 +241,12 @@ Feature: Entity-pause model alterations
         FROM affected_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING scoped_codec
         TO affected_input INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE HTTP ENDPOINT INGESTOR disjoint_ingestor
         FROM disjoint_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING scoped_codec
         TO disjoint_input INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE JUNCTION altered_path FROM affected_input UNPARAMETRIZED
         TO affected_output SET seq = input.seq, route = 'altered'
         FLUSH IMMEDIATE;
@@ -314,7 +315,7 @@ Feature: Entity-pause model alterations
         FROM WIRE SCHEMA parked_event_wire
         TO SCHEMA parked_event;
       CREATE SCHEMA parked_tenant ( tenant STRING );
-      CREATE PARAMETRIZER by_parked_tenant SCHEMA parked_tenant TTL 5m;
+      CREATE PARAMETRIZER by_parked_tenant SCHEMA parked_tenant TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY parked_state
         SCHEMA parked_event
         PARAMETRIZED BY by_parked_tenant
@@ -331,8 +332,7 @@ Feature: Entity-pause model alterations
           INHERIT ALL
           PARAMETRIZED BY by_parked_tenant
           SET tenant = message.tenant
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE HTTP ENDPOINT INGESTOR parked_input_ingestor
         FROM parked_input_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING parked_event_codec
@@ -340,8 +340,7 @@ Feature: Entity-pause model alterations
           INHERIT ALL
           PARAMETRIZED BY by_parked_tenant
           SET tenant = message.tenant
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE JUNCTION enrich_parked
         FROM parked_input
         PARAMETRIZED BY by_parked_tenant

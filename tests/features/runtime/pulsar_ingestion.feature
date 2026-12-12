@@ -19,7 +19,7 @@ Feature: Pulsar ingestion
         FROM WIRE SCHEMA notification_wire
         TO SCHEMA notification;
         CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
-        CREATE IF NOT EXISTS PARAMETRIZER by_pulsar_notifications SCHEMA user_id_branch TTL 5m;
+        CREATE IF NOT EXISTS PARAMETRIZER by_pulsar_notifications SCHEMA user_id_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
         CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_pulsar_notifications;
         CREATE PULSAR CLIENT pulsar_main
         CONFIG {
@@ -32,8 +32,7 @@ Feature: Pulsar ingestion
         INHERIT ALL
         PARAMETRIZED BY by_pulsar_notifications
         SET user_id = message.user_id
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE SUBSCRIPTION notifications_subscription TO notifications;
         START;
       """
@@ -86,8 +85,7 @@ Feature: Pulsar ingestion
       TO notifications
       INHERIT ALL
       UNPARAMETRIZED
-      FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-      ON GENERAL ERROR LOG;
+      FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       CREATE SUBSCRIPTION notifications_subscription TO notifications;
       START;
       """
@@ -138,7 +136,7 @@ Feature: Pulsar ingestion
         FROM WIRE SCHEMA notification_wire
         TO SCHEMA notification;
         CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
-        CREATE IF NOT EXISTS PARAMETRIZER by_pulsar_notifications SCHEMA user_id_branch TTL 5m;
+        CREATE IF NOT EXISTS PARAMETRIZER by_pulsar_notifications SCHEMA user_id_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
         CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_pulsar_notifications;
         CREATE PULSAR CLIENT pulsar_main
         CONFIG {
@@ -151,8 +149,7 @@ Feature: Pulsar ingestion
         INHERIT ALL
         PARAMETRIZED BY by_pulsar_notifications
         SET user_id = message.user_id
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE SUBSCRIPTION notifications_subscription TO notifications;
         START;
       """
@@ -178,6 +175,59 @@ Feature: Pulsar ingestion
       | cluster_size | replica_count |
       | 1            | 0             |
       | 3            | 1             |
+
+  @pulsar_offline_start @deloxide_stress
+  Scenario Outline: A Pulsar ingestor can be added to a running graph while its broker is unreachable
+    Given Pulsar is running
+    And a stallable Pulsar endpoint is configured
+    And runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    When these Plexus commands are executed
+      """
+      CREATE SCHEMA notification (user_id I64);
+      CREATE WIRE JSON SCHEMA notification_wire MODE STRICT (user_id integer);
+      CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
+      CREATE PULSAR CLIENT pulsar_ingress CONFIG {'addr' = '{{pulsar_stallable_addr}}'};
+      CREATE SUBSCRIPTION notifications_subscription TO notifications;
+      START;
+      """
+    And the stallable endpoint "pulsar" is paused
+    And these Plexus commands are executed on the active session
+      """
+      CREATE PULSAR TOPIC INGESTOR waiting
+        FROM pulsar_ingress TOPIC 'while_unreachable_{{test_id}}'
+        SUBSCRIPTION 'while_unreachable_{{test_id}}' OWNED BY INGESTOR START AT EARLIEST TYPE SHARED
+        MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 2s
+        ON QUIESCE SUSPEND DECODE USING notification_codec
+        TO notifications INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
+      """
+    Then within "45s" DESCRIBE INGESTOR "waiting" on the leader node contains
+      """
+      transient error: timeout connecting to the Pulsar server
+      """
+    When Pulsar message is published to topic "while_unreachable_{{test_id}}"
+      """
+      {"user_id":42}
+      """
+    And the stallable endpoint "pulsar" is resumed
+    Then within "30s" the relay subscription receives exactly one payload for each fragment set
+      """
+      "user_id":42
+      """
+    And within "30s" DESCRIBE INGESTOR "waiting" on the leader node contains
+      """
+      transient error: -
+      """
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
 
   # The ingestor reads through a scenario-owned stallable endpoint in front of the shared broker,
   # so pausing that endpoint keeps an acknowledgement from reaching the broker while every other
@@ -216,15 +266,13 @@ Feature: Pulsar ingestion
         TO notifications
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE PULSAR TOPIC EMITTER forwarded_notifications FROM notifications
         TO pulsar_egress TOPIC 'confirmed_acks_out_{{test_id}}'
           MODE ACK SEQUENTIAL ACK TIMEOUT 120s RETRY POLICY BACKOFF 100ms MAX 1s
           ENCODE USING notification_codec
         INHERIT ALL
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     And emitter "forwarded_notifications" enters stall mode
@@ -244,7 +292,7 @@ Feature: Pulsar ingestion
       """
     And within "90s" DESCRIBE INGESTOR "confirmed_notifications" on the leader node contains
       """
-      transient error: the Pulsar broker did not confirm an acknowledgement
+      transient error: the PULSAR broker did not confirm an acknowledgement
       """
     And Pulsar subscription "nervix_confirmed_acks_{{test_id}}" of topic "confirmed_acks_in_{{test_id}}" holds 1 unacknowledged message
     # The acknowledgement the paused endpoint held may still reach the broker once it resumes, so
@@ -303,15 +351,13 @@ Feature: Pulsar ingestion
         TO notifications
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE PULSAR TOPIC EMITTER forwarded_notifications FROM notifications
         TO pulsar_egress TOPIC 'unsent_redeliveries_out_{{test_id}}'
           MODE ACK SEQUENTIAL ACK TIMEOUT 120s RETRY POLICY BACKOFF 100ms MAX 1s
           ENCODE USING notification_codec
         INHERIT ALL
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     And emitter "forwarded_notifications" enters stall mode
@@ -328,7 +374,7 @@ Feature: Pulsar ingestion
     And emitter "forwarded_notifications" enters fault mode
     Then within "120s" DESCRIBE INGESTOR "rejected_notifications" on the leader node contains
       """
-      transient error: the Pulsar consumer did not confirm sending a redelivery request
+      transient error: the PULSAR consumer did not confirm sending a redelivery request
       """
     And Pulsar subscription "nervix_unsent_redeliveries_{{test_id}}" of topic "unsent_redeliveries_in_{{test_id}}" holds 1 unacknowledged message
     When the stallable endpoint "pulsar" is resumed

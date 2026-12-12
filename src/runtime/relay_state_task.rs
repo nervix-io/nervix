@@ -4,8 +4,9 @@
 //!
 //! - **Owns.** The state task's lifetime and stop, applying the unit's batches to its replicated
 //!   materialized state as the latest record by timestamp, expiring and evicting the unit's
-//!   branches by the relay's TTL and `MAX BRANCHES`, and, while the relay's branch changes its
-//!   partition count, the order in which the unit's claims, parked batches and holder steps apply.
+//!   branches by the relay's TTL and `MAX BRANCHES`, and, while the relay's parametrizer changes
+//!   its partition count, the order in which the unit's claims, parked batches and holder steps
+//!   apply.
 //! - **Depends on.** The relay's fan-in, its replicated materialized state, the relay interaction,
 //!   the domain clock, the unit's ownership freeze and its partition moves.
 //! - **Must not know.** Plexus text, transaction planning, consensus, or how a materialized read
@@ -51,7 +52,7 @@ pub(super) struct RelayStateTaskSpec {
     pub(super) state: MaterializedRelayStateOriginator,
     pub(super) retention: RelayRetention,
     pub(super) receiver: RelayRuntimeFanIn,
-    /// The partition transition the unit executes in, while its branch is in one.
+    /// The partition transition the unit executes in, while its parametrizer is in one.
     pub(super) transition: Option<UnitPartitionTransition>,
     /// The `CAPACITY` of the relay's owner buffers, which bounds the batches the unit parks while
     /// their keys' rows are claimed.
@@ -67,6 +68,9 @@ pub(super) struct RelayStateTask {
 }
 
 impl RelayStateTask {
+    /// Stops the state task as `wait` asks: a graceful stop waits for it to apply what its relay
+    /// still delivers and end, and an enforced stop ends it at once. A task the limit of a graceful
+    /// stop ended is a stop that did not end cleanly.
     pub(super) async fn stop(
         mut self,
         wait: TaskStopWait,
@@ -82,20 +86,27 @@ impl RelayStateTask {
                 );
             })
             .await;
-        match stopped {
-            Ok(Ok(())) => Ok(()),
-            Ok(Err(error)) => Err(Report::new(error).change_context(RelayTaskStopError::Join {
-                task: RelayTaskKind::State,
-            })),
-            Err(grace) => {
+        let joined = match stopped {
+            TaskStopOutcome::Finished(joined) => joined,
+            // The enforced stop ends it at once, as it asked, and reports what it cut.
+            TaskStopOutcome::Enforced => {
                 self.task.abort();
                 self.task.join_after_shutdown("relay state").await;
-                Err(Report::new(RelayTaskStopError::DrainTimeout {
-                    task: RelayTaskKind::State,
-                    grace,
-                }))
+                return Ok(());
             }
-        }
+            TaskStopOutcome::LimitPassed => {
+                self.task.abort();
+                self.task.join_after_shutdown("relay state").await;
+                return Err(Report::new(RelayTaskStopError::LimitPassed {
+                    task: RelayTaskKind::State,
+                }));
+            }
+        };
+        joined.map_err(|error| {
+            Report::new(error).change_context(RelayTaskStopError::Join {
+                task: RelayTaskKind::State,
+            })
+        })
     }
 }
 
@@ -333,7 +344,7 @@ impl RelayStateRun {
         }
     }
 
-    /// Ends the unit's part in its branch's partition transition, which retired. The leader
+    /// Ends the unit's part in its parametrizer's partition transition, which retired. The leader
     /// retires a transition once no unit holds or claims a row outside its partition, so a claim
     /// still in flight finds no row: the batches it parked apply here, in arrival order. A
     /// claimant still in the transition elsewhere is told this unit is not ready until it retires
@@ -392,6 +403,8 @@ impl RelayStateRun {
 
     /// Refuses every batch still waiting for its key's claim when the unit ends: its key's row stays
     /// in its holder, and its source sends it again.
+    /// Refuses the batches the unit parked while their keys' claims settled, which no successor
+    /// takes over.
     fn end(&mut self) {
         let Some(moves) = self.moves.as_mut() else {
             return;
@@ -402,6 +415,14 @@ impl RelayStateRun {
             }
             drop(parked.work);
         }
+    }
+}
+
+impl Drop for RelayStateRun {
+    /// A unit refuses its parked batches however its task ends: at the end of its loop, or at once,
+    /// wherever it is, as an enforced stop ends it.
+    fn drop(&mut self) {
+        self.end();
     }
 }
 
@@ -416,22 +437,20 @@ impl Runtime {
             unit,
             partitioning,
             state,
-            retention:
-                RelayRetention {
-                    branch_ttl,
-                    branch_capacity,
-                },
+            retention,
             receiver,
             transition,
             parked_capacity,
         } = spec;
+        let branch_ttl = retention.map(|policy| policy.ttl);
+        let branch_capacity = retention.map(|policy| policy.max_branches);
         let runtime = self.clone();
         let domain = domain.clone();
         let expiration_scan_interval = self.inner.branch_expiration_scan_interval;
         let (shutdown, shutdown_rx) = watch::channel(false);
         let (commands, command_rx) = mpsc::channel(RELAY_INTERACTION_COMMAND_CAPACITY);
-        // While its branch's keys move between units, the unit's claim tasks report through its own
-        // command channel. It stops on shutdown, never on its commands closing.
+        // While its parametrizer's keys move between units, the unit's claim tasks report through
+        // its own command channel. It stops on shutdown, never on its commands closing.
         let claim_reports = if transition.is_some() {
             Some(commands.clone())
         } else {
@@ -484,7 +503,7 @@ impl Runtime {
                     return;
                 }
             };
-            let branches = state.read().restored_branch_instances(activated_at);
+            let branches = state.read().restored_branches(activated_at);
             let moves = match (transition, claim_reports) {
                 (Some(transition), Some(reports)) => {
                     let held = branches.snapshot_entries();
@@ -518,7 +537,8 @@ impl Runtime {
             let mut next_expiration_scan = Instant::now() + expiration_scan_interval;
             'state_task: loop {
                 nervix_primitives::task::consume_budget().await;
-                let frozen = freeze_watch.observe().is_frozen();
+                let freeze = freeze_watch.observe();
+                let frozen = freeze.is_frozen();
                 if !frozen
                     && let Some(branch_ttl) = branch_ttl
                     && Instant::now() >= next_expiration_scan
@@ -537,8 +557,10 @@ impl Runtime {
                     moves.wake(&run.runtime, run.state.read());
                     continue;
                 }
+                // A frozen unit scans for nothing to expire. Its freeze's change wakes it to look
+                // again.
                 let mut sleep = if frozen {
-                    Some(run.runtime.ownership_freeze_recheck())
+                    None
                 } else {
                     branch_ttl.map(|_| {
                         next_expiration_scan
@@ -576,7 +598,15 @@ impl Runtime {
                     Some(moves) => moves.is_full(),
                     None => false,
                 };
-                let work = match interaction.next_with_input(wake, !parked_full).await {
+                let next = nervix_primitives::select! {
+                    biased;
+                    () = freeze.changed(), if frozen => None,
+                    next = interaction.next_with_input(wake, !parked_full) => Some(next),
+                };
+                let Some(next) = next else {
+                    continue 'state_task;
+                };
+                let work = match next {
                     Ok(work) => work,
                     Err(failure) => {
                         let reason = format!("{:#}", failure.error);
@@ -622,7 +652,14 @@ impl Runtime {
                     break 'state_task;
                 }
             }
-            run.end();
+            #[cfg(feature = "testing")]
+            runtime
+                .inner
+                .fault_injection
+                .delay_relay_state_end_if_armed(&domain, &relay)
+                .await;
+            // Dropping the run refuses what it parked, as an enforced stop's abort does too.
+            drop(run);
         });
         RelayStateTask {
             unit,

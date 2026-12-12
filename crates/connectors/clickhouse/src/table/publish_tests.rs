@@ -3,21 +3,20 @@
 //!
 //! Layer: test harness.
 //! - **Owns.** The scripted ClickHouse and the answers it gives, the reading of an insert request
-//!   back into the `JSONEachRow` lines its compressed body carries, the writes each check
+//!   back into the binary rows its compressed body carries, the writes each check
 //!   publishes, and what every row of a write must get: delivered once, rejected with its class,
 //!   operation and code, or left unanswered by the write's failure, with the measured inserts and
 //!   halvings the host must see.
 //! - **Depends on.** The table module with the resolver of its connection checks, the fake emitter
-//!   host, the connector contract's mapped rows and per-record outcome, the shared columnar JSON
-//!   writer's errors, vocabulary values, Arrow arrays, `lz4_flex`'s block decompression, Tokio's
+//!   host, the connector contract's mapped rows and per-record outcome, the binary row reader, vocabulary values, Arrow arrays, `lz4_flex`'s block decompression, Tokio's
 //!   I/O traits, and the primitives boundary's sockets, tasks and channels.
 //! - **Must not know.** A real ClickHouse server and its own refusals, the host's retry policy or
 //!   the cadence it publishes on.
 //!
-//! The scripted server reads each insert request whole and recovers the `JSONEachRow` lines its body
+//! The scripted server reads each insert request whole and recovers the row identities its body
 //! carries. The driver streams an insert's body in chunks. Its client compresses, so the body is
 //! ClickHouse's native compressed frames, each holding an LZ4 block, and the request asks the server
-//! to `decompress` it. The server records the lines and answers as its script decides for them:
+//! to `decompress` it. The server records the row identities and answers as its script decides for them:
 //! an empty success, a ClickHouse exception that names itself in parentheses as the server's text
 //! does, the HTTP interface's `413 Payload Too Large`, or a connection closed without an answer.
 //! Every answer closes its connection, so each insert dials anew and the server reads the inserts in
@@ -25,9 +24,9 @@
 
 use std::net::{Ipv4Addr, SocketAddr};
 
-use arrow_array::{DurationNanosecondArray, Int64Array, RecordBatch};
+use arrow_array::{DurationNanosecondArray, Int64Array, RecordBatch, StringArray};
 use arrow_schema::{DataType, Field, Schema, TimeUnit};
-use nervix_columnar_json::{JsonColumnError, JsonWriteError};
+use clickhouse_rowbinary::{RowBinaryFormat, RowBinaryValueReader, Value};
 use nervix_connector::{EmitterPayloadMeasurement, MappedEmitterCarrier, PerRecordOutcomeParts};
 use nervix_connector_fake::FakeEmitterHost;
 use nervix_models::{BatchMessageLimit, MessageErrorOperation, RejectedErrorClass};
@@ -38,7 +37,7 @@ use nervix_primitives::{
 };
 use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
 
-use super::*;
+use super::{binary::RowEncodingError, *};
 use crate::table::connection_tests::Fixture;
 
 /// A request timeout, in milliseconds, no check expects to reach.
@@ -52,10 +51,10 @@ const FRAME_BLOCK_START: usize = FRAME_CHECKSUM_BYTES + FRAME_HEADER_BYTES;
 /// The method byte of a frame compressed with LZ4.
 const LZ4_METHOD: u8 = 0x82;
 
-/// The line of a row the scripted server refuses as a number ClickHouse cannot parse.
-const UNPARSABLE: &str = r#"{"id":2}"#;
-/// The line of a row the scripted server refuses as a string longer than ClickHouse stores.
-const TOO_LONG: &str = r#"{"id":4}"#;
+/// The ID of a row the scripted server refuses as a number ClickHouse cannot parse.
+const UNPARSABLE: i64 = 2;
+/// The ID of a row the scripted server refuses as a string longer than ClickHouse stores.
+const TOO_LONG: i64 = 4;
 const CANNOT_PARSE_NUMBER: Answer = Answer::Exception {
     code: 72,
     exception: "CANNOT_PARSE_NUMBER",
@@ -122,13 +121,13 @@ struct ScriptedClickHouse {
     /// the record its server writes to.
     _server: AbortOnDropHandle<()>,
     address: SocketAddr,
-    /// The lines of every insert the server read, in the order it read them.
-    inserts: mpsc::UnboundedReceiver<Vec<String>>,
+    /// The row identities of every insert the server read, in the order it read them.
+    inserts: mpsc::UnboundedReceiver<Vec<i64>>,
 }
 
 impl ScriptedClickHouse {
-    /// A server that answers each insert with what `script` decides for the lines it carries.
-    async fn start(script: impl Fn(&[String]) -> Answer + Send + 'static) -> Self {
+    /// A server that answers each insert with what `script` decides for the rows it carries.
+    async fn start(script: impl Fn(&[i64]) -> Answer + Send + 'static) -> Self {
         let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
             .await
             .expect("a loopback port is available");
@@ -143,12 +142,12 @@ impl ScriptedClickHouse {
                     .accept()
                     .await
                     .expect("the emitter under test dials this listener");
-                let lines = read_insert(&mut connection).await;
-                let answer = script(&lines);
+                let rows = read_insert(&mut connection).await;
+                let answer = script(&rows);
                 // An insert is on record before it is answered, so it is there by the time the
                 // publish that sent it returns.
                 recorded
-                    .send(lines)
+                    .send(rows)
                     .expect("the check keeps the record for as long as its server runs");
                 answer.send(connection).await;
             }
@@ -165,19 +164,19 @@ impl ScriptedClickHouse {
         format!("http://{}", self.address)
     }
 
-    /// The lines of every insert the server read since this was last asked, in the order it read
+    /// The row identities of every insert the server read since this was last asked, in the order it read
     /// them.
-    fn inserts(&mut self) -> Vec<Vec<String>> {
+    fn inserts(&mut self) -> Vec<Vec<i64>> {
         let mut inserts = Vec::new();
-        while let Ok(lines) = self.inserts.try_recv() {
-            inserts.push(lines);
+        while let Ok(rows) = self.inserts.try_recv() {
+            inserts.push(rows);
         }
         inserts
     }
 }
 
-/// Reads one insert request whole and returns the `JSONEachRow` lines its body carries.
-async fn read_insert(connection: &mut TcpStream) -> Vec<String> {
+/// Reads one insert request and returns the identities of the rows its body carries.
+async fn read_insert(connection: &mut TcpStream) -> Vec<i64> {
     let mut request = BufReader::new(connection);
     let mut request_line = String::new();
     request
@@ -231,9 +230,25 @@ async fn read_insert(connection: &mut TcpStream) -> Vec<String> {
         }
         body.extend_from_slice(&chunk);
     }
-    let text = String::from_utf8(decompress_frames(&body))
-        .expect("the rows of these checks encode as UTF-8 lines");
-    text.lines().map(str::to_string).collect()
+    let decoded = decompress_frames(&body);
+    let reader = RowBinaryValueReader::new(
+        decoded.as_slice(),
+        RowBinaryFormat::RowBinaryWithNamesAndTypes,
+    )
+    .assured("each insert starts with its declared column names and types");
+    let header = reader
+        .header()
+        .assured("the selected format includes a header");
+    assert_eq!(header.names.first().map(String::as_str), Some("id"));
+    let mut ids = Vec::new();
+    for row in reader.rows() {
+        let row = row.assured("the inserted row matches its binary header");
+        let Some(Value::Int64(id)) = row.first() else {
+            panic!("the first insert column holds the test row's Int64 identity");
+        };
+        ids.push(*id);
+    }
+    ids
 }
 
 /// The bytes the native compressed frames of an insert body hold, frame after frame.
@@ -283,12 +298,12 @@ fn little_endian_size(bytes: &[u8]) -> usize {
 
 /// ClickHouse refusing every insert that holds [`UNPARSABLE`] or [`TOO_LONG`], for the first of
 /// them it reads.
-fn refuse_unparsable_and_too_long(lines: &[String]) -> Answer {
-    for line in lines {
-        if line == UNPARSABLE {
+fn refuse_unparsable_and_too_long(rows: &[i64]) -> Answer {
+    for &row in rows {
+        if row == UNPARSABLE {
             return CANNOT_PARSE_NUMBER;
         }
-        if line == TOO_LONG {
+        if row == TOO_LONG {
             return TOO_LARGE_STRING_SIZE;
         }
     }
@@ -309,7 +324,7 @@ impl OpenedEmitter {
     async fn open(server: &ScriptedClickHouse, max_messages: u32, max_size: &str) -> Self {
         let dns = Fixture::start().await;
         let host = FakeEmitterHost::default().with_dns(dns.dns());
-        let emitter = <ClickHouseTableEmitter as nervix_connector::EmitterConnector>::open(
+        let mut emitter = <ClickHouseTableEmitter as nervix_connector::EmitterConnector>::open(
             ClickHouseTableEmitterConfig {
                 config: vec![
                     ClientConfigEntry {
@@ -322,6 +337,7 @@ impl OpenedEmitter {
                     },
                 ],
                 table: ClickHouseTableName::parse("events").expect("valid table name"),
+                target_columns: vec!["id".to_string()],
                 batch: EmitterBatchPolicy {
                     max_messages: BatchMessageLimit::try_from(max_messages)
                         .expect("every check lets an insert carry rows"),
@@ -332,6 +348,10 @@ impl OpenedEmitter {
         )
         .await
         .expect("opening prepares the client without reaching the server");
+        emitter.column_types = Some(BTreeMap::from([
+            ("id".to_string(), TypeDesc::Int64),
+            ("payload".to_string(), TypeDesc::String),
+        ]));
         Self {
             emitter,
             host,
@@ -434,7 +454,7 @@ impl Rejection {
             position,
             class: RejectedErrorClass::Refused,
             operation: MessageErrorOperation::Publish,
-            message: format!("ClickHouse rejected record with {exception}"),
+            message: format!("CLICKHOUSE rejected record with {exception}"),
             external_code: ExternalErrorCode::new(exception),
             occurred_at: mapped_at(position.batch_index),
         }
@@ -452,16 +472,15 @@ fn write_failure(
     assert_eq!(
         *failure.current_context(),
         EmitterWriteError::Publish {
-            connector: CLICKHOUSE
+            connector: ConnectorKind::ClickHouse.keyword(),
         }
     );
     failure
 }
 
-/// A carrier holding a column no `JSONEachRow` line can carry fails the write before any insert,
-/// and the write answers for no row, not even those of the carriers before it.
+/// An unsupported carrier type fails the entire write before the first insert.
 #[nervix_primitives::test]
-async fn a_carrier_its_lines_cannot_carry_fails_the_write_before_any_insert() {
+async fn an_unsupported_carrier_type_fails_the_write_before_any_insert() {
     let mut server = ScriptedClickHouse::start(|_| Answer::Stored).await;
     let mut emitter = OpenedEmitter::open(&server, 4, "1KiB").await;
     let first = ids(&[1, 2]);
@@ -488,20 +507,18 @@ async fn a_carrier_its_lines_cannot_carry_fails_the_write_before_any_insert() {
     let failure = write_failure(&outcome);
     assert!(
         failure.frames().any(|frame| matches!(
-            frame.downcast_ref::<JsonColumnError>(),
-            Some(JsonColumnError::Unsupported { column, .. }) if column == "id"
+            frame.downcast_ref::<RowEncodingError>(),
+            Some(RowEncodingError::UnsupportedColumn { column, .. }) if column == "id"
         )),
         "the column's typed refusal stays beneath the publish: {failure:?}"
     );
-    assert_eq!(server.inserts(), Vec::<Vec<String>>::new());
+    assert_eq!(server.inserts(), Vec::<Vec<i64>>::new());
     assert_eq!(emitter.host.observations().payloads, []);
 }
 
-/// A selected row its line cannot be written for fails the write while the lines are encoded,
-/// before any insert. The host never selects a row outside its batch; this is the one row the
-/// emitter's encoding refuses, and the write still answers for no row.
+/// A selection outside the batch fails the entire write before the first insert.
 #[nervix_primitives::test]
-async fn a_row_its_line_cannot_be_written_for_fails_the_write_before_any_insert() {
+async fn a_selection_outside_the_batch_fails_the_write_before_any_insert() {
     let mut server = ScriptedClickHouse::start(|_| Answer::Stored).await;
     let mut emitter = OpenedEmitter::open(&server, 4, "1KiB").await;
     let batch = ids(&[1, 2]);
@@ -519,12 +536,12 @@ async fn a_row_its_line_cannot_be_written_for_fails_the_write_before_any_insert(
     let failure = write_failure(&outcome);
     assert!(
         failure.frames().any(|frame| matches!(
-            frame.downcast_ref::<JsonWriteError>(),
-            Some(JsonWriteError::RowOutOfBounds { row: 2, rows: 2 })
+            frame.downcast_ref::<RowEncodingError>(),
+            Some(RowEncodingError::RowOutOfBounds { row: 2, rows: 2 })
         )),
         "the row's typed refusal stays beneath the publish: {failure:?}"
     );
-    assert_eq!(server.inserts(), Vec::<Vec<String>>::new());
+    assert_eq!(server.inserts(), Vec::<Vec<i64>>::new());
     assert_eq!(emitter.host.observations().payloads, []);
 }
 
@@ -534,7 +551,7 @@ async fn a_row_its_line_cannot_be_written_for_fails_the_write_before_any_insert(
 #[nervix_primitives::test]
 async fn rows_over_max_size_together_are_split_across_inserts_and_each_is_delivered_once() {
     let mut server = ScriptedClickHouse::start(|_| Answer::Stored).await;
-    let mut emitter = OpenedEmitter::open(&server, 4, "25B").await;
+    let mut emitter = OpenedEmitter::open(&server, 4, "26B").await;
     let first = ids(&[1, 22, 333]);
     let second = ids(&[4]);
     let columns = id_column();
@@ -549,22 +566,15 @@ async fn rows_over_max_size_together_are_split_across_inserts_and_each_is_delive
     assert_eq!(outcome.delivered, [at(0, 0), at(0, 1), at(0, 2), at(1, 0)]);
     assert_eq!(Rejection::all(&outcome), []);
     assert!(outcome.infrastructure_error.is_none());
-    // The four lines, newlines included, measure 9 + 10 + 11 + 9 = 39 bytes, above 25: the first
-    // half is inserted alone, and the rest fits after it.
-    assert_eq!(
-        server.inserts(),
-        [
-            vec![r#"{"id":1}"#, r#"{"id":22}"#],
-            vec![r#"{"id":333}"#, r#"{"id":4}"#],
-        ]
-    );
+    // Each request carries a 10-byte header and fits exactly two eight-byte rows.
+    assert_eq!(server.inserts(), [vec![1, 22], vec![333, 4],]);
     let observations = emitter.host.observations();
     assert_eq!(observations.subdivisions, 1);
     assert_eq!(
         observations.payloads,
         [
-            EmitterPayloadMeasurement::sized(2, 19),
-            EmitterPayloadMeasurement::sized(2, 20),
+            EmitterPayloadMeasurement::sized(2, 26),
+            EmitterPayloadMeasurement::sized(2, 26),
         ]
     );
 }
@@ -574,9 +584,20 @@ async fn rows_over_max_size_together_are_split_across_inserts_and_each_is_delive
 #[nervix_primitives::test]
 async fn a_row_over_max_size_alone_is_refused_and_the_rows_around_it_are_inserted() {
     let mut server = ScriptedClickHouse::start(|_| Answer::Stored).await;
-    let mut emitter = OpenedEmitter::open(&server, 3, "20B").await;
-    let batch = ids(&[1, 1_234_567_890_123_456_789, 3]);
-    let columns = id_column();
+    let mut emitter = OpenedEmitter::open(&server, 3, "45B").await;
+    let columns = ["id".to_string(), "payload".to_string()];
+    let large = "x".repeat(40);
+    let batch = RecordBatch::try_new(
+        StdArc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("payload", DataType::Utf8, false),
+        ])),
+        vec![
+            StdArc::new(Int64Array::from(vec![1, 2, 3])),
+            StdArc::new(StringArray::from(vec!["", large.as_str(), ""])),
+        ],
+    )
+    .assured("a three-row batch supplies both declared columns");
 
     let outcome = emitter
         .publish(MappedEmitterRows {
@@ -592,14 +613,15 @@ async fn a_row_over_max_size_alone_is_refused_and_the_rows_around_it_are_inserte
             position: at(0, 1),
             class: RejectedErrorClass::Limit,
             operation: MessageErrorOperation::Encode,
-            message: "ClickHouse JSONEachRow body of one row measures 27 bytes, above MAX SIZE 20B"
+            message: "CLICKHOUSE TABLE RowBinaryWithNamesAndTypes body of one row measures 74 \
+                      bytes, above MAX SIZE 45B"
                 .to_string(),
             external_code: None,
             occurred_at: mapped_at(0),
         }]
     );
     assert!(outcome.infrastructure_error.is_none());
-    assert_eq!(server.inserts(), [vec![r#"{"id":1}"#], vec![r#"{"id":3}"#]]);
+    assert_eq!(server.inserts(), [vec![1], vec![3]]);
 }
 
 /// ClickHouse refusing a multi-row insert for one of its rows has every row of it inserted alone.
@@ -633,32 +655,32 @@ async fn a_multi_row_insert_refused_for_its_rows_is_isolated_row_by_row_across_c
     assert_eq!(
         server.inserts(),
         [
-            vec![UNPARSABLE, r#"{"id":1}"#, r#"{"id":3}"#, TOO_LONG],
+            vec![UNPARSABLE, 1, 3, TOO_LONG],
             vec![UNPARSABLE],
-            vec![r#"{"id":1}"#],
-            vec![r#"{"id":3}"#],
+            vec![1],
+            vec![3],
             vec![TOO_LONG],
         ]
     );
     // The split prepared one insert; the rows inserted alone are a retry of it.
     assert_eq!(
         emitter.host.observations().payloads,
-        [EmitterPayloadMeasurement::sized(4, 36)]
+        [EmitterPayloadMeasurement::sized(4, 42)]
     );
 }
 
-/// A connection lost while the rows of a refused insert are inserted one by one fails the write
-/// there: the earlier rows keep what they got, and no later row is sent.
+/// A connection lost during row isolation reports just that insert's row. Earlier rows keep
+/// the answers ClickHouse gave them, and later rows remain available for a normal retry.
 #[nervix_primitives::test]
 async fn a_connection_lost_while_rows_are_isolated_fails_the_write_and_keeps_earlier_answers() {
-    let lost = r#"{"id":3}"#;
-    let mut server = ScriptedClickHouse::start(move |lines: &[String]| {
-        if let [line] = lines
-            && line == lost
+    let lost = 3;
+    let mut server = ScriptedClickHouse::start(move |rows: &[i64]| {
+        if let [id] = rows
+            && *id == lost
         {
             return Answer::HangUp;
         }
-        refuse_unparsable_and_too_long(lines)
+        refuse_unparsable_and_too_long(rows)
     })
     .await;
     let mut emitter = OpenedEmitter::open(&server, 4, "1KiB").await;
@@ -678,6 +700,7 @@ async fn a_connection_lost_while_rows_are_isolated_fails_the_write_and_keeps_ear
         Rejection::all(&outcome),
         [Rejection::refused(at(0, 1), "CANNOT_PARSE_NUMBER")]
     );
+    assert_eq!(outcome.lost_in_flight, [at(1, 0)]);
     let failure = write_failure(&outcome);
     assert!(
         failure.frames().any(|frame| matches!(
@@ -689,12 +712,40 @@ async fn a_connection_lost_while_rows_are_isolated_fails_the_write_and_keeps_ear
     assert_eq!(
         server.inserts(),
         [
-            vec![r#"{"id":1}"#, UNPARSABLE, lost, TOO_LONG],
-            vec![r#"{"id":1}"#],
+            vec![1, UNPARSABLE, lost, TOO_LONG],
+            vec![1],
             vec![UNPARSABLE],
             vec![lost],
         ]
     );
+}
+
+#[nervix_primitives::test]
+async fn a_connection_lost_reports_only_the_rows_in_the_interrupted_insert() {
+    let mut server = ScriptedClickHouse::start(|rows| {
+        if rows.contains(&3) {
+            Answer::HangUp
+        } else {
+            Answer::Stored
+        }
+    })
+    .await;
+    let mut emitter = OpenedEmitter::open(&server, 2, "1KiB").await;
+    let first = ids(&[1, 2, 3]);
+    let second = ids(&[4, 5]);
+    let columns = id_column();
+    let outcome = emitter
+        .publish(MappedEmitterRows {
+            target_columns: &columns,
+            carriers: vec![carrier(0, &first, &[0, 1, 2]), carrier(1, &second, &[0, 1])],
+        })
+        .await;
+
+    assert_eq!(outcome.delivered, [at(0, 0), at(0, 1)]);
+    assert!(outcome.rejected.is_empty());
+    assert_eq!(outcome.lost_in_flight, [at(0, 2), at(1, 0)]);
+    write_failure(&outcome);
+    assert_eq!(server.inserts(), [vec![1, 2], vec![3, 4],]);
 }
 
 /// An insert of one row that ClickHouse refuses rejects that row with the exception as its code;
@@ -719,10 +770,7 @@ async fn a_refused_single_row_insert_rejects_its_row_with_the_exception_as_its_c
         [Rejection::refused(at(0, 1), "CANNOT_PARSE_NUMBER")]
     );
     assert!(outcome.infrastructure_error.is_none());
-    assert_eq!(
-        server.inserts(),
-        [vec![r#"{"id":1}"#], vec![UNPARSABLE], vec![r#"{"id":3}"#]]
-    );
+    assert_eq!(server.inserts(), [vec![1], vec![UNPARSABLE], vec![3]]);
 }
 
 /// The HTTP interface refusing an insert as too large has a multi-row insert isolated like a
@@ -730,8 +778,8 @@ async fn a_refused_single_row_insert_rejects_its_row_with_the_exception_as_its_c
 /// since that answer names no ClickHouse exception.
 #[nervix_primitives::test]
 async fn a_row_refused_as_too_large_is_over_the_destination_limit_with_no_code() {
-    let mut server = ScriptedClickHouse::start(|lines: &[String]| {
-        if lines.len() > 1 || lines.iter().any(|line| line == UNPARSABLE) {
+    let mut server = ScriptedClickHouse::start(|rows: &[i64]| {
+        if rows.len() > 1 || rows.contains(&UNPARSABLE) {
             return Answer::PayloadTooLarge;
         }
         Answer::Stored
@@ -755,7 +803,7 @@ async fn a_row_refused_as_too_large_is_over_the_destination_limit_with_no_code()
             position: at(0, 1),
             class: RejectedErrorClass::DestinationLimit,
             operation: MessageErrorOperation::Publish,
-            message: "ClickHouse rejected record with PAYLOAD_TOO_LARGE".to_string(),
+            message: "CLICKHOUSE rejected record with PAYLOAD_TOO_LARGE".to_string(),
             external_code: None,
             occurred_at: mapped_at(0),
         }]
@@ -763,11 +811,7 @@ async fn a_row_refused_as_too_large_is_over_the_destination_limit_with_no_code()
     assert!(outcome.infrastructure_error.is_none());
     assert_eq!(
         server.inserts(),
-        [
-            vec![r#"{"id":1}"#, UNPARSABLE],
-            vec![r#"{"id":1}"#],
-            vec![UNPARSABLE],
-        ]
+        [vec![1, UNPARSABLE], vec![1], vec![UNPARSABLE],]
     );
 }
 
@@ -797,9 +841,53 @@ async fn a_multi_row_insert_refused_for_no_row_fails_the_write_without_isolating
     assert!(
         failure.frames().any(|frame| matches!(
             frame.downcast_ref::<ClickHouseWriteError>(),
-            Some(ClickHouseWriteError::Response { refusal: None })
+            Some(ClickHouseWriteError::Response { answer: None })
         )),
         "the refusal that names no row stays beneath the publish: {failure:?}"
     );
-    assert_eq!(server.inserts(), [vec![r#"{"id":1}"#, r#"{"id":3}"#]]);
+    assert_eq!(server.inserts(), [vec![1, 3]]);
+}
+
+/// ClickHouse answering an insert that its table does not exist fails the write as a
+/// misconfiguration that names the table, and the emitter verifies its table again before it writes
+/// more.
+#[nervix_primitives::test]
+async fn an_insert_answered_with_a_missing_table_fails_as_a_misconfiguration_and_reverifies() {
+    let mut server = ScriptedClickHouse::start(|_| Answer::Exception {
+        code: 60,
+        exception: "UNKNOWN_TABLE",
+    })
+    .await;
+    let mut emitter = OpenedEmitter::open(&server, 2, "1KiB").await;
+    let batch = ids(&[1]);
+    let columns = id_column();
+
+    let outcome = emitter
+        .publish(MappedEmitterRows {
+            target_columns: &columns,
+            carriers: vec![carrier(0, &batch, &[0])],
+        })
+        .await;
+
+    assert_eq!(outcome.delivered, []);
+    assert_eq!(Rejection::all(&outcome), []);
+    let failure = outcome
+        .infrastructure_error
+        .as_ref()
+        .expect("the write failed");
+    assert_eq!(
+        failure.current_context(),
+        &EmitterWriteError::Misconfigured {
+            connector: ConnectorKind::ClickHouse.keyword(),
+        }
+    );
+    assert_eq!(
+        failure.downcast_ref::<MissingExternalEntity>(),
+        Some(&MissingExternalEntity {
+            kind: TABLE,
+            name: "events".to_string(),
+        })
+    );
+    assert!(emitter.emitter.needs_resume());
+    assert_eq!(server.inserts(), [vec![1]]);
 }

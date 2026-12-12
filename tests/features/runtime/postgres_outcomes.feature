@@ -21,13 +21,13 @@ Feature: Postgres answers and table verification
         FROM SCHEMA event MODE ACK PARALLEL MAX 4 ACK TIMEOUT 30s
           RETRY POLICY BACKOFF 100ms MAX 1s ON QUIESCE SUSPEND
         TIMESTAMP NOW
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE POSTGRES CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG { 'addr' = '{{postgres_addr}}' };
       CREATE POSTGRES TABLE EMITTER checked FROM events TO db TABLE 'verified_{{test_id}}'
         MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
         VALUES { "postgres_user_id" = input.seq, "postgres_now" = NOW() AS STRING, "postgres_action" = input.action }
         BATCH MAX MESSAGES 1 MAX SIZE 1MiB
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     Then within "30s" DESCRIBE EMITTER "checked" on the leader node contains
@@ -67,13 +67,13 @@ Feature: Postgres answers and table verification
         FROM SCHEMA event MODE ACK PARALLEL MAX 4 ACK TIMEOUT 30s
           RETRY POLICY BACKOFF 100ms MAX 1s ON QUIESCE SUSPEND
         TIMESTAMP NOW
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE POSTGRES CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG { 'addr' = '{{postgres_addr}}' };
       CREATE POSTGRES TABLE EMITTER checked FROM events TO db TABLE 'dropped_{{test_id}}'
         MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
         VALUES { "postgres_user_id" = input.seq, "postgres_now" = NOW() AS STRING, "postgres_action" = input.action }
         BATCH MAX MESSAGES 1 MAX SIZE 1MiB
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     And client "publisher" is connected to the leader node
@@ -120,7 +120,7 @@ Feature: Postgres answers and table verification
         FROM SCHEMA event MODE ACK PARALLEL MAX 4 ACK TIMEOUT 30s
           RETRY POLICY BACKOFF 100ms MAX 1s ON QUIESCE SUSPEND
         TIMESTAMP NOW
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE POSTGRES CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG {
         'addr' = '{{postgres_addr}}&user=writer_{{test_id}}&password=writer'
       };
@@ -128,7 +128,7 @@ Feature: Postgres answers and table verification
         MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
         VALUES { "postgres_user_id" = input.seq, "postgres_now" = NOW() AS STRING, "postgres_action" = input.action }
         BATCH MAX MESSAGES 1 MAX SIZE 1MiB
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     And client "publisher" is connected to the leader node
@@ -138,7 +138,7 @@ Feature: Postgres answers and table verification
       | 1   | refused |
     Then within "30s" DESCRIBE EMITTER "checked" on the leader node contains
       """
-      misconfigured: Postgres request failed with SQLSTATE 42501
+      misconfigured: POSTGRES request failed with SQLSTATE 42501
       """
     When Postgres grants INSERT on the table to role "writer_{{test_id}}"
     Then batch "held" completes
@@ -168,7 +168,7 @@ Feature: Postgres answers and table verification
         FROM SCHEMA event MODE ACK PARALLEL MAX 4 ACK TIMEOUT 30s
           RETRY POLICY BACKOFF 100ms MAX 1s ON QUIESCE SUSPEND
         TIMESTAMP NOW
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE POSTGRES CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG {
         'addr' = '{{postgres_addr}}&user=late_{{test_id}}&password=late'
       };
@@ -176,7 +176,7 @@ Feature: Postgres answers and table verification
         MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
         VALUES { "postgres_user_id" = input.seq, "postgres_now" = NOW() AS STRING, "postgres_action" = input.action }
         BATCH MAX MESSAGES 1 MAX SIZE 1MiB
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     Then within "30s" DESCRIBE EMITTER "checked" on the leader node contains
@@ -217,7 +217,7 @@ Feature: Postgres answers and table verification
         FROM SCHEMA event MODE ACK PARALLEL MAX 4 ACK TIMEOUT 30s
           RETRY POLICY BACKOFF 100ms MAX 1s ON QUIESCE SUSPEND
         TIMESTAMP NOW
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE POSTGRES CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG {
         'addr' = '{{postgres_addr}}&user=counter_{{test_id}}&password=counter',
         'pool_test_before_acquire' = 'false'
@@ -226,7 +226,7 @@ Feature: Postgres answers and table verification
         MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
         VALUES { "postgres_user_id" = input.seq, "postgres_now" = NOW() AS STRING, "postgres_action" = input.action }
         BATCH MAX MESSAGES 1 MAX SIZE 1MiB
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     And client "publisher" is connected to the leader node
@@ -269,7 +269,7 @@ Feature: Postgres answers and table verification
         FROM SCHEMA event MODE ACK PARALLEL MAX 4 ACK TIMEOUT 30s
           RETRY POLICY BACKOFF 100ms MAX 1s ON QUIESCE SUSPEND
         TIMESTAMP NOW
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE POSTGRES CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG { 'addr' = '{{postgres_addr}}' };
       CREATE POSTGRES TABLE EMITTER checked FROM events TO db TABLE 'retyped_{{test_id}}'
         MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
@@ -280,7 +280,7 @@ Feature: Postgres answers and table verification
           "postgres_value" = input.value
         }
         BATCH MAX MESSAGES 1 MAX SIZE 1MiB
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     And client "publisher" is connected to the leader node

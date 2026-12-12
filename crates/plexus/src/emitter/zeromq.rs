@@ -15,7 +15,7 @@ use super::*;
 pub(super) fn mode<'src>()
 -> impl Parser<'src, &'src [Token], ZeroMqPushPublishingMode, extra::Err<ParseError<'src>>> + Clone
 {
-    unconfirmed_mode!(ZeroMqPushPublishingMode)
+    unconfirmed_mode!(ZeroMqPushPublishingMode, ZeroMqPushEmitter)
 }
 
 pub(super) fn push_body<'src>(
@@ -60,8 +60,7 @@ mod tests {
         for batch in ["", "BATCH MAX MESSAGES 65536 MAX SIZE 1MiB"] {
             let text = format!(
                 "CREATE ZEROMQ PUSH EMITTER events FROM input TO socket MODE NO ACK RETRY POLICY \
-                 BACKOFF 1s MAX 30s ENCODE USING codec INHERIT ALL {batch} FLUSH IMMEDIATE ON \
-                 GENERAL ERROR LOG;"
+                 BACKOFF 1s MAX 30s ENCODE USING codec INHERIT ALL {batch} FLUSH IMMEDIATE;"
             );
             let parsed = parse_create_emitter(&text).assured("optional ZeroMQ batching parses");
             let canonical = parsed
@@ -86,7 +85,7 @@ mod tests {
     fn zeromq_push_refuses_acknowledged_publishing() {
         let text = "CREATE ZEROMQ PUSH EMITTER events FROM input TO socket MODE ACK SEQUENTIAL \
                     ACK TIMEOUT 5s RETRY POLICY BACKOFF 1s MAX 30s ENCODE USING codec INHERIT ALL \
-                    FLUSH IMMEDIATE ON GENERAL ERROR LOG;";
+                    FLUSH IMMEDIATE;";
         assert!(parse_create_emitter(text).is_err());
     }
 }

@@ -152,6 +152,7 @@ mod tests {
                 max_backoff: Duration::from_millis(100),
             },
             give_up_after: None,
+            lost_in_flight: None,
             connector,
         }
     }
@@ -300,6 +301,7 @@ mod tests {
                 column: "mapped".to_string(),
                 expression: crate::runtime::test_fixtures::expression(expression),
             }],
+            None,
         )
         .assured("the mapping lowers whatever schema it reads")
     }

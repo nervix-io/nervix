@@ -15,8 +15,11 @@
 use std::time::Duration;
 
 use meticulous::ResultExt as _;
-use nervix_models::RejectedErrorClass;
-use nervix_primitives::sync::Arc;
+use nervix_models::{LostInFlightAction, RejectedErrorClass, Timestamp};
+use nervix_primitives::{
+    publication::ArcSwapOption,
+    sync::{Arc, StdArc},
+};
 use prometheus::{Counter, CounterVec, IntCounter, IntCounterVec, Opts, Registry};
 use strum::AsRefStr;
 
@@ -37,6 +40,9 @@ const POOL_SECONDS: &str = "nervix_emitter_pool_wait_seconds_total";
 const CONFIRMATION_TIMEOUTS: &str = "nervix_emitter_confirmation_timeouts_total";
 const FINISHES: &str = "nervix_emitter_finishes_total";
 const UNSENT: &str = "nervix_emitter_unsent_records_total";
+const LOST_IN_FLIGHT: &str = "nervix_emitter_records_lost_in_flight_total";
+/// The `DESCRIBE` line beside the lost-in-flight counts that shows the latest occurrence.
+const LOST_IN_FLIGHT_LAST: &str = "lost_in_flight_last";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, AsRefStr)]
 #[strum(serialize_all = "lowercase")]
@@ -112,6 +118,7 @@ pub(super) struct OutcomeFamilies {
     confirmation_timeouts: IntCounterVec,
     finishes: IntCounterVec,
     unsent: IntCounterVec,
+    lost_in_flight: IntCounterVec,
 }
 
 impl OutcomeFamilies {
@@ -193,6 +200,13 @@ impl OutcomeFamilies {
                 "Records a transport finish reported still unsent at its deadline.",
                 None,
             ),
+            lost_in_flight: Self::counter(
+                registry,
+                LOST_IN_FLIGHT,
+                "Source records a transfer that broke had at least partly written, by the ON LOST \
+                 IN FLIGHT action the host settled them with.",
+                Some("action"),
+            ),
         }
     }
 
@@ -251,6 +265,9 @@ impl OutcomeFamilies {
             finishes: EmitterFinishOutcome::ALL
                 .map(|outcome| Self::child(&self.finishes, values, outcome.as_ref())),
             unsent: self.unsent.with_label_values(values),
+            lost_in_flight: LostInFlightAction::ALL
+                .map(|action| Self::child(&self.lost_in_flight, values, action.label())),
+            lost_in_flight_last: ArcSwapOption::empty(),
             failure: FailureProjection::register(&self.registry, &status::EMITTER_FAILURE, values),
         }
     }
@@ -281,8 +298,22 @@ pub(super) struct OutcomeMetrics {
     confirmation_timeouts: IntCounter,
     finishes: [IntCounter; 4],
     unsent: IntCounter,
+    /// One counter for every `ON LOST IN FLIGHT` action, the `action` label's values.
+    lost_in_flight: [IntCounter; LostInFlightAction::ALL.len()],
+    /// The latest transfer that broke after part of it was written, which the emitter task
+    /// publishes and `DESCRIBE` reads beside the counts.
+    lost_in_flight_last: ArcSwapOption<LostInFlightOccurrence>,
     // The registered collector retains this projection after emitter handles end.
     failure: Arc<FailureProjection>,
+}
+
+/// One transfer that broke after part of it was written: when, the action the host settled its
+/// written records with, and how many source records they carried.
+#[derive(Debug)]
+struct LostInFlightOccurrence {
+    at: Timestamp,
+    action: LostInFlightAction,
+    messages: u64,
 }
 
 impl OutcomeMetrics {
@@ -321,6 +352,22 @@ impl OutcomeMetrics {
                 outcome.as_ref(),
                 self.finishes[outcome.index()].get()
             ));
+        }
+        for action in LostInFlightAction::ALL {
+            lines.push(format!(
+                "{LOST_IN_FLIGHT}{{{selector},action=\"{}\"}} total={}",
+                action.label(),
+                self.lost_in_flight[action.index()].get()
+            ));
+        }
+        match self.lost_in_flight_last.load_full() {
+            Some(last) => lines.push(format!(
+                "{LOST_IN_FLIGHT_LAST}{{{selector}}} action={} messages={} at={}",
+                last.action.label(),
+                last.messages,
+                last.at.to_rfc3339()
+            )),
+            None => lines.push(format!("{LOST_IN_FLIGHT_LAST}{{{selector}}} -")),
         }
         for (name, counter) in [
             (FAILED, &self.failed),
@@ -376,6 +423,26 @@ impl EmitterInteractionMetrics {
 
     pub(crate) fn record_confirmation_timeout(&self) {
         self.series.outcomes.confirmation_timeouts.inc();
+    }
+
+    /// Counts the `messages` source records a transfer that broke at `at` had at least partly
+    /// written, under the action the host settled them with, and publishes the occurrence as the
+    /// latest.
+    pub(crate) fn record_lost_in_flight(
+        &self,
+        action: LostInFlightAction,
+        messages: u64,
+        at: Timestamp,
+    ) {
+        let outcomes = &self.series.outcomes;
+        outcomes.lost_in_flight[action.index()].inc_by(messages);
+        outcomes
+            .lost_in_flight_last
+            .store(Some(StdArc::new(LostInFlightOccurrence {
+                at,
+                action,
+                messages,
+            })));
     }
 
     pub(crate) fn record_outcomes(&self) -> EmitterRecordOutcomes<'_> {

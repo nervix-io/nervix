@@ -2,19 +2,23 @@
 //!
 //! Layer: engines and infrastructure.
 //!
-//! - **Owns.** One bounded physical HTTP exchange at a time; the connection each request travels:
-//!   DNS and address attempts within its budget, TLS with the HTTP versions it offers, and the
-//!   declared proxy's tunnel; the exact prepared request it hands hyper, which speaks HTTP/1.1, or
-//!   HTTP/2 where TLS negotiates it, over that connection; how one attempt's timeout is divided
-//!   between its requests and, within each, between its lookup, its address attempts and its
-//!   exchange; the redirects its client follows; one outcome for each request; the retry delay a
-//!   retryable response asks for; and the description of a failed attempt, which names its cause
-//!   and never an evaluated target, header value, body or proxy credential.
-//! - **Depends on.** The connector contract and its actual-UTC read, shared client TLS and proxy
-//!   settings, the client transport both entities share, node DNS resolver and its operation
-//!   budget, vocabulary request fields, Tokio I/O, rustls, and hyper, which alone speaks HTTP.
-//! - **Must not know.** How request fields or bodies were prepared, runtime batches, relays,
-//!   branches, acknowledgements, registry state or when the host retries.
+//! - **Owns.** One bounded physical HTTP exchange at a time; the request head its plan fixes, with
+//!   each declared client secret rendered when it opens; the connection each request travels: DNS
+//!   and address attempts within its budget, TLS with the HTTP versions it offers, and the
+//!   declared proxy's tunnel; the exact request it hands hyper, that head with the body the host
+//!   prepared, which hyper speaks as HTTP/1.1, or HTTP/2 where TLS negotiates it, over that
+//!   connection; how one attempt's timeout is divided between its requests and, within each,
+//!   between its lookup, its address attempts and its exchange; the redirects its client follows;
+//!   one outcome for each request; the retry delay a retryable response asks for; and the
+//!   description of a failed attempt, which names its cause and never its target, a header value,
+//!   a body or a proxy credential.
+//! - **Depends on.** The connector contract, including the emitter host's DNS, outward TLS and
+//!   client-places services and its actual-UTC read; shared client TLS and proxy settings; the
+//!   client transport and declared headers both entities share; the node DNS resolver and its
+//!   operation budget; vocabulary request fields; Tokio I/O and rustls for connections; and
+//!   Hyper, which alone speaks HTTP.
+//! - **Must not know.** How bodies were prepared, runtime batches, relays, branches,
+//!   acknowledgements, registry state or when the host retries.
 
 #![cfg_attr(
     nervix_lint,
@@ -31,6 +35,7 @@
     nervix_lint,
     nervix::host_services(
         dns,
+        pool,
         tls_policy,
         reason = "the HTTP request emitter dials through its node's resolver under the node's \
                   outward TLS policy"
@@ -55,7 +60,7 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use error_stack::{Report, ResultExt as _};
 use http::{
-    HeaderName, HeaderValue, Method, Request, Response, StatusCode, Uri,
+    HeaderMap, HeaderValue, Method, Request, Response, StatusCode, Uri,
     header::{ACCEPT, CONNECTION, CONTENT_LENGTH, HOST, PROXY_AUTHORIZATION},
 };
 use http_body_util::Full;
@@ -65,13 +70,16 @@ use meticulous::OptionExt as _;
 #[cfg(test)]
 use nervix_connector::HttpRequestEmitter as _;
 use nervix_connector::{
-    DeclaredProxy, EmitterFinish, EmitterFinishResult, EmitterHost, EmitterHttpRequest,
-    EmitterLifecycle, EmitterOpenError, EmitterRecordId, EmitterStartResult, EmitterWriteError,
-    HttpClientConfig, OutwardTlsPolicy, PerRecordOutcome, RustlsClientConfigProvider,
-    physical_time::actual_utc_now,
+    ClientPlaces, DeclaredProxy, EmitterFinish, EmitterFinishResult, EmitterHost,
+    EmitterHttpRequest, EmitterLifecycle, EmitterOpenError, EmitterRecordId, EmitterStartResult,
+    EmitterWriteError, Http2Windows, HttpClientConfig, OutwardTlsPolicy, PerRecordOutcome,
+    PooledClientLease, RustlsClientConfigProvider, physical_time::actual_utc_now,
 };
 use nervix_dns::{AddressAttempt, DnsResolver, LookupShare, OperationBudget};
-use nervix_models::{ClientConfigEntry, ConnectorKind, ExternalErrorCode};
+use nervix_models::{
+    ClientConfigEntry, ConnectorKind, ExternalErrorCode, HttpHeaderLimits, HttpMethod,
+    HttpRequestHeader, HttpTarget,
+};
 use nervix_primitives::{
     net::TcpStream,
     sync::{CancellationToken, StdArc},
@@ -86,7 +94,10 @@ use tokio_rustls::TlsConnector;
 use url::{Host, Position, Url};
 
 use self::response::{Disposition, FinalResponse};
-use super::transport::{ClientTransport, RedirectAnswer, Redirects};
+use super::{
+    headers::declared_headers,
+    transport::{ClientTransport, RedirectAnswer, Redirects},
+};
 
 const HTTP_EMITTER: &str = "HTTP";
 
@@ -113,18 +124,64 @@ const HTTP2_PROTOCOL: &[u8] = b"h2";
 /// The ALPN identifier of HTTP/1.1.
 const HTTP1_PROTOCOL: &[u8] = b"http/1.1";
 
-/// The emitter's resolved client settings.
+/// What the emitter opens with, from its typed plan: its client's resolved settings and the head
+/// every request sends.
 ///
 /// The node-owned resolver every request resolves its endpoint or proxy through, and the outward
 /// TLS policy its handshakes take, reach the emitter through its host handle.
 pub struct HttpRequestEmitterConfig {
     pub config: Vec<ClientConfigEntry>,
+    pub head: HttpRequestHead,
+    /// The cluster's application-header bounds when the emitter opens, which the declared headers
+    /// keep to once their client secrets are rendered.
+    pub header_limits: HttpHeaderLimits,
 }
 
-/// Each publish call sends its prepared requests sequentially. A fresh connection serves one
-/// request; dropping it after final headers means no incomplete response body can be reused.
+/// The head the statement fixes for every request the emitter sends: its method, its target on
+/// the client's origin and its declared application headers, which the registry checked.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HttpRequestHead {
+    pub method: HttpMethod,
+    pub target: HttpTarget,
+    pub headers: Vec<HttpRequestHeader>,
+}
+
+/// The head every request sends, as the emitter opened it: each declared field with the value its
+/// client renders, a secret's marked sensitive so that no rendering of a request prints it.
+#[derive(Debug, Clone)]
+struct SentHead {
+    method: HttpMethod,
+    target: HttpTarget,
+    headers: HeaderMap,
+}
+
+impl SentHead {
+    /// `head` with its declared fields rendered from `config` and held to `limits`.
+    fn open(
+        head: HttpRequestHead,
+        config: &[ClientConfigEntry],
+        limits: HttpHeaderLimits,
+    ) -> EmitterStartResult<Self> {
+        let headers = declared_headers(&head.headers, config, limits).change_context(
+            EmitterOpenError::InvalidConfiguration {
+                connector: HTTP_EMITTER,
+            },
+        )?;
+        Ok(Self {
+            method: head.method,
+            target: head.target,
+            headers,
+        })
+    }
+}
+
+/// Each publish call sends its requests sequentially, each with the one head the emitter opened. A
+/// fresh connection serves one request; dropping it after final headers means no incomplete
+/// response body can be reused.
 pub struct HttpRequestEmitter {
+    head: SentHead,
     dns: DnsResolver,
+    places: Option<PooledClientLease<ClientPlaces>>,
     /// TLS to an endpoint, offering HTTP/2 and HTTP/1.1.
     endpoint_tls: StdArc<RustlsClientConfig>,
     /// TLS to an `https` proxy, which carries tunnels and forwarded requests over HTTP/1.1.
@@ -133,6 +190,9 @@ pub struct HttpRequestEmitter {
     timeout: Duration,
     redirects: Redirects,
     proxy: Option<DeclaredProxy>,
+    /// The HTTP/2 receive windows its client sets, which bound the response data the server may
+    /// send before the emitter drops the response.
+    http2_windows: Http2Windows,
 }
 
 trait HttpStream: AsyncRead + AsyncWrite + Unpin + Send {}
@@ -259,17 +319,21 @@ impl HttpRequestEmitter {
             connector: HTTP_EMITTER,
         })?;
         let tls_policy = host.tls_policy();
-        Self::prepare_client(config, dns, &tls_policy)
+        let mut emitter = Self::prepare_client(config, dns, &tls_policy)?;
+        emitter.places = host.client_places();
+        Ok(emitter)
     }
 
-    /// The emitter `config` declares: its client transport, its proxy and its TLS settings, read
-    /// locally without contacting the endpoint. Its requests resolve through `dns`, its node's
-    /// resolver, and its handshakes take `tls_policy`, its node's outward TLS policy.
+    /// The emitter `config` declares: its client transport, its proxy, its TLS settings and the
+    /// head its requests send, read locally without contacting the endpoint. Its requests resolve
+    /// through `dns`, its node's resolver, and its handshakes take `tls_policy`, its node's
+    /// outward TLS policy.
     fn prepare_client(
         config: HttpRequestEmitterConfig,
         dns: DnsResolver,
         tls_policy: &OutwardTlsPolicy,
     ) -> EmitterStartResult<Self> {
+        let head = SentHead::open(config.head, &config.config, config.header_limits)?;
         let transport = ClientTransport::declared(&config.config).change_context(
             EmitterOpenError::InvalidConfiguration {
                 connector: HTTP_EMITTER,
@@ -285,6 +349,10 @@ impl HttpRequestEmitter {
         .change_context(EmitterOpenError::InvalidConfiguration {
             connector: HTTP_EMITTER,
         })?;
+        let http2_windows = Http2Windows::read(&config.config, ConnectorKind::Http.keyword())
+            .change_context(EmitterOpenError::InvalidConfiguration {
+                connector: HTTP_EMITTER,
+            })?;
         let tls = RustlsClientConfigProvider::new(&config.config, tls_policy)
             .build_with_default_roots()
             .change_context(EmitterOpenError::InvalidConfiguration {
@@ -297,12 +365,15 @@ impl HttpRequestEmitter {
         let mut proxy_tls = (*tls).clone();
         proxy_tls.alpn_protocols = vec![HTTP1_PROTOCOL.to_vec()];
         Ok(Self {
+            head,
             dns,
+            places: None,
             endpoint_tls: StdArc::new(endpoint_tls),
             proxy_tls: StdArc::new(proxy_tls),
             timeout: transport.timeout,
             redirects: transport.redirects,
             proxy,
+            http2_windows,
         })
     }
 
@@ -315,18 +386,22 @@ impl HttpRequestEmitter {
     }
 
     /// One attempt: the request, and every redirect its client follows, which sends the same
-    /// prepared request again to the redirect's `Location`. They share the attempt's one physical
+    /// request again to the redirect's `Location`. They share the attempt's one physical
     /// `timeout_ms`, so each request has what is left of it when it starts.
     async fn send(&self, request: &EmitterHttpRequest) -> HttpAttemptResult<FinalResponse> {
+        let _place = match &self.places {
+            Some(lease) => Some(lease.checkout(lease.client().acquire()).await),
+            None => None,
+        };
         let attempt = OperationBudget::start(self.timeout, LookupShare::Whole);
-        let mut url = Cow::Borrowed(request.target.url());
+        let mut url = Cow::Borrowed(self.head.target.url());
         let mut followed = 0_usize;
         loop {
             nervix_primitives::task::consume_budget().await;
             let response = self.send_once(&url, request, attempt.remaining()).await?;
             let answer = RedirectAnswer {
                 url: &url,
-                method: request.method.as_str(),
+                method: self.head.method.as_str(),
                 followed,
                 status: response.status().code(),
                 location: response.location(),
@@ -393,8 +468,14 @@ impl HttpRequestEmitter {
         request: &EmitterHttpRequest,
     ) -> HttpAttemptResult<FinalResponse> {
         let established = Self::secure(Box::new(connection), url, &self.endpoint_tls).await?;
-        let prepared = Self::http_request(request, url, established.version, RequestForm::Direct)?;
-        Self::exchange(established, prepared).await
+        let prepared = Self::http_request(
+            &self.head,
+            request.body.as_deref(),
+            url,
+            established.version,
+            RequestForm::Direct,
+        )?;
+        Self::exchange(established, prepared, self.http2_windows).await
     }
 
     /// TLS for an `https` proxy; then, for an `https` target, a tunnel through the proxy, TLS for
@@ -413,15 +494,26 @@ impl HttpRequestEmitter {
         if url.scheme() == "https" {
             let tunnel = Self::tunnel(to_proxy, url, proxy.authorization()).await?;
             let established = Self::secure(tunnel, url, &self.endpoint_tls).await?;
-            let prepared =
-                Self::http_request(request, url, established.version, RequestForm::Direct)?;
-            return Self::exchange(established, prepared).await;
+            let prepared = Self::http_request(
+                &self.head,
+                request.body.as_deref(),
+                url,
+                established.version,
+                RequestForm::Direct,
+            )?;
+            return Self::exchange(established, prepared, self.http2_windows).await;
         }
         let form = RequestForm::Forwarded {
             authorization: proxy.authorization(),
         };
-        let prepared = Self::http_request(request, url, to_proxy.version, form)?;
-        Self::exchange(to_proxy, prepared).await
+        let prepared = Self::http_request(
+            &self.head,
+            request.body.as_deref(),
+            url,
+            to_proxy.version,
+            form,
+        )?;
+        Self::exchange(to_proxy, prepared, self.http2_windows).await
     }
 
     /// Sends `request` over `connection` with hyper and returns its complete final head. hyper
@@ -432,6 +524,7 @@ impl HttpRequestEmitter {
     async fn exchange(
         connection: Established,
         request: Request<Full<Bytes>>,
+        windows: Http2Windows,
     ) -> HttpAttemptResult<FinalResponse> {
         let io = TokioIo::new(connection.stream);
         match connection.version {
@@ -445,6 +538,8 @@ impl HttpRequestEmitter {
                 let tasks = ConnectionTasks::default();
                 let _ends_tasks_with_exchange = tasks.exchange.clone().drop_guard();
                 let (mut sender, driver) = http2::Builder::new(tasks)
+                    .initial_stream_window_size(windows.stream)
+                    .initial_connection_window_size(windows.connection)
                     .handshake(io)
                     .await
                     .map_err(|error| Report::new(error).change_context(HttpAttemptError::Send))?;
@@ -651,31 +746,26 @@ impl HttpRequestEmitter {
         }
     }
 
-    /// The request hyper sends for `request` to `url` over a connection speaking `version`, along
-    /// the route `form` names: exactly the prepared method, target, headers and body, and the
-    /// fields the transport owns.
+    /// The request hyper sends with `head` and `body` to `url` over a connection speaking
+    /// `version`, along the route `form` names: exactly the head's method and fields, the body, and
+    /// the fields the transport owns.
     ///
     /// The target is the path and query for HTTP/1.1 straight to the endpoint, and the absolute URL
     /// for HTTP/2, whose `:authority` hyper takes from it, and for a request a proxy forwards. Over
     /// HTTP/1.1 the request names its `Host` and asks for its connection to close, and through a
     /// forwarding proxy it carries the proxy's credentials. `Accept: */*` is added only when the
-    /// application wrote no `Accept`. A body's length is declared by hyper from the body, and a
+    /// statement declared no `Accept`. A body's length is declared by hyper from the body, and a
     /// bodyless request declares a zero length only when its method defines request content, as
     /// RFC 9110 section 8.6 asks of a client. No `Accept-Encoding`, `Content-Type`, cookie or
     /// credential is added.
-    #[cfg_attr(
-        nervix_lint,
-        nervix::dispatch(reason = "compares prepared header names through the external \
-                                   iterator; its local predicate is analyzed; no internal \
-                                   runtime ownership is inferred")
-    )]
     fn http_request(
-        request: &EmitterHttpRequest,
+        head: &SentHead,
+        body: Option<&[u8]>,
         url: &Url,
         version: HttpVersion,
         form: RequestForm<'_>,
     ) -> HttpAttemptResult<Request<Full<Bytes>>> {
-        let method = Method::from_bytes(request.method.as_str().as_bytes())
+        let method = Method::from_bytes(head.method.as_str().as_bytes())
             .map_err(|error| Report::new(error).change_context(HttpAttemptError::Field))?;
         let absolute = version == HttpVersion::Http2 || form != RequestForm::Direct;
         let target = if absolute {
@@ -685,11 +775,11 @@ impl HttpRequestEmitter {
         };
         let uri = Uri::try_from(target)
             .map_err(|error| Report::new(error).change_context(HttpAttemptError::Destination))?;
-        let body = match &request.body {
+        let content = match body {
             Some(body) => Bytes::copy_from_slice(body),
             None => Bytes::new(),
         };
-        let mut prepared = Request::new(Full::new(body));
+        let mut prepared = Request::new(Full::new(content));
         *prepared.method_mut() = method;
         *prepared.uri_mut() = uri;
         let headers = prepared.headers_mut();
@@ -707,21 +797,13 @@ impl HttpRequestEmitter {
         {
             headers.append(PROXY_AUTHORIZATION, Self::credentials(authorization)?);
         }
-        if !request
-            .headers
-            .iter()
-            .any(|(name, _)| name.as_str().eq_ignore_ascii_case("accept"))
-        {
+        if !head.headers.contains_key(ACCEPT) {
             headers.append(ACCEPT, HeaderValue::from_static("*/*"));
         }
-        for (name, value) in request.headers.iter() {
-            let name = HeaderName::from_bytes(name.as_str().as_bytes())
-                .map_err(|error| Report::new(error).change_context(HttpAttemptError::Field))?;
-            let value = HeaderValue::from_bytes(value.as_str().as_bytes())
-                .map_err(|error| Report::new(error).change_context(HttpAttemptError::Field))?;
-            headers.append(name, value);
+        for (name, value) in &head.headers {
+            headers.append(name.clone(), value.clone());
         }
-        if request.body.is_none() && request.method.defines_content() {
+        if body.is_none() && head.method.defines_content() {
             headers.append(CONTENT_LENGTH, HeaderValue::from_static("0"));
         }
         Ok(prepared)
@@ -732,8 +814,8 @@ impl HttpRequestEmitter {
     /// `HTTP TLS handshake failed: invalid peer certificate: UnknownIssuer`.
     ///
     /// The emitter reports the description as its transient error while the request stays
-    /// pending. Neither the attempt's errors nor their causes carry the evaluated target, a header
-    /// value, a body or the proxy's credentials, so the description names none of them.
+    /// pending. Neither the attempt's errors nor their causes carry the target, a header value, a
+    /// body or the proxy's credentials, so the description names none of them.
     ///
     /// A failure the endpoint or the proxy answered with a status keeps that status, so a request
     /// the emitter gives up on names it as `error.external_code`.

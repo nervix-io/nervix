@@ -10,7 +10,6 @@
 
 use std::{collections::BTreeSet, time::Duration};
 
-use clap::CommandFactory as _;
 use nervix_consensus::RaftTimingError;
 use ubyte::ByteUnit;
 
@@ -59,15 +58,14 @@ const SETTING_NAMES: [&str; 250] = [
     "runtime-relay-memory-recheck",
     "runtime-checkpoint-announcement-retry",
     "runtime-replica-confirmation-recheck",
+    "runtime-stop-report-after",
     "runtime-catch-up-concurrency",
     "runtime-catch-up-pages",
     "runtime-retained-removals",
     "runtime-snapshot-staging-bytes",
-    "runtime-snapshot-bytes",
     "runtime-event-capacity",
     "runtime-wasm-recovery-capacity",
     "runtime-immediate-flush-minimum",
-    "runtime-checkpoint-bytes",
     "runtime-wasm-epoch-tick-interval",
     "runtime-wasm-epoch-deadline-ticks",
     "runtime-wasm-guest-buffer-bytes",
@@ -168,11 +166,9 @@ const SETTING_NAMES: [&str; 250] = [
     "cpu-count",
     "memory-limit",
     "node-detection-timeout",
-    "execution-control-cpu-workers",
-    "execution-data-cpu-workers",
-    "execution-bulk-cpu-workers",
     "execution-data-path-permits",
     "execution-password-permits",
+    "execution-control-permits",
     "execution-connector-blocking-permits",
     "execution-management-memory-bytes",
     "execution-commands-memory-bytes",
@@ -221,7 +217,6 @@ const SETTING_NAMES: [&str; 250] = [
     "listener-tcp-keepalive-time",
     "listener-tcp-keepalive-interval",
     "listener-tcp-keepalive-retries",
-    "payload-unfold-limit",
     "forced-recovery-budget",
     "ownership-handoff-poll-interval",
     "entity-gate-poll-interval",
@@ -264,12 +259,16 @@ const SETTING_NAMES: [&str; 250] = [
     "control-plane-entity-gate-engagement-retry-interval",
     "control-plane-transaction-application-retry-interval",
     "control-plane-domain-clock-progress-retry-interval",
+    "control-plane-domain-clock-authority-retry-interval",
     "control-plane-backup-retry-interval",
     "control-plane-restore-admission-wait",
     "control-plane-restore-admission-retry-interval",
     "control-plane-model-inspection-timeout",
     "control-plane-kafka-partition-watch-interval",
     "interconnect-tls-reload-interval",
+    "storage-keys-reload-interval",
+    "storage-keys-max-document-bytes",
+    "storage-keys-max-entries",
     "authentication-attempts-per-second",
     "session-frame-bytes",
     "session-transfer-bytes",
@@ -303,6 +302,45 @@ const SETTING_NAMES: [&str; 250] = [
 #[test]
 fn the_complete_server_command_has_distinct_argument_identities() {
     Args::command().debug_assert();
+}
+
+#[test]
+fn the_module_report_needs_none_of_the_node_options() {
+    assert!(Args::requests_crypto_module([
+        "nervix-server",
+        "crypto-module"
+    ]));
+    let node = [
+        "nervix-server",
+        "--node-id",
+        "node-1",
+        "--interconnect-tls-ca",
+        "ca.pem",
+        "--interconnect-tls-cert",
+        "node.pem",
+        "--interconnect-tls-key",
+        "node-key.pem",
+    ];
+    assert!(Args::requests_crypto_module(
+        node.iter().chain(&["crypto-module"])
+    ));
+    // The node's own command line, the other subcommand and a refused command line ask for none.
+    assert!(!Args::requests_crypto_module(node));
+    assert!(!Args::requests_crypto_module([
+        "nervix-server",
+        "completions",
+        "bash"
+    ]));
+    assert!(!Args::requests_crypto_module([
+        "nervix-server",
+        "crypto-module",
+        "--no-such-option"
+    ]));
+    assert!(!Args::requests_crypto_module(["nervix-server", "--help"]));
+    assert!(matches!(
+        test_args(&["crypto-module"]).subcommand,
+        Some(Command::CryptoModule)
+    ));
 }
 
 #[test]

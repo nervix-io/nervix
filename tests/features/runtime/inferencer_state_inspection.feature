@@ -16,7 +16,7 @@ Feature: Bounded typed inferencer state inspection
       CREATE WIRE JSON SCHEMA features_wire MODE STRICT ( tenant string, hint string, vector array );
       CREATE WIRE JSON CODEC features_codec FROM WIRE SCHEMA features_wire TO SCHEMA features;
       CREATE SCHEMA tenant_branch ( tenant STRING <branch_sensitivity> );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY features SCHEMA features PARAMETRIZED BY by_tenant;
       CREATE RELAY scored SCHEMA scored PARAMETRIZED BY by_tenant;
       CREATE VHOST edge infer-lifecycle-{{test_id}}.example.com;
@@ -25,7 +25,7 @@ Feature: Bounded typed inferencer state inspection
         FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING features_codec
         TO features INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE INFERENCER running FROM features
         USING RESOURCE inference VERSION 1 FILE 'models/running_sum.onnx' WORKING MEMORY RELEASED
         INPUTS { 'features' <tensor_type>[2] = input.vector }
@@ -45,6 +45,7 @@ Feature: Bounded typed inferencer state inspection
       SHOW INFERENCER running STATE FORMAT JSON;
       """
     Then the last processor state counts 0 rows in 0 branches
+    And every node eventually reports held memory "state" between 0 and 0 bytes
     When http payload is posted to node "node-1" with host "infer-lifecycle-{{test_id}}.example.com" path "/features"
       """
       {"tenant":"acme","hint":"confidential","vector":[1.0,10.0]}
@@ -84,6 +85,16 @@ Feature: Bounded typed inferencer state inspection
       {"branch":{"tenant":"<second_branch>"},"fields":{"input":"state_in","output":"state_out","shape":[2],"values":<second_values>}}
       """
     And the last inspection JSON is the complete typed envelope
+    And the last state page reports 16 private state bytes and 0 shared input bytes
+
+    When these Plexus commands are executed on the leader node
+      """
+      DESCRIBE INFERENCER running;
+      """
+    Then the last command output contains
+      """
+      private state bytes: 16
+      """
 
     And client "reader" reads inferencer "running" state one row per page with unchanged complete counts
     When inspection client "reader" connects away from the last relay owner when possible
@@ -114,6 +125,11 @@ Feature: Bounded typed inferencer state inspection
       SHOW INFERENCER absent STATE FORMAT JSON;
       """
     Then the typed inspection refuses the read with "unknown_entity"
+    When these Plexus commands are executed on the leader node
+      """
+      STOP;
+      """
+    Then every node eventually reports held memory "state" between 0 and 0 bytes
 
     Examples:
       | cluster_size | replica_count | input_type    | output_type   | tensor_type       | input_sensitivity | branch_sensitivity | first_branch | second_branch | first_values | second_values  |
@@ -140,7 +156,7 @@ Feature: Bounded typed inferencer state inspection
       CREATE WIRE JSON SCHEMA features_wire MODE STRICT ( tenant string, vector array );
       CREATE WIRE JSON CODEC features_codec FROM WIRE SCHEMA features_wire TO SCHEMA features;
       CREATE SCHEMA tenant_branch ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY features SCHEMA features PARAMETRIZED BY by_tenant;
       CREATE RELAY scored SCHEMA scored PARAMETRIZED BY by_tenant;
       CREATE VHOST edge paged-inferencer-{{test_id}}.example.com;
@@ -149,7 +165,7 @@ Feature: Bounded typed inferencer state inspection
         FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING features_codec
         TO features INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE INFERENCER wide FROM features
         USING RESOURCE inference VERSION 1 FILE 'models/wide_running_sum.onnx' WORKING MEMORY RELEASED
         INPUTS { 'features' <tensor_type>[1] = input.vector }

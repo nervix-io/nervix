@@ -15,7 +15,7 @@
 
 use ahash::HashMap;
 use nervix_model_harness::shuttle::check_interleavings;
-use nervix_models::{AckMode, GeneralErrorPolicy, ModelKind, ModelName, NodeRef};
+use nervix_models::{AckMode, ModelKind, ModelName, NodeRef};
 use nervix_primitives::{sync::StdArc, thread};
 
 use super::*;
@@ -46,7 +46,6 @@ fn plan(processor: &str, input: &str) -> StdArc<PublishedProcessorPlan> {
                 input_relays: vec![named(input)],
                 input_collect_policies: HashMap::default(),
                 mode: AckMode::Attached,
-                general_error_policy: GeneralErrorPolicy::Log,
                 from_where: HashMap::default(),
                 filter_where: None,
                 materialized_state: Vec::new(),
@@ -54,9 +53,7 @@ fn plan(processor: &str, input: &str) -> StdArc<PublishedProcessorPlan> {
                     output_routes: ParametrizedProcessorOutputsSpec { routes: Vec::new() },
                 },
             },
-            parametrizer: None,
-            branch_ttl: None,
-            branch_max_branches: None,
+            branch_policy: None,
             binding: Default::default(),
         }),
         unit_revision: ProcessorUnitRevision::Stateless,

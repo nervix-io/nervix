@@ -216,8 +216,9 @@ impl InferencerBranchFixture {
         let mut routes = Vec::new();
         for (relay, flush) in &model.routes {
             let relay = name::<RelayName>(relay);
-            let fanout = RelayBoundaryFanout::direct_with_capacity(
+            let fanout = RelayBoundaryFanout::direct(
                 NonZeroUsize::new(64).verified("a fixed nonzero capacity"),
+                runtime.executor().held_memory(),
             );
             downstream.push(RelayRuntimeFanIn::new(
                 fanout.runtime_consumer_receiver_for_mode(AckMode::Attached),
@@ -312,6 +313,7 @@ impl InferencerBranchFixture {
             mode: AckMode::Attached,
             filter_where: None,
             materialized_state: Vec::new(),
+            error_arms: nervix_models::ErrorArms::NONE,
         });
         if !model.state.is_empty() {
             // Schedule application publishes the identity a stateful branch's replicated state is
@@ -423,12 +425,11 @@ impl InferencerBranchFixture {
         let Self {
             runtime, owners, ..
         } = self;
-        // Each relay owner gets the stop timeout the runtime gives its relay owners when a domain
-        // stops.
-        let grace = runtime.branch_task_stop_timeout();
+        // Each relay owner stops as the runtime stops its relay owners when a domain stops.
+        let wait = runtime.graceful_task_stop();
         for owner in owners {
             owner
-                .stop(crate::runtime::TaskStopWait::Teardown { grace })
+                .stop(wait)
                 .await
                 .assured("the fixture relay owner stops");
         }

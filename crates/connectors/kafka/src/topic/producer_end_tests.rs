@@ -25,7 +25,7 @@ use nervix_connector::{
 };
 use nervix_connector_fake::FakeEmitterHost;
 use nervix_execution::Executor;
-use nervix_models::{ExternalErrorCode, Timestamp};
+use nervix_models::{ConnectorKind, ExternalErrorCode, Timestamp};
 use nervix_primitives::{
     sync::Arc,
     time::{Instant, sleep, timeout},
@@ -194,7 +194,9 @@ async fn an_emitter_opens_another_producer_once_its_broker_ended_the_one_it_had(
         .assured("the record its broker answered out of sequence stays unresolved");
     assert_eq!(
         failure.current_context(),
-        &EmitterWriteError::Publish { connector: "kafka" }
+        &EmitterWriteError::Publish {
+            connector: ConnectorKind::Kafka.keyword()
+        }
     );
     assert_eq!(
         failure.downcast_ref::<KafkaProducerEnded>(),
@@ -215,7 +217,7 @@ async fn an_emitter_opens_another_producer_once_its_broker_ended_the_one_it_had(
     );
     let described = description(&failure).assured("the emitter describes its failure");
     assert!(
-        described.starts_with("kafka producer ended for good: ProduceRequest for orders [0]"),
+        described.starts_with("KAFKA producer ended for good: ProduceRequest for orders [0]"),
         "{described}"
     );
     assert!(
@@ -275,7 +277,9 @@ async fn an_emitter_whose_broker_refuses_its_producer_an_id_is_misconfigured_unt
         };
         assert_eq!(
             failure.current_context(),
-            &EmitterWriteError::Misconfigured { connector: "kafka" },
+            &EmitterWriteError::Misconfigured {
+                connector: ConnectorKind::Kafka.keyword()
+            },
             "{failure:?}"
         );
         assert_eq!(
@@ -285,7 +289,7 @@ async fn an_emitter_whose_broker_refuses_its_producer_an_id_is_misconfigured_unt
         let described = description(&failure).assured("the emitter describes its failure");
         assert!(
             described.starts_with(
-                "kafka producer ended for good: Failed to acquire idempotence PID from broker"
+                "KAFKA producer ended for good: Failed to acquire idempotence PID from broker"
             ) && described.ends_with("Cluster authorization failed"),
             "{described}"
         );
@@ -338,7 +342,9 @@ async fn a_no_ack_emitter_keeps_its_records_while_its_broker_refuses_every_produ
         };
         assert_eq!(
             failure.current_context(),
-            &EmitterWriteError::Misconfigured { connector: "kafka" },
+            &EmitterWriteError::Misconfigured {
+                connector: ConnectorKind::Kafka.keyword()
+            },
             "{failure:?}"
         );
         assert!(emitter.needs_resume());
@@ -537,7 +543,9 @@ async fn a_resume_opens_another_producer_once_the_ended_one_is_destroyed() {
         .assured("an emitter without a producer publishes nothing");
     assert_eq!(
         failure.current_context(),
-        &EmitterWriteError::NotInitialized { connector: "kafka" }
+        &EmitterWriteError::NotInitialized {
+            connector: ConnectorKind::Kafka.keyword()
+        }
     );
     let finished = emitter
         .finish(Instant::now() + ANSWERED)
@@ -547,10 +555,10 @@ async fn a_resume_opens_another_producer_once_the_ended_one_is_destroyed() {
     busy.release().await;
     resume(&mut emitter).await;
 
-    let completed = before.completed + 3;
+    let completed = before.completed + 4;
     connector_workers_reach(
         &executor,
-        "both fixture operations and the producer's retirement have finished",
+        "both fixture operations, retirement and replacement have finished",
         |calls| calls.completed >= completed,
     )
     .await;
@@ -620,7 +628,9 @@ async fn a_resume_keeps_an_ended_producer_until_the_records_it_sent_are_answered
 
     assert_eq!(
         refused.current_context(),
-        &EmitterLifecycleError::Resume { connector: "kafka" }
+        &EmitterLifecycleError::Resume {
+            connector: ConnectorKind::Kafka.keyword()
+        }
     );
     assert_eq!(
         refused.downcast_ref::<KafkaProducerUnanswered>(),
@@ -634,7 +644,7 @@ async fn a_resume_keeps_an_ended_producer_until_the_records_it_sent_are_answered
     );
     let described = description(&refused).assured("the emitter describes its failure");
     assert!(
-        described.starts_with("kafka producer ended for good: ")
+        described.starts_with("KAFKA producer ended for good: ")
             && described.ends_with("; the broker has not answered 1 of the records it sent"),
         "{described}"
     );
@@ -717,11 +727,15 @@ fn an_unanswered_end_is_misconfigured_where_the_broker_refuses_the_client() {
     for (code, failed) in [
         (
             RDKafkaErrorCode::ClusterAuthorizationFailed,
-            EmitterLifecycleError::ResumeMisconfigured { connector: "kafka" },
+            EmitterLifecycleError::ResumeMisconfigured {
+                connector: ConnectorKind::Kafka.keyword(),
+            },
         ),
         (
             RDKafkaErrorCode::UnsupportedFeature,
-            EmitterLifecycleError::Resume { connector: "kafka" },
+            EmitterLifecycleError::Resume {
+                connector: ConnectorKind::Kafka.keyword(),
+            },
         ),
     ] {
         let end = KafkaProducerEnd {
@@ -739,7 +753,7 @@ fn an_unanswered_end_is_misconfigured_where_the_broker_refuses_the_client() {
         assert_eq!(
             description(&refused),
             Some(
-                "kafka producer ended for good: librdkafka's account; the broker has not answered \
+                "KAFKA producer ended for good: librdkafka's account; the broker has not answered \
                  2 of the records it sent"
                     .to_owned()
             )

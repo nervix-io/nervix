@@ -59,6 +59,15 @@ impl Cancellation {
         }
     }
 
+    /// The cancellation of work that runs in its owner's own poll, inline or as one cooperative
+    /// unit: nothing can stop awaiting it while it runs, so it is never raised. Cooperative work
+    /// ends between its units when its owner drops the future that runs them.
+    pub fn cooperative() -> Self {
+        Self {
+            cancelled: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
     fn cancel(&self) {
         self.cancelled.store(true, Ordering::Release);
     }

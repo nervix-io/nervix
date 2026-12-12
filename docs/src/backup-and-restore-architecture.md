@@ -96,7 +96,8 @@ unless it yields exactly the committed models.
 Wire schemas in those records use each format's current Plexus vocabulary, and codec text carries
 its explicit `RFC3339` or `BASE64` rules. Restore parses and validates that text through the current
 language and registry boundaries. A vocabulary change needs no archive-owned Model encoding or
-format change; text that cannot form a current Model fails restore preparation.
+format change. Each archived parametrizer carries its positive `MAX BRANCHES` value in its
+canonical declaration. Text that cannot form a current Model fails restore preparation.
 
 Every record section opens with a twelve-byte header: the magic `NVXBKREC`, then the record kind
 and its format version as little-endian 16-bit integers. A reader checks the magic, then the kind,
@@ -187,10 +188,10 @@ execution reference, so no transaction, alteration or other command changes the 
 captured. A live cut and a configuration-only capture take no lease.
 
 A stopped cut reads what the domain's stop left on disk. That stop completes only once every
-deduplicator and window branch it ended has written what it published last, including a branch
-ended at its stop grace whose snapshot task was still writing, and every materialized relay has
-written what it held once the tasks that change it ended, however long that write outlasts their
-stop grace, as [Saving What The Node Holds](./shutdown.md#saving-what-the-node-holds) describes. A stopped
+deduplicator and window branch it ended has written what it published last, including a branch an
+enforced stop ended whose snapshot task was still writing, and every materialized relay has written
+what it held once the tasks that change it ended, however long that write takes, as [Saving What
+The Node Holds](./shutdown.md#saving-what-the-node-holds) describes. A stopped
 cut that begins as soon as `STOP` returns therefore holds the same keyspaces, windows and
 materialized generations a quiesced cut taken just before the stop held.
 
@@ -245,22 +246,22 @@ after the freeze ends. The leader's backup coordinator runs it in this order:
    loaded cluster's rounds do not consume the cut's budget. A scheduled node that stops answering
    keeps the round open until the deadline. A polled node that still holds admitted work starts a
    force-flush generation to release it, unless one is already running; a node that holds none
-   starts none. Two kinds of held work are exempt, because their acknowledgements wait for input
-   the paused domain does not admit and the cut captures them as state: messages parked by
-   `REQUIRED WAIT`, and the rows a window retains until it steps past them, whose acknowledgement
-   shares park the same way. Each force-flush generation re-evaluates the parked messages against
-   the state present, and a message whose dependency is still absent stays parked through that
-   read, so the re-evaluation adds no admitted work and cannot restart the round, however slowly
-   the state is read. Once every node reports no admitted work, the coordinator asks every node to
-   start a confirming force-flush generation and waits until every node reports it finished with
-   no admitted work. New work restarts the round. A domain that holds no admitted work therefore
-   re-evaluates its parked messages for the confirming generation alone, so a slow dependency read
-   holds the cut for that read, after any periodic re-evaluation already under way when the
-   confirmation arrives. A generation started for a node with nothing to release would be
-   superseded by the confirmation after its participant had taken it, and the participant would
-   read the dependency for both. The drain polls until the cut's own deadline. It never measures a
-   budget of its own before the pause and restarts it once every node has applied the pause, so a
-   pause the cluster applies slowly leaves the drain less time instead of lengthening the freeze.
+   starts none. Messages parked by `REQUIRED WAIT` are exempt, because their acknowledgements wait
+   for input the paused domain does not admit and the cut captures them as state. The rows a window
+   retains are not admitted work at all: the window confirmed each as it admitted it, and the cut
+   captures them as window state. Each force-flush generation re-evaluates the parked messages
+   against the state present, and a message whose dependency is still absent stays parked through
+   that read, so the re-evaluation adds no admitted work and cannot restart the round, however
+   slowly the state is read. Once every node reports no admitted work, the coordinator asks every
+   node to start a confirming force-flush generation and waits until every node reports it finished
+   with no admitted work. New work restarts the round. A domain that holds no admitted work
+   therefore re-evaluates its parked messages for the confirming generation alone, so a slow
+   dependency read holds the cut for that read, after any periodic re-evaluation already under way
+   when the confirmation arrives. A generation started for a node with nothing to release would be
+   superseded by the confirmation after its participant had taken it, and the participant would read
+   the dependency for both. The drain polls until the cut's own deadline. It never measures a budget
+   of its own before the pause and restarts it once every node has applied the pause, so a pause the
+   cluster applies slowly leaves the drain less time instead of lengthening the freeze.
 6. **Capture.** Under the remaining budget, the coordinator checks its tenure, reads the domain's
    configuration at the applied revision, which becomes the revision and Raft log entry the archive
    records, and asks every scheduled state owner to capture at that revision, as described in
@@ -340,7 +341,10 @@ backup.
 For a quiesced cut, the owner first asks each ingestor, reingestor and processor it executes to
 checkpoint its current branch lifecycle, including branches created since the periodic snapshot.
 Each deduplicator and window branch publishes on that request: a deduplicator its keyspace, a
-window its retained rows when they changed. A WASM branch publishes nothing and its guest is not
+window its retained rows when they changed. The archive records a quiesced cut's window as a final
+copy, because the drained domain gave the window nothing to confirm after it; a live or stopped
+capture archives the copy kind the branch last published, final or running with the domain time it
+was published at. A WASM branch publishes nothing and its guest is not
 asked to save: the checkpoint that completed its last callback already holds its guest state on the
 owner and on every replica it named, so the cut archives that save as the state store holds it.
 Saving the guest again would hold the frozen domain while the new save reached those replicas.
@@ -387,7 +391,7 @@ their own.
 | WASM guest save | The save stays in the cut's snapshot until its scheduled generation has been checked, so a superseded save is never opened. The storage job records a segmented header's bounded size, and staging admission uses that size without a database read on an async worker. Saves are opened one at a time: the inline checkpoint conversion is charged to `restore_metadata`, and the raw bytes stream into a quota-owned staged section under a bulk working charge of two persisted 64 KiB checkpoint segments beside the staged writer's output buffer, 192 KiB at the default bulk chunk, so neither another save nor an encoded guest section is held whole during the write. One read supplies the bytes and the descriptor's revision, and the staged writer seals the section's actual length and digest. |
 | Kafka offsets and branch lifecycle | The checkpoint is read once into an aligned allocation charged to `restore_metadata`, its entries convert one at a time, and the record streams through the staged writer's output buffer, one resolved bulk chunk charged to `bulk`, into a staged file that seals its exact length and digest. Serializer scratch of one resolver per entry is charged beside it. Each section reserves the 64 MiB record limit of node staging while it is written. |
 | Materialized relay | Shared Arrow row views, typed branch keys, per-row watermarks, revision, ownership fence and branch generation, taken under the relay's assignment barrier with at most 8 MiB of row metadata charged first. Capture reads the entries current at the cut, including updates since the periodic snapshot, and never waits for that interval; a live capture takes the same complete generation under the barrier. An empty relay contributes an explicit empty generation. A stopped relay is read from its stored checkpoint view, one bounded group at a time, retaining the original Arrow bytes. |
-| Deduplicator keyspace and window | Every key with its first-seen time, or every retained row with its aggregate arguments, admission sequence, watermarks and branch incarnation and every linear histogram's pending delayed removals, written as an rkyv descriptor beside bounded Arrow groups. A branch with no live publication on its owner, an inactive window with a sealed publication included, contributes its stored checkpoint. |
+| Deduplicator keyspace and window | Every key with its first-seen time, or every retained row with its aggregate arguments, admission sequence, watermarks and branch incarnation, every linear histogram's pending delayed removals and the window's copy kind, written as an rkyv descriptor beside bounded Arrow groups. A branch with no live publication on its owner, an inactive window with a sealed publication included, contributes its stored checkpoint. |
 
 A stored keyspace or window selection retains the cut's database view until its scheduled owner and
 schema are checked. The owner opens one selected checkpoint at a time, streams it to quota-owned disk
@@ -460,8 +464,9 @@ language releases, the cluster, the capture time, the scope, whether resource by
 and each domain's revision, Raft log entry and cut; the layout then fixes every section's place.
 The final archive is staged as one artifact under the node staging quota, which waits for room,
 while the fetched copies stay staged until assembly ends, so the coordinator briefly holds the
-captured sections and the archive together. One staged artifact may hold 64 GiB, and a node stages
-at most 128 GiB of artifacts at once, archives and snapshot transfers alike.
+captured sections and the archive together. A node stages at most 128 GiB of artifacts at once,
+archives and snapshot transfers alike, and one artifact may take all of it; an artifact larger
+than the whole quota is refused at once.
 
 A finished backup records its outcome in its command execution: the archive's size, digest, capture
 time, retention deadline, whether resources are included, its user count and each domain's
@@ -501,8 +506,8 @@ A restore streams its archive to the leader through the `RestoreBackup` call. Th
 the statement, which must be exactly one `RESTORE`, and the archive's declared size and BLAKE3
 digest; every later frame is a chunk. A follower answers with the leader before it reads a chunk,
 for a dry run too. The leader reserves the archive's whole declared size in node staging before it
-writes a byte, refusing rather than waiting when one archive would exceed 64 GiB or the node cannot
-hold it now, charges each chunk to bulk memory, and refuses a stream that carries more or fewer
+writes a byte, refusing rather than waiting when one archive would exceed the node's whole staging
+quota or the node cannot hold it now, charges each chunk to bulk memory, and refuses a stream that carries more or fewer
 bytes, or other bytes, than it declared. Staging runs inside the request, so a stream the client
 abandons drops its writer and returns its quota, and nothing is admitted. Once the whole archive
 arrived, the restore runs in a task of its own, and a client that disconnects no longer stops it.
@@ -521,7 +526,7 @@ Preparation then verifies and describes the archive under admitted memory, on wo
    and a description larger than the whole class is refused at once, before anything changes.
 3. **Description.** A second read decodes every record into the archive description under that
    reservation, with each domain's model text, at most 64 MiB.
-4. **Parsing.** Each domain's text is parsed as admitted bulk CPU work. Every statement must create
+4. **Parsing.** Each domain's text is parsed behind the node's control semaphore. Every statement must create
    one model, without `IF NOT EXISTS`; a failure names the domain, the statement's number and its
    line.
 
@@ -562,13 +567,13 @@ them:
   native row views and the decoded columns it keeps through installation from one `state_read`
   share, which it waits for while it holds nothing of that class; a load that outgrows its share
   gives everything back and loads again within the share it needed, rather than refusing further
-  groups. Row projection
-  and Arrow encoding share one admission and one bounded bulk CPU job, so projected columns never
-  wait for a second grant while retaining the first, and typed native identities convert only after
-  their allocation is charged.
+  groups. Row projection and Arrow encoding share one admission and one bounded job behind the
+  control semaphore, so projected columns never wait for a second grant while retaining the first,
+  and typed native identities convert only after their allocation is charged.
 - **Deduplicator keyspaces.** Every key group decodes under the exact Arrow schema the restored
-  `DEDUPLICATE ON` expressions give it, one bounded group at a time on the bulk CPU workers, charged to
-  bulk memory only while it converts. The conversion holds the keyspace as the runtime holds a
+  `DEDUPLICATE ON` expressions give it, one bounded group at a time, charged to bulk memory only
+  while it converts. The restoring task admits a group's keys in cooperative units of 1,024 rows,
+  yielding between them. The conversion holds the keyspace as the runtime holds a
   restored one, every key normalized in an expiry map, which is how a key the archive holds twice is
   found and refused; each key's entry, parts, values and serializer resolver are charged to
   `restore_metadata` as its group is admitted. The native checkpoint then streams from the resident
@@ -609,7 +614,7 @@ therefore grows with entry count, while strings and encoded checkpoint output st
 and received uploads retain their staged file and its disk quota through the storage job that reads
 them, including its cancellation.
 
-A full memory class or worker queue never fails a restore. Each conversion is one attempt within its
+A full memory class or held CPU permits never fail a restore. Each conversion is one attempt within its
 own share of bulk memory, which it waits for while it holds nothing of the class: a keyspace's share
 for its groups and its encoding; a window's, and a materialized relay's conversion or regrouping, for
 everything. Every bulk charge the attempt takes is drawn from its share, the archived sections it
@@ -648,7 +653,8 @@ with the bytes they need and the bytes the node has.
 
 The restore planner is a synchronous pure function. Its inputs are the statement, the archive
 description with its parsed Models, the existing users and domains, and the steps the restore
-already recorded; its output is the plan, or a typed refusal. It runs as admitted bulk CPU work.
+already recorded; its output is the plan, or a typed refusal. It runs behind the node's control
+semaphore.
 
 - **Scope.** `RESTORE CLUSTER` takes a cluster archive and every domain in it; `RESTORE DOMAIN` one
   domain of a cluster or domain archive, under its archived name or `AS` a new one.
@@ -740,7 +746,7 @@ tasks and state identities.
 
 An archive carries each key and the unit that held it. A direct key's field fingerprint is its
 partition seed; an inherited key retains its external coordinate, admitting epoch and actual unit.
-For every entity a branch's partitions divide, restore resolves each archived key against the
+For every entity a parametrizer's partitions divide, restore resolves each archived key against the
 restored layout and stages every piece of the key's state for its authoritative unit:
 
 - each deduplicator, window and WASM section is installed under the key's unit;
@@ -754,11 +760,12 @@ A backup cut while the branch's keys moved between units can hold a claimed key 
 count current at the cut places it in, where its claim installed it, and in the unit that released
 it and had not forgotten it yet. The restore keeps the copy in the key's own unit, since the
 released copy stopped changing when it was released; a lifecycle entry archived in neither keeps the
-one last active. A direct branch begins its first partition epoch with every key in its partition.
-An inherited branch's `partitions.rkyv` restores the captured external observations, branch epochs,
-holding units and installed intake counts before discovery. Copy selection retains the newest
-admitted origin; equal-authority ambiguity is refused. A retained direct key during an inherited
-transition stays in the actual holding unit the capture records until a later input claims it.
+one last active. A direct parametrizer begins its first partition epoch with every key in its
+partition. An inherited parametrizer's `partitions.rkyv` restores the captured external
+observations, partition epochs, holding units and installed intake counts before discovery. Copy
+selection retains the newest admitted origin; equal-authority ambiguity is refused. A retained
+direct key during an inherited transition stays in the actual holding unit the capture records until
+a later input claims it.
 
 Running generators enumerate only their own source partition and keep remote source views only in
 their task-local read cache. They describe
@@ -1002,10 +1009,13 @@ As the domain starts:
   incarnation; omitted state starts from the declared `INITIAL` tensors.
 - A WASM branch restores the guest save its generation names, and the guest validates the bytes.
 
-Archived Kafka positions follow acknowledged records, and a window acknowledges a row only when it
-steps past it, so a domain that reads Kafka into a window stands its positions before the rows its
-windows retained at the cut, and the resumed ingestor reads those rows again; a restart has the same
-effect.
+Archived Kafka positions follow acknowledged records, and a window acknowledges a row as soon as it
+admits it. A quiesced cut's final copy holds every row its window confirmed, so the resumed ingestor
+reads none of the retained rows again. A window restored from a running copy, which a live or
+stopped capture can archive, continues without the rows its window confirmed after that copy: no
+source sends them again, so nothing is counted twice, and the branch reports the recovery when it
+reopens, as [Window Acknowledgements And
+Recovery](./processors.md#window-acknowledgements-and-recovery) describes.
 
 ## State Placement Identities
 
@@ -1023,10 +1033,10 @@ generation its schedule assigns. Inferencer placements additionally carry the de
 pinned model fingerprint; the archive descriptor retains that identity and the branch incarnation.
 The archive descriptors and section paths retain the unit, so
 two units of one entity stage and install separate checkpoints. Restore stages state of an entity a
-branch's partitions divide, inferencer state included, in the unit the restored count places each
-key in, as [State Installation](#state-installation) describes; any other state section is accepted
-only when its unit exists in the restored schedule. Each staged checkpoint is sent to its unit's
-assigned nodes.
+parametrizer's partitions divide, inferencer state included, in the unit the restored count places
+each key in, as [State Installation](#state-installation) describes; any other state section is
+accepted only when its unit exists in the restored schedule. Each staged checkpoint is sent to its
+unit's assigned nodes.
 
 Kafka offset checkpoints and their archive records also retain the exact optional generation of an
 already applied explicit start. Restore installs it beside the next offsets, so resuming an archived
@@ -1106,8 +1116,8 @@ They hold within these limits:
   so a placement that moves during the cut can be staged by neither node, or by both, and a section
   staged twice fails the archive's layout. A quiesced or stopped cut holds the lease, so its
   schedule cannot move.
-- **Memory.** One record section is at most 64 MiB, one archive 64 GiB, and a node stages at most
-  128 GiB of artifacts. Restore preparation is bounded by the `restore_metadata` class, 2 GiB per node
+- **Memory.** One record section is at most 64 MiB, and a node stages at most 128 GiB of
+  artifacts, one archive included. Restore preparation is bounded by the `restore_metadata` class, 2 GiB per node
   by default; capture conversion charges to it as well. Individual materialized relays, keyspaces,
   windows, guest saves and native metadata records may exceed the 32 MiB bulk budget; the
   [Limits](./backup-and-restore.md#limits) table states each bound.
@@ -1119,13 +1129,16 @@ They hold within these limits:
   deadline, while remote owners share the cut's budget.
 - **Archive collection.** A download collects the archive once it has queued the last frame, before
   the client confirms it, and a node restart loses every archive it retained.
-- **Kafka-fed windows.** A window fed by Kafka counts the rows it retained at the cut again after a
-  restore or a restart, because the archived positions stand before them.
+- **Windows restored from a running copy.** A live capture, or a stopped one after an enforced stop,
+  can archive a window branch's running copy. The restored window lacks the rows its window
+  confirmed after that copy, which no source sends again; the branch reports the recovery when it
+  reopens.
 - **Restored state on the move.** Replica catch-up and a planned ownership handoff carry each
-  checkpoint as a description followed by a bulk-pool fetch, admitted against `restore_metadata` on
-  both sides up to the 256 MiB checkpoint transfer bound, so a restored keyspace, window or guest
-  save larger than one replication message still reaches its replicas and new owners. A handoff
-  destination holds an entity's prepared checkpoints until activation, and the handoff's metadata
+  checkpoint as a description followed by a bulk-pool fetch of any size: the sender reads each
+  chunk from its store, and the receiver writes it to its own as it arrives, so a restored keyspace,
+  window or guest save larger than one replication message still reaches its replicas and new
+  owners. A handoff destination keeps an entity's prepared checkpoints in its store until
+  activation, and the handoff's metadata
   boundary admits a materialized relay's resident checkpoint entry against the bulk budget;
   [Cluster Interconnect](./interconnect.md) defines both transfers.
 - **Dry runs.** A dry run reports no skipped-state warnings, because they are derived from the schedule
@@ -1301,7 +1314,7 @@ restored schedule remains the restore planner's contract, exercised by the publi
   public scenario observes eventual delivery after that boundary, because a loaded runner may delay
   the first post or the read beyond the deadline.
 - The stopped cut outline on one and three nodes makes the last write of every window branch
-  outlast its stop grace, takes a stopped backup as soon as `STOP` returns, and requires the same
+  take longer than the rest of the stop, takes a stopped backup as soon as `STOP` returns, and requires the same
   deduplicator and window sections a quiesced backup took before the stop. A difference names each
   section only one archive holds and the first differing byte of a shared one, never the bytes.
 - The stored-branch capture outline exercises a stopped domain and a stopped restore with a keyspace

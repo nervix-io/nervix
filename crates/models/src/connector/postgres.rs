@@ -39,13 +39,20 @@ use crate::{
     EmitterEntityBody, EmitterEntityCapabilities, EmitterReference, EmitterReferenceKind,
     EmitterValueMapping, EmitterValueMappings, ExternalCodeDeclaration, ExternalOutcomeDeclaration,
     ExternalResponseCode, LocatorDeclaration, LocatorName, OptionChoice, OptionDeclaration,
-    OptionForm, OptionPresence, OptionValue, ParseAsType, PayloadSizeLimit,
+    OptionForm, OptionPresence, OptionValue, PayloadSizeLimit, ScalarEncoding, StoreEncoding,
+    StoreEncodings, StorePrecision, StoreScalar,
 };
 
 configured_client!(Postgres: pooled, config CLIENT_CONFIG, CreateClientPostgres => PostgresConfigEntry);
 
 /// The client key that holds the connection URL.
-const ADDRESS: &str = "addr";
+pub const POSTGRES_ADDRESS_KEY: &str = "addr";
+
+/// The PostgreSQL client address and the parts Nervix validates before invoking the driver.
+pub const POSTGRES_DRIVER_URL: DriverUrl = DriverUrl {
+    schemes: &["postgres", "postgresql"],
+    owned: &[PostgresSslMode::QUERY_OPTION],
+};
 
 /// How long one pool checkout may take, in milliseconds, where a client leaves
 /// `pool_acquire_timeout_ms` out. The client schema holds this default as `CONFIG` text and the
@@ -81,13 +88,7 @@ const CLIENT_CONFIG: crate::ClientConfigSchema = {
     const VERIFY_FULL: &str = PostgresSslMode::VERIFY_FULL;
     ClientConfigSchema::new(
         &[
-            K::required(
-                ADDRESS,
-                V::DriverUrl(DriverUrl {
-                    schemes: &["postgres", "postgresql"],
-                    owned: &[PostgresSslMode::QUERY_OPTION],
-                }),
-            ),
+            K::required(POSTGRES_ADDRESS_KEY, V::DriverUrl(POSTGRES_DRIVER_URL)),
             K::defaulted(
                 "pool_acquire_timeout_ms",
                 V::Milliseconds,
@@ -97,9 +98,9 @@ const CLIENT_CONFIG: crate::ClientConfigSchema = {
             K::defaulted("pool_max_lifetime_ms", V::Milliseconds, "1800000"),
             K::defaulted("pool_test_before_acquire", V::Boolean, "true"),
             K::TIMEOUT,
-            K::TLS_CA.only_for_query(ADDRESS, OPTION, VERIFY_FULL),
-            K::TLS_CERT.only_for_query(ADDRESS, OPTION, VERIFY_FULL),
-            K::TLS_KEY.only_for_query(ADDRESS, OPTION, VERIFY_FULL),
+            K::TLS_CA.only_for_query(POSTGRES_ADDRESS_KEY, OPTION, VERIFY_FULL),
+            K::TLS_CERT.only_for_query(POSTGRES_ADDRESS_KEY, OPTION, VERIFY_FULL),
+            K::TLS_KEY.only_for_query(POSTGRES_ADDRESS_KEY, OPTION, VERIFY_FULL),
         ],
         &[],
         &[],
@@ -131,7 +132,7 @@ impl PostgresSslMode {
 
     /// The policy `address` selects, read through the declared option as validation reads it.
     pub fn of_address(address: &Url) -> Result<Self, Report<ClientConfigSchemaError>> {
-        let spelling = Self::QUERY_OPTION.value_in(ADDRESS, address)?;
+        let spelling = Self::QUERY_OPTION.value_in(POSTGRES_ADDRESS_KEY, address)?;
         let mode = spelling
             .parse()
             .assured("the option offers exactly this policy's variant names");
@@ -237,68 +238,51 @@ pub const POSTGRES_MESSAGE_SIZE_MAXIMUM: PayloadSizeLimit =
         None => panic!("1,073,741,822 bytes fit in a 64-bit byte count"),
     };
 
-/// How an insert binds a mapped value: as text inside the one text array its column binds, which
-/// the statement then casts to the column's declared type.
-///
-/// Every current Plexus scalar and recursively typed `ARRAY` or `VEC` has one; nullability is
-/// separate, and a null binds as a NULL element. A `DURATION`, alone or as a list element, is
-/// declared rejected, because no PostgreSQL column holds it losslessly. The registry refuses at
-/// `CREATE` a mapping whose inferred type is outside [`crate::MappedValueType::Column`] or one it
-/// declares rejected.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, strum::Display)]
-pub enum PostgresValueEncoding {
-    #[strum(serialize = "text true or false")]
-    BooleanText,
-    #[strum(serialize = "decimal integer text, through the full U64 range")]
-    DecimalInteger,
-    #[strum(
-        serialize = "the shortest decimal text that reads back as the same F64, an F32 widened \
-                     first; a non-finite value binds NULL"
-    )]
-    DecimalFloat,
-    #[strum(serialize = "UTF-8 text")]
-    Text,
-    #[strum(serialize = "bytea hex text: \\x, then two hex digits per octet")]
-    ByteaHex,
-    #[strum(serialize = "RFC 3339 timestamp text at UTC offset +00:00")]
-    TimestampText,
-    #[strum(serialize = "rejected: no PostgreSQL column holds a DURATION losslessly")]
-    Rejected,
-    #[strum(
-        serialize = "recursive JSON text; bytes use padded base64 and non-finite floats use null"
-    )]
-    JsonText,
-}
-
-impl PostgresValueEncoding {
-    /// The binding of a declared type; every current Plexus type has one, a declared rejection
-    /// for a `DURATION` and a list of them at any depth.
-    pub fn for_type(ty: &ParseAsType) -> Self {
-        match ty {
-            ParseAsType::Bool => Self::BooleanText,
-            ParseAsType::U8
-            | ParseAsType::I8
-            | ParseAsType::U16
-            | ParseAsType::I16
-            | ParseAsType::U32
-            | ParseAsType::I32
-            | ParseAsType::U64
-            | ParseAsType::I64 => Self::DecimalInteger,
-            ParseAsType::F32 | ParseAsType::F64 => Self::DecimalFloat,
-            ParseAsType::String => Self::Text,
-            ParseAsType::Bytes => Self::ByteaHex,
-            ParseAsType::Datetime => Self::TimestampText,
-            ParseAsType::Duration => Self::Rejected,
-            ParseAsType::Array { .. } | ParseAsType::Vec { .. } => {
-                if ty.holds_duration() {
-                    Self::Rejected
-                } else {
-                    Self::JsonText
-                }
-            }
-        }
-    }
-}
+/// Native SQL parameters for scalars and PostgreSQL array elements, with the same value domain
+/// at every depth. A PostgreSQL timestamp stores whole microseconds, and bigint has no unsigned
+/// range above the largest signed 64-bit integer.
+pub const POSTGRES_STORE_ENCODINGS: StoreEncodings = {
+    use StoreEncoding as E;
+    use StoreScalar as S;
+    const SMALLINT: StoreEncoding = E::exact("smallint");
+    const INTEGER: StoreEncoding = E::exact("integer");
+    const BIGINT: StoreEncoding = E::exact("bigint");
+    const SCALARS: [ScalarEncoding; StoreScalar::COUNT] = [
+        ScalarEncoding::new(S::Bool, E::exact("boolean")),
+        ScalarEncoding::new(S::U8, SMALLINT),
+        ScalarEncoding::new(S::I8, SMALLINT),
+        ScalarEncoding::new(S::U16, INTEGER),
+        ScalarEncoding::new(S::I16, SMALLINT),
+        ScalarEncoding::new(S::U32, BIGINT),
+        ScalarEncoding::new(S::I32, INTEGER),
+        ScalarEncoding::new(
+            S::U64,
+            E::narrowed("bigint", StorePrecision::SignedSixtyFourBit),
+        ),
+        ScalarEncoding::new(S::I64, BIGINT),
+        ScalarEncoding::new(S::F32, E::exact("real, including NaN and infinities")),
+        ScalarEncoding::new(
+            S::F64,
+            E::exact("double precision, including NaN and infinities"),
+        ),
+        ScalarEncoding::new(S::String, E::exact("UTF-8 text")),
+        ScalarEncoding::new(S::Bytes, E::exact("bytea")),
+        ScalarEncoding::new(
+            S::Datetime,
+            E::narrowed(
+                "timestamptz, in microseconds",
+                StorePrecision::WholeMicroseconds,
+            ),
+        ),
+        ScalarEncoding::new(
+            S::Duration,
+            E::Rejected {
+                reason: "no PostgreSQL column holds a DURATION losslessly",
+            },
+        ),
+    ];
+    StoreEncodings::new(SCALARS, "native PostgreSQL array", SCALARS)
+};
 
 /// What the connector of a POSTGRES TABLE holds and how long it waits.
 const POSTGRES_BOUNDS: DeclaredBounds = DeclaredBounds {
@@ -311,8 +295,12 @@ const POSTGRES_BOUNDS: DeclaredBounds = DeclaredBounds {
     }],
     waits: &[
         DeclaredWait {
-            wait: "a pool checkout: the wait for the pool, name resolution, connection, TLS, \
-                   authentication and the borrow test",
+            wait: "room in the client pool",
+            bound: WaitBound::Unbounded,
+        },
+        DeclaredWait {
+            wait: "name resolution, connection, TLS, authentication and the borrow test after a \
+                   pool place is granted",
             bound: WaitBound::Key {
                 key: DeadlineKey::PoolAcquireTimeout,
                 omitted: OmittedDeadline::Default(DEFAULT_POOL_ACQUIRE_TIMEOUT),
@@ -432,6 +420,8 @@ pub const POSTGRES_SQLSTATE_CODES: ExternalCodeDeclaration = ExternalCodeDeclara
 };
 
 impl EmitterDeclaration for PostgresTableEmitter {
+    const STORE_ENCODINGS: Option<&'static StoreEncodings> = Some(&POSTGRES_STORE_ENCODINGS);
+
     const CAPABILITIES: EmitterEntityCapabilities = EmitterEntityCapabilities {
         events: crate::DeclaredEvents::NONE,
         instancing: crate::EmitterInstancingCapability::Instances,
@@ -444,6 +434,7 @@ impl EmitterDeclaration for PostgresTableEmitter {
         },
         requires_batch_transformation: false,
         publishing_modes: PostgresTablePublishingMode::KINDS,
+        lost_in_flight: crate::LostInFlightDeclaration::Refused,
         locator: Some(LocatorDeclaration {
             keywords: "TABLE",
             name: LocatorName::External(PostgresTableName::DECLARATION),
@@ -485,7 +476,7 @@ impl EmitterEntityBody for PostgresTableEmitter {
     }
 
     fn mapped_value_types(&self) -> Option<crate::MappedValueTypes> {
-        Some(crate::MappedValueTypes::Columns)
+        Self::STORE_ENCODINGS.map(crate::MappedValueTypes::Columns)
     }
 
     fn value_mappings(&self) -> EmitterValueMappings<'_> {

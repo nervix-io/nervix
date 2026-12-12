@@ -16,13 +16,13 @@ use super::*;
 pub(super) fn mode<'src>()
 -> impl Parser<'src, &'src [Token], RabbitMqQueuePublishingMode, extra::Err<ParseError<'src>>> + Clone
 {
-    broker_mode!(RabbitMqQueuePublishingMode)
+    broker_mode!(RabbitMqQueuePublishingMode, RabbitMqQueueEmitter)
 }
 
 pub(super) fn exchange_mode<'src>()
 -> impl Parser<'src, &'src [Token], RabbitMqExchangePublishingMode, extra::Err<ParseError<'src>>> + Clone
 {
-    broker_mode!(RabbitMqExchangePublishingMode)
+    broker_mode!(RabbitMqExchangePublishingMode, RabbitMqExchangeEmitter)
 }
 
 pub(super) fn queue_body<'src>(
@@ -115,17 +115,28 @@ pub(super) fn exchange_change<'src>()
 #[cfg(test)]
 mod tests {
     use meticulous::ResultExt as _;
-    use nervix_models::{AckWindow, EmitterEntity, Model, RabbitMqEmitter, Statement};
+    use nervix_models::{
+        AckWindow, EmitterEntity, LostInFlightAction, Model, RabbitMqEmitter, Statement,
+    };
     use rstest::rstest;
 
     use super::{RabbitMqExchangePublishingMode, RabbitMqQueuePublishingMode};
     use crate::{conformance_support::assert_offers_exactly, statement::parse_statement};
 
+    fn publication(mode: &str) -> String {
+        let clause = if mode == "NO ACK" {
+            " ON LOST IN FLIGHT RESEND"
+        } else {
+            ""
+        };
+        format!("{mode} RETRY POLICY BACKOFF 200ms MAX 3s{clause}")
+    }
+
     fn queue_statement(queue: &str, mode: &str, batch: &str) -> String {
+        let publication = publication(mode);
         format!(
             "CREATE RABBITMQ QUEUE EMITTER outgoing FROM events TO broker QUEUE '{queue}' MODE \
-             {mode} RETRY POLICY BACKOFF 200ms MAX 3s ENCODE USING events_codec INHERIT ALL \
-             {batch} FLUSH IMMEDIATE ON GENERAL ERROR LOG;"
+             {publication} ENCODE USING events_codec INHERIT ALL {batch} FLUSH IMMEDIATE;"
         )
     }
 
@@ -169,6 +180,10 @@ mod tests {
             (RabbitMqQueuePublishingMode::NoAck { retry_policy }, None) => {
                 assert_eq!(retry_policy.pacing.backoff, "200ms");
                 assert_eq!(retry_policy.pacing.max_backoff, "3s");
+                assert_eq!(
+                    retry_policy.lost_in_flight,
+                    Some(LostInFlightAction::Resend)
+                );
             }
             (
                 RabbitMqQueuePublishingMode::Ack {
@@ -196,11 +211,11 @@ mod tests {
     }
 
     fn exchange_statement(exchange: &str, mode: &str, envelope: &str, batch: &str) -> String {
+        let publication = publication(mode);
         format!(
             "CREATE RABBITMQ EXCHANGE EMITTER outgoing FROM events TO broker EXCHANGE \
-             '{exchange}' ROUTING KEY concat('orders.', input.category) MODE {mode} RETRY POLICY \
-             BACKOFF 200ms MAX 3s ENCODE USING events_codec {envelope} INHERIT ALL {batch} FLUSH \
-             IMMEDIATE ON GENERAL ERROR LOG;"
+             '{exchange}' ROUTING KEY concat('orders.', input.category) MODE {publication} ENCODE \
+             USING events_codec {envelope} INHERIT ALL {batch} FLUSH IMMEDIATE;"
         )
     }
 
@@ -249,6 +264,10 @@ mod tests {
             (RabbitMqExchangePublishingMode::NoAck { retry_policy }, None) => {
                 assert_eq!(retry_policy.pacing.backoff, "200ms");
                 assert_eq!(retry_policy.pacing.max_backoff, "3s");
+                assert_eq!(
+                    retry_policy.lost_in_flight,
+                    Some(LostInFlightAction::Resend)
+                );
             }
             (
                 RabbitMqExchangePublishingMode::Ack {
@@ -271,13 +290,14 @@ mod tests {
     #[case::utf8_over_limit(exchange_statement(&"é".repeat(128), "NO ACK", "", ""))]
     #[case::without_routing_key(
         "CREATE RABBITMQ EXCHANGE EMITTER outgoing FROM events TO broker EXCHANGE 'events' MODE NO \
-         ACK RETRY POLICY BACKOFF 1s MAX 30s ENCODE USING events_codec INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;"
+         ACK RETRY POLICY BACKOFF 1s MAX 30s ON LOST IN FLIGHT RESEND ENCODE USING events_codec \
+         INHERIT ALL FLUSH IMMEDIATE;"
             .to_owned()
     )]
     #[case::mandatory_before_the_payload(
         "CREATE RABBITMQ EXCHANGE EMITTER outgoing FROM events TO broker EXCHANGE 'events' ROUTING \
-         KEY input.category MANDATORY MODE NO ACK RETRY POLICY BACKOFF 1s MAX 30s ENCODE USING \
-         events_codec INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;"
+         KEY input.category MANDATORY MODE NO ACK RETRY POLICY BACKOFF 1s MAX 30s \
+         ON LOST IN FLIGHT RESEND ENCODE USING events_codec INHERIT ALL FLUSH IMMEDIATE;"
             .to_owned()
     )]
     fn exchange_emitter_refuses_what_its_declaration_does_not_admit(#[case] text: String) {
@@ -327,16 +347,36 @@ mod tests {
     #[rstest]
     #[case::queue("QUEUE", "QUEUE 'orders'")]
     #[case::exchange("EXCHANGE", "EXCHANGE 'events' ROUTING KEY 'orders'")]
+    fn rabbitmq_completion_offers_the_loss_policy_only_in_no_ack_mode(
+        #[case] entity: &str,
+        #[case] destination: &str,
+    ) {
+        let prefix =
+            format!("CREATE RABBITMQ {entity} EMITTER e FROM events TO broker {destination}");
+        for (mode, offered) in [("NO ACK", true), ("ACK SEQUENTIAL ACK TIMEOUT 1s", false)] {
+            let text = format!("{prefix} MODE {mode} RETRY POLICY BACKOFF 100ms MAX 1s ");
+            let suggestions = super::super::suggest_create_emitter(&text, text.len());
+            assert_eq!(
+                suggestions.iter().any(|item| item == "ON LOST IN FLIGHT"),
+                offered,
+                "{suggestions:?}"
+            );
+        }
+    }
+
+    #[rstest]
+    #[case::queue("QUEUE", "QUEUE 'orders'")]
+    #[case::exchange("EXCHANGE", "EXCHANGE 'events' ROUTING KEY 'orders'")]
     fn rabbitmq_envelope_is_a_canonical_semantic_model(
         #[case] entity: &str,
         #[case] destination: &str,
     ) {
         let text = format!(
             "CREATE RABBITMQ {entity} EMITTER outgoing FROM events TO broker {destination} MODE \
-             NO ACK RETRY POLICY BACKOFF 1s MAX 3s ENCODE USING events_codec PERSISTENT MANDATORY \
-             TIMESTAMP from_unix('second', 1700000000) PROPERTIES {{'content_type' = \
-             'application/json', 'priority' = 7 AS U8}} INHERIT ALL FLUSH IMMEDIATE ON GENERAL \
-             ERROR LOG;"
+             NO ACK RETRY POLICY BACKOFF 1s MAX 3s ON LOST IN FLIGHT RESEND ENCODE USING \
+             events_codec PERSISTENT MANDATORY TIMESTAMP from_unix('second', 1700000000) \
+             PROPERTIES {{'content_type' = 'application/json', 'priority' = 7 AS U8}} INHERIT ALL \
+             FLUSH IMMEDIATE ON ANY ERROR LOG;"
         );
         let statement = parse_statement(&text).assured("the declared RabbitMQ envelope parses");
         let canonical = statement
@@ -391,7 +431,7 @@ mod tests {
             "CREATE RABBITMQ {entity} EMITTER outgoing FROM events TO broker {destination} MODE \
              ACK SEQUENTIAL ACK TIMEOUT 7s RETRY POLICY BACKOFF 1s MAX 3s ENCODE USING \
              events_codec MANDATORY INHERIT ALL BATCH MAX MESSAGES 10 MAX SIZE 64KiB FLUSH \
-             IMMEDIATE ON GENERAL ERROR LOG;"
+             IMMEDIATE;"
         );
         let Statement::Create(create) = parse_statement(&text).assured("the emitter parses") else {
             panic!("CREATE is an emitter");

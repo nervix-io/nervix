@@ -5,6 +5,127 @@ Feature: A failed entity swap keeps the running domain
   hold, the change reports its failure with its cause, and no record is negatively acknowledged,
   dropped or sent again. The node applies the committed change once its swap can succeed.
 
+  Scenario Outline: Retrying a failed window swap delivers both sources' waiting records on <cluster_size> nodes
+    Given runtime replication is configured with replica count 0 and snapshot interval "10m"
+    And the production sticky scheduler is configured
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA reading ( tenant STRING, value I64 );
+      CREATE SCHEMA summary ( tenant STRING, samples I64, last_value I64 );
+      CREATE SCHEMA tenant_key ( tenant STRING );
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 1h MAX BRANCHES 1024 EVICT LRU;
+      CREATE JAQ JSON CODEC readings_codec TO SCHEMA reading WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
+      CREATE RELAY readings SCHEMA reading PARAMETRIZED BY by_tenant CAPACITY 8;
+      CREATE RELAY readings_without_receipts SCHEMA reading PARAMETRIZED BY by_tenant;
+      CREATE RELAY summaries SCHEMA summary PARAMETRIZED BY by_tenant;
+      CREATE VHOST edge swap-window-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT ack_endpoint ON edge PATH '/ack';
+      CREATE HTTP ENDPOINT no_ack_endpoint ON edge PATH '/no-ack';
+      CREATE HTTP ENDPOINT INGESTOR acknowledged FROM ack_endpoint MODE ACK MAX 8 ACK TIMEOUT 2m
+        ON QUIESCE REJECT RETRY AFTER 1s DECODE USING readings_codec
+        TO readings INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE;
+      CREATE HTTP ENDPOINT INGESTOR unacknowledged FROM no_ack_endpoint MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING readings_codec
+        TO readings_without_receipts INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE;
+      CREATE WINDOW PROCESSOR reading_window FROM readings, readings_without_receipts
+        WIDTH 2 MESSAGES STEP 2 MESSAGES
+        PARAMETRIZED BY by_tenant
+        TO summaries SET tenant = LAST(input.tenant), samples = COUNT(input.value), last_value = LAST(input.value);
+      CREATE SUBSCRIPTION summary_subscription TO summaries;
+      START;
+      DESCRIBE WINDOW PROCESSOR reading_window;
+      """
+    Then the last command output owner is saved as placeholder "window_owner"
+    # The HTTP ingestors listen on every node. Put all relays on the window owner's node and send
+    # the requests there. Each input relay has room to queue its own batch for the restoring window.
+    When these Plexus commands are executed on the leader node
+      """
+      RELOCATE RELAY readings, RELAY readings_without_receipts, RELAY summaries
+        ONTO NODE {{window_owner}} IGNORE PREFERENCES;
+      """
+    And http payload is posted to node "{{window_owner}}" with host "swap-window-{{test_id}}.example.com" path "/no-ack"
+      """
+      [{"tenant":"alpha","value":10},{"tenant":"beta","value":100},
+       {"tenant":"alpha","value":11},{"tenant":"beta","value":101},
+       {"tenant":"alpha","value":12},{"tenant":"beta","value":102}]
+      """
+    Then within "30s" the relay subscription receives exactly one payload for each fragment set
+      """
+      "tenant":"alpha" | "samples":2 | "last_value":11
+      "tenant":"beta" | "samples":2 | "last_value":101
+      """
+    # Restart from sealed windows. The first replacement fails before the old task can reopen
+    # them, so the restored task also has to decode the stored windows in full Bulk memory.
+    When the next branch restore of window processor "reading_window" is held
+    And the cluster is restarted
+    Then within "60s" the branch restore of window processor "reading_window" reaches its hold
+    When bulk memory on node "{{window_owner}}" keeps only "1" bytes free
+    And the held branch restore of window processor "reading_window" is released
+    Then within "60s" a charge waits for bulk memory on node "{{window_owner}}"
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE SUBSCRIPTION summaries_after_restart TO summaries;
+      """
+    Given the capacity change of relay "readings" in domain "{{domain}}" on node "{{window_owner}}" replaces window processor "reading_window"
+    And every entity swap in domain "{{domain}}" on node "{{window_owner}}" fails while replacing window_processor "reading_window"
+    And the entity swap in domain "{{domain}}" on node "{{window_owner}}" pauses while replacing window_processor "reading_window"
+    When these Plexus commands begin executing in the background
+      """
+      ALTER RELAY readings SET CAPACITY 16;
+      """
+    Then the entity swap in domain "{{domain}}" on node "{{window_owner}}" reaches its replacement pause
+    When runtime installation on node "{{window_owner}}" is paused
+    And the next branch restore of window processor "reading_window" is held
+    And the entity swap in domain "{{domain}}" on node "{{window_owner}}" is released from its replacement pause
+    # The rollback starts the old processor under its saved state. Hold the node's next attempt
+    # to install the change until both ingestors have delivered a record.
+    Then within "60s" the branch restore of window processor "reading_window" reaches its hold
+    And node "{{window_owner}}" reaches its runtime installation pause
+    When the held branch restore of window processor "reading_window" is released
+    Then within "60s" a charge waits for bulk memory on node "{{window_owner}}"
+    And the background Plexus execution is discarded
+    # Those batches must reach the old processor's receive queue before the local retry fences it.
+    Given relay owner fan-out for domain "{{domain}}" is paused before dispatch
+    When one http payload begins posting in the background with a completed graph acknowledgement to node "{{window_owner}}" host "swap-window-{{test_id}}.example.com" path "/ack"
+      """
+      [{"tenant":"alpha","value":20}]
+      """
+    Then the relay owner fan-out pause for domain "{{domain}}" is reached
+    When the relay owner fan-out pause for domain "{{domain}}" is released
+    Then relay owner fan-out for domain "{{domain}}" has finished
+    Given relay owner fan-out for domain "{{domain}}" is paused before dispatch
+    When http payload is posted to node "{{window_owner}}" with host "swap-window-{{test_id}}.example.com" path "/no-ack"
+      """
+      [{"tenant":"beta","value":200}]
+      """
+    Then the relay owner fan-out pause for domain "{{domain}}" is reached
+    When the relay owner fan-out pause for domain "{{domain}}" is released
+    Then relay owner fan-out for domain "{{domain}}" has finished
+    Given the next input drain during the restore of window processor "reading_window" is observed
+    And the entity swap in domain "{{domain}}" on node "{{window_owner}}" pauses while replacing window_processor "reading_window"
+    When entity swaps in domain "{{domain}}" on node "{{window_owner}}" stop failing
+    And runtime installation on node "{{window_owner}}" is released
+    Then within "60s" the handover reaches queued input while window processor "reading_window" is restoring
+    When bulk memory on every node is released
+    Then the entity swap in domain "{{domain}}" on node "{{window_owner}}" reaches its replacement pause
+    When the entity swap in domain "{{domain}}" on node "{{window_owner}}" is released from its replacement pause
+    Then the background http publish succeeds
+    And within "30s" the relay subscription receives exactly one payload for each fragment set
+      """
+      "tenant":"alpha" | "samples":2 | "last_value":20
+      "tenant":"beta" | "samples":2 | "last_value":200
+      """
+    And the relay subscription does not receive a payload within "1s"
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
   @entity_swap_failure_alteration
   Scenario Outline: An alteration whose swap fails keeps the previous deduplicator and loses no record
     Given Kafka is running
@@ -27,7 +148,7 @@ Feature: A failed entity swap keeps the running domain
         FROM WIRE SCHEMA swap_event_wire
         TO SCHEMA swap_event;
       CREATE SCHEMA swap_tenant ( tenant STRING );
-      CREATE PARAMETRIZER by_swap_tenant SCHEMA swap_tenant TTL 1h;
+      CREATE PARAMETRIZER by_swap_tenant SCHEMA swap_tenant TTL 1h MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY swap_events SCHEMA swap_event PARAMETRIZED BY by_swap_tenant;
       CREATE RELAY swap_unique_events SCHEMA swap_event PARAMETRIZED BY by_swap_tenant;
       CREATE KAFKA CLIENT swap_kafka CONFIG {
@@ -43,8 +164,7 @@ Feature: A failed entity swap keeps the running domain
           INHERIT ALL
           PARAMETRIZED BY by_swap_tenant
           SET tenant = message.tenant
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE KAFKA TOPIC INGESTOR swap_unacked
         FROM swap_kafka TOPIC 'swap_unacked_{{test_id}}'
           OFFSET BY CONSUMER GROUP 'swap_unacked_{{test_id}}' START AT EARLIEST
@@ -54,8 +174,7 @@ Feature: A failed entity swap keeps the running domain
           INHERIT ALL
           PARAMETRIZED BY by_swap_tenant
           SET tenant = message.tenant
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE DEDUPLICATOR swap_dedup FROM swap_events
         DEDUPLICATE ON input.event_id
         MAX TIME 10m
@@ -69,8 +188,7 @@ Feature: A failed entity swap keeps the running domain
           RETRY POLICY BACKOFF 200ms MAX 5s
           ENCODE USING swap_event_codec
         INHERIT ALL
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     When these Plexus commands are executed on the leader node
@@ -243,7 +361,7 @@ Feature: A failed entity swap keeps the running domain
         FROM WIRE SCHEMA swap_event_wire
         TO SCHEMA swap_event;
       CREATE SCHEMA swap_tenant ( tenant STRING );
-      CREATE PARAMETRIZER by_swap_tenant SCHEMA swap_tenant TTL 1h;
+      CREATE PARAMETRIZER by_swap_tenant SCHEMA swap_tenant TTL 1h MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY swap_events SCHEMA swap_event PARAMETRIZED BY by_swap_tenant;
       CREATE RELAY swap_unique_events SCHEMA swap_event PARAMETRIZED BY by_swap_tenant;
       CREATE KAFKA CLIENT swap_kafka CONFIG {
@@ -259,8 +377,7 @@ Feature: A failed entity swap keeps the running domain
           INHERIT ALL
           PARAMETRIZED BY by_swap_tenant
           SET tenant = message.tenant
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE KAFKA TOPIC INGESTOR swap_unacked
         FROM swap_kafka TOPIC 'swap_unacked_{{test_id}}'
           OFFSET BY CONSUMER GROUP 'swap_unacked_{{test_id}}' START AT EARLIEST
@@ -270,8 +387,7 @@ Feature: A failed entity swap keeps the running domain
           INHERIT ALL
           PARAMETRIZED BY by_swap_tenant
           SET tenant = message.tenant
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE DEDUPLICATOR swap_dedup FROM swap_events
         DEDUPLICATE ON input.event_id
         MAX TIME 10m
@@ -285,8 +401,7 @@ Feature: A failed entity swap keeps the running domain
           RETRY POLICY BACKOFF 200ms MAX 5s
           ENCODE USING swap_event_codec
         INHERIT ALL
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     When these Plexus commands are executed on the leader node

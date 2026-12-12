@@ -21,7 +21,7 @@ Feature: HTTP REQUEST emitter response classification
       """
       CREATE SCHEMA outbound_event (event_id STRING);
       CREATE JAQ JSON CODEC outbound_events_codec TO SCHEMA outbound_event
-        WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
+        WITH JAQ TRANSFORMATIONS ON INGESTION '.[]' ON EMITTING '.';
       CREATE SCHEMA rejected_request (
         event_id STRING, code STRING, operation STRING, message STRING,
         external_code STRING OPTIONAL
@@ -33,24 +33,24 @@ Feature: HTTP REQUEST emitter response classification
       CREATE HTTP ENDPOINT INGESTOR outgoing_ingestor
         FROM outgoing_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING outbound_events_codec
-        TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT api CONFIG {
         'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 5000
       };
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         TO api
           METHOD 'POST'
-          PATH concat('/events/', input.event_id)
+          PATH '/events'
           MODE ACK RETRY POLICY BACKOFF 250ms MAX 1s
-          WITHOUT BODY
+          ENCODE USING outbound_events_codec
+        INHERIT ALL
         FLUSH IMMEDIATE
         ON ANY ERROR SEND TO rejected_requests
           SET event_id = input.event_id,
               code = error.class,
               operation = error.operation,
               message = error.message,
-              external_code = error.external_code
-        ON GENERAL ERROR LOG;
+              external_code = error.external_code;
       CREATE SUBSCRIPTION rejected_requests_subscription TO rejected_requests;
       START;
       """
@@ -65,11 +65,15 @@ Feature: HTTP REQUEST emitter response classification
     And HTTP receiver "api" eventually receives at least 2 requests
     And HTTP receiver "api" request 1 is
       """
-      POST /events/1
+      POST /events
+
+      {"event_id": "1"}
       """
     And HTTP receiver "api" request 2 is
       """
-      POST /events/2
+      POST /events
+
+      {"event_id": "2"}
       """
     And HTTP receiver "api" has captured exactly 2 requests
 
@@ -111,26 +115,25 @@ Feature: HTTP REQUEST emitter response classification
       """
       CREATE SCHEMA outbound_event (event_id STRING);
       CREATE JAQ JSON CODEC outbound_events_codec TO SCHEMA outbound_event
-        WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
+        WITH JAQ TRANSFORMATIONS ON INGESTION '.[]' ON EMITTING '.';
       CREATE RELAY outgoing SCHEMA outbound_event UNPARAMETRIZED;
       CREATE VHOST edge http-emitter-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT outgoing_ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR outgoing_ingestor
         FROM outgoing_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING outbound_events_codec
-        TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT api CONFIG {
         'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 60000
       };
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         TO api
           METHOD 'POST'
-          PATH concat('/events/', input.event_id)
+          PATH '/events'
           MODE ACK RETRY POLICY BACKOFF 250ms MAX 1s
-          WITHOUT BODY
-        INVOKE write_header('X-Event', input.event_id)
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          ENCODE USING outbound_events_codec
+        INHERIT ALL
+        FLUSH IMMEDIATE;
       START;
       """
     And http payload is posted to host "http-emitter-{{test_id}}.example.com" path "/events"
@@ -160,16 +163,18 @@ Feature: HTTP REQUEST emitter response classification
     Then HTTP receiver "api" eventually receives at least 3 requests
     And HTTP receiver "api" request 1 is
       """
-      POST /events/1
-      X-Event: 1
+      POST /events
       Accept: */*
+
+      {"event_id": "1"}
       """
     And HTTP receiver "api" request 2 repeats request 1
     And HTTP receiver "api" request 2 arrived at least "<retry_gap>" after request 1
     And HTTP receiver "api" request 3 is
       """
-      POST /events/2
-      X-Event: 2
+      POST /events
+
+      {"event_id": "2"}
       """
     And HTTP receiver "api" request 1 has no header "Accept-Encoding"
     And HTTP receiver "api" request 1 has no header "Content-Type"
@@ -183,8 +188,8 @@ Feature: HTTP REQUEST emitter response classification
       | cluster_size | status | error_field     | failure                                | retry_gap | retry_backoff | attempt_outcome |
       | 1            | 401    | transient error | authentication or authorization status | 200ms     | 250ms         | transient       |
       | 3            | 401    | transient error | authentication or authorization status | 200ms     | 250ms         | transient       |
-      | 1            | 403    | misconfigured   | authentication or authorization status | 1s        | 1s            | misconfigured   |
-      | 3            | 403    | misconfigured   | authentication or authorization status | 1s        | 1s            | misconfigured   |
+      | 1            | 403    | misconfigured   | authentication or authorization status | 200ms     | 250ms         | misconfigured   |
+      | 3            | 403    | misconfigured   | authentication or authorization status | 200ms     | 250ms         | misconfigured   |
       | 1            | 407    | transient error | authentication or authorization status | 200ms     | 250ms         | transient       |
       | 3            | 407    | transient error | authentication or authorization status | 200ms     | 250ms         | transient       |
       | 1            | 408    | transient error | retryable status                       | 200ms     | 250ms         | transient       |
@@ -218,24 +223,25 @@ Feature: HTTP REQUEST emitter response classification
       """
       CREATE SCHEMA outbound_event (event_id STRING);
       CREATE JAQ JSON CODEC outbound_events_codec TO SCHEMA outbound_event
-        WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
+        WITH JAQ TRANSFORMATIONS ON INGESTION '.[]' ON EMITTING '.';
       CREATE RELAY outgoing SCHEMA outbound_event UNPARAMETRIZED;
       CREATE VHOST edge http-emitter-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT outgoing_ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR outgoing_ingestor
         FROM outgoing_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING outbound_events_codec
-        TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT api CONFIG {
         'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 5000
       };
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         TO api
           METHOD 'POST'
-          PATH concat('/events/', input.event_id)
+          PATH '/events'
           MODE ACK RETRY POLICY BACKOFF 250ms MAX 1s
-          WITHOUT BODY
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+          ENCODE USING outbound_events_codec
+        INHERIT ALL
+        FLUSH IMMEDIATE;
       START;
       """
     And http payload is posted to host "http-emitter-{{test_id}}.example.com" path "/events"
@@ -245,11 +251,15 @@ Feature: HTTP REQUEST emitter response classification
     Then HTTP receiver "api" eventually receives at least 2 requests
     And HTTP receiver "api" request 1 is
       """
-      POST /events/1
+      POST /events
+
+      {"event_id": "1"}
       """
     And HTTP receiver "api" request 2 is
       """
-      POST /events/2
+      POST /events
+
+      {"event_id": "2"}
       """
     And HTTP receiver "api" has captured exactly 2 requests
 
@@ -286,24 +296,25 @@ Feature: HTTP REQUEST emitter response classification
       """
       CREATE SCHEMA outbound_event (event_id STRING);
       CREATE JAQ JSON CODEC outbound_events_codec TO SCHEMA outbound_event
-        WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
+        WITH JAQ TRANSFORMATIONS ON INGESTION '.[]' ON EMITTING '.';
       CREATE RELAY outgoing SCHEMA outbound_event UNPARAMETRIZED;
       CREATE VHOST edge http-emitter-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT outgoing_ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR outgoing_ingestor
         FROM outgoing_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING outbound_events_codec
-        TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT api CONFIG {
         'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 5000
       };
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         TO api
           METHOD 'POST'
-          PATH concat('/events/', input.event_id)
+          PATH '/events'
           MODE ACK RETRY POLICY BACKOFF 250ms MAX 1s
-          WITHOUT BODY
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+          ENCODE USING outbound_events_codec
+        INHERIT ALL
+        FLUSH IMMEDIATE;
       START;
       """
     And http payload is posted to host "http-emitter-{{test_id}}.example.com" path "/events"
@@ -316,11 +327,15 @@ Feature: HTTP REQUEST emitter response classification
     Then HTTP receiver "api" eventually receives at least 2 requests
     And HTTP receiver "api" request 1 is
       """
-      POST /events/1
+      POST /events
+
+      {"event_id": "1"}
       """
     And HTTP receiver "api" request 2 is
       """
-      POST /events/2
+      POST /events
+
+      {"event_id": "2"}
       """
     And HTTP receiver "api" eventually sees the client abandon at least 1 unfinished response
     And HTTP receiver "api" has captured exactly 2 requests
@@ -351,24 +366,25 @@ Feature: HTTP REQUEST emitter response classification
       """
       CREATE SCHEMA outbound_event (event_id STRING);
       CREATE JAQ JSON CODEC outbound_events_codec TO SCHEMA outbound_event
-        WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
+        WITH JAQ TRANSFORMATIONS ON INGESTION '.[]' ON EMITTING '.';
       CREATE RELAY outgoing SCHEMA outbound_event UNPARAMETRIZED;
       CREATE VHOST edge http-emitter-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT outgoing_ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR outgoing_ingestor
         FROM outgoing_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING outbound_events_codec
-        TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT api CONFIG {
         'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 60000
       };
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         TO api
           METHOD 'POST'
-          PATH concat('/events/', input.event_id)
+          PATH '/events'
           MODE ACK RETRY POLICY BACKOFF 250ms MAX 1s
-          WITHOUT BODY
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+          ENCODE USING outbound_events_codec
+        INHERIT ALL
+        FLUSH IMMEDIATE;
       START;
       """
     And http payload is posted to host "http-emitter-{{test_id}}.example.com" path "/events"
@@ -385,12 +401,16 @@ Feature: HTTP REQUEST emitter response classification
     Then HTTP receiver "api" eventually receives at least 3 requests
     And HTTP receiver "api" request 1 is
       """
-      POST /events/1
+      POST /events
+
+      {"event_id": "1"}
       """
     And HTTP receiver "api" request 2 repeats request 1
     And HTTP receiver "api" request 3 is
       """
-      POST /events/2
+      POST /events
+
+      {"event_id": "2"}
       """
     And HTTP receiver "api" has captured exactly 3 requests
 

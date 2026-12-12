@@ -26,7 +26,7 @@ Feature: Window processor runtime behavior
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING window_codec
         TO window_inputs INHERIT ALL PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE WINDOW PROCESSOR moving_window FROM window_inputs
         WIDTH 3 MESSAGES STEP 3 MESSAGES PARAMETRIZED BY by_tenant
         TO window_outputs
@@ -102,7 +102,7 @@ Feature: Window processor runtime behavior
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING window_codec
         TO window_inputs INHERIT ALL PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE WINDOW PROCESSOR moving_window FROM window_inputs
         WIDTH 3 MESSAGES STEP 3 MESSAGES PARAMETRIZED BY by_tenant
         TO window_outputs
@@ -179,7 +179,7 @@ Feature: Window processor runtime behavior
         FROM WIRE SCHEMA metric_wire
         TO SCHEMA metric;
         CREATE IF NOT EXISTS SCHEMA tenant_branch ( tenant STRING );
-        CREATE IF NOT EXISTS PARAMETRIZER by_metric_ingestor SCHEMA tenant_branch TTL 5m;
+        CREATE IF NOT EXISTS PARAMETRIZER by_metric_ingestor SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
         CREATE RELAY metrics SCHEMA metric PARAMETRIZED BY by_metric_ingestor;
         CREATE RELAY metric_summaries SCHEMA metric_summary PARAMETRIZED BY by_metric_ingestor;
         CREATE RELAY metric_summaries_copy SCHEMA metric_summary PARAMETRIZED BY by_metric_ingestor;
@@ -192,8 +192,7 @@ Feature: Window processor runtime behavior
         INHERIT ALL
         PARAMETRIZED BY by_metric_ingestor
         SET tenant = message.tenant
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE WINDOW PROCESSOR tumbling_latency FROM metrics
         WIDTH 2 MESSAGES
         STEP 2 MESSAGES
@@ -283,7 +282,7 @@ Feature: Window processor runtime behavior
         FROM WIRE SCHEMA metric_wire
         TO SCHEMA metric;
         CREATE IF NOT EXISTS SCHEMA tenant_branch ( tenant STRING );
-        CREATE IF NOT EXISTS PARAMETRIZER by_metric_ingestor SCHEMA tenant_branch TTL 5m;
+        CREATE IF NOT EXISTS PARAMETRIZER by_metric_ingestor SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
         CREATE RELAY metrics SCHEMA metric PARAMETRIZED BY by_metric_ingestor;
         CREATE RELAY metric_summaries SCHEMA metric_summary PARAMETRIZED BY by_metric_ingestor;
         CREATE VHOST edge http-{{test_id}}.example.com;
@@ -295,8 +294,7 @@ Feature: Window processor runtime behavior
         INHERIT ALL
         PARAMETRIZED BY by_metric_ingestor
         SET tenant = message.tenant
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE WINDOW PROCESSOR sliding_latency FROM metrics
         WIDTH 3 MESSAGES
         STEP 1 MESSAGES
@@ -383,7 +381,7 @@ Feature: Window processor runtime behavior
         FROM WIRE SCHEMA metric_wire
         TO SCHEMA metric;
         CREATE IF NOT EXISTS SCHEMA tenant_branch ( tenant STRING );
-        CREATE IF NOT EXISTS PARAMETRIZER by_metric_ingestor SCHEMA tenant_branch TTL 5m;
+        CREATE IF NOT EXISTS PARAMETRIZER by_metric_ingestor SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
         CREATE RELAY metrics SCHEMA metric PARAMETRIZED BY by_metric_ingestor;
         CREATE RELAY metric_summaries SCHEMA metric_summary PARAMETRIZED BY by_metric_ingestor;
         CREATE VHOST edge http-{{test_id}}.example.com;
@@ -395,8 +393,7 @@ Feature: Window processor runtime behavior
         INHERIT ALL
         PARAMETRIZED BY by_metric_ingestor
         SET tenant = message.tenant
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE WINDOW PROCESSOR restart_latency FROM metrics
         WIDTH 3 MESSAGES
         STEP 3 MESSAGES
@@ -475,7 +472,7 @@ Feature: Window processor runtime behavior
         FROM WIRE SCHEMA metric_wire
         TO SCHEMA metric;
         CREATE IF NOT EXISTS SCHEMA tenant_branch ( tenant STRING );
-        CREATE IF NOT EXISTS PARAMETRIZER by_metric_ingestor SCHEMA tenant_branch TTL 5m;
+        CREATE IF NOT EXISTS PARAMETRIZER by_metric_ingestor SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
         CREATE RELAY metrics SCHEMA metric PARAMETRIZED BY by_metric_ingestor;
         CREATE RELAY metric_summaries SCHEMA metric_summary PARAMETRIZED BY by_metric_ingestor;
         CREATE VHOST edge http-{{test_id}}.example.com;
@@ -487,8 +484,7 @@ Feature: Window processor runtime behavior
         INHERIT ALL
         PARAMETRIZED BY by_metric_ingestor
         SET tenant = message.tenant
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE WINDOW PROCESSOR histogram_latency FROM metrics
         WIDTH 3 MESSAGES
         STEP 3 MESSAGES
@@ -546,7 +542,7 @@ Feature: Window processor runtime behavior
       );
         CREATE IF NOT EXISTS SCHEMA tenant_branch ( tenant STRING );
         CREATE IF NOT EXISTS PARAMETRIZER by_invalid_histogram_latency
-        SCHEMA tenant_branch TTL 5m;
+        SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
         CREATE RELAY metrics SCHEMA metric PARAMETRIZED BY by_invalid_histogram_latency;
         CREATE RELAY metric_summaries SCHEMA metric_summary PARAMETRIZED BY by_invalid_histogram_latency;
       """
@@ -606,7 +602,7 @@ Feature: Window processor runtime behavior
         FROM WIRE SCHEMA metric_wire
         TO SCHEMA metric;
         CREATE IF NOT EXISTS SCHEMA tenant_branch ( tenant STRING );
-        CREATE IF NOT EXISTS PARAMETRIZER by_metric_ingestor SCHEMA tenant_branch TTL 5m;
+        CREATE IF NOT EXISTS PARAMETRIZER by_metric_ingestor SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
         CREATE RELAY metrics SCHEMA metric PARAMETRIZED BY by_metric_ingestor;
         CREATE RELAY metric_summaries SCHEMA metric_summary PARAMETRIZED BY by_metric_ingestor;
         CREATE VHOST edge http-{{test_id}}.example.com;
@@ -618,8 +614,7 @@ Feature: Window processor runtime behavior
         INHERIT ALL
         PARAMETRIZED BY by_metric_ingestor
         SET tenant = message.tenant
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE WINDOW PROCESSOR described_latency FROM metrics
         WIDTH 3 MESSAGES
         STEP 3 MESSAGES
@@ -717,7 +712,7 @@ Feature: Window processor runtime behavior
         FROM WIRE SCHEMA metric_wire
         TO SCHEMA metric;
         CREATE IF NOT EXISTS SCHEMA tenant_branch ( tenant STRING );
-        CREATE IF NOT EXISTS PARAMETRIZER by_metric_ingestor SCHEMA tenant_branch TTL 5m;
+        CREATE IF NOT EXISTS PARAMETRIZER by_metric_ingestor SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
         CREATE RELAY metrics SCHEMA metric PARAMETRIZED BY by_metric_ingestor;
         CREATE RELAY metric_summaries SCHEMA metric_summary PARAMETRIZED BY by_metric_ingestor;
         CREATE VHOST edge http-{{test_id}}.example.com;
@@ -729,8 +724,7 @@ Feature: Window processor runtime behavior
         INHERIT ALL
         PARAMETRIZED BY by_metric_ingestor
         SET tenant = message.tenant
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE WINDOW PROCESSOR delayed_histogram_latency FROM metrics
         WIDTH 2 MESSAGES
         STEP 1 MESSAGES
@@ -792,7 +786,7 @@ Feature: Window processor runtime behavior
         FROM WIRE SCHEMA metric_wire
         TO SCHEMA metric;
         CREATE IF NOT EXISTS SCHEMA tenant_branch ( tenant STRING );
-        CREATE IF NOT EXISTS PARAMETRIZER by_metric_ingestor SCHEMA tenant_branch TTL 5m;
+        CREATE IF NOT EXISTS PARAMETRIZER by_metric_ingestor SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
         CREATE RELAY metrics SCHEMA metric PARAMETRIZED BY by_metric_ingestor;
         CREATE RELAY metric_summaries SCHEMA metric_summary PARAMETRIZED BY by_metric_ingestor;
         CREATE VHOST edge http-{{test_id}}.example.com;
@@ -804,8 +798,7 @@ Feature: Window processor runtime behavior
         INHERIT ALL
         PARAMETRIZED BY by_metric_ingestor
         SET tenant = message.tenant
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE WINDOW PROCESSOR delayed_histogram_timeout FROM metrics
         WIDTH 2 MESSAGES 5s DURATION
         STEP 1 MESSAGES
@@ -867,7 +860,7 @@ Feature: Window processor runtime behavior
         FROM WIRE SCHEMA metric_wire
         TO SCHEMA metric;
         CREATE IF NOT EXISTS SCHEMA tenant_branch ( tenant STRING );
-        CREATE IF NOT EXISTS PARAMETRIZER by_metric_ingestor SCHEMA tenant_branch TTL 5m;
+        CREATE IF NOT EXISTS PARAMETRIZER by_metric_ingestor SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
         CREATE RELAY metrics SCHEMA metric PARAMETRIZED BY by_metric_ingestor;
         CREATE RELAY metric_summaries SCHEMA metric_summary PARAMETRIZED BY by_metric_ingestor;
         CREATE VHOST edge http-{{test_id}}.example.com;
@@ -879,8 +872,7 @@ Feature: Window processor runtime behavior
         INHERIT ALL
         PARAMETRIZED BY by_metric_ingestor
         SET tenant = message.tenant
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE WINDOW PROCESSOR duration_latency FROM metrics
         WIDTH 2s DURATION
         STEP 2s DURATION
@@ -933,7 +925,7 @@ Feature: Window processor runtime behavior
         TO SCHEMA metric
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
         CREATE IF NOT EXISTS SCHEMA tenant_branch ( tenant STRING );
-        CREATE IF NOT EXISTS PARAMETRIZER by_metric_ingestor SCHEMA tenant_branch TTL 5m;
+        CREATE IF NOT EXISTS PARAMETRIZER by_metric_ingestor SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
         CREATE RELAY metrics SCHEMA metric PARAMETRIZED BY by_metric_ingestor;
         CREATE RELAY metric_summaries SCHEMA metric_summary PARAMETRIZED BY by_metric_ingestor;
         CREATE VHOST edge http-{{test_id}}.example.com;
@@ -945,8 +937,7 @@ Feature: Window processor runtime behavior
         INHERIT ALL
         PARAMETRIZED BY by_metric_ingestor
         SET tenant = message.tenant
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE WINDOW PROCESSOR combined_latency FROM metrics
         WIDTH 3 MESSAGES 3s DURATION
         STEP 3 MESSAGES 3s DURATION
@@ -1019,7 +1010,7 @@ Feature: Window processor runtime behavior
         FROM WIRE SCHEMA metric_wire
         TO SCHEMA metric;
         CREATE IF NOT EXISTS SCHEMA tenant_branch ( tenant STRING );
-        CREATE IF NOT EXISTS PARAMETRIZER by_metric_ingestor SCHEMA tenant_branch TTL 5m;
+        CREATE IF NOT EXISTS PARAMETRIZER by_metric_ingestor SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
         CREATE RELAY metrics SCHEMA metric PARAMETRIZED BY by_metric_ingestor;
         CREATE RELAY metric_summaries SCHEMA metric_summary PARAMETRIZED BY by_metric_ingestor;
         CREATE RELAY high_summaries SCHEMA metric_summary PARAMETRIZED BY by_metric_ingestor;
@@ -1034,8 +1025,7 @@ Feature: Window processor runtime behavior
         INHERIT ALL
         PARAMETRIZED BY by_metric_ingestor
         SET tenant = message.tenant
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE WINDOW PROCESSOR first_window FROM metrics
         WIDTH 2 MESSAGES
         STEP 2 MESSAGES
@@ -1125,7 +1115,7 @@ Feature: Window processor runtime behavior
         FROM WIRE SCHEMA metric_wire
         TO SCHEMA metric;
         CREATE IF NOT EXISTS SCHEMA tenant_branch ( tenant STRING );
-        CREATE IF NOT EXISTS PARAMETRIZER by_metric_ingestor SCHEMA tenant_branch TTL 5m;
+        CREATE IF NOT EXISTS PARAMETRIZER by_metric_ingestor SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
         CREATE RELAY metrics SCHEMA metric PARAMETRIZED BY by_metric_ingestor;
         CREATE RELAY metric_totals SCHEMA metric_total PARAMETRIZED BY by_metric_ingestor;
         CREATE RELAY metric_extremes SCHEMA metric_extreme PARAMETRIZED BY by_metric_ingestor;
@@ -1138,8 +1128,7 @@ Feature: Window processor runtime behavior
         INHERIT ALL
         PARAMETRIZED BY by_metric_ingestor
         SET tenant = message.tenant
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE WINDOW PROCESSOR route_scoped_latency FROM metrics
         WIDTH 3 MESSAGES
         STEP 3 MESSAGES
@@ -1242,8 +1231,11 @@ Feature: Window processor runtime behavior
       | 3            | 0             |
       | 3            | 1             |
 
+  # An attached window confirms each row once it accepts it, and its results start fresh: a result
+  # that fails downstream carries no share of the rows it was computed from, so their source sends
+  # nothing again.
   @slots_3
-  Scenario Outline: Kafka ACK PARALLEL replays when an attached window branch output fails
+  Scenario Outline: Kafka ACK PARALLEL does not replay when an attached window branch output fails
     Given Kafka is running
     Given runtime replication is configured with replica count <replica_count> and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
@@ -1278,7 +1270,7 @@ Feature: Window processor runtime behavior
         FROM WIRE SCHEMA metric_summary_wire
         TO SCHEMA metric_summary;
         CREATE IF NOT EXISTS SCHEMA tenant_branch ( tenant STRING );
-        CREATE IF NOT EXISTS PARAMETRIZER by_kafka_metrics SCHEMA tenant_branch TTL 5m;
+        CREATE IF NOT EXISTS PARAMETRIZER by_kafka_metrics SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
         CREATE RELAY metrics SCHEMA metric PARAMETRIZED BY by_kafka_metrics;
         CREATE RELAY metric_summaries SCHEMA metric_summary PARAMETRIZED BY by_kafka_metrics;
         CREATE KAFKA CLIENT kafka_main CONFIG {
@@ -1291,8 +1283,7 @@ Feature: Window processor runtime behavior
         INHERIT ALL
         PARAMETRIZED BY by_kafka_metrics
         SET tenant = message.tenant
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE WINDOW PROCESSOR attached_window FROM metrics
         WIDTH 2 MESSAGES
         STEP 2 MESSAGES
@@ -1301,8 +1292,7 @@ Feature: Window processor runtime behavior
         SET tenant = FIRST(input.tenant), sample_count = COUNT(input.latency);
         CREATE KAFKA TOPIC EMITTER kafka_forward FROM metric_summaries TO kafka_main TOPIC 'metric_summaries_out_{{test_id}}' MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING metric_summary_codec
         INHERIT ALL
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE SUBSCRIPTION metrics_subscription TO metrics;
         START;
       """
@@ -1315,15 +1305,20 @@ Feature: Window processor runtime behavior
     And these Kafka messages are rapidly published to topic "metrics_{{test_id}}"
       """
       {"tenant":"acme","latency":10}
+      {"tenant":"globex","latency":100}
       {"tenant":"acme","latency":20}
+      {"tenant":"globex","latency":200}
       """
-    Then within "8s" the relay subscription receives payloads
+    Then within "8s" the relay subscription receives exactly one payload for each fragment set
       """
-      "latency":10
-      "latency":20
-      "latency":10
-      "latency":20
+      key={"tenant":"acme"} | "latency":10
+      key={"tenant":"globex"} | "latency":100
+      key={"tenant":"acme"} | "latency":20
+      key={"tenant":"globex"} | "latency":200
       """
+    # Each window's result fails at the emitter. A window that passed its rows' shares on to the
+    # result would have them refused, and the source would read the four messages again.
+    And the relay subscription does not receive a payload within "8s"
 
     Examples:
       | cluster_size | replica_count |
@@ -1367,7 +1362,7 @@ Feature: Window processor runtime behavior
         FROM WIRE SCHEMA metric_summary_wire
         TO SCHEMA metric_summary;
         CREATE IF NOT EXISTS SCHEMA tenant_branch ( tenant STRING );
-        CREATE IF NOT EXISTS PARAMETRIZER by_kafka_metrics SCHEMA tenant_branch TTL 5m;
+        CREATE IF NOT EXISTS PARAMETRIZER by_kafka_metrics SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
         CREATE RELAY metrics SCHEMA metric PARAMETRIZED BY by_kafka_metrics;
         CREATE RELAY metric_summaries SCHEMA metric_summary PARAMETRIZED BY by_kafka_metrics;
         CREATE KAFKA CLIENT kafka_main CONFIG {
@@ -1380,8 +1375,7 @@ Feature: Window processor runtime behavior
         INHERIT ALL
         PARAMETRIZED BY by_kafka_metrics
         SET tenant = message.tenant
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE WINDOW PROCESSOR detached_window FROM metrics
         DETACHED
         WIDTH 2 MESSAGES
@@ -1391,8 +1385,7 @@ Feature: Window processor runtime behavior
         SET tenant = FIRST(input.tenant), sample_count = COUNT(input.latency);
         CREATE KAFKA TOPIC EMITTER kafka_forward FROM metric_summaries TO kafka_main TOPIC 'metric_summaries_out_{{test_id}}' MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING metric_summary_codec
         INHERIT ALL
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE SUBSCRIPTION metrics_subscription TO metrics;
         START;
       """
@@ -1422,3 +1415,333 @@ Feature: Window processor runtime behavior
       | 1            | 0             |
       | 3            | 0             |
       | 3            | 1             |
+
+  # A window answers each row's acknowledgement once it accepts the row into its state, so a
+  # source that waits for every message before it reads the next one keeps feeding a window that
+  # needs two rows. Each branch's window counts its two messages once.
+  @slots_3
+  Scenario Outline: A Kafka ACK SEQUENTIAL source keeps feeding a two-row window, each message confirmed once the window accepts it on <cluster_size> nodes
+    Given Kafka is running
+    And runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And Kafka topic "sequential_{{test_id}}" exists with 1 partitions
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    When these Plexus commands are executed
+      """
+      CREATE SCHEMA metric ( tenant STRING, latency I64 );
+      CREATE SCHEMA metric_summary ( tenant STRING, sample_count I64, total I64 );
+      CREATE WIRE JSON SCHEMA metric_wire MODE STRICT ( tenant string, latency integer );
+      CREATE WIRE JSON CODEC metric_codec FROM WIRE SCHEMA metric_wire TO SCHEMA metric;
+      CREATE SCHEMA tenant_branch ( tenant STRING );
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
+      CREATE RELAY metrics SCHEMA metric PARAMETRIZED BY by_tenant;
+      CREATE RELAY metric_summaries SCHEMA metric_summary PARAMETRIZED BY by_tenant;
+      CREATE KAFKA CLIENT kafka_main CONFIG { 'bootstrap.servers' = '{{kafka_addr}}' };
+      CREATE KAFKA TOPIC INGESTOR sequential_metrics
+        FROM kafka_main TOPIC 'sequential_{{test_id}}'
+        OFFSET BY CONSUMER GROUP 'sequential_{{test_id}}' START AT EARLIEST
+        MODE ACK SEQUENTIAL ACK TIMEOUT 1h RETRY POLICY BACKOFF 100ms MAX 1s
+        ON QUIESCE SUSPEND DECODE USING metric_codec
+        TO metrics INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE;
+      CREATE WINDOW PROCESSOR pairing FROM metrics
+        WIDTH 2 MESSAGES STEP 2 MESSAGES PARAMETRIZED BY by_tenant
+        TO metric_summaries
+        SET tenant = FIRST(input.tenant), sample_count = COUNT(input.latency),
+          total = SUM(input.latency);
+      CREATE SUBSCRIPTION summaries_subscription TO metric_summaries;
+      START;
+      """
+    Then Kafka consumer group "sequential_{{test_id}}" eventually has 1 consumers
+    And within "10s" DESCRIBE INGESTOR "sequential_metrics" on the leader node contains
+      """
+      ready: true
+      """
+    When these Kafka messages are rapidly published to topic "sequential_{{test_id}}"
+      """
+      {"tenant":"acme","latency":10}
+      {"tenant":"globex","latency":100}
+      {"tenant":"acme","latency":20}
+      {"tenant":"globex","latency":200}
+      """
+    # Each message waits for the one before it to be confirmed. A window that confirmed a row only
+    # when it stepped past it would hold the first message of each branch until the hour-long
+    # ACK TIMEOUT, so no result would arrive.
+    Then within "30s" the relay subscription receives exactly one payload for each fragment set
+      """
+      key={"tenant":"acme"} | "sample_count":2 | "total":30
+      key={"tenant":"globex"} | "sample_count":2 | "total":300
+      """
+    And within "30s" Kafka consumer group "sequential_{{test_id}}" next offset for topic "sequential_{{test_id}}" partition 0 is "at least 4"
+    When these Plexus commands are executed
+      """
+      DESCRIBE INGESTOR sequential_metrics;
+      """
+    Then the last command output owner is saved as placeholder "ingestor_owner"
+    And node "{{ingestor_owner}}" observability metric "nervix_ingestor_ack_outcomes_total" with labels eventually equals 4
+      """
+      ingestor="sequential_metrics"
+      connector="KAFKA"
+      entity="TOPIC"
+      outcome="acknowledged"
+      """
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
+  # A window's half-filled rows are accepted state: STOP writes them and START continues from them,
+  # and each row was confirmed to its source when the window took it in, so the source sends none
+  # of them again. Each window counts its three rows once.
+  @slots_3
+  Scenario Outline: A Kafka-fed window counts every row once through STOP and START on <cluster_size> nodes
+    Given Kafka is running
+    And runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And Kafka topic "window_stop_{{test_id}}" exists with 1 partitions
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    And the active domain is "{{domain}}"
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE SCHEMA metric ( tenant STRING, latency I64 );
+      CREATE SCHEMA metric_summary ( tenant STRING, sample_count I64, first_latency I64, last_latency I64, total I64 );
+      CREATE WIRE JSON SCHEMA metric_wire MODE STRICT ( tenant string, latency integer );
+      CREATE WIRE JSON CODEC metric_codec FROM WIRE SCHEMA metric_wire TO SCHEMA metric;
+      CREATE SCHEMA tenant_branch ( tenant STRING );
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 1h MAX BRANCHES 1024 EVICT LRU;
+      CREATE RELAY metrics SCHEMA metric PARAMETRIZED BY by_tenant;
+      CREATE RELAY metric_summaries SCHEMA metric_summary PARAMETRIZED BY by_tenant;
+      CREATE KAFKA CLIENT kafka_main CONFIG { 'bootstrap.servers' = '{{kafka_addr}}' };
+      CREATE KAFKA TOPIC INGESTOR kafka_metrics
+        FROM kafka_main TOPIC 'window_stop_{{test_id}}'
+        OFFSET BY CONSUMER GROUP 'window_stop_{{test_id}}' START AT EARLIEST
+        MODE ACK PARALLEL MAX 4 BATCH TIMEOUT 100ms ACK TIMEOUT 1h RETRY POLICY BACKOFF 100ms MAX 1s
+        ON QUIESCE SUSPEND DECODE USING metric_codec
+        TO metrics INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE;
+      CREATE WINDOW PROCESSOR collecting FROM metrics
+        WIDTH 3 MESSAGES STEP 3 MESSAGES PARAMETRIZED BY by_tenant
+        TO metric_summaries
+        SET tenant = FIRST(input.tenant), sample_count = COUNT(input.latency),
+          first_latency = FIRST(input.latency), last_latency = LAST(input.latency),
+          total = SUM(input.latency);
+      CREATE SUBSCRIPTION input_subscription TO metrics;
+      START;
+      """
+    Then Kafka consumer group "window_stop_{{test_id}}" eventually has 1 consumers
+    When these Kafka messages are rapidly published to topic "window_stop_{{test_id}}"
+      """
+      {"tenant":"acme","latency":10}
+      {"tenant":"globex","latency":100}
+      {"tenant":"acme","latency":20}
+      {"tenant":"globex","latency":200}
+      """
+    Then within "30s" the relay subscription receives exactly one payload for each fragment set
+      """
+      key={"tenant":"acme"} | "latency":10
+      key={"tenant":"globex"} | "latency":100
+      key={"tenant":"acme"} | "latency":20
+      key={"tenant":"globex"} | "latency":200
+      """
+    # The windows hold two of their three rows, and each row was confirmed as the window took it in.
+    And within "30s" Kafka consumer group "window_stop_{{test_id}}" next offset for topic "window_stop_{{test_id}}" partition 0 is "at least 4"
+    When these Plexus commands are executed on the leader node
+      """
+      STOP;
+      """
+    Then the last command output contains
+      """
+      stopped domain '{{domain}}': every message in motion finished
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      START;
+      """
+    And these Plexus commands are executed on the leader node
+      """
+      DELETE SUBSCRIPTION input_subscription;
+      CREATE SUBSCRIPTION summaries_subscription TO metric_summaries;
+      """
+    Then Kafka consumer group "window_stop_{{test_id}}" eventually has 1 consumers
+    When these Kafka messages are rapidly published to topic "window_stop_{{test_id}}"
+      """
+      {"tenant":"acme","latency":30}
+      {"tenant":"globex","latency":300}
+      """
+    # A row sent again after START would fill its window early and appear in it twice.
+    Then within "60s" the relay subscription receives exactly one payload for each fragment set
+      """
+      key={"tenant":"acme"} | "sample_count":3 | "first_latency":10 | "last_latency":30 | "total":60
+      key={"tenant":"globex"} | "sample_count":3 | "first_latency":100 | "last_latency":300 | "total":600
+      """
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
+  # A planned move carries the window's accepted rows to the new owner, and each row was confirmed
+  # to its source when the window took it in, so the source sends none of them again.
+  @slots_3
+  Scenario: A Kafka-fed window counts every row once when RELOCATE moves its owner
+    Given Kafka is running
+    And runtime replication is configured with replica count 1 and snapshot interval "100ms"
+    And the production sticky scheduler is configured
+    And a 3 node nervix cluster is started
+    And Kafka topic "window_move_{{test_id}}" exists with 1 partitions
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE SCHEMA metric ( tenant STRING, latency I64 );
+      CREATE SCHEMA metric_summary ( tenant STRING, sample_count I64, first_latency I64, last_latency I64, total I64 );
+      CREATE WIRE JSON SCHEMA metric_wire MODE STRICT ( tenant string, latency integer );
+      CREATE WIRE JSON CODEC metric_codec FROM WIRE SCHEMA metric_wire TO SCHEMA metric;
+      CREATE SCHEMA tenant_branch ( tenant STRING );
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 1h MAX BRANCHES 1024 EVICT LRU;
+      CREATE RELAY metrics SCHEMA metric PARAMETRIZED BY by_tenant;
+      CREATE RELAY metric_summaries SCHEMA metric_summary PARAMETRIZED BY by_tenant;
+      CREATE KAFKA CLIENT kafka_main CONFIG { 'bootstrap.servers' = '{{kafka_addr}}' };
+      CREATE KAFKA TOPIC INGESTOR kafka_metrics
+        FROM kafka_main TOPIC 'window_move_{{test_id}}'
+        OFFSET BY CONSUMER GROUP 'window_move_{{test_id}}' START AT EARLIEST
+        MODE ACK PARALLEL MAX 4 BATCH TIMEOUT 100ms ACK TIMEOUT 1h RETRY POLICY BACKOFF 100ms MAX 1s
+        ON QUIESCE SUSPEND DECODE USING metric_codec
+        TO metrics INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE;
+      CREATE WINDOW PROCESSOR moving_window FROM metrics
+        WIDTH 3 MESSAGES STEP 3 MESSAGES PARAMETRIZED BY by_tenant
+        TO metric_summaries
+        SET tenant = FIRST(input.tenant), sample_count = COUNT(input.latency),
+          first_latency = FIRST(input.latency), last_latency = LAST(input.latency),
+          total = SUM(input.latency);
+      CREATE SUBSCRIPTION input_subscription TO metrics;
+      START;
+      SHOW CLUSTER STATUS;
+      """
+    Then the last cluster status owner for scheduled "window_processor" "moving_window" is saved as placeholder "window_owner"
+    And the first replica for scheduled "window_processor" "moving_window" in the last cluster status is saved as placeholder "window_destination"
+    And Kafka consumer group "window_move_{{test_id}}" eventually has 1 consumers
+    When these Kafka messages are rapidly published to topic "window_move_{{test_id}}"
+      """
+      {"tenant":"acme","latency":10}
+      {"tenant":"globex","latency":100}
+      {"tenant":"acme","latency":20}
+      {"tenant":"globex","latency":200}
+      """
+    Then within "30s" the relay subscription receives exactly one payload for each fragment set
+      """
+      key={"tenant":"acme"} | "latency":10
+      key={"tenant":"globex"} | "latency":100
+      key={"tenant":"acme"} | "latency":20
+      key={"tenant":"globex"} | "latency":200
+      """
+    # The windows hold two of their three rows, and each row was confirmed as the window took it in.
+    And within "30s" Kafka consumer group "window_move_{{test_id}}" next offset for topic "window_move_{{test_id}}" partition 0 is "at least 4"
+    When these Plexus commands are executed on the leader node
+      """
+      DELETE SUBSCRIPTION input_subscription;
+      CREATE SUBSCRIPTION summaries_subscription TO metric_summaries;
+      RELOCATE WINDOW PROCESSOR moving_window ONTO NODE {{window_destination}} IGNORE PREFERENCES;
+      """
+    Then within "60s" node "{{window_destination}}" eventually reports scheduled "window_processor" "moving_window" owner equals placeholder "window_destination"
+    When these Kafka messages are rapidly published to topic "window_move_{{test_id}}"
+      """
+      {"tenant":"acme","latency":30}
+      {"tenant":"globex","latency":300}
+      """
+    # A row sent again after the move would fill its window early and appear in it twice.
+    Then within "60s" the relay subscription receives exactly one payload for each fragment set
+      """
+      key={"tenant":"acme"} | "sample_count":3 | "first_latency":10 | "last_latency":30 | "total":60
+      key={"tenant":"globex"} | "sample_count":3 | "first_latency":100 | "last_latency":300 | "total":600
+      """
+
+  # A quiesced backup cuts the domain once its work rests, so the window it archives holds every row
+  # the window confirmed, and the archived source positions follow those rows.
+  Scenario Outline: A Kafka-fed window counts every row once through a quiesced backup and restore on <cluster_size> nodes
+    Given Kafka is running
+    And a <cluster_size> node nervix cluster is started
+    And the active domain is "{{domain}}"
+    And Kafka topic "window_backup_{{test_id}}" exists with 1 partitions
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA metric ( tenant STRING, latency I64 );
+      CREATE SCHEMA metric_summary ( tenant STRING, sample_count I64, first_latency I64, last_latency I64, total I64 );
+      CREATE WIRE JSON SCHEMA metric_wire MODE STRICT ( tenant string, latency integer );
+      CREATE WIRE JSON CODEC metric_codec FROM WIRE SCHEMA metric_wire TO SCHEMA metric;
+      CREATE SCHEMA tenant_branch ( tenant STRING );
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 1h MAX BRANCHES 1024 EVICT LRU;
+      CREATE RELAY metrics SCHEMA metric PARAMETRIZED BY by_tenant;
+      CREATE RELAY metric_summaries SCHEMA metric_summary PARAMETRIZED BY by_tenant;
+      CREATE KAFKA CLIENT kafka_main CONFIG { 'bootstrap.servers' = '{{kafka_addr}}' };
+      CREATE KAFKA TOPIC INGESTOR kafka_metrics
+        FROM kafka_main TOPIC 'window_backup_{{test_id}}'
+        OFFSET BY DOMAIN
+        MODE ACK PARALLEL MAX 4 BATCH TIMEOUT 100ms ACK TIMEOUT 1h RETRY POLICY BACKOFF 100ms MAX 1s
+        ON QUIESCE SUSPEND DECODE USING metric_codec
+        TO metrics INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE;
+      CREATE WINDOW PROCESSOR archived_window FROM metrics
+        WIDTH 3 MESSAGES STEP 3 MESSAGES PARAMETRIZED BY by_tenant
+        TO metric_summaries
+        SET tenant = FIRST(input.tenant), sample_count = COUNT(input.latency),
+          first_latency = FIRST(input.latency), last_latency = LAST(input.latency),
+          total = SUM(input.latency);
+      CREATE SUBSCRIPTION input_subscription TO metrics;
+      START;
+      """
+    When these Kafka messages are rapidly published to topic "window_backup_{{test_id}}"
+      """
+      {"tenant":"acme","latency":10}
+      {"tenant":"globex","latency":100}
+      {"tenant":"acme","latency":20}
+      {"tenant":"globex","latency":200}
+      """
+    Then within "30s" the relay subscription receives exactly one payload for each fragment set
+      """
+      key={"tenant":"acme"} | "latency":10
+      key={"tenant":"globex"} | "latency":100
+      key={"tenant":"acme"} | "latency":20
+      key={"tenant":"globex"} | "latency":200
+      """
+    And the current leader node is saved as placeholder "leader"
+    When the CLI backs up "domain {{domain}} --timeout 30s" from node "{{leader}}" into "window.nvxb" reporting JSON
+    Then the CLI backup succeeded with a JSON report naming domain "{{domain}}"
+    Given the cluster is replaced by a fresh <cluster_size> node cluster whose nodes are named "restored-"
+    Then the current leader node is saved as placeholder "leader"
+    When the CLI restores "domain {{domain}} --as {{domain}}_copy" from "window.nvxb" on node "{{leader}}" reporting JSON
+    Then the CLI restore succeeded, restoring domain "{{domain}}_copy" with 0 resource versions and 11 models
+    Given the active domain is "{{domain}}_copy"
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE SUBSCRIPTION summaries_subscription TO metric_summaries;
+      START;
+      """
+    And these Kafka messages are rapidly published to topic "window_backup_{{test_id}}"
+      """
+      {"tenant":"acme","latency":30}
+      {"tenant":"globex","latency":300}
+      """
+    # A row the source sent again after the restore would fill its window early and appear in it
+    # twice.
+    Then within "60s" the relay subscription receives exactly one payload for each fragment set
+      """
+      key={"tenant":"acme"} | "sample_count":3 | "first_latency":10 | "last_latency":30 | "total":60
+      key={"tenant":"globex"} | "sample_count":3 | "first_latency":100 | "last_latency":300 | "total":600
+      """
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |

@@ -552,11 +552,11 @@ async function main(): Promise<void> {
     report(fieldLine('FIELD', field));
   }
   const keyFields: Field[] = [];
-  const branch = schema.branch();
-  if (branch !== null) {
-    report(`PARAMETRIZER ${member(branch.parametrizer())}`);
-    for (let index = 0; index < branch.fieldsLength(); index += 1) {
-      const field = readField(member(branch.fields(index)));
+  const parametrization = schema.parametrization();
+  if (parametrization !== null) {
+    report(`PARAMETRIZER ${member(parametrization.parametrizer())}`);
+    for (let index = 0; index < parametrization.fieldsLength(); index += 1) {
+      const field = readField(member(parametrization.fields(index)));
       keyFields.push(field);
       report(fieldLine('KEY', field));
     }
@@ -770,11 +770,11 @@ function rowSchema(schema: wire.RowSchema): RowSchemaLines {
     fields.push(field);
     lines.push(fieldLine('FIELD', field));
   }
-  const branch = schema.branch();
-  if (branch !== null) {
-    lines.push(`PARAMETRIZER ${member(branch.parametrizer())}`);
-    for (let index = 0; index < branch.fieldsLength(); index += 1) {
-      const field = readField(member(branch.fields(index)));
+  const parametrization = schema.parametrization();
+  if (parametrization !== null) {
+    lines.push(`PARAMETRIZER ${member(parametrization.parametrizer())}`);
+    for (let index = 0; index < parametrization.fieldsLength(); index += 1) {
+      const field = readField(member(parametrization.fields(index)));
       keys.push(field);
       lines.push(fieldLine('KEY', field));
     }
@@ -1953,6 +1953,19 @@ function nodeInspectionLines(value: wire.NodeInspection): string[] {
     const lost = row.lost();
     if (lost !== null) {
       lines.push(`NODE_LOSS incarnation=${member(lost.incarnation())} since=${member(lost.since())} term=${member(lost.term())}`);
+    }
+    if (row.heldMemoryType() === wire.NodeHeldMemory.NodeHeldMemoryReport) {
+      const report = member(row.heldMemory(new wire.NodeHeldMemoryReport()) as wire.NodeHeldMemoryReport | null);
+      lines.push(`NODE_HELD_MEMORY total=${member(report.total())}`);
+      for (let position = 0; position < report.linesLength(); position += 1) {
+        const line = member(report.lines(position));
+        lines.push(`NODE_HELD_LINE holder=${member(line.holder())} bytes=${member(line.bytes())}`);
+      }
+    } else if (row.heldMemoryType() === wire.NodeHeldMemory.NodeHeldMemoryUnavailable) {
+      const unavailable = member(row.heldMemory(new wire.NodeHeldMemoryUnavailable()) as wire.NodeHeldMemoryUnavailable | null);
+      lines.push(`NODE_HELD_MEMORY unavailable=${text(bytesOf((encoding) => unavailable.reason(encoding)))}`);
+    } else if (row.heldMemoryType() !== wire.NodeHeldMemory.NONE) {
+      throw new Error(`undeclared held memory ${row.heldMemoryType()}`);
     }
     const record = row.record();
     if (record === null) {

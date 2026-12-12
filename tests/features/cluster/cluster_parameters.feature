@@ -451,7 +451,6 @@ Feature: Committed cluster parameters
       NODE_UNAVAILABILITY_TIMEOUT
       OWNERSHIP_HANDOFF_POLL_INTERVAL
       PASSWORD_ITERATIONS
-      PAYLOAD_UNFOLD_LIMIT
       REMOTE_ACK_ALIVE_INTERVAL
       REMOTE_ACK_SWEEP_INTERVAL
       REMOTE_RELAY_TOTAL_TIMEOUT
@@ -513,8 +512,7 @@ Feature: Committed cluster parameters
           MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
           ON QUIESCE SUSPEND
         TIMESTAMP NOW
-        TO input_relay INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        TO input_relay INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       START;
       """
     And client "policy" is connected to the leader node
@@ -537,7 +535,7 @@ Feature: Committed cluster parameters
       | 1            |
       | 3            |
 
-  Scenario Outline: A lower HTTP header <parameter> cap refuses known names with dynamic values on a cluster of <cluster_size>
+  Scenario Outline: A lower HTTP request header <parameter> cap protects stored and new emitters on a cluster of <cluster_size>
     Given a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus statements
       """
@@ -548,11 +546,10 @@ Feature: Committed cluster parameters
         'endpoint' = 'http://127.0.0.1:9', 'timeout_ms' = 60000
       };
       CREATE HTTP REQUEST EMITTER two_headers FROM outgoing
-        TO api METHOD 'POST' PATH '/events'
+        TO api METHOD 'POST' PATH '/events' HEADERS { 'x-first' = '1', 'x-second' = '2' }
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
           WITHOUT BODY
-        INVOKE write_header('x-first', input.id), write_header('x-second', input.id)
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       """
     When these Plexus statements fail with "<refusal>"
       """
@@ -563,13 +560,39 @@ Feature: Committed cluster parameters
       two_headers
       """
     And node "node-1" eventually reports status containing "<refusal> committed=<initial>"
+    When these Plexus statements are executed on the leader node
+      """
+      DROP EMITTER two_headers;
+      ALTER CLUSTER SET <parameter> = <limit>;
+      """
+    And these Plexus statements fail with "<refusal>"
+      """
+      CREATE HTTP REQUEST EMITTER two_headers FROM outgoing
+        TO api METHOD 'POST' PATH '/events' HEADERS { 'x-first' = '1', 'x-second' = '2' }
+          MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
+          WITHOUT BODY
+        FLUSH IMMEDIATE;
+      """
+    # An emitter within the lower cap is held to it when ALTER changes its HEADERS.
+    When these Plexus statements are executed on the leader node
+      """
+      CREATE HTTP REQUEST EMITTER one_header FROM outgoing
+        TO api METHOD 'POST' PATH '/events' HEADERS { 'x-first' = '1' }
+          MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
+          WITHOUT BODY
+        FLUSH IMMEDIATE;
+      """
+    And these Plexus statements fail with "<refusal>"
+      """
+      ALTER HTTP REQUEST EMITTER one_header SET HEADERS { 'x-first' = '1', 'x-second' = '2' };
+      """
 
     Examples:
       | cluster_size | parameter          | limit | refusal            | initial |
       | 1            | HTTP_HEADER_FIELDS | 1     | http-header-fields | 128     |
       | 3            | HTTP_HEADER_FIELDS | 1     | http-header-fields | 128     |
-      | 1            | HTTP_HEADER_BYTES  | 10B   | http-header-bytes  | 32768B  |
-      | 3            | HTTP_HEADER_BYTES  | 10B   | http-header-bytes  | 32768B  |
+      | 1            | HTTP_HEADER_BYTES  | 16B   | http-header-bytes  | 32768B  |
+      | 3            | HTTP_HEADER_BYTES  | 16B   | http-header-bytes  | 32768B  |
 
   Scenario Outline: A lower HTTP request header <parameter> cap protects stored and new ingestors on a cluster of <cluster_size>
     Given a <cluster_size> node nervix cluster is started
@@ -587,7 +610,7 @@ Feature: Committed cluster parameters
         METHOD 'GET' HEADERS { 'x-first' = '1', 'x-second' = '2' }
         EVERY 1s MODE NO ACK ON QUIESCE SUSPEND
         DECODE USING event_codec TO incoming INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       """
     When these Plexus statements fail with "<refusal>"
       """
@@ -609,7 +632,7 @@ Feature: Committed cluster parameters
         METHOD 'GET' HEADERS { 'x-first' = '1', 'x-second' = '2' }
         EVERY 1s MODE NO ACK ON QUIESCE SUSPEND
         DECODE USING event_codec TO incoming INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       """
 
     Examples:
@@ -652,7 +675,7 @@ Feature: Committed cluster parameters
         HEADERS { 'x-first' = '1', 'x-second' = '2' }
         MODE NO ACK ON QUIESCE DROP
         DECODE USING event_codec TO incoming INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       """
     When these Plexus statements fail with "<refusal>"
       """
@@ -674,7 +697,7 @@ Feature: Committed cluster parameters
         HEADERS { 'x-first' = '1', 'x-second' = '2' }
         MODE NO ACK ON QUIESCE DROP
         DECODE USING event_codec TO incoming INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       """
 
     Examples:
@@ -702,7 +725,7 @@ Feature: Committed cluster parameters
         METHOD 'GET' HEADERS { 'x-first' = '1', 'x-second' = '2' }
         EVERY 1s MODE NO ACK ON QUIESCE SUSPEND
         DECODE USING event_codec TO incoming INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       """
     Then the current leader node is saved as placeholder "leader"
     When the CLI backs up "domain {{domain}}" from node "{{leader}}" into "parameter-capture.nvxb" reporting JSON

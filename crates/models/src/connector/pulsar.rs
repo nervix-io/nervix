@@ -5,7 +5,7 @@
 //! - **Owns.** The Pulsar client Model, the topic ingestor and emitter Models with their delivery
 //!   modes, the topic and subscription names an ingestor reads with the rules Pulsar holds them to,
 //!   the namespace that qualifies a local topic name, who owns an ingestor's subscription and the
-//!   type it reads as, and what each entity declares.
+//!   type it reads as, and what each entity declares, its broker's answers among them.
 //!   Client declarations also own public configuration keys, types, defaults and confidentiality.
 //! - **Depends on.** The shared ingestor and emitter declarations and the names a body references.
 //! - **Must not know.** The Pulsar driver, or how a topic is consumed or
@@ -21,6 +21,14 @@ use std::num::NonZeroU64;
 use error_stack::Report;
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use serde::{Deserialize, Serialize};
+
+mod outcomes;
+
+pub use outcomes::{
+    PULSAR_AUTHENTICATION_ERROR, PULSAR_AUTHORIZATION_ERROR, PULSAR_DELIVERY_DELAY_REFUSAL,
+    PULSAR_MAX_MESSAGE_SIZE_EXCEEDED, PULSAR_NOT_ALLOWED_ERROR, PULSAR_SUBSCRIPTION_NOT_FOUND,
+    PULSAR_TOPIC_EMITTER_CODES, PULSAR_TOPIC_NOT_FOUND, PULSAR_TOPIC_SIZE_REFUSAL,
+};
 
 use super::{
     bounds::{
@@ -418,13 +426,34 @@ impl PulsarIngestMode {
 
 /// What the connector of a PULSAR TOPIC ingestor holds and how long it waits.
 const PULSAR_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
-    buffers: &[DeclaredBuffer {
-        holds: "messages each partition consumer receives ahead of the host",
-        bound: BufferBound::Bounded {
-            capacity: BufferCapacity::Driver("a receiver queue of 1000 messages"),
-            overflow: BufferOverflow::Backpressure,
+    // The pulsar driver at the pinned revision: its codec holds a frame whole once it read the
+    // frame's length, the flow-permit window (`batch_size`) lets the broker send that many
+    // messages into unbounded channels ahead of the receiver queue, and the receiver queue
+    // (`receiver_queue_size`) holds what the host has not read.
+    buffers: &[
+        DeclaredBuffer {
+            holds: "the frame the broker is sending, held whole once its length is read; only the \
+                    broker's maxMessageSize bounds it",
+            bound: BufferBound::Unbounded,
         },
-    }],
+        DeclaredBuffer {
+            holds: "messages the broker sends each partition consumer under its flow-permit \
+                    window, in the driver's channels before the receiver queue; the driver asks \
+                    for more once fewer than half its permits remain, and one batch entry can \
+                    exceed the window",
+            bound: BufferBound::Bounded {
+                capacity: BufferCapacity::Driver("a flow-permit window of 1000 messages"),
+                overflow: BufferOverflow::Backpressure,
+            },
+        },
+        DeclaredBuffer {
+            holds: "messages each partition consumer receives ahead of the host",
+            bound: BufferBound::Bounded {
+                capacity: BufferCapacity::Driver("a receiver queue of 1000 messages"),
+                overflow: BufferOverflow::Backpressure,
+            },
+        },
+    ],
     waits: &[
         DeclaredWait {
             wait: "name resolution",
@@ -488,9 +517,13 @@ const PULSAR_EMITTER_BOUNDS: DeclaredBounds = DeclaredBounds {
             },
         },
         DeclaredBuffer {
-            holds: "messages the driver queues for its connection",
+            holds: "messages the driver queues for its broker connection, shared by the producers \
+                    on that connection",
             bound: BufferBound::Bounded {
-                capacity: BufferCapacity::Driver("100 messages"),
+                capacity: BufferCapacity::Items {
+                    count: PULSAR_OUTBOUND_CAPACITY,
+                    unit: "messages per broker connection",
+                },
                 overflow: BufferOverflow::FailPublish,
             },
         },
@@ -626,6 +659,9 @@ impl IngestorDeclaration for PulsarTopicIngestor {
         ],
         bounds: PULSAR_INGESTOR_BOUNDS,
     };
+
+    const EXTERNAL_OUTCOMES: &'static [crate::ExternalOutcomeDeclaration] =
+        outcomes::TOPIC_INGESTOR_OUTCOMES;
 }
 
 impl IngestorEntityBody for PulsarTopicIngestor {
@@ -696,6 +732,7 @@ impl EmitterDeclaration for PulsarTopicEmitter {
         batch: EmitterBatchLegality::Optional { maximum: None },
         requires_batch_transformation: false,
         publishing_modes: PulsarTopicPublishingMode::KINDS,
+        lost_in_flight: crate::LostInFlightDeclaration::Refused,
         locator: Some(LocatorDeclaration {
             keywords: "TOPIC",
             name: LocatorName::External(PulsarTopicName::DECLARATION),
@@ -712,12 +749,7 @@ impl EmitterDeclaration for PulsarTopicEmitter {
             EnvelopeClauseKind::DeliverAfter,
         ],
         properties: &[],
-        external_code: Some(crate::ExternalCodeDeclaration {
-            space: "Pulsar protocol ServerError",
-            form: "the name of the ServerError value the broker answered with",
-            example: "NotAllowedError",
-            outcomes: &[],
-        }),
+        external_code: Some(PULSAR_TOPIC_EMITTER_CODES),
         bounds: PULSAR_EMITTER_BOUNDS,
     };
 }

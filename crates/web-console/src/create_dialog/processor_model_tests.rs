@@ -152,7 +152,7 @@ fn inheritance(value: Option<&Inheritance>) -> InheritDraft {
     }
 }
 
-fn route_branch(value: Option<&RouteParametrization>) -> RouteParametrizationDraft {
+fn route_parametrization(value: Option<&RouteParametrization>) -> RouteParametrizationDraft {
     match value {
         None => RouteParametrizationDraft::Unselected,
         Some(RouteParametrization::Unparametrized) => RouteParametrizationDraft::Unparametrized,
@@ -228,7 +228,7 @@ fn route(value: &ProcessorOutput) -> IngestRouteDraft {
         assignments: assignments(&construction.assignments),
         where_clause: optional_expression(&construction.where_clause),
         invocations,
-        parametrization: route_branch(value.parametrization.as_ref()),
+        parametrization: route_parametrization(value.parametrization.as_ref()),
         flush: flush(value.flush_policy.as_ref()),
         error_arms: error_arms(&value.error_arms),
     }
@@ -239,6 +239,7 @@ struct SharedParts<'a> {
     name: String,
     from: &'a ProcessorInputs,
     output_routes: &'a ProcessorOutputs,
+    error_arms: &'a ErrorArms,
     parametrized_by: Option<&'a NodeParametrization>,
     mode: nervix_models::AckMode,
     filter_where: &'a Option<Expression>,
@@ -260,6 +261,7 @@ fn shared_draft(family: ProcessorFamily, parts: SharedParts<'_>) -> ProcessorDra
     draft.parametrization = parametrization(parts.parametrized_by);
     draft.state = state(parts.materialized_state);
     draft.routes = parts.output_routes.routes.iter().map(route).collect();
+    draft.node_error_arms = error_arms(parts.error_arms);
     draft
 }
 
@@ -298,6 +300,7 @@ fn window_draft(value: &CreateWindowProcessor) -> ProcessorDraft {
             name: value.name.to_string(),
             from: &value.from,
             output_routes: &value.output_routes,
+            error_arms: &value.error_arms,
             parametrized_by: Some(&value.parametrized_by),
             mode: value.mode,
             filter_where: &value.filter_where,
@@ -332,6 +335,7 @@ fn correlator_draft(value: &CreateCorrelator) -> ProcessorDraft {
             name: value.name.to_string(),
             from: &value.left,
             output_routes: &value.output_routes,
+            error_arms: &value.error_arms,
             parametrized_by: Some(&value.parametrized_by),
             mode: value.mode,
             filter_where: &value.filter_where,
@@ -437,6 +441,7 @@ fn inferencer_draft(value: &CreateInferencer<RequestedResourceVersion>) -> Proce
             name: value.name.to_string(),
             from: &value.from,
             output_routes: &value.output_routes,
+            error_arms: &value.error_arms,
             parametrized_by: Some(&value.parametrized_by),
             mode: value.mode,
             filter_where: &value.filter_where,
@@ -461,6 +466,7 @@ fn wasm_draft(value: &CreateWasmProcessor<RequestedResourceVersion>) -> Processo
             name: value.name.to_string(),
             from: &value.from,
             output_routes: &value.output_routes,
+            error_arms: &value.error_arms,
             parametrized_by: Some(&value.parametrized_by),
             mode: value.mode,
             filter_where: &value.filter_where,
@@ -475,7 +481,6 @@ fn wasm_draft(value: &CreateWasmProcessor<RequestedResourceVersion>) -> Processo
     wasm.max_memory = format!("{}B", value.limits.max_memory_bytes);
     wasm.max_table_elements = value.limits.max_table_elements.to_string();
     wasm.rejected_state = value.rejected_state_policy;
-    wasm.global_error = Some(value.global_error_policy.clone());
     draft
 }
 
@@ -487,6 +492,7 @@ fn filled(value: &Model<RequestedResourceVersion>) -> ProcessorDraft {
                 name: value.name.to_string(),
                 from: &value.from,
                 output_routes: &value.output_routes,
+                error_arms: &value.error_arms,
                 parametrized_by: Some(&value.parametrized_by),
                 mode: value.mode,
                 filter_where: &value.filter_where,
@@ -499,6 +505,7 @@ fn filled(value: &Model<RequestedResourceVersion>) -> ProcessorDraft {
                 name: value.name.to_string(),
                 from: &value.from,
                 output_routes: &value.output_routes,
+                error_arms: &value.error_arms,
                 parametrized_by: Some(&value.parametrized_by),
                 mode: value.mode,
                 filter_where: &value.filter_where,
@@ -515,6 +522,7 @@ fn filled(value: &Model<RequestedResourceVersion>) -> ProcessorDraft {
                 name: value.name.to_string(),
                 from: &value.from,
                 output_routes: &value.output_routes,
+                error_arms: &value.error_arms,
                 parametrized_by: Some(&value.parametrized_by),
                 mode: value.mode,
                 filter_where: &value.filter_where,
@@ -536,6 +544,7 @@ fn filled(value: &Model<RequestedResourceVersion>) -> ProcessorDraft {
                 name: value.name.to_string(),
                 from: &value.from,
                 output_routes: &value.output_routes,
+                error_arms: &value.error_arms,
                 parametrized_by: None,
                 mode: value.mode,
                 filter_where: &value.filter_where,

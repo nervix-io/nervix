@@ -17,7 +17,7 @@ Feature: List shape functions
       CREATE WIRE JSON SCHEMA samples_wire MODE STRICT (tenant string, sequence array);
       CREATE WIRE JSON CODEC samples_codec FROM WIRE SCHEMA samples_wire TO SCHEMA samples;
       CREATE SCHEMA tenant_key (tenant STRING);
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY samples SCHEMA samples PARAMETRIZED BY by_tenant;
       CREATE RELAY retained SCHEMA samples PARAMETRIZED BY by_tenant;
       CREATE RELAY scored SCHEMA scored PARAMETRIZED BY by_tenant;
@@ -26,8 +26,7 @@ Feature: List shape functions
       CREATE HTTP ENDPOINT INGESTOR ingest FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING samples_codec
         TO samples INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE WINDOW PROCESSOR retain_sequence FROM samples
         WIDTH 1 MESSAGES STEP 1 MESSAGES PARAMETRIZED BY by_tenant
         TO retained SET tenant = FIRST(input.tenant), sequence = FIRST(input.sequence);
@@ -99,8 +98,7 @@ Feature: List shape functions
         FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING source_codec
         TO sources INHERIT ALL UNPARAMETRIZED
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE JUNCTION shapes FROM sources UNPARAMETRIZED
         TO results
           SET id = input.id,

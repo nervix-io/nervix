@@ -76,7 +76,7 @@ mod tests {
         );
         let schema = ConnectorKind::Kafka
             .client()
-            .assured("Kafka declares its client")
+            .assured("the configured connector has a client declaration")
             .config;
         // A value librdkafka accepts under each accepted name, other than its default.
         let samples = BTreeMap::from([

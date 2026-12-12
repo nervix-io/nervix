@@ -249,8 +249,8 @@ impl Runtime {
     /// Lets every ingestor of `domain` finish confirming on its transport the positions its graph
     /// acknowledged, such as a Kafka offset commit. The work in motion rested, so every
     /// acknowledgement that resolves has resolved, and each confirmation it started ends when its
-    /// transport answers or the confirmation's own deadline passes. Stopping an ingestor gives it
-    /// only its task grace, which a slow transport can outlast.
+    /// transport answers or the confirmation's own deadline passes, so the ingestor's stop that
+    /// follows has nothing left to confirm.
     async fn finish_transport_confirmations(&self, domain: &DomainName) {
         let tracker = match self.inner.in_flight_by_domain.get(domain) {
             Some(tracker) => tracker.value().clone(),

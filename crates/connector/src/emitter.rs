@@ -37,11 +37,10 @@ use async_trait::async_trait;
 use error_stack::Report;
 use meticulous::OptionExt as _;
 use nervix_dns::DnsResolver;
-use nervix_execution::Executor;
+use nervix_execution::{Executor, HeldLine};
 use nervix_models::{
-    ConnectorOutcome, ExternalErrorCode, FieldPath, HttpApplicationHeaders, HttpMethod, HttpTarget,
-    MessageErrorClass, MessageErrorOperation, PropertyType, RaisedMessageError, RejectedErrorClass,
-    Timestamp,
+    ConnectorOutcome, ExternalErrorCode, FailedErrorClass, FieldPath, MessageErrorClass,
+    MessageErrorOperation, PropertyType, RaisedMessageError, RejectedErrorClass, Timestamp,
 };
 use nervix_primitives::{
     sync::{Arc, CancellationToken},
@@ -401,21 +400,20 @@ impl EmitterRecord {
     }
 }
 
-/// One prepared HTTP request ready for a connector to send.
+/// The body of one HTTP request ready for a connector to send.
 ///
-/// The host evaluated and validated every request field once, when it admitted the record, and
-/// keeps them with the body until the connector answers for the request, so every attempt sends the
-/// request the first attempt sent. A request carries no runtime acknowledgement: the host retains
-/// the acknowledgement of the one source record the request carries.
+/// Every request of an emitter has the same head, its method, target and headers, which the
+/// connector's plan fixes when it opens; a request carries only what the emitter publishes. The
+/// host encodes the body once and keeps it until the connector answers for the request, so every
+/// attempt sends the bytes the first attempt sent. A request carries no runtime acknowledgement:
+/// the host retains the acknowledgements of the source records the request carries.
 #[derive(Debug)]
 pub struct EmitterHttpRequest {
     pub id: EmitterRecordId,
-    pub method: HttpMethod,
-    pub target: HttpTarget,
-    pub headers: HttpApplicationHeaders,
-    /// Exactly the bytes the codec produced, or nothing for an emitter declared `WITHOUT BODY`.
+    /// The values the codec encoded for the request's records, in order, or nothing for an emitter
+    /// declared `WITHOUT BODY`.
     pub body: Option<Vec<u8>>,
-    /// When the host admitted the record, which a rejection of the request is reported with.
+    /// When the host admitted the records, which a rejection of the request is reported with.
     pub occurred_at: Timestamp,
 }
 
@@ -502,8 +500,48 @@ pub struct RowRequestDivision {
     pub parts: Vec<RowRequestPart>,
 }
 
+/// A request whose response Nervix could not read after the receiver may have accepted it. The
+/// host reports the error for each source row without sending this request again.
+#[derive(Debug)]
+pub struct UnavailableRowRequest {
+    pub id: EmitterRecordId,
+    error: RaisedMessageError<FailedErrorClass>,
+}
+
+impl UnavailableRowRequest {
+    pub fn new(id: EmitterRecordId, occurred_at: Timestamp, message: String) -> Self {
+        Self {
+            id,
+            error: RaisedMessageError {
+                reference: uuid::Uuid::now_v7(),
+                class: FailedErrorClass::Unavailable,
+                message,
+                operation: MessageErrorOperation::Publish,
+                operation_index: None,
+                fields: std::iter::empty().collect(),
+                occurred_at,
+                external_code: None,
+            },
+        }
+    }
+
+    pub fn into_error(self) -> RaisedMessageError<FailedErrorClass> {
+        self.error
+    }
+}
+
+/// How a row request emitter ended a write after settling the preceding requests.
+#[derive(Debug)]
+pub enum RowRequestWriteEnd {
+    /// The receiver refused a request of several records, which the emitter divided.
+    Divide(RowRequestDivision),
+    /// The receiver may have accepted the request, but its response was unreadable. Only this
+    /// exceptional path allocates the full error, keeping ordinary write outcomes small.
+    Unavailable(Box<UnavailableRowRequest>),
+}
+
 /// What one write of a row request emitter answered: its answer for each request it settled, and
-/// the request it divided, if it divided one.
+/// the request at which it ended, if it ended before the rest.
 ///
 /// A division ends the write. The requests handed over after the divided one stay unanswered, which
 /// says nothing about them: the host retains the parts in the divided request's place and sends
@@ -511,20 +549,20 @@ pub struct RowRequestDivision {
 /// division.
 pub struct RowRequestOutcome {
     answers: PerRecordOutcome<EmitterRecordId>,
-    division: Option<RowRequestDivision>,
+    end: Option<RowRequestWriteEnd>,
 }
 
 /// The named parts of a [`RowRequestOutcome`] consumed by the host.
 pub struct RowRequestOutcomeParts {
     pub answers: PerRecordOutcome<EmitterRecordId>,
-    pub division: Option<RowRequestDivision>,
+    pub end: Option<RowRequestWriteEnd>,
 }
 
 impl RowRequestOutcome {
     pub fn with_capacity(capacity: usize) -> Self {
         Self {
             answers: PerRecordOutcome::with_capacity(capacity),
-            division: None,
+            end: None,
         }
     }
 
@@ -542,13 +580,18 @@ impl RowRequestOutcome {
 
     /// Divides the request `division` names and ends the write there.
     pub fn divide(&mut self, division: RowRequestDivision) {
-        self.division = Some(division);
+        self.end = Some(RowRequestWriteEnd::Divide(division));
+    }
+
+    /// Ends the write at an accepted export whose response could not be read.
+    pub fn unavailable(&mut self, request: UnavailableRowRequest) {
+        self.end = Some(RowRequestWriteEnd::Unavailable(Box::new(request)));
     }
 
     pub fn into_parts(self) -> RowRequestOutcomeParts {
         RowRequestOutcomeParts {
             answers: self.answers,
-            division: self.division,
+            end: self.end,
         }
     }
 }
@@ -556,10 +599,7 @@ impl RowRequestOutcome {
 /// The outcome of a write that divided no request.
 impl From<PerRecordOutcome<EmitterRecordId>> for RowRequestOutcome {
     fn from(answers: PerRecordOutcome<EmitterRecordId>) -> Self {
-        Self {
-            answers,
-            division: None,
-        }
+        Self { answers, end: None }
     }
 }
 
@@ -723,11 +763,14 @@ impl<Id> RejectedEmitterMember<Id> {
 /// host applies the answer to every source row the record or request carries, or a
 /// [`EmitterRecordPosition`] from a row emitter, which answers for each mapped row. A record the connector
 /// neither delivered nor rejected stays unresolved, and only an infrastructure failure explains why
-/// the write left it so.
+/// the write left it so. A transfer that broke after part of it was written also names the records
+/// it had at least partly written, whose outcome nobody knows; the host settles them by the action
+/// the emitter's `ON LOST IN FLIGHT` declares.
 pub struct PerRecordOutcome<Id> {
     delivered: Vec<Id>,
     rejected: Vec<RejectedEmitterMember<Id>>,
     infrastructure_error: Option<Report<EmitterWriteError>>,
+    lost_in_flight: Vec<Id>,
 }
 
 /// The named parts of a [`PerRecordOutcome`] consumed by the host.
@@ -735,6 +778,10 @@ pub struct PerRecordOutcomeParts<Id> {
     pub delivered: Vec<Id>,
     pub rejected: Vec<RejectedEmitterMember<Id>>,
     pub infrastructure_error: Option<Report<EmitterWriteError>>,
+    /// The records a transfer that broke had at least partly written, in the order it wrote them.
+    /// Only a failed write names any: [`PerRecordOutcome::fail_in_flight`] records them together
+    /// with the failure that broke the transfer.
+    pub lost_in_flight: Vec<Id>,
 }
 
 impl<Id> PerRecordOutcome<Id> {
@@ -744,6 +791,7 @@ impl<Id> PerRecordOutcome<Id> {
             delivered: Vec::new(),
             rejected: Vec::new(),
             infrastructure_error: None,
+            lost_in_flight: Vec::new(),
         }
     }
 
@@ -752,6 +800,7 @@ impl<Id> PerRecordOutcome<Id> {
             delivered: Vec::with_capacity(capacity),
             rejected: Vec::new(),
             infrastructure_error: None,
+            lost_in_flight: Vec::new(),
         }
     }
 
@@ -765,6 +814,20 @@ impl<Id> PerRecordOutcome<Id> {
 
     pub fn fail(&mut self, error: Report<EmitterWriteError>) {
         self.infrastructure_error = Some(error);
+    }
+
+    /// Fails the write because `error` broke its transfer after `written` were at least partly
+    /// written, in the order the transfer wrote them. Whether the destination kept them is unknown,
+    /// so the connector decides nothing about them: the host settles them by the emitter's
+    /// declared `ON LOST IN FLIGHT`, and the records the transfer never reached stay unresolved.
+    /// Only an entity whose declaration says its transfers can break partway reports any.
+    pub fn fail_in_flight(
+        &mut self,
+        error: Report<EmitterWriteError>,
+        written: impl IntoIterator<Item = Id>,
+    ) {
+        self.infrastructure_error = Some(error);
+        self.lost_in_flight.extend(written);
     }
 
     /// The failure that left this outcome's unanswered records for the host's retry, where one
@@ -784,6 +847,7 @@ impl<Id> PerRecordOutcome<Id> {
             delivered: self.delivered,
             rejected: self.rejected,
             infrastructure_error: self.infrastructure_error,
+            lost_in_flight: self.lost_in_flight,
         }
     }
 }
@@ -946,9 +1010,10 @@ pub type EmitterStartResult<T> = Result<T, Report<EmitterOpenError>>;
 
 /// Why a connector could not complete an emitter operation.
 ///
-/// These failures leave records unresolved. The host retries a misconfiguration at the declared
-/// maximum delay and every other failure on the ordinary backoff. The emitter's `GIVE UP AFTER`
-/// applies to all of them.
+/// These failures leave records unresolved. The host reports a setup refusal as `misconfigured:`
+/// and retries on the same growing cadence as other failures. The first retry waits `BACKOFF`,
+/// further failures grow the delay up to `MAX`, and success resets it. The emitter's
+/// `GIVE UP AFTER` applies to all of these failures.
 #[cfg_attr(
     nervix_lint,
     nervix::error_boundary(
@@ -1266,7 +1331,8 @@ pub trait RecordEmitter: EmitterLifecycle {
     async fn publish(&mut self, records: Vec<EmitterRecord>) -> PerRecordOutcome<EmitterRecordId>;
 }
 
-/// A connector that sends one prepared HTTP request for each record.
+/// A connector that sends one HTTP request for each request body the host prepares, with the head
+/// its plan fixes.
 #[async_trait]
 #[cfg_attr(
     nervix_lint,
@@ -1450,11 +1516,11 @@ pub trait EmitterStagingDirectory: Send + Sync + 'static {
                   acknowledgements"
     )
 )]
-pub trait EmitterGeneralErrorHandler: Send + Sync + 'static {
-    /// Applies the node's general error policy to `acks` for a failure of `class` that the
-    /// connector describes in `reason`; the connector names the class because only it knows what
-    /// failed.
-    fn handle_general_error(
+pub trait EmitterBatchFailureHandler: Send + Sync + 'static {
+    /// Reports a failure of `class` that the connector describes in `reason`, which no row of the
+    /// batch is at fault for, and refuses `acks` with it; the connector names the class because
+    /// only it knows what failed.
+    fn handle_batch_failure(
         &self,
         acks: &EmitterRecordAcknowledgements,
         class: MessageErrorClass,
@@ -1475,6 +1541,10 @@ pub trait EmitterGeneralErrorHandler: Send + Sync + 'static {
 )]
 pub trait EmitterBoundedExecution: Send + Sync + 'static {
     fn executor(&self) -> Executor;
+    /// The emitter figure that counts buffers owned by this connector while it holds them.
+    fn held_buffer_line(&self) -> Option<HeldLine> {
+        None
+    }
 }
 
 /// Readiness of the exact emitter instance, independent of pending-work failures.
@@ -1542,7 +1612,7 @@ pub trait EmitterHostServices:
     + EmitterReadiness
     + EmitterEventReporter
     + EmitterStagingDirectory
-    + EmitterGeneralErrorHandler
+    + EmitterBatchFailureHandler
     + EmitterBoundedExecution
     + EmitterNameResolution
     + EmitterOutwardTls
@@ -1560,7 +1630,7 @@ impl<T> EmitterHostServices for T where
         + EmitterReadiness
         + EmitterEventReporter
         + EmitterStagingDirectory
-        + EmitterGeneralErrorHandler
+        + EmitterBatchFailureHandler
         + EmitterBoundedExecution
         + EmitterNameResolution
         + EmitterOutwardTls
@@ -1595,6 +1665,7 @@ pub struct EmitterHost {
     /// The pooled client the host leased for this emitter before it opened, for an entity whose
     /// client pools.
     pooled_client: Option<ErasedPooledClientLease>,
+    client_places: Option<PooledClientLease<crate::ClientPlaces>>,
 }
 
 impl EmitterHost {
@@ -1604,6 +1675,7 @@ impl EmitterHost {
                 services: Box::new(services),
             }),
             pooled_client: None,
+            client_places: None,
         }
     }
 
@@ -1625,7 +1697,34 @@ impl EmitterHost {
                 services: Box::new(services),
             }),
             pooled_client: Some(lease.erased()),
+            client_places: None,
         }
+    }
+
+    /// Retains the node's admission limit for the named client used by this emitter.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "retains the request places while the emitter runs"
+        )
+    )]
+    pub fn leasing_client_places(
+        services: impl EmitterHostServices,
+        lease: PooledClientLease<crate::ClientPlaces>,
+    ) -> Self {
+        Self {
+            client_places: Some(lease),
+            ..Self::new(services)
+        }
+    }
+
+    #[cfg_attr(
+        nervix_lint,
+        nervix::host_service(pool, reason = "hands over the named client's shared request places")
+    )]
+    pub fn client_places(&self) -> Option<PooledClientLease<crate::ClientPlaces>> {
+        self.client_places.clone()
     }
 
     /// Resolves one declared observation at connector construction.
@@ -1767,6 +1866,15 @@ impl EmitterHost {
         self.inner.services.executor()
     }
 
+    /// Resolve a handle to count the connector's buffers for the lifetime of this instance.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::host_service(executor, reason = "reports owned buffers through the node executor")
+    )]
+    pub fn held_buffer_line(&self) -> Option<HeldLine> {
+        self.inner.services.held_buffer_line()
+    }
+
     /// The node's resolver, through which a connector dials every host it names.
     #[cfg_attr(
         nervix_lint,
@@ -1823,16 +1931,16 @@ impl EmitterHost {
         }
     }
 
-    /// Applies the node's general error policy to acknowledgements this connector retained, for a
-    /// failure of `class` that it describes in `reason`.
+    /// Reports a failure of `class` that this connector describes in `reason`, which no row is at
+    /// fault for, and refuses the acknowledgements it retained with it.
     #[cfg_attr(
         nervix_lint,
         nervix::host_service(
-            general_errors,
-            reason = "applies the node's general error policy to retained acknowledgements"
+            batch_failures,
+            reason = "reports a batch failure and refuses the retained acknowledgements with it"
         )
     )]
-    pub fn handle_general_error(
+    pub fn handle_batch_failure(
         &self,
         acks: &EmitterRecordAcknowledgements,
         class: MessageErrorClass,
@@ -1840,7 +1948,7 @@ impl EmitterHost {
     ) {
         self.inner
             .services
-            .handle_general_error(acks, class, reason);
+            .handle_batch_failure(acks, class, reason);
     }
 }
 

@@ -66,7 +66,6 @@ struct FailedKeyRow {
 struct KeyFailureContext<'a> {
     node_kind: ModelKind,
     processor: &'a ModelName,
-    general_error_policy: &'a GeneralErrorPolicy,
     projection: KeyProjectionKind,
     materialized_state: &'a HashMap<String, RuntimeValue>,
     execution_now: Timestamp,
@@ -74,11 +73,12 @@ struct KeyFailureContext<'a> {
 
 /// Refuses every row of `batch` whose key could not be computed, with the error it raised, before
 /// the rest of the batch goes on. Each such row leaves the batch with its acknowledgements and is
-/// offered to no arm, as a failing `FILTER WHERE` is: it is reported as `LOG` reports it, counted,
-/// and not acknowledged. Its message carries the row as `input` and the relay state the key read.
+/// offered to the node's own error arms, as a failing `FILTER WHERE` is; one no arm handles is
+/// reported, counted and not acknowledged. Its message carries the row as `input` and the relay
+/// state the key read.
 ///
 /// Returns whether the rest of the batch goes on. A row that cannot be addressed fails the whole
-/// batch through the node's general error policy, before any acknowledgement left it.
+/// batch as an internal error, before any acknowledgement left it.
 async fn refuse_failed_keys(
     branch: &BranchRuntime,
     context: KeyFailureContext<'_>,
@@ -99,7 +99,6 @@ async fn refuse_failed_keys(
                 &branch.domain,
                 context.node_kind,
                 context.processor,
-                context.general_error_policy,
                 batch.acks.iter(),
                 &error.change_context(RelayProcessorError::KeyFailureRows {
                     projection: context.projection,
@@ -125,7 +124,7 @@ async fn refuse_failed_keys(
             branch.routing_snapshot.as_deref(),
             &branch.domain,
             NodeRef::new(context.node_kind, context.processor.clone()),
-            None,
+            Some(ErrorArmsSite::Node),
             errors,
         )
         .await;
@@ -229,7 +228,7 @@ impl RelayProcessorNode {
             .map(|(relay, policy)| {
                 let mut collector = previous_collectors
                     .remove(&relay)
-                    .unwrap_or_else(|| RuntimeInputCollector::new(policy));
+                    .unwrap_or_else(|| RuntimeInputCollector::new(policy, &self.held_buffers));
                 collector.reconfigure(policy);
                 (relay, collector)
             })
@@ -239,7 +238,6 @@ impl RelayProcessorNode {
         self.compiled_from_where = template.compiled_from_where;
         self.filter_where = template.filter_where;
         self.compiled_filter_where = template.compiled_filter_where;
-        self.general_error_policy = template.general_error_policy;
         Ok(())
     }
 
@@ -293,7 +291,6 @@ impl RelayProcessorNode {
                     &branch.domain,
                     self.kind,
                     &self.processor,
-                    &self.general_error_policy,
                     acks.iter(),
                     &error.change_context(RelayProcessorError::ConcatenateInput {
                         relay: incoming_relay.clone(),
@@ -346,7 +343,6 @@ impl RelayProcessorNode {
                             &branch.domain,
                             self.kind,
                             &self.processor,
-                            &self.general_error_policy,
                             [&acks],
                             &error.change_context(RelayProcessorError::InspectCollectedInput {
                                 relay: relay.clone(),
@@ -403,8 +399,9 @@ impl RelayProcessorNode {
 
     /// Releases as done every message this branch's processor holds, as the drop that destroys
     /// the processor does, and counts what it released by kind: collected input and output
-    /// waiting in a route's buffer, `REQUIRED WAIT` messages, rows resting in a window, rows a
-    /// reorderer holds, records a correlator holds and messages a WASM guest holds.
+    /// waiting in a route's buffer, `REQUIRED WAIT` messages, rows a reorderer holds, records a
+    /// correlator holds and messages a WASM guest holds. A window's rows are state it confirmed as
+    /// it took them in, so they go with the processor and release nothing.
     pub(super) fn release_held_work_as_done(
         &mut self,
         released: &mut entity_drop::DiscardedWorkCounts,
@@ -431,10 +428,6 @@ impl RelayProcessorNode {
             }
         }
         match &mut self.operation {
-            RelayProcessorOperationNode::WindowProcessor { state, .. } => {
-                let rows = state.release_retained_as_done();
-                released.add(DiscardedWorkKind::WindowRows, rows);
-            }
             RelayProcessorOperationNode::Reorderer { output_buffers, .. } => {
                 for buffer in output_buffers.iter_mut() {
                     for acks in buffer.acks() {
@@ -445,11 +438,7 @@ impl RelayProcessorNode {
                 }
             }
             RelayProcessorOperationNode::Correlator { state, .. } => {
-                for pending in std::mem::take(&mut state.pending_left) {
-                    pending.message.acks.ack_success();
-                    released.add(DiscardedWorkKind::WaitingRecords, 1);
-                }
-                for pending in std::mem::take(&mut state.pending_right) {
+                for pending in state.release_all() {
                     pending.message.acks.ack_success();
                     released.add(DiscardedWorkKind::WaitingRecords, 1);
                 }
@@ -466,6 +455,7 @@ impl RelayProcessorNode {
                 }
             }
             RelayProcessorOperationNode::Deduplicator { .. }
+            | RelayProcessorOperationNode::WindowProcessor { .. }
             | RelayProcessorOperationNode::Junction { .. }
             | RelayProcessorOperationNode::Inferencer { .. } => {}
         }
@@ -478,12 +468,25 @@ impl RelayProcessorNode {
             plan,
             state,
             replicated_state,
+            continued_from,
             ..
         } = &mut self.operation
         {
             *state = WindowProcessorState::new(plan, state.incarnation);
+            *continued_from = None;
             replicated_state.generations.mark_live_dirty();
         }
+    }
+
+    /// When this window continued from a running copy as its branch was built, the domain time the
+    /// copy was published at, taken once.
+    pub(super) fn take_window_recovery(&mut self) -> Option<Timestamp> {
+        let RelayProcessorOperationNode::WindowProcessor { continued_from, .. } =
+            &mut self.operation
+        else {
+            return None;
+        };
+        continued_from.take()
     }
 
     pub(super) fn evict_inferencer_state(&mut self) {
@@ -540,7 +543,6 @@ impl RelayProcessorNode {
                 &branch.domain,
                 self.kind,
                 &self.processor,
-                &self.general_error_policy,
                 batch.acks.iter(),
                 &Report::new(RelayProcessorError::MissingInputFilter { filter: kind }),
             );
@@ -567,7 +569,6 @@ impl RelayProcessorNode {
                     &branch.domain,
                     self.kind,
                     &self.processor,
-                    &self.general_error_policy,
                     failure.acks.iter(),
                     &failure.error,
                 );
@@ -580,7 +581,7 @@ impl RelayProcessorNode {
                 branch.routing_snapshot.as_deref(),
                 &branch.domain,
                 NodeRef::new(self.kind, self.processor.clone()),
-                None,
+                Some(ErrorArmsSite::Node),
                 plan.message_errors,
             )
             .await;
@@ -640,7 +641,6 @@ impl RelayProcessorNode {
                         &branch.domain,
                         self.kind,
                         &self.processor,
-                        &self.general_error_policy,
                         batch.acks.iter(),
                         &error,
                     );
@@ -656,7 +656,6 @@ impl RelayProcessorNode {
                         &branch.domain,
                         self.kind,
                         &self.processor,
-                        &self.general_error_policy,
                         batch.acks.iter(),
                         &error.change_context(RelayProcessorError::ExecutionTime),
                     );
@@ -709,7 +708,6 @@ impl RelayProcessorNode {
                         &branch.domain,
                         self.kind,
                         &self.processor,
-                        &self.general_error_policy,
                         batch.acks.iter(),
                         &error,
                     );
@@ -743,7 +741,6 @@ impl RelayProcessorNode {
                             &branch.domain,
                             self.kind,
                             &self.processor,
-                            &self.general_error_policy,
                             batch.acks.iter(),
                             &Report::new(RelayProcessorError::MissingKeyProgram {
                                 projection: KeyProjectionKind::Deduplicator,
@@ -772,7 +769,6 @@ impl RelayProcessorNode {
                                 &branch.domain,
                                 self.kind,
                                 &self.processor,
-                                &self.general_error_policy,
                                 batch.acks.iter(),
                                 &error.change_context(RelayProcessorError::KeyInput {
                                     projection: KeyProjectionKind::Deduplicator,
@@ -803,7 +799,6 @@ impl RelayProcessorNode {
                                 &branch.domain,
                                 self.kind,
                                 &self.processor,
-                                &self.general_error_policy,
                                 batch.acks.iter(),
                                 &error.change_context(RelayProcessorError::EvaluateKey {
                                     projection: KeyProjectionKind::Deduplicator,
@@ -846,7 +841,6 @@ impl RelayProcessorNode {
                         KeyFailureContext {
                             node_kind: self.kind,
                             processor: &self.processor,
-                            general_error_policy: &self.general_error_policy,
                             projection: KeyProjectionKind::Deduplicator,
                             materialized_state: &materialized_values,
                             execution_now,
@@ -888,7 +882,6 @@ impl RelayProcessorNode {
                                 &branch.domain,
                                 self.kind,
                                 &self.processor,
-                                &self.general_error_policy,
                                 failure.preserved.iter(),
                                 &failure
                                     .error
@@ -904,7 +897,6 @@ impl RelayProcessorNode {
                             node_kind: self.kind,
                             entity_kind: self.kind,
                             processor: &self.processor,
-                            general_error_policy: &self.general_error_policy,
                             materialized_state: ProcessorMaterializedState::Admitted(
                                 &materialized_values,
                             ),
@@ -933,6 +925,7 @@ impl RelayProcessorNode {
                     compiled_aggregates,
                     state,
                     replicated_state,
+                    result_roots,
                     ..
                 } => {
                     let messages = match batch.try_into_messages() {
@@ -944,7 +937,6 @@ impl RelayProcessorNode {
                                 &branch.domain,
                                 self.kind,
                                 &self.processor,
-                                &self.general_error_policy,
                                 batch.acks.iter(),
                                 &failure
                                     .error
@@ -988,7 +980,7 @@ impl RelayProcessorNode {
                                         },
                                         message,
                                         MessageErrorFailure::new(
-                                            None,
+                                            Some(ErrorArmsSite::Node),
                                             MessageErrorClass::EVALUATION,
                                             format!(
                                                 "window processor '{}' aggregate input failed: \
@@ -1022,7 +1014,7 @@ impl RelayProcessorNode {
                                 },
                                 message,
                                 MessageErrorFailure::new(
-                                    None,
+                                    Some(ErrorArmsSite::Node),
                                     MessageErrorClass::EVALUATION,
                                     format!(
                                         "window processor '{}' aggregate input failed: {refusal:#}",
@@ -1072,7 +1064,7 @@ impl RelayProcessorNode {
                                         // The row is fine, but the window's retention bound
                                         // cannot hold it.
                                         MessageErrorFailure::new(
-                                            None,
+                                            Some(ErrorArmsSite::Node),
                                             MessageErrorClass::LIMIT,
                                             format!(
                                                 "window processor '{}' cannot admit row: {error:#}",
@@ -1097,10 +1089,10 @@ impl RelayProcessorNode {
                             WindowFlushContext {
                                 node_kind: self.kind,
                                 processor: &self.processor,
-                                general_error_policy: &self.general_error_policy,
                                 branch,
                                 output_routes,
                                 materialized_state: &self.materialized_state,
+                                result_roots,
                                 execution_now,
                             },
                             state,
@@ -1133,7 +1125,6 @@ impl RelayProcessorNode {
                             &branch.domain,
                             self.kind,
                             &self.processor,
-                            &self.general_error_policy,
                             batch.acks.iter(),
                             &Report::new(RelayProcessorError::MissingKeyProgram {
                                 projection: KeyProjectionKind::Reorderer,
@@ -1162,7 +1153,6 @@ impl RelayProcessorNode {
                                 &branch.domain,
                                 self.kind,
                                 &self.processor,
-                                &self.general_error_policy,
                                 batch.acks.iter(),
                                 &error.change_context(RelayProcessorError::KeyInput {
                                     projection: KeyProjectionKind::Reorderer,
@@ -1196,7 +1186,6 @@ impl RelayProcessorNode {
                                 &branch.domain,
                                 self.kind,
                                 &self.processor,
-                                &self.general_error_policy,
                                 batch.acks.iter(),
                                 &error.change_context(RelayProcessorError::EvaluateKey {
                                     projection: KeyProjectionKind::Reorderer,
@@ -1210,7 +1199,6 @@ impl RelayProcessorNode {
                             &branch.domain,
                             self.kind,
                             &self.processor,
-                            &self.general_error_policy,
                             batch.acks.iter(),
                             &Report::new(RelayProcessorError::OutputBufferCount {
                                 buffers: output_buffers.len(),
@@ -1256,7 +1244,6 @@ impl RelayProcessorNode {
                             KeyFailureContext {
                                 node_kind: self.kind,
                                 processor: &self.processor,
-                                general_error_policy: &self.general_error_policy,
                                 projection: KeyProjectionKind::Reorderer,
                                 materialized_state: &materialized_values,
                                 execution_now,
@@ -1277,7 +1264,6 @@ impl RelayProcessorNode {
                                     &branch.domain,
                                     self.kind,
                                     &self.processor,
-                                    &self.general_error_policy,
                                     failure.preserved.iter(),
                                     &failure.error.change_context(RelayProcessorError::HeldBatch),
                                 );
@@ -1285,7 +1271,11 @@ impl RelayProcessorNode {
                             }
                         };
                     }
-                    let row_ordering = Arc::new(row_ordering);
+                    batch.claim_once(&crate::runtime_schema::HeldArrowPool::of(
+                        branch.runtime.executor(),
+                    ));
+                    let held = super::state_memory::line(branch.runtime.executor());
+                    let row_ordering = Arc::new(ReordererOrdering::new(row_ordering, Some(&held)));
                     let domain_clock = branch.domain_clock.clone();
                     let flush_snapshot = match domain_clock.snapshot() {
                         Ok(snapshot) => snapshot,
@@ -1294,7 +1284,6 @@ impl RelayProcessorNode {
                                 &branch.domain,
                                 self.kind,
                                 &self.processor,
-                                &self.general_error_policy,
                                 batch.acks.iter(),
                                 &error.change_context(RouteOutputError::BufferClock),
                             );
@@ -1319,7 +1308,6 @@ impl RelayProcessorNode {
                                     &branch.domain,
                                     self.kind,
                                     &self.processor,
-                                    &self.general_error_policy,
                                     output_buffer.acks(),
                                     &Report::new(RouteOutputError::MissingFlushPolicy {
                                         relay: output.relay.clone(),
@@ -1332,7 +1320,6 @@ impl RelayProcessorNode {
                                     &branch.domain,
                                     self.kind,
                                     &self.processor,
-                                    &self.general_error_policy,
                                     output_buffer.acks(),
                                     &error.change_context(RouteOutputError::StartFlushDeadline {
                                         relay: output.relay.clone(),
@@ -1349,7 +1336,6 @@ impl RelayProcessorNode {
                                 branch,
                                 node_kind: self.kind,
                                 processor: &self.processor,
-                                general_error_policy: &self.general_error_policy,
                                 output_routes,
                                 materialized_state: &self.materialized_state,
                                 execution_now,
@@ -1381,7 +1367,6 @@ impl RelayProcessorNode {
                             &branch.domain,
                             self.kind,
                             &self.processor,
-                            &self.general_error_policy,
                             batch.acks.iter(),
                             &Report::new(CorrelatorError::UnexpectedRelay {
                                 relay: incoming_relay.clone(),
@@ -1394,7 +1379,6 @@ impl RelayProcessorNode {
                             &branch.domain,
                             self.kind,
                             &self.processor,
-                            &self.general_error_policy,
                             batch.acks.iter(),
                             &Report::new(CorrelatorError::MissingMatchProgram),
                         );
@@ -1409,7 +1393,6 @@ impl RelayProcessorNode {
                                 &branch.domain,
                                 self.kind,
                                 &self.processor,
-                                &self.general_error_policy,
                                 batch.acks.iter(),
                                 &failure
                                     .error
@@ -1421,14 +1404,14 @@ impl RelayProcessorNode {
 
                     let mut correlations =
                         Vec::<(CorrelatorPendingMessage, CorrelatorPendingMessage)>::new();
-                    let materialized_state = Arc::new(materialized_values);
+                    let materialized_state = state.side_inputs(materialized_values);
                     for message in messages {
                         nervix_primitives::task::consume_budget().await;
-                        let incoming = CorrelatorPendingMessage {
-                            received_at: execution_now,
+                        let incoming = CorrelatorPendingMessage::arriving(
+                            execution_now,
                             message,
-                            materialized_state: materialized_state.clone(),
-                        };
+                            materialized_state.clone(),
+                        );
                         match self
                             .remote_ack_timing
                             .keep_alive_while_pending(
@@ -1459,7 +1442,6 @@ impl RelayProcessorNode {
                                         branch: &*branch,
                                         node_kind: self.kind,
                                         processor: &self.processor,
-                                        general_error_policy: &self.general_error_policy,
                                         execution_now,
                                     })
                                     .await;
@@ -1477,7 +1459,6 @@ impl RelayProcessorNode {
                             &branch.domain,
                             self.kind,
                             &self.processor,
-                            &self.general_error_policy,
                             correlations.iter().flat_map(|(left, right)| {
                                 [&left.message.acks, &right.message.acks]
                             }),
@@ -1498,7 +1479,6 @@ impl RelayProcessorNode {
                             &branch.domain,
                             self.kind,
                             &self.processor,
-                            &self.general_error_policy,
                             correlations.iter().flat_map(|(left, right)| {
                                 [&left.message.acks, &right.message.acks]
                             }),
@@ -1516,7 +1496,6 @@ impl RelayProcessorNode {
                                 &branch.domain,
                                 self.kind,
                                 &self.processor,
-                                &self.general_error_policy,
                                 correlations.iter().flat_map(|(left, right)| {
                                     [&left.message.acks, &right.message.acks]
                                 }),
@@ -1564,7 +1543,6 @@ impl RelayProcessorNode {
                                     &branch.domain,
                                     self.kind,
                                     &self.processor,
-                                    &self.general_error_policy,
                                     failure.acks.iter(),
                                     &failure.error,
                                 );
@@ -1605,7 +1583,6 @@ impl RelayProcessorNode {
                                         branch,
                                         node_kind: self.kind,
                                         processor: &self.processor,
-                                        general_error_policy: &self.general_error_policy,
                                         output_routes,
                                     },
                                     output_index,
@@ -1622,7 +1599,6 @@ impl RelayProcessorNode {
                             branch,
                             node_kind: self.kind,
                             processor: &self.processor,
-                            general_error_policy: &self.general_error_policy,
                             output_routes,
                             materialized_values: &materialized_values,
                             execution_now,
@@ -1643,7 +1619,6 @@ impl RelayProcessorNode {
                     inferencer_admission::InferencerAdmission {
                         branch,
                         processor: &self.processor,
-                        general_error_policy: &self.general_error_policy,
                         output_routes,
                         resource,
                         resource_version: *resource_version,
@@ -1670,6 +1645,7 @@ impl RelayProcessorNode {
                     ack_map,
                     next_ack_token,
                     pending,
+                    result_roots,
                     state_reset,
                 } => {
                     pending.push(batch);
@@ -1678,7 +1654,6 @@ impl RelayProcessorNode {
                             branch,
                             node_kind: self.kind,
                             processor: &self.processor,
-                            general_error_policy: &self.general_error_policy,
                             input_relays: &self.input_relays,
                             output_routes,
                             resource,
@@ -1687,6 +1662,7 @@ impl RelayProcessorNode {
                             limits: *limits,
                             rejected_state_policy: *rejected_state_policy,
                             replicated_state,
+                            result_roots,
                             execution_now,
                         },
                         compiled,
@@ -1716,7 +1692,6 @@ impl RelayProcessorNode {
                     node_kind: self.kind,
                     entity_kind: self.kind,
                     processor: &self.processor,
-                    general_error_policy: &self.general_error_policy,
                     materialized_state: ProcessorMaterializedState::ResolvedAtDispatch(
                         &self.materialized_state,
                     ),
@@ -1739,16 +1714,17 @@ impl RelayProcessorNode {
                     compiled_aggregates,
                     state,
                     replicated_state,
+                    result_roots,
                     ..
                 } => {
                     let changed = flush_ready_window_processor(
                         WindowFlushContext {
                             node_kind: self.kind,
                             processor: &self.processor,
-                            general_error_policy: &self.general_error_policy,
                             branch,
                             output_routes,
                             materialized_state: &self.materialized_state,
+                            result_roots,
                             execution_now: now,
                         },
                         state,
@@ -1797,7 +1773,6 @@ impl RelayProcessorNode {
                                     &branch.domain,
                                     self.kind,
                                     &self.processor,
-                                    &self.general_error_policy,
                                     output_buffer.acks(),
                                     &error.change_context(RouteOutputError::InspectFlushDeadline {
                                         relay: output_routes.routes[output_index].relay.clone(),
@@ -1817,7 +1792,6 @@ impl RelayProcessorNode {
                                 branch,
                                 node_kind: self.kind,
                                 processor: &self.processor,
-                                general_error_policy: &self.general_error_policy,
                                 output_routes,
                                 materialized_state: &self.materialized_state,
                                 execution_now: now,
@@ -1834,42 +1808,20 @@ impl RelayProcessorNode {
                     state,
                     ..
                 } => {
-                    let timed_out = {
-                        let mut timed_out = Vec::new();
-
-                        let mut left_remaining = Vec::new();
-                        for entry in std::mem::take(&mut state.pending_left) {
-                            if checked_add_duration_to_timestamp(entry.received_at, *max_time)
-                                <= now
-                            {
-                                timed_out.push((timeout_policy.left.clone(), entry.message));
-                            } else {
-                                left_remaining.push(entry);
-                            }
-                        }
-                        state.pending_left = left_remaining;
-
-                        let mut right_remaining = Vec::new();
-                        for entry in std::mem::take(&mut state.pending_right) {
-                            if checked_add_duration_to_timestamp(entry.received_at, *max_time)
-                                <= now
-                            {
-                                timed_out.push((timeout_policy.right.clone(), entry.message));
-                            } else {
-                                right_remaining.push(entry);
-                            }
-                        }
-                        state.pending_right = right_remaining;
-
-                        timed_out
-                    };
+                    let timed_out = state
+                        .take_timed_out(*max_time, now)
+                        .into_iter()
+                        .map(|(side, message)| match side {
+                            CorrelatorSide::Left => (timeout_policy.left.clone(), message),
+                            CorrelatorSide::Right => (timeout_policy.right.clone(), message),
+                        })
+                        .collect::<Vec<_>>();
                     for (action, message) in timed_out {
                         handle_correlator_timeout_action(
                             CorrelatorTimeoutContext {
                                 branch,
                                 node_kind: self.kind,
                                 processor: &self.processor,
-                                general_error_policy: &self.general_error_policy,
                                 execution_now: now,
                             },
                             &action,
@@ -1883,6 +1835,7 @@ impl RelayProcessorNode {
                     instance,
                     replicated_state,
                     ack_map,
+                    result_roots,
                     state_reset,
                     ..
                 } => {
@@ -1894,7 +1847,7 @@ impl RelayProcessorNode {
                         return;
                     }
                     if output_routes.routes.is_empty() {
-                        for (_, context) in std::mem::take(ack_map) {
+                        for (_, context) in ack_map.drain() {
                             context.acks.no_ack(format!(
                                 "wasm processor '{}' has no output destinations",
                                 self.processor.as_str()
@@ -1954,7 +1907,6 @@ impl RelayProcessorNode {
                                         branch: &mut *branch,
                                         node_kind: self.kind,
                                         processor: &self.processor,
-                                        general_error_policy: &self.general_error_policy,
                                         output_routes: &mut *output_routes,
                                         input_schema: &schemas.input,
                                         output_schemas: &schemas.outputs,
@@ -1967,6 +1919,7 @@ impl RelayProcessorNode {
                                             )
                                             .module,
                                         callback: WasmCallbackOutput::Timeout,
+                                        result_roots,
                                         execution_now: now,
                                     },
                                     outputs,
@@ -1979,7 +1932,6 @@ impl RelayProcessorNode {
                                         &branch.domain,
                                         self.kind,
                                         &self.processor,
-                                        &self.general_error_policy,
                                         holds.acks(),
                                         &error,
                                     );
@@ -1991,9 +1943,13 @@ impl RelayProcessorNode {
                                     domain: &branch.domain,
                                     node_kind: self.kind,
                                     processor: &self.processor,
-                                    general_error_policy: &self.general_error_policy,
+                                    routing: branch.routing_snapshot.as_deref(),
+                                    key: &branch.key,
+                                    execution_now: now,
                                 };
-                                reporting.fail_callback(error, instance, ack_map, &mut holds);
+                                reporting
+                                    .fail_callback(error, instance, ack_map, &mut holds)
+                                    .await;
                             }
                         }
                         let reporting = WasmCallbackReporting {
@@ -2001,7 +1957,9 @@ impl RelayProcessorNode {
                             domain: &branch.domain,
                             node_kind: self.kind,
                             processor: &self.processor,
-                            general_error_policy: &self.general_error_policy,
+                            routing: branch.routing_snapshot.as_deref(),
+                            key: &branch.key,
+                            execution_now: now,
                         };
                         reporting
                             .complete_callback(
@@ -2027,7 +1985,6 @@ impl RelayProcessorNode {
         Box::pin(async move {
             let node_kind = self.kind;
             let processor = &self.processor;
-            let general_error_policy = &self.general_error_policy;
             let materialized_state = &self.materialized_state;
             flush_all_processor_outputs(
                 ProcessorOutputDispatchContext {
@@ -2035,7 +1992,6 @@ impl RelayProcessorNode {
                     node_kind,
                     entity_kind: node_kind,
                     processor,
-                    general_error_policy,
                     materialized_state: ProcessorMaterializedState::ResolvedAtDispatch(
                         materialized_state,
                     ),
@@ -2064,6 +2020,7 @@ impl RelayProcessorNode {
                 instance,
                 replicated_state,
                 ack_map,
+                result_roots,
                 state_reset,
                 ..
             } = &mut self.operation
@@ -2122,7 +2079,6 @@ impl RelayProcessorNode {
                             branch: &mut *branch,
                             node_kind: self.kind,
                             processor: &self.processor,
-                            general_error_policy: &self.general_error_policy,
                             output_routes,
                             input_schema: &schemas.input,
                             output_schemas: &schemas.outputs,
@@ -2135,6 +2091,7 @@ impl RelayProcessorNode {
                                 )
                                 .module,
                             callback: WasmCallbackOutput::QuiesceFlush,
+                            result_roots,
                             execution_now,
                         },
                         outputs,
@@ -2147,7 +2104,6 @@ impl RelayProcessorNode {
                             &branch.domain,
                             self.kind,
                             &self.processor,
-                            &self.general_error_policy,
                             holds.acks(),
                             &error,
                         );
@@ -2159,9 +2115,13 @@ impl RelayProcessorNode {
                         domain: &branch.domain,
                         node_kind: self.kind,
                         processor: &self.processor,
-                        general_error_policy: &self.general_error_policy,
+                        routing: branch.routing_snapshot.as_deref(),
+                        key: &branch.key,
+                        execution_now,
                     };
-                    reporting.fail_callback(error, instance, ack_map, &mut holds);
+                    reporting
+                        .fail_callback(error, instance, ack_map, &mut holds)
+                        .await;
                 }
             }
             let reporting = WasmCallbackReporting {
@@ -2169,7 +2129,9 @@ impl RelayProcessorNode {
                 domain: &branch.domain,
                 node_kind: self.kind,
                 processor: &self.processor,
-                general_error_policy: &self.general_error_policy,
+                routing: branch.routing_snapshot.as_deref(),
+                key: &branch.key,
+                execution_now,
             };
             reporting
                 .complete_callback(
@@ -2184,10 +2146,28 @@ impl RelayProcessorNode {
         })
     }
 
-    /// Publish the live state this branch task owns for everything outside the task to read.
+    /// Publish the live state this branch task owns for everything outside the task to read,
+    /// while the branch keeps running.
     pub(super) fn snapshot_live_state(
         &mut self,
         branch: &mut BranchRuntime,
+    ) -> error_stack::Result<(), ProcessorLiveStateError> {
+        self.publish_live_state(branch, LiveStatePublication::Running)
+    }
+
+    /// Publish the live state this branch task owns as the last state before the branch stops,
+    /// so a window's copy says it confirmed nothing after it.
+    pub(super) fn publish_final_live_state(
+        &mut self,
+        branch: &mut BranchRuntime,
+    ) -> error_stack::Result<(), ProcessorLiveStateError> {
+        self.publish_live_state(branch, LiveStatePublication::Final)
+    }
+
+    fn publish_live_state(
+        &mut self,
+        branch: &mut BranchRuntime,
+        publication: LiveStatePublication,
     ) -> error_stack::Result<(), ProcessorLiveStateError> {
         match &mut self.operation {
             RelayProcessorOperationNode::Deduplicator { keyspace, .. } => {
@@ -2195,30 +2175,54 @@ impl RelayProcessorNode {
                 Ok(())
             }
             RelayProcessorOperationNode::WindowProcessor {
-                plan,
                 state,
                 replicated_state,
                 ..
             } => {
-                if !replicated_state.generations.is_live_dirty() {
+                let changed = replicated_state.generations.is_live_dirty();
+                let publication = match publication {
+                    LiveStatePublication::Final => WindowPublication::Final,
+                    LiveStatePublication::Running => {
+                        if !changed {
+                            return Ok(());
+                        }
+                        let now = match branch.domain_clock.snapshot() {
+                            Ok(snapshot) => snapshot.now(),
+                            Err(error) => {
+                                let error =
+                                    error.change_context(WindowProcessorError::PublicationTime {
+                                        processor: self.processor.clone(),
+                                    });
+                                return Err(report_window_publication_failure(
+                                    branch,
+                                    self.kind,
+                                    &self.processor,
+                                    error,
+                                ));
+                            }
+                        };
+                        WindowPublication::Running { now }
+                    }
+                };
+                if !publication.is_due(state.last_copy, changed) {
                     return Ok(());
                 }
-                if let Err(error) =
-                    snapshot_window_processor_live_state(&self.processor, replicated_state, state)
-                {
-                    branch.runtime.handle_internal_processor_error_for_acks(
-                        &branch.domain,
+                // The window confirmed its rows as it took them in, so a publication that fails
+                // keeps every row: the failure is reported, the window stays changed, and the next
+                // publication tries again.
+                if let Err(error) = publish_window_processor_live_state(
+                    &self.processor,
+                    replicated_state,
+                    state,
+                    publication,
+                ) {
+                    replicated_state.generations.mark_live_dirty();
+                    return Err(report_window_publication_failure(
+                        branch,
                         self.kind,
                         &self.processor,
-                        &self.general_error_policy,
-                        state.entries.iter().map(|entry| &entry.message.acks),
-                        &error,
-                    );
-                    state.clear(plan);
-                    replicated_state.generations.mark_live_dirty();
-                    return Err(error.change_context(ProcessorLiveStateError {
-                        branch: BranchScope::from(&branch.key),
-                    }));
+                        error,
+                    ));
                 }
                 Ok(())
             }
@@ -2252,11 +2256,25 @@ impl RelayProcessorNode {
                 replicated_state,
                 ..
             } => {
-                if !replicated_state.generations.is_live_dirty() {
+                // A handoff moves the branch next, so its copy is final. A backup cut's branch
+                // keeps running after it; the quiesced cut itself marks the copy it archives.
+                let publication = match purpose {
+                    ProcessorCheckpointPurpose::OwnershipHandoff => WindowPublication::Final,
+                    ProcessorCheckpointPurpose::BackupCut => {
+                        WindowPublication::Running { now: execution_now }
+                    }
+                };
+                let changed = replicated_state.generations.is_live_dirty();
+                if !publication.is_due(state.last_copy, changed) {
                     return Ok(());
                 }
-                snapshot_window_processor_live_state(&self.processor, replicated_state, state)
-                    .map_err(|error| OwnershipHandoffError::checkpoint(format!("{error:#}")))
+                publish_window_processor_live_state(
+                    &self.processor,
+                    replicated_state,
+                    state,
+                    publication,
+                )
+                .map_err(|error| OwnershipHandoffError::checkpoint(format!("{error:#}")))
             }
             RelayProcessorOperationNode::WasmProcessor {
                 instance,
@@ -2357,12 +2375,7 @@ impl RelayProcessorNode {
                 .min(),
             RelayProcessorOperationNode::Correlator {
                 max_time, state, ..
-            } => state
-                .pending_left
-                .iter()
-                .chain(state.pending_right.iter())
-                .map(|entry| checked_add_duration_to_timestamp(entry.received_at, *max_time))
-                .min(),
+            } => state.next_timeout(*max_time),
             RelayProcessorOperationNode::Inferencer { .. } => None,
             RelayProcessorOperationNode::WasmProcessor { instance, .. } => {
                 wasm_instance_next_deadline(instance.as_deref())
@@ -2404,3 +2417,31 @@ impl RelayProcessorNode {
 )]
 #[path = "relay_processor_node_tests.rs"]
 mod tests;
+
+/// Whether a branch publishes its live state while it keeps running or as it stops.
+#[derive(Debug, Clone, Copy)]
+enum LiveStatePublication {
+    Running,
+    Final,
+}
+
+/// Report a window publication that failed as an internal error. It names no row, so no arm
+/// handles it and it refuses none: the window keeps every row it confirmed and publishes again
+/// next time.
+fn report_window_publication_failure(
+    branch: &BranchRuntime,
+    kind: ModelKind,
+    processor: &ModelName,
+    error: Report<WindowProcessorError>,
+) -> Report<ProcessorLiveStateError> {
+    branch.runtime.handle_internal_processor_error_for_acks(
+        &branch.domain,
+        kind,
+        processor,
+        [],
+        &error,
+    );
+    error.change_context(ProcessorLiveStateError {
+        branch: BranchScope::from(&branch.key),
+    })
+}

@@ -1,7 +1,7 @@
 //! Outside the layer order: MySQL insert isolation under contention for one shared connection.
 //!
 //! - **Owns.** Scenario table locks, server-observed insert waits, complete emitted-row checks,
-//!   certificate-required fixture users, TLS identity files and public pool-deadline observations.
+//!   certificate-required fixture users and TLS identity files.
 //! - **Depends on.** The scenario's MySQL endpoints, driver and public emitter observations.
 //! - **Must not know.** Product connection handles, insert implementation or retry decisions.
 
@@ -96,57 +96,6 @@ async fn certificate_directory(world: &mut ScenarioWorld, node: String, placehol
         "fixture key conversion failed: {}",
         String::from_utf8_lossy(&output.stderr)
     );
-}
-
-#[then(expr = "within {string} one of MySQL emitters {string} reports an exhausted pool deadline")]
-async fn pool_deadline(world: &mut ScenarioWorld, duration: String, emitters: String) {
-    pool_deadline_for_key(world, duration, emitters, "timeout_ms".to_string()).await;
-}
-
-#[then(
-    expr = "within {string} one of MySQL emitters {string} reports a {string} exhausted pool \
-            deadline"
-)]
-async fn pool_deadline_for_key(
-    world: &mut ScenarioWorld,
-    duration: String,
-    emitters: String,
-    key: String,
-) {
-    let duration = parse_duration_text(&duration).expect("the observation bound is a duration");
-    let started = Instant::now();
-    let deadline = started + duration;
-    let mut outputs = BTreeMap::new();
-    loop {
-        nervix_primitives::task::consume_budget().await;
-        let leader = current_leader_node(world).await;
-        for emitter in emitters.split(',') {
-            nervix_primitives::task::consume_budget().await;
-            let emitter = emitter.trim();
-            let output = run_plexus_commands_on_node(
-                world,
-                &leader,
-                &format!("DESCRIBE EMITTER {emitter};"),
-            )
-            .await
-            .expect("the public emitter inspection succeeds");
-            if output.contains(&format!(
-                "checking out a MySQL connection did not finish within {key}"
-            )) {
-                eprintln!(
-                    "MySQL {key} exhausted-pool diagnostic observed after {:?}",
-                    started.elapsed()
-                );
-                return;
-            }
-            outputs.insert(emitter.to_string(), output);
-        }
-        assert!(
-            Instant::now() < deadline,
-            "no MySQL pool deadline was reported: {outputs:?}"
-        );
-        nervix_primitives::time::sleep(Duration::from_millis(100)).await;
-    }
 }
 
 #[given(expr = "MySQL table {string} rejecting poison actions exists")]

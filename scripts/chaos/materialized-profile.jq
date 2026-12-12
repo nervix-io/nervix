@@ -23,9 +23,9 @@ def cells($fields):
     | from_entries;
 def section_rows:
     require(.name == "records" and .omitted_rows == 0; "missing or incomplete records section")
-    | require((.schema.fields | fields) and (.schema.branch.fields | fields)
-        and (.schema.branch.name | type == "string" and length > 0)
-        and (.schema.branch.fields | map({name, ty})) == [{name:"branch_name", ty:"String"}]
+    | require((.schema.fields | fields) and (.schema.parametrization.fields | fields)
+        and (.schema.parametrization.parametrizer | type == "string" and length > 0)
+        and (.schema.parametrization.fields | map({name, ty})) == [{name:"branch_name", ty:"String"}]
         and any(.schema.fields[]; .name == "branch_name" and .ty == "String")
         and any(.schema.fields[]; .name == "profile_version" and .ty == "I64")
         and (.watermarks.low | count) and (.watermarks.high | count)
@@ -36,7 +36,7 @@ def section_rows:
     | . as $section
     | require(.frames | type == "array"; "missing row frames")
     | .frames[]
-    | (.branch_key | cells($section.schema.branch.fields)) as $key
+    | (.branch_key | cells($section.schema.parametrization.fields)) as $key
     | require(.rows | type == "array" and length == 1; "a materialized branch must hold one row")
     | .rows[] | cells($section.schema.fields) | {key: $key, payload: .};
 def unit_rows:

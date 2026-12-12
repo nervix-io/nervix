@@ -40,6 +40,18 @@ default_jobs := num_jobs() || "4"
 help:
     just --list
 
+# Build the pinned Kani driver with the configured compiler wrapper intact.
+install-kani:
+    bash tools/kani/install.sh
+
+# Validate proof registrations without running the solver.
+validate-kani:
+    python3 scripts/kani_runner.py validate
+
+# Verify the selected proof and retain typed evidence and the raw log under target/.
+test-kani filter="":
+    python3 scripts/kani_runner.py test {{ quote(filter) }}
+
 # Start one bounded invocation and retain the caller's repository variable overrides.
 [private]
 run-with-jobs recipe jobs:
@@ -320,6 +332,7 @@ test: tests-deps build-client-jvm-tests build-client-ruby build-client-c-suites
         nervix-primitives
         nervix-rate-limit
         nervix-relay-channel
+        nervix-storage-keys
         nervix-tls
         nervix-scenarios
         nervix-server
@@ -344,6 +357,7 @@ test: tests-deps build-client-jvm-tests build-client-ruby build-client-c-suites
         --package nervix-paced-simulation \
         --package nervix-rate-limit \
         --package nervix-relay-channel \
+        --package nervix-storage-keys \
         --package nervix-tls \
         --package nervix-wasm
     cargo test --all-targets --features native --package nervix-primitives
@@ -465,6 +479,13 @@ test-entity-labels *args: build-deps build-plexus-format build-test-cli build-de
     set -euo pipefail
     export ORT_DYLIB_PATH="$(bash scripts/download_onnxruntime.sh --print-path)"
     cargo test --package nervix-scenarios --test scenarios -- --input "{{ justfile_directory() }}/tests/features/runtime/entity_labels.feature" {{ quote(args) }}
+
+# Exercise the storage key document on one and three nodes: derivation, replacement and reporting.
+test-storage-keys-scenarios *args: build-deps build-plexus-format build-test-cli build-deadlock-report
+    #!/usr/bin/env bash
+    set -euo pipefail
+    export ORT_DYLIB_PATH="$(bash scripts/download_onnxruntime.sh --print-path)"
+    cargo test --package nervix-scenarios --test scenarios -- --input "{{ justfile_directory() }}/tests/features/cluster/storage_keys.feature" {{ quote(args) }}
 
 # Exercise authenticated producer metadata without preparing unrelated host-language drivers.
 test-client-producer-metadata *args: build-deps build-plexus-format build-test-cli build-deadlock-report
@@ -648,6 +669,24 @@ test-outward-tls-policy *args: build-deps build-plexus-format build-test-cli bui
     set -euo pipefail
     export ORT_DYLIB_PATH="$(bash scripts/download_onnxruntime.sh --print-path)"
     cargo test --package nervix-scenarios --test scenarios -- --input tests/features/cluster/outward_tls_policy.feature {{ quote(args) }}
+
+# Sign Kafka ingestors and emitters in over TLS with the certificate authority alone, a SCRAM-SHA-512
+# password and an OIDC token, without preparing unrelated paced client drivers, on one AWS-LC build:
+# `ordinary`, or `fips`, the server's FIPS build, whose librdkafka and the libcurl beneath its OIDC
+# token requests run on AWS-LC's FIPS module.
+test-kafka-sign-in build="ordinary" *args: build-deps build-plexus-format build-test-cli build-deadlock-report
+    #!/usr/bin/env bash
+    set -euo pipefail
+    export ORT_DYLIB_PATH="$(bash scripts/download_onnxruntime.sh --print-path)"
+    cargo test --package nervix-scenarios --test scenarios {{ server_build_features(build) }} -- \
+        --input {{ quote(justfile_directory() / "tests/features/runtime/kafka_{authentication,tls_resource_mounts}.feature") }} \
+        {{ quote(args) }}
+
+server_build_features(build) := if build == "ordinary" { "" } else if build == "fips" { "--features nervix-server/fips" } else { error("the AWS-LC build is ordinary or fips, not " + build) }
+
+# Guard Kafka OIDC sign-in when curl opens sockets above FD_SETSIZE.
+test-kafka-sign-in-high-fd: build-deps build-plexus-format build-test-cli build-deadlock-report
+    python3 scripts/test_kafka_sign_in_high_fd.py
 
 # Exercise the WASM engine settings and guest limits through their server owners: the command
 # line, DESCRIBE CLUSTER, DESCRIBE WASM PROCESSOR, the registry's archived Models and the runtime.
@@ -877,6 +916,14 @@ test-inferencer-owners filter="runtime::inferencer" *args: build-deps
     export ORT_DYLIB_PATH="$(bash scripts/download_onnxruntime.sh --print-path)"
     cargo test --package nervix-server --features testing --lib {{ quote(filter) }} -- {{ quote(args) }}
 
+# Run the processor unit owner tests: its supervisor loop and the heavy steps beside it, its branch
+# tasks and restores, its partition moves and its part in a WASM reset.
+test-processor-unit-owners filter="runtime::processor_" *args: build-deps
+    #!/usr/bin/env bash
+    set -euo pipefail
+    export ORT_DYLIB_PATH="$(bash scripts/download_onnxruntime.sh --print-path)"
+    cargo test --package nervix-server --features testing --lib {{ quote(filter) }} -- {{ quote(args) }}
+
 # Verify inference resource replacement without traversing unrelated features or build artifacts.
 test-inferencer-rebinding *args: build-deps
     #!/usr/bin/env bash
@@ -955,6 +1002,8 @@ test-emitter-outcome-owners *args: build-deps
     export ORT_DYLIB_PATH="$(bash scripts/download_onnxruntime.sh --print-path)"
     cargo test --package nervix-server --features testing --lib metrics::connector {{ quote(args) }}
     cargo test --package nervix-server --features testing --lib runtime::emitter_publishing::tests::interaction_metrics {{ quote(args) }}
+    cargo test --package nervix-server --features testing --lib runtime::emitter_record_writes {{ quote(args) }}
+    cargo test --package nervix-server --features testing --lib runtime::emitter_lost_in_flight {{ quote(args) }}
     cargo test --package nervix-server --features testing --lib runtime::emitter_task::tests::emitter_outcomes {{ quote(args) }}
     cargo test --package nervix-server --features testing --lib runtime::shared_clients::tests {{ quote(args) }}
 
@@ -1318,6 +1367,11 @@ bench-window-sketches *args: build-web-console
 bench-window-collection *args: build-web-console
     cargo bench --package nervix-server --bench window_collection --features benchmarks -- {{ args }}
 
+# Measure admitting rows that each carry an acknowledgement root into a window and stepping past
+# them, at 64 and 4,096 rows per batch.
+bench-window-row-admission *args: build-web-console
+    cargo bench --package nervix-server --bench window_row_admission --features benchmarks -- {{ args }}
+
 # Measure the checked integer SIMD kernels beside the lane loop they replaced, over one 1,024-lane
 # run each. Extra arguments are forwarded to Criterion.
 bench-checked-lanes *args:
@@ -1519,6 +1573,29 @@ test-wasm-state-reset *args: build-web-console wasm-processor-guests download-on
     cargo test --package nervix-scenarios --test scenarios -- \
         --input tests/features/runtime/wasm_state_reset.feature "$@"
 
+# Hold every node's state-read memory full while WASM guests run on in-process one- and three-node
+# clusters: a new branch's guest waits for room and holds its input back while a running branch
+# keeps going, then continues and loses nothing once the memory is released.
+[positional-arguments]
+test-wasm-guest-memory *args: build-web-console wasm-processor-guests download-onnxruntime
+    #!/usr/bin/env bash
+    set -euo pipefail
+    export ORT_DYLIB_PATH="$(bash scripts/download_onnxruntime.sh --print-path)"
+    cargo test --package nervix-scenarios --test scenarios -- \
+        --input tests/features/runtime/wasm_guest_memory.feature "$@"
+
+# Measure the WASM guest memory charge through the configured compiler cache: the WASM host's unit
+# and integration tests, the server's WASM owner tests with an ownership move's restore proof, and
+# the public scenario that holds every node's state-read memory full.
+coverage-wasm-guest-memory output: coverage-clean-profiles build-web-console wasm-processor-guests download-onnxruntime
+    #!/usr/bin/env bash
+    set -euo pipefail
+    export ORT_DYLIB_PATH="$(bash scripts/download_onnxruntime.sh --print-path)"
+    cargo llvm-cov --no-report --package nervix-wasm --lib --tests
+    cargo llvm-cov --no-report --package nervix-server --features testing --lib -- runtime::wasm runtime::state_replication::wasm_processor_state
+    cargo llvm-cov --no-report --package nervix-scenarios --test scenarios -- --input {{ quote(justfile_directory() / "tests/features/runtime/wasm_guest_memory.feature") }} --retry 0
+    cargo llvm-cov report --no-default-ignore-filename-regex --lcov --output-path {{ quote(output) }}
+
 # Verify every processor/emitter acknowledgement clause through public CREATE and SHOW CREATE.
 [positional-arguments]
 test-acknowledgement-clauses *args: generate-test-onnx download-onnxruntime build-web-console wasm-processor-guests build-test-cli
@@ -1702,9 +1779,19 @@ test-subscription-rows: tests-deps
     export ORT_DYLIB_PATH="$(bash scripts/download_onnxruntime.sh --print-path)"
     cargo test --features benchmarks,testing --lib subscription_row:: -- --nocapture
 
+# The page coordination every state inspection shares on the node: what a read keeps between
+# pages, and its projection written within the session limit.
+test-inspection-pages filter="application::observation::inspection_pages" *args: build-deps
+    cargo test --package nervix-server --features testing --lib {{ quote(filter) }} -- {{ quote(args) }}
+
 # Focused production listener owners, without running the full server unit suite.
 test-listener-owners *args: build-deps
     cargo test --package nervix-server --features testing --lib {{ args }}
+
+# Measure the same focused listener owners, for a patch confined to the public listeners, through
+# the configured compiler cache.
+coverage-listener-owners output *args: build-deps
+    cargo llvm-cov --no-clean --package nervix-server --features testing --lib --no-default-ignore-filename-regex --lcov --output-path {{ quote(output) }} -- {{ args }}
 
 # Type-check one workspace package and all of its targets without building binaries. Extra
 # arguments are forwarded to Cargo, so a server check can add `--features testing`.
@@ -1966,7 +2053,7 @@ test-deadlock-probes features="deloxide" *args:
 # The packages whose `shuttle_` checks `test-shuttle` explores, as the Shuttle inventory lists them,
 # and whose test builds `shuttle-clippy-targets` lints. scripts/tests/test_shuttle_checks.py holds
 # this list to the inventory.
-shuttle_test_packages := ["nervix-tls", "nervix-execution", "nervix-interconnect", "nervix-client-core", "nervix-connector", "nervix-connector-kafka", "nervix-connector-mqtt", "nervix-connector-rabbitmq", "nervix-connector-redis", "nervix-connector-sqs", "nervix-connector-syslog", "nervix-connector-websockets", "nervix-consensus", "nervix-server", "nervix-deadlock", "nervix-rate-limit", "nervix-relay-channel"]
+shuttle_test_packages := ["nervix-tls", "nervix-execution", "nervix-interconnect", "nervix-client-core", "nervix-connector", "nervix-connector-kafka", "nervix-connector-mqtt", "nervix-connector-rabbitmq", "nervix-connector-redis", "nervix-connector-sqs", "nervix-connector-syslog", "nervix-connector-websockets", "nervix-consensus", "nervix-server", "nervix-deadlock", "nervix-rate-limit", "nervix-relay-channel", "nervix-storage-keys"]
 
 # Explore every registered Shuttle check of a production owner, each in its own process: under the
 # exploration it declares, then under the uncontrolled-nondeterminism detector. The inventory in
@@ -2329,6 +2416,11 @@ test-otel-declarations:
     cargo test --package nervix-models --lib --features arrow connector::otel::
     cargo test --package nervix-plexus --lib emitter::
 
+# Run the storage key provider's owner tests: documents, replacement rules, derivation and the
+# metadata authority.
+test-storage-keys *args:
+    cargo test --package nervix-storage-keys --lib -- {{ args }}
+
 # Run the cryptography boundary's provider, signing, digest and randomness unit tests.
 test-crypto *args:
     cargo test --package nervix-crypto --lib -- {{ args }}
@@ -2344,7 +2436,7 @@ test-signature-vectors build="ordinary":
     cargo test --package nervix-crypto --package nervix-licensing-protocol --lib {{ aws_lc_build_features(build) }}
 
 # Rewrite the signature vectors one AWS-LC build signs, `ordinary` or `fips`: the boundary's P-256
-# signature and a compact JWS of every licensing document type. ECDSA signatures are randomized, so
+# signature and the ML-DSA-65 licensing documents. AWS-LC uses randomized signatures in both cases, so
 # every run writes new vectors. When a signed document's shape changes, rewrite and commit both
 # builds' vectors together; `just test-signature-vectors` on either build then verifies both.
 signature-vectors build:
@@ -2372,9 +2464,22 @@ test-crypto-scenarios *args: build-deps build-plexus-format build-test-cli build
 test-interconnect *args:
     cargo test --package nervix-interconnect --lib -- {{ args }}
 
+# Exercise cluster peer admission and credential rotation on the selected AWS-LC build.
+test-interconnect-scenarios build="ordinary" *args: build-deps build-plexus-format build-test-cli build-deadlock-report
+    #!/usr/bin/env bash
+    set -euo pipefail
+    export ORT_DYLIB_PATH="$(bash scripts/download_onnxruntime.sh --print-path)"
+    cargo test --package nervix-scenarios --test scenarios {{ server_build_features(build) }} -- \
+        --input {{ quote(justfile_directory() / "tests/features/cluster/internal_tls.feature") }} \
+        --concurrency 2 --retry 0 {{ quote(args) }}
+
 # Run the interconnect's API examples, optionally matching one API.
 test-interconnect-docs filter="":
     cargo test --package nervix-interconnect --doc {{ quote(filter) }}
+
+# Exercise the fixed FIPS interconnect profile with OpenSSL 3.5 as each TLS peer.
+test-interconnect-openssl:
+    cargo test --package nervix-interconnect --features nervix-crypto/fips --lib -- --ignored tests::fips_tls::
 
 # Run the resolver's unit tests and its focused protocol tests, which ask local DNS authorities the
 # tests start themselves.
@@ -2995,6 +3100,7 @@ test-coverage-binaries: tests-deps
         nervix-primitives
         nervix-rate-limit
         nervix-relay-channel
+        nervix-storage-keys
         nervix-tls
         nervix-scenarios
         nervix-server
@@ -3043,6 +3149,7 @@ test-coverage-binaries: tests-deps
         --package nervix-paced-simulation \
         --package nervix-rate-limit \
         --package nervix-relay-channel \
+        --package nervix-storage-keys \
         --package nervix-tls \
         --package nervix-wasm
     coverage --all-targets --features native --package nervix-primitives
@@ -3336,6 +3443,44 @@ coverage-release-evidence:
     coverage=(uvx --from coverage==7.11.0 coverage)
     "${coverage[@]}" run --data-file "{{ cargo_target_dir }}/release-evidence-coverage/python.coverage" --branch --source=scripts.release_evidence,scripts.tests.test_release_evidence -m unittest scripts.tests.test_release_evidence
     "${coverage[@]}" lcov --data-file "{{ cargo_target_dir }}/release-evidence-coverage/python.coverage" -o "{{ cargo_target_dir }}/release-evidence-coverage/python.lcov"
+
+# Hold tests/fips-module.toml to the repository: Cargo.lock selects exactly the pinned
+# aws-lc-fips-sys version and checksum, the symbol prefix follows that version, every target names
+# a stage its Dockerfile defines, and the crate's source, when Cargo has downloaded it, bundles the
+# pinned AWS-LC commit. The check's own tests run first, so a rule that stopped refusing its
+# negative fixture fails here too.
+validate-fips-module:
+    python3 -m unittest --quiet scripts.tests.test_fips_module scripts.tests.test_fips_services
+    python3 -m scripts.fips_module check
+    python3 -m scripts.fips_services check
+
+# Decide which FIPS image targets a release on a date may claim the validated AWS-LC module for,
+# with every reason one may not. Pass `--image FILE` for each image's evidence, `--target ID` to
+# judge fewer targets and `--json` for a machine-readable verdict; exits 1 when a target may not.
+fips-module-release as_of *args:
+    python3 -m scripts.fips_module release --as-of {{ quote(as_of) }} {{ args }}
+
+# Classify one deployment of a FIPS image, from the image's and the host's evidence, as tested,
+# ported or ported with written confirmation; exits 1 with every reason when it has no claim.
+fips-module-deployment as_of image host *args:
+    python3 -m scripts.fips_module deployment --as-of {{ quote(as_of) }} --image {{ quote(image) }} --host {{ quote(host) }} {{ args }}
+
+# Require service review evidence for each selected immutable release image.
+fips-services-release as_of revision evidence *args:
+    python3 -m scripts.fips_services release --as-of {{ quote(as_of) }} --revision {{ quote(revision) }} --evidence {{ quote(evidence) }} {{ args }}
+
+# Print the fingerprints a review records after inspecting a candidate's evidence.
+fips-service-evidence-hashes candidate:
+    python3 -m scripts.fips_services hashes {{ quote(candidate) }}
+
+# Retain the FIPS module check's own measured line coverage beside the other Python tooling.
+coverage-fips-module:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    mkdir -p "{{ cargo_target_dir }}/fips-module-coverage"
+    coverage=(uvx --from coverage==7.11.0 coverage)
+    "${coverage[@]}" run --data-file "{{ cargo_target_dir }}/fips-module-coverage/python.coverage" --branch --source=scripts.fips_module,scripts.fips_services,scripts.fips_service_artifacts,scripts.tests.test_fips_module,scripts.tests.test_fips_services -m unittest scripts.tests.test_fips_module scripts.tests.test_fips_services
+    "${coverage[@]}" lcov --data-file "{{ cargo_target_dir }}/fips-module-coverage/python.coverage" -o "{{ cargo_target_dir }}/fips-module-coverage/python.lcov"
 
 # Exercise line accounting, Git source changes and advisory comment publication.
 test-patch-coverage:
@@ -4044,8 +4189,10 @@ bench-smoke-bodies:
     cargo bench --profile dev --package nervix-server --bench wasm_checkpoint --features benchmarks -- --test
     cargo bench --profile dev --package nervix-server --bench task_handles --features benchmarks -- target/task-handles-smoke.json
     cargo bench --profile dev --package nervix-server --bench state_replication --features benchmarks -- --test
+    cargo bench --profile dev --package nervix-server --bench processor_branches --features benchmarks -- --test
     cargo bench --profile dev --package nervix-server --bench window_sketches --features benchmarks -- --test
     cargo bench --profile dev --package nervix-server --bench window_collection --features benchmarks -- --test
+    cargo bench --profile dev --package nervix-server --bench window_row_admission --features benchmarks -- --test
     ORT_DYLIB_PATH="$(bash scripts/download_onnxruntime.sh --print-path)" cargo bench --profile dev --package nervix-server --bench inferencer --features benchmarks -- --test
     cargo bench --profile dev --package nervix-columnar-json --bench json_encode -- --test
     cargo bench --profile dev --package nervix-simd-kernels --bench constant_division -- --test
@@ -4059,8 +4206,9 @@ bench-smoke-bodies:
     just bench-state-inspection-bodies
 
 # Measure the data-plane work a node admits through its bounded executor, as the runtime submits it:
-# one parametrized input prepared into its branch batches, and an emitter batch encoded through a JAQ
-# transformation. Extra arguments are forwarded to Criterion.
+# one parametrized input prepared into its branch batches, an emitter batch encoded through a JAQ
+# transformation, and a JSON payload decoded through a JAQ codec's ON INGESTION program into ingest
+# groups. Extra arguments are forwarded to Criterion.
 bench-admitted-work *args: build-web-console
     cargo bench --package nervix-server --bench admitted_work --features benchmarks -- {{ args }}
 
@@ -4130,6 +4278,12 @@ coverage-emitter-flush output="target/emitter-flush.lcov": build-web-console
 # one batch at 1, 64, and 1,024 rows. Extra arguments are forwarded to Criterion.
 bench-relay-interaction *args: build-web-console
     cargo bench --package nervix-server --bench relay_interaction --features benchmarks -- {{ args }}
+
+# Measure what a processor branch task spends on each batch it handles, through a junction, a
+# reorderer that releases what it holds every millisecond, and a correlator whose right batches
+# match its left ones, at 1, 16 and 256 rows. Extra arguments are forwarded to Criterion.
+bench-processor-branches *args: build-web-console
+    cargo bench --package nervix-server --bench processor_branches --features benchmarks -- {{ args }}
 
 # Measure the branch owner a relay owner task holds: batches for established branches, which
 # publish nothing, and branch churn, which creates, evicts and publishes once per batch.
@@ -4468,11 +4622,11 @@ clippy_shuttle_connector_packages_3 := [
     "nervix-connector-websockets",
 ]
 
-clippy_shuttle_runtime_packages := ["nervix-tls", "nervix-client-core", "nervix-execution", "nervix-interconnect", "nervix-wasm", "nervix-rate-limit", "nervix-relay-channel"]
+clippy_shuttle_runtime_packages := ["nervix-tls", "nervix-client-core", "nervix-execution", "nervix-interconnect", "nervix-wasm", "nervix-rate-limit", "nervix-relay-channel", "nervix-storage-keys"]
 
 # Every package `test-shuttle` explores, in two lanes: the runtime and server, and the connectors.
 # scripts/tests/test_shuttle_checks.py holds the two to an exact partition of shuttle_test_packages.
-clippy_shuttle_test_packages_1 := ["nervix-tls", "nervix-execution", "nervix-interconnect", "nervix-client-core", "nervix-consensus", "nervix-server", "nervix-deadlock", "nervix-rate-limit", "nervix-relay-channel"]
+clippy_shuttle_test_packages_1 := ["nervix-tls", "nervix-execution", "nervix-interconnect", "nervix-client-core", "nervix-consensus", "nervix-server", "nervix-deadlock", "nervix-rate-limit", "nervix-relay-channel", "nervix-storage-keys"]
 
 clippy_shuttle_test_packages_2 := [
     "nervix-connector",
@@ -4523,7 +4677,7 @@ clippy-lane-ordinary-foundation-2: *(clippy-target "ordinary-foundation-2" *clip
 [private]
 clippy-lane-ordinary-foundation-3: \
     *(clippy-target "ordinary-foundation-3" *clippy_foundation_packages_3 ["--all-features", "--all-targets"]) \
-    *(clippy-target "ordinary-foundation-3" *["nervix-execution", "nervix-model-harness", "nervix-rate-limit", "nervix-relay-channel", "nervix-tls", "nervix-wasm"] ["--all-targets"]) \
+    *(clippy-target "ordinary-foundation-3" *["nervix-execution", "nervix-model-harness", "nervix-rate-limit", "nervix-relay-channel", "nervix-storage-keys", "nervix-tls", "nervix-wasm"] ["--all-targets"]) \
     (clippy-target "ordinary-foundation-3" "nervix-deadlock" ["--all-targets", "--features", "report-tool"])
 
 [private]
@@ -4919,7 +5073,7 @@ coverage-typed-ratchet-python: typed-ratchet-source-build install-cargo-crap tes
 validate jobs=default_jobs: (run-with-jobs "validate-targets" jobs)
 
 [private]
-validate-targets: fmt lint-targets validate-skill validate-client-suites validate-plexus-docs validate-connector-capabilities validate-connector-matrix validate-clock-boundaries validate-typed-errors validate-primitive-boundary validate-execution-mode-dependencies validate-execution-mode-conflicts validate-dns-dependencies ratchet validate-deloxide-applicability test-go-ci-tool
+validate-targets: fmt lint-targets validate-skill validate-client-suites validate-plexus-docs validate-connector-capabilities validate-connector-matrix validate-clock-boundaries validate-typed-errors validate-primitive-boundary validate-execution-mode-dependencies validate-execution-mode-conflicts validate-dns-dependencies ratchet validate-deloxide-applicability test-go-ci-tool validate-fips-module validate-kani
 
 # Check each connector as a consumer root. Cargo tree limits feature unification to that root;
 # the full workspace build alone can hide a missing resolver feature in a leaf connector.
@@ -5047,7 +5201,7 @@ validate-ci-shard-1: validate-ci-shard-1-checks
 validate-ci-shard-2: validate-ci-shard-2-checks ratchet validate-deloxide-applicability
 
 [private, parallel]
-validate-ci-shard-1-checks: fmt-check validate-ci-shard-1-lints validate-skill validate-client-suites validate-plexus-docs validate-connector-capabilities validate-connector-matrix validate-clock-boundaries validate-typed-errors validate-primitive-boundary validate-execution-mode-dependencies validate-execution-mode-conflicts validate-dns-dependencies test-go-ci-tool
+validate-ci-shard-1-checks: fmt-check validate-ci-shard-1-lints validate-skill validate-client-suites validate-plexus-docs validate-connector-capabilities validate-connector-matrix validate-clock-boundaries validate-typed-errors validate-primitive-boundary validate-execution-mode-dependencies validate-execution-mode-conflicts validate-dns-dependencies test-go-ci-tool validate-fips-module validate-kani
 
 [private, parallel]
 validate-ci-shard-2-checks: validate-ci-shard-2-lints typed-ratchet-build typed-ratchet-source-build install-cargo-crap
@@ -5663,22 +5817,24 @@ coverage-chaos-binding:
     PYTHONDONTWRITEBYTECODE=1 uvx --from coverage==7.11.0 coverage run --data-file "{{ cargo_target_dir }}/chaos-binding-coverage/python.coverage" --branch --source=scripts.chaos.binding_client,scripts.chaos.binding_evidence,scripts.chaos.install_binding -m unittest scripts.chaos.tests.test_binding
     uvx --from coverage==7.11.0 coverage lcov --data-file "{{ cargo_target_dir }}/chaos-binding-coverage/python.coverage" -o "{{ cargo_target_dir }}/chaos-binding-coverage/python.lcov"
 
-# Build the binding tool image from a canonical prepared wheel; a chaos run compiles nothing.
-build-chaos-client-image tag="nervix:chaos-client": build-client-python
-    just cargo_target_dir={{ quote(cargo_target_dir) }} package-chaos-client-image {{ quote(tag) }}
+# Build the binding tool image before an experiment, so a chaos run compiles nothing: a debug wheel
+# of this checkout, compiled in the Amazon Linux 2023 builder with its kache, installed offline
+# into the chaos-client runtime.
+build-chaos-client-image tag="nervix:chaos-client":
+    just docker-build-linux chaos-client 23 {{ quote(tag) }} linux/amd64 false "" "" "" chaos-client
 
-# Package the exact wheel build-client-python prepared, without compiling during an experiment.
-package-chaos-client-image tag="nervix:chaos-client":
+# Compile what a local chaos recipe lays over an available image, in the Amazon Linux 2023 builder
+# with its kache, for this host's architecture, and export the files to `output`.
+[private]
+docker-build-local-artifacts selection output:
     #!/usr/bin/env bash
     set -euo pipefail
-    revision="$(git rev-parse HEAD)"
-    if [[ -n "$(git status --porcelain --untracked-files=no)" ]]; then
-        revision="${revision}-dirty"
-    fi
-    docker buildx build -f Dockerfile.debian --target chaos-client-local --load \
-        --build-context chaos-wheels={{ quote(cargo_target_dir + "/client-conformance/wheels") }} \
-        --build-arg "NERVIX_SOURCE_REVISION=${revision}" \
-        --label "org.opencontainers.image.revision=${revision}" --tag {{ quote(tag) }} .
+    case "$(uname -m)" in
+        x86_64) platform=linux/amd64 ;;
+        aarch64 | arm64) platform=linux/arm64 ;;
+        *) echo "no Amazon Linux 2023 build for host architecture $(uname -m)" >&2; exit 1 ;;
+    esac
+    just docker-build-linux local-artifacts 23 "" "${platform}" false "" "" "" {{ quote(selection) }} {{ quote(output) }}
 
 # Retain shell coverage of the endpoint route and WebSocket verifier controls.
 coverage-chaos-endpoint-verifiers:
@@ -5720,6 +5876,11 @@ test-chaos-graceful-stop:
 # failures without the other external harness checks.
 test-chaos-key-failures:
     exec bash scripts/chaos/tests/key-failures-self-test.sh
+
+# Run the window-terminal option checks, its burst generator, its expected results and its strict
+# verdict without the other external harness checks.
+test-chaos-window-terminal:
+    exec bash scripts/chaos/tests/window-terminal-self-test.sh
 
 # Retain shell coverage of the lifetimes verifier controls.
 coverage-chaos-lifetimes-verifiers:
@@ -5790,21 +5951,21 @@ build-server:
     CARGO_TARGET_DIR={{ cargo_target_dir }}/server cargo build {{ release_flag }} --package nervix-server --bin nervix-server
 
 # Reuse an already available packaged image's runtime libraries for a local Chaos candidate.
-# The two binaries are built from this checkout in the ordinary target directory, then stripped
-# into a small, temporary Docker context so the source tree is never sent to the builder.
+# The two binaries of this checkout are built in the Amazon Linux 2023 builder, with its kache and
+# the build_mode profile, so they use the image's own C library, then stripped into a small,
+# temporary Docker context so the source tree is never sent to the overlay build.
 build-chaos-local-image tag="nervix:backup-local" base="nervix:chaos-current":
     #!/usr/bin/env bash
     set -euo pipefail
-    cargo build {{ release_flag }} --package nervix-server --bin nervix-server --package nervix-cli --bin nervix-cli
     revision="$(git rev-parse HEAD)"
     checkout_status="$(git status --porcelain --untracked-files=no)"
     if [[ -n "${checkout_status}" ]]; then
         revision="${revision}-dirty"
     fi
+    mkdir -p {{ quote(cargo_target_dir) }}
     stage="$(mktemp -d {{ quote(cargo_target_dir + "/backup-chaos-image.XXXXXX") }})"
     trap 'rm -rf "${stage}"' EXIT
-    install -m 755 {{ quote(cargo_target_dir + "/" + build_mode + "/nervix-server") }} "${stage}/nervix-server"
-    install -m 755 {{ quote(cargo_target_dir + "/" + build_mode + "/nervix-cli") }} "${stage}/nervix-cli"
+    just docker-build-local-artifacts {{ quote(build_mode) }} "${stage}"
     llvm-strip-23 "${stage}/nervix-server" "${stage}/nervix-cli"
     cat >"${stage}/Dockerfile" <<'EOF'
     ARG BASE
@@ -5818,29 +5979,25 @@ build-chaos-local-image tag="nervix:backup-local" base="nervix:chaos-current":
 
 # Overlay a diagnostic server of one Deloxide selection, built in release mode from this checkout,
 # with this checkout's CLI and the evidence report tool, on an already available packaged image, for
-# a local Chaos run of a diagnostic image. Its labels name the selection and this checkout's revision,
-# as `docker-build-diagnostic` does for the image CI runs.
-build-chaos-diagnostic-image tag="nervix:diagnostic-local" base="ghcr.io/nervix-io/nervix:debian-latest" selection="deloxide-order": build-web-console
+# a local Chaos run of a diagnostic image. All three are built in the Amazon Linux 2023 builder with
+# its kache. Its labels name the selection and this checkout's revision, as `docker-build-diagnostic`
+# does for the image CI runs.
+build-chaos-diagnostic-image tag="nervix:diagnostic-local" base="ghcr.io/nervix-io/nervix:al2023-latest" selection="deloxide-order":
     #!/usr/bin/env bash
     set -euo pipefail
     case {{ quote(selection) }} in
         deloxide | deloxide-order | deloxide-stress) ;;
         *) echo "unknown diagnostic selection: {{ selection }}" >&2; exit 2 ;;
     esac
-    CARGO_TARGET_DIR={{ quote(cargo_target_dir + "/deloxide") }} cargo build --release \
-        --package nervix-server --bin nervix-server --features {{ quote(selection) }}
-    cargo build --release --package nervix-cli --bin nervix-cli
-    cargo build --release --package nervix-deadlock --features report-tool --bin nervix-deadlock-report
     revision="$(git rev-parse HEAD)"
     checkout_status="$(git status --porcelain --untracked-files=no)"
     if [[ -n "${checkout_status}" ]]; then
         revision="${revision}-dirty"
     fi
+    mkdir -p {{ quote(cargo_target_dir) }}
     stage="$(mktemp -d {{ quote(cargo_target_dir + "/diagnostic-chaos-image.XXXXXX") }})"
     trap 'rm -rf "${stage}"' EXIT
-    install -m 755 {{ quote(cargo_target_dir + "/deloxide/release/nervix-server") }} "${stage}/nervix-server"
-    install -m 755 {{ quote(cargo_target_dir + "/release/nervix-cli") }} "${stage}/nervix-cli"
-    install -m 755 {{ quote(cargo_target_dir + "/release/nervix-deadlock-report") }} "${stage}/nervix-deadlock-report"
+    just docker-build-local-artifacts {{ quote(selection) }} "${stage}"
     llvm-strip-23 "${stage}/nervix-server" "${stage}/nervix-cli" "${stage}/nervix-deadlock-report"
     cat >"${stage}/Dockerfile" <<'EOF'
     ARG BASE
@@ -5991,24 +6148,25 @@ test-onnxruntime-docker:
     mkdir -p target
     fixture_context="$(mktemp -d "${PWD}/target/onnxruntime-docker.XXXXXX")"
     trap 'rm -rf "${fixture_context}"' EXIT
-    mkdir -p "${fixture_context}/artifacts/nervix-server.bundle"
+    # The release targets copy the builder's /artifacts/release.
+    mkdir -p "${fixture_context}/artifacts/release/nervix-server.bundle"
     for binary in nervix-server nervix-cli nervix-plexus-format; do
-        cat > "${fixture_context}/artifacts/${binary}" <<'SH'
+        cat > "${fixture_context}/artifacts/release/${binary}" <<'SH'
     #!/bin/sh
     basename "$0"
     SH
-        chmod +x "${fixture_context}/artifacts/${binary}"
+        chmod +x "${fixture_context}/artifacts/release/${binary}"
     done
-    printf 'Sonic bundle fixture\n' > "${fixture_context}/artifacts/nervix-server.bundle/manifest"
+    printf 'Sonic bundle fixture\n' > "${fixture_context}/artifacts/release/nervix-server.bundle/manifest"
     for variant in cpu cuda; do
-        base=debian-base
+        base=al2023-base
         if [[ "${variant}" == cuda ]]; then
             base=cuda-base
         fi
-        docker buildx build -f Dockerfile.debian --target "${base}" --platform linux/amd64 \
+        docker buildx build -f Dockerfile.al2023 --target "${base}" --platform linux/amd64 \
             --load --tag "nervix:onnxruntime-${variant}-base-check" .
         image="nervix:onnxruntime-${variant}-check"
-        docker buildx build -f Dockerfile.debian --target "${variant}" --platform linux/amd64 \
+        docker buildx build -f Dockerfile.al2023 --target "${variant}" --platform linux/amd64 \
             --build-context "builder=${fixture_context}" --load --tag "${image}" .
         test "$(docker run --rm "${image}")" = nervix-server
         docker run --rm --entrypoint /bin/sh "${image}" -c '
@@ -6016,7 +6174,7 @@ test-onnxruntime-docker:
             if test -f /usr/local/lib/libonnxruntime_providers_cuda.so; then
                 ldconfig -p | grep -F libcudnn.so.9
             fi
-            for library in /usr/local/lib/libonnxruntime*.so /usr/lib/x86_64-linux-gnu/libcudnn*.so.9; do
+            for library in /usr/local/lib/libonnxruntime*.so /usr/lib64/libcudnn*.so.9; do
                 test -f "${library}" || continue
                 dependencies="$(ldd "${library}")"
                 printf "%s\n%s\n" "${library}" "${dependencies}"
@@ -6041,38 +6199,48 @@ test-onnxruntime-docker:
         rows = [json.loads(line) for line in result.splitlines()]
         return [row["CreatedBy"] for row in reversed(rows) if int(row["Size"]) > 0]
 
-    debian = layers("nervix:onnxruntime-cpu-base-check")
+    al2023 = layers("nervix:onnxruntime-cpu-base-check")
     cuda = layers("nervix:onnxruntime-cuda-base-check")
-    if cuda[:len(debian)] != debian or len(cuda) != len(debian) + 1:
-        raise SystemExit("CUDA must add exactly one filesystem layer directly above Debian")
-    for variant, base in (("cpu", debian), ("cuda", cuda)):
+    if cuda[:len(al2023)] != al2023 or len(cuda) != len(al2023) + 1:
+        raise SystemExit("CUDA must add exactly one filesystem layer directly above Amazon Linux 2023")
+    for variant, base in (("cpu", al2023), ("cuda", cuda)):
         image = f"nervix:onnxruntime-{variant}-check"
         runtime = layers(image)
         if runtime[:len(base)] != base or len(runtime) <= len(base):
             raise SystemExit(f"{variant}: Nervix runtime layers must follow the selected base")
         first_runtime_layer = " ".join(filesystem_history(image)[len(base)].split())
         command = first_runtime_layer.partition(" /bin/sh -c ")[2]
-        if not command.startswith("apt-get update && apt-get upgrade -y"):
-            raise SystemExit(f"{variant}: Debian updates must immediately follow the selected base")
+        if not command.startswith("microdnf --releasever=latest upgrade -y"):
+            raise SystemExit(f"{variant}: Amazon Linux updates must immediately follow the selected base")
 
     if layers("nervix:onnxruntime-cpu-check")[-4:] != layers("nervix:onnxruntime-cuda-check")[-4:]:
         raise SystemExit("CPU and CUDA targets must share the Nervix binary and bundle layers")
 
     cuda_base = "nervix:onnxruntime-cuda-base-check"
-    held = subprocess.check_output([
-        "docker", "run", "--rm", "--entrypoint", "apt-mark", cuda_base, "showhold",
+    repository = subprocess.check_output([
+        "docker", "run", "--rm", "--entrypoint", "cat", cuda_base, "/etc/yum.repos.d/cuda-amzn2023.repo",
     ], text=True).splitlines()
-    if not held:
-        raise SystemExit("CUDA packages must be held at their pinned versions")
+    if "enabled=0" not in repository:
+        raise SystemExit("NVIDIA's repository must be disabled once the pinned CUDA packages are installed")
 
+    # NVIDIA's packages name no vendor: they are the packages its repository key, D42D0685, signed.
     def cuda_versions(image):
-        return subprocess.check_output([
-            "docker", "run", "--rm", "--entrypoint", "dpkg-query", image,
-            "-W", "-f=${Package}=${Version}\\n", *held,
-        ], text=True)
-    if cuda_versions(cuda_base) != cuda_versions("nervix:onnxruntime-cuda-check"):
-        raise SystemExit("Debian upgrades must preserve the pinned CUDA package versions")
-    print("Verified CPU/CUDA final targets, shared Nervix layers, Debian updates, and CUDA pins")
+        rows = subprocess.check_output([
+            "docker", "run", "--rm", "--entrypoint", "rpm", image,
+            "-qa", "--queryformat", "%{RSAHEADER:pgpsig}\\t%{NAME}=%{VERSION}-%{RELEASE}\\n",
+        ], text=True).splitlines()
+        signed = []
+        for row in rows:
+            signature, _, package = row.partition("\t")
+            if signature.endswith("d42d0685"):
+                signed.append(package)
+        return sorted(signed)
+    pinned = cuda_versions(cuda_base)
+    if not pinned:
+        raise SystemExit("The CUDA base must install its pinned packages from NVIDIA's repository")
+    if pinned != cuda_versions("nervix:onnxruntime-cuda-check"):
+        raise SystemExit("Amazon Linux updates must preserve the pinned CUDA package versions")
+    print("Verified CPU/CUDA final targets, shared Nervix layers, Amazon Linux updates, and CUDA pins")
     PY
 
 reset-local-dashboard-state:
@@ -6142,7 +6310,7 @@ docker-prepare-qemu platform="linux/amd64":
     fi
 
 # Build the CPU image for amd64 or arm64.
-docker-build-debian llvm_version="23" tag="nervix:debian" platform="linux/amd64" push="false" cache_from="" cache_to="":
+docker-build-al2023 llvm_version="23" tag="nervix:al2023" platform="linux/amd64" push="false" cache_from="" cache_to="":
     just docker-build-linux cpu {{ quote(llvm_version) }} \
         {{ quote(tag) }} {{ quote(platform) }} {{ quote(push) }} {{ quote(cache_from) }} {{ quote(cache_to) }} ""
 
@@ -6151,7 +6319,7 @@ docker-build-chaos-client llvm_version="23" tag="nervix:chaos-client" push="fals
     just docker-build-linux chaos-client {{ quote(llvm_version) }} \
         {{ quote(tag) }} linux/amd64 {{ quote(push) }} "" "" ""
 
-# Build Debian trixie -> CUDA 13/cuDNN 9 -> Nervix, reusing CUDA across application builds.
+# Build Amazon Linux 2023 -> CUDA 13/cuDNN 9 -> Nervix, reusing CUDA across application builds.
 docker-build-cuda llvm_version="23" tag="nervix:cuda" platform="linux/amd64" push="false" cache_from="" cache_to="":
     just docker-build-linux cuda {{ quote(llvm_version) }} \
         {{ quote(tag) }} {{ quote(platform) }} {{ quote(push) }} {{ quote(cache_from) }} {{ quote(cache_to) }} ""
@@ -6165,17 +6333,68 @@ docker-build-diagnostic selection="deloxide-order" llvm_version="23" tag="nervix
         {{ quote(tag) }} {{ quote(platform) }} {{ quote(push) }} {{ quote(cache_from) }} {{ quote(cache_to) }} \
         {{ quote(selection) }}
 
+# Build the FIPS candidate image of the CPU runtime for amd64 or arm64: the server, each of its
+# CPU-dispatch payloads and the CLI built on AWS-LC's FIPS module, which the builder inspects before
+# the image exists, with the record of how the module was built. It is labelled with its module and
+# as a candidate until release qualification; see docs/src/cryptography.md.
+docker-build-fips llvm_version="23" tag="nervix:fips" platform="linux/amd64" push="false" cache_from="" cache_to="":
+    just docker-build-linux cpu-fips {{ quote(llvm_version) }} \
+        {{ quote(tag) }} {{ quote(platform) }} {{ quote(push) }} {{ quote(cache_from) }} {{ quote(cache_to) }} "" "" "" fips
+
+# Build the FIPS candidate image of the CUDA runtime, for linux/amd64, as docker-build-fips does the
+# CPU one.
+docker-build-cuda-fips llvm_version="23" tag="nervix:cuda-fips" platform="linux/amd64" push="false" cache_from="" cache_to="":
+    just docker-build-linux cuda-fips {{ quote(llvm_version) }} \
+        {{ quote(tag) }} {{ quote(platform) }} {{ quote(push) }} {{ quote(cache_from) }} {{ quote(cache_to) }} "" "" "" fips
+
+# Refuse a built image whose executables link an AWS-LC module other than their build's, a second
+# module or another cryptography library: `fips` for a FIPS image, `ordinary` for any other.
+fips-image-inspect image build="fips" platform="linux/amd64" nm="llvm-nm-23" readelf="llvm-readelf-23":
+    python3 -m scripts.fips_module inspect --build {{ quote(build) }} --image {{ quote(image) }} \
+        --platform {{ quote(platform) }} --nm {{ quote(nm) }} --readelf {{ quote(readelf) }}
+
+# Record a built FIPS image's evidence for `just fips-module-release`: its digest, revision, platform,
+# operating system, module build and, for every executable that links the module, the version
+# symbol and what the executable reports when it runs in the image.
+fips-image-evidence image target output nm="llvm-nm-23" readelf="llvm-readelf-23":
+    python3 -m scripts.fips_module evidence --image {{ quote(image) }} --target {{ quote(target) }} \
+        --output {{ quote(output) }} --nm {{ quote(nm) }} --readelf {{ quote(readelf) }}
+
+# Write an image's software bill of materials as SPDX JSON, with the pinned syft release: its Amazon
+# Linux packages and the Rust crates `cargo auditable` records in each executable.
+fips-image-sbom image output:
+    docker run --rm -v /var/run/docker.sock:/var/run/docker.sock \
+        "anchore/syft:v1.57.2@sha256:e97e20b6e6d1699c60296b66ab337941724f9bd06ac279d893eda89601fc4b2a" \
+        "docker:{{ image }}" -o spdx-json > {{ quote(output) }}
+
+# Build one target of Dockerfile.al2023. A local build (NERVIX_LOCAL_BUILD) compiles what a local
+# chaos recipe packages: the local-artifacts target exports its files to `output`, and the
+# chaos-client target packages a debug wheel. The FIPS targets, cpu-fips and cuda-fips, build their
+# executables on AWS-LC's FIPS module (crypto_module `fips`), and their labels name the module and
+# mark them candidates until release qualification.
 [private]
-docker-build-linux image_target llvm_version tag platform push cache_from cache_to diagnostic_selection:
+docker-build-linux image_target llvm_version tag platform push cache_from cache_to diagnostic_selection local_build="" output="" crypto_module="":
     #!/usr/bin/env bash
     set -euo pipefail
-    case {{ quote(image_target) }}:{{ quote(diagnostic_selection) }} in
-        cpu: | cuda: | chaos-client: | diagnostic:deloxide | diagnostic:deloxide-order | diagnostic:deloxide-stress) ;;
+    case {{ quote(image_target) }}:{{ quote(diagnostic_selection) }}:{{ quote(local_build) }}:{{ quote(crypto_module) }} in
+        cpu::: | cuda::: | chaos-client::: | diagnostic:deloxide:: | diagnostic:deloxide-order:: | diagnostic:deloxide-stress::) ;;
+        cpu-fips:::fips | cuda-fips:::fips) ;;
+        chaos-client::chaos-client:) ;;
+        local-artifacts::debug: | local-artifacts::release:) ;;
+        local-artifacts::deloxide: | local-artifacts::deloxide-order: | local-artifacts::deloxide-stress:) ;;
         *)
-            echo "the {{ image_target }} image cannot be built with diagnostic selection '{{ diagnostic_selection }}'" >&2
+            echo "the {{ image_target }} image cannot be built with diagnostic selection '{{ diagnostic_selection }}', local build '{{ local_build }}' and crypto module '{{ crypto_module }}'" >&2
             exit 1
             ;;
     esac
+    exports_files=false
+    if [[ {{ quote(image_target) }} == "local-artifacts" ]]; then
+        exports_files=true
+    fi
+    if [[ "${exports_files}" == true && -z {{ quote(output) }} ]] || [[ "${exports_files}" == false && -n {{ quote(output) }} ]]; then
+        echo "the local-artifacts target, and only it, exports its files to a directory" >&2
+        exit 1
+    fi
     # Every image names the revision it was built from, so two images of one revision can be told
     # apart from two of different ones.
     revision="$(git rev-parse HEAD)"
@@ -6186,14 +6405,21 @@ docker-build-linux image_target llvm_version tag platform push cache_from cache_
     if [[ "${normalized_platform}" == "linux/aarch64" ]]; then
         normalized_platform="linux/arm64"
     fi
-    if [[ {{ quote(image_target) }} == "cuda" && "${normalized_platform}" != "linux/amd64" ]]; then
+    if [[ {{ quote(image_target) }} == cuda* && "${normalized_platform}" != "linux/amd64" ]]; then
         echo "CUDA images require linux/amd64; ONNX Runtime publishes no GPU archive for ${normalized_platform}" >&2
         exit 1
     fi
     just docker-prepare-qemu "${normalized_platform}"
-    output_flag="--load"
+    output_flags=(--load -t {{ quote(tag) }})
     if [[ {{ quote(push) }} == "true" ]]; then
-        output_flag="--push"
+        output_flags=(--push -t {{ quote(tag) }})
+    fi
+    if [[ -n {{ quote(output) }} ]]; then
+        if [[ {{ quote(push) }} == "true" ]]; then
+            echo "exported local artifacts are never pushed" >&2
+            exit 1
+        fi
+        output_flags=(--output "type=local,dest="{{ quote(output) }})
     fi
     cache_flags=()
     if [[ -n {{ quote(cache_from) }} ]]; then
@@ -6202,14 +6428,20 @@ docker-build-linux image_target llvm_version tag platform push cache_from cache_
     if [[ -n {{ quote(cache_to) }} ]]; then
         cache_flags+=(--cache-to={{ quote(cache_to) }})
     fi
+    label_flags=(--label "org.opencontainers.image.revision=${revision}")
+    if [[ {{ quote(crypto_module) }} == "fips" ]]; then
+        # The module the manifest pins, as the image's evidence and the release check name it.
+        module="$(python3 -c 'import tomllib; module = tomllib.load(open("tests/fips-module.toml", "rb"))["module"]; print(module["crate"], module["crate_version"])')"
+        label_flags+=(--label "io.nervix.crypto.module=${module}" --label "io.nervix.fips.qualification=candidate")
+    fi
     # The remote compiler cache is optional: without its settings the builder keeps its cache in its
     # local store alone.
     docker buildx build \
-        -f Dockerfile.debian \
+        -f Dockerfile.al2023 \
         --target {{ quote(image_target) }} \
         --progress=plain \
         --platform "${normalized_platform}" \
-        --build-arg "KACHE_VERSION=${KACHE_VERSION:-2.0.0}" \
+        --build-arg "KACHE_VERSION=${KACHE_VERSION:-2.5.1}" \
         --build-arg RUST_VERSION={{ rust_toolchain_version }} \
         --build-arg LLVM_VERSION={{ quote(llvm_version) }} \
         --build-arg "KACHE_S3_BUCKET=${KACHE_S3_BUCKET:-}" \
@@ -6218,11 +6450,12 @@ docker-build-linux image_target llvm_version tag platform push cache_from cache_
         --build-arg "KACHE_S3_ACCESS_KEY=${KACHE_S3_ACCESS_KEY:-}" \
         --build-arg "KACHE_S3_SECRET_KEY=${KACHE_S3_SECRET_KEY:-}" \
         --build-arg NERVIX_DIAGNOSTIC_SELECTION={{ quote(diagnostic_selection) }} \
+        --build-arg NERVIX_LOCAL_BUILD={{ quote(local_build) }} \
+        --build-arg NERVIX_CRYPTO_MODULE={{ quote(crypto_module) }} \
         --build-arg "NERVIX_SOURCE_REVISION=${revision}" \
-        --label "org.opencontainers.image.revision=${revision}" \
+        "${label_flags[@]}" \
         "${cache_flags[@]}" \
-        -t {{ quote(tag) }} \
-        "${output_flag}" \
+        "${output_flags[@]}" \
         .
 
 docker-build-alpine alpine_version="3.23" llvm_version="21" tag="nervix:alpine" platform="linux/amd64" push="false" cache_from="" cache_to="":

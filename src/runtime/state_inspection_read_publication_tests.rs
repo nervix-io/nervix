@@ -204,8 +204,8 @@ async fn subscription_delivery_can_precede_the_materialized_inspection_generatio
                 parked_capacity: 1,
             },
         );
-        task.stop(crate::runtime::TaskStopWait::Teardown {
-            grace: std::time::Duration::from_secs(30),
+        task.stop(crate::runtime::TaskStopWait::Finish {
+            report_after: std::time::Duration::from_secs(30),
         })
         .await
         .assured("the actual materialized task drains and publishes its queued update");
@@ -427,7 +427,8 @@ async fn container_need(
         .assured("an idle owner answers a page")
         .page;
     let schema = page.generation.records()[0].row.arrow_schema();
-    let mut plan = ResidentEncodingPlan::new(runtime.inspection_executor(), &schema);
+    let mut plan = ResidentEncodingPlan::new(runtime.inspection_executor(), &schema)
+        .assured("the plan of the fixture schema's container is counted");
     for record in &page.generation.records()[..rows] {
         plan = plan
             .with(record)

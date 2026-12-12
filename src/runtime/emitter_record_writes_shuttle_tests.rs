@@ -129,7 +129,7 @@ fn answered(records: &[EmitterRecord]) -> PerRecordOutcome<EmitterRecordId> {
 }
 
 #[test]
-fn shuttle_a_misconfigured_destination_retries_the_retained_payload_at_maximum_backoff() {
+fn shuttle_a_misconfigured_destination_retries_the_retained_payload_with_growing_backoff() {
     check_interleavings(|| {
         shuttle::future::block_on(async {
             let (ack, completion) = AckSet::root();
@@ -162,18 +162,21 @@ fn shuttle_a_misconfigured_destination_retries_the_retained_payload_at_maximum_b
                 nervix_connector::RetryBackoffSettings::default(),
             );
 
-            for _ in 0..2 {
+            for expected in [10, 20] {
                 let write = retained.next_write();
                 assert_eq!(write.records[0].payload, CONFIRMED_PAYLOAD);
                 let outcome = connector.publish(write.records).await;
                 let answers = retained
-                    .answers(&mut batches, write.payloads, outcome)
+                    .answers(&mut batches, write.payloads, outcome, None)
                     .assured("the fake destination only answers records of this write");
                 assert!(answers.rejected.is_empty());
                 let error = answers
                     .unresolved
                     .assured("the setup refusal leaves the record unresolved");
-                assert_eq!(emitter_retry_wait(&mut backoff, &error).wait, maximum);
+                assert_eq!(
+                    emitter_retry_wait(&mut backoff, &error).wait,
+                    std::time::Duration::from_millis(expected)
+                );
                 assert_eq!(batches[0].resolved_rows(), [false]);
                 nervix_primitives::task::yield_now().await;
             }
@@ -183,7 +186,7 @@ fn shuttle_a_misconfigured_destination_retries_the_retained_payload_at_maximum_b
             let outcome = connector.publish(write.records).await;
             confirmed.store(true, Ordering::SeqCst);
             let answers = retained
-                .answers(&mut batches, write.payloads, outcome)
+                .answers(&mut batches, write.payloads, outcome, None)
                 .assured("the repaired destination confirms the retained record");
             assert!(answers.unresolved.is_none());
             assert!(answers.rejected.is_empty());
@@ -257,7 +260,7 @@ fn fanned_in_members_resolve_once(sibling_end: SiblingEnd) {
             nervix_primitives::task::yield_now().await;
             let failed = connector.publish(first.records).await;
             let answers = prepared
-                .answers(&mut batches, first.payloads, failed)
+                .answers(&mut batches, first.payloads, failed, None)
                 .assured("a stalled write answers for no record");
             assert!(
                 answers.unresolved.is_some(),
@@ -279,7 +282,7 @@ fn fanned_in_members_resolve_once(sibling_end: SiblingEnd) {
             emitter_confirmed.store(true, Ordering::SeqCst);
             let confirmed = connector.publish(retry.records).await;
             let answers = prepared
-                .answers(&mut batches, retry.payloads, confirmed)
+                .answers(&mut batches, retry.payloads, confirmed, None)
                 .assured("the confirmation names the one record of the retry");
             assert!(answers.unresolved.is_none());
             assert!(prepared.is_empty());
@@ -397,7 +400,7 @@ async fn attempt(
     nervix_primitives::task::yield_now().await;
     let outcome = answered(&write.records);
     let answers = prepared
-        .answers(batches, write.payloads, outcome)
+        .answers(batches, write.payloads, outcome, None)
         .assured("the modeled emitter answers once for each record of the write");
     record
         .answered
@@ -611,7 +614,7 @@ fn a_drain_never_finds_the_emitter_empty_while_a_member_is_retained() {
             let first = prepared.next_write();
             nervix_primitives::task::yield_now().await;
             let answers = prepared
-                .answers(batches, first.payloads, stalled())
+                .answers(batches, first.payloads, stalled(), None)
                 .assured("a stalled write answers for no record");
             assert!(answers.unresolved.is_some());
 
@@ -628,7 +631,7 @@ fn a_drain_never_finds_the_emitter_empty_while_a_member_is_retained() {
             let mut confirmed = PerRecordOutcome::with_capacity(1);
             confirmed.deliver(EmitterRecordId::new(0));
             let answers = prepared
-                .answers(batches, retry.payloads, confirmed)
+                .answers(batches, retry.payloads, confirmed, None)
                 .assured("the confirmation names the one record of the flush");
             assert!(answers.unresolved.is_none());
             // A publish that resolved everything lets the buffer go, as the flush does.

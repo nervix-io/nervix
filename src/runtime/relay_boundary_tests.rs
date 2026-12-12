@@ -103,8 +103,8 @@ async fn relay_task_stops_classify_join_failures_by_task_kind() {
         commands,
     };
     let state_error = state
-        .stop(crate::runtime::TaskStopWait::Teardown {
-            grace: Duration::from_secs(1),
+        .stop(crate::runtime::TaskStopWait::Finish {
+            report_after: Duration::from_secs(1),
         })
         .await
         .expect_err("a panicked state task must fail its stop");
@@ -122,8 +122,8 @@ async fn relay_task_stops_classify_join_failures_by_task_kind() {
         task: nervix_primitives::task::spawn(async { panic!("owner task fixture failed") }),
     };
     let owner_error = owner
-        .stop(crate::runtime::TaskStopWait::Teardown {
-            grace: Duration::from_secs(1),
+        .stop(crate::runtime::TaskStopWait::Finish {
+            report_after: Duration::from_secs(1),
         })
         .await
         .expect_err("a panicked owner task must fail its stop");
@@ -134,47 +134,6 @@ async fn relay_task_stops_classify_join_failures_by_task_kind() {
         }
     ));
     assert!(owner_error.contains::<nervix_primitives::task::JoinError>());
-}
-
-#[nervix_primitives::test]
-async fn relay_task_stops_classify_drain_timeouts_by_task_kind() {
-    let grace = Duration::from_millis(1);
-    let (state_shutdown, _state_shutdown_rx) = watch::channel(false);
-    let (commands, _command_rx) = mpsc::channel(1);
-    let state = RelayStateTask {
-        shutdown: state_shutdown,
-        unit: Unit::SINGLE,
-        task: nervix_primitives::task::spawn(std::future::pending()),
-        commands,
-    };
-    let state_error = state
-        .stop(crate::runtime::TaskStopWait::Teardown { grace })
-        .await
-        .expect_err("a state task that ignores shutdown must time out");
-    assert!(matches!(
-        state_error.current_context(),
-        RelayTaskStopError::DrainTimeout {
-            task: RelayTaskKind::State,
-            grace: found,
-        } if *found == grace
-    ));
-
-    let (owner_shutdown, _owner_shutdown_rx) = watch::channel(false);
-    let owner = RelayOwnerTask {
-        shutdown: owner_shutdown,
-        task: nervix_primitives::task::spawn(std::future::pending()),
-    };
-    let owner_error = owner
-        .stop(crate::runtime::TaskStopWait::Teardown { grace })
-        .await
-        .expect_err("an owner task that ignores shutdown must time out");
-    assert!(matches!(
-        owner_error.current_context(),
-        RelayTaskStopError::DrainTimeout {
-            task: RelayTaskKind::Owner,
-            grace: found,
-        } if *found == grace
-    ));
 }
 
 #[nervix_primitives::test]
@@ -518,8 +477,8 @@ async fn a_swap_fence_completes_while_a_producer_waits_for_room_in_the_owner_buf
         );
     }
     owner_task
-        .stop(TaskStopWait::Teardown {
-            grace: Duration::from_secs(1),
+        .stop(TaskStopWait::Finish {
+            report_after: Duration::from_secs(1),
         })
         .await
         .expect("relay owner should stop");
@@ -588,8 +547,8 @@ async fn relay_dispatch_detaches_subscription_delivery_from_ack_chain() {
     );
     drop(subscription_batch);
     owner_task
-        .stop(crate::runtime::TaskStopWait::Teardown {
-            grace: Duration::from_secs(1),
+        .stop(crate::runtime::TaskStopWait::Finish {
+            report_after: Duration::from_secs(1),
         })
         .await
         .expect("relay owner should stop");
@@ -643,8 +602,8 @@ async fn relay_dispatch_detaches_detached_runtime_consumers_from_ack_chain() {
         AckOutcome::Ack
     );
     owner_task
-        .stop(crate::runtime::TaskStopWait::Teardown {
-            grace: Duration::from_secs(1),
+        .stop(crate::runtime::TaskStopWait::Finish {
+            report_after: Duration::from_secs(1),
         })
         .await
         .expect("relay owner should stop");
@@ -708,8 +667,8 @@ async fn relay_runtime_consumer_broadcast_fans_out_to_multiple_attached_receiver
         AckOutcome::Ack
     );
     owner_task
-        .stop(crate::runtime::TaskStopWait::Teardown {
-            grace: Duration::from_secs(1),
+        .stop(crate::runtime::TaskStopWait::Finish {
+            report_after: Duration::from_secs(1),
         })
         .await
         .expect("relay owner should stop");
@@ -795,8 +754,8 @@ async fn concrete_relay_reuses_branch_collapse_for_runtime_consumers() {
         AckOutcome::Ack
     );
     owner_task
-        .stop(crate::runtime::TaskStopWait::Teardown {
-            grace: Duration::from_secs(1),
+        .stop(crate::runtime::TaskStopWait::Finish {
+            report_after: Duration::from_secs(1),
         })
         .await
         .expect("relay owner should stop");
@@ -1222,8 +1181,8 @@ async fn owner_ingress_publishes_branch_presence_to_the_relay_state_placement() 
         "materialized reads observe the owner's presence through the relay's state placement"
     );
     owner_task
-        .stop(crate::runtime::TaskStopWait::Teardown {
-            grace: Duration::from_secs(1),
+        .stop(crate::runtime::TaskStopWait::Finish {
+            report_after: Duration::from_secs(1),
         })
         .await
         .expect("relay owner should drain");
@@ -1384,8 +1343,8 @@ async fn a_delivery_held_for_its_acknowledgement_watches_reaches_its_relay_once_
     .await
     .expect("the relay owner observes the delivered branch");
     owner_task
-        .stop(crate::runtime::TaskStopWait::Teardown {
-            grace: Duration::from_secs(1),
+        .stop(crate::runtime::TaskStopWait::Finish {
+            report_after: Duration::from_secs(1),
         })
         .await
         .expect("relay owner should drain");
@@ -1966,10 +1925,10 @@ async fn relay_owner_enforces_branch_capacity_across_batches() {
             &relay,
             Unit::SINGLE,
             services.clone(),
-            RelayRetention {
-                branch_ttl: None,
-                branch_capacity: Some(nonzero!(2usize)),
-            },
+            Some(crate::registry::PlannedRelayRetention {
+                ttl: Duration::from_secs(300),
+                max_branches: nonzero!(2usize),
+            }),
         )
         .expect("a whole relay schedules its single unit");
     let schema = test_schema(&[]);
@@ -2008,8 +1967,8 @@ async fn relay_owner_enforces_branch_capacity_across_batches() {
     .await
     .expect("relay owner should evict the least-recently-used branch");
     owner_task
-        .stop(crate::runtime::TaskStopWait::Teardown {
-            grace: Duration::from_secs(1),
+        .stop(crate::runtime::TaskStopWait::Finish {
+            report_after: Duration::from_secs(1),
         })
         .await
         .expect("relay owner should stop");
@@ -2043,10 +2002,10 @@ async fn relay_owner_expires_branch_presence_by_ttl() {
             &relay,
             Unit::SINGLE,
             services.clone(),
-            RelayRetention {
-                branch_ttl: Some(Duration::from_millis(20)),
-                branch_capacity: None,
-            },
+            Some(crate::registry::PlannedRelayRetention {
+                ttl: Duration::from_millis(20),
+                max_branches: nonzero!(1024usize),
+            }),
         )
         .expect("a whole relay schedules its single unit");
     let batch = RelayRecordBatch::single(
@@ -2081,8 +2040,8 @@ async fn relay_owner_expires_branch_presence_by_ttl() {
     .await
     .expect("relay owner should expire idle branch presence");
     owner_task
-        .stop(crate::runtime::TaskStopWait::Teardown {
-            grace: Duration::from_secs(1),
+        .stop(crate::runtime::TaskStopWait::Finish {
+            report_after: Duration::from_secs(1),
         })
         .await
         .expect("relay owner should stop");
@@ -2174,10 +2133,10 @@ async fn relay_owner_expiry_retires_only_its_own_channels_for_the_branch_key() {
             &relays.ending,
             Unit::SINGLE,
             relays.ending_services.clone(),
-            RelayRetention {
-                branch_ttl: Some(Duration::from_millis(20)),
-                branch_capacity: None,
-            },
+            Some(crate::registry::PlannedRelayRetention {
+                ttl: Duration::from_millis(20),
+                max_branches: nonzero!(1024usize),
+            }),
         )
         .expect("a whole relay schedules its single unit");
     relays.enqueue_owner_batch(&key).await;
@@ -2189,8 +2148,8 @@ async fn relay_owner_expiry_retires_only_its_own_channels_for_the_branch_key() {
     .await
     .expect("the relay owner should retire its own channel when the branch expires");
     owner_task
-        .stop(crate::runtime::TaskStopWait::Teardown {
-            grace: Duration::from_secs(1),
+        .stop(crate::runtime::TaskStopWait::Finish {
+            report_after: Duration::from_secs(1),
         })
         .await
         .expect("relay owner should stop");
@@ -2219,10 +2178,10 @@ async fn relay_owner_lru_eviction_retires_only_its_own_channels_for_the_branch_k
             &relays.ending,
             Unit::SINGLE,
             relays.ending_services.clone(),
-            RelayRetention {
-                branch_ttl: None,
-                branch_capacity: Some(nonzero!(1usize)),
-            },
+            Some(crate::registry::PlannedRelayRetention {
+                ttl: Duration::from_secs(300),
+                max_branches: nonzero!(1usize),
+            }),
         )
         .expect("a whole relay schedules its single unit");
     relays.enqueue_owner_batch(&evicted).await;
@@ -2235,8 +2194,8 @@ async fn relay_owner_lru_eviction_retires_only_its_own_channels_for_the_branch_k
     .await
     .expect("the relay owner should retire its own channel when it evicts the branch");
     owner_task
-        .stop(crate::runtime::TaskStopWait::Teardown {
-            grace: Duration::from_secs(1),
+        .stop(crate::runtime::TaskStopWait::Finish {
+            report_after: Duration::from_secs(1),
         })
         .await
         .expect("relay owner should stop");
@@ -2374,10 +2333,10 @@ async fn an_established_relay_branch_publishes_its_presence_once_across_successi
             &relay,
             Unit::SINGLE,
             services.clone(),
-            RelayRetention {
-                branch_ttl: Some(Duration::from_secs(300)),
-                branch_capacity: Some(nonzero!(4usize)),
-            },
+            Some(crate::registry::PlannedRelayRetention {
+                ttl: Duration::from_secs(300),
+                max_branches: nonzero!(4usize),
+            }),
         )
         .expect("a whole relay schedules its single unit");
     let acme = string_branch_key("tenant", "acme");
@@ -2395,8 +2354,8 @@ async fn an_established_relay_branch_publishes_its_presence_once_across_successi
         "batches for an established branch must leave its published presence untouched"
     );
     owner_task
-        .stop(crate::runtime::TaskStopWait::Teardown {
-            grace: Duration::from_secs(1),
+        .stop(crate::runtime::TaskStopWait::Finish {
+            report_after: Duration::from_secs(1),
         })
         .await
         .expect("relay owner should stop");
@@ -2425,7 +2384,7 @@ async fn a_successor_owner_starts_from_an_empty_presence_after_its_predecessor_w
     fan_out_through_owner(&predecessor_services, &acme).await;
     assert!(presence.contains(acme.as_ref()));
 
-    // A stop that outlives its grace aborts the owner task before its teardown runs.
+    // An enforced stop ends the owner task at once, before its teardown runs.
     predecessor.task.abort();
     predecessor
         .task
@@ -2450,8 +2409,8 @@ async fn a_successor_owner_starts_from_an_empty_presence_after_its_predecessor_w
     assert!(presence.contains(beta.as_ref()));
     assert!(!presence.contains(acme.as_ref()));
     successor
-        .stop(crate::runtime::TaskStopWait::Teardown {
-            grace: Duration::from_secs(1),
+        .stop(crate::runtime::TaskStopWait::Finish {
+            report_after: Duration::from_secs(1),
         })
         .await
         .expect("relay owner should stop");
@@ -2490,8 +2449,8 @@ async fn an_ending_predecessor_owner_cannot_clear_its_successors_presence() {
         .expect("a whole relay schedules its single unit");
     fan_out_through_owner(&successor_services, &beta).await;
     predecessor
-        .stop(crate::runtime::TaskStopWait::Teardown {
-            grace: Duration::from_secs(1),
+        .stop(crate::runtime::TaskStopWait::Finish {
+            report_after: Duration::from_secs(1),
         })
         .await
         .expect("the predecessor drains and ends");
@@ -2502,8 +2461,8 @@ async fn an_ending_predecessor_owner_cannot_clear_its_successors_presence() {
     );
     assert!(!presence.contains(acme.as_ref()));
     successor
-        .stop(crate::runtime::TaskStopWait::Teardown {
-            grace: Duration::from_secs(1),
+        .stop(crate::runtime::TaskStopWait::Finish {
+            report_after: Duration::from_secs(1),
         })
         .await
         .expect("relay owner should stop");
@@ -2572,8 +2531,8 @@ async fn relay_state_shutdown_drains_every_ready_batch() {
             .expect("materialized batch should queue");
     }
 
-    task.stop(crate::runtime::TaskStopWait::Teardown {
-        grace: Duration::from_secs(1),
+    task.stop(crate::runtime::TaskStopWait::Finish {
+        report_after: Duration::from_secs(1),
     })
     .await
     .expect("relay state task should drain before the shutdown deadline");
@@ -2892,9 +2851,10 @@ async fn a_three_destination_fanout_shares_one_encoded_body() {
         .clone()]),
         acks: vec![AckSet::empty()],
         relay_hold: None,
+        claimed: false,
     };
 
-    let admitted_before = executor.snapshot().data_cpu.admitted;
+    let granted_before = executor.snapshot().relay_memory.granted;
     let body = batch
         .batch
         .encode_arrow_ipc(&executor)
@@ -2903,10 +2863,10 @@ async fn a_three_destination_fanout_shares_one_encoded_body() {
     assert_eq!(
         executor
             .snapshot()
-            .data_cpu
-            .admitted
-            .checked_sub(admitted_before)
-            .expect("the admitted count only grows"),
+            .relay_memory
+            .granted
+            .checked_sub(granted_before)
+            .expect("the granted count only grows"),
         1,
         "one batch is one encode, however many destinations receive it"
     );

@@ -18,16 +18,16 @@ use ahash::{HashMap, HashMapExt, HashSet, HashSetExt};
 use error_stack::Report;
 use meticulous::{OptionExt, ResultExt};
 use nervix_dataflow_graph::{
-    DataflowBranch, DataflowEdge, DataflowEdgeKind, DataflowGraph, DataflowGraphProjection,
-    DataflowInputSide, DataflowMetricRef, DataflowNode, DataflowNodeRole, DataflowProcessorKind,
-    DataflowSchemaField,
+    DataflowEdge, DataflowEdgeKind, DataflowGraph, DataflowGraphProjection, DataflowInputSide,
+    DataflowMetricRef, DataflowNode, DataflowNodeRole, DataflowParametrization,
+    DataflowProcessorKind, DataflowSchemaField,
 };
 #[cfg(test)]
 use nervix_models::NodeSchedule;
 use nervix_models::{
-    ConcreteBranchCoverage, ConnectorKind, CreateSchema, DomainName, DomainSchedule,
-    ImpactEdgeKind, ImpactNodeCoverage, IngestorInput, Model, ModelIndex, ModelKind, ModelName,
-    NodeRef, ParametrizerName, ParseAsType, RelayName, ResolvedParametrization, ScheduledDomain,
+    BranchCoverage, ConnectorKind, CreateSchema, DomainName, DomainSchedule, ImpactEdgeKind,
+    ImpactNodeCoverage, IngestorInput, Model, ModelIndex, ModelKind, ModelName, NodeRef,
+    ParametrizerName, ParseAsType, RelayName, ResolvedParametrization, ScheduledDomain,
     SchemaField, SchemaFingerprint,
 };
 use nervix_primitives::sync::Arc;
@@ -74,14 +74,8 @@ impl ActiveGraph {
         scheduled: &ScheduledDomain,
     ) -> Result<Self, Report<RegistryError>> {
         let schedule = &scheduled.schedule;
-        let models = schedule
-            .nodes
-            .values()
-            .map(|node| node.config.as_ref().clone())
-            .collect::<ModelIndex>();
-        let state = DomainState::build(&schedule.domain, &models)?;
-        state
-            .graph
+        let graph = Self::from_model_definitions(schedule)?;
+        graph
             .resolve_partition_topology(
                 &schedule.domain,
                 &schedule.partition_topology,
@@ -91,27 +85,64 @@ impl ActiveGraph {
             .map(std::borrow::Cow::into_owned)
     }
 
+    /// Reuse the local graph when it represents the exact Models of the captured schedule.
+    /// Automatic placement must plan from those Models, including labels, even while the local
+    /// registry is still catching up. Leave topology resolution to the placement decision.
+    pub(crate) fn with_committed_models(
+        self,
+        schedule: &DomainSchedule,
+    ) -> Result<Self, Report<RegistryError>> {
+        if self.has_model_definitions(schedule) {
+            return Ok(self);
+        }
+        Self::from_model_definitions(schedule)
+    }
+
+    fn has_model_definitions(&self, schedule: &DomainSchedule) -> bool {
+        if self.indices.len() != schedule.nodes.len() {
+            return false;
+        }
+        for (node, committed) in &schedule.nodes {
+            let Some(index) = self.indices.get(node) else {
+                return false;
+            };
+            if self.graph[*index].config.as_ref() != committed.config.as_ref() {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn from_model_definitions(schedule: &DomainSchedule) -> Result<Self, Report<RegistryError>> {
+        let models = schedule
+            .nodes
+            .values()
+            .map(|node| node.config.as_ref().clone())
+            .collect::<ModelIndex>();
+        Ok(DomainState::build(&schedule.domain, &models)?.graph)
+    }
+
     pub(in crate::registry) fn placement_plan(&self) -> PlacementPlan {
         self.placement.plan(self)
     }
 
-    /// The branches at least one of whose entities keeps durable state per key: a deduplicator,
-    /// window or WASM processor or an inferencer that declares state it branches, or a
-    /// materialized relay it branches. Only such a branch has keys to move between units when its
-    /// partition count changes.
-    pub(in crate::registry) fn branches_with_keyed_state(
+    /// The parametrizers at least one of whose entities keeps durable state per key: a
+    /// deduplicator, window or WASM processor or an inferencer that declares state under it, or a
+    /// materialized relay it parametrizes. Only such a parametrizer has keys to move between units
+    /// when its partition count changes.
+    pub(in crate::registry) fn parametrizers_with_keyed_state(
         &self,
     ) -> std::collections::BTreeSet<ParametrizerName> {
-        let mut branches = std::collections::BTreeSet::new();
+        let mut parametrizers = std::collections::BTreeSet::new();
         for node in self.graph.node_weights() {
             if !node.config.keeps_state_per_key() {
                 continue;
             }
-            if let Some(branch) = node.partition_parametrizer() {
-                branches.insert(branch.clone());
+            if let Some(parametrizer) = node.partition_parametrizer() {
+                parametrizers.insert(parametrizer.clone());
             }
         }
-        branches
+        parametrizers
     }
 
     /// Resolve observation-dependent units before placement; direct graphs keep their existing
@@ -130,13 +161,14 @@ impl ActiveGraph {
         for node in resolved.graph.node_weights_mut() {
             let identity = node.node_ref();
             if let Some(parametrization) = &node.resolved_parametrization
-                && let Some(branch) = parametrization.parametrizer()
+                && let Some(parametrizer) = parametrization.parametrizer()
             {
-                if let Some(layout) = topology.parametrizers.get(branch) {
+                if let Some(layout) = topology.parametrizers.get(parametrizer) {
                     node.resolved_parametrization =
                         Some(parametrization.clone().with_partitions(layout.partitions()));
                 } else if parametrization.is_awaiting_topology()
-                    && let Some(epoch) = restored.and_then(|snapshot| snapshot.epochs.get(branch))
+                    && let Some(epoch) =
+                        restored.and_then(|snapshot| snapshot.epochs.get(parametrizer))
                 {
                     node.resolved_parametrization =
                         Some(parametrization.clone().with_partitions(epoch.partitions));
@@ -177,7 +209,7 @@ impl ActiveGraph {
     }
 
     /// The current operational layout of every declaration that has a resolved count.
-    pub(in crate::registry) fn branch_partitions(
+    pub(in crate::registry) fn parametrizer_partitions(
         &self,
         topology: &nervix_models::PartitionTopology,
         existing: Option<&DomainSchedule>,
@@ -695,8 +727,8 @@ impl ActiveNode {
             .collect()
     }
 
-    /// The branch whose partition count divides this node into units: none for a node whose kind
-    /// a branch's partitions do not divide, or that is unparametrized.
+    /// The parametrizer whose partition count divides this node into units: none for a node whose
+    /// kind a parametrizer's partitions do not divide, or that is unparametrized.
     pub(in crate::registry) fn partition_parametrizer(&self) -> Option<&ParametrizerName> {
         if !super::unit_placement::UnitLayout::divides_by_partitions(self.kind) {
             return None;
@@ -722,15 +754,15 @@ impl ActiveNode {
             }
         };
         let branches = match declared_parametrizer {
-            Some(parametrizer) => ConcreteBranchCoverage::AllOfParametrizer {
+            Some(parametrizer) => BranchCoverage::AllOfParametrizer {
                 parametrizer: parametrizer.clone(),
             },
             None if self.resolved_parametrization.is_some()
                 && matches!(self.kind, ModelKind::Emitter | ModelKind::Reingestor) =>
             {
-                ConcreteBranchCoverage::All
+                BranchCoverage::All
             }
-            None => ConcreteBranchCoverage::Unparametrized,
+            None => BranchCoverage::Unparametrized,
         };
         ImpactNodeCoverage::execution(node, branches)
     }
@@ -952,7 +984,7 @@ impl ActiveNode {
             self.identifier.as_str(),
             self.dataflow_role(),
         )
-        .with_branch(self.dataflow_branch());
+        .with_parametrization(self.dataflow_parametrization());
         match self.config.as_ref() {
             Model::Relay(relay) => {
                 let Some(schema) = schemas.get(&ModelName::from(&relay.schema)) else {
@@ -989,16 +1021,16 @@ impl ActiveNode {
         }
     }
 
-    /// The branch this node runs under, named as declared. Nodes that run once, outside any
-    /// branch, resolve to no branch at all.
-    fn dataflow_branch(&self) -> Option<DataflowBranch> {
+    /// The parametrization this node runs under, named as declared. Nodes that run once, outside
+    /// any parametrization, resolve to none at all.
+    fn dataflow_parametrization(&self) -> Option<DataflowParametrization> {
         let parametrization = self.resolved_parametrization.as_ref()?;
         let name = parametrization.parametrizer()?;
         let schema = parametrization
             .schema()
-            .verified("a resolved branch name always carries its resolved schema");
-        Some(DataflowBranch {
-            name: name.as_str().to_string(),
+            .verified("a resolved parametrizer always carries its resolved schema");
+        Some(DataflowParametrization {
+            parametrizer: name.as_str().to_string(),
             key_schema: schema.name.as_str().to_string(),
             key_fields: parametrization
                 .field_names()
@@ -1307,13 +1339,54 @@ mod tests {
     use crate::registry::{
         storage::Registry,
         test_fixtures::{
-            branch_for_relay, branch_schema, client_model, codec, emitter, error_arms,
+            branch_schema, client_model, codec, emitter, error_arms,
             explicitly_unparametrized_relay, full_graph_batch, ingestor_with_params, junction,
-            materialized_relay, named, processor, relay_parametrized_by_relay_branch,
-            relay_parametrized_like, schema, temp_db_path, unparametrized_correlator,
-            unparametrized_ingestor, wasm_processor, window_processor, wire_schema,
+            materialized_relay, named, parametrizer_for_relay, processor,
+            relay_parametrized_by_relay_parametrizer, relay_parametrized_like, schema,
+            temp_db_path, unparametrized_correlator, unparametrized_ingestor, wasm_processor,
+            window_processor, wire_schema,
         },
     };
+
+    #[test]
+    fn automatic_placement_keeps_the_committed_labels_of_a_recreated_relay() {
+        let domain = named("label_recovery");
+        let schema = schema("event");
+        let mut relay = explicitly_unparametrized_relay("events", "event");
+        *relay.labels_mut() = serde_json::from_value(serde_json::json!({
+            "generation": "first",
+            "owner": "Operations"
+        }))
+        .assured("the deleted relay's labels are valid");
+        let relay_id = relay.node_ref();
+        let models = [schema, relay].into_iter().collect();
+        let cached = DomainState::build(&domain, &models)
+            .assured("the cached graph is valid")
+            .graph;
+
+        let records = Default::default();
+        let mut committed = cached
+            .schedule_for_domain(&domain, &[], 0, None, &records)
+            .assured("the graph can be scheduled before nodes are available");
+        let recreated = committed
+            .schedule
+            .nodes
+            .get_mut(&relay_id)
+            .assured("the recreated relay has the same reference as the deleted one");
+        let labels = serde_json::from_value(serde_json::json!({ "generation": "second" }))
+            .assured("the recreated relay's labels are valid");
+        *recreated.config.labels_mut() = labels;
+
+        // The consensus snapshot has caught up, but the local graph still holds the deleted relay.
+        let graph = cached
+            .with_committed_models(&committed.schedule)
+            .assured("the committed Models form a valid graph");
+        let planned = graph
+            .schedule_for_domain(&domain, &[], 0, Some(&committed), &records)
+            .assured("automatic placement can plan from the committed graph");
+
+        assert_eq!(planned.schedule.nodes, committed.schedule.nodes);
+    }
 
     /// An external node's identity spells what names it and the side that reaches it as the
     /// vocabulary does: a configured client by its model kind, in lower case, and the applications a
@@ -1371,10 +1444,10 @@ mod tests {
                     &domain,
                     vec![
                         schema("event_schema"),
-                        relay_parametrized_by_relay_branch("notifications", "event_schema"),
+                        relay_parametrized_by_relay_parametrizer("notifications", "event_schema"),
                         relay_parametrized_like("summaries", "event_schema", "notifications"),
                         branch_schema("value_branch", &["value"]),
-                        branch_for_relay("notifications", "value_branch"),
+                        parametrizer_for_relay("notifications", "value_branch"),
                         window,
                     ],
                 )
@@ -1514,10 +1587,10 @@ mod tests {
                     wire_schema("event_wire"),
                     codec("event_codec", "event_schema"),
                     client_model("broker_in"),
-                    relay_parametrized_by_relay_branch("raw_events", "event_schema"),
+                    relay_parametrized_by_relay_parametrizer("raw_events", "event_schema"),
                     relay_parametrized_like("deduped_events", "event_schema", "raw_events"),
                     branch_schema("value_branch", &["value"]),
-                    branch_for_relay("raw_events", "value_branch"),
+                    parametrizer_for_relay("raw_events", "value_branch"),
                     ingestor_with_params(
                         "ingest_events",
                         "raw_events",
@@ -1559,25 +1632,28 @@ mod tests {
             node_ids.contains(&"relay:deduped_events"),
             "deduped relay missing from {node_ids:?}"
         );
-        let branches = dataflow_graph
+        let parametrizations = dataflow_graph
             .nodes
             .iter()
             .map(|node| {
                 (
                     node.id.as_str(),
-                    node.branch
-                        .as_ref()
-                        .map(|branch| (branch.name.as_str(), branch.key_schema.as_str())),
+                    node.parametrization.as_ref().map(|parametrization| {
+                        (
+                            parametrization.parametrizer.as_str(),
+                            parametrization.key_schema.as_str(),
+                        )
+                    }),
                 )
             })
             .collect::<std::collections::BTreeMap<_, _>>();
-        assert_eq!(branches.get("ingestor:ingest_events"), Some(&None));
+        assert_eq!(parametrizations.get("ingestor:ingest_events"), Some(&None));
         assert_eq!(
-            branches.get("relay:raw_events"),
+            parametrizations.get("relay:raw_events"),
             Some(&Some(("by_raw_events", "value_branch")))
         );
         assert_eq!(
-            branches.get("relay:deduped_events"),
+            parametrizations.get("relay:deduped_events"),
             Some(&Some(("by_raw_events", "value_branch")))
         );
         let edges = dataflow_graph
@@ -1857,7 +1933,7 @@ mod tests {
                     client_model("broker_in"),
                     materialized_relay("state_txns", "event_schema"),
                     branch_schema("value_branch", &["value"]),
-                    branch_for_relay("state_txns", "value_branch"),
+                    parametrizer_for_relay("state_txns", "value_branch"),
                     ingestor_with_params(
                         "state_txns_ingestor",
                         "state_txns",

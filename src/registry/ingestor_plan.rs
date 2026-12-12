@@ -16,6 +16,7 @@
 )]
 
 use std::{
+    collections::BTreeSet,
     num::{NonZeroU16, NonZeroU64, NonZeroUsize},
     time::Duration,
 };
@@ -24,15 +25,16 @@ use arch_into::ArchInto as _;
 use error_stack::{Report, ResultExt as _};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_models::{
-    AckWindow, ClientConfigEntry, ClientEndpointContract, ClientName, ClientProducerIngestor,
-    ClientProducerPolicy, ClientResourceMount, ClusterNodeName, CodecName, CreateClientKafka,
-    CreateClientMqtt, CreateClientNats, CreateClientPulsar, CreateClientWebsockets, CreateIngestor,
-    CreateSchema, DomainName, EndpointIngestMode, EndpointName, FlushPolicy, GeneralErrorPolicy,
-    HttpEndpointIngestor, HttpIngestor, HttpRequestIngestor, IngestQuiesceKind, IngestQuiesceMode,
-    IngestTimestampSource, IngestorEntity, IngestorEntityKind, IngestorInput, IngestorName,
-    KafkaIngestor, KafkaOffsetMode, KafkaTopicIngestor, MessageErrorOperation, Model, ModelName,
-    MqttIngestor, MqttTopicIngestor, NatsIngestor, NatsStreamIngestor, NatsSubjectIngestor,
-    NodePlacement, PrometheusIngestor, PulsarIngestor, PulsarTopicIngestor, RabbitMqIngestor,
+    AckWindow, ClientConfig, ClientConfigBlock, ClientConfigEntry, ClientEndpointContract,
+    ClientName, ClientProducerIngestor, ClientProducerPolicy, ClientResourceMount, ClusterNodeName,
+    CodecName, CreateClientKafka, CreateClientMqtt, CreateClientNats, CreateClientPulsar,
+    CreateClientWebsockets, CreateIngestor, CreateSchema, DomainName, EndpointIngestMode,
+    EndpointName, FieldName, FieldScope, FlushPolicy, HttpEndpointIngestor, HttpIngestor,
+    HttpRequestIngestor, IngestQuiesceKind, IngestQuiesceMode, IngestTimestampSource,
+    IngestorEntity, IngestorEntityKind, IngestorInput, IngestorName, KafkaIngestor,
+    KafkaOffsetMode, KafkaTopicIngestor, MessageErrorOperation, Model, ModelName, MqttIngestor,
+    MqttTopicIngestor, NatsIngestor, NatsStreamIngestor, NatsSubjectIngestor, NodePlacement,
+    PrometheusIngestor, PulsarIngestor, PulsarTopicIngestor, RabbitMqIngestor,
     RabbitMqQueueIngestor, RedisIngestor, RedisPubSubIngestor, ResolvedParametrization,
     SchemaField, SchemaName, SqsIngestor, SqsQueueIngestor, SyslogIngestor, SyslogListenerIngestor,
     Unit, WebsocketsConnectionIngestor, WebsocketsEndpointIngestor, WebsocketsIngestor,
@@ -41,7 +43,7 @@ use nervix_models::{
 use nervix_primitives::sync::Arc;
 
 use super::{
-    domain_activation_plan::{DomainActivationPlan, PlannedSignalingProtocol},
+    domain_activation_plan::{DomainActivationPlan, PlannedCodec, PlannedSignalingProtocol},
     entrypoint_plan::{
         EntrypointOwner, EntrypointPlanError, EntrypointRouteContext, LoweredFilter,
         PlannedEntryRoute,
@@ -91,9 +93,9 @@ pub(crate) struct IngestorSpec {
     /// order its body writes them; empty for an ingestor that writes none.
     pub(crate) rate_limit: crate::registry::IngestorRateLimitPlan,
     pub(crate) declared_input: DeclaredIngestorInput,
-    /// The ingestor's node-wide `ON GENERAL ERROR` policy, which also reports the payloads its
-    /// codec refuses.
-    pub(crate) general_error_policy: GeneralErrorPolicy,
+    /// The metadata fields the ingestor's error arms read, its own and its routes', which every
+    /// ingest group builds beside the fields its programs read.
+    pub(crate) error_arm_metadata_reads: BTreeSet<FieldName>,
 }
 
 impl IngestorSpec {
@@ -117,7 +119,7 @@ impl IngestorClientSpec {
         expected: &ClientName,
         resolved: &ClientName,
         mount: Option<&ClientResourceMount>,
-        config: &[ClientConfigEntry],
+        config: &ClientConfig,
     ) -> Result<Self, Report<EntrypointPlanError>> {
         if expected != resolved {
             return Err(Report::new(EntrypointPlanError::InputIdentityMismatch {
@@ -128,7 +130,7 @@ impl IngestorClientSpec {
         }
         Ok(Self {
             mount: mount.cloned(),
-            config: config.to_vec(),
+            config: config.entries_for(ClientConfigBlock::Ingestor).into_owned(),
         })
     }
 }
@@ -158,7 +160,7 @@ macro_rules! client_plan {
 client_plan!(HttpRequestIngestorStartPlan {
     method: String,
     headers: Vec<nervix_models::HttpRequestHeader>,
-    max_body_size: nervix_models::PayloadSizeLimit,
+    response: nervix_models::HttpBodyReading,
     every: nervix_models::DomainClockPeriod,
 });
 
@@ -644,7 +646,7 @@ impl IngestorStartPlan {
             routes.activation(),
         )?;
         let identifier = ModelName::from(&ingestor.name);
-        let owner = EntrypointOwner::ingestor(&identifier, ingestor);
+        let owner = EntrypointOwner::ingestor(&identifier);
         let input_arrow_schema = input_schema.arrow_schema();
         let routes = routes.plan_routes(
             &owner,
@@ -663,7 +665,12 @@ impl IngestorStartPlan {
             .change_context_lazy(|| EntrypointPlanError::InvalidRateLimit {
                 ingestor: ingestor.name.clone(),
             })?;
+        let mut error_arm_metadata_reads = ingestor.error_arms.fields_read(&FieldScope::Metadata);
+        for output in ingestor.output_routes.outputs() {
+            error_arm_metadata_reads.extend(output.error_arms.fields_read(&FieldScope::Metadata));
+        }
         let ingestor = IngestorSpec {
+            error_arm_metadata_reads,
             domain: domain.clone(),
             name: ingestor.name.clone(),
             unit,
@@ -684,7 +691,6 @@ impl IngestorStartPlan {
                     .filter(|kind| ingestor.input.supports_quiesce_kind(*kind))
                     .collect(),
             },
-            general_error_policy: ingestor.general_error_policy.clone(),
         };
         Ok(Self {
             ingestor,
@@ -728,6 +734,12 @@ impl IngestorInputPlan {
     ) -> Result<DecidedInput, Report<EntrypointPlanError>> {
         match &ingestor.input {
             IngestorInput::Transport(transport) => {
+                let Some(codec) = activation.codecs.get(&transport.codec) else {
+                    return Err(Report::new(EntrypointPlanError::MissingCodec {
+                        ingestor: ingestor.name.clone(),
+                        codec: transport.codec.clone(),
+                    }));
+                };
                 let source = IngestorConnectorPlan::decide(
                     &IngestorDelivery {
                         domain,
@@ -738,13 +750,8 @@ impl IngestorInputPlan {
                     placement,
                     unit,
                     activation,
+                    codec,
                 )?;
-                let Some(codec) = activation.codecs.get(&transport.codec) else {
-                    return Err(Report::new(EntrypointPlanError::MissingCodec {
-                        ingestor: ingestor.name.clone(),
-                        codec: transport.codec.clone(),
-                    }));
-                };
                 Ok(DecidedInput {
                     plan: Self::Transport(TransportInputPlan {
                         codec: transport.codec.clone(),
@@ -1063,6 +1070,7 @@ impl WebsocketsConnectionIngestorStartPlan {
 }
 
 impl IngestorConnectorPlan {
+    /// The plan of `source`, whose payloads `codec` decodes.
     fn decide(
         delivery: &IngestorDelivery<'_>,
         source: &IngestorEntity,
@@ -1070,20 +1078,22 @@ impl IngestorConnectorPlan {
         placement: &NodePlacement,
         unit: Unit,
         activation: &DomainActivationPlan,
+        codec: &PlannedCodec,
     ) -> Result<Self, Report<EntrypointPlanError>> {
         let name = delivery.name;
         let instance_count = NonZeroU64::new(placement.units.len().arch_into())
             .assured("a scheduled ingestor has at least one unit");
         match (source, source_model) {
             (
-                IngestorEntity::Http(HttpIngestor::Request(HttpRequestIngestor {
-                    client: expected,
-                    method,
-                    headers,
-                    max_body_size,
-                    every,
-                    ..
-                })),
+                IngestorEntity::Http(HttpIngestor::Request(
+                    polled @ HttpRequestIngestor {
+                        client: expected,
+                        method,
+                        headers,
+                        every,
+                        ..
+                    },
+                )),
                 Model::ClientHttp(resolved),
             ) => Ok(Self::Http(HttpIngestorStartPlan::Request(
                 HttpRequestIngestorStartPlan {
@@ -1096,8 +1106,10 @@ impl IngestorConnectorPlan {
                     )?,
                     method: method.clone(),
                     headers: headers.clone(),
-                    max_body_size: max_body_size
-                        .unwrap_or(nervix_models::HTTP_DEFAULT_MAX_BODY_SIZE),
+                    response: nervix_models::HttpBodyReading::of(
+                        polled.max_body_size_in_effect(),
+                        codec.decodes_value_by_value(),
+                    ),
                     every: *every,
                 },
             ))),
@@ -1294,10 +1306,10 @@ mod tests {
         ClientPoolBounds, CreateClientHttp, CreateClientKafka, CreateClientMqtt, CreateClientNats,
         CreateClientPrometheus, CreateClientPulsar, CreateClientRabbitMq, CreateClientRedis,
         CreateClientSqs, CreateClientSyslog, CreateClientWebsockets, CreateClientZeroMq,
-        CreateEndpoint, FlushPolicy, GeneralErrorPolicy, IngestorName, KafkaIngestMode, ModelKind,
-        MqttIngestMode, MqttQos, MqttSession, NodeRef, NodeUnitRef, ProcessorOutputs,
-        PrometheusQueryIngestor, PulsarIngestMode, PulsarSubscriptionOwnership, RabbitMqIngestMode,
-        RouteParametrization, ScheduledDomain, SqsIngestMode,
+        CreateEndpoint, FlushPolicy, IngestorName, KafkaIngestMode, ModelKind, MqttIngestMode,
+        MqttQos, MqttSession, NodeRef, NodeUnitRef, ProcessorOutputs, PrometheusQueryIngestor,
+        PulsarIngestMode, PulsarSubscriptionOwnership, RabbitMqIngestMode, RouteParametrization,
+        ScheduledDomain, SqsIngestMode,
     };
     use nonzero_ext::nonzero;
     use rstest::rstest;
@@ -1330,8 +1342,8 @@ mod tests {
                 codec: named("json"),
             }),
             timestamp_source: None,
-            general_error_policy: GeneralErrorPolicy::Log,
             filter_where: None,
+            error_arms: nervix_models::ErrorArms::NONE,
         })
     }
 
@@ -1394,6 +1406,27 @@ mod tests {
         }
     }
 
+    #[test]
+    fn an_ingestor_plan_receives_only_its_block_and_shared_settings() {
+        let key = |name: &str, value: &str| ClientConfigEntry {
+            key: name.to_string(),
+            value: value.to_string(),
+        };
+        let shared = key("bootstrap.servers", "127.0.0.1:9092");
+        let consumer_setting = key("allow.auto.create.topics", "false");
+        let config = ClientConfig {
+            global: vec![shared.clone()],
+            ingestor: Some(vec![consumer_setting.clone()]),
+            emitter: Some(vec![key("compression.type", "gzip")]),
+            ..ClientConfig::default()
+        };
+        let client = named("broker");
+        let planned =
+            IngestorClientSpec::resolved(&named("reader"), &client, &client, None, &config)
+                .expect("the ingestor binds to the named client");
+        assert_eq!(planned.config, [shared, consumer_setting]);
+    }
+
     /// The subscription the Pulsar fixture reads, which its ingestor owns.
     fn pulsar_subscription() -> nervix_models::PulsarSubscription {
         nervix_models::PulsarSubscription {
@@ -1427,16 +1460,19 @@ mod tests {
             })),
             source_model: Model::ClientHttp(CreateClientHttp {
                 labels: Default::default(),
+                max_requests: None,
                 name: named("upstream"),
                 mount: None,
-                config: Vec::new(),
+                config: Default::default(),
             }),
             plan: IngestorConnectorPlan::Http(HttpIngestorStartPlan::Request(
                 HttpRequestIngestorStartPlan {
                     client: client(),
                     method: "GET".to_owned(),
                     headers: Vec::new(),
-                    max_body_size: nervix_models::HTTP_DEFAULT_MAX_BODY_SIZE,
+                    response: nervix_models::HttpBodyReading::Whole {
+                        max_body_size: nervix_models::HTTP_DEFAULT_MAX_BODY_SIZE,
+                    },
                     every: cadence(),
                 },
             )),
@@ -1462,7 +1498,7 @@ mod tests {
                 labels: Default::default(),
                 name: named("upstream"),
                 mount: None,
-                config: Vec::new(),
+                config: Default::default(),
             }),
             plan: IngestorConnectorPlan::Kafka(KafkaIngestorStartPlan::Topic(
                 KafkaTopicIngestorStartPlan {
@@ -1496,7 +1532,7 @@ mod tests {
                 labels: Default::default(),
                 name: named("upstream"),
                 mount: None,
-                config: Vec::new(),
+                config: Default::default(),
             }),
             plan: IngestorConnectorPlan::Pulsar(PulsarIngestorStartPlan::Topic(
                 PulsarTopicIngestorStartPlan {
@@ -1529,7 +1565,7 @@ mod tests {
                 labels: Default::default(),
                 name: named("upstream"),
                 mount: None,
-                config: Vec::new(),
+                config: Default::default(),
             }),
             plan: IngestorConnectorPlan::Mqtt(MqttIngestorStartPlan::Topic(
                 MqttTopicIngestorStartPlan {
@@ -1560,7 +1596,7 @@ mod tests {
                 labels: Default::default(),
                 name: named("upstream"),
                 mount: None,
-                config: Vec::new(),
+                config: Default::default(),
             }),
             plan: IngestorConnectorPlan::Nats(NatsIngestorStartPlan::Subject(
                 NatsSubjectIngestorStartPlan {
@@ -1595,7 +1631,7 @@ mod tests {
                 labels: Default::default(),
                 name: named("upstream"),
                 mount: None,
-                config: Vec::new(),
+                config: Default::default(),
             }),
             plan: IngestorConnectorPlan::RabbitMq(RabbitMqIngestorStartPlan::Queue(
                 RabbitMqQueueIngestorStartPlan {
@@ -1625,7 +1661,7 @@ mod tests {
                 name: named("upstream"),
                 pool: pool_bounds(),
                 mount: None,
-                config: Vec::new(),
+                config: Default::default(),
             }),
             plan: IngestorConnectorPlan::Redis(RedisIngestorStartPlan::PubSub(
                 RedisPubSubIngestorStartPlan {
@@ -1653,7 +1689,7 @@ mod tests {
                 labels: Default::default(),
                 name: named("upstream"),
                 mount: None,
-                config: Vec::new(),
+                config: Default::default(),
             }),
             plan: IngestorConnectorPlan::Prometheus(PrometheusIngestorStartPlan::Query(
                 PrometheusQueryIngestorStartPlan {
@@ -1679,7 +1715,7 @@ mod tests {
                 labels: Default::default(),
                 name: named("upstream"),
                 mount: None,
-                config: Vec::new(),
+                config: Default::default(),
             }),
             plan: IngestorConnectorPlan::ZeroMq(ZeroMqIngestorStartPlan::Pull(
                 ZeroMqPullIngestorStartPlan { client: client() },
@@ -1709,7 +1745,7 @@ mod tests {
                 labels: Default::default(),
                 name: named("upstream"),
                 mount: None,
-                config: Vec::new(),
+                config: Default::default(),
             }),
             plan: IngestorConnectorPlan::Sqs(SqsIngestorStartPlan::Queue(
                 SqsQueueIngestorStartPlan {
@@ -1768,7 +1804,7 @@ mod tests {
                 name: named("upstream"),
                 mount: None,
                 signaling_protocol: None,
-                config: Vec::new(),
+                config: Default::default(),
             }),
             plan: IngestorConnectorPlan::Websockets(WebsocketsIngestorStartPlan::Connection(
                 WebsocketsConnectionIngestorStartPlan {
@@ -1793,7 +1829,7 @@ mod tests {
                 labels: Default::default(),
                 name: named("upstream"),
                 mount: None,
-                config: Vec::new(),
+                config: Default::default(),
             }),
             plan: IngestorConnectorPlan::Syslog(SyslogIngestorStartPlan::Listener(
                 SyslogListenerIngestorStartPlan { client: client() },
@@ -1851,7 +1887,7 @@ mod tests {
             name: named("upstream"),
             mount: None,
             signaling_protocol: Some(named("handshake")),
-            config: Vec::new(),
+            config: Default::default(),
         });
         domain_models(case.source, client)
     }
@@ -2192,9 +2228,10 @@ mod tests {
     #[case::client(
         http_case(),
         Model::ClientHttp(CreateClientHttp { labels: Default::default(),
+            max_requests: None,
             name: named("different"),
             mount: None,
-            config: Vec::new(),
+            config: Default::default(),
         })
     )]
     #[case::endpoint(
@@ -2210,6 +2247,17 @@ mod tests {
         #[case] case: IngestorCase,
         #[case] different: Model,
     ) {
+        let ScheduledDomain { schedule, .. } = unplaced_schedule(domain_models(
+            case.source.clone(),
+            case.source_model.clone(),
+        ));
+        let activation =
+            DomainActivationPlan::from_scheduled_nodes(&schedule.domain, &schedule.nodes)
+                .expect("the fixture surfaces resolve");
+        let codec = activation
+            .codecs
+            .get(&named::<nervix_models::CodecName>("json"))
+            .expect("the fixture domain declares the codec its ingestor decodes with");
         let error = IngestorConnectorPlan::decide(
             &IngestorDelivery {
                 domain: &named("validation"),
@@ -2223,7 +2271,8 @@ mod tests {
             )
             .placement,
             Unit::SINGLE,
-            &DomainActivationPlan::default(),
+            &activation,
+            codec,
         )
         .expect_err("a differently named source must not be planned");
 
@@ -2261,8 +2310,8 @@ mod tests {
                 rate_limits: nervix_models::RateLimits::NONE,
             }),
             timestamp_source: None,
-            general_error_policy: GeneralErrorPolicy::Log,
             filter_where: None,
+            error_arms: nervix_models::ErrorArms::NONE,
         })
     }
 

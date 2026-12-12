@@ -136,15 +136,15 @@ def bounds_rows(bounds):
 
 
 def outcome_rows(outcomes, answers):
-    """The row that states how an entity classifies the answers of its outside system: that its peer
-    answers nothing at all, or the outcome it declares for each particular answer, where it declares
-    any."""
-    if answers["class"] == "none":
-        return [("External outcomes", f"{answers['class']}: {answers['meaning']}")]
-    if not outcomes:
+    """The row that states how an entity classifies the answers of its outside system: the outcome
+    it declares for each particular answer, followed by what its answers mean wherever they mean
+    something other than the default, such as a peer that answers nothing at all."""
+    lines = [f"`{entry['answer']}`: {entry['outcome']}" for entry in outcomes]
+    if answers["class"] != "classified":
+        lines.append(f"{answers['class']}: {answers['meaning']}")
+    if not lines:
         return []
-    declared = [f"`{entry['answer']}`: {entry['outcome']}" for entry in outcomes]
-    return [("External outcomes", "\n".join(declared))]
+    return [("External outcomes", "\n".join(lines))]
 
 
 def header_label(model):
@@ -161,6 +161,8 @@ def header_meaning(model):
     meaning = f"{model['layout_meaning']}; {model['names_meaning']}"
     if model["values"]:
         meaning += "; a value's exact type decides the type it travels as"
+    if model["value_reading"]:
+        meaning += f". {model['value_reading']}"
     return meaning
 
 
@@ -216,9 +218,16 @@ def entity_rows(row, side, notes):
             ("Envelope", "\n".join(row["envelope"]) or absent(notes, row, "envelope")),
             ("PROPERTIES keys and exact types", "\n".join(row["properties"]) or absent(notes, row, "properties")),
             ("External code (`error.external_code`)", external_code_text(row, notes)),
+            ("ON LOST IN FLIGHT", lost_in_flight_text(row["lost_in_flight"])),
         ])
         rows.extend(outcome_rows(row["external_outcomes"], row["answers"]))
         rows.extend(bounds_rows(row["bounds"]))
+        encodings = row["store_encodings"]
+        if encodings is not None:
+            rows.extend([
+                ("VALUES held at the top level", "\n".join(encodings["top_level"])),
+                (f"VALUES held in a list ({encodings['list']})", "\n".join(encodings["elements"])),
+            ])
         contract = row["value_contract"]
         if contract is not None:
             rows.extend([
@@ -230,12 +239,35 @@ def entity_rows(row, side, notes):
     return rows
 
 
+def lost_in_flight_text(declared):
+    """Where a transfer of several messages can break partway, so that a statement must say with
+    `ON LOST IN FLIGHT` what happens to the messages it wrote, or that its statements take no clause."""
+    if declared is None:
+        return "Not taken: its statements write no `ON LOST IN FLIGHT`."
+    modes = series([f"`MODE {mode}`" for mode in declared["modes"]])
+    transports = declared["transports"]
+    if transports is None:
+        where = modes
+    else:
+        choices = alternatives([f"`{choice}`" for choice in transports["choices"]])
+        where = f"{modes} over a client whose `{transports['key']}` is {choices}"
+    actions = ", ".join(f"`{action}`" for action in declared["actions"])
+    return f"Required in {where}, refused elsewhere; the transfer unit is {declared['unit']}; actions {actions}."
+
+
 def external_code_text(row, notes):
     """The code an emitter's outside system answers with, or why it gives none."""
     code = row["external_code"]
     if code is None:
         return absent(notes, row, "external_code")
     return f"{code['space']}: {code['form']}; for example `{code['example']}`"
+
+
+def alternatives(items):
+    """Items as prose offers them: `a`, `a or b`, or `a, b or c`."""
+    if len(items) < 2:
+        return "".join(items)
+    return f"{', '.join(items[:-1])} or {items[-1]}"
 
 
 def series(items):
@@ -245,30 +277,23 @@ def series(items):
     return f"{', '.join(items[:-1])} and {items[-1]}"
 
 
-def readers_text(surface, client):
-    """The keys only one side of a client reads, each side naming its entities; none when all read all."""
-    sides = {"ingestors": "ingest", "emitters": "emit"}
-    restricted = {"ingestors": [], "emitters": []}
-    for key in client["keys"]:
-        readers = key["readers"]
-        if readers == "every":
-            continue
-        if readers not in restricted:
-            raise ValueError(f"{client['kind']} client: `{key['name']}` declares unknown readers '{readers}'")
-        restricted[readers].append(f"`{key['name']}`")
-    sentences = []
-    for readers, names in restricted.items():
-        if not names:
-            continue
-        entities = [f"`{row['entity']}`" for row in surface[sides[readers]] if row["connector"] == client["kind"]]
-        if not entities:
-            raise ValueError(f"{client['kind']} client: {names[0]} is read only by {readers}, "
-                             f"but no {client['kind']} {readers[:-1]} references the client")
-        sentences.append(f"Only its {series(entities)} {readers} read {series(names)}.")
-    if not sentences:
-        return ""
-    sentences.append("Every entity that references the client reads its other keys.")
-    return " ".join(sentences) + "\n"
+def client_key_readers(surface, client, key):
+    """Names each reader of a scoped key and checks its declared client reference."""
+    if key["readers"] is None:
+        return "every use of this block"
+    names = []
+    for reader in key["readers"]:
+        side, entity = reader["side"], reader["entity"]
+        noun = {"ingest": "ingestor", "emit": "emitter"}.get(side)
+        if noun is None or (key["block"] != "CONFIG" and key["block"] != noun.upper()) or not any(
+            row["entity"] == entity and row["client"] == client["kind"] for row in surface[side]
+        ):
+            raise ValueError(f"{client['kind']} client: `{key['name']}` declares an incompatible reader "
+                             f"'{entity}' for {key['block']}")
+        names.append(f"`{entity}` {noun}")
+    if not names:
+        raise ValueError(f"{client['kind']} client: `{key['name']}` has no readers")
+    return series(names)
 
 
 def driver_names(client):
@@ -310,11 +335,12 @@ def render_matrix(surface, notes):
                             ("CONFIG owner class", client["config_owner"]),
                             ("Statement options", option_text(client["options"]))]))
         lines.append(table([
-            (f"`{key['name']}`", key["presence"], key["type"], key["owner"],
+            (f"`{key['name']}`", f"`{key['block']}`", client_key_readers(surface, client, key),
+             key["presence"], key["type"], key["owner"],
              "yes" if key["confidential"] else "no",
              key["file"])
             for key in client["keys"]
-        ], ("CONFIG key", "Presence", "Value", "Owner", "Confidential", "File role")))
+        ], ("Key", "Block", "Readers", "Presence", "Value", "Owner", "Confidential", "File role")))
         secret_keys = client["secret_keys"]
         only_declared = "none" if secret_keys else "none; only declared keys are accepted"
         namespaces = ", ".join(client["namespaces"]) or only_declared
@@ -329,9 +355,6 @@ def render_matrix(surface, notes):
                          "string a statement reads by its whole key. Nervix owns them; no driver "
                          "reads them, and every other key must be declared.\n")
         lines.extend(driver_names(client))
-        readers = readers_text(surface, client)
-        if readers:
-            lines.append(readers)
         if client["constraints"]:
             lines.append(table([("Additional declared constraints", "\n".join(client["constraints"]))]))
     return "\n".join(lines)
@@ -404,7 +427,8 @@ def header_models_table(surface):
             model = row["headers"]
             if not model:
                 continue
-            key = (model["layout"], model["names"], model["values"] or "")
+            key = (model["layout"], model["names"], model["values"] or "",
+                   model["value_reading"] or "")
             group = groups.setdefault(key, {"ingest": [], "emit": [], "meaning": model})
             group[side].append(f"`{row['entity']}`")
     rows = []
@@ -430,7 +454,7 @@ def side_headers(surface, side):
         closing = "carry no transport headers and refuse `read_header` and `read_headers`"
     else:
         text = table(rows, ("Emitter", "Header model", "What a record's `write_header` calls become"))
-        closing = "write no transport headers and refuse `write_header`"
+        closing = "refuse `write_header`: their records write no headers of their own"
     if without:
         text += f"\n{', '.join(without)} {closing}.\n"
     return text

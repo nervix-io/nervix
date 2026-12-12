@@ -33,6 +33,7 @@ use ahash::HashMap;
 use arch_into::ArchInto as _;
 use async_trait::async_trait;
 use bytes::Bytes;
+use error_stack::ResultExt as _;
 use futures_util::{StreamExt as _, stream::BoxStream};
 use iceberg::{
     Error, ErrorKind, Result,
@@ -62,6 +63,55 @@ use opendal_http_transport_reqwest::ReqwestTransport;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use url::Url;
 
+use super::IcebergEmitterError;
+
+/// The object-store operation that supplied an OpenDAL error.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ObjectStoreOperation {
+    Configure,
+    Exists,
+    Metadata,
+    Read,
+    OpenReader,
+    Write,
+    OpenWriter,
+    FinishWrite,
+    Delete,
+    DeletePrefix,
+    DeleteStream,
+}
+
+impl std::fmt::Display for ObjectStoreOperation {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let operation = match self {
+            Self::Configure => "configure Iceberg object storage",
+            Self::Exists => "check whether an Iceberg object exists",
+            Self::Metadata => "read Iceberg object metadata",
+            Self::Read => "read an Iceberg object",
+            Self::OpenReader => "open a reader for an Iceberg object",
+            Self::Write => "write an Iceberg object",
+            Self::OpenWriter => "open a writer for an Iceberg object",
+            Self::FinishWrite => "finish writing an Iceberg object",
+            Self::Delete => "delete an Iceberg object",
+            Self::DeletePrefix => "delete Iceberg objects under a prefix",
+            Self::DeleteStream => "delete a stream of Iceberg objects",
+        };
+        write!(formatter, "failed to {operation}")
+    }
+}
+
+impl ObjectStoreOperation {
+    /// The storage trait requires an Iceberg error. Store the typed operation and original
+    /// OpenDAL cause in its standard source chain, which the emitter reads on return.
+    pub(super) fn failure(self, source: opendal::Error) -> Error {
+        let failure = IcebergEmitterError::ObjectStore {
+            operation: self,
+            source,
+        };
+        Error::new(ErrorKind::Unexpected, "").with_source(failure)
+    }
+}
+
 /// The pinned Iceberg OpenDAL factory does not expose its operator's HTTP transport. This factory
 /// constructs the same three backends with the emitter's transport in each operator's context, so
 /// data requests and the credential requests its signer sends through that context use the
@@ -81,19 +131,13 @@ impl DnsStorageFactory {
         root: &Url,
         deadline: Option<ConfiguredDeadline>,
         tls: &rustls::ClientConfig,
-    ) -> Result<Self> {
+    ) -> error_stack::Result<Self, IcebergEmitterError> {
         let client = reqwest::Client::builder()
             .dns_resolver(StdArc::new(dns.clone()))
             .retry(reqwest::retry::never())
             .tls_backend_preconfigured(tls.clone())
             .build()
-            .map_err(|error| {
-                Error::new(
-                    ErrorKind::Unexpected,
-                    "failed to build Iceberg object-store client",
-                )
-                .with_source(error)
-            })?;
+            .change_context(IcebergEmitterError::ObjectStoreClient)?;
         Ok(Self {
             backend,
             transport: HttpTransporter::new(ReqwestTransport::new(client)),
@@ -185,8 +229,8 @@ impl StorageDeadline {
         }
     }
 
-    fn failure(self, error: opendal::Error) -> Error {
-        let error = from_opendal_error(error);
+    fn failure(self, operation: ObjectStoreOperation, error: opendal::Error) -> Error {
+        let error = operation.failure(error);
         match self.configured {
             Some(deadline) => error.with_context(
                 deadline.key().key(),
@@ -227,20 +271,21 @@ impl DnsStorage {
                 })?;
                 let mut config = *config;
                 config.bucket = bucket.to_string();
-                Operator::from_config(config).map_err(from_opendal_error)?
+                Operator::from_config(config)
             }
             Backend::Gcs(mut config) => {
                 let bucket = root.host_str().ok_or_else(|| {
                     Error::new(ErrorKind::DataInvalid, "GCS object URL requires a bucket")
                 })?;
                 config.bucket = bucket.to_string();
-                Operator::from_config(config).map_err(from_opendal_error)?
+                Operator::from_config(config)
             }
             Backend::Azure(config) => {
                 let (config, _) = azure_path(&config, root.as_str(), &root)?;
-                Operator::from_config(config).map_err(from_opendal_error)?
+                Operator::from_config(config)
             }
-        };
+        }
+        .map_err(|error| ObjectStoreOperation::Configure.failure(error))?;
         // The context keeps the builder's executor and replaces only its transport. Each request
         // and each credential its signer loads goes through the emitter's client.
         let context = operator.base_context().with_http_transport(transport);
@@ -297,7 +342,7 @@ impl Storage for DnsStorage {
         operator
             .exists(relative_path)
             .await
-            .map_err(|error| self.deadline.failure(error))
+            .map_err(|error| self.deadline.failure(ObjectStoreOperation::Exists, error))
     }
 
     async fn metadata(&self, path: &str) -> Result<FileMetadata> {
@@ -305,7 +350,7 @@ impl Storage for DnsStorage {
         let metadata = operator
             .stat(relative_path)
             .await
-            .map_err(|error| self.deadline.failure(error))?;
+            .map_err(|error| self.deadline.failure(ObjectStoreOperation::Metadata, error))?;
         Ok(FileMetadata {
             size: metadata.content_length(),
         })
@@ -315,17 +360,17 @@ impl Storage for DnsStorage {
         let (operator, relative_path) = self.operator(path)?;
         Ok(opendal::Operator::read(operator, relative_path)
             .await
-            .map_err(|error| self.deadline.failure(error))?
+            .map_err(|error| self.deadline.failure(ObjectStoreOperation::Read, error))?
             .to_bytes())
     }
 
     async fn reader(&self, path: &str) -> Result<Box<dyn FileRead>> {
         let (operator, relative_path) = self.operator(path)?;
         Ok(Box::new(DnsStorageReader {
-            reader: operator
-                .reader(relative_path)
-                .await
-                .map_err(|error| self.deadline.failure(error))?,
+            reader: operator.reader(relative_path).await.map_err(|error| {
+                self.deadline
+                    .failure(ObjectStoreOperation::OpenReader, error)
+            })?,
             deadline: self.deadline,
         }))
     }
@@ -334,17 +379,17 @@ impl Storage for DnsStorage {
         let (operator, relative_path) = self.operator(path)?;
         opendal::Operator::write(operator, relative_path, bytes)
             .await
-            .map_err(|error| self.deadline.failure(error))?;
+            .map_err(|error| self.deadline.failure(ObjectStoreOperation::Write, error))?;
         Ok(())
     }
 
     async fn writer(&self, path: &str) -> Result<Box<dyn FileWrite>> {
         let (operator, relative_path) = self.operator(path)?;
         Ok(Box::new(DnsStorageWriter {
-            writer: operator
-                .writer(relative_path)
-                .await
-                .map_err(|error| self.deadline.failure(error))?,
+            writer: operator.writer(relative_path).await.map_err(|error| {
+                self.deadline
+                    .failure(ObjectStoreOperation::OpenWriter, error)
+            })?,
             deadline: self.deadline,
             written: 0,
         }))
@@ -355,7 +400,7 @@ impl Storage for DnsStorage {
         operator
             .delete(relative_path)
             .await
-            .map_err(|error| self.deadline.failure(error))
+            .map_err(|error| self.deadline.failure(ObjectStoreOperation::Delete, error))
     }
 
     async fn delete_prefix(&self, path: &str) -> Result<()> {
@@ -369,27 +414,29 @@ impl Storage for DnsStorage {
             .delete_with(&prefix)
             .recursive(true)
             .await
-            .map_err(|error| self.deadline.failure(error))
+            .map_err(|error| {
+                self.deadline
+                    .failure(ObjectStoreOperation::DeletePrefix, error)
+            })
     }
 
     async fn delete_stream(&self, mut paths: BoxStream<'static, String>) -> Result<()> {
-        let mut deleter = self
-            .operator
-            .deleter()
-            .await
-            .map_err(|error| self.deadline.failure(error))?;
+        let mut deleter = self.operator.deleter().await.map_err(|error| {
+            self.deadline
+                .failure(ObjectStoreOperation::DeleteStream, error)
+        })?;
         while let Some(path) = paths.next().await {
             nervix_primitives::task::consume_budget().await;
             let (_, relative_path) = self.operator(&path)?;
-            deleter
-                .delete(relative_path)
-                .await
-                .map_err(|error| self.deadline.failure(error))?;
+            deleter.delete(relative_path).await.map_err(|error| {
+                self.deadline
+                    .failure(ObjectStoreOperation::DeleteStream, error)
+            })?;
         }
-        deleter
-            .close()
-            .await
-            .map_err(|error| self.deadline.failure(error))?;
+        deleter.close().await.map_err(|error| {
+            self.deadline
+                .failure(ObjectStoreOperation::DeleteStream, error)
+        })?;
         Ok(())
     }
 
@@ -412,7 +459,7 @@ impl FileRead for DnsStorageReader {
     async fn read(&self, range: std::ops::Range<u64>) -> Result<Bytes> {
         Ok(opendal::Reader::read(&self.reader, range)
             .await
-            .map_err(|error| self.deadline.failure(error))?
+            .map_err(|error| self.deadline.failure(ObjectStoreOperation::Read, error))?
             .to_bytes())
     }
 }
@@ -430,7 +477,7 @@ impl FileWrite for DnsStorageWriter {
         let accepted: u64 = bytes.len().arch_into();
         opendal::Writer::write(&mut self.writer, bytes)
             .await
-            .map_err(|error| self.deadline.failure(error))?;
+            .map_err(|error| self.deadline.failure(ObjectStoreOperation::Write, error))?;
         self.written = self
             .written
             .checked_add(accepted)
@@ -441,20 +488,12 @@ impl FileWrite for DnsStorageWriter {
     /// The stored size is the count of bytes this writer handed the store. The operator's
     /// completion layer refuses a close whose store reports another size.
     async fn close(&mut self) -> Result<FileMetadata> {
-        self.writer
-            .close()
-            .await
-            .map_err(|error| self.deadline.failure(error))?;
+        self.writer.close().await.map_err(|error| {
+            self.deadline
+                .failure(ObjectStoreOperation::FinishWrite, error)
+        })?;
         Ok(FileMetadata { size: self.written })
     }
-}
-
-fn from_opendal_error(error: opendal::Error) -> Error {
-    Error::new(
-        ErrorKind::Unexpected,
-        "Iceberg object-store operation failed",
-    )
-    .with_source(error)
 }
 
 fn truthy(value: &str) -> bool {
@@ -688,8 +727,9 @@ mod tests {
         }
     }
 
-    #[nervix_primitives::test(start_paused = true)]
-    async fn a_storage_write_spends_the_configured_timeout_once() {
+    /// An S3 storage client whose store never answers, with `timeout_ms` of one second, built the
+    /// way the emitter's file I/O builds it.
+    fn unanswered_storage_with_a_one_second_deadline() -> StdArc<dyn Storage> {
         let deadline = ConfiguredDeadline::timeout(&[nervix_models::ClientConfigEntry {
             key: "timeout_ms".to_string(),
             value: "1000".to_string(),
@@ -713,9 +753,81 @@ mod tests {
             (S3_ALLOW_ANONYMOUS.to_string(), "true".to_string()),
             ("timeout_ms".to_string(), "1000".to_string()),
         ]));
-        let storage = factory
+        factory
             .build(&config)
-            .assured("the configured storage client can be built without a request");
+            .assured("the configured storage client can be built without a request")
+    }
+
+    #[nervix_primitives::test(start_paused = true)]
+    async fn a_storage_write_past_its_deadline_carries_no_external_code_and_stays_transient() {
+        use nervix_models::{ConnectorOutcome, ExternalErrorCode};
+
+        let storage = unanswered_storage_with_a_one_second_deadline();
+        let error = storage
+            .write(
+                "s3://bucket/table/data.parquet",
+                Bytes::from_static(b"data"),
+            )
+            .await
+            .expect_err("the store never answers the write");
+
+        let report = super::super::outcomes::data_file_failure(error);
+
+        assert_eq!(
+            report.current_context().outcome(),
+            ConnectorOutcome::Transient
+        );
+        assert!(
+            report.downcast_ref::<ExternalErrorCode>().is_none(),
+            "a write no object store answered carries no external code: {report:#}"
+        );
+    }
+
+    #[nervix_primitives::test]
+    async fn a_storage_write_whose_connection_is_refused_carries_no_external_code_and_stays_transient()
+     {
+        use nervix_models::{ConnectorOutcome, ExternalErrorCode};
+
+        // A loopback port whose listener is gone refuses every connection, so no object store
+        // answers the write.
+        let closed = nervix_primitives::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .assured("a loopback port can be bound");
+        let port = closed
+            .local_addr()
+            .assured("the bound port has an address")
+            .port();
+        drop(closed);
+        let mut config = S3Config::default();
+        config.endpoint = Some(format!("http://127.0.0.1:{port}"));
+        config.region = Some("us-east-1".to_string());
+        config.skip_signature = true;
+        let storage = test_storage(Backend::S3(Box::new(config)), "s3://bucket/");
+        let error = storage
+            .write(
+                "s3://bucket/table/data.parquet",
+                Bytes::from_static(b"data"),
+            )
+            .await
+            .expect_err("no object store listens on the port");
+
+        let report = super::super::outcomes::data_file_failure(error);
+
+        assert_eq!(
+            report.current_context().outcome(),
+            ConnectorOutcome::Transient
+        );
+        assert!(
+            report.downcast_ref::<ExternalErrorCode>().is_none(),
+            "a write no object store answered carries no external code: {report:#}"
+        );
+    }
+
+    #[nervix_primitives::test(start_paused = true)]
+    async fn a_storage_write_spends_the_configured_timeout_once() {
+        use std::error::Error as _;
+
+        let storage = unanswered_storage_with_a_one_second_deadline();
         let started = nervix_primitives::time::Instant::now();
         let error = storage
             .write(
@@ -726,6 +838,22 @@ mod tests {
             .expect_err("the store never answers the write");
         assert_eq!(started.elapsed(), Duration::from_secs(1));
         assert!(error.to_string().contains("timeout_ms: 1000"), "{error}");
+        assert!(
+            error
+                .to_string()
+                .contains("failed to write an Iceberg object"),
+            "{error}"
+        );
+        let failure = error
+            .source()
+            .and_then(|cause| cause.downcast_ref::<IcebergEmitterError>())
+            .assured("the Iceberg driver received the connector's typed storage error");
+        let IcebergEmitterError::ObjectStore { operation, source } = failure else {
+            panic!("expected a storage operation error, got {failure:?}");
+        };
+        assert_eq!(*operation, ObjectStoreOperation::Write);
+        assert_eq!(source.kind(), opendal::ErrorKind::Unexpected);
+        assert!(source.is_temporary(), "the timeout's retry status survives");
     }
 
     #[test]

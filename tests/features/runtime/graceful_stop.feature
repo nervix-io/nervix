@@ -23,8 +23,10 @@ Feature: A domain STOP lets the work already inside the domain finish
       CREATE SCHEMA event ( tenant STRING, id STRING );
       CREATE JAQ JSON CODEC ingest_codec TO SCHEMA event
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
+      CREATE JAQ JSON CODEC sent_codec TO SCHEMA event
+        WITH JAQ TRANSFORMATIONS ON EMITTING '.';
       CREATE SCHEMA tenant_key ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 1h;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 1h MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY outgoing SCHEMA event PARAMETRIZED BY by_tenant;
       CREATE KAFKA CLIENT kafka_main CONFIG { 'bootstrap.servers' = '{{kafka_addr}}' };
       CREATE KAFKA TOPIC INGESTOR ingestor
@@ -33,15 +35,16 @@ Feature: A domain STOP lets the work already inside the domain finish
           MODE ACK SEQUENTIAL ACK TIMEOUT 5m RETRY POLICY BACKOFF 100ms MAX 1s
         ON QUIESCE SUSPEND DECODE USING ingest_codec
         TO outgoing INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE HTTP CLIENT slow_api CONFIG {
         'endpoint' = '{{http_receiver.slow}}', 'timeout_ms' = 120000
       };
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         ATTACHED
-        TO slow_api METHOD 'POST' PATH concat('/events/', input.tenant, '/', input.id)
-          MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s WITHOUT BODY
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO slow_api METHOD 'POST' PATH '/events'
+          MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s ENCODE USING sent_codec
+        INHERIT ALL
+        FLUSH IMMEDIATE;
       START;
       """
     Then Kafka consumer group "stop_wire_group_{{test_id}}" eventually has 1 consumers
@@ -68,19 +71,27 @@ Feature: A domain STOP lets the work already inside the domain finish
       """
     And HTTP receiver "slow" eventually captures one request that is
       """
-      POST /events/acme/1
+      POST /events
+
+      {"tenant": "acme", "id": "1"}
       """
     And HTTP receiver "slow" eventually captures one request that is
       """
-      POST /events/globex/2
+      POST /events
+
+      {"tenant": "globex", "id": "2"}
       """
     And HTTP receiver "slow" eventually captures one request that is
       """
-      POST /events/acme/3
+      POST /events
+
+      {"tenant": "acme", "id": "3"}
       """
     And HTTP receiver "slow" eventually captures one request that is
       """
-      POST /events/globex/4
+      POST /events
+
+      {"tenant": "globex", "id": "4"}
       """
     And HTTP receiver "slow" has captured exactly 4 requests
     And within "10s" Kafka consumer group "stop_wire_group_{{test_id}}" next offset for topic "stop_wire_{{test_id}}" partition 0 is "at least 1"
@@ -117,7 +128,7 @@ Feature: A domain STOP lets the work already inside the domain finish
       CREATE JAQ JSON CODEC ingest_codec TO SCHEMA event
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
       CREATE SCHEMA tenant_key ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 1h;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 1h MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY outgoing SCHEMA event PARAMETRIZED BY by_tenant;
       CREATE KAFKA CLIENT kafka_main CONFIG { 'bootstrap.servers' = '{{kafka_addr}}' };
       CREATE KAFKA TOPIC INGESTOR unacked
@@ -126,14 +137,14 @@ Feature: A domain STOP lets the work already inside the domain finish
           MODE NO ACK
         ON QUIESCE SUSPEND DECODE USING ingest_codec
         TO outgoing INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH EACH 1h MAX BATCH SIZE 1MiB ON GENERAL ERROR LOG;
+        FLUSH EACH 1h MAX BATCH SIZE 1MiB;
       CREATE KAFKA TOPIC EMITTER published FROM outgoing
         ATTACHED
         TO kafka_main TOPIC 'stop_route_out_{{test_id}}'
           MODE ACK PARALLEL MAX 16 ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
           ENCODE USING event_codec
         INHERIT ALL
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     Then Kafka consumer group "stop_route_group_{{test_id}}" eventually has 1 consumers
@@ -183,7 +194,7 @@ Feature: A domain STOP lets the work already inside the domain finish
       CREATE WIRE JSON SCHEMA reading_wire MODE STRICT ( tenant string, id string, value integer );
       CREATE WIRE JSON CODEC reading_codec FROM WIRE SCHEMA reading_wire TO SCHEMA reading;
       CREATE SCHEMA tenant_key ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 1h;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 1h MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY readings SCHEMA reading PARAMETRIZED BY by_tenant;
       CREATE RELAY unique_readings SCHEMA reading PARAMETRIZED BY by_tenant;
       CREATE RELAY histories SCHEMA history PARAMETRIZED BY by_tenant;
@@ -192,7 +203,7 @@ Feature: A domain STOP lets the work already inside the domain finish
       CREATE HTTP ENDPOINT INGESTOR reading_ingestor FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING reading_codec
         TO readings INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH EACH 20s MAX BATCH SIZE 1MiB ON GENERAL ERROR LOG;
+        FLUSH EACH 20s MAX BATCH SIZE 1MiB;
       CREATE DEDUPLICATOR unique_ids
         FROM readings
         DEDUPLICATE ON input.id
@@ -230,12 +241,6 @@ Feature: A domain STOP lets the work already inside the domain finish
     Then the last command output contains
       """
       stopped domain '{{domain}}': every message in motion finished
-      """
-    # The rows rest in the window's saved state; only their acknowledgements, which nothing saves
-    # yet, are cut.
-    And the last command output contains
-      """
-      window_processor 'collection_window': acknowledgements pending for rows resting in a window (4)
       """
     When these Plexus commands are executed on the leader node
       """
@@ -292,7 +297,7 @@ Feature: A domain STOP lets the work already inside the domain finish
       CREATE JAQ JSON CODEC ingest_codec TO SCHEMA event
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
       CREATE SCHEMA tenant_key ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 1h;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 1h MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY incoming SCHEMA event PARAMETRIZED BY by_tenant;
       CREATE RELAY outgoing SCHEMA event PARAMETRIZED BY by_tenant;
       CREATE KAFKA CLIENT kafka_main CONFIG { 'bootstrap.servers' = '{{kafka_addr}}' };
@@ -302,14 +307,14 @@ Feature: A domain STOP lets the work already inside the domain finish
           MODE ACK SEQUENTIAL ACK TIMEOUT 5m RETRY POLICY BACKOFF 100ms MAX 1s
         ON QUIESCE SUSPEND DECODE USING ingest_codec
         TO incoming INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE KAFKA TOPIC INGESTOR unacked
         FROM kafka_main TOPIC 'stop_unacked_{{test_id}}'
           OFFSET BY CONSUMER GROUP 'stop_unacked_group_{{test_id}}' START AT EARLIEST
           MODE NO ACK
         ON QUIESCE SUSPEND DECODE USING ingest_codec
         TO incoming INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE JUNCTION forward FROM incoming COLLECT FOR 1h MAX BATCH SIZE 1MiB
         PARAMETRIZED BY by_tenant
         TO outgoing INHERIT ALL FLUSH EACH 1h MAX BATCH SIZE 1MiB;
@@ -319,7 +324,7 @@ Feature: A domain STOP lets the work already inside the domain finish
           MODE ACK PARALLEL MAX 16 ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
           ENCODE USING event_codec
         INHERIT ALL
-        FLUSH EACH 1h MAX BATCH SIZE 1MiB ON GENERAL ERROR LOG;
+        FLUSH EACH 1h MAX BATCH SIZE 1MiB;
       START;
       """
     Then Kafka consumer group "stop_acked_group_{{test_id}}" eventually has 1 consumers
@@ -387,7 +392,7 @@ Feature: A domain STOP lets the work already inside the domain finish
       CREATE JAQ JSON CODEC ingest_codec TO SCHEMA event
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
       CREATE SCHEMA tenant_key ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 1h;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 1h MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY outgoing SCHEMA event PARAMETRIZED BY by_tenant;
       CREATE KAFKA CLIENT kafka_main CONFIG { 'bootstrap.servers' = '{{kafka_addr}}' };
       CREATE KAFKA TOPIC INGESTOR ingestor
@@ -396,15 +401,15 @@ Feature: A domain STOP lets the work already inside the domain finish
           MODE ACK SEQUENTIAL ACK TIMEOUT 5m RETRY POLICY BACKOFF 100ms MAX 1s
         ON QUIESCE SUSPEND DECODE USING ingest_codec
         TO outgoing INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE HTTP CLIENT stuck_api CONFIG {
         'endpoint' = '{{http_receiver.stuck}}', 'timeout_ms' = 600000
       };
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         ATTACHED
-        TO stuck_api METHOD 'POST' PATH concat('/events/', input.tenant, '/', input.id)
+        TO stuck_api METHOD 'POST' PATH '/events'
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s WITHOUT BODY
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     Then Kafka consumer group "stop_enforce_group_{{test_id}}" eventually has 1 consumers
@@ -511,15 +516,15 @@ Feature: A domain STOP lets the work already inside the domain finish
           MODE ACK SEQUENTIAL ACK TIMEOUT 5m RETRY POLICY BACKOFF 100ms MAX 1s
         ON QUIESCE SUSPEND DECODE USING ingest_codec
         TO outgoing INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE HTTP CLIENT stuck_api CONFIG {
         'endpoint' = '{{http_receiver.stuck}}', 'timeout_ms' = 600000
       };
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         ATTACHED
-        TO stuck_api METHOD 'POST' PATH concat('/events/', input.tenant, '/', input.id)
+        TO stuck_api METHOD 'POST' PATH '/events'
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s WITHOUT BODY
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     Then Kafka consumer group "stop_now_group_{{test_id}}" eventually has 1 consumers
@@ -572,6 +577,8 @@ Feature: A domain STOP lets the work already inside the domain finish
       CREATE SCHEMA event ( tenant STRING, id STRING );
       CREATE JAQ JSON CODEC ingest_codec TO SCHEMA event
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
+      CREATE JAQ JSON CODEC sent_codec TO SCHEMA event
+        WITH JAQ TRANSFORMATIONS ON EMITTING '.';
       CREATE RELAY outgoing SCHEMA event UNPARAMETRIZED;
       CREATE KAFKA CLIENT kafka_main CONFIG { 'bootstrap.servers' = '{{kafka_addr}}' };
       CREATE KAFKA TOPIC INGESTOR ingestor
@@ -580,15 +587,16 @@ Feature: A domain STOP lets the work already inside the domain finish
           MODE ACK SEQUENTIAL ACK TIMEOUT 5m RETRY POLICY BACKOFF 100ms MAX 1s
         ON QUIESCE SUSPEND DECODE USING ingest_codec
         TO outgoing INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE HTTP CLIENT slow_api CONFIG {
         'endpoint' = '{{http_receiver.slow}}', 'timeout_ms' = 600000
       };
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         ATTACHED
-        TO slow_api METHOD 'POST' PATH concat('/events/', input.tenant, '/', input.id)
-          MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s WITHOUT BODY
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO slow_api METHOD 'POST' PATH '/events'
+          MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s ENCODE USING sent_codec
+        INHERIT ALL
+        FLUSH IMMEDIATE;
       START;
       """
     Then Kafka consumer group "stop_cancel_group_{{test_id}}" eventually has 1 consumers
@@ -628,11 +636,15 @@ Feature: A domain STOP lets the work already inside the domain finish
       """
     Then HTTP receiver "slow" eventually captures one request that is
       """
-      POST /events/acme/2
+      POST /events
+
+      {"tenant": "acme", "id": "2"}
       """
     And HTTP receiver "slow" captured one request that is
       """
-      POST /events/acme/1
+      POST /events
+
+      {"tenant": "acme", "id": "1"}
       """
     And HTTP receiver "slow" has captured exactly 2 requests
 
@@ -666,15 +678,15 @@ Feature: A domain STOP lets the work already inside the domain finish
           MODE ACK SEQUENTIAL ACK TIMEOUT 5m RETRY POLICY BACKOFF 100ms MAX 1s
         ON QUIESCE SUSPEND DECODE USING ingest_codec
         TO outgoing INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE HTTP CLIENT slow_api CONFIG {
         'endpoint' = '{{http_receiver.slow}}', 'timeout_ms' = 600000
       };
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         ATTACHED
-        TO slow_api METHOD 'POST' PATH concat('/events/', input.tenant, '/', input.id)
+        TO slow_api METHOD 'POST' PATH '/events'
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s WITHOUT BODY
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     Then Kafka consumer group "stop_withdraw_group_{{test_id}}" eventually has 1 consumers
@@ -735,19 +747,20 @@ Feature: A domain STOP lets the work already inside the domain finish
       CREATE HTTP ENDPOINT acknowledged ON edge PATH '/acked';
       CREATE HTTP ENDPOINT INGESTOR intake FROM ingress MODE NO ACK
         ON QUIESCE REJECT RETRY AFTER 1s DECODE USING event_codec
-        TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP ENDPOINT INGESTOR acknowledged_intake FROM acknowledged
         MODE ACK MAX 8 ACK TIMEOUT 5m
         ON QUIESCE REJECT RETRY AFTER 1s DECODE USING event_codec
-        TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT slow_api CONFIG {
         'endpoint' = '{{http_receiver.slow}}', 'timeout_ms' = 600000
       };
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         ATTACHED
-        TO slow_api METHOD 'POST' PATH concat('/events/', input.id)
-          MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s WITHOUT BODY
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO slow_api METHOD 'POST' PATH '/events'
+          MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s ENCODE USING event_codec
+        INHERIT ALL
+        FLUSH IMMEDIATE;
       START;
       """
     # The endpoint admits the request, which waits for its acknowledgement while the destination
@@ -785,13 +798,17 @@ Feature: A domain STOP lets the work already inside the domain finish
     Then endpoint request "admitted" answers HTTP 200 with "completed" cause "none"
     And HTTP receiver "slow" eventually captures one request that is
       """
-      POST /events/after
+      POST /events
+
+      {"id":"after"}
       """
     And HTTP receiver "slow" captured one request that is
       """
-      POST /events/before
+      POST /events
+
+      {"id":"before"}
       """
-    And HTTP receiver "slow" captured no request with request line "POST /events/during"
+    And HTTP receiver "slow" captured no request whose body contains "during"
 
     Examples:
       | cluster_size | request_node |
@@ -814,7 +831,7 @@ Feature: A domain STOP lets the work already inside the domain finish
       CREATE JAQ JSON CODEC ingest_codec TO SCHEMA event
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
       CREATE SCHEMA tenant_key ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 1h;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 1h MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY incoming SCHEMA event PARAMETRIZED BY by_tenant;
       CREATE RELAY ordered SCHEMA event PARAMETRIZED BY by_tenant;
       CREATE KAFKA CLIENT kafka_main CONFIG { 'bootstrap.servers' = '{{kafka_addr}}' };
@@ -824,7 +841,7 @@ Feature: A domain STOP lets the work already inside the domain finish
           MODE ACK SEQUENTIAL ACK TIMEOUT 5m RETRY POLICY BACKOFF 100ms MAX 1s
         ON QUIESCE SUSPEND DECODE USING ingest_codec
         TO incoming INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE REORDERER order_rows FROM incoming BY input.seq MAX TIME 10m
         PARAMETRIZED BY by_tenant TO ordered INHERIT ALL FLUSH EACH 1h MAX BATCH SIZE 1MiB;
       CREATE SUBSCRIPTION ordered_rows TO ordered;
@@ -887,7 +904,7 @@ Feature: A domain STOP lets the work already inside the domain finish
       CREATE JAQ JSON CODEC ingest_codec TO SCHEMA event
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
       CREATE SCHEMA tenant_key ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 1h;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 1h MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY left_events SCHEMA event PARAMETRIZED BY by_tenant;
       CREATE RELAY right_events SCHEMA event PARAMETRIZED BY by_tenant;
       CREATE RELAY pairs SCHEMA pair PARAMETRIZED BY by_tenant;
@@ -898,14 +915,14 @@ Feature: A domain STOP lets the work already inside the domain finish
           MODE ACK SEQUENTIAL ACK TIMEOUT 5m RETRY POLICY BACKOFF 100ms MAX 1s
         ON QUIESCE SUSPEND DECODE USING ingest_codec
         TO left_events INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE KAFKA TOPIC INGESTOR right_ingestor
         FROM kafka_main TOPIC 'stop_right_{{test_id}}'
           OFFSET BY CONSUMER GROUP 'stop_right_group_{{test_id}}' START AT EARLIEST
           MODE ACK SEQUENTIAL ACK TIMEOUT 5m RETRY POLICY BACKOFF 100ms MAX 1s
         ON QUIESCE SUSPEND DECODE USING ingest_codec
         TO right_events INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE CORRELATOR match_pairs
         LEFT FROM left_events
         RIGHT FROM right_events
@@ -962,7 +979,7 @@ Feature: A domain STOP lets the work already inside the domain finish
       CREATE JAQ JSON CODEC ingest_codec TO SCHEMA event
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
       CREATE SCHEMA tenant_key ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 1h;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 1h MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY incoming SCHEMA event PARAMETRIZED BY by_tenant;
       CREATE RELAY settings SCHEMA tenant_setting PARAMETRIZED BY by_tenant
         WITH MATERIALIZED STATE LAST BY TIMESTAMP;
@@ -974,7 +991,7 @@ Feature: A domain STOP lets the work already inside the domain finish
           MODE ACK SEQUENTIAL ACK TIMEOUT 5m RETRY POLICY BACKOFF 100ms MAX 1s
         ON QUIESCE SUSPEND DECODE USING ingest_codec
         TO incoming INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE JUNCTION resolve FROM incoming
         PARAMETRIZED BY by_tenant
         USING MATERIALIZED STATE settings REQUIRED WAIT
@@ -1033,15 +1050,15 @@ Feature: A domain STOP lets the work already inside the domain finish
           MODE ACK SEQUENTIAL ACK TIMEOUT 5m RETRY POLICY BACKOFF 100ms MAX 1s
         ON QUIESCE SUSPEND DECODE USING ingest_codec
         TO outgoing INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE HTTP CLIENT down_api CONFIG {
         'endpoint' = '{{http_receiver.down}}', 'timeout_ms' = 5000
       };
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         ATTACHED
-        TO down_api METHOD 'POST' PATH concat('/events/', input.tenant, '/', input.id)
+        TO down_api METHOD 'POST' PATH '/events'
           MODE ACK RETRY POLICY BACKOFF 1s MAX 1m WITHOUT BODY
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     Then Kafka consumer group "stop_down_group_{{test_id}}" eventually has 1 consumers

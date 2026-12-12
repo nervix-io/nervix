@@ -17,8 +17,6 @@ use crate::application::cli_values::{HumanBytes, HumanDuration};
 #[derive(clap::Args, Debug, Clone, PartialEq)]
 #[command(next_help_heading = "First-bootstrap cluster parameters")]
 pub struct ClusterParameterArgs {
-    #[arg(long = nervix_models::PayloadUnfoldLimit::NAME, env = "NERVIX_PAYLOAD_UNFOLD_LIMIT", help = super::settings::parameter_seed_help(nervix_models::ClusterParameterKey::PayloadUnfoldLimit, "The most records a codec unfolds from one ingested payload"))]
-    pub payload_unfold_limit: Option<u64>,
     #[arg(long = nervix_models::ForcedRecoveryBudget::NAME, env = "NERVIX_FORCED_RECOVERY_BUDGET", help = super::settings::parameter_seed_help(nervix_models::ClusterParameterKey::ForcedRecoveryBudget, "How long a forced ownership recovery gives its destination to prepare"))]
     pub forced_recovery_budget: Option<HumanDuration>,
     #[arg(long = nervix_models::OwnershipHandoffPollInterval::NAME, env = "NERVIX_OWNERSHIP_HANDOFF_POLL_INTERVAL", help = super::settings::parameter_seed_help(nervix_models::ClusterParameterKey::OwnershipHandoffPollInterval, "How often planned ownership handoffs are reconciled"))]
@@ -80,7 +78,6 @@ pub struct ClusterParameterArgs {
 impl ClusterParameterArgs {
     pub(super) fn from_seeds(seeds: &nervix_models::ClusterParameterSeedValues) -> Self {
         Self {
-            payload_unfold_limit: seeds.payload_unfold_limit,
             remote_ack_alive_interval: seeds.remote_ack_alive_interval.map(HumanDuration),
             remote_ack_sweep_interval: seeds.remote_ack_sweep_interval.map(HumanDuration),
             remote_relay_total_timeout: seeds.remote_relay_total_timeout.map(HumanDuration),
@@ -161,10 +158,6 @@ impl ClusterParameterArgs {
         command_line.optional(
             nervix_models::LicensingStreamIdleTimeout::NAME,
             self.licensing_stream_idle_timeout,
-        );
-        command_line.optional(
-            nervix_models::PayloadUnfoldLimit::NAME,
-            self.payload_unfold_limit,
         );
         command_line.optional(
             nervix_models::RemoteAckAliveInterval::NAME,

@@ -25,6 +25,7 @@ public final class InspectionTests {
                 assertEquals(List.of("node-1"), nodes.names());
                 assertTrue(nodes.json().contains("\"architecture\":"));
                 assertTrue(nodes.json().contains("\"lost\":null"));
+                assertTrue(nodes.json().contains("\"held_memory\":{\"Reported\":{\"total_bytes\":"));
             }
             // ANCHOR_END: node_inspection
             try (var outcome = session.command("DESCRIBE LICENSE;", cancel)) {
@@ -42,7 +43,7 @@ public final class InspectionTests {
             completed(session, "CREATE RELAY " + relay + " SCHEMA suite_row UNPARAMETRIZED WITH MATERIALIZED STATE LAST BY TIMESTAMP;");
             completed(session, "CREATE CLIENT PRODUCER INGESTOR " + ingestor + " FROM SCHEMA suite_row "
                 + "MODE ACK SEQUENTIAL ACK TIMEOUT 60s RETRY POLICY BACKOFF 100ms MAX 1s ON QUIESCE SUSPEND "
-                + "TIMESTAMP NOW TO " + relay + " INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;");
+                + "TIMESTAMP NOW TO " + relay + " INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;");
             try (var writing = cluster.producer(session, ingestor); var schema = writing.schema();
                     var batch = build(schema, 71); var cancel = deadline()) {
                 long submission = writing.submit(batch, cancel);
@@ -56,7 +57,9 @@ public final class InspectionTests {
                 assertNotNull(licenseInspection);
                 assertNull(licenseInspection.domain()); assertNull(licenseInspection.entityName());
                 assertEquals("LICENSE", licenseInspection.entityKind());
-                assertNull(licenseInspection.rejection()); assertEquals(3, licenseInspection.counts().rows());
+                assertNull(licenseInspection.rejection());
+                var licenseCounts = licenseInspection.counts();
+                assertEquals(new Nervix.InspectionCounts(0, 3, licenseCounts.bytes()), licenseCounts);
                 var facts = new HashMap<String, Nervix.FieldType>();
                 try (var licenseUnit = licenseInspection.units().getFirst()) {
                     for (var licenseSection : licenseUnit.sections()) {
@@ -79,7 +82,8 @@ public final class InspectionTests {
             assertNull(inspection.rejection());
             Nervix.InspectionCounts counts = inspection.counts();
             assertEquals(0, counts.branches()); assertEquals(1, counts.rows()); assertTrue(counts.bytes() > 0);
-            assertEquals(new Nervix.InspectionCounts(0, 1, counts.bytes()), counts);
+            assertTrue(counts.privateStateBytes() > 0);
+            assertTrue(counts.sharedStateInputBytes() > 0);
             assertEquals(1L, inspection.unitCount()); assertNull(inspection.continuation());
             assertEquals(cluster.domain, inspection.domain()); assertEquals("RELAY", inspection.entityKind());
             assertEquals(relay, inspection.entityName()); assertFalse(inspection.json().isEmpty());
@@ -89,7 +93,9 @@ public final class InspectionTests {
             assertEquals(unit.owner(), unit.originNode()); assertNotEquals(0, unit.originIncarnation());
             assertNotNull(unit.replicas()); assertEquals(32, unit.originFingerprint().length);
             assertNotEquals(0, unit.originGeneration()); assertNotEquals(0, unit.originRevision());
-            assertEquals(Nervix.InspectionStage.LIVE, unit.originStage()); assertEquals(1, unit.counts().rows());
+            assertEquals(Nervix.InspectionStage.LIVE, unit.originStage());
+            assertEquals(new Nervix.InspectionCounts(
+                0, 1, counts.bytes(), counts.privateStateBytes(), counts.sharedStateInputBytes()), unit.counts());
             Nervix.InspectionSection section = unit.sections().getFirst();
             unit.close();
             assertFalse(section.name().isEmpty()); assertEquals(0, section.omittedRows());
