@@ -638,7 +638,12 @@ impl<R: AcknowledgementRequests> MqttConnection<R> {
         let Some(keep_alive) = self.keep_alive else {
             return self.write_acknowledgements(positions).await;
         };
-        let acknowledged = timeout(keep_alive, self.write_acknowledgements(positions)).await;
+        let acknowledged = nervix_primitives::declare_timer!(
+            deadline,
+            "Bounds the wait by the operation's deadline",
+            timeout(keep_alive, self.write_acknowledgements(positions))
+        )
+        .await;
         let Ok(acknowledged) = acknowledged else {
             return Err(Report::new(
                 MqttTopicIngestorError::AcknowledgementDeadline { keep_alive },
@@ -751,7 +756,13 @@ impl<R: AcknowledgementRequests> MqttConnection<R> {
                 } => {
                     let enqueue = self.enqueue(&acknowledgement);
                     let target = match deadline {
-                        Some(deadline) => match timeout_at(deadline.at, enqueue).await {
+                        Some(deadline) => match nervix_primitives::declare_timer!(
+                            deadline,
+                            "Bounds the wait by the operation's deadline",
+                            timeout_at(deadline.at, enqueue)
+                        )
+                        .await
+                        {
                             Ok(queued) => queued?,
                             Err(_) => {
                                 return Err(Report::new(
@@ -768,7 +779,13 @@ impl<R: AcknowledgementRequests> MqttConnection<R> {
                 PendingOversized::Requested { target, deadline } => {
                     let wait = self.write_wait(target);
                     let written = match deadline {
-                        Some(deadline) => match timeout_at(deadline.at, wait).await {
+                        Some(deadline) => match nervix_primitives::declare_timer!(
+                            deadline,
+                            "Bounds the wait by the operation's deadline",
+                            timeout_at(deadline.at, wait)
+                        )
+                        .await
+                        {
                             Ok(written) => written,
                             Err(_) => {
                                 return Err(Report::new(

@@ -541,7 +541,9 @@ impl Client {
             expected_fields,
             limits,
         };
-        let opened =
+        let opened = nervix_primitives::declare_timer!(
+            deadline,
+            "Bounds the wait by the operation's deadline",
             nervix_primitives::time::timeout(self.inner.connector.retry_timeout(), async {
                 let routing_attempts = self.inner.connector.capabilities().routing_attempts();
                 for _ in 0..routing_attempts.get() {
@@ -565,7 +567,8 @@ impl Client {
                 // Only a session that closed again on the last attempt leaves the loop.
                 Err(Report::new(ClientError::SessionClosed))
             })
-            .await;
+        )
+        .await;
         match opened {
             Ok(result) => result,
             Err(_) => Err(Report::new(ClientError::RetryDeadline)),
@@ -667,9 +670,13 @@ async fn close_attachment(
     let request = ClientRequest::CloseIngestor(CloseIngestorRequest {
         producer: attachment.id,
     });
-    let answered = nervix_primitives::time::timeout(
+    let answered = nervix_primitives::declare_timer!(
         deadline,
-        request_on_exchange(&attachment.exchange, request, RequestKind::CloseIngestor),
+        "Bounds the wait by the operation's deadline",
+        nervix_primitives::time::timeout(
+            deadline,
+            request_on_exchange(&attachment.exchange, request, RequestKind::CloseIngestor),
+        )
     )
     .await;
     let answered = match answered {
@@ -1260,7 +1267,7 @@ impl ProducerAttachment {
                 return outcome;
             }
             nervix_primitives::select! {
-                () = nervix_primitives::time::sleep(backoff) => {}
+                () = nervix_primitives::declare_timer!(pacing, "Re-sends a batch refused as Suspended or Busy", nervix_primitives::time::sleep(backoff)) => {}
                 _ = end.changed() => return outcome,
             }
             backoff = next_backoff(backoff, policy.retry_max_backoff);

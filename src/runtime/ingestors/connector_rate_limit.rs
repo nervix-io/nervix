@@ -143,7 +143,12 @@ impl RuntimeIngestorHost {
             let transport = reborrow_maintenance(&mut maintenance);
             let mut servicing = pin!(async move {
                 if let Some(delay) = retry_after {
-                    sleep(delay).await;
+                    nervix_primitives::declare_timer!(
+                        retry,
+                        "Retries transport maintenance after a failed attempt while an ingestor holds input",
+                        setting = "ingestor RETRY POLICY" => sleep(delay)
+                    )
+                    .await;
                 }
                 maintain_held_transport(transport, Some(until)).await
             });
@@ -170,7 +175,13 @@ impl RuntimeIngestorHost {
                 };
                 // The deadline is the boundary's timer. Once it passes, the caller asks the
                 // allowance again.
-                let Ok(wake) = timeout_at(until, interrupted).await else {
+                let Ok(wake) = nervix_primitives::declare_timer!(
+                    pacing,
+                    "Returns to intake when the rate allowance can be checked again",
+                    timeout_at(until, interrupted)
+                )
+                .await
+                else {
                     break 'hold Ok(());
                 };
                 match wake {

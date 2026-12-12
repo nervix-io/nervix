@@ -410,7 +410,7 @@ impl SessionShared {
         }
         nervix_primitives::select! {
             biased;
-            _ = sleep_until(deadline) => Err(StateInspectionRejection::Deadline),
+            _ = nervix_primitives::declare_timer!(deadline, "Bounds the wait by the operation's deadline", sleep_until(deadline)) => Err(StateInspectionRejection::Deadline),
             sent = self.send_frame(frame) => sent.map_err(|_| StateInspectionRejection::OwnerUnavailable),
         }
     }

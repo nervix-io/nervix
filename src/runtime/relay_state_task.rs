@@ -579,7 +579,11 @@ impl Runtime {
                 }
                 let mut wake = RuntimeWake::never();
                 if let Some(sleep) = sleep {
-                    match RuntimeWake::after(sleep) {
+                    match nervix_primitives::expect_lint!(
+                        nervix::undeclared_timer,
+                        "Rechecks partition claims and persisted revisions alongside the branch expiry scan. https://app.clickup.com/t/86bd9guq8",
+                        RuntimeWake::after(sleep)
+                    ) {
                         Ok(scheduled) => wake = scheduled,
                         Err(error) => {
                             warn!(

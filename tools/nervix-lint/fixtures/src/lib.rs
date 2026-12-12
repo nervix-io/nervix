@@ -33,18 +33,20 @@ pub use meticulous;
 /// The policy APIs whose numeric arguments the hidden-tunable rule recognizes.
 pub use nervix_primitives::sync::{Semaphore, mpsc, watch};
 pub use nervix_primitives::{
-    expect_lint,
+    declare_timer, expect_lint, select,
     sync::{
         Arc as SharedValue, TryAcquireError as PermitRefusal,
         atomic::{AtomicU64 as Counter, Ordering as MemoryOrdering},
         blocking::RwLock as StateLock,
         mpsc::error::SendError as UnsentValue,
     },
+    time,
 };
 pub use nervix_recovery;
 use nervix_recovery::Discarded as _;
 pub use thiserror;
 pub use tracing;
+pub use web_sys;
 
 #[derive(Debug, thiserror::Error)]
 #[error("the fixture operation failed")]

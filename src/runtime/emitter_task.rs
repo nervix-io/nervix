@@ -1532,10 +1532,14 @@ impl EmitterTaskLoop<'_> {
                 Err(failure) if failure.error.current_context().is_wake_timing() => {
                     self.context.record_failure(format!("{:#}", failure.error));
                     let acks = self.state.connector.pending_acks(&self.state.buffer);
-                    RuntimeReconnectBackoff::wait_ack_alive_interval(
-                        &self.context.remote_ack_timing,
-                        &mut *self.shutdown_rx,
-                        &acks,
+                    nervix_primitives::expect_lint!(
+                        nervix::undeclared_timer,
+                        "Rechecks whether the emitter can read the domain clock at the next acknowledgement beat. https://app.clickup.com/t/86bd9gn3y",
+                        RuntimeReconnectBackoff::wait_ack_alive_interval(
+                            &self.context.remote_ack_timing,
+                            &mut *self.shutdown_rx,
+                            &acks,
+                        )
                     )
                     .await;
                     continue;

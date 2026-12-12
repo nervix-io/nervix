@@ -1685,8 +1685,12 @@ async fn await_client_acknowledgement(
 ) -> ClientAcknowledgement {
     loop {
         nervix_primitives::task::consume_budget().await;
-        let progress =
-            nervix_primitives::time::timeout(ack_timeout, completion.wait_for_progress()).await;
+        let progress = nervix_primitives::declare_timer!(
+            silence,
+            "Silence bound on a client batch's root",
+            nervix_primitives::time::timeout(ack_timeout, completion.wait_for_progress())
+        )
+        .await;
         match progress {
             Ok(AckProgress::Alive) => {}
             Ok(AckProgress::Complete(AckOutcome::Ack)) => {
@@ -1918,7 +1922,12 @@ impl AdmissionWorker {
                 break BatchAllowance::Stopped;
             }
             // The deadline is the boundary's timer; once it passes, the allowance is asked again.
-            let changed = timeout_at(until, self.mailbox.shutdown.changed()).await;
+            let changed = nervix_primitives::declare_timer!(
+                pacing,
+                "Hold a client batch until its allowance returns",
+                timeout_at(until, self.mailbox.shutdown.changed())
+            )
+            .await;
             if let Ok(changed) = changed
                 && (changed.is_err() || *self.mailbox.shutdown.borrow())
             {

@@ -722,7 +722,13 @@ impl SqsQueueIngestor {
         if let Some(received) = cancellation.unless_cancelled(&mut receive).await {
             return received;
         }
-        match timeout(CANCELLED_RECEIVE_BUDGET, receive).await {
+        match nervix_primitives::declare_timer!(
+            deadline,
+            "Bounds the wait by the operation's deadline",
+            timeout(CANCELLED_RECEIVE_BUDGET, receive)
+        )
+        .await
+        {
             Ok(received) => received,
             Err(elapsed) => Err(Report::new(elapsed).change_context(
                 SqsQueueIngestorError::CancelledReceiveUnanswered {
@@ -767,6 +773,14 @@ impl QueueReceive for SdkQueue<'_> {
         receive: ReceiveRequest,
     ) -> impl Future<Output = SqsQueueIngestorResult<Vec<SqsMessage>>> + Send {
         let client = self.client;
+        #[cfg_attr(
+            nervix_lint,
+            nervix::timer(
+                outside,
+                reason = "SQS holds a receive for the requested long-poll window because the \
+                          queue cannot notify the ingestor"
+            )
+        )]
         let request = client
             .sdk()
             .receive_message()

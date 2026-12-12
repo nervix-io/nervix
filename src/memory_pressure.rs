@@ -154,7 +154,11 @@ impl MemoryPressureController {
 
     pub async fn run(self, runtime: Runtime, shutdown: CancellationToken) {
         let mut state = MemoryPressureState::Healthy;
-        let mut ticker = interval(self.config.check_interval);
+        let mut ticker = nervix_primitives::declare_timer!(
+            measurement,
+            "Samples the allocator before deciding whether to pause or resume inputs",
+            interval(self.config.check_interval)
+        );
         ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
         loop {
@@ -218,7 +222,7 @@ impl MemoryPressureController {
             if !delay.is_zero() {
                 nervix_primitives::select! {
                     _ = shutdown.cancelled() => return MemoryPressureState::Pressured,
-                    _ = sleep(delay) => {}
+                    _ = nervix_primitives::declare_timer!(pacing, "Spreads resumption of inputs over the declared jitter window", sleep(delay)) => {}
                 }
             }
 

@@ -364,9 +364,13 @@ impl ClientConsumerRouter {
         };
         let started = Instant::now();
         let deadline = started + self.settings.consumer_open_timeout();
-        let stream = nervix_primitives::time::timeout_at(
+        let stream = nervix_primitives::declare_timer!(
             deadline,
-            self.interconnect.open_duplex_stream(owner, opening),
+            "Bounds the wait by the operation's deadline",
+            nervix_primitives::time::timeout_at(
+                deadline,
+                self.interconnect.open_duplex_stream(owner, opening),
+            )
         )
         .await;
         let stream = match stream {
@@ -390,7 +394,12 @@ impl ClientConsumerRouter {
             }
         };
         let (sender, mut receiver) = stream;
-        let first = nervix_primitives::time::timeout_at(deadline, receiver.next()).await;
+        let first = nervix_primitives::declare_timer!(
+            deadline,
+            "Bounds the wait by the operation's deadline",
+            nervix_primitives::time::timeout_at(deadline, receiver.next())
+        )
+        .await;
         let first = match first {
             Ok(Ok(Some(first))) => first,
             Ok(Ok(None)) => {
@@ -622,7 +631,11 @@ async fn serve_owner(
         answers.clone(),
         largest_chunk,
     ));
-    let mut heartbeat = nervix_primitives::time::interval(settings.heartbeat_interval());
+    let mut heartbeat = nervix_primitives::declare_timer!(
+        silence,
+        "Executing node's heartbeat on a consumer stream",
+        nervix_primitives::time::interval(settings.heartbeat_interval())
+    );
     heartbeat.set_missed_tick_behavior(nervix_primitives::time::MissedTickBehavior::Skip);
     let mut last_heard = Instant::now();
     let ended = loop {
@@ -643,7 +656,7 @@ async fn serve_owner(
                     break "the serving node stopped reading";
                 }
             }
-            () = nervix_primitives::time::sleep_until(last_heard + request.heartbeat.silence_limit()) => break "the serving node fell silent",
+            () = nervix_primitives::declare_timer!(silence, "Ends the stream when the serving node is silent", nervix_primitives::time::sleep_until(last_heard + request.heartbeat.silence_limit())) => break "the serving node fell silent",
             _ = &mut forward => break "the emitter endpoint ended",
         }
     };
@@ -751,7 +764,11 @@ async fn serve_forwarded(
         ahash::HashMap::<u64, oneshot::Sender<Result<(), ClientEmitterRefusal>>>::default();
     let mut next_key = 1_u64;
     let mut assembly: Option<Assembly> = None;
-    let mut heartbeat = nervix_primitives::time::interval(settings.heartbeat_interval());
+    let mut heartbeat = nervix_primitives::declare_timer!(
+        silence,
+        "Serving node's heartbeat on a consumer stream",
+        nervix_primitives::time::interval(settings.heartbeat_interval())
+    );
     heartbeat.set_missed_tick_behavior(nervix_primitives::time::MissedTickBehavior::Skip);
     let mut last_heard = Instant::now();
     let ended = loop {
@@ -831,7 +848,7 @@ async fn serve_forwarded(
                 outbound.try_send(ConsumerItem::Heartbeat)
                     .discarded("a missed best-effort heartbeat is detected by peer silence");
             }
-            () = nervix_primitives::time::sleep_until(last_heard + peer_heartbeat.silence_limit()) => break "the executing node fell silent",
+            () = nervix_primitives::declare_timer!(silence, "Ends the stream when the executing node is silent", nervix_primitives::time::sleep_until(last_heard + peer_heartbeat.silence_limit())) => break "the executing node fell silent",
             _ = &mut writer => break "the stream stopped taking items",
         }
     };

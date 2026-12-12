@@ -511,10 +511,10 @@ pub(in crate::application) async fn wait_for_application_revision(
             }
             nervix_primitives::select! {
                 biased;
-                _ = nervix_primitives::time::sleep_until(deadline) => deadline_elapsed = true,
+                _ = nervix_primitives::declare_timer!(deadline, "Bounds the wait by the operation's deadline", nervix_primitives::time::sleep_until(deadline)) => deadline_elapsed = true,
                 _ = &mut cluster_change => {},
                 () = observer.changed() => {},
-                _ = nervix_primitives::time::sleep(retry_interval) => {},
+                _ = nervix_primitives::expect_lint!(nervix::undeclared_timer, "Barrier has no leader view (no leader, leader did not answer). asks again. https://app.clickup.com/t/86bd9gpqx", nervix_primitives::time::sleep(retry_interval)) => {},
             }
             continue;
         };
@@ -597,7 +597,7 @@ pub(in crate::application) async fn wait_for_application_revision(
         // that view again on the retry cadence while its queries are outstanding.
         nervix_primitives::select! {
             biased;
-            _ = nervix_primitives::time::sleep_until(deadline) => {
+            _ = nervix_primitives::declare_timer!(deadline, "Bounds the wait by the operation's deadline", nervix_primitives::time::sleep_until(deadline)) => {
                 deadline_elapsed = true;
             }
             observed_nodes = probes => {
@@ -618,18 +618,18 @@ pub(in crate::application) async fn wait_for_application_revision(
                 if directly_completed_nodes.len() == completed_before_probe && !observed_failure {
                     nervix_primitives::select! {
                         biased;
-                        _ = nervix_primitives::time::sleep_until(deadline) => {
+                        _ = nervix_primitives::declare_timer!(deadline, "Bounds the wait by the operation's deadline", nervix_primitives::time::sleep_until(deadline)) => {
                             deadline_elapsed = true;
                         }
                         _ = &mut cluster_change => {}
                         () = observer.changed() => {}
-                        _ = nervix_primitives::time::sleep(retry_interval) => {}
+                        _ = nervix_primitives::expect_lint!(nervix::undeclared_timer, "After a probe finds no new progress, checks the leader's view and retries pending nodes. https://app.clickup.com/t/86bd9gpqx", nervix_primitives::time::sleep(retry_interval)) => {}
                     }
                 }
             }
             _ = &mut cluster_change => {}
             () = observer.changed() => {}
-            _ = nervix_primitives::time::sleep(retry_interval) => {}
+            _ = nervix_primitives::expect_lint!(nervix::undeclared_timer, "While probes are outstanding, reads the leader's view again even if it has not announced an update. https://app.clickup.com/t/86bd9gpqx", nervix_primitives::time::sleep(retry_interval)) => {}
         }
     }
 }
@@ -786,7 +786,7 @@ impl SessionServiceImpl {
                         pending_nodes: vec![pending_node],
                     }));
                 }
-                nervix_primitives::time::sleep(self.inner.raft_timings.heartbeat_interval()).await;
+                nervix_primitives::expect_lint!(nervix::undeclared_timer, "HTTPS installation wait has no leader view. plain sleep, no other wake. https://app.clickup.com/t/86bd9grhd", nervix_primitives::time::sleep(self.inner.raft_timings.heartbeat_interval())).await;
                 continue;
             };
             let probed = probe_https_listeners(
@@ -832,8 +832,8 @@ impl SessionServiceImpl {
             }
             nervix_primitives::select! {
                 biased;
-                _ = nervix_primitives::time::sleep_until(deadline) => {}
-                _ = nervix_primitives::time::sleep(self.inner.raft_timings.heartbeat_interval()) => {}
+                _ = nervix_primitives::declare_timer!(deadline, "Bounds the wait by the operation's deadline", nervix_primitives::time::sleep_until(deadline)) => {}
+                _ = nervix_primitives::expect_lint!(nervix::undeclared_timer, "Asks each live node again on every heartbeat for confirmation of the HTTPS installation. https://app.clickup.com/t/86bd9grhd", nervix_primitives::time::sleep(self.inner.raft_timings.heartbeat_interval())) => {}
             }
         }
     }

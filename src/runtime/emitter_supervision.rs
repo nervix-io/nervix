@@ -339,7 +339,13 @@ impl ScheduledEmitterTask {
         let (response, receiver) = oneshot::channel();
         let deadline = Instant::now() + drain_timeout;
         let command = EmitterTaskCommand::Stop { deadline, response };
-        match nervix_primitives::time::timeout_at(deadline, self.commands.send(command)).await {
+        match nervix_primitives::declare_timer!(
+            deadline,
+            "Bounds the wait by the operation's deadline",
+            nervix_primitives::time::timeout_at(deadline, self.commands.send(command))
+        )
+        .await
+        {
             Ok(Ok(())) => {}
             Ok(Err(_)) => {
                 return Err(ScheduledEmitterStopFailure::new(

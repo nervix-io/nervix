@@ -685,7 +685,14 @@ impl RequestSilence {
 
     async fn elapsed(&self) {
         match self.until {
-            Some(until) => nervix_primitives::time::sleep_until(until).await,
+            Some(until) => {
+                nervix_primitives::declare_timer!(
+                    silence,
+                    "Request silence detector",
+                    nervix_primitives::time::sleep_until(until)
+                )
+                .await
+            }
             None => std::future::pending::<()>().await,
         }
     }
@@ -713,19 +720,23 @@ impl Exchange {
             mpsc::channel(connector.capabilities().request_frame_capacity().get());
         let mut request = Request::new(ReceiverStream::new(outbound));
         connector.authorize(&mut request);
-        let opened = nervix_primitives::time::timeout(connector.connect_timeout(), async {
-            crate::session_open::ready(&mut opening_channel)
+        let opened = nervix_primitives::declare_timer!(
+            deadline,
+            "Bounds the wait by the operation's deadline",
+            nervix_primitives::time::timeout(connector.connect_timeout(), async {
+                crate::session_open::ready(&mut opening_channel)
+                    .await
+                    .map_err(|error| Report::new(ClientError::ConnectServer(error)))?;
+                crate::session_open::open::<wire::ClientFrame, wire::ServerFrame>(
+                    &mut opening_channel,
+                    request,
+                    PathAndQuery::from_static(EXCHANGE_PATH),
+                    crate::session_open::OutboundBounds::Announced,
+                )
                 .await
-                .map_err(|error| Report::new(ClientError::ConnectServer(error)))?;
-            crate::session_open::open::<wire::ClientFrame, wire::ServerFrame>(
-                &mut opening_channel,
-                request,
-                PathAndQuery::from_static(EXCHANGE_PATH),
-                crate::session_open::OutboundBounds::Announced,
-            )
-            .await
-            .map_err(|status| Report::new(ClientError::StartSession(Box::new(status))))
-        })
+                .map_err(|status| Report::new(ClientError::StartSession(Box::new(status))))
+            })
+        )
         .await
         .map_err(|_| Report::new(ClientError::SessionOpenDeadline))??;
         let limits = opened.limits;

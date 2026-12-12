@@ -5,6 +5,10 @@
 //! - **Depends on.** Selected atomics and the data of a quota decision.
 //! - **Must not know.** Which decision an updater made or why.
 
+#[cfg(kani)]
+#[path = "slots/kani_proofs.rs"]
+mod kani_proofs;
+
 use std::num::NonZeroU64;
 
 use meticulous::{OptionExt as _, ResultExt as _};

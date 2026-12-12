@@ -472,6 +472,42 @@ Interconnect](./interconnect.md), [Domain Clock](./domain-clock.md), and [Shutdo
 Recovery](./shutdown.md) chapters remain authoritative for their respective distributed and
 lifecycle protocols.
 
+## Event-driven waits
+
+Register for changes to every input before reading the inputs. A change between that first read
+and the wait then wakes the waiter. Treat the event as permission to read the current state.
+Keep one active pass and coalesce changes during the pass into one more read. Publish a result
+only when it changes so a publication that wakes its own owner converges on the next pass.
+
+A timer belongs in the same wait when time itself changes the answer. For example, compute the
+instant a silent member becomes unavailable and wait for that instant alongside the member's
+updates. After a refusal, wait for the signal that can clear it. For an external failure whose
+recovery nothing can announce, the operation uses its own declared retry interval while a retry
+is pending. Include child completion as an input and preserve every announcement the waiter
+depends on. Committed state and typed interconnect messages carry live events. Give channels
+declared capacities and keep the cooperative budget call in each loop. File reloads may retain
+their approved periodic check alongside the watch.
+
+[Declared timers](architecture-enforcement.md#declared-timers) describes the compiler check
+and the one-site expectations that track existing polls.
+
+### Measuring idle wake-ups
+
+On Linux, `just measure-idle-wakeups 30 <pid> ...` samples the voluntary context switches
+of every thread in each supplied server process. A voluntary switch records a thread yielding
+or blocking. Its rate is a repeatable proxy for idle wake-ups and also includes legitimate
+activity such as cluster health traffic. The recipe reports elapsed monotonic time, thread count
+and the counter delta per node. It rejects a sample when the threads present at the two readings
+differ or a counter goes backwards.
+
+Use an ordinary release build on a quiet host. Record its revision, the host and kernel, and
+use the same settings for comparisons. Start a fresh one-node cluster and a fresh three-node
+cluster. For each, wait for the expected membership and readiness. Close the command client
+and let the cluster settle for 15 seconds. Sample every node for 30 seconds with no domain and
+no live session. Create and start one empty domain, close the client, and repeat the same settle
+and sample windows. If the thread set changes during a sample, let the nodes settle again and
+repeat that sample. Keep the command, topology and each node's result with the task's evidence.
+
 ## Publication Boundaries
 
 An atomic publication is a complete immutable value. A writer derives the next value without
@@ -2701,6 +2737,13 @@ checks the full retained state against an independent model. The Loom models exe
 the production atomics for link visibility, retirement, seal completion, charge
 publication and wake-up. The Shuttle checks exercise the async entry points, including
 a delayed link with another producer completing ahead of it.
+The registered Kani proofs, `just test-kani relay`, check the synchronous budget decisions for
+every input within their stated bounds: the order in which a charge refuses (closed, no readers,
+oversized, then waiting, including after a shrink) and the exact weight a grant adds, which
+states the inline budget word carries and its field layout in both directions, and the
+publication keys' layout, their separation from the inline tag and their retirement at the last
+generation. They make no claim about publication order, fairness or waiting, which the models and
+checks above cover.
 `just test-relay-channel-mutants` checks that deliberate changes to admission, refund,
 delivery, reclamation and restoration fail their ordinary tests. Miri checks the same
 ordinary tests for invalid memory access and leaks.
