@@ -577,9 +577,19 @@ While a quiesce holds a unit, the unit's accepted work may go on into the Quiesc
 extra is full, so a pause completes on a node whose Data is stalled. Every unit's quiesce counters
 carry a quiesce scope (`QuiesceScope`), engaged by an entity gate operation for its domain from its
 engagement until its hold ends, by a domain's stop drain until its teardown ends, by a node's local
-drain, and by each force flush a unit owes. A processor branch, an ingestor route, an emitter and a
-reingestor run their work through `Executor::within_quiesce_scope` with their unit's scope, and an
-engagement serves the waiting requests it lets through.
+drain, and by each force flush a unit owes. A processor branch, an ingestor route, an emitter, a
+reingestor and a generator run their work through `Executor::within_quiesce_scope` with their unit's
+scope, and so do their deliveries to another node: a producer's delivery to its relay's owner
+encodes its body and stores its records through the producing unit's executor, and a relay owner's
+delivery to the relay's consumers on other nodes through the relay unit's. An engagement serves
+the waiting requests it lets through.
+
+A copy the WASM host makes of a guest buffer counts in the total. The input it hands the guest is a
+Completion reservation, taken before the guest call and given back when the call returns. What the
+host reads out of a guest after the call, an emitted envelope, a saved state, a state description
+or an error reason, and the spill of a message larger than the guest's buffer count as held memory
+without waiting, for as long as the copy lives: the guest has already produced them, so a wait
+there would hold its call.
 
 A request that fits within Data while nothing waits takes its bytes with one compare-and-swap on the
 total. Everything else goes through one owner that keeps the extras' use and the waiting requests

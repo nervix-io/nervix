@@ -513,7 +513,9 @@ impl RemoteDispatcher {
         receiver: &ClusterNodeName,
         acks: AckSet,
     ) -> error_stack::Result<RemoteAckRegistration, RemoteDispatchError> {
-        let id = self.registry.register_ack(receiver.clone(), acks)?;
+        let id = self
+            .registry
+            .register_ack_on(&self.executor, receiver.clone(), acks)?;
         Ok(self.registration(id))
     }
 

@@ -72,6 +72,9 @@ pub(super) struct RemoteDispatchRegistry {
     next_delivery: AtomicUsize,
     next_admission: AtomicUsize,
     delivery_capacity: usize,
+    /// What the tests' direct registrations charge their records to. A delivery charges its records
+    /// to the executor of the unit that sends it.
+    #[cfg(test)]
     executor: Executor,
     timing: SharedRemoteAckTiming,
     changed: Notify,
@@ -452,7 +455,7 @@ impl RemoteDispatchRegistry {
         &self.timing
     }
 
-    pub(super) fn new(executor: Executor, capacity: usize) -> Self {
+    pub(super) fn new(capacity: usize) -> Self {
         assert!(
             capacity > 0,
             "a correlation owner has at least one routing position"
@@ -481,13 +484,14 @@ impl RemoteDispatchRegistry {
             sweep_epoch: Instant::now(),
             next_sweep: Mutex::new(None),
             stopped: CancellationToken::new(),
-            executor,
+            #[cfg(test)]
+            executor: Executor::default(),
         }
     }
 
     #[cfg(test)]
     pub(super) fn with_capacity(capacity: usize) -> Self {
-        Self::new(Executor::default(), capacity)
+        Self::new(capacity)
     }
 
     /// Resolves once the runtime has shut this registry down.
@@ -588,6 +592,23 @@ impl RemoteDispatchRegistry {
         self.register_ack_with_clock(receiver, acks, Instant::now)
     }
 
+    /// Registers `acks` to be resolved by `receiver`, charging its record to `executor`.
+    #[cfg(test)]
+    pub(super) fn register_ack_on(
+        &self,
+        executor: &Executor,
+        receiver: ClusterNodeName,
+        acks: AckSet,
+    ) -> error_stack::Result<u64, RemoteDispatchError> {
+        let registrations =
+            self.register_acks_charged_to(executor, receiver, vec![acks], Instant::now)?;
+        Ok(registrations
+            .into_iter()
+            .next()
+            .flatten()
+            .verified("a non-empty ACK set registers exactly one acknowledgement"))
+    }
+
     #[cfg(test)]
     pub(super) fn register_ack_with_clock(
         &self,
@@ -603,8 +624,8 @@ impl RemoteDispatchRegistry {
             .assured("the fixture registers a nonempty record acknowledgement"))
     }
 
-    /// The relay memory the records of `acks` take while they wait for `receiver`, or `None` when
-    /// no row carries an acknowledgement to store.
+    /// The memory the records of `acks` take while they wait for `receiver`, or `None` when no row
+    /// carries an acknowledgement to store.
     fn record_storage_bytes(
         receiver: &ClusterNodeName,
         acks: &[AckSet],
@@ -686,11 +707,21 @@ impl RemoteDispatchRegistry {
         acks: Vec<AckSet>,
         now: impl FnOnce() -> Instant,
     ) -> error_stack::Result<Vec<Option<u64>>, RemoteDispatchError> {
+        self.register_acks_charged_to(&self.executor, receiver, acks, now)
+    }
+
+    #[cfg(test)]
+    fn register_acks_charged_to(
+        &self,
+        executor: &Executor,
+        receiver: ClusterNodeName,
+        acks: Vec<AckSet>,
+        now: impl FnOnce() -> Instant,
+    ) -> error_stack::Result<Vec<Option<u64>>, RemoteDispatchError> {
         let Some(bytes) = Self::record_storage_bytes(&receiver, &acks)? else {
             return Ok(vec![None; acks.len()]);
         };
-        let memory = self
-            .executor
+        let memory = executor
             .try_reserve(nervix_execution::DataKind::Transfer, bytes)
             .change_context(RemoteDispatchError::CorrelationMemory)?;
         self.register_charged_acks(receiver, acks, memory, self.timing(), now)

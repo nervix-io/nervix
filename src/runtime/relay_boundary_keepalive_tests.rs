@@ -43,7 +43,8 @@ async fn a_delivery_to_the_relay_owner_reports_its_records_alive_while_it_waits(
     let domain = domain("default");
     let relay = named::<RelayName>("orders");
     let beat = services.remote_ack_timing.ack_alive_interval();
-    let delivery = services.dispatch_to_owner(&domain, &relay, &batch, Unit::SINGLE);
+    let executor = nervix_execution::Executor::default();
+    let delivery = services.dispatch_to_owner(&domain, &relay, &batch, Unit::SINGLE, &executor);
     tokio::pin!(delivery);
 
     for interval in 1..=3 {

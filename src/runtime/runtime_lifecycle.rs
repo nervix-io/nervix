@@ -257,7 +257,6 @@ impl Runtime {
                 resource_store: ArcSwapOption::empty(),
                 remote_dispatcher: ArcSwapOption::empty(),
                 remote_dispatch: Arc::new(RemoteDispatchRegistry::new(
-                    executor.clone(),
                     settings.data_plane.delivery_capacity().arch_into(),
                 )),
                 stop_step: watch::channel(RuntimeStopStep::NotStopping).0,

@@ -32,7 +32,7 @@ fn storage_deadline() -> Instant {
 /// position while they wait, and are stored as soon as the memory that filled the total returns.
 #[nervix_primitives::test(start_paused = true)]
 async fn records_wait_for_room_and_are_stored_once_it_returns() {
-    let owners = RemoteDispatchRegistry::new(Executor::default(), 1);
+    let owners = RemoteDispatchRegistry::with_capacity(1);
     let occupied = fill_room_for(&owners.executor, nervix_execution::DataKind::Transfer);
     let (acks, completion) = AckSet::root();
     let storage = owners.store_acks(
@@ -218,10 +218,7 @@ fn remote_ack_owner_cost() {
     use sorted_vec::SortedVec;
 
     let settings = nervix_models::DataPlaneSettings::default();
-    let owners = RemoteDispatchRegistry::new(
-        Executor::default(),
-        settings.delivery_capacity().arch_into(),
-    );
+    let owners = RemoteDispatchRegistry::new(settings.delivery_capacity().arch_into());
     for rows in [1, 64] {
         for sample in 0..5 {
             let mut timings = Vec::with_capacity(1_000);

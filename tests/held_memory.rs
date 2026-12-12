@@ -280,6 +280,7 @@ async fn node_reports_held_memory(
 #[then(expr = "node {string} eventually holds nothing in its total beyond its state")]
 async fn node_holds_only_state(world: &mut ScenarioWorld, node: String) {
     let node = expand_placeholders(world, &node);
+    let world = &*world;
     until_within(
         "the total holding nothing beyond the state",
         &[node],

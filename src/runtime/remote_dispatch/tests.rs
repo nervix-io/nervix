@@ -930,6 +930,7 @@ async fn relay_gate_holds_nonowner_dispatch_before_the_remote_slot() {
                 &named("orders"),
                 &quiesce_test_batch(),
                 Unit::SINGLE,
+                &nervix_execution::Executor::default(),
             )
             .await
     });
