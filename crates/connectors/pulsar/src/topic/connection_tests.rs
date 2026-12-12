@@ -84,7 +84,7 @@ impl ScriptedBroker {
                     return;
                 };
                 accepted.fetch_add(1, Ordering::Relaxed);
-                task::spawn(serve(Framed::new(stream, PulsarCodec)));
+                task::spawn(serve(Framed::new(stream, PulsarCodec::default())));
             }
         });
         Self {

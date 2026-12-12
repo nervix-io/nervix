@@ -8,13 +8,14 @@
 //!   connections it forwards to its dependency or holds unanswered, the gate that pauses both
 //!   directions of every forwarded one, the stall that pauses chosen connections for good while it
 //!   forwards every other one, resetting them, cutting the connection that carries a
-//!   client's byte past an armed count, and rewriting the broker address a Pulsar topic lookup
-//!   answers with, and when a ready producer-creation reply or a broker's close of a producer
-//!   reached its client.
+//!   client's byte past an armed count, rewriting the broker address a Pulsar topic lookup
+//!   answers with and, when a scenario sets one, the maximum message size a Pulsar broker's
+//!   handshake announces, and when a ready producer-creation reply or a broker's close of a
+//!   producer reached its client.
 //! - **Depends on.** Tokio's TCP sockets and codecs, the primitives boundary's watch channel and
 //!   cancellation, the harness port pool, and the Pulsar frame codec.
 //! - **Must not know.** DNS, Nervix, or the protocol a forwarded connection carries beyond Pulsar's
-//!   lookup and producer-creation answers and a broker's close of a producer.
+//!   handshake, lookup and producer-creation answers and a broker's close of a producer.
 //!
 //! # Why the port comes from the pool
 //!
@@ -31,8 +32,9 @@ use std::{
 };
 
 use futures_util::SinkExt;
+use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_primitives::{
-    net::{TcpListener as TokioTcpListener, TcpStream},
+    net::{TcpListener as TokioTcpListener, TcpSocket, TcpStream},
     stream::StreamExt,
     sync::{CancellationToken, watch},
     task::JoinHandle,
@@ -46,6 +48,10 @@ use tokio_util::codec::{FramedRead, FramedWrite};
 use super::port_pool::{next_port, release_test_ports};
 
 const HOST: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
+
+/// The pending connections a listener whose send buffer the proxy sizes keeps, Tokio's own
+/// listener backlog.
+const LISTEN_BACKLOG: u32 = 1024;
 
 /// A loopback TCP proxy in front of one dependency that a scenario can pause, and whose forwarded
 /// connections it can reset, without touching the dependency other scenarios share. A silent one has
@@ -64,6 +70,12 @@ pub(crate) struct StallableTcpProxy {
     /// How many more bytes clients may write before the proxy cuts the connection that carries
     /// the next one, counted across every connection it forwards.
     cut: watch::Sender<CutState>,
+    /// The maximum message size each Pulsar handshake the proxy forwards from now on announces in
+    /// place of the broker's, when a scenario set one.
+    announced_max_message_size: watch::Sender<Option<i32>>,
+    /// The bytes the proxy handed its clients' connections from the dependency, across every
+    /// connection it forwards as plain TCP.
+    delivered: watch::Sender<u64>,
     cancellation: CancellationToken,
     task: JoinHandle<()>,
 }
@@ -196,6 +208,8 @@ struct ForwardingContext<'a> {
     protocol: ForwardingProtocol,
     local_addr: SocketAddr,
     connection: &'a ConnectionEnd,
+    /// The maximum message size a Pulsar handshake announces in place of the broker's, if any.
+    announced_max_message_size: watch::Receiver<Option<i32>>,
 }
 
 impl Drop for ConnectionEnd {
@@ -243,13 +257,36 @@ enum ProxyTarget {
 }
 
 impl StallableTcpProxy {
+    /// A plain TCP proxy whose connections to its clients send through a socket buffer of
+    /// `send_buffer` bytes, so that a client that stops reading holds the dependency back after
+    /// little more than that, and what the proxy delivered is what the client could take.
+    pub(crate) async fn start_with_send_buffer(
+        target_host: String,
+        target_port: u16,
+        send_buffer: u32,
+    ) -> io::Result<Self> {
+        Self::listen(
+            ProxyTarget::Dependency {
+                host: target_host,
+                port: target_port,
+                protocol: ForwardingProtocol::Tcp,
+                refused_within: None,
+            },
+            Some(send_buffer),
+        )
+        .await
+    }
+
     pub(crate) async fn start(target_host: String, target_port: u16) -> io::Result<Self> {
-        Self::listen(ProxyTarget::Dependency {
-            host: target_host,
-            port: target_port,
-            protocol: ForwardingProtocol::Tcp,
-            refused_within: None,
-        })
+        Self::listen(
+            ProxyTarget::Dependency {
+                host: target_host,
+                port: target_port,
+                protocol: ForwardingProtocol::Tcp,
+                refused_within: None,
+            },
+            None,
+        )
         .await
     }
 
@@ -261,35 +298,54 @@ impl StallableTcpProxy {
         target_port: u16,
         refused_within: Duration,
     ) -> io::Result<Self> {
-        Self::listen(ProxyTarget::Dependency {
-            host: target_host,
-            port: target_port,
-            protocol: ForwardingProtocol::Tcp,
-            refused_within: Some(refused_within),
-        })
+        Self::listen(
+            ProxyTarget::Dependency {
+                host: target_host,
+                port: target_port,
+                protocol: ForwardingProtocol::Tcp,
+                refused_within: Some(refused_within),
+            },
+            None,
+        )
         .await
     }
 
     /// Topic discovery must keep producer and consumer connections behind the same fault gate.
     pub(crate) async fn start_pulsar(target_host: String, target_port: u16) -> io::Result<Self> {
-        Self::listen(ProxyTarget::Dependency {
-            host: target_host,
-            port: target_port,
-            protocol: ForwardingProtocol::Pulsar,
-            refused_within: None,
-        })
+        Self::listen(
+            ProxyTarget::Dependency {
+                host: target_host,
+                port: target_port,
+                protocol: ForwardingProtocol::Pulsar,
+                refused_within: None,
+            },
+            None,
+        )
         .await
     }
 
     /// A loopback endpoint that accepts every connection and never answers on it, as a host whose
     /// service stopped reading: a client completes its TCP handshake and then waits.
     pub(crate) async fn silent() -> io::Result<Self> {
-        Self::listen(ProxyTarget::Silent).await
+        Self::listen(ProxyTarget::Silent, None).await
     }
 
-    async fn listen(target: ProxyTarget) -> io::Result<Self> {
+    /// A listener on `port`. Connections it accepts keep the send buffer its socket was given,
+    /// where the proxy sizes one.
+    async fn bind(port: u16, send_buffer: Option<u32>) -> io::Result<TokioTcpListener> {
+        let Some(bytes) = send_buffer else {
+            return TokioTcpListener::bind((HOST, port)).await;
+        };
+        let socket = TcpSocket::new_v4()?;
+        socket.set_reuseaddr(true)?;
+        socket.set_send_buffer_size(bytes)?;
+        socket.bind(SocketAddr::new(HOST, port))?;
+        socket.listen(LISTEN_BACKLOG)
+    }
+
+    async fn listen(target: ProxyTarget, send_buffer: Option<u32>) -> io::Result<Self> {
         let listening_port = next_port()?;
-        let listener = match TokioTcpListener::bind((HOST, listening_port)).await {
+        let listener = match Self::bind(listening_port, send_buffer).await {
             Ok(listener) => listener,
             Err(error) => {
                 release_test_ports(&[listening_port]);
@@ -302,10 +358,13 @@ impl StallableTcpProxy {
         let (resets, resets_rx) = watch::channel(());
         let (stall, stall_rx) = watch::channel(Stall::default());
         let (cut, _) = watch::channel(CutState::Unarmed);
+        let (announced_max_message_size, announced_rx) = watch::channel(None);
+        let (delivered, _) = watch::channel(0_u64);
         let cancellation = CancellationToken::new();
         let task_cancellation = cancellation.clone();
         let task_accepted = accepted.clone();
         let task_cut = cut.clone();
+        let task_delivered = delivered.clone();
         let task = nervix_primitives::task::spawn(async move {
             loop {
                 nervix_primitives::task::consume_budget().await;
@@ -348,6 +407,8 @@ impl StallableTcpProxy {
                         refused_within,
                     } => {
                         let cut = task_cut.clone();
+                        let delivered = task_delivered.clone();
+                        let announced_max_message_size = announced_rx.clone();
                         nervix_primitives::task::spawn(async move {
                             let mut upstream = match connect_dependency(&host, port, refused_within)
                                 .await
@@ -369,12 +430,14 @@ impl StallableTcpProxy {
                                     gate,
                                     resets,
                                     cut,
+                                    delivered,
                                     cancellation: connection_cancellation,
                                 },
                                 ForwardingContext {
                                     protocol,
                                     local_addr,
                                     connection: &ended,
+                                    announced_max_message_size,
                                 },
                             )
                             .await;
@@ -420,9 +483,24 @@ impl StallableTcpProxy {
             resets,
             stall,
             cut,
+            announced_max_message_size,
+            delivered,
             cancellation,
             task,
         })
+    }
+
+    /// Every Pulsar handshake the proxy forwards from now on announces `bytes` as the broker's
+    /// maximum message size, as a broker whose limit was lowered does, or the broker's own
+    /// announcement again where `bytes` is absent. A connection already open keeps what it was
+    /// told.
+    pub(crate) fn announce_pulsar_max_message_size(&self, bytes: Option<i32>) {
+        self.announced_max_message_size.send_replace(bytes);
+    }
+
+    /// The bytes the proxy has handed its clients' connections from the dependency so far.
+    pub(crate) fn delivered_bytes(&self) -> u64 {
+        *self.delivered.borrow()
     }
 
     /// The loopback address clients connect to.
@@ -717,6 +795,7 @@ struct ForwardingGates {
     gate: StallGate,
     resets: watch::Receiver<()>,
     cut: watch::Sender<CutState>,
+    delivered: watch::Sender<u64>,
     cancellation: CancellationToken,
 }
 
@@ -732,6 +811,7 @@ async fn forward_through_stall_gate(
         gate,
         mut resets,
         cut,
+        delivered,
         cancellation,
     } = gates;
     // Cancelled once the client writes past the armed cut, which ends both directions at once.
@@ -746,7 +826,10 @@ async fn forward_through_stall_gate(
             upstream_write,
             upstream_gate,
             upstream_cancellation,
-            Some(&cut),
+            CopyAccounting {
+                cut: Some(&cut),
+                delivered: None,
+            },
         )
         .await;
         if let Ok(CopyEnd::Cut) = copied {
@@ -757,16 +840,24 @@ async fn forward_through_stall_gate(
     let downstream_copy = async {
         match context.protocol {
             ForwardingProtocol::Tcp => {
-                copy_through_stall_gate(upstream_read, downstream_write, gate, cancellation, None)
-                    .await
+                copy_through_stall_gate(
+                    upstream_read,
+                    downstream_write,
+                    gate,
+                    cancellation,
+                    CopyAccounting {
+                        cut: None,
+                        delivered: Some(&delivered),
+                    },
+                )
+                .await
             }
             ForwardingProtocol::Pulsar => forward_pulsar_responses(
                 upstream_read,
                 downstream_write,
                 gate,
                 cancellation,
-                context.local_addr,
-                context.connection,
+                &context,
             )
             .await
             .map(|()| CopyEnd::Ended),
@@ -834,12 +925,20 @@ impl Drop for StallableTcpProxy {
 
 /// Copy one direction of a forwarded connection. Only the client's direction passes `cut`, so
 /// only bytes a client writes count against an armed cut.
+/// What one direction of a forwarded connection counts as it copies.
+struct CopyAccounting<'a> {
+    /// The armed cut the client's bytes count toward, in the client-to-dependency direction.
+    cut: Option<&'a watch::Sender<CutState>>,
+    /// The bytes handed to the client, in the dependency-to-client direction.
+    delivered: Option<&'a watch::Sender<u64>>,
+}
+
 async fn copy_through_stall_gate<Reader, Writer>(
     mut reader: Reader,
     mut writer: Writer,
     mut gate: StallGate,
     cancellation: CancellationToken,
-    cut: Option<&watch::Sender<CutState>>,
+    accounting: CopyAccounting<'_>,
 ) -> io::Result<CopyEnd>
 where
     Reader: AsyncRead + Unpin,
@@ -864,7 +963,7 @@ where
         }
         wait_for_proxy_resume(&mut gate, &cancellation).await?;
         let mut admission = CutAdmission::Forward;
-        if let Some(cut) = cut {
+        if let Some(cut) = accounting.cut {
             cut.send_if_modified(|state| {
                 let before = *state;
                 admission = state.admit(read);
@@ -872,7 +971,17 @@ where
             });
         }
         match admission {
-            CutAdmission::Forward => writer.write_all(&buffer[..read]).await?,
+            CutAdmission::Forward => {
+                writer.write_all(&buffer[..read]).await?;
+                if let Some(delivered) = accounting.delivered {
+                    let read = u64::try_from(read).assured("a 16 KiB read fits u64");
+                    delivered.send_modify(|bytes| {
+                        *bytes = bytes
+                            .checked_add(read)
+                            .assured("a test forwards far fewer than 2^64 bytes");
+                    });
+                }
+            }
             CutAdmission::Cut { forwarded } => {
                 writer.write_all(&buffer[..forwarded]).await?;
                 // The dependency reads every forwarded byte, then the end of the stream.
@@ -884,21 +993,21 @@ where
 }
 
 /// Preserve Pulsar frames while advertising this forwarder in topic lookup responses. An opaque
-/// bootstrap proxy would let the client's discovered connection bypass the scenario's fault.
+/// bootstrap proxy would let the client's discovered connection bypass the scenario's fault. A
+/// handshake announces the maximum message size the scenario set, where it set one.
 async fn forward_pulsar_responses<Reader, Writer>(
     reader: Reader,
     writer: Writer,
     mut gate: StallGate,
     cancellation: CancellationToken,
-    local_addr: SocketAddr,
-    connection: &ConnectionEnd,
+    context: &ForwardingContext<'_>,
 ) -> io::Result<()>
 where
     Reader: AsyncRead + Unpin,
     Writer: AsyncWrite + Unpin,
 {
-    let mut reader = FramedRead::new(reader, PulsarCodec);
-    let mut writer = FramedWrite::new(writer, PulsarCodec);
+    let mut reader = FramedRead::new(reader, PulsarCodec::default());
+    let mut writer = FramedWrite::new(writer, PulsarCodec::default());
     loop {
         nervix_primitives::task::consume_budget().await;
         wait_for_proxy_resume(&mut gate, &cancellation).await?;
@@ -916,7 +1025,12 @@ where
         };
         let mut message = message.map_err(io::Error::other)?;
         if let Some(lookup) = &mut message.command.lookup_topic_response {
-            lookup.broker_service_url = Some(format!("pulsar://{local_addr}"));
+            lookup.broker_service_url = Some(format!("pulsar://{}", context.local_addr));
+        }
+        if let Some(connected) = &mut message.command.connected
+            && let Some(bytes) = *context.announced_max_message_size.borrow()
+        {
+            connected.max_message_size = Some(bytes);
         }
         let producer_ready = message
             .command
@@ -927,10 +1041,10 @@ where
         wait_for_proxy_resume(&mut gate, &cancellation).await?;
         writer.send(message).await.map_err(io::Error::other)?;
         if producer_ready {
-            connection.record_pulsar_producer_ready();
+            context.connection.record_pulsar_producer_ready();
         }
         if producer_closed {
-            connection.record_pulsar_producer_closed();
+            context.connection.record_pulsar_producer_closed();
         }
     }
 }

@@ -504,6 +504,7 @@ class InventoryTests(unittest.TestCase):
             "connector-confirmation-window",
             "pulsar-unconfirmed-receipts",
             "pulsar-message-times",
+            "pulsar-frame-limit",
             "pulsar-record-destinations",
             "kafka-emitter-plan",
             "kafka-ingestor-plan",

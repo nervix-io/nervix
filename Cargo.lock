@@ -5768,9 +5768,8 @@ dependencies = [
 
 [[package]]
 name = "lapin"
-version = "4.12.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3212643cc0031d982f81a62360998106268587237d81d6e8501a0a323e13b656"
+version = "4.13.0"
+source = "git+https://github.com/nervix-io/lapin.git?rev=8d872a9fefc38e177a11571c7508f8e9f90f7362#8d872a9fefc38e177a11571c7508f8e9f90f7362"
 dependencies = [
  "amq-protocol",
  "async-rs",
@@ -10377,7 +10376,7 @@ dependencies = [
 [[package]]
 name = "pulsar"
 version = "6.9.0"
-source = "git+https://github.com/nervix-io/pulsar-rs.git?branch=nervix-end-stalled-connection#51ecabe6d0dbf74c0dacb3caa673a48fb4ca174c"
+source = "git+https://github.com/nervix-io/pulsar-rs.git?rev=b4b8746f119a8d351bf15fb1afc5d7d1112f1a44#b4b8746f119a8d351bf15fb1afc5d7d1112f1a44"
 dependencies = [
  "async-channel",
  "async-trait",

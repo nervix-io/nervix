@@ -48,6 +48,8 @@ impl nervix_connector::EmitterConnector for PulsarTopicEmitter {
 }
 
 #[cfg(test)]
+mod frame_limit_tests;
+#[cfg(test)]
 mod message_times_tests;
 #[cfg(test)]
 mod outcome_tests;
@@ -1606,7 +1608,7 @@ mod tests {
                         return;
                     };
                     nervix_primitives::task::spawn(Self::serve(
-                        Framed::new(stream, PulsarCodec),
+                        Framed::new(stream, PulsarCodec::default()),
                         lookup_url.clone(),
                         max_message_size,
                         order.clone(),

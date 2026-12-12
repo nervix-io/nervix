@@ -144,7 +144,7 @@ impl ProducerBroker {
                 let mut closes = closes_rx.clone();
                 closes.mark_unchanged();
                 let connection = ServedConnection {
-                    frames: Framed::new(stream, PulsarCodec),
+                    frames: Framed::new(stream, PulsarCodec::default()),
                     service_url: lookup_url.clone(),
                     events: events_tx.clone(),
                     script: served_script.clone(),

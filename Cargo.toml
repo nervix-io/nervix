@@ -628,7 +628,7 @@ js-sys = "0.3"
 # resolves through a process-wide resolver read from the host's `/etc/resolv.conf`, which ignores
 # the node's DNS configuration and bounds and keeps name-server connections of the first Tokio
 # runtime that used it.
-lapin = "4.12.0"
+lapin = "4.13.0"
 leptos = { version = "0.8.19", features = ["csr"] }
 # The model checker for memory-ordering claims. Only `nervix-primitives` selects its atomics and
 # threads, and only `nervix-model-harness` runs its models; both take it as an optional dependency,
@@ -778,8 +778,12 @@ pyo3-build-config = "0.30"
 # that sends only under a registration its broker took, registers again when its caller asks and
 # ends with its broker's close, and a connection attempt that outlives the caller that started it;
 # a registration lost on a connection the driver stopped using ends that connection instead of
-# waiting for the producer's close there.
-pulsar = { git = "https://github.com/nervix-io/pulsar-rs.git", branch = "nervix-end-stalled-connection", default-features = false, features = [
+# waiting for the producer's close there; a frame larger than the broker's announced maxMessageSize
+# and 10 KiB of room for its command and metadata refused before it is read whole, a refusal that
+# stays the connection's failure and the failure of every request after it, a consumer that ends
+# with that refusal instead of connecting again to the same message, and a request that consumer's
+# ended engine never took answered as closed.
+pulsar = { git = "https://github.com/nervix-io/pulsar-rs.git", rev = "b4b8746f119a8d351bf15fb1afc5d7d1112f1a44", default-features = false, features = [
   "compression",
   "tokio-rustls-runtime",
 ] }
@@ -988,6 +992,13 @@ chitchat = { git = "https://github.com/nervix-io/chitchat.git", rev = "381e6888e
 # lengths, and whose PULL socket drops a peer that sends a command after its handshake: each drops
 # only that peer, until a release does the same.
 zeromq = { git = "https://github.com/nervix-io/zmq.rs.git", rev = "ba134a1df44410f6feebffe346aabfec570baf94" }
+# lapin 4.13.0 queues every delivery a consumer receives without a bound, and a consumer with
+# automatic acknowledgements has no prefetch window to bound it, so a RabbitMQ ingestor in MODE NO
+# ACK held whatever its broker sent. RabbitMQ lets no client pause a channel. Pin the 4.13.0 fork
+# whose ConnectionProperties::with_max_buffered_deliveries stops reading the connection once a
+# consumer holds that many deliveries, so TCP holds the broker back, and reads on once half of them
+# are taken, until a release does the same.
+lapin = { git = "https://github.com/nervix-io/lapin.git", rev = "8d872a9fefc38e177a11571c7508f8e9f90f7362" }
 # rkyv 0.8.18 leaks partial allocations when semantic deserialization refuses
 # an element. Pin its 0.8.18 ownership fix until https://github.com/rkyv/rkyv/pull/710 ships.
 rkyv = { git = "https://github.com/glebpom/rkyv.git", rev = "868fa9c3c268560ad3459ddb95e271c7167bc097" }

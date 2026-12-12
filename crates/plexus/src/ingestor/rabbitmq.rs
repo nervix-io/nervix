@@ -73,7 +73,7 @@ impl NamedDelivery for RabbitMqIngestMode {
 }
 
 /// `FROM <client> QUEUE '<queue>' [INSTANCES <n>] MODE … [RATE LIMIT …] ON QUIESCE SUSPEND`, whose
-/// `RATE LIMIT` an acknowledging mode alone takes.
+/// `RATE LIMIT` every mode takes.
 pub(super) fn queue_body<'src>()
 -> impl Parser<'src, &'src [Token], RabbitMqQueueIngestor, extra::Err<ParseError<'src>>> + Clone {
     client_ref()
@@ -216,7 +216,7 @@ mod tests {
         assert_offers_exactly(prefix, &["NO ACK", "ACK SEQUENTIAL", "ACK PARALLEL"]);
         assert_offers_exactly(&format!("{prefix}ACK "), &["SEQUENTIAL", "PARALLEL"]);
         assert_offers_exactly(&format!("{prefix}ACK PARALLEL "), &["MAX"]);
-        assert_offers_exactly(&format!("{prefix}NO ACK "), &["ON QUIESCE"]);
+        assert_offers_exactly(&format!("{prefix}NO ACK "), &["RATE LIMIT", "ON QUIESCE"]);
     }
 
     fn queue_statement(queue: &str, instances: &str) -> String {

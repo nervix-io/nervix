@@ -14,8 +14,8 @@
 use nervix_arbitrary::{Arbitrary, Domain};
 use nervix_models::{
     BinaryOperator, BuiltinFunctionName, FieldReference, FieldScope, IngestorEntityKind,
-    KafkaIngestor, Literal, RabbitMqIngestMode, RabbitMqIngestor, RabbitMqIngestorEntity,
-    RateLimit, RateLimits, RateQuantity,
+    KafkaIngestor, Literal, MqttIngestMode, MqttIngestor, MqttIngestorEntity, RateLimit,
+    RateLimits, RateQuantity,
 };
 
 use super::*;
@@ -184,17 +184,18 @@ fn a_clause_that_declares_no_allowance_is_refused_by_its_position() {
 #[test]
 fn a_clause_under_a_mode_that_cannot_hold_its_source_back_is_refused_naming_the_mode() {
     let bytes = vec![3; 1024];
-    let kind = IngestorEntityKind::RabbitMq(RabbitMqIngestorEntity::Queue);
+    let kind = IngestorEntityKind::Mqtt(MqttIngestorEntity::Topic);
     let mut ingestor = Arbitrary::new(&bytes, Domain::Plexus).create_ingestor_from(kind);
     let IngestorInput::Transport(input) = &mut ingestor.input else {
-        panic!("a RabbitMQ ingestor reads a transport");
+        panic!("an MQTT ingestor reads a transport");
     };
-    let IngestorEntity::RabbitMq(RabbitMqIngestor::Queue(entity)) = &mut input.source else {
-        panic!("the generated ingestor reads a RabbitMQ queue");
+    let IngestorEntity::Mqtt(MqttIngestor::Topic(entity)) = &mut input.source else {
+        panic!("the generated ingestor reads an MQTT topic");
     };
-    entity.mode = RabbitMqIngestMode::NoAck;
+    entity.mode = MqttIngestMode::NoAck;
     entity.rate_limits = RateLimits::from(vec![clause("10", None, "1s")]);
-    let error = clauses(&ingestor).expect_err("RABBITMQ QUEUE pushes every delivery under NO ACK");
+    let error = clauses(&ingestor)
+        .expect_err("the broker sends an MQTT TOPIC every message at once under NO ACK");
     assert!(
         matches!(
             error.current_context(),
@@ -207,8 +208,8 @@ fn a_clause_under_a_mode_that_cannot_hold_its_source_back_is_refused_naming_the_
     );
     assert!(
         error.to_string().contains(
-            "RABBITMQ QUEUE ingestors in MODE NO ACK cannot hold their source back, so they take \
-             no RATE LIMIT"
+            "MQTT TOPIC ingestors in MODE NO ACK cannot hold their source back, so they take no \
+             RATE LIMIT"
         ),
         "{error}"
     );

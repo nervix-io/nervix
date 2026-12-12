@@ -5,12 +5,13 @@
 //! - **Depends on.** The entrypoint planning fixture and the production composition.
 //! - **Must not know.** A live broker, the AMQP connection or its channel.
 
-use std::num::NonZeroU16;
+use std::num::{NonZeroU16, NonZeroUsize};
 
 use nervix_arbitrary::{Arbitrary, Domain};
 use nervix_connector::ParsedRetryPolicy;
 use nervix_models::{
-    CreateClientRabbitMq, IngestQuiesceMode, IngestorEntity, IngestorInstances, RabbitMqIngestMode,
+    ClientConfig, ClientConfigBlock, ClientConfigEntry, CreateClientRabbitMq, IngestQuiesceMode,
+    IngestorEntity, IngestorInstances, RABBITMQ_NO_ACK_BUFFER_MESSAGES, RabbitMqIngestMode,
     RabbitMqIngestor, RabbitMqQueueIngestor, RateLimits, RetryPolicy,
 };
 
@@ -27,6 +28,18 @@ fn bolero_rabbitmq_ingestor_plan() {
         let retry_ms = generator.entropy().boundary_biased(1..=100);
         let wait_ms = generator.entropy().boundary_biased(1..=1000);
         let batch_ms = generator.entropy().boundary_biased(0..=100);
+        let window = generator.entropy().boundary_biased(1..=u64::from(u32::MAX));
+        let window = usize::try_from(window).assured("a 32-bit count fits a 64-bit usize");
+        let window = NonZeroUsize::new(window).assured("the chosen window is positive");
+        // The window a NO ACK consumer buffers is an ingestor setting of its client.
+        let config = ClientConfig {
+            ingestor: Some(vec![ClientConfigEntry {
+                key: RABBITMQ_NO_ACK_BUFFER_MESSAGES.to_string(),
+                value: window.to_string(),
+            }]),
+            ..ClientConfig::default()
+        };
+        let ingestor_entries = config.entries_for(ClientConfigBlock::Ingestor).into_owned();
         let retry = RetryPolicy {
             backoff: format!("{retry_ms}ms"),
             max_backoff: "1s".into(),
@@ -40,7 +53,7 @@ fn bolero_rabbitmq_ingestor_plan() {
             (
                 RabbitMqIngestMode::NoAck,
                 IngestorAckPolicy::None,
-                RabbitMqConsumerMode::NoAck,
+                RabbitMqConsumerMode::NoAck { buffer: window },
             ),
             (
                 RabbitMqIngestMode::AckSequential {
@@ -72,7 +85,7 @@ fn bolero_rabbitmq_ingestor_plan() {
                 labels: Default::default(),
                 name: named("broker"),
                 mount: None,
-                config: Default::default(),
+                config: config.clone(),
             });
             let entity = IngestorEntity::RabbitMq(RabbitMqIngestor::Queue(RabbitMqQueueIngestor {
                 client: named("broker"),
@@ -95,7 +108,10 @@ fn bolero_rabbitmq_ingestor_plan() {
                 panic!("the declared RabbitMQ queue must reach its own leaf");
             };
             assert_eq!(queue.acknowledgement(), host_policy);
-            assert_eq!(queue.consumer_mode(), broker_mode);
+            let consumer_mode = queue
+                .consumer_mode(&ingestor_entries)
+                .assured("the client's ingestor settings hold a positive window");
+            assert_eq!(consumer_mode, broker_mode);
         }
     });
 }

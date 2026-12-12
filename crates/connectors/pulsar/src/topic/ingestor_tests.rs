@@ -59,7 +59,7 @@ use super::{
     PulsarIngestorSubscription, PulsarRefusal, PulsarServerError, PulsarSubscriptionRemoval,
     PulsarTopicIngestor, PulsarTopicIngestorError, PulsarTopicIngestorPlan,
     PulsarTopicIngestorPosition, PulsarTopicIngestorSettings, PulsarUnresolvedRequest,
-    resume_failure,
+    RefusedFrame, resume_failure,
 };
 
 const TOPIC: &str = "persistent://public/default/orders";
@@ -271,9 +271,19 @@ enum ServedConnections {
     Occupied { joins: usize, occupants: Occupants },
     /// Every one, answering only the handshake, as a broker that stops answering does.
     Handshake,
+    /// Every one, whose handshake announces `bytes` as the broker's maximum message size.
+    Announcing { bytes: i32 },
 }
 
 impl ServedConnections {
+    /// The maximum message size each handshake announces, when the broker announces one.
+    fn announced_max_message_size(&self) -> Option<i32> {
+        match self {
+            Self::Announcing { bytes } => Some(*bytes),
+            Self::First | Self::Every | Self::Occupied { .. } | Self::Handshake => None,
+        }
+    }
+
     /// Whether the broker answers nothing after a connection's handshake.
     fn stops_answering(&self) -> bool {
         matches!(self, Self::Handshake)
@@ -321,6 +331,8 @@ struct Delivery {
     entry_id: u64,
     redelivery_count: Option<u32>,
     metadata: MessageMetadata,
+    /// The body, where it is not the standard JSON record of its entry.
+    data: Option<Vec<u8>>,
 }
 
 impl Delivery {
@@ -334,6 +346,15 @@ impl Delivery {
                 publish_time: 1,
                 ..Default::default()
             },
+            data: None,
+        }
+    }
+
+    /// A delivery whose body is `bytes` long.
+    fn sized(entry_id: u64, bytes: usize) -> Self {
+        Self {
+            data: Some(vec![b' '; bytes]),
+            ..Self::standard(entry_id)
         }
     }
 
@@ -351,7 +372,10 @@ impl Delivery {
             },
             payload: Some(PulsarPayload {
                 metadata: self.metadata.clone(),
-                data: format!("{{\"user_id\":{}}}", self.entry_id).into_bytes(),
+                data: match &self.data {
+                    Some(data) => data.clone(),
+                    None => format!("{{\"user_id\":{}}}", self.entry_id).into_bytes(),
+                },
             }),
         }
     }
@@ -484,6 +508,20 @@ impl LoopbackBroker {
         .await
     }
 
+    /// Announces `bytes` as its maximum message size and delivers `deliveries`, as a broker whose
+    /// limit was lowered after they were stored does.
+    async fn start_announcing(deliveries: Vec<Delivery>, bytes: i32) -> Self {
+        Self::start_serving(
+            BrokerTopics::Unpartitioned(TopicFixture {
+                deliveries,
+                answer: AckAnswer::Confirm,
+            }),
+            SubscriptionAnswers::ABSENT,
+            ServedConnections::Announcing { bytes },
+        )
+        .await
+    }
+
     async fn start_serving(
         topics: BrokerTopics,
         subscriptions: SubscriptionAnswers,
@@ -511,7 +549,8 @@ impl LoopbackBroker {
                     ServedConnections::First => connections == 1,
                     ServedConnections::Every
                     | ServedConnections::Occupied { .. }
-                    | ServedConnections::Handshake => true,
+                    | ServedConnections::Handshake
+                    | ServedConnections::Announcing { .. } => true,
                 };
                 if serves {
                     let observed = Observed {
@@ -520,7 +559,7 @@ impl LoopbackBroker {
                         subscriptions: subscriptions_tx.clone(),
                     };
                     nervix_primitives::task::spawn(Self::serve(
-                        Framed::new(connection, PulsarCodec),
+                        Framed::new(connection, PulsarCodec::default()),
                         lookup_url.clone(),
                         topics.clone(),
                         subscriptions,
@@ -559,7 +598,7 @@ impl LoopbackBroker {
             let command = frame.command;
             let mut replies = Vec::new();
             if command.connect.is_some() {
-                replies.push(Self::connected());
+                replies.push(Self::connected(served.announced_max_message_size()));
             } else if served.stops_answering() {
                 // Nothing is answered after the handshake.
             } else if let Some(request) = command.partition_metadata {
@@ -679,7 +718,7 @@ impl LoopbackBroker {
     /// Reads what a later connection writes and never answers it, so the client's handshake on it
     /// waits for its connection timeout.
     async fn hold_unanswered(connection: TcpStream) {
-        let mut connection = Framed::new(connection, PulsarCodec);
+        let mut connection = Framed::new(connection, PulsarCodec::default());
         while let Some(Ok(_)) = connection.next().await {
             nervix_primitives::task::consume_budget().await;
         }
@@ -692,13 +731,13 @@ impl LoopbackBroker {
         }
     }
 
-    fn connected() -> PulsarFrame {
+    fn connected(max_message_size: Option<i32>) -> PulsarFrame {
         Self::frame(BaseCommand {
             r#type: i32::from(CommandType::Connected),
             connected: Some(CommandConnected {
                 server_version: "loopback".to_string(),
                 protocol_version: Some(12),
-                max_message_size: None,
+                max_message_size,
             }),
             ..Default::default()
         })
@@ -1042,6 +1081,13 @@ async fn read_partitioned_batch(
 
 /// How long a test lets the consumer receive before it reads again.
 const RECEIVE_INTERVAL: Duration = Duration::from_millis(10);
+
+#[cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "test module remains outside product execution")
+)]
+#[path = "ingestor_refusal_tests.rs"]
+mod refusal_tests;
 
 #[nervix_primitives::test]
 async fn broker_redelivery_counts_reach_the_message_metadata_with_the_protocol_default() {

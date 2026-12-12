@@ -178,3 +178,52 @@ Feature: Pulsar outcomes
       | cluster_size |
       | 1            |
       | 3            |
+
+  # A broker whose maxMessageSize was lowered after it stored a larger message still sends that
+  # message. The ingestor reads at most the size its broker announces and 10 KiB of room for the
+  # frame's command and metadata, so it refuses the frame before reading it, and reports its setup
+  # as misconfigured: a new consumer would receive the same message again. It reads on once the
+  # broker announces a limit the message fits.
+  @pulsar_frame_limit
+  Scenario Outline: A Pulsar ingestor reports a message above its broker's announced maximum as misconfigured and reads it once the limit is raised
+    Given Pulsar is running
+    And a stallable Pulsar endpoint is configured
+    And the stallable endpoint "pulsar" announces a Pulsar maximum message size of 1024 bytes
+    And a <cluster_size> node nervix cluster is started
+    And a Pulsar domain graph reads through "{{pulsar_stallable_addr}}"
+    When Pulsar message is published to topic "frames_{{test_id}}"
+      """
+      {"user_id":1}
+      """
+    And a Pulsar message for user 2 padded to 32768 bytes is published to topic "frames_{{test_id}}"
+    And these Plexus statements are executed
+      """
+      CREATE SUBSCRIPTION observed TO output;
+      """
+    And Pulsar ingestor "events" reads subscription "frames_{{test_id}}" of topic "frames_{{test_id}}" declared "OWNED BY INGESTOR START AT EARLIEST TYPE SHARED"
+    Then within "60s" the relay subscription receives a payload
+      """
+      "user_id":1
+      """
+    And within "30s" DESCRIBE INGESTOR "events" on the leader node contains
+      """
+      misconfigured: Connection error: Received a frame of
+      """
+    And within "30s" DESCRIBE INGESTOR "events" on the leader node contains
+      """
+      larger than the 11264 bytes the broker's announced maximum message size allows
+      """
+    When the stallable endpoint "pulsar" announces the Pulsar broker's own maximum message size
+    Then within "60s" the relay subscription receives a payload
+      """
+      "user_id":2
+      """
+    And within "30s" DESCRIBE INGESTOR "events" on the leader node contains
+      """
+      misconfigured: -
+      """
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |

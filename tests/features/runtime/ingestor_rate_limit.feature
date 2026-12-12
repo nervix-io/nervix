@@ -405,6 +405,63 @@ Feature: Ingestor rate limits
       | 1            |
       | 3            |
 
+  # RabbitMQ sends a NO ACK consumer every message the moment it is queued, but the driver stops
+  # reading the connection once it holds the client's no_ack_buffer_messages, so a held payload
+  # holds the broker back and NO ACK takes a RATE LIMIT like the acknowledged modes.
+  Scenario Outline: A RabbitMQ NO ACK ingestor admits its payloads no faster than its allowance and loses none
+    Given RabbitMQ is running
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    And RabbitMQ queue "rate_no_ack_{{test_id}}" exists
+    When RabbitMQ messages are published to queue "rate_no_ack_{{test_id}}"
+      """
+      [{"seq":1},{"seq":2},{"seq":3}]
+      """
+    And these Plexus commands are executed
+      """
+      CREATE SCHEMA event (seq I64);
+      CREATE WIRE JSON SCHEMA event_wire MODE STRICT (seq integer);
+      CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
+      CREATE RABBITMQ CLIENT rabbit_main CONFIG { 'addr' = '{{rabbitmq_addr}}' };
+      CREATE RABBITMQ QUEUE INGESTOR no_ack_limited
+        FROM rabbit_main QUEUE 'rate_no_ack_{{test_id}}' MODE NO ACK
+        RATE LIMIT 1 PER 5s BURST 1
+        ON QUIESCE SUSPEND DECODE USING event_codec
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
+      CREATE SUBSCRIPTION observations TO events;
+      """
+    And the rate limit start is recorded
+    And these Plexus commands are executed
+      """
+      START;
+      """
+    # The first payload spends the burst, and each next one waits five seconds for it to refill.
+    Then within "90s" the relay subscription receives one payload for each fragment set and records their arrivals
+      """
+      "seq":1
+      "seq":2
+      "seq":3
+      """
+    And arrival 2 came no sooner than "5s" after the recorded rate limit start
+    And arrival 3 came no sooner than "10s" after the recorded rate limit start
+    When these Plexus commands are executed
+      """
+      DESCRIBE INGESTOR no_ack_limited;
+      """
+    Then the last command output contains
+      """
+      rate limit: 1 PER 5s BURST 1
+      """
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
   Scenario Outline: An SQS ingestor whose allowance is spent leaves the rest of its queue unreceived
     Given SQS is running
     And runtime replication is configured with replica count 0 and snapshot interval "100ms"
@@ -821,7 +878,6 @@ Feature: Ingestor rate limits
       CREATE HTTP ENDPOINT http_ingress ON edge PATH '/events';
       CREATE WEBSOCKETS ENDPOINT ws_ingress ON edge PATH '/stream';
       CREATE HTTP CLIENT http_main CONFIG { 'endpoint' = 'http://127.0.0.1:9', 'timeout_ms' = 5000 };
-      CREATE RABBITMQ CLIENT rabbit_main CONFIG { 'addr' = 'amqp://127.0.0.1:5672' };
       CREATE REDIS CLIENT redis_main POOL SIZE MIN 1 MAX 4 CONFIG { 'addr' = 'redis://127.0.0.1:6379', 'subscription_buffer_messages' = '1024', 'idle_timeout_ms' = '30000' };
       CREATE MQTT CLIENT mqtt_main CONFIG { 'addr' = 'mqtt://127.0.0.1:1883' };
       CREATE NATS CLIENT nats_main CONFIG { 'addr' = 'nats://127.0.0.1:4222' };
@@ -843,7 +899,6 @@ Feature: Ingestor rate limits
       | HTTP ENDPOINT         | http_ingress MODE NO ACK                                                   | BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE | HTTP ENDPOINT ingestors in MODE NO ACK cannot hold their source back, so they take no RATE LIMIT         |
       | HTTP ENDPOINT         | http_ingress MODE ACK MAX 8 ACK TIMEOUT 5s                                 | REJECT RETRY AFTER 5s                  | HTTP ENDPOINT ingestors in MODE ACK cannot hold their source back, so they take no RATE LIMIT            |
       | WEBSOCKETS ENDPOINT   | ws_ingress MODE NO ACK                                                     | REJECT RETRY AFTER 5s                  | WEBSOCKETS ENDPOINT ingestors in MODE NO ACK cannot hold their source back, so they take no RATE LIMIT   |
-      | RABBITMQ QUEUE        | rabbit_main QUEUE 'orders' MODE NO ACK                                     | SUSPEND                                | RABBITMQ QUEUE ingestors in MODE NO ACK cannot hold their source back, so they take no RATE LIMIT        |
       | MQTT TOPIC            | mqtt_main TOPIC 'devices/+/orders' SESSION PERSISTENT QOS 1 MODE NO ACK    | DROP                                   | MQTT TOPIC ingestors in MODE NO ACK cannot hold their source back, so they take no RATE LIMIT            |
       | HTTP REQUEST          | http_main METHOD 'GET' EVERY 1s MODE NO ACK                                | SUSPEND                                | HTTP REQUEST ingestors read on their EVERY cadence, so they take no RATE LIMIT                           |
       | PROMETHEUS QUERY      | prom_main QUERY 'up' EVERY 15s MODE NO ACK                                 | SUSPEND                                | PROMETHEUS QUERY ingestors read on their EVERY cadence, so they take no RATE LIMIT                       |
@@ -857,21 +912,22 @@ Feature: Ingestor rate limits
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (seq integer);
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE RELAY events SCHEMA event UNPARAMETRIZED;
-      CREATE RABBITMQ CLIENT rabbit_main CONFIG { 'addr' = 'amqp://127.0.0.1:5672' };
-      CREATE RABBITMQ QUEUE INGESTOR held_queue FROM rabbit_main QUEUE 'orders'
+      CREATE MQTT CLIENT mqtt_main CONFIG { 'addr' = 'mqtt://127.0.0.1:1883' };
+      CREATE MQTT TOPIC INGESTOR held_topic FROM mqtt_main TOPIC 'devices/+/orders'
+        SESSION PERSISTENT QOS 1
         MODE ACK SEQUENTIAL ACK TIMEOUT 5s RETRY POLICY BACKOFF 200ms MAX 1s
         RATE LIMIT 10 PER 1s BURST 10
         ON QUIESCE SUSPEND DECODE USING event_codec
         TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       """
-    When these Plexus commands fail with "RABBITMQ QUEUE ingestors in MODE NO ACK cannot hold their source back, so they take no RATE LIMIT"
+    When these Plexus commands fail with "MQTT TOPIC ingestors in MODE NO ACK cannot hold their source back, so they take no RATE LIMIT"
       """
-      ALTER RABBITMQ QUEUE INGESTOR held_queue SET MODE NO ACK;
+      ALTER MQTT TOPIC INGESTOR held_topic SET MODE NO ACK;
       """
     And these Plexus commands are executed
       """
-      ALTER RABBITMQ QUEUE INGESTOR held_queue DROP RATE LIMIT, SET MODE NO ACK;
-      SHOW CREATE INGESTOR held_queue;
+      ALTER MQTT TOPIC INGESTOR held_topic DROP RATE LIMIT, SET MODE NO ACK;
+      SHOW CREATE INGESTOR held_topic;
       """
     Then the last command output contains
       """
