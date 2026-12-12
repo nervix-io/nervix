@@ -1927,7 +1927,7 @@ async fn relay_owner_enforces_branch_capacity_across_batches() {
             services.clone(),
             Some(crate::registry::PlannedRelayRetention {
                 ttl: Duration::from_secs(300),
-                max_branches: nonzero!(2usize),
+                max_branches: nonzero!(2u64),
             }),
         )
         .expect("a whole relay schedules its single unit");
@@ -2004,7 +2004,7 @@ async fn relay_owner_expires_branch_presence_by_ttl() {
             services.clone(),
             Some(crate::registry::PlannedRelayRetention {
                 ttl: Duration::from_millis(20),
-                max_branches: nonzero!(1024usize),
+                max_branches: nonzero!(1024u64),
             }),
         )
         .expect("a whole relay schedules its single unit");
@@ -2135,7 +2135,7 @@ async fn relay_owner_expiry_retires_only_its_own_channels_for_the_branch_key() {
             relays.ending_services.clone(),
             Some(crate::registry::PlannedRelayRetention {
                 ttl: Duration::from_millis(20),
-                max_branches: nonzero!(1024usize),
+                max_branches: nonzero!(1024u64),
             }),
         )
         .expect("a whole relay schedules its single unit");
@@ -2180,7 +2180,7 @@ async fn relay_owner_lru_eviction_retires_only_its_own_channels_for_the_branch_k
             relays.ending_services.clone(),
             Some(crate::registry::PlannedRelayRetention {
                 ttl: Duration::from_secs(300),
-                max_branches: nonzero!(1usize),
+                max_branches: nonzero!(1u64),
             }),
         )
         .expect("a whole relay schedules its single unit");
@@ -2335,7 +2335,7 @@ async fn an_established_relay_branch_publishes_its_presence_once_across_successi
             services.clone(),
             Some(crate::registry::PlannedRelayRetention {
                 ttl: Duration::from_secs(300),
-                max_branches: nonzero!(4usize),
+                max_branches: nonzero!(4u64),
             }),
         )
         .expect("a whole relay schedules its single unit");

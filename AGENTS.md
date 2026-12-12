@@ -1031,7 +1031,9 @@ in the same change.
   node sets no limit of its own on the largest delivery.
 - **First placement.** The scheduler applies the placement rules to choose a physical server,
   even before runtime measurements exist. Multiply each declared per-instance request by the
-  parametrizer's `MAX BRANCHES` for the partition being placed. Unparametrized work contributes
+  partition's share of the parametrizer's `MAX BRANCHES`, which is the parametrizer's total across
+  its partitions; the parametrizer's total request is the per-instance request times
+  `MAX BRANCHES`, whatever its partition count. Unparametrized work contributes
   one instance, and a shared allocation counts once on its physical target. An omitted optional
   request stays unspecified. The calculation is for placement only. Report the planning request
   with the branch maximum used, alongside the live branch count and measured memory. If the known
