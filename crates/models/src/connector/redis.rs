@@ -197,18 +197,15 @@ const AUTH_WITH_NO_SERVER_PASSWORD: ExternalOutcomeDeclaration = ExternalOutcome
 
 /// What the connector of a REDIS PUBSUB ingestor holds and how long it waits.
 const REDIS_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
-    buffers: &[
-        DeclaredBuffer {
-            holds: "the message the reply decoder is reading, counted in bytes as Redis sends it \
-                    with its channel, pattern and framing, plus one 8 KiB read; nothing is read \
-                    while the host asks for no batch, and a longer message is discarded as it \
-                    arrives",
-            bound: BufferBound::Bounded {
-                capacity: BufferCapacity::Setting("max_message_size"),
-                overflow: BufferOverflow::DropAndCount,
-            },
+    buffers: &[DeclaredBuffer {
+        holds: "the message the reply decoder is reading, counted in bytes as Redis sends it with \
+                its channel, pattern and framing, plus one 8 KiB read; nothing is read while the \
+                host asks for no batch, and a longer message is discarded as it arrives",
+        bound: BufferBound::Bounded {
+            capacity: BufferCapacity::Setting("max_message_size"),
+            overflow: BufferOverflow::DropAndCount,
         },
-    ],
+    }],
     waits: &[
         DeclaredWait {
             wait: "subscription: name resolution, address attempts, TLS, Redis setup and \

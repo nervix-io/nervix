@@ -641,7 +641,8 @@ mod tests {
             for payload in 1..=3 {
                 peer.message(payload).await;
             }
-            sent.send(()).assured("the test waits for the peer's messages");
+            sent.send(())
+                .assured("the test waits for the peer's messages");
             peer.ended().await;
         });
         let mut subscription = subscribed(client, largest()).await;
@@ -921,7 +922,8 @@ mod tests {
         assert_eq!(deadline.key, DeadlineKey::IdleTimeout);
         assert_eq!(deadline.bound, idle().bound());
         drop(subscription);
-        peer.await.assured("the expired subscription closes its socket");
+        peer.await
+            .assured("the expired subscription closes its socket");
     }
 
     #[nervix_primitives::test]

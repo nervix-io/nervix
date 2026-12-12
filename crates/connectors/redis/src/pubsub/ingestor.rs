@@ -494,8 +494,9 @@ mod tests {
             above_one_allocation.as_str(),
             "18446744073709551616",
         ] {
-            let error = RedisPubSubIngestorPlan::max_message_size(&[entry(MAX_MESSAGE_SIZE, value)])
-                .expect_err("the value is not an admitted positive message size");
+            let error =
+                RedisPubSubIngestorPlan::max_message_size(&[entry(MAX_MESSAGE_SIZE, value)])
+                    .expect_err("the value is not an admitted positive message size");
             assert!(
                 matches!(
                     error.current_context(),
