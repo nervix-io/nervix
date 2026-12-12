@@ -113,7 +113,7 @@ Feature: RabbitMQ ingestion
       CREATE RABBITMQ QUEUE INGESTOR windowed
         FROM rabbit_main QUEUE 'no_ack_window_{{test_id}}' MODE NO ACK
         ON QUIESCE SUSPEND DECODE USING event_codec
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION observations TO events;
       START;
       """

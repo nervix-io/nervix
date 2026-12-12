@@ -431,7 +431,7 @@ Feature: Ingestor rate limits
         FROM rabbit_main QUEUE 'rate_no_ack_{{test_id}}' MODE NO ACK
         RATE LIMIT 1 PER 5s BURST 1
         ON QUIESCE SUSPEND DECODE USING event_codec
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION observations TO events;
       """
     And the rate limit start is recorded
