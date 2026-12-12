@@ -477,7 +477,6 @@ impl Application {
             data_plane,
             properties,
             peer_receive,
-            client_endpoints,
             memory_pressure,
             restore_staging_max_bytes,
         } = match preflight {
@@ -602,7 +601,6 @@ impl Application {
             let mapping_input = Runtime::with_environment(
                 RuntimeEnvironment {
                     executor,
-                    client_endpoints,
                     outward_tls: outward_tls.clone(),
                     dns: Some(dns.clone()),
                     db: Some(db.clone()),

@@ -43,12 +43,14 @@ FRAME client_open_ingestor.nxcm
 REQUEST 19 OPEN_INGESTOR domain=tenant ingestor=orders_in batches=8 bytes=4194304
 FIELD order_id U64 required public
 FIELD card STRING nullable sensitive
+FRAME client_producer_credit.nxcm
+REQUEST 27 PRODUCER_CREDIT producer=19 bytes=18
 FRAME client_read_emitter_batch.nxcm
 REQUEST 23 READ_EMITTER_BATCH consumer=22
 FRAME client_settle_emitter_batch.nxcm
 REQUEST 24 SETTLE_EMITTER_BATCH consumer=22 reference=b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4 decision=ack
 FRAME client_submit_batch.nxcm
-REQUEST 20 SUBMIT_BATCH producer=19 batch=ffffffff4152524f572d4950432d424f4459
+REQUEST 20 SUBMIT_BATCH producer=19 credit=27 batch=ffffffff4152524f572d4950432d424f4459
 FRAME client_subscribe.nxcm
 REQUEST 12 SUBSCRIBE domain=tenant statement=str:43524541544520535542534352495054494f4e206c6976652046524f4d206f72646572733b type=Row
 FRAME client_subscribe_restoring.nxcm
@@ -485,6 +487,12 @@ FRAME server_notice_runtime.nxsm
 EVENT NOTICE level=Error kind=Runtime message=str:696e676573746f7220276f72646572735f696e27206d657373616765206572726f7220696e20646f6d61696e202774656e616e74273a206465636f64652072656a656374696f6e error=Codec node=Ingestor/orders_in
 FRAME server_producer_admission.nxsm
 EVENT PRODUCER_ADMISSION producer=19 admission=Suspended
+FRAME server_producer_credit_granted.nxsm
+REPLY 27 PRODUCER_CREDIT granted message=str:
+FRAME server_producer_credit_not_granted.nxsm
+REPLY 27 PRODUCER_CREDIT not_granted refusal=ProducerEnded message=str:70726f64756365722031392074616b6573206e6f206d6f72652062617463686573
+FRAME server_producer_credit_too_large.nxsm
+REPLY 27 PRODUCER_CREDIT not_granted refusal=BatchTooLarge message=str:61206261746368206f662070726f64756365722031392063617272696573206174206d6f73742031303438353736206279746573
 FRAME server_producer_ended.nxsm
 EVENT PRODUCER_ENDED producer=19 reason=Relocated message=str:696e676573746f7220276f72646572735f696e27206d6f76656420746f206e6f64652d32
 FRAME server_rejected.nxsm

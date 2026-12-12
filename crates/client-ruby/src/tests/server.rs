@@ -18,8 +18,9 @@ use nervix_client_core::{
     ClientProducerDescription, ClientProducerGrant, ClientProducerPolicy, DomainName, IngestorName,
     wire::{
         ClientFrame, ClientMessage, ClientRequest, CloseIngestorDisposition, CloseIngestorOutcome,
-        EncodedFrame, OpenIngestorDisposition, OpenIngestorOutcome, ProducerOpened, Reply,
-        ReplyBody, ReplyDelivery, ServerFrame, SessionLimits, SubmissionOutcome, VerifiedFrame,
+        EncodedFrame, OpenIngestorDisposition, OpenIngestorOutcome, ProducerCreditDisposition,
+        ProducerCreditOutcome, ProducerOpened, Reply, ReplyBody, ReplyDelivery, ServerFrame,
+        SessionLimits, SubmissionOutcome, VerifiedFrame,
         grpc::{EXCHANGE_PATH, SERVICE_NAME, ServerExchangeCodec},
     },
 };
@@ -110,6 +111,12 @@ impl StreamingService<VerifiedFrame<ClientFrame>> for PeerService {
                         ClientMessage::decode(&frame).assured("a client-encoded request decodes");
                     let body = match message.request {
                         ClientRequest::OpenIngestor(_) => opened(),
+                        ClientRequest::ProducerCredit(_) => {
+                            ReplyBody::ProducerCredit(ProducerCreditOutcome {
+                                disposition: ProducerCreditDisposition::Granted,
+                                message: String::new(),
+                            })
+                        }
                         ClientRequest::SubmitBatch(_) => ReplyBody::Submission(SubmissionOutcome {
                             outcome: ClientSubmissionOutcome::Completed,
                             message: String::new(),

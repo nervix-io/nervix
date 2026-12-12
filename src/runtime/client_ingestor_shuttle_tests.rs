@@ -1,11 +1,10 @@
-//! Client ingestor credit, admission fence and terminal-result checks under Shuttle.
+//! Client ingestor admission fence and terminal-result checks under Shuttle.
 //!
 //! Layer: test harness.
-//! - **Owns.** The invariants the node's producer budget, the admission fence against a quiesce,
-//!   and an endpoint's answers are held to while reservations, admissions, acknowledgements,
-//!   closes and endings race.
-//! - **Depends on.** The client ingestor endpoint and budget, the ingestor quiesce control, ACK
-//!   roots and their trackers, and the model harness's Shuttle runner.
+//! - **Owns.** The invariants the admission fence against a quiesce and an endpoint's answers are
+//!   held to while admissions, acknowledgements, closes and endings race.
+//! - **Depends on.** The client ingestor endpoint, the ingestor quiesce control, ACK roots and
+//!   their trackers, and the model harness's Shuttle runner.
 //! - **Must not know.** Sessions, the interconnect, or the graph behind the admission worker.
 
 #![cfg_attr(
@@ -36,9 +35,6 @@ use super::*;
 const CHECK_TASK_JOINS: &str =
     "a check task that panics fails the execution before its join returns";
 
-/// Producers racing for the node budget, of which only one fits at a time.
-const RACING_PRODUCERS: usize = 3;
-
 fn fields() -> Vec<SchemaField> {
     vec![SchemaField {
         name: FieldName::parse("id").assured("a literal field name"),
@@ -50,65 +46,6 @@ fn fields() -> Vec<SchemaField> {
 
 fn submission(id: u64) -> ClientSubmissionId {
     ClientSubmissionId::new(NonZeroU64::new(id).assured("a literal non-zero identity"))
-}
-
-/// Reserves more than half the node budget, holds it across a scheduling point, and returns it.
-async fn reserve_more_than_half(budget: ClientProducerBudget, live: StdArc<AtomicUsize>) {
-    let bytes = NonZeroU64::new(
-        budget
-            .capacity()
-            .checked_div(2)
-            .assured("the divisor is a non-zero literal")
-            .checked_add(1)
-            .assured("half the node budget has a successor"),
-    )
-    .assured("a successor is non-zero");
-    let Some(reservation) = budget.try_reserve(bytes) else {
-        return;
-    };
-    let holders = live
-        .fetch_add(1, RecordOrdering::SeqCst)
-        .checked_add(1)
-        .assured("the holders are bounded by the racing producers");
-    assert_eq!(
-        holders, 1,
-        "two reservations of more than half the node budget were live at once"
-    );
-    assert!(
-        budget.reserved() <= budget.capacity(),
-        "the node budget holds more than its bound"
-    );
-    nervix_primitives::task::yield_now().await;
-    live.fetch_sub(1, RecordOrdering::SeqCst);
-    drop(reservation);
-}
-
-fn racing_reservations_stay_within_the_node_budget() {
-    shuttle::future::block_on(async {
-        let budget = ClientProducerBudget::new(
-            nervix_models::Setting::new(ubyte::ByteUnit::Byte(17), &None)
-                .assured("the configured credit is positive"),
-        );
-        let live = StdArc::new(AtomicUsize::new(0));
-        let mut producers = Vec::with_capacity(RACING_PRODUCERS);
-        for _ in 0..RACING_PRODUCERS {
-            producers.push(nervix_primitives::task::spawn(reserve_more_than_half(
-                budget.clone(),
-                live.clone(),
-            )));
-        }
-        for producer in producers {
-            producer.await.assured(CHECK_TASK_JOINS);
-        }
-        assert_eq!(budget.reserved(), 0, "every reservation returned its bytes");
-    });
-}
-
-/// Racing opens never hold more than the node's producer budget together, and every reservation
-/// returns exactly the bytes it took.
-#[test]
-fn shuttle_racing_reservations_never_exceed_the_node_budget_and_return_every_byte() {
-    check_interleavings(racing_reservations_stay_within_the_node_budget);
 }
 
 /// Admits one validated batch through the fence, recording whether a drain had already concluded
@@ -616,13 +553,7 @@ async fn attach_forwarded_producer(
     mpsc::UnboundedReceiver<ClientSubmissionId>,
 ) {
     let (clearance_requests, clearances) = mpsc::unbounded_channel();
-    let reservation = ClientProducerBudget::default()
-        .try_reserve(NonZeroU64::new(1_024).assured("a literal non-zero size"))
-        .assured("an empty node budget holds one producer's bytes");
-    let serving = ProducerServing::Forwarded {
-        _reservation: reservation,
-        clearance_requests,
-    };
+    let serving = ProducerServing::Forwarded { clearance_requests };
     let (handle, events) = attach_producer(commands, serving).await;
     (handle, events, clearances)
 }

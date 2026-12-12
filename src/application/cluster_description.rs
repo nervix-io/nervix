@@ -105,11 +105,6 @@ impl LocalExecutionDescription<'_> {
                 memory.capacity_bytes
             ));
         }
-        lines.push(format!(
-            "  client byte credit: producer={} consumer={}",
-            runtime.client_endpoint_capacities().0,
-            runtime.client_endpoint_capacities().1
-        ));
         let limits = runtime.executor().limits();
         lines.push(format!(
             "  execution operation limits: relay_encoded={} relay_decoded={} relay_scratch={} \

@@ -7,7 +7,7 @@ use crate::{ClientRequestKind, ReplyBodyKind};
 
 /// The session contract's requests and the outcome each one is answered with, written out
 /// independently of the mapping under test.
-const OUTCOMES: [(ClientRequestKind, ReplyBodyKind); 19] = [
+const OUTCOMES: [(ClientRequestKind, ReplyBodyKind); 20] = [
     (ClientRequestKind::Command, ReplyBodyKind::Command),
     (ClientRequestKind::Suggest, ReplyBodyKind::Suggest),
     (ClientRequestKind::Choice, ReplyBodyKind::Choice),
@@ -33,6 +33,10 @@ const OUTCOMES: [(ClientRequestKind, ReplyBodyKind); 19] = [
         ReplyBodyKind::DomainClockDetach,
     ),
     (ClientRequestKind::OpenIngestor, ReplyBodyKind::OpenIngestor),
+    (
+        ClientRequestKind::ProducerCredit,
+        ReplyBodyKind::ProducerCredit,
+    ),
     (ClientRequestKind::SubmitBatch, ReplyBodyKind::Submission),
     (
         ClientRequestKind::CloseIngestor,
@@ -50,10 +54,13 @@ const OUTCOMES: [(ClientRequestKind, ReplyBodyKind); 19] = [
     (ClientRequestKind::CloseEmitter, ReplyBodyKind::CloseEmitter),
 ];
 
-/// The requests no `RequestCancelled` ever ends: a cancellation is answered at once, and a
-/// submitted batch cannot be withdrawn.
-const UNCANCELLABLE: [ClientRequestKind; 2] =
-    [ClientRequestKind::Cancel, ClientRequestKind::SubmitBatch];
+/// The requests no `RequestCancelled` ever ends: a cancellation is answered at once, and neither a
+/// credit request nor a submitted batch can be withdrawn.
+const UNCANCELLABLE: [ClientRequestKind; 3] = [
+    ClientRequestKind::Cancel,
+    ClientRequestKind::ProducerCredit,
+    ClientRequestKind::SubmitBatch,
+];
 
 #[test]
 fn the_table_names_every_request_and_gives_every_outcome_to_exactly_one_of_them() {
@@ -64,7 +71,7 @@ fn the_table_names_every_request_and_gives_every_outcome_to_exactly_one_of_them(
         "the table names every request, in the order the contract declares them"
     );
 
-    // Both tables are fixed: every reply kind is compared with the nineteen requests' outcomes.
+    // Both tables are fixed: every reply kind is compared with the twenty requests' outcomes.
     for reply in ReplyBodyKind::iter() {
         let mut answered = Vec::new();
         for (request, outcome) in OUTCOMES {

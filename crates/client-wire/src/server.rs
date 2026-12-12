@@ -26,8 +26,8 @@ use crate::{
     frame::{EncodedFrame, ServerFrame, VerifiedFrame},
     limits::SessionLimits,
     producer::{
-        CloseIngestorOutcome, OpenIngestorOutcome, ProducerAdmissionChanged, ProducerEnded,
-        SubmissionOutcome,
+        CloseIngestorOutcome, OpenIngestorOutcome, ProducerAdmissionChanged, ProducerCreditOutcome,
+        ProducerEnded, SubmissionOutcome,
     },
     reply::{
         CancelOutcome, InspectionOutcome, RequestCancelled, RequestRejected, SubscribeOutcome,
@@ -66,6 +66,7 @@ pub enum ReplyBody {
     DomainClockAttach(DomainClockAttachOutcome),
     DomainClockDetach(DomainClockDetachOutcome),
     OpenIngestor(OpenIngestorOutcome),
+    ProducerCredit(ProducerCreditOutcome),
     Submission(SubmissionOutcome),
     CloseIngestor(CloseIngestorOutcome),
     OpenEmitter(OpenEmitterOutcome),
@@ -113,6 +114,7 @@ impl Reply {
             ReplyBody::DomainClockAttach(outcome) => outcome.encode_body(&mut encoder)?,
             ReplyBody::DomainClockDetach(outcome) => outcome.encode_body(&mut encoder)?,
             ReplyBody::OpenIngestor(outcome) => outcome.encode_body(&mut encoder)?,
+            ReplyBody::ProducerCredit(outcome) => outcome.encode_body(&mut encoder)?,
             ReplyBody::Submission(outcome) => outcome.encode_body(&mut encoder)?,
             ReplyBody::CloseIngestor(outcome) => outcome.encode_body(&mut encoder)?,
             ReplyBody::OpenEmitter(outcome) => outcome.encode_body(&mut encoder)?,
@@ -232,6 +234,12 @@ impl Reply {
                 ReplyBody::OpenIngestor(OpenIngestorOutcome::decode(
                     decoder,
                     reply_member(reply.body_as_open_ingestor_outcome()),
+                )?)
+            }
+            wire::ReplyBody::ProducerCreditOutcome => {
+                ReplyBody::ProducerCredit(ProducerCreditOutcome::decode(
+                    decoder,
+                    reply_member(reply.body_as_producer_credit_outcome()),
                 )?)
             }
             wire::ReplyBody::SubmissionOutcome => ReplyBody::Submission(SubmissionOutcome::decode(

@@ -11,9 +11,10 @@
 //! - **Must not know.** Sessions, the session wire, Plexus, or how a batch is decoded or admitted.
 //!
 //! A local producer is attached to this node's endpoint directly. A forwarded one is attached by
-//! the owning node on behalf of this one, which counts the producer's granted bytes against the
-//! owning node's budget as well as this node's, and grants no batch larger than one frame of the
-//! link carries within both nodes' relay bounds. Either way the session sees the same handle and
+//! the owning node on behalf of this one, which grants no batch larger than one frame of the link
+//! carries within both nodes' relay bounds. Attaching reserves no memory on either node: each
+//! batch's credit is held in this node's memory, and for a forwarded producer in the owning node's
+//! too, before its client may send the batch. Either way the session sees the same handle and
 //! the same events: one outcome per batch, admission changes, and at most one end, after which the
 //! events close. Losing a link ends every producer forwarded over it with `OwnerLost`, after its
 //! batches the owning node cannot have admitted are answered as not admitted.
@@ -35,6 +36,7 @@ use nervix_models::{
 };
 
 use self::link::{ForwardedProducer, ProducerLinks};
+pub(in crate::application) use self::link::{OwnerShare, OwnerShares};
 use crate::runtime::{
     ClientProducerEvents, ClientProducerHandle, ClientProducerOpenRequest, ClientProducerRetention,
     ClientSubmissionId, OpenedClientProducer, Runtime,
@@ -75,12 +77,22 @@ pub(in crate::application) enum ProducerRoute {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::application) struct RouteEnded;
 
+/// Where a producer's credit needs memory besides this node's own share.
+#[derive(Clone)]
+pub(in crate::application) enum CreditRoute {
+    /// The ingestor runs on this node, so this node's own share covers each batch.
+    Local,
+    /// The ingestor runs on another node, which holds its own share of each credit.
+    Forwarded(OwnerShares),
+}
+
 impl ProducerRoute {
-    /// Hands one batch to the endpoint, which answers it with exactly one outcome once it took the
-    /// batch.
+    /// Hands one batch to the endpoint under the credit it uses. The endpoint answers it with
+    /// exactly one outcome once it took the batch.
     pub(in crate::application) fn submit(
         &self,
         submission: ClientSubmissionId,
+        credit: NonZeroU64,
         batch: Bytes,
     ) -> Result<(), RouteEnded> {
         match self {
@@ -88,7 +100,15 @@ impl ProducerRoute {
                 handle.submit(submission, batch);
                 Ok(())
             }
-            Self::Forwarded(forwarded) => forwarded.submit(submission, batch),
+            Self::Forwarded(forwarded) => forwarded.submit(submission, credit, batch),
+        }
+    }
+
+    /// Where this producer's credits need memory besides this node's own share.
+    pub(in crate::application) fn credit_route(&self) -> CreditRoute {
+        match self {
+            Self::Local(_) => CreditRoute::Local,
+            Self::Forwarded(forwarded) => CreditRoute::Forwarded(forwarded.shares()),
         }
     }
 

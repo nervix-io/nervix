@@ -22,15 +22,8 @@ use nervix_execution::{
 use nervix_models::SettingDefinition;
 
 use super::settings::CommandLine;
-use crate::{
-    application::{
-        RuntimeThreadOverrides, RuntimeThreadStackSize, RuntimeWorkerThreads,
-        cli_values::HumanBytes,
-    },
-    runtime::{
-        ClientConsumerNodeBytes, ClientEndpointCapacityError, ClientEndpointOverrides,
-        ClientEndpointSettings, ClientProducerNodeBytes,
-    },
+use crate::application::{
+    RuntimeThreadOverrides, RuntimeThreadStackSize, RuntimeWorkerThreads, cli_values::HumanBytes,
 };
 
 #[derive(clap::Args, Debug, Clone, Default, PartialEq)]
@@ -40,10 +33,6 @@ pub struct ExecutionArgs {
     pub runtime_worker_threads: Option<NonZeroUsize>,
     #[arg(id = RuntimeThreadStackSize::NAME, long = RuntimeThreadStackSize::NAME, env = "NERVIX_RUNTIME_THREAD_STACK_SIZE", help = format!("Stack capacity per native runtime worker; defaults to {}", RuntimeThreadStackSize::default_bytes()))]
     pub runtime_thread_stack_size: Option<HumanBytes>,
-    #[arg(id = ClientProducerNodeBytes::NAME, long = ClientProducerNodeBytes::NAME, env = "NERVIX_CLIENT_PRODUCER_NODE_BYTES", help = "Node-wide producer byte credit; defaults to a share of node memory")]
-    pub client_producer_node_bytes: Option<HumanBytes>,
-    #[arg(id = ClientConsumerNodeBytes::NAME, long = ClientConsumerNodeBytes::NAME, env = "NERVIX_CLIENT_CONSUMER_NODE_BYTES", help = "Node-wide consumer byte credit; defaults to a share of node memory")]
-    pub client_consumer_node_bytes: Option<HumanBytes>,
     #[arg(id = DataPathPermits::NAME, long = DataPathPermits::NAME, env = "NERVIX_EXECUTION_DATA_PATH_PERMITS", help = "Simultaneous data-path jobs that consume CPU and cannot yield, such as user-defined functions, JAQ transformations and model runs; defaults to one for each resolved CPU")]
     pub data_path_permits: Option<NonZeroUsize>,
     #[arg(id = PasswordPermits::NAME, long = PasswordPermits::NAME, env = "NERVIX_EXECUTION_PASSWORD_PERMITS", help = "Simultaneous password hashes and verifications; defaults to one")]
@@ -91,16 +80,6 @@ impl ExecutionArgs {
             thread_stack_size: self.runtime_thread_stack_size.map(|bytes| bytes.0),
         }
     }
-    pub(super) fn client_endpoints(
-        &self,
-    ) -> Result<ClientEndpointOverrides, error_stack::Report<ClientEndpointCapacityError>> {
-        let overrides = ClientEndpointOverrides {
-            producer_node_bytes: self.client_producer_node_bytes.map(|bytes| bytes.0),
-            consumer_node_bytes: self.client_consumer_node_bytes.map(|bytes| bytes.0),
-        };
-        ClientEndpointSettings::resolve(overrides, None)?;
-        Ok(overrides)
-    }
     pub(super) fn overrides(&self) -> ExecutionOverrides {
         ExecutionOverrides {
             data_path_permits: self.data_path_permits,
@@ -127,14 +106,11 @@ impl ExecutionArgs {
 
     pub(super) fn from_overrides(
         settings: &ExecutionOverrides,
-        clients: &ClientEndpointOverrides,
         runtime: &RuntimeThreadOverrides,
     ) -> Self {
         Self {
             runtime_worker_threads: runtime.worker_threads,
             runtime_thread_stack_size: runtime.thread_stack_size.map(HumanBytes),
-            client_producer_node_bytes: clients.producer_node_bytes.map(HumanBytes),
-            client_consumer_node_bytes: clients.consumer_node_bytes.map(HumanBytes),
             data_path_permits: settings.data_path_permits,
             password_permits: settings.password_permits,
             control_permits: settings.control_permits,
@@ -160,14 +136,6 @@ impl ExecutionArgs {
     pub(super) fn render(&self, command_line: &mut CommandLine) {
         command_line.optional(RuntimeWorkerThreads::NAME, self.runtime_worker_threads);
         command_line.optional(RuntimeThreadStackSize::NAME, self.runtime_thread_stack_size);
-        command_line.optional(
-            ClientProducerNodeBytes::NAME,
-            self.client_producer_node_bytes,
-        );
-        command_line.optional(
-            ClientConsumerNodeBytes::NAME,
-            self.client_consumer_node_bytes,
-        );
         command_line.optional(DataPathPermits::NAME, self.data_path_permits);
         command_line.optional(PasswordPermits::NAME, self.password_permits);
         command_line.optional(ControlPermits::NAME, self.control_permits);

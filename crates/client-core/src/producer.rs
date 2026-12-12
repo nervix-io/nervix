@@ -2,10 +2,11 @@
 //!
 //! Layer: edges.
 //!
-//! - **Owns.** Opening a producer on the session's current exchange, the credit the server granted
-//!   it and the order batches wait for it in, every submission from the moment it waits for credit
-//!   until the application observes its terminal outcome, retrying a batch the server refused only
-//!   temporarily, the producer's admission state and end, and closing it.
+//! - **Owns.** Opening a producer on the session's current exchange, the window the server granted
+//!   it and the order batches wait for it in, asking for credit for each batch before sending it,
+//!   every submission from the moment it waits for the window until the application observes its
+//!   terminal outcome, retrying a batch the server refused only temporarily, the producer's
+//!   admission state and end, and closing it.
 //! - **Depends on.** The exchange's request identities and reply routing, the wire contract's
 //!   producer operations, and the client producer vocabulary.
 //! - **Must not know.** How the server admits a batch, which node executes the ingestor, or Arrow,
@@ -16,10 +17,13 @@
 //! fresh attachment after its generation and endpoint contract match the producer's first open;
 //! it never resends a submission whose outcome is missing.
 //!
-//! A submission keeps its credit until the application observes its outcome through
+//! A submission keeps its share of the window until the application observes its outcome through
 //! [`Producer::send`] or [`Producer::rejoin`], or releases it. Cancelling a wait therefore never
 //! loses an outcome or the batch: [`Producer::pending_submissions`] lists it, and a producer whose
-//! application stops reading outcomes stops being granted credit for new batches.
+//! application stops reading outcomes stops finding room for new batches. Every attempt first asks
+//! the server for credit for the batch's exact bytes and sends the batch under that credit once the
+//! server granted it, which it does once it holds those bytes in memory: while memory is short the
+//! attempt waits, and the producer with it.
 
 #![cfg_attr(
     nervix_lint,
@@ -32,14 +36,15 @@ use ahash::HashMap;
 use arch_into::ArchInto as _;
 use bytes::Bytes;
 use error_stack::{Report, ResultExt as _};
-use meticulous::ResultExt as _;
+use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_client_wire::{
     ClientMessage, ClientRequest, CloseIngestorRequest, OpenIngestorDisposition,
-    OpenIngestorRequest, ProducerAdmissionChanged, ProducerEnded, ProducerId, ReplyBody, RequestId,
+    OpenIngestorRequest, ProducerAdmissionChanged, ProducerCreditDisposition, ProducerCreditId,
+    ProducerCreditRefusal, ProducerCreditRequest, ProducerEnded, ProducerId, ReplyBody, RequestId,
     SubmissionOutcome as WireSubmissionOutcome, SubmitBatchRequest,
 };
 use nervix_models::{
-    ClientOutcomeUncertainty, ClientProcessingFailure, ClientProducerAdmission,
+    ClientBatchDefect, ClientOutcomeUncertainty, ClientProcessingFailure, ClientProducerAdmission,
     ClientProducerDescription, ClientProducerEndReason, ClientProducerLimits,
     ClientSubmissionOutcome, ClientSubmissionRefusal, DomainName, IngestorName, SchemaField,
 };
@@ -502,6 +507,16 @@ enum Attempt {
     NotSent,
     /// The exchange ended after the batch was sent and before its outcome arrived.
     Lost,
+}
+
+/// What became of a request for credit to send one batch.
+enum CreditAnswer {
+    /// The server holds the batch's bytes; the batch may be sent naming this credit.
+    Granted(ProducerCreditId),
+    /// Nothing is held, and the batch has this terminal outcome without being sent.
+    Refused(ProducerOutcome),
+    /// The exchange ended before the credit was granted, so the batch was never sent.
+    NotSent,
 }
 
 impl Client {
@@ -1117,10 +1132,70 @@ impl ProducerAttachment {
         }
     }
 
-    /// Sends one attempt of a batch and waits for its outcome.
+    /// Asks the server for credit to send `batch`, and waits until it is granted or not.
+    async fn credit(&self, batch: &Bytes) -> CreditAnswer {
+        let bytes: u64 = batch.len().arch_into();
+        let bytes = NonZeroU64::new(bytes)
+            .verified("a submitted batch is never empty, which `Producer::submit` checked");
+        let request = ClientRequest::ProducerCredit(ProducerCreditRequest {
+            producer: self.id,
+            bytes,
+        });
+        let Some(mut registered) = self.exchange.register_for(&request) else {
+            return CreditAnswer::NotSent;
+        };
+        let credit = ProducerCreditId::requested_by(registered.request_id);
+        let message = ClientMessage {
+            request_id: registered.request_id,
+            request,
+            progress: None,
+        };
+        let frame = match message.encode(&self.exchange.limits) {
+            Ok(frame) => frame,
+            Err(error) => {
+                return CreditAnswer::Refused(ProducerOutcome::not_sent(format!(
+                    "the credit request does not fit a session frame: {}",
+                    error.current_context()
+                )));
+            }
+        };
+        if self.exchange.frames.send(frame).await.is_err() {
+            return CreditAnswer::NotSent;
+        }
+        match registered.receive().await {
+            Some(ReplyBody::ProducerCredit(outcome)) => match outcome.disposition {
+                ProducerCreditDisposition::Granted => CreditAnswer::Granted(credit),
+                ProducerCreditDisposition::NotGranted(ProducerCreditRefusal::ProducerEnded) => {
+                    CreditAnswer::Refused(ProducerOutcome::not_sent(outcome.message))
+                }
+                ProducerCreditDisposition::NotGranted(ProducerCreditRefusal::BatchTooLarge) => {
+                    CreditAnswer::Refused(ProducerOutcome::NotAdmitted {
+                        refusal: ClientSubmissionRefusal::InvalidBatch(ClientBatchDefect::TooLarge),
+                        message: outcome.message,
+                    })
+                }
+            },
+            Some(ReplyBody::Rejected(rejected)) => {
+                CreditAnswer::Refused(ProducerOutcome::not_sent(rejected.message))
+            }
+            Some(_) => CreditAnswer::Refused(ProducerOutcome::not_sent(
+                "the server answered the credit request with a reply of another kind".to_string(),
+            )),
+            // The session ended before the credit was granted, so the batch was never sent.
+            None => CreditAnswer::NotSent,
+        }
+    }
+
+    /// Sends one attempt of a batch under credit granted for it, and waits for its outcome.
     async fn attempt(&self, batch: &Bytes) -> Attempt {
+        let credit = match self.credit(batch).await {
+            CreditAnswer::Granted(credit) => credit,
+            CreditAnswer::Refused(outcome) => return Attempt::Answered(outcome),
+            CreditAnswer::NotSent => return Attempt::NotSent,
+        };
         let request = ClientRequest::SubmitBatch(SubmitBatchRequest {
             producer: self.id,
+            credit,
             batch: batch.clone(),
         });
         let Some(mut registered) = self.exchange.register_for(&request) else {
@@ -1467,7 +1542,6 @@ mod arrow_batch {
 mod shuttle_tests {
     use std::num::NonZeroU64;
 
-    use meticulous::OptionExt as _;
     use nervix_client_wire::RequestId;
     use nervix_model_harness::shuttle::check_random_and_pct;
 

@@ -46,7 +46,7 @@ const SETTINGS_HEADINGS: [&str; 22] = [
 ];
 
 /// Every setting the settings groups declare, by the name its definition gives it.
-const SETTING_NAMES: [&str; 252] = [
+const SETTING_NAMES: [&str; 250] = [
     "runtime-delivery-capacity",
     "runtime-ingest-group-max-rows",
     "runtime-ingest-group-idle-flush",
@@ -187,8 +187,6 @@ const SETTING_NAMES: [&str; 252] = [
     "execution-bulk-chunk-bytes",
     "runtime-worker-threads",
     "runtime-thread-stack-size",
-    "client-producer-node-bytes",
-    "client-consumer-node-bytes",
     "listener-max-connections",
     "listener-header-bytes",
     "listener-max-headers",

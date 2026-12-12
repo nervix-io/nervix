@@ -138,8 +138,6 @@ pub enum AppError {
     InvalidDnsSettings,
     #[error("invalid interconnect settings")]
     InvalidTransportSettings,
-    #[error("invalid client endpoint byte capacity")]
-    InvalidClientEndpointCapacity,
     #[error("invalid execution capacity")]
     InvalidExecutionSettings,
     #[error("invalid operational node capabilities")]

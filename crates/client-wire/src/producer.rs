@@ -6,7 +6,11 @@
 //! same session. A batch travels as the Arrow IPC bytes the client wrote; this crate carries them
 //! without reading them.
 
-use std::{fmt, num::NonZeroU32, time::Duration};
+use std::{
+    fmt,
+    num::{NonZeroU32, NonZeroU64},
+    time::Duration,
+};
 
 use bytes::Bytes;
 use error_stack::Report;
@@ -114,6 +118,41 @@ impl ProducerId {
 }
 
 impl fmt::Display for ProducerId {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(formatter)
+    }
+}
+
+/// One credit of a producer: the identity of the request that asked for it. A credit carries one
+/// batch, which names it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ProducerCreditId(RequestId);
+
+impl ProducerCreditId {
+    /// The credit the request `request` asked for.
+    pub const fn requested_by(request: RequestId) -> Self {
+        Self(request)
+    }
+
+    /// The request that asked for the credit.
+    pub const fn request(self) -> RequestId {
+        self.0
+    }
+
+    fn wire(self) -> u64 {
+        self.0.wire()
+    }
+
+    fn decode(
+        decoder: Decoder<'_>,
+        field: &'static str,
+        value: u64,
+    ) -> Result<Self, Report<WireDecodeError>> {
+        Ok(Self(RequestId::decode(decoder, field, value)?))
+    }
+}
+
+impl fmt::Display for ProducerCreditId {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         self.0.fmt(formatter)
     }
@@ -231,11 +270,47 @@ impl OpenIngestorRequest {
     }
 }
 
-/// Submits one batch of an open producer. Its terminal reply is a [`SubmissionOutcome`], which
-/// always follows.
+/// Asks for credit to send one batch of `bytes` of an open producer. Its terminal reply is a
+/// [`ProducerCreditOutcome`], granted once the server holds the memory on every node the batch
+/// will reach.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProducerCreditRequest {
+    pub producer: ProducerId,
+    pub bytes: NonZeroU64,
+}
+
+impl ProducerCreditRequest {
+    pub(crate) fn encode<'fbb>(
+        &self,
+        encoder: &mut Encoder<'fbb>,
+    ) -> WIPOffset<wire::ProducerCreditRequest<'fbb>> {
+        wire::ProducerCreditRequest::create(
+            encoder.fbb(),
+            &wire::ProducerCreditRequestArgs {
+                producer: self.producer.wire(),
+                bytes: self.bytes.get(),
+            },
+        )
+    }
+
+    pub(crate) fn decode(
+        decoder: Decoder<'_>,
+        credit: wire::ProducerCreditRequest<'_>,
+    ) -> Result<Self, Report<WireDecodeError>> {
+        let producer =
+            ProducerId::decode(decoder, "ProducerCreditRequest.producer", credit.producer())?;
+        let bytes = decoder.non_zero("ProducerCreditRequest.bytes", credit.bytes())?;
+        Ok(Self { producer, bytes })
+    }
+}
+
+/// Submits one batch of an open producer under a credit the server granted it. Its terminal reply
+/// is a [`SubmissionOutcome`], which always follows.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SubmitBatchRequest {
     pub producer: ProducerId,
+    /// The granted credit the batch uses.
+    pub credit: ProducerCreditId,
     /// One canonical Arrow IPC stream. A decoded request shares the bytes of the frame it arrived
     /// in rather than copying them.
     pub batch: Bytes,
@@ -256,6 +331,7 @@ impl SubmitBatchRequest {
             encoder.fbb(),
             &wire::SubmitBatchRequestArgs {
                 producer: self.producer.wire(),
+                credit: self.credit.wire(),
                 batch: Some(batch),
             },
         ))
@@ -268,6 +344,8 @@ impl SubmitBatchRequest {
     ) -> Result<Self, Report<WireDecodeError>> {
         let producer =
             ProducerId::decode(decoder, "SubmitBatchRequest.producer", submit.producer())?;
+        let credit =
+            ProducerCreditId::decode(decoder, "SubmitBatchRequest.credit", submit.credit())?;
         let batch = submit.batch().bytes();
         if batch.is_empty() {
             return Err(Report::new(WireDecodeError::EmptyCollection {
@@ -277,7 +355,11 @@ impl SubmitBatchRequest {
         // The vector lies inside the frame's own buffer, which verification bounded, so the slice
         // is a window onto those bytes rather than a copy of them.
         let batch = frame.bytes().slice_ref(batch);
-        Ok(Self { producer, batch })
+        Ok(Self {
+            producer,
+            credit,
+            batch,
+        })
     }
 }
 
@@ -697,6 +779,103 @@ impl SubmissionOutcome {
         let message = decoder.text("SubmissionOutcome.message", outcome.message())?;
         Ok(Self {
             outcome: decoded,
+            message,
+        })
+    }
+}
+
+/// Why a request for credit was not granted. Nothing is held for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProducerCreditRefusal {
+    /// The producer was closing, closed or ended, or this session never opened it.
+    ProducerEnded,
+    /// The request asks for more than the producer's largest batch, so no batch could use the
+    /// credit. The producer stays open.
+    BatchTooLarge,
+}
+
+wire_enum!(ALL_PRODUCER_CREDIT_REFUSALS: ProducerCreditRefusal => wire::ProducerCreditRefusal {
+    ProducerEnded,
+    BatchTooLarge,
+});
+
+/// What became of a request for credit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProducerCreditDisposition {
+    /// The server holds the memory on every node the batch will reach; one batch of at most the
+    /// requested bytes may now name the credit.
+    Granted,
+    /// Nothing is held, for the reason given.
+    NotGranted(ProducerCreditRefusal),
+}
+
+/// The terminal reply to a [`ProducerCreditRequest`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProducerCreditOutcome {
+    pub disposition: ProducerCreditDisposition,
+    /// A bounded, non-sensitive description, empty for granted credit.
+    pub message: String,
+}
+
+impl ProducerCreditOutcome {
+    pub(crate) fn encode_body(
+        &self,
+        encoder: &mut Encoder<'_>,
+    ) -> Result<EncodedUnion<wire::ReplyBody>, Report<WireEncodeError>> {
+        let disposition = match self.disposition {
+            ProducerCreditDisposition::Granted => EncodedUnion::new(
+                wire::ProducerCreditDisposition::ProducerCreditGranted,
+                wire::ProducerCreditGranted::create(
+                    encoder.fbb(),
+                    &wire::ProducerCreditGrantedArgs {},
+                ),
+            ),
+            ProducerCreditDisposition::NotGranted(refusal) => EncodedUnion::new(
+                wire::ProducerCreditDisposition::ProducerCreditNotGranted,
+                wire::ProducerCreditNotGranted::create(
+                    encoder.fbb(),
+                    &wire::ProducerCreditNotGrantedArgs {
+                        refusal: Some(refusal.into()),
+                    },
+                ),
+            ),
+        };
+        let message = encoder.text("ProducerCreditOutcome.message", &self.message)?;
+        let outcome = wire::ProducerCreditOutcome::create(
+            encoder.fbb(),
+            &wire::ProducerCreditOutcomeArgs {
+                disposition_type: disposition.discriminant,
+                disposition: Some(disposition.value),
+                message: Some(message),
+            },
+        );
+        Ok(EncodedUnion::new(
+            wire::ReplyBody::ProducerCreditOutcome,
+            outcome,
+        ))
+    }
+
+    pub(crate) fn decode(
+        decoder: Decoder<'_>,
+        outcome: wire::ProducerCreditOutcome<'_>,
+    ) -> Result<Self, Report<WireDecodeError>> {
+        let disposition =
+            if outcome.disposition_as_producer_credit_granted().is_some() {
+                ProducerCreditDisposition::Granted
+            } else if let Some(not_granted) = outcome.disposition_as_producer_credit_not_granted() {
+                ProducerCreditDisposition::NotGranted(decoder.required_enumeration(
+                    "ProducerCreditNotGranted.refusal",
+                    not_granted.refusal(),
+                )?)
+            } else {
+                return Err(decoder.unknown_union(
+                    "ProducerCreditOutcome.disposition",
+                    outcome.disposition_type().0,
+                ));
+            };
+        let message = decoder.text("ProducerCreditOutcome.message", outcome.message())?;
+        Ok(Self {
+            disposition,
             message,
         })
     }

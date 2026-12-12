@@ -25,10 +25,11 @@ use nervix_client_core::{
 };
 use nervix_client_wire::{
     ClientRequest, CloseIngestorDisposition, CloseIngestorRequest, OpenIngestorDisposition,
-    OpenIngestorRequest, ProducerId, ReplyBody, RequestId, SubmitBatchRequest,
+    OpenIngestorRequest, ProducerCreditDisposition, ProducerCreditId, ProducerCreditRefusal,
+    ProducerCreditRequest, ProducerId, ReplyBody, RequestId, SubmitBatchRequest,
 };
 use nervix_models::{
-    ClientProducerAdmission, ClientProducerDescription, ClientProducerLimits,
+    ClientBatchDefect, ClientProducerAdmission, ClientProducerDescription, ClientProducerLimits,
     ClientProducerRefusal, ClientSubmissionOutcome, ClientSubmissionRefusal, DomainName,
     IngestorName, ParseAsType, SchemaField, parse_duration_text,
 };
@@ -41,7 +42,7 @@ use crate::common::producer_session::{ProducerFrame, RawProducerSession};
 const PRODUCER_EXPECTATION_TIMEOUT: Duration = Duration::from_secs(60);
 /// How often a step re-reads a state the Rust client keeps for a producer.
 const PRODUCER_POLL_INTERVAL: Duration = Duration::from_millis(50);
-/// The credit a producer asks for unless a step names its own.
+/// The window a producer asks for unless a step names its own.
 const DEFAULT_PRODUCER_BATCHES: u32 = 16;
 const DEFAULT_PRODUCER_BYTES: u64 = 8 * 1024 * 1024;
 
@@ -112,7 +113,25 @@ pub(super) fn submitted_bytes(world: &ScenarioWorld, batch: &str) -> usize {
 
 enum SubmissionState {
     Native(NativeSubmission),
-    Raw { session: String, request: RequestId },
+    Raw {
+        session: String,
+        request: RequestId,
+    },
+    /// A raw batch whose credit the server did not grant. It was never sent, and is answered as
+    /// the Rust client answers such a batch.
+    CreditRefused(Answered),
+}
+
+/// How a raw batch uses credit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CreditUse {
+    /// It asks for credit for its exact bytes and is sent once that is granted, as every client
+    /// does.
+    Exact,
+    /// It is sent naming a credit the server never granted: the request that opened its producer.
+    NeverGranted,
+    /// It asks for credit for one byte less than it carries and is sent once that is granted.
+    OneByteShort,
 }
 
 /// A batch the Rust client submits in a task of its own, so a step can stop waiting for it
@@ -716,9 +735,9 @@ async fn when_websocket_session_opens_producer(
 
 #[when(
     expr = "client {string} opens producer {string} on ingestor {string} expecting fields \
-            {string} with {int} batch(es) and {string} of credit"
+            {string} with a window of {int} batch(es) and {string}"
 )]
-async fn when_client_opens_producer_with_credit(
+async fn when_client_opens_producer_with_window(
     world: &mut ScenarioWorld,
     client: String,
     producer: String,
@@ -744,9 +763,9 @@ async fn when_client_opens_producer_with_credit(
 
 #[when(
     expr = "WebSocket session {string} opens producer {string} on ingestor {string} expecting \
-            fields {string} with {int} batch(es) and {string} of credit"
+            fields {string} with a window of {int} batch(es) and {string}"
 )]
-async fn when_websocket_session_opens_producer_with_credit(
+async fn when_websocket_session_opens_producer_with_window(
     world: &mut ScenarioWorld,
     session: String,
     producer: String,
@@ -810,9 +829,9 @@ async fn then_websocket_session_cannot_open_producer(
 
 #[then(
     expr = "client {string} cannot open a producer on ingestor {string} expecting fields {string} \
-            with {int} batch(es) and {string} of credit because {string}"
+            with a window of {int} batch(es) and {string} because {string}"
 )]
-async fn then_client_cannot_open_producer_with_credit(
+async fn then_client_cannot_open_producer_with_window(
     world: &mut ScenarioWorld,
     client: String,
     ingestor: String,
@@ -829,9 +848,9 @@ async fn then_client_cannot_open_producer_with_credit(
 
 #[then(
     expr = "WebSocket session {string} cannot open a producer on ingestor {string} expecting \
-            fields {string} with {int} batch(es) and {string} of credit because {string}"
+            fields {string} with a window of {int} batch(es) and {string} because {string}"
 )]
-async fn then_websocket_session_cannot_open_producer_with_credit(
+async fn then_websocket_session_cannot_open_producer_with_window(
     world: &mut ScenarioWorld,
     session: String,
     ingestor: String,
@@ -891,10 +910,22 @@ enum SubmittedBody {
     Written(Bytes),
 }
 
-/// Submits `body` through `producer` under the name `batch`.
-async fn submit(world: &mut ScenarioWorld, producer: String, batch: String, body: SubmittedBody) {
+/// Submits `body` through `producer` under the name `batch`, using credit as `credit_use` says.
+async fn submit(
+    world: &mut ScenarioWorld,
+    producer: String,
+    batch: String,
+    body: SubmittedBody,
+    credit_use: CreditUse,
+) {
     let (submission, bytes) = match world.scenario_producer(&producer) {
         ScenarioProducer::Native(native) => {
+            assert_eq!(
+                credit_use,
+                CreditUse::Exact,
+                "producer '{producer}' speaks through the Rust client, which uses credit only as \
+                 the protocol says"
+            );
             let native = native.clone();
             let body = match body {
                 SubmittedBody::Rows(rows) => native.batch(&rows).unwrap_or_else(|error| {
@@ -936,15 +967,8 @@ async fn submit(world: &mut ScenarioWorld, producer: String, batch: String, body
                 SubmittedBody::Written(body) => body,
             };
             let bytes = body.len();
-            let request = ClientRequest::SubmitBatch(SubmitBatchRequest {
-                producer: producer_id,
-                batch: body,
-            });
-            let request = raw
-                .send(request)
-                .await
-                .unwrap_or_else(|error| panic!("batch '{batch}' could not be sent: {error}"));
-            (SubmissionState::Raw { session, request }, bytes)
+            let state = submit_raw(raw, session, producer_id, &batch, body, credit_use).await;
+            (state, bytes)
         }
     };
     let submission = ScenarioSubmission {
@@ -962,12 +986,88 @@ async fn submit(world: &mut ScenarioWorld, producer: String, batch: String, body
     );
 }
 
-#[when(expr = "producer {string} submits batch {string} with rows")]
-async fn when_producer_submits_rows(
+/// Sends `body` through the raw producer `producer` of `session`, first asking for the credit
+/// `credit_use` says. A batch whose credit is not granted is never sent.
+async fn submit_raw(
+    raw: &mut RawProducerSession,
+    session: String,
+    producer: ProducerId,
+    batch: &str,
+    body: Bytes,
+    credit_use: CreditUse,
+) -> SubmissionState {
+    let length = u64::try_from(body.len()).expect("a batch's length fits u64");
+    let asked = match credit_use {
+        CreditUse::Exact => Some(length),
+        CreditUse::OneByteShort => Some(
+            length
+                .checked_sub(1)
+                .expect("a submitted batch carries at least one byte"),
+        ),
+        CreditUse::NeverGranted => None,
+    };
+    let credit = match asked {
+        None => ProducerCreditId::requested_by(producer.open_request()),
+        Some(asked) => {
+            let bytes =
+                NonZeroU64::new(asked).expect("a batch asks for credit for at least a byte");
+            let request = ClientRequest::ProducerCredit(ProducerCreditRequest { producer, bytes });
+            let request = raw.send(request).await.unwrap_or_else(|error| {
+                panic!("the credit for batch '{batch}' could not be asked for: {error}")
+            });
+            let reply = raw
+                .reply(request, PRODUCER_EXPECTATION_TIMEOUT)
+                .await
+                .unwrap_or_else(|error| panic!("the credit for batch '{batch}': {error}"));
+            let ReplyBody::ProducerCredit(outcome) = reply.body else {
+                panic!(
+                    "the credit for batch '{batch}' was answered with {:?}",
+                    reply.body
+                );
+            };
+            let refusal = match outcome.disposition {
+                ProducerCreditDisposition::Granted => None,
+                ProducerCreditDisposition::NotGranted(ProducerCreditRefusal::ProducerEnded) => {
+                    Some(ClientSubmissionRefusal::ProducerEnded)
+                }
+                ProducerCreditDisposition::NotGranted(ProducerCreditRefusal::BatchTooLarge) => {
+                    Some(ClientSubmissionRefusal::InvalidBatch(
+                        ClientBatchDefect::TooLarge,
+                    ))
+                }
+            };
+            if let Some(refusal) = refusal {
+                let outcome = ObservedOutcome::from_wire(
+                    ClientSubmissionOutcome::NotAdmitted(refusal),
+                    outcome.message,
+                );
+                return SubmissionState::CreditRefused(Answered {
+                    outcome,
+                    at: reply.arrived_at,
+                });
+            }
+            ProducerCreditId::requested_by(request)
+        }
+    };
+    let request = ClientRequest::SubmitBatch(SubmitBatchRequest {
+        producer,
+        credit,
+        batch: body,
+    });
+    let request = raw
+        .send(request)
+        .await
+        .unwrap_or_else(|error| panic!("batch '{batch}' could not be sent: {error}"));
+    SubmissionState::Raw { session, request }
+}
+
+/// Submits the rows of the step's table through `producer` under the name `batch`.
+async fn submit_rows(
     world: &mut ScenarioWorld,
     producer: String,
     batch: String,
-    #[step] step: &Step,
+    step: &Step,
+    credit_use: CreditUse,
 ) {
     let fields = world
         .scenario_producer(&producer)
@@ -975,7 +1075,44 @@ async fn when_producer_submits_rows(
         .fields
         .clone();
     let rows = table_batch(&fields, step);
-    submit(world, producer, batch, SubmittedBody::Rows(rows)).await;
+    submit(
+        world,
+        producer,
+        batch,
+        SubmittedBody::Rows(rows),
+        credit_use,
+    )
+    .await;
+}
+
+#[when(expr = "producer {string} submits batch {string} with rows")]
+async fn when_producer_submits_rows(
+    world: &mut ScenarioWorld,
+    producer: String,
+    batch: String,
+    #[step] step: &Step,
+) {
+    submit_rows(world, producer, batch, step, CreditUse::Exact).await;
+}
+
+#[when(expr = "producer {string} submits batch {string} naming no granted credit with rows")]
+async fn when_producer_submits_rows_naming_no_granted_credit(
+    world: &mut ScenarioWorld,
+    producer: String,
+    batch: String,
+    #[step] step: &Step,
+) {
+    submit_rows(world, producer, batch, step, CreditUse::NeverGranted).await;
+}
+
+#[when(expr = "producer {string} submits batch {string} larger than its credit with rows")]
+async fn when_producer_submits_rows_larger_than_its_credit(
+    world: &mut ScenarioWorld,
+    producer: String,
+    batch: String,
+    #[step] step: &Step,
+) {
+    submit_rows(world, producer, batch, step, CreditUse::OneByteShort).await;
 }
 
 #[when(
@@ -1022,7 +1159,14 @@ async fn when_producer_submits_interleaved_rows(
     ];
     let rows = RecordBatch::try_new(StdArc::new(SchemaField::arrow_schema(&fields)), columns)
         .expect("the three columns match the producer schema");
-    submit(world, producer, batch, SubmittedBody::Rows(rows)).await;
+    submit(
+        world,
+        producer,
+        batch,
+        SubmittedBody::Rows(rows),
+        CreditUse::Exact,
+    )
+    .await;
 }
 
 #[when(expr = "producer {string} submits batch {string} with one {int}-byte id")]
@@ -1048,7 +1192,14 @@ async fn when_producer_submits_long_id(
     ];
     let rows = RecordBatch::try_new(StdArc::new(SchemaField::arrow_schema(&fields)), columns)
         .expect("long id and amount match the producer schema");
-    submit(world, producer, batch, SubmittedBody::Rows(rows)).await;
+    submit(
+        world,
+        producer,
+        batch,
+        SubmittedBody::Rows(rows),
+        CreditUse::Exact,
+    )
+    .await;
 }
 
 /// A reproducible printable payload that Parquet cannot reduce to a short repeated run.
@@ -1095,7 +1246,14 @@ async fn when_producer_submits_iceberg_file_bound_rows(
         ],
     )
     .expect("the Iceberg file-bound rows match the producer schema");
-    submit(world, producer, batch, SubmittedBody::Rows(rows)).await;
+    submit(
+        world,
+        producer,
+        batch,
+        SubmittedBody::Rows(rows),
+        CreditUse::Exact,
+    )
+    .await;
 }
 
 #[then(expr = "batch {string} remains pending for {string}")]
@@ -1126,6 +1284,12 @@ async fn then_batch_remains_pending(world: &mut ScenarioWorld, batch: String, du
                 "batch '{batch}' completed before application ACK"
             );
         }
+        SubmissionState::CreditRefused(answered) => {
+            panic!(
+                "batch '{batch}' was never sent, because its credit was not granted: {:?}",
+                answered.outcome
+            );
+        }
     }
 }
 
@@ -1142,7 +1306,14 @@ async fn when_producer_submits_defective_batch(
         .fields
         .clone();
     let body = defective_body(&fields, &kind);
-    submit(world, producer, batch, SubmittedBody::Written(body)).await;
+    submit(
+        world,
+        producer,
+        batch,
+        SubmittedBody::Written(body),
+        CreditUse::Exact,
+    )
+    .await;
 }
 
 /// Waits for the terminal outcome of `batch`.
@@ -1185,6 +1356,7 @@ async fn answered(world: &mut ScenarioWorld, batch: &str) -> Answered {
                 at: reply.arrived_at,
             }
         }
+        SubmissionState::CreditRefused(answered) => answered.clone(),
     }
 }
 

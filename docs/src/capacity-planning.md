@@ -136,8 +136,7 @@ and bulk each 1/32, relay 1/16, bulk receive windows 1/64, credentials 1/256, an
 1/8. Active materialized reads and retained source reads each default to the resolved relay
 capacity. Minimum working sets, representation caps, explicit overrides and unknown-capacity
 defaults are listed in [Execution Capabilities](node-settings.md#execution-capabilities).
-The 1 GiB example totals 427 MiB of executor ceilings, plus 32 MiB each of producer and consumer
-node byte credit. The pools cannot borrow from one another.
+The 1 GiB example totals 427 MiB of executor ceilings. The pools cannot borrow from one another.
 
 A relay operation defaults to one sixth of the relay pool each for encoded body and decoded data,
 and one twelfth for scratch, capped at 32, 32 and 16 MiB respectively. The validated pools hold two

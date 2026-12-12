@@ -483,8 +483,8 @@ reference for a retry can apply an effect twice.
 
 A request is answered by its own outcome, by `RequestRejected`, which can refuse any request, or by
 `RequestCancelled`, which ends a request a cancellation reached before its outcome. A
-`CancelRequest` is answered at once, so nothing cancels it, and a submitted batch cannot be
-withdrawn, so `RequestCancelled` never answers either of them.
+`CancelRequest` is answered at once, so nothing cancels it, and neither a producer's credit request
+nor a submitted batch can be withdrawn, so `RequestCancelled` never answers any of them.
 
 | Request | Its outcome |
 | --- | --- |
@@ -501,6 +501,7 @@ withdrawn, so `RequestCancelled` never answers either of them.
 | `AttachDomainClockRequest` | `DomainClockAttachOutcome` |
 | `DetachDomainClockRequest` | `DomainClockDetachOutcome` |
 | `OpenIngestorRequest` | `OpenIngestorOutcome` |
+| `ProducerCreditRequest` | `ProducerCreditOutcome` |
 | `SubmitBatchRequest` | `SubmissionOutcome` |
 | `CloseIngestorRequest` | `CloseIngestorOutcome` |
 | `OpenEmitterRequest` | `OpenEmitterOutcome` |
@@ -563,11 +564,24 @@ A session serves each request on one of two lanes:
   before it, so it is sent once the operation it names is known to wait. In a batch with other
   statements it keeps its place on the ordered lane.
 
+A consumer open served through another node than the emitter's can hold the ordered lane for as
+long as that node's `bulk` pool has no room for the consumer's window, because the node reserves the
+window before it answers ([Emitter Consumers](#emitter-consumers)). Every request the client wrote
+after the open on this lane waits with it: commands, `SHOW` and `DESCRIBE` included, transaction
+attach, subscriptions, domain clock attach and detach, and other opens. The concurrent lane keeps
+serving, including reads, settlements and closes of consumers already open, and so do producers'
+credit requests and batches. A `CancelRequest` after admission does not end the wait; ending the
+session withdraws the open. A client that must keep its commands answered opens consumers that may
+wait on a session of their own. This lasts until [Client consumers: Relay a forwarded consumer's
+deliveries as its client reads them](https://app.clickup.com/t/86bd91e5q) removes the window's
+reservation, so that no open waits for memory.
+
 A cancellation is on neither lane: it is answered as soon as it arrives. Neither is a submitted
 batch or a producer close: the receive loop hands both to the producer's own task and reads the
-next request at once; see [Producers](#producers). A session admits at most 64 requests in flight,
-counting both lanes and producer closes but not submitted batches, which their producer's credit
-bounds instead. A request beyond that is refused with
+next request at once, and a producer's credit request runs beside the ordered lane; see
+[Producers](#producers). A session admits at most 64 requests in flight, counting both lanes and
+producer closes but not submitted batches or credit requests, which their producer's window bounds
+instead. A request beyond that is refused with
 `TooManyRequestsInFlight` rather than queued, which also bounds the requests waiting for the ordered
 lane; nothing about the refused request was admitted. The web console holds every kind of its
 session requests while this window is full, including completions, choice lookups, domain selections
@@ -1896,22 +1910,50 @@ owns the public contract of a producer; this section places producers in the pro
 ### Opening, Submitting, And Closing
 
 `OpenIngestorRequest` names a domain explicitly, the ingestor, the fields the producer expects, and
-the credit it asks for: how many batches and how many bytes it may have outstanding. The open runs
-on the ordered lane. The serving node checks the session's transaction binding, the requested
-limits, the committed domain state and schedule, and the ingestor's kind, reserves room in the
-session's budget of 32 producers and its committed byte cap (32 MiB by default), and in
-its own resolved producer node budget, and attaches the
-producer through the node that executes the ingestor, which checks the expected fields against the
-execution it runs. The reply is `ProducerOpened` or a typed `ClientProducerRefusal` with a message;
-a refused open leaves nothing attached and reserves nothing. `ProducerOpened` carries the domain,
-the ingestor, and a `ClientProducerDescription`: the attachment identity, the input schema, the
-domain's `START` generation, the endpoint contract digest, the ingestor's window, ACK timeout and
-retry backoff, the granted credit with the largest batch one submission may carry, and whether
-admission is open. The largest batch is at most what one frame of the session carries beside its
-submission envelope, and never more than the credit. When the producer is attached through
-another node, it is also at most what one frame between the two nodes carries, which can be less
-([Client Producer Links](./interconnect.md#client-producer-links)); the serving node answers a
-batch above it at once as not admitted with `InvalidBatch(TooLarge)`, and the producer stays open.
+the window it asks for: how many batches and how many bytes it may hold at once. The open runs on
+the ordered lane. The serving node checks the session's transaction binding, the requested limits,
+the committed domain state and schedule, and the ingestor's kind, reserves room in the session's
+budget of 32 producers and its committed byte cap (32 MiB by default), and attaches the producer
+through the node that executes the ingestor, which checks the expected fields against the
+execution it runs. An open reserves no node memory, and no node refuses it for lack of memory. The
+reply is `ProducerOpened` or a typed `ClientProducerRefusal` with a message; a refused open leaves
+nothing attached and reserves nothing. `ProducerOpened` carries the domain, the ingestor, and a
+`ClientProducerDescription`: the attachment identity, the input schema, the domain's `START`
+generation, the endpoint contract digest, the ingestor's window, ACK timeout and retry backoff, the
+granted window with the largest batch one submission may carry, and whether admission is open. The
+largest batch is at most what one frame of the session carries beside its submission envelope, and
+never more than the window. When the producer is attached through another node, it is also at most
+what one frame between the two nodes carries, which can be less
+([Client Producer Links](./interconnect.md#client-producer-links)). It is never more than the
+`intake` memory pool of the serving node or of that other node, so every credit within it can be
+held once memory frees. The serving node answers a credit request above it at once as
+`ProducerCreditNotGranted` with `BatchTooLarge`, holding nothing, and the producer stays open.
+
+A producer sends a batch only within credit the server granted for it, and credit is granted only
+for memory the server has reserved. `ProducerCreditRequest` names the producer and the bytes of the
+batch the client is about to send, at most the largest batch. It counts against the producer's
+window from the moment it arrives, together with the producer's other requested credit, its unused
+credit and its batches without a terminal reply; a request beyond the window ends the producer as
+`ProtocolViolated`, as a batch beyond its credit always did. A request within the window but for
+more than the largest batch is answered at once `ProducerCreditNotGranted` with `BatchTooLarge`, and
+the producer stays open, as a batch above the largest batch always did. The serving node reserves
+the bytes in its `intake` memory pool, and for a producer attached through another node, that node
+reserves them in its own `intake` pool too. While a pool is short the request waits, and so does
+the batch behind it, while every other request of the session keeps moving. The reply, `ProducerCreditOutcome`, is
+`ProducerCreditGranted` once the memory is held, or `ProducerCreditNotGranted` with nothing held and
+a typed `ProducerCreditRefusal`: `ProducerEnded` when the producer is not open (it was closing,
+closed or ended, or this session never opened it), or `BatchTooLarge`. Like a submitted batch, a
+credit request cannot be withdrawn: a `CancelRequest` naming it is refused with `InvalidRequest`,
+its reply always follows, and closing the producer answers every credit request still waiting
+`ProducerCreditNotGranted` with `ProducerEnded`. A granted credit stays until a batch uses it or
+the producer is released. When a producer is attached through another node, the two nodes reserve
+a credit's memory one after the other, the node with the lower name first, so producers forwarded
+in both directions between two nodes never wait for each other's memory. Credit requests run beside
+the ordered lane and, like submitted batches, are bounded by their producer's window rather than by
+the session's in-flight limit. Each credit costs one round trip before its batch: a client that
+holds several batches asks for their credit together, within the window, so those round trips
+overlap, while a client that sends one batch and waits for its outcome before the next waits two
+round trips per batch.
 
 The ordered open captures the session's authenticated user name and carries it to the ingestor
 owner. Every row of that producer's batches reads the same identity as `metadata.user`, including
@@ -1923,17 +1965,24 @@ that identity as its `ProducerId`, so a client needs no second identity space. T
 batches from the moment its reply is queued. It belongs to the session: `USE` does not retarget it,
 and it cannot be opened while the session holds a transaction.
 
-`SubmitBatchRequest` carries the producer and one canonical Arrow IPC stream as opaque bytes. The
-receive loop checks the batch against the producer's credit, takes its share, and hands it to the
+`SubmitBatchRequest` carries the producer, the request identity of the granted credit it uses, and
+one canonical Arrow IPC stream as opaque bytes. One credit carries one batch of at most its bytes.
+The receive loop takes the credit and hands the batch, with the memory the credit holds, to the
 producer's task without waiting for anything; the batch's reply, a `SubmissionOutcome`, follows
-whenever its outcome is decided. The session never decodes a batch: the node that executes the
-ingestor validates and admits it. A batch beyond the credit is answered at once as not admitted
-with `CreditExceeded`, and the producer is closed and later ended as `ProtocolViolated`; the batches
-it already submitted still receive their outcomes.
+whenever its outcome is decided, and the batch's memory and its share of the window are released
+when that reply is queued. The session never decodes a batch: the node that executes the ingestor
+validates and admits it. A batch that names no granted credit of its producer, a credit already
+used, or a credit smaller than the batch is answered at once as not admitted with
+`CreditExceeded`, and the producer is closed and later ended as `ProtocolViolated`; the batches it
+already submitted still receive their outcomes. A batch answered as temporarily not admitted has
+released its credit with that answer, so the client asks for credit again before it sends the
+batch again.
 
 `CloseIngestorRequest` stops admission for the producer: its queued batches are refused, its
-admitted batches are answered as they resolve, and the close is answered `Closed` once every batch
-has its outcome, or `NotOpen` when the session holds no producer by that identity.
+admitted batches are answered as they resolve, its credit requests still waiting are answered
+`ProducerCreditNotGranted` with `ProducerEnded`, its unused credit is released, and the close is
+answered `Closed` once
+every batch has its outcome, or `NotOpen` when the session holds no producer by that identity.
 
 ### Outcomes, Admission, And Ends
 
@@ -1978,11 +2027,14 @@ submission. A successful contract change delivers the admitted outcomes before `
 Each producer has one task on the serving node that is the only writer of its replies and frames, so
 a batch's outcome, the producer's admission changes, and its end reach the client in the order the
 ingestor produced them. Outcomes, admission changes, and ends travel on the control lane. A batch
-keeps its share of the credit until its reply is queued, so a client that sends a batch only once an
-earlier reply freed room never exceeds its credit, and a producer whose client stops reading
-outcomes stops receiving room for new batches. The credit therefore bounds what a producer holds on
-the serving node, whatever the graph does, while commands, subscriptions, and clock frames keep
-moving beside it.
+keeps its credit's memory and its share of the window until its reply is queued, so a client that
+asks for credit only once an earlier reply freed room never exceeds its window, and a producer
+whose client stops reading outcomes stops receiving room for new batches. Every byte a producer
+holds on the serving node, and on the executing node of a forwarded producer, was reserved in node
+memory before the client could send it. When memory is short, credit waits and producers slow down
+instead of being refused. Neither the receive loop nor a producer's task ever waits for memory, so
+acknowledgements, settlements, commands, subscriptions, and clock frames keep moving beside a
+producer that waits for credit.
 
 The ingestor admits a producer's batches in the order they reach it. A batch refused as `Busy` or
 `Suspended` reaches it again only when the client sends it again after the backoff, behind every
@@ -2050,11 +2102,20 @@ Node byte capacities derive from memory or explicit local overrides;
 
 `OpenEmitterRequest` names the domain and `TO CLIENT` emitter, an exact field list, and requested
 outstanding batch and byte limits. The serving node validates the committed schedule and schema,
-reserves the requested bytes against the session's committed cap (32 MiB by default) and the
-node's separate resolved consumer
-budget, and attaches to the executing node before sending `OpenEmitterOutcome.Opened`. It
-refuses an open that cannot hold the emitter's maximum IPC batch. At most 32 consumer handles
-belong to one session. The request identity of the open is its `ConsumerId`. The protocol and its
+reserves the requested bytes against the session's committed cap (32 MiB by default), and attaches
+to the executing node before sending `OpenEmitterOutcome.Opened`. It refuses an open that cannot
+hold the emitter's maximum IPC batch. A consumer on the emitter's own node reserves no node memory
+at its open, and no node refuses an open for lack of memory: the emitter's node charges each
+delivery to its `bulk` memory pool when it prepares it, waiting while the pool is full, until the
+application settles it. A consumer attached through another node holds its window in that serving
+node's `bulk` pool from its open, which waits for room instead of refusing, so the deliveries it
+relays never wait for memory
+([Client Consumer Streams](./interconnect.md#client-consumer-streams)). Consumers attached through
+one node therefore share its `bulk` pool: while the pool has no room for another window, the next
+such open waits until a consumer closes or other work frees room, however long that takes. The
+wait holds the session's ordered lane ([Two Lanes](#two-lanes)), and ending the session withdraws
+the open. At most 32 consumer handles belong to one session. The request identity of the open is
+its `ConsumerId`. The protocol and its
 FlatBuffers shape are identical over native gRPC and the console WebSocket. An opened reply also
 carries the domain `START` generation and the emitter endpoint contract fingerprint. The fingerprint
 is BLAKE3 of canonical emitter Plexus with flush cadence normalized to immediate, a `0xff` separator,

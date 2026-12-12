@@ -12,7 +12,6 @@
 use std::num::NonZeroU64;
 
 use bytes::Bytes;
-use meticulous::OptionExt as _;
 use nervix_models::{
     ClientBatchDefect, ClientProducerAdmission, ClientProducerEndReason, ClientSubmissionOutcome,
     ClientSubmissionRefusal,
@@ -36,6 +35,7 @@ fn route_granted(
         events,
         admission,
         submissions: ForwardedSubmissions::default(),
+        shares: ahash::HashMap::default(),
         largest_batch: NonZeroU64::new(largest_batch).assured("a literal non-zero grant"),
     };
     (route, outcomes)

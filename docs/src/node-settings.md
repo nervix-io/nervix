@@ -210,8 +210,8 @@ while its owner reaps another completed connection.
 `--memory-limit` (`NERVIX_MEMORY_LIMIT`) overrides the cgroup/physical-memory detector.
 Both overrides must be positive. A failed host query remains `unknown`; memory preflight, the
 derived execution settings and the committed claim use the same resolved measurement. The startup
-log includes these resolved values and the receive bounds. Semaphore permits, budgets, client
-credit and watermarks derive from them through their own setting owners, as
+log includes these resolved values and the receive bounds. Semaphore permits, budgets and
+watermarks derive from them through their own setting owners, as
 [Execution Capabilities](#execution-capabilities) states; [Sizing A Node](sizing.md) presents every
 derivation for operators.
 
@@ -1166,13 +1166,12 @@ It refuses to start at the first check that fails, exiting with status `1` and
 3. It resolves its memory limit: `--memory-limit` when given, otherwise the smallest memory limit
    of its control group and the groups above it, in the unified hierarchy or the version 1 memory
    hierarchy, or its physical memory when no group limit is smaller. It derives the execution
-   settings, client byte credit, omitted receive limits and memory-pressure watermarks from these
-   capacities, and checks the listener body limits against the intake pool, the runtime threads
-   against the CPU claim, and the consensus append window against the
-   largest replication batch. Every memory pool counts once, including independent active state
-   reads and retained state-read cache. Their total plus producer and consumer node credit and the
-   configured node and consensus database caches must fit known memory. The databases' memtables
-   are not part of this total.
+   settings, omitted receive limits and memory-pressure watermarks from these capacities, and
+   checks the listener body limits against the intake pool, the runtime threads against the CPU
+   claim, and the consensus append window against the largest replication batch. Every memory pool
+   counts once, including independent active state reads and retained state-read cache. Their total
+   plus the configured node and consensus database caches must fit known memory. The databases'
+   memtables are not part of this total.
    A failed detector leaves capacity unknown and uses the declared capacity-independent defaults.
 4. It creates its database directory and its temporary directory when they are absent, proves each
    writable with a probe file it removes again, and measures the total size of the volume each
@@ -1194,7 +1193,7 @@ Each refusal names the setting or directory it judged, with the values involved:
 | Check | Refusal |
 | --- | --- |
 | AWS-LC module, in a FIPS server | `the AWS-LC module of this FIPS server failed its start-up verification`, above `the linked AWS-LC module does not run in approved mode`, `the linked AWS-LC module failed its integrity test`, `the linked AWS-LC module failed a self-test` or `the linked AWS-LC module reports version "…", not "AWS-LC FIPS 4.2.0"` |
-| Memory budgets | `the execution memory budgets of 229.27MiB exceed node memory 32MiB`, for the executor pools alone, or `memory-limit (500MiB) cannot hold the node's memory budgets of 507.16MiB`, for the complete total |
+| Memory budgets | `the execution memory budgets of 229.27MiB exceed node memory 32MiB`, for the executor pools alone, or `memory-limit (384MiB) cannot hold the node's memory budgets of 406MiB`, for the complete total |
 | Memory watermark | `memory-high-watermark (4GiB) exceeds memory-limit (3GiB)` |
 | Directories | `the database directory <path> cannot be created`, `the temporary directory <path> is not writable` |
 | Volumes | `the capacity of the volume holding the database directory <path> cannot be read` |
@@ -1308,14 +1307,15 @@ line reads it through a buffer of one chunk, and counts a longer line in the rel
 holds it ([Lookups](lookups.md)). Existing operation working-set checks still apply. Peer receive
 limits derive from these final limits before transport construction.
 
-`--client-producer-node-bytes` and `--client-consumer-node-bytes` each default to 1/32 of node
-memory, holding at least the default 32 MiB session window, or 128 MiB with unknown memory.
-They reserve node admission independently; committed per-session limits keep their own policy.
-The full startup total counts both capacities, all ten executor pools and both database caches.
-A 1 GiB node uses 555 MiB of executor ceilings, 64 MiB of node client credit and 64 MiB of database
-caches, 683 MiB in total. These are ceilings, not eagerly allocated buffers; graph state, engines
-and thread stacks need additional headroom. Explicit totals that exceed known memory refuse
-startup. [Sizing A Node](sizing.md#what-memory-sizes) shows how the totals scale with memory.
+Client producers and consumers have no memory budget of their own. A producer's credit is reserved
+in the `intake` pool batch by batch, and a batch prepared for a consumer is charged to the `bulk`
+pool until the application settles it; committed per-session windows keep their own policy
+([Client Session Protocol](client-session-protocol.md#producers)). The full startup total counts
+all ten executor pools and both database caches. A 1 GiB node uses 555 MiB of executor ceilings
+and 64 MiB of database caches, 619 MiB in total. These are ceilings, not eagerly allocated
+buffers; graph state, engines and thread stacks need additional headroom. Explicit totals that
+exceed known memory refuse startup. [Sizing A Node](sizing.md#what-memory-sizes) shows how the
+totals scale with memory.
 
 The native process uses `--runtime-worker-threads` (default: resolved CPU count, or one) and
 `--runtime-thread-stack-size` (default: 8 MiB). Runtime workers cannot exceed the CPU claim.
@@ -1347,7 +1347,7 @@ together, low below high, and high must fit known memory. Watermarks govern obse
 they do not reserve another copy of the admission ceilings.
 
 `DESCRIBE CLUSTER` appends the answering node's blocking threads and semaphore permits, memory
-capacities, client credit and operation limits. Its per-node capability records report committed
+capacities and operation limits. Its per-node capability records report committed
 CPU, memory, semaphore permits and peer receive bounds. Executor snapshots and observability metrics expose the actual
 permits, waiting jobs and memory capacities; see [Metrics And Observability](metrics-and-observability.md#interconnection-metrics).
 
@@ -1552,7 +1552,6 @@ describes, defaults included.
 | `--web-console-request-timeout`, `--web-console-connect-timeout`, `--web-console-retry-backoff`, `--web-console-retry-max-backoff`, `--web-console-restoration-backoff`, `--web-console-restore-frame-capacity` | node capability | [web console pacing](#web-console-pacing) |
 | `--cpu-count`, `--memory-limit`, `--node-detection-timeout` | node capability | capacity |
 | `--execution-*`, `--runtime-worker-threads`, `--runtime-thread-stack-size` | node capability | execution |
-| `--client-producer-node-bytes`, `--client-consumer-node-bytes` | node capability | client admission |
 | `--control-plane-*` | node capability | local maintenance and recovery |
 | `--session-*` | node capability | session verification, queues and observations |
 | `--client-link-*` | node capability | producer and consumer forwarding |

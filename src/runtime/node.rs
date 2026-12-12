@@ -152,14 +152,9 @@ pub(in crate::runtime) struct RuntimeInner {
     /// restarts so its producers stay attached.
     pub(in crate::runtime) client_ingestors:
         DashMap<DomainNodeRef, client_ingestor::ClientIngestorEndpoint, RandomState>,
-    /// Also held by every reservation taken from it, which returns its bytes when it is dropped,
-    /// possibly after the handle's borrow ended.
-    pub(in crate::runtime) client_producer_budget: client_ingestor::ClientProducerBudget,
     /// Volatile consumers and assignments for each client emitter executing on this node.
     pub(in crate::runtime) client_emitters:
         DashMap<DomainNodeRef, Arc<client_emitter::ClientEmitterEndpoint>, RandomState>,
-    /// The node's independent native-output byte reservation.
-    pub(in crate::runtime) client_emitter_budget: client_emitter::ClientEmitterBudget,
     /// Endpoint definitions and bound source lifetimes share one immutable publication.
     pub(in crate::runtime) endpoint_intake_routes: EndpointIntakeRoutes<EndpointIngestBinding>,
     pub(in crate::runtime) relay_boundary_fanouts: RelayBoundaryFanoutMap,

@@ -10,9 +10,9 @@ use nervix_client_wire::{
     CancelOutcome, CancelState, ClientRequestKind, CloseEmitterOutcome, CloseIngestorDisposition,
     CloseIngestorOutcome, EmitterCloseDisposition, EmitterOpenRefusal, EmitterSettlement,
     OpenEmitterDisposition, OpenEmitterOutcome, OpenIngestorDisposition, OpenIngestorOutcome,
-    ReadEmitterBatchOutcome, ReadEmitterDisposition, ReplyBodyKind, RequestRejected,
-    RequestRejection, SettleEmitterBatchOutcome, SubmissionOutcome, SuggestOutcome,
-    WasmStateBinding,
+    ProducerCreditDisposition, ProducerCreditOutcome, ReadEmitterBatchOutcome,
+    ReadEmitterDisposition, ReplyBodyKind, RequestRejected, RequestRejection,
+    SettleEmitterBatchOutcome, SubmissionOutcome, SuggestOutcome, WasmStateBinding,
 };
 use nervix_models::{
     ClientProducerRefusal, ClientSubmissionOutcome, DomainNodeRef, ModelKind, ModelName,
@@ -267,6 +267,10 @@ fn reply_of(kind: ReplyBodyKind, answering: &ClientRequest) -> ReplyBody {
             disposition: OpenIngestorDisposition::Refused(ClientProducerRefusal::IngestorNotFound),
             message: "ingestor not found".to_string(),
         }),
+        ReplyBodyKind::ProducerCredit => ReplyBody::ProducerCredit(ProducerCreditOutcome {
+            disposition: ProducerCreditDisposition::Granted,
+            message: String::new(),
+        }),
         ReplyBodyKind::Submission => ReplyBody::Submission(SubmissionOutcome {
             outcome: ClientSubmissionOutcome::Completed,
             message: String::new(),
@@ -465,6 +469,7 @@ fn a_reply_answers_a_console_request_only_when_the_contract_says_its_kind_does()
         vec![
             ClientRequestKind::Cancel,
             ClientRequestKind::OpenIngestor,
+            ClientRequestKind::ProducerCredit,
             ClientRequestKind::SubmitBatch,
             ClientRequestKind::CloseIngestor,
             ClientRequestKind::OpenEmitter,

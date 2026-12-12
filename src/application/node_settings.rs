@@ -56,7 +56,6 @@ pub struct NodeSettings {
     /// Execution inputs remain optional until startup resolves machine capacity.
     pub execution: nervix_execution::ExecutionOverrides,
     pub runtime_threads: super::RuntimeThreadOverrides,
-    pub client_endpoints: crate::runtime::ClientEndpointOverrides,
 }
 
 impl NodeSettings {

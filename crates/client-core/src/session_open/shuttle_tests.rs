@@ -14,8 +14,8 @@ use std::num::{NonZeroU64, NonZeroUsize};
 
 use meticulous::OptionExt as _;
 use nervix_client_wire::{
-    ClientFrame, ClientMessage, ClientRequest, ProducerId, RequestId, SessionLimitSettings,
-    SubmitBatchRequest,
+    ClientFrame, ClientMessage, ClientRequest, ProducerCreditId, ProducerId, RequestId,
+    SessionLimitSettings, SubmitBatchRequest,
 };
 use nervix_model_harness::shuttle::check_random_and_pct;
 use nervix_primitives::sync::{
@@ -52,6 +52,7 @@ fn waiting_body() -> (
         request_id,
         request: ClientRequest::SubmitBatch(SubmitBatchRequest {
             producer: ProducerId::opened_by(request_id),
+            credit: ProducerCreditId::requested_by(request_id),
             batch: Bytes::from(vec![0x5a; 2048]),
         }),
         progress: None,

@@ -1344,7 +1344,7 @@ may ask for, the session or node has no room left, or the session holds a transa
 | --- | --- |
 | Producers per session | 32 |
 | Outstanding bytes per session | Committed producer cap, 32 MiB by default |
-| Outstanding bytes per node, including batches retained for forwarded producers | Resolved producer node credit; see [Execution Capabilities](node-settings.md#execution-capabilities) |
+| Outstanding bytes per node, including batches retained for forwarded producers | No limit of its own: each batch's credit is reserved in the node's `intake` memory pool, and credit waits while the pool is full; see [Client Session Protocol](client-session-protocol.md#producers) |
 | Batches one producer may ask to have outstanding | 1,024 |
 | Rows per batch | Grant's committed client-row cap, 65,536 by default |
 

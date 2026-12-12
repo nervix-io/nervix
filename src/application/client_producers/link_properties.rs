@@ -81,6 +81,7 @@ enum LinkFrameKind {
     Opening,
     LinkOpened,
     Open,
+    Credit,
     Submit,
     Clear,
     Close,
@@ -88,6 +89,8 @@ enum LinkFrameKind {
     ServingHeartbeat,
     Opened,
     Refused,
+    CreditGranted,
+    CreditNotGranted,
     Admitting,
     Outcome,
     Admission,
@@ -109,6 +112,7 @@ impl LinkFrameKind {
         match self {
             Self::Opening => LinkDirection::Opening,
             Self::Open
+            | Self::Credit
             | Self::Submit
             | Self::Clear
             | Self::Close
@@ -117,6 +121,8 @@ impl LinkFrameKind {
             Self::LinkOpened
             | Self::Opened
             | Self::Refused
+            | Self::CreditGranted
+            | Self::CreditNotGranted
             | Self::Admitting
             | Self::Outcome
             | Self::Admission
@@ -145,9 +151,15 @@ impl LinkFrameKind {
                 limits: arbitrary.client_producer_limits(),
                 max_batch_bytes: arbitrary.positive_u64(),
             }),
+            Self::Credit => LinkFrame::Item(ClientProducerLinkItem::Credit {
+                key: arbitrary.entropy().any_u64(),
+                credit: arbitrary.positive_u64(),
+                bytes: arbitrary.positive_u64(),
+            }),
             Self::Submit => LinkFrame::Item(ClientProducerLinkItem::Submit {
                 key: arbitrary.entropy().any_u64(),
                 submission: arbitrary.positive_u64(),
+                credit: arbitrary.positive_u64(),
                 batch: forwarded_batch(arbitrary),
             }),
             Self::Clear => LinkFrame::Item(ClientProducerLinkItem::Clear {
@@ -168,6 +180,14 @@ impl LinkFrameKind {
             Self::Refused => LinkFrame::Event(ClientProducerLinkEvent::Refused {
                 key: arbitrary.entropy().any_u64(),
                 refusal: arbitrary.variant(),
+            }),
+            Self::CreditGranted => LinkFrame::Event(ClientProducerLinkEvent::CreditGranted {
+                key: arbitrary.entropy().any_u64(),
+                credit: arbitrary.positive_u64(),
+            }),
+            Self::CreditNotGranted => LinkFrame::Event(ClientProducerLinkEvent::CreditNotGranted {
+                key: arbitrary.entropy().any_u64(),
+                credit: arbitrary.positive_u64(),
             }),
             Self::Admitting => LinkFrame::Event(ClientProducerLinkEvent::Admitting {
                 key: arbitrary.entropy().any_u64(),
@@ -223,6 +243,7 @@ impl LinkFrame {
             Self::Opening(OpenClientProducerLink { .. }) => LinkFrameKind::Opening,
             Self::Item(item) => match item {
                 ClientProducerLinkItem::Open { .. } => LinkFrameKind::Open,
+                ClientProducerLinkItem::Credit { .. } => LinkFrameKind::Credit,
                 ClientProducerLinkItem::Submit { .. } => LinkFrameKind::Submit,
                 ClientProducerLinkItem::Clear { .. } => LinkFrameKind::Clear,
                 ClientProducerLinkItem::Close { .. } => LinkFrameKind::Close,
@@ -233,6 +254,8 @@ impl LinkFrame {
                 ClientProducerLinkEvent::LinkOpened { .. } => LinkFrameKind::LinkOpened,
                 ClientProducerLinkEvent::Opened { .. } => LinkFrameKind::Opened,
                 ClientProducerLinkEvent::Refused { .. } => LinkFrameKind::Refused,
+                ClientProducerLinkEvent::CreditGranted { .. } => LinkFrameKind::CreditGranted,
+                ClientProducerLinkEvent::CreditNotGranted { .. } => LinkFrameKind::CreditNotGranted,
                 ClientProducerLinkEvent::Admitting { .. } => LinkFrameKind::Admitting,
                 ClientProducerLinkEvent::Outcome { .. } => LinkFrameKind::Outcome,
                 ClientProducerLinkEvent::Admission { .. } => LinkFrameKind::Admission,
@@ -430,10 +453,26 @@ fn boundary_frames() -> Vec<LinkFrame> {
                 key,
                 submission,
             }));
+            frames.push(LinkFrame::Item(ClientProducerLinkItem::Credit {
+                key,
+                credit: submission,
+                bytes: submission,
+            }));
+            frames.push(LinkFrame::Event(ClientProducerLinkEvent::CreditGranted {
+                key,
+                credit: submission,
+            }));
+            frames.push(LinkFrame::Event(
+                ClientProducerLinkEvent::CreditNotGranted {
+                    key,
+                    credit: submission,
+                },
+            ));
             for batch in [Vec::new(), vec![0], vec![u8::MAX; BATCH_BYTES]] {
                 frames.push(LinkFrame::Item(ClientProducerLinkItem::Submit {
                     key,
                     submission,
+                    credit: submission,
                     batch,
                 }));
             }
@@ -561,6 +600,7 @@ fn submit_of(length: usize) -> LinkFrame {
     LinkFrame::Item(ClientProducerLinkItem::Submit {
         key: u64::MAX,
         submission: NonZeroU64::MAX,
+        credit: NonZeroU64::MAX,
         batch: vec![0xa5; length],
     })
 }

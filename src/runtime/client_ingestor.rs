@@ -96,96 +96,6 @@ impl ClientSubmissionId {
     }
 }
 
-/// The node's budget for the Arrow IPC bytes producers may have outstanding: those submitted
-/// through the sessions this node serves, and those forwarded to it for a client ingestor it
-/// executes. A producer reserves its whole granted window when it opens and returns it when its
-/// attachment ends, so a full budget refuses the open rather than stalling an opened producer.
-///
-/// This is a handle: every clone reserves from the same node budget.
-#[derive(Debug, Clone)]
-pub(crate) struct ClientProducerBudget {
-    inner: Arc<ClientProducerBudgetInner>,
-}
-
-#[derive(Debug)]
-struct ClientProducerBudgetInner {
-    reserved: AtomicU64,
-    capacity: u64,
-}
-
-impl Default for ClientProducerBudget {
-    fn default() -> Self {
-        Self::new(super::ClientEndpointSettings::default().producer_node_bytes)
-    }
-}
-
-impl ClientProducerBudget {
-    pub(crate) fn new(capacity: nervix_models::Setting<super::ClientProducerNodeBytes>) -> Self {
-        Self {
-            inner: Arc::new(ClientProducerBudgetInner {
-                reserved: AtomicU64::new(0),
-                capacity: capacity.value().as_u64(),
-            }),
-        }
-    }
-
-    pub(crate) fn capacity(&self) -> u64 {
-        self.inner.capacity
-    }
-
-    /// Reserves `bytes` of the node's budget, or `None` when that would exceed it.
-    pub(crate) fn try_reserve(&self, bytes: NonZeroU64) -> Option<ClientProducerReservation> {
-        let mut current = self.inner.reserved.load(Ordering::Acquire);
-        loop {
-            let next = current.checked_add(bytes.get())?;
-            if next > self.capacity() {
-                return None;
-            }
-            match self.inner.reserved.compare_exchange_weak(
-                current,
-                next,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => {
-                    return Some(ClientProducerReservation {
-                        budget: self.clone(),
-                        bytes,
-                    });
-                }
-                Err(actual) => current = actual,
-            }
-        }
-    }
-
-    /// The bytes every live reservation holds together.
-    #[cfg(test)]
-    pub(crate) fn reserved(&self) -> u64 {
-        self.inner.reserved.load(Ordering::Acquire)
-    }
-}
-
-/// Bytes of the node's producer budget, returned when this is dropped.
-#[derive(Debug)]
-pub(crate) struct ClientProducerReservation {
-    budget: ClientProducerBudget,
-    bytes: NonZeroU64,
-}
-
-impl Drop for ClientProducerReservation {
-    fn drop(&mut self) {
-        let previous = self
-            .budget
-            .inner
-            .reserved
-            .fetch_sub(self.bytes.get(), Ordering::AcqRel);
-        previous.checked_sub(self.bytes.get()).verified(
-            "a reservation returns exactly the bytes it added, and it returns them once, when it \
-             is dropped",
-        );
-    }
-}
-
 /// What a producer asks the node executing a client ingestor for.
 pub(crate) struct ClientProducerOpenRequest {
     pub(crate) user: UserName,
@@ -196,15 +106,16 @@ pub(crate) struct ClientProducerOpenRequest {
     /// The largest payload one submission can carry to this node, which the serving session's
     /// frame decides.
     pub(crate) max_batch_bytes: NonZeroU64,
-    /// Whether this node retains the payloads for another node's session, which this node's
-    /// budget then counts again.
+    /// Whether this node retains the payloads for another node's session, which then charges each
+    /// of them to this node's memory under the credit this node granted for it.
     pub(crate) retention: ClientProducerRetention,
 }
 
 /// Where the payloads of a producer are retained while they are outstanding.
 #[derive(Debug)]
 pub(crate) enum ClientProducerRetention {
-    /// The producer's session is on this node, whose budget its session already reserved.
+    /// The producer's session is on this node, which charged each batch to its memory under the
+    /// credit it granted before the client sent the batch.
     Local,
     /// The producer's session is on another node, which forwards its payloads here. The endpoint
     /// admits none of them before that node cleared it: it names each batch whose turn has come
@@ -464,8 +375,6 @@ enum ProducerServing {
     /// comes, the endpoint asks that node to clear it and admits it only once it did, so that node
     /// knows which batches may have been admitted if this node is lost.
     Forwarded {
-        /// The node budget reserved for the payloads this node retains for the other node.
-        _reservation: ClientProducerReservation,
         clearance_requests: mpsc::UnboundedSender<ClientSubmissionId>,
     },
 }
@@ -685,15 +594,11 @@ struct Endpoint {
 }
 
 impl Runtime {
-    /// The node's producer byte budget, which sessions serving producers reserve from.
-    pub(crate) fn client_producer_budget(&self) -> ClientProducerBudget {
-        self.inner.client_producer_budget.clone()
-    }
-
-    /// Attaches one producer to a client ingestor this node executes.
+    /// Attaches one producer to a client ingestor this node executes. Attaching reserves no memory:
+    /// each batch is charged under the credit granted for it before its client may send it.
     ///
     /// The refusal names why nothing was attached: an endpoint this node does not run, the expected
-    /// schema, the limits, or the budget. The serving node checked the domain, the ingestor and its
+    /// schema, or the limits. The serving node checked the domain, the ingestor and its
     /// kind against committed state before the open reached this node, whose installation trails
     /// that state until it has installed its domains again after it started, or the revision the
     /// serving node read. An endpoint this node does not run is therefore only unavailable here:
@@ -726,14 +631,7 @@ impl Runtime {
         let serving = match retention {
             ClientProducerRetention::Local => ProducerServing::Local,
             ClientProducerRetention::Forwarded { clearance_requests } => {
-                let Some(reservation) = self.inner.client_producer_budget.try_reserve(limits.bytes)
-                else {
-                    return Err(ClientProducerRefusal::NodeCapacityExhausted);
-                };
-                ProducerServing::Forwarded {
-                    _reservation: reservation,
-                    clearance_requests,
-                }
+                ProducerServing::Forwarded { clearance_requests }
             }
         };
         let (reply, attached) = oneshot::channel();

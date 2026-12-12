@@ -58,6 +58,8 @@ pub enum RequestKind {
     DetachDomainClock,
     #[strum(serialize = "open ingestor")]
     OpenIngestor,
+    #[strum(serialize = "producer credit")]
+    ProducerCredit,
     #[strum(serialize = "submit batch")]
     SubmitBatch,
     #[strum(serialize = "close ingestor")]
@@ -102,6 +104,7 @@ impl From<ClientRequestKind> for RequestKind {
             ClientRequestKind::AttachDomainClock => Self::AttachDomainClock,
             ClientRequestKind::DetachDomainClock => Self::DetachDomainClock,
             ClientRequestKind::OpenIngestor => Self::OpenIngestor,
+            ClientRequestKind::ProducerCredit => Self::ProducerCredit,
             ClientRequestKind::SubmitBatch => Self::SubmitBatch,
             ClientRequestKind::CloseIngestor => Self::CloseIngestor,
             ClientRequestKind::OpenEmitter => Self::OpenEmitter,
@@ -406,6 +409,7 @@ impl ClientError {
             | ReplyBody::DomainClockAttach(_)
             | ReplyBody::DomainClockDetach(_)
             | ReplyBody::OpenIngestor(_)
+            | ReplyBody::ProducerCredit(_)
             | ReplyBody::Submission(_)
             | ReplyBody::CloseIngestor(_)
             | ReplyBody::OpenEmitter(_)

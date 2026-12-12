@@ -406,7 +406,7 @@ timeout. To permanently delete all three nodes' persisted state, add `--volumes`
 
 ## Size The Containers
 
-A node sizes its worker pools, memory budgets, client credit and memory-pressure watermarks from
+A node sizes its worker pools, memory budgets and memory-pressure watermarks from
 the CPUs and memory its container may use, as [Sizing A Node](sizing.md) describes. The examples
 above set no container limits, so each node counts every CPU of the Docker host and the host's
 physical memory, and the three nodes on one host each size themselves for all of it. Give each

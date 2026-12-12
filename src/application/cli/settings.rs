@@ -366,10 +366,6 @@ impl TryFrom<SettingsArgs> for NodeSettings {
             peer_receive,
             execution: args.execution.overrides(),
             runtime_threads,
-            client_endpoints: args
-                .execution
-                .client_endpoints()
-                .change_context(AppError::InvalidClientEndpointCapacity)?,
         })
     }
 }
@@ -422,7 +418,6 @@ impl From<&NodeSettings> for SettingsArgs {
             ),
             execution: ExecutionArgs::from_overrides(
                 &settings.execution,
-                &settings.client_endpoints,
                 &settings.runtime_threads,
             ),
         }

@@ -49,7 +49,8 @@ use crate::{
     EmitterBatchReceived, EmitterCloseDisposition, EmitterOpened, EmitterSettlement,
     LeaderRedirect, NodeEndpoints, NoticeKind, NoticeLevel, OpenEmitterDisposition,
     OpenEmitterOutcome, OpenIngestorDisposition, OpenIngestorOutcome, OutcomeOrigin,
-    ProducerAdmissionChanged, ProducerEnded, ProducerOpened, ReadEmitterBatchOutcome,
+    ProducerAdmissionChanged, ProducerCreditDisposition, ProducerCreditOutcome,
+    ProducerCreditRefusal, ProducerEnded, ProducerOpened, ReadEmitterBatchOutcome,
     ReadEmitterDisposition, Reply, ReplyBody, ReplyDelivery, RequestRejected, RequestRejection,
     RestoreDisposition, RestoreFrame, RestoreMessage, RestoreReply, RestoreReplyFrame,
     RestoreStart, RestoreUploadFailure, RowSchema, ServerEvent, ServerFrame, ServerMessage,
@@ -357,6 +358,7 @@ fn corpus_frames() -> Vec<(&'static str, Bytes)> {
         ("client_detach_domain_clock.nxcm", client(16)),
         ("client_open_emitter.nxcm", client(21)),
         ("client_open_ingestor.nxcm", client(18)),
+        ("client_producer_credit.nxcm", client(26)),
         ("client_read_emitter_batch.nxcm", client(22)),
         ("client_settle_emitter_batch.nxcm", client(23)),
         ("client_submit_batch.nxcm", client(19)),
@@ -1017,6 +1019,40 @@ fn corpus_frames() -> Vec<(&'static str, Bytes)> {
         (
             "server_producer_admission.nxsm",
             producer_admission.into_bytes(),
+        ),
+        (
+            "server_producer_credit_granted.nxsm",
+            reply(
+                27,
+                ReplyBody::ProducerCredit(ProducerCreditOutcome {
+                    disposition: ProducerCreditDisposition::Granted,
+                    message: String::new(),
+                }),
+            ),
+        ),
+        (
+            "server_producer_credit_not_granted.nxsm",
+            reply(
+                27,
+                ReplyBody::ProducerCredit(ProducerCreditOutcome {
+                    disposition: ProducerCreditDisposition::NotGranted(
+                        ProducerCreditRefusal::ProducerEnded,
+                    ),
+                    message: "producer 19 takes no more batches".to_string(),
+                }),
+            ),
+        ),
+        (
+            "server_producer_credit_too_large.nxsm",
+            reply(
+                27,
+                ReplyBody::ProducerCredit(ProducerCreditOutcome {
+                    disposition: ProducerCreditDisposition::NotGranted(
+                        ProducerCreditRefusal::BatchTooLarge,
+                    ),
+                    message: "a batch of producer 19 carries at most 1048576 bytes".to_string(),
+                }),
+            ),
         ),
         ("server_producer_ended.nxsm", producer_ended.into_bytes()),
         (
@@ -1721,6 +1757,17 @@ fn render_server(message: &ServerMessage, lines: &mut Vec<String>) {
                         text(&outcome.message)
                     )),
                 },
+                ReplyBody::ProducerCredit(outcome) => match outcome.disposition {
+                    ProducerCreditDisposition::Granted => lines.push(format!(
+                        "REPLY {id} PRODUCER_CREDIT granted message={}",
+                        text(&outcome.message)
+                    )),
+                    ProducerCreditDisposition::NotGranted(refusal) => lines.push(format!(
+                        "REPLY {id} PRODUCER_CREDIT not_granted refusal={} message={}",
+                        schema_name(wire::ProducerCreditRefusal::from(refusal).variant_name()),
+                        text(&outcome.message)
+                    )),
+                },
                 ReplyBody::Submission(outcome) => lines.push(submission_line(id.get(), outcome)),
                 ReplyBody::CloseIngestor(outcome) => {
                     let disposition = match outcome.disposition {
@@ -2042,9 +2089,15 @@ fn render_client_request(message: &ClientMessage, lines: &mut Vec<String>) {
                 lines.push(field_line("FIELD", field));
             }
         }
+        ClientRequest::ProducerCredit(credit) => lines.push(format!(
+            "REQUEST {id} PRODUCER_CREDIT producer={} bytes={}",
+            credit.producer,
+            credit.bytes.get()
+        )),
         ClientRequest::SubmitBatch(submit) => lines.push(format!(
-            "REQUEST {id} SUBMIT_BATCH producer={} batch={}",
+            "REQUEST {id} SUBMIT_BATCH producer={} credit={} batch={}",
             submit.producer,
+            submit.credit,
             hex(&submit.batch)
         )),
         ClientRequest::CloseIngestor(close) => lines.push(format!(
