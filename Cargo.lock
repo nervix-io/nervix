@@ -13820,7 +13820,7 @@ checksum = "009dbb7700f11c55ef83aebbe4c0e9cf1f1ac0844bd8d6f00dc38f302026e13a"
 [[package]]
 name = "tonic"
 version = "0.14.10"
-source = "git+https://github.com/nervix-io/grpc-rust.git?rev=7a64787a71bb42e495a28c5153c4cfd1c660f219#7a64787a71bb42e495a28c5153c4cfd1c660f219"
+source = "git+https://github.com/nervix-io/grpc-rust.git?rev=c5174edbeaba1fc5c26815ab847b8a07ca6ceb33#c5174edbeaba1fc5c26815ab847b8a07ca6ceb33"
 dependencies = [
  "async-trait",
  "axum",

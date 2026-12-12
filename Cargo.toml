@@ -984,8 +984,9 @@ rumqttc-next = { git = "https://github.com/nervix-io/rumqtt.git", rev = "1c9db50
 rumqttc-v5-next = { git = "https://github.com/nervix-io/rumqtt.git", rev = "1c9db508917d69c502e87f445a116b937bea1959" }
 # Keep native gRPC accept/channel machinery while supplying explicit TLS configuration, and set
 # every HTTP/2 limit hyper leaves to h2 on the endpoint and the server: the header table, reset
-# stream memory, the small DATA frame budget and the empty DATA frame limit.
-tonic = { git = "https://github.com/nervix-io/grpc-rust.git", rev = "7a64787a71bb42e495a28c5153c4cfd1c660f219" }
+# stream memory, the small DATA frame budget and the empty DATA frame limit. A status's Display
+# leaves its source to the error chain, so a report prints each cause once.
+tonic = { git = "https://github.com/nervix-io/grpc-rust.git", rev = "c5174edbeaba1fc5c26815ab847b8a07ca6ceb33" }
 # h2 0.4.21 fixes its limit on empty DATA frames without END_STREAM at 100 per connection; take it
 # as a builder setting. The `tokio-time` feature lets Turmoil expire locally reset streams on the
 # host's paused clock.
