@@ -5,7 +5,7 @@
 //! - **Depends on.** The public endpoint publisher and scenario-owned cluster.
 //! - **Must not know.** Runtime state handles, snapshot encoding or private materialization APIs.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use cucumber::when;
 use meticulous::{OptionExt as _, ResultExt as _};
@@ -32,6 +32,7 @@ async fn distinct_materialized_rows(
         &path,
         Duration::from_secs(180),
     );
+    let started = Instant::now();
     let mut next = 0_u32;
     while next < count {
         nervix_primitives::task::consume_budget().await;
@@ -54,5 +55,11 @@ async fn distinct_materialized_rows(
                 panic!("materialized fixture batch {next}..{end} was not acknowledged: {error}")
             });
         next = end;
+        if next % 1024 == 0 || next == count {
+            eprintln!(
+                "materialized fixture acknowledged {next}/{count} rows after {:?}",
+                started.elapsed()
+            );
+        }
     }
 }

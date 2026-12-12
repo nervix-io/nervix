@@ -136,9 +136,9 @@ impl Runtime {
         revision: &ExecutionRevision,
         local_node_id: &ClusterNodeName,
     ) -> error_stack::Result<(), BranchOwnershipError> {
-        // Only nodes executing graph units can admit branch input. A stopped or drained
-        // replica need not acknowledge a new decision; if promoted, it fetches the full
-        // table before it admits input.
+        // Scheduled graph peers receive every publication. An entry point on another node joins
+        // this set on its first place request and receives the complete table before the answer.
+        // A stopped or drained replica joins after promotion, when it can admit input again.
         let peer_set = revision
             .nodes
             .values()
@@ -199,7 +199,14 @@ impl Runtime {
                     {
                         current.limit = limit;
                         current.ttl = ttl;
-                        current.peers = peers.clone();
+                        // An ingress node can keep using an existing branch without another
+                        // place request. Keep its publication subscription across a revision
+                        // that leaves this owner in place.
+                        for peer in &peers {
+                            if !current.peers.contains(peer) {
+                                current.peers.push(peer.clone());
+                            }
+                        }
                         current.needs_resync = true;
                         continue;
                     }

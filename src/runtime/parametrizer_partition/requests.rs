@@ -72,6 +72,18 @@ impl Runtime {
         {
             return Err(RemoteOperationFailure::not_ready(subject_failure(&subject)));
         }
+        // An HTTP or reingestor entry point can run on a node without a scheduled graph unit.
+        // Give that node the complete table once, then include it in later publications. Without
+        // this enrollment, each new key on that node fetches the growing table again.
+        if &source != &service.scheduled_owner && !owner.peers.contains(&source) {
+            owner.peers.push(source.clone());
+            owner.needs_resync = true;
+            tracing::info!(
+                ?source,
+                ?subject,
+                "enrolled branch entry point for owner publications"
+            );
+        }
         let _backup_publication = self.backup_publication(&subject.domain);
         if !owner.registry.contains_key(&key) {
             nervix_primitives::expect_lint!(
