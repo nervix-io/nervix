@@ -2,17 +2,17 @@ Feature: Declared connector client configuration
   Nervix checks client configuration before committing it. Plexus completion and public
   inspection use the same key declarations, including the ownership of driver properties.
 
-  Scenario Outline: A Redis client refuses a subscription buffer outside its production range
+  Scenario Outline: A Redis client refuses a max_message_size outside its production range
     Given a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus commands
       """
       CREATE UNPACED DOMAIN {{domain}};
       """
-    When these Plexus commands fail with "invalid client config key 'subscription_buffer_messages'"
+    When these Plexus commands fail with "invalid client config key 'max_message_size'"
       """
       CREATE REDIS CLIENT checked POOL SIZE MIN 0 MAX 1 CONFIG {
         'addr' = 'redis://127.0.0.1:6379/0',
-        'subscription_buffer_messages' = '18446744073709551615'
+        'max_message_size' = '18446744073709551615'
       };
       """
 
@@ -103,13 +103,13 @@ Feature: Declared connector client configuration
       CREATE REDIS CLIENT checked POOL SIZE MIN 0 MAX 1 CONFIG {
         'addr' = 'redis://127.0.0.1:6379/0',
         'idle_timeout_ms' = '1000',
-        'subscription_buffer_messages' = '1024'
+        'max_message_size' = '1048576'
       };
       SHOW CREATE CLIENT checked;
       """
     Then the last command output contains
       """
-      'subscription_buffer_messages' = '1024'
+      'max_message_size' = '1048576'
       """
 
     Examples:

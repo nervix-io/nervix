@@ -51,9 +51,9 @@ Public command projections render the invalid key and client identity without dr
 including through transaction planning and commit wrappers. Resource resolution, file inspection,
 execution admission and cancellation have distinct contexts. Admission failure never claims that a
 key failed validation. Rendered WebSockets and Prometheus values retain their owning configuration
-errors; the public projection uses their value-free key contexts. Redis's capacity refusal keeps
-the ingestor's typed range error beneath `OfflineClientConfigError` for
-`subscription_buffer_messages`. See [Connector Contract](connector-contract.md) for the offline boundary.
+errors; the public projection uses their value-free key contexts. Redis's message size refusal
+keeps the ingestor's typed range error beneath `OfflineClientConfigError` for `max_message_size`.
+See [Connector Contract](connector-contract.md) for the offline boundary.
 
 Kafka's offline check retains `rdkafka::error::KafkaError` beneath `OfflineClientConfigError`.
 A native property with an invalid value and an unknown native property both project as
@@ -1273,11 +1273,15 @@ name check or failed Redis protocol setup is a connection failure, or a misconfi
 refused the login, the database selection or the `PING`: none rejects an input message or changes Redis Pub/Sub's server-acceptance
 boundary for `PUBLISH`.
 
-A Redis ingestor client must declare `subscription_buffer_messages` and `idle_timeout_ms`.
-A missing key is `RedisPubSubIngestorError::MissingConfiguration`, naming only that key; a capacity
-outside the bounded channel's range is `InvalidBufferCapacity`, and an invalid idle deadline keeps
-`ClientConfigError::InvalidDeadline` beneath `InvalidIdleTimeout`. These are ingestor configuration
-failures beneath `IngestorError::Open`, before a subscription is established, not record rejections.
+A Redis ingestor client must declare `max_message_size` and `idle_timeout_ms`.
+A missing key is `RedisPubSubIngestorError::MissingConfiguration`, naming only that key; a message
+size that is not a positive whole number one allocation can hold is `InvalidMaxMessageSize`, and an
+invalid idle deadline keeps `ClientConfigError::InvalidDeadline` beneath `InvalidIdleTimeout`. These
+are ingestor configuration failures beneath `IngestorError::Open`, before a subscription is
+established, not record rejections. A message above `max_message_size` is no error: the ingestor
+counts it in `nervix_ingestor_oversized_payloads_total` and reads on. A reply above it while the
+subscription is being set up, such as a `HELLO` answer, is `OversizedReply`, naming the command and
+the size, a transient failure of that connection.
 
 A Redis client's command-pool lifetimes, `pool_idle_timeout_ms` and `pool_max_lifetime_ms`, are
 refused at `CREATE CLIENT` unless they are positive, schedulable whole milliseconds. The pool reads
