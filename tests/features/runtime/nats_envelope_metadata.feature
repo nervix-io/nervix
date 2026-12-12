@@ -15,7 +15,7 @@ Feature: NATS message metadata and publication envelopes
       CREATE NATS SUBJECT EMITTER events_out FROM events
         TO nats_main SUBJECT 'tls_refusal_{{test_id}}'
         MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 1s ON LOST IN FLIGHT RESEND ENCODE USING event_codec
-        INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        INHERIT ALL FLUSH IMMEDIATE;
       START;
       """
     Then within "30s" DESCRIBE EMITTER "events_out" on the leader node contains
@@ -54,7 +54,7 @@ Feature: NATS message metadata and publication envelopes
         TO events INHERIT ALL SET subject = metadata.subject, reply = metadata.reply,
             stream = metadata.stream, consumer = metadata.consumer, sequence = metadata.sequence,
             timestamp = metadata.timestamp, delivered = metadata.delivered
-        UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION event_subscription TO events;
       START;
       """
@@ -90,7 +90,7 @@ Feature: NATS message metadata and publication envelopes
         INSTANCES 1 MODE NO ACK ON QUIESCE DROP DECODE USING event_codec
         TO events INHERIT ALL SET subject = metadata.subject, reply = coalesce(metadata.reply, 'no_reply')
         WHERE metadata.subject = 'metadata_{{test_id}}.created' OR metadata.subject = 'metadata_{{test_id}}.updated'
-        UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION event_subscription TO events;
       START;
       """
@@ -139,16 +139,16 @@ Feature: NATS message metadata and publication envelopes
       CREATE NATS SUBJECT INGESTOR request_in
         FROM nats_main SUBJECT 'request_in_{{test_id}}' QUEUE GROUP 'request_in_{{test_id}}'
         INSTANCES 1 MODE NO ACK ON QUIESCE DROP DECODE USING event_codec
-        TO requests INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO requests INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE NATS SUBJECT EMITTER request_out FROM requests
         TO nats_main SUBJECT 'request_{{test_id}}'
         MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 1s ON LOST IN FLIGHT RESEND ENCODE USING event_codec
         REPLY TO CASE WHEN input.seq = 1 THEN 'response_{{test_id}}' ELSE 'unused_{{test_id}}' END
-        INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        INHERIT ALL FLUSH IMMEDIATE;
       CREATE NATS SUBJECT INGESTOR response_in
         FROM nats_main SUBJECT 'response_{{test_id}}' QUEUE GROUP 'response_{{test_id}}'
         INSTANCES 1 MODE NO ACK ON QUIESCE DROP DECODE USING event_codec
-        TO responses INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO responses INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION response_subscription TO responses;
       START;
       """
@@ -204,12 +204,12 @@ Feature: NATS message metadata and publication envelopes
       CREATE NATS SUBJECT INGESTOR events_in
         FROM nats_main SUBJECT 'ordered_headers_in_{{test_id}}' QUEUE GROUP 'headers_{{test_id}}'
         INSTANCES 1 MODE NO ACK ON QUIESCE DROP DECODE USING event_codec
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE NATS SUBJECT EMITTER events_out FROM events
         TO nats_main SUBJECT 'ordered_headers_out_{{test_id}}'
         MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 1s ON LOST IN FLIGHT RESEND ENCODE USING event_codec
         INHERIT ALL INVOKE write_header('first', 'one'), write_header('second', 'two'), write_header('first', 'three')
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     Then within "30s" DESCRIBE INGESTOR "events_in" on the leader node contains

@@ -99,34 +99,24 @@ pub(crate) struct ResolvedKey {
     pub(crate) generations: BTreeMap<Name, Material>,
 }
 
-fn file_of(source: &SecretSource) -> Option<PathBuf> {
-    match source {
-        SecretSource::File(path) => Some(path.clone()),
-        SecretSource::Base64(_) | SecretSource::Env(_) => None,
-    }
-}
-
 impl Resolved {
     /// Read every secret the document references.
     pub async fn resolve(document: Document) -> Self {
-        let mut files = BTreeSet::new();
+        let files = document.secret_files().await;
+        Self::resolve_with_files(document, files).await
+    }
+
+    /// Resolve a document after its secret files have been collected by the loader.
+    pub(crate) async fn resolve_with_files(document: Document, files: BTreeSet<PathBuf>) -> Self {
         let metadata = match document.metadata {
             None => None,
-            Some(source) => {
-                if let Some(path) = file_of(&source) {
-                    files.insert(path);
-                }
-                Some(Material::read(source).await)
-            }
+            Some(source) => Some(Material::read(source).await),
         };
         let mut keys = BTreeMap::new();
         for (address, definition) in document.keys {
             let mut generations = BTreeMap::new();
             for (generation, source) in definition.generations {
                 consume_budget().await;
-                if let Some(path) = file_of(&source) {
-                    files.insert(path);
-                }
                 generations.insert(generation, Material::read(source).await);
             }
             keys.insert(

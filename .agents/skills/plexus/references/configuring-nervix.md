@@ -27,8 +27,8 @@ Keep detailed grammar in those chapters when reviewing a configuration.
 | --- | --- |
 | Domain timing and lifecycle | `Domains And Time` |
 | Detected or overridden node CPU/memory, committed capability rolls, negotiated peer receive bounds and proportional placement | `Node Settings` → `Committed Node Capabilities`, then `Placement` → `Capacity At The Load Tier` |
-| Detected node properties, GPU and ONNX Runtime availability, the FIPS image's model library policy, operator tags, and the record `DESCRIBE CLUSTER` prints | `Node Settings` → `The Node Record` |
-| Executor workers/queues, memory ceilings, runtime threads, client node credit and pressure thresholds | `Node Settings` → `Execution Capabilities`, then `Capacity Planning` |
+| Detected node properties (architecture, CPU model, GPUs, ONNX Runtime and its CUDA provider), the FIPS image's model library policy, operator tags from `--node-tags`, and the node record `DESCRIBE CLUSTER` prints | `Node Settings` → `The Node Record` |
+| Executor CPU semaphore permits, memory ceilings, runtime threads, client node credit and pressure thresholds | `Node Settings` → `Execution Capabilities`, then `Capacity Planning` |
 | Administrative durability, storage errors, and recovery of uncertain commits | `Control Plane` → `Durability and recovery` |
 | Internal/wire schemas, schema evolution, codecs, JAQ, Protobuf, and type mapping | `Schemas And Codecs` and `Control Plane` |
 | Expressions, operators, casts, built-in functions, window aggregates, and approximate sketches | `Expression Functions` |
@@ -972,4 +972,4 @@ Runtime events and report-bearing log fields show the owning operation followed 
 chain. Read the deepest cause together with the node or clock context when diagnosing cadence,
 partition inspection, relay delivery, checkpoint, or error-route failures. A failed error-route
 dispatch includes the same report chain in its runtime event and negative acknowledgement;
-the configured error policy and retry classification still determine recovery.
+the configured error arms and retry classification still determine recovery.

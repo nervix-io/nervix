@@ -42,8 +42,7 @@ Feature: Domain execution time
           SET sequence = input.sequence,
               ingested_at = now()
           UNPARAMETRIZED
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE JUNCTION process_events
         FROM ingested_events WHERE now() < ('2001-01-01T00:00:00Z' AS DATETIME)
         FILTER WHERE now() < ('2001-01-01T00:00:00Z' AS DATETIME)
@@ -123,8 +122,7 @@ Feature: Domain execution time
         TO clock_probes
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE JUNCTION apply_clock_probe
         FROM clock_probes
         UNPARAMETRIZED
@@ -196,8 +194,7 @@ Feature: Domain execution time
         TO calculations
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE JUNCTION calculate
         FROM calculations
         UNPARAMETRIZED
@@ -281,8 +278,7 @@ Feature: Domain execution time
         TO trigger_events
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE WASM PROCESSOR historical_time_output FROM trigger_events
         USING RESOURCE historical_time_guest VERSION 1
         FILE 'processors/filter_even.wasm'
@@ -291,8 +287,7 @@ Feature: Domain execution time
         MAX TABLE ELEMENTS 4096
         UNPARAMETRIZED
         TO generated_events
-          SET value = value
-        ON GLOBAL ERROR LOG;
+          SET value = value;
       CREATE WINDOW PROCESSOR summarize_generated FROM generated_events
         WIDTH 1s DURATION
         STEP 1s DURATION

@@ -25,7 +25,7 @@ module RubySuite
       completed("CREATE CLIENT PRODUCER INGESTOR #{ingestor} FROM SCHEMA suite_row " \
                 "MODE ACK SEQUENTIAL ACK TIMEOUT 60s RETRY POLICY BACKOFF 100ms MAX 1s " \
                 "ON QUIESCE SUSPEND TIMESTAMP NOW TO #{relay} INHERIT ALL UNPARAMETRIZED " \
-                'FLUSH IMMEDIATE ON GENERAL ERROR LOG;')
+                'FLUSH IMMEDIATE;')
       writing = producer(session, ingestor)
       begin
         submission = writing.submit(build(writing.schema, 71), cancel: RubySuite.deadline)

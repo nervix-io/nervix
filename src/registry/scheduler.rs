@@ -1162,6 +1162,11 @@ pub(crate) fn uniform_capabilities() -> NodeCapabilities {
         membership: nervix_arbitrary::Arbitrary::new(&[], nervix_arbitrary::Domain::Vocabulary)
             .node_membership_capabilities(),
         listeners: crate::application::ListenerSettings::default().bounds(),
+        cpu_permits: nervix_models::CpuPermitCapabilities {
+            data_path: std::num::NonZeroU64::MIN,
+            password: std::num::NonZeroU64::MIN,
+            control: std::num::NonZeroU64::MIN,
+        },
         cpu_count: Some(std::num::NonZeroU64::MIN),
         memory_bytes: Some(std::num::NonZeroU64::MIN),
         database_volume_bytes: 1 << 40,
@@ -1229,10 +1234,10 @@ mod tests {
     }
 
     use nervix_models::{
-        AckMode, CodecName, CreateIngestor, CreateJunction, EndpointName, GeneralErrorPolicy,
-        HttpEndpointIngestor, HttpIngestor, IngestorEntity, IngestorName, ModelName,
-        NodeParametrization, ProcessorInputs, SyslogIngestor, SyslogListenerIngestor,
-        WebsocketsEndpointIngestor, WebsocketsIngestor,
+        AckMode, CodecName, CreateIngestor, CreateJunction, EndpointName, HttpEndpointIngestor,
+        HttpIngestor, IngestorEntity, IngestorName, ModelName, NodeParametrization,
+        ProcessorInputs, SyslogIngestor, SyslogListenerIngestor, WebsocketsEndpointIngestor,
+        WebsocketsIngestor,
     };
     use nonzero_ext::nonzero;
 
@@ -1401,6 +1406,7 @@ mod tests {
                         mode: AckMode::Attached,
                         filter_where: None,
                         materialized_state: Vec::new(),
+                        error_arms: nervix_models::ErrorArms::NONE,
                     }),
                     placement(
                         "follow_b",
@@ -2131,7 +2137,7 @@ mod tests {
                             },
                         ),
                         timestamp_source: None,
-                        general_error_policy: GeneralErrorPolicy::Log,
+                        error_arms: nervix_models::ErrorArms::NONE,
 
                         filter_where: None,
                     }),
@@ -2252,7 +2258,7 @@ mod tests {
                             },
                         ),
                         timestamp_source: None,
-                        general_error_policy: GeneralErrorPolicy::Log,
+                        error_arms: nervix_models::ErrorArms::NONE,
 
                         filter_where: None,
                     }),

@@ -1,10 +1,10 @@
 //! Direct evidence for the one inference session a branch owns.
 //!
 //! Layer: test harness.
-//! Owns: worker classes and waiting admission of model loads and runs, session retention across
-//! abandoned waits, the definition changes that make a branch load its model again, row refusal
-//! and state atomicity, batched grouping and arrival order, chunking by working set, and the
-//! projection of native diagnostics.
+//! Owns: the data-path permits and waiting admission of model loads and runs, session retention
+//! across abandoned waits, the definition changes that make a branch load its model again, row
+//! refusal and state atomicity, batched grouping and arrival order, chunking by working set, and
+//! the projection of native diagnostics.
 //! Depends on: the production session owner and the generated ONNX fixtures.
 //! Must not know: graph scheduling, routes or registry implementation.
 
@@ -237,7 +237,7 @@ fn carried_values(session: &InferenceSession) -> Vec<f32> {
 }
 
 #[nervix_primitives::test]
-async fn a_model_loads_on_the_bulk_workers_and_runs_behind_the_data_path_semaphore() {
+async fn a_model_loads_and_runs_behind_the_data_path_semaphore() {
     let executor = Executor::default();
     let matrix = vec![fixed(2), fixed(3)];
     let prepared = prepared(
@@ -253,7 +253,7 @@ async fn a_model_loads_on_the_bulk_workers_and_runs_behind_the_data_path_semapho
         .load(&executor, &model("matrix_identity.onnx"), &prepared)
         .await
         .expect("the identity model loads");
-    assert_eq!(executor.snapshot().bulk_cpu.completed, 1);
+    assert_eq!(executor.snapshot().data_path.completed, 1);
 
     let matrix = RuntimeValue::Array(vec![f32s(&[1.0, 2.0, 3.0]), f32s(&[4.0, 5.0, 6.0])]);
     let run = session
@@ -272,10 +272,10 @@ async fn a_model_loads_on_the_bulk_workers_and_runs_behind_the_data_path_semapho
         vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0]
     );
     let snapshot = executor.snapshot();
+    // One job loaded the session and one ran the model.
     let data_path = snapshot.semaphore(CpuSemaphore::DataPath);
-    assert_eq!(data_path.admitted, 1);
-    assert_eq!(data_path.completed, 1);
-    assert_eq!(snapshot.data_cpu.admitted, 0);
+    assert_eq!(data_path.admitted, 2);
+    assert_eq!(data_path.completed, 2);
     assert_eq!(snapshot.bulk_memory.reserved_bytes, 0);
     assert_eq!(snapshot.relay_memory.reserved_bytes, 0);
 }
@@ -335,6 +335,10 @@ async fn one_admitted_job_runs_every_message_of_a_batch_one_at_a_time() {
         .load(&executor, &model("simple_score.onnx"), &prepared)
         .await
         .expect("the per-message model loads");
+    let loaded = executor
+        .snapshot()
+        .semaphore(CpuSemaphore::DataPath)
+        .completed;
     let run = session
         .run(
             &executor,
@@ -351,7 +355,8 @@ async fn one_admitted_job_runs_every_message_of_a_batch_one_at_a_time() {
         executor
             .snapshot()
             .semaphore(CpuSemaphore::DataPath)
-            .completed,
+            .completed
+            - loaded,
         1
     );
 }
@@ -384,8 +389,10 @@ async fn an_accepted_run_waits_for_a_data_path_permit_and_keeps_its_rows() {
     assert_eq!(run.accepted, vec![0]);
 }
 
+/// A session load is accepted work: with every data-path permit held, the first batch's load waits
+/// for one instead of failing, and the session is loaded once a permit frees.
 #[nervix_primitives::test]
-async fn the_first_batch_waits_for_bulk_room_to_load_its_session() {
+async fn the_first_batch_waits_for_a_data_path_permit_to_load_its_session() {
     let executor = single_worker_executor();
     let prepared = prepared(
         &executor,
@@ -397,13 +404,27 @@ async fn the_first_batch_waits_for_bulk_room_to_load_its_session() {
     .await;
     let mut session = InferenceSession::new(None);
     let path = model("simple_score.onnx");
-    crate::runtime::test_fixtures::accepted_work_after_cpu_room(
-        &executor,
-        CpuClass::Bulk,
-        session.load(&executor, &path, &prepared),
-    )
-    .await
-    .assured("the retained batch waits for its session");
+    let filled = FilledCpuPlace::fill(&executor, CpuSemaphore::DataPath).await;
+    {
+        let mut loading = std::pin::pin!(session.load(&executor, &path, &prepared));
+        while executor
+            .snapshot()
+            .semaphore(CpuSemaphore::DataPath)
+            .waiting
+            < 2
+        {
+            nervix_primitives::task::consume_budget().await;
+            assert!(
+                futures_util::poll!(loading.as_mut()).is_pending(),
+                "the load waits for a data-path permit instead of failing"
+            );
+            nervix_primitives::task::yield_now().await;
+        }
+        filled.release().await;
+        loading
+            .await
+            .assured("the retained batch's session loads once a permit frees");
+    }
     assert!(!session.needs_load());
 }
 
@@ -508,6 +529,10 @@ async fn a_batched_run_groups_messages_by_shape_and_keeps_their_arrival_order() 
             ("mask", sequence(&[[300.0, 3000.0]])),
         ],
     ]);
+    let loaded = executor
+        .snapshot()
+        .semaphore(CpuSemaphore::DataPath)
+        .completed;
     let run = session.run(&executor, &prepared, &batch).await;
     assert_eq!(run.accepted, vec![0, 1, 2]);
     let outputs = run.outputs.expect("three accepted messages");
@@ -522,7 +547,8 @@ async fn a_batched_run_groups_messages_by_shape_and_keeps_their_arrival_order() 
         executor
             .snapshot()
             .semaphore(CpuSemaphore::DataPath)
-            .completed,
+            .completed
+            - loaded,
         1
     );
 }

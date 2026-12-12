@@ -805,7 +805,7 @@ mod tests {
             route: MessageErrorRouteKey {
                 domain,
                 node: NodeRef::new(ModelKind::Emitter, named::<ModelName>("notifications")),
-                site: ErrorArmsSite::Emitter,
+                site: ErrorArmsSite::Node,
                 arm: ErrorArmPosition::of_index(0),
                 action: 0,
                 error_relay: named("emitter_errors"),

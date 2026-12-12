@@ -50,115 +50,120 @@ impl Runtime {
         let runtime = self.clone();
         let processor = processor.clone();
         executor
-            .run_cpu(CpuClass::Bulk, memory, move |mut memory, cancellation| {
-                let installed = routing
-                    .processor_plans
-                    .get(&NodeUnitRef::new(processor.clone(), unit))
-                    .ok_or_else(|| Report::new(ProcessorStatePageError::Unavailable))?;
-                let template = installed
-                    .template
-                    .processors
-                    .get(&processor.identifier)
-                    .ok_or_else(|| Report::new(ProcessorStatePageError::Unavailable))?;
-                let RelayProcessorOperationTemplate::Inferencer {
-                    state: Some(plan), ..
-                } = &template.operation
-                else {
-                    return Err(Report::new(ProcessorStatePageError::Unrestored));
-                };
-                let owners = assignment
-                    .checkpoint_owners
-                    .as_ref()
-                    .ok_or_else(|| Report::new(ProcessorStatePageError::Unavailable))?;
-                let mut captured = Vec::new();
-                // A read during repartitioning asks for every key this unit holds, with the
-                // inherited origin of each, so the reader can place keys the transition moves.
-                let mut catalog = match &selection.partition_exclusions {
-                    Some(_) => nervix_models::StateInspectionKeyCatalog::requested(),
-                    None => nervix_models::StateInspectionKeyCatalog::Unrequested,
-                };
-                // The first pass counts and identifies every selected branch and retains none of
-                // their publications, which only the branches the page returns tensors from need.
-                runtime
-                    .inner
-                    .state_replication_routing
-                    .visit_inferencers(|state| {
-                        cancellation
-                            .check()
-                            .change_context(ProcessorStatePageError::Admission)?;
-                        let Some(state) = state else {
-                            return Ok(());
-                        };
-                        let placement = &state.placement;
-                        if !inspected(placement, &expected, unit, selection.branch) {
-                            return Ok(());
-                        }
-                        let generation = state.generations.load();
-                        if generation.value.is_none() {
-                            return Ok(());
-                        }
-                        if let Some(key) = &placement.branch_key {
-                            if catalog.is_requested() {
-                                // Charge a sparse BTree node before inserting a fingerprint.
-                                let bytes =
-                                    u64::try_from(std::mem::size_of::<BranchKeyFingerprint>())
-                                        .assured("a fingerprint's size fits u64")
-                                        .checked_mul(16)
-                                        .ok_or_else(|| {
-                                            Report::new(ProcessorStatePageError::Admission)
-                                        })?;
-                                reserve(&mut memory, bytes)?;
-                                catalog.insert(key.fingerprint(), key.inherited_origin());
-                            }
-                            if let Some(excluded) = &selection.partition_exclusions
-                                && excluded.contains(&key.fingerprint())
-                            {
-                                return Ok(());
-                            }
-                        }
-                        super::super::processor_state_inspection::memory::VecGrowth::reserve(
-                            &mut memory,
-                            &mut captured,
-                        )?;
-                        captured.push(CapturedBranch::capture(
-                            state,
-                            &generation,
-                            &owners.replicas,
-                        )?);
-                        Ok(())
-                    })?;
-                // The selected unit registers at most one publication per typed branch key.
-                captured.sort_unstable_by(|left, right| {
-                    BranchKey::canonical_order(&left.key, &right.key)
-                });
-                let captured = page::CapturedBranches {
-                    branches: captured,
-                    catalog,
-                };
-                // The second pass reads again, with its publication, each branch the page returns
-                // tensors from, once the page has charged for retaining it, through the route its
-                // placement names.
-                let retain = |branch: &CapturedBranch| -> ReadResult<Option<RetainedBranch>> {
-                    let placement = RuntimeStatePlacement {
-                        branch_key: branch.key.clone(),
-                        ..expected.clone()
+            .run(
+                CpuForm::Behind(CpuSemaphore::Control),
+                memory,
+                move |mut memory, cancellation| {
+                    let installed = routing
+                        .processor_plans
+                        .get(&NodeUnitRef::new(processor.clone(), unit))
+                        .ok_or_else(|| Report::new(ProcessorStatePageError::Unavailable))?;
+                    let template = installed
+                        .template
+                        .processors
+                        .get(&processor.identifier)
+                        .ok_or_else(|| Report::new(ProcessorStatePageError::Unavailable))?;
+                    let RelayProcessorOperationTemplate::Inferencer {
+                        state: Some(plan), ..
+                    } = &template.operation
+                    else {
+                        return Err(Report::new(ProcessorStatePageError::Unrestored));
                     };
-                    let Some(state) = runtime
+                    let owners = assignment
+                        .checkpoint_owners
+                        .as_ref()
+                        .ok_or_else(|| Report::new(ProcessorStatePageError::Unavailable))?;
+                    let mut captured = Vec::new();
+                    // A read during repartitioning asks for every key this unit holds, with the
+                    // inherited origin of each, so the reader can place keys the transition moves.
+                    let mut catalog = match &selection.partition_exclusions {
+                        Some(_) => nervix_models::StateInspectionKeyCatalog::requested(),
+                        None => nervix_models::StateInspectionKeyCatalog::Unrequested,
+                    };
+                    // The first pass counts and identifies every selected branch and retains none of
+                    // their publications, which only the branches the page returns tensors from need.
+                    runtime
                         .inner
                         .state_replication_routing
-                        .inferencer(&placement)
-                    else {
-                        return Ok(None);
+                        .visit_inferencers(|state| {
+                            cancellation
+                                .check()
+                                .change_context(ProcessorStatePageError::Admission)?;
+                            let Some(state) = state else {
+                                return Ok(());
+                            };
+                            let placement = &state.placement;
+                            if !inspected(placement, &expected, unit, selection.branch) {
+                                return Ok(());
+                            }
+                            let generation = state.generations.load();
+                            if generation.value.is_none() {
+                                return Ok(());
+                            }
+                            if let Some(key) = &placement.branch_key {
+                                if catalog.is_requested() {
+                                    // Charge a sparse BTree node before inserting a fingerprint.
+                                    let bytes =
+                                        u64::try_from(std::mem::size_of::<BranchKeyFingerprint>())
+                                            .assured("a fingerprint's size fits u64")
+                                            .checked_mul(16)
+                                            .ok_or_else(|| {
+                                                Report::new(ProcessorStatePageError::Admission)
+                                            })?;
+                                    reserve(&mut memory, bytes)?;
+                                    catalog.insert(key.fingerprint(), key.inherited_origin());
+                                }
+                                if let Some(excluded) = &selection.partition_exclusions
+                                    && excluded.contains(&key.fingerprint())
+                                {
+                                    return Ok(());
+                                }
+                            }
+                            super::super::processor_state_inspection::memory::VecGrowth::reserve(
+                                &mut memory,
+                                &mut captured,
+                            )?;
+                            captured.push(CapturedBranch::capture(
+                                state,
+                                &generation,
+                                &owners.replicas,
+                            )?);
+                            Ok(())
+                        })?;
+                    // The selected unit registers at most one publication per typed branch key.
+                    captured.sort_unstable_by(|left, right| {
+                        BranchKey::canonical_order(&left.key, &right.key)
+                    });
+                    let captured = page::CapturedBranches {
+                        branches: captured,
+                        catalog,
                     };
-                    let generation = state.generations.load();
-                    if generation.value.is_none() {
-                        return Ok(None);
-                    }
-                    let retained = RetainedBranch::retain(&state, generation, &owners.replicas)?;
-                    Ok(Some(retained))
-                };
-                page::build(captured, retain, plan, after, bounds, memory, cancellation)
-            })
+                    // The second pass reads again, with its publication, each branch the page returns
+                    // tensors from, once the page has charged for retaining it, through the route its
+                    // placement names.
+                    let retain = |branch: &CapturedBranch| -> ReadResult<Option<RetainedBranch>> {
+                        let placement = RuntimeStatePlacement {
+                            branch_key: branch.key.clone(),
+                            ..expected.clone()
+                        };
+                        let Some(state) = runtime
+                            .inner
+                            .state_replication_routing
+                            .inferencer(&placement)
+                        else {
+                            return Ok(None);
+                        };
+                        let generation = state.generations.load();
+                        if generation.value.is_none() {
+                            return Ok(None);
+                        }
+                        let retained =
+                            RetainedBranch::retain(&state, generation, &owners.replicas)?;
+                        Ok(Some(retained))
+                    };
+                    page::build(captured, retain, plan, after, bounds, memory, cancellation)
+                },
+            )
             .await
             .change_context(ProcessorStatePageError::Admission)?
     }

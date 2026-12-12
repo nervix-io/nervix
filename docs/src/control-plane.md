@@ -544,7 +544,7 @@ operator `PAUSE` or `RESUME` statement.
   old ordering buffers before swapping. Relay materialized-state changes update membership in
   place. Emitter source-predicate, emitter, publishing-mode (including any confirmation window,
   timeout, or retry-policy variable), client, codec, envelope, construction, input-collection,
-  attachment, error arm and general error policy changes drain and replace only the affected emitter
+  attachment and error arm changes drain and replace only the affected emitter
   task, whether `SET TO` restates the destination or an operation changes one part of it in place.
   Every ingestor alteration quiesces and drains only the affected ingestor instances under their
   declared ingestor mode, then starts their desired ingestor configuration from the published
@@ -749,8 +749,8 @@ Before admission, restore verification measures the manifest and obtains a separ
 `restore_metadata` reservation for archive descriptions, parsing, planning copies and native
 conversion scratch. The default per-node ceiling is 2 GiB; raw resources and guest saves stay on
 disk. The verified description, parsed Models and reservation share one owner that encoding jobs
-retain until they finish, including cancellation. Parsing and the pure restore planner run on
-admitted bulk CPU workers. Native checkpoints stream into quota-owned files and use the same
+retain until they finish, including cancellation. Parsing and the pure restore planner run behind
+the node's control semaphore. Native checkpoints stream into quota-owned files and use the same
 bounded installation path as guest saves. The ordinary bulk budget stays at 32 MiB, with fixed
 2 MiB conversion I/O and installation jobs. [Restore Intake And
 Preparation](backup-and-restore-architecture.md#restore-intake-and-preparation) owns the preparation

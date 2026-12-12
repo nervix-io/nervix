@@ -31,8 +31,7 @@ Feature: HTTP endpoint ingestion
         INHERIT ALL
         PARAMETRIZED BY by_http_notifications
         SET user_id = message.user_id
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE SUBSCRIPTION notifications_subscription TO notifications;
         START;
       """
@@ -87,8 +86,7 @@ Feature: HTTP endpoint ingestion
         TO raw_metrics
         INHERIT ALL
         UNPARAMETRIZED
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
 
       CREATE SUBSCRIPTION raw_metrics_subscription TO raw_metrics;
       START;
@@ -164,8 +162,7 @@ Feature: HTTP endpoint ingestion
         INHERIT ALL
         PARAMETRIZED BY by_http_notifications
         SET user_id = message.user_id
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       CREATE SUBSCRIPTION notifications_subscription TO notifications;
       START;
       """
@@ -218,8 +215,7 @@ Feature: HTTP endpoint ingestion
         INHERIT ALL
         PARAMETRIZED BY by_http_notifications
         SET user_id = message.user_id
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE SUBSCRIPTION notifications_subscription TO notifications;
         START;
       """

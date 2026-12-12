@@ -163,8 +163,9 @@ const MYSQL_BOUNDS: DeclaredBounds = DeclaredBounds {
             },
         },
         DeclaredWait {
-            wait: "initial validation and each insert; also bounds opening or testing a \
-                   connection when shorter",
+            wait: "initial validation, preparing the insert and reading the table's columns in \
+                   the table check, and each insert; also bounds opening or testing a connection \
+                   when shorter",
             bound: WaitBound::Key {
                 key: DeadlineKey::Timeout,
                 omitted: OmittedDeadline::Unbounded,
@@ -172,8 +173,8 @@ const MYSQL_BOUNDS: DeclaredBounds = DeclaredBounds {
         },
     ],
     driver_limits: &[
-        "Without timeout_ms, initial validation after checkout and inserts have no operation \
-         deadline.",
+        "Without timeout_ms, initial validation after checkout, the table check and inserts have \
+         no operation deadline.",
         "Maximum connection age is checked on reuse, return and the driver's idle scan; active \
          inserts are not interrupted.",
         "TLS identity keys use the driver's RSA PKCS#1 private-key format.",

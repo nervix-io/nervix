@@ -296,6 +296,9 @@ payload, and a guest render within the processor's guest limits and the host's g
 A read takes the memory it needs from the bounded executor's classes, and a full class holds it
 back; a full class never refuses it. The owner captures and encodes a page within allowances of the
 state-read, restore metadata and bulk classes, taken in that order while it holds nothing of them.
+Every capture, encoding and decoding of a page that cannot yield and is larger than an inline job
+waits for the control permit, on the owner and on the reader, so a read never waits behind the data
+work whose state it reads, even while every data-path permit is held.
 The first row of a page is required, and the read waits for room for it; every later row joins only
 while the share has room for it now, so a page ends where the share's room ends, with complete
 counts and a continuation. A window no batch has reached since its unit was restored is still the
@@ -385,7 +388,8 @@ instance by at most the callback in progress.
 
 A render that fails is reported in its branch's entry, with the `state description` failure stage,
 or the stage of the operation that failed before it, and its diagnostic. It never latches the live
-instance, fails a checkpoint, applies `ON GLOBAL ERROR` or reaches a session as a runtime error.
+instance, fails a checkpoint, reaches the processor's error arms or reaches a session as a runtime
+error.
 [WASM Processor Guests](./wasm-processor-guests.md#state-description) owns the export, the payload
 and its validation; [Rust WASM Guest SDK](./wasm-guest-sdk.md#describing-state) owns
 `Processor::describe_state` and its empty default.

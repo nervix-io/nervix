@@ -35,13 +35,11 @@ Feature: Redis name resolution
         FROM redis_main CHANNEL 'dns_in_{{test_id}}' MODE NO ACK
         ON QUIESCE DROP DECODE USING notification_codec
         TO notifications INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE REDIS PUBSUB EMITTER redis_out FROM notifications
         TO redis_main CHANNEL 'dns_out_{{test_id}}'
         MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING notification_codec
-        INHERIT ALL FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        INHERIT ALL FLUSH IMMEDIATE;
       START;
       """
     Then Redis channel "dns_in_{{test_id}}" eventually has 1 subscribers
@@ -96,8 +94,7 @@ Feature: Redis name resolution
         FROM redis_main CHANNEL 'dns_in_{{test_id}}' MODE NO ACK
         ON QUIESCE DROP DECODE USING notification_codec
         TO notifications INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     Then within "30s" DESCRIBE INGESTOR "redis_in" on the leader node contains
@@ -145,13 +142,11 @@ Feature: Redis name resolution
         FROM redis_main CHANNEL 'dns_in_{{test_id}}' MODE NO ACK
         ON QUIESCE DROP DECODE USING notification_codec
         TO notifications INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE REDIS PUBSUB EMITTER redis_out FROM notifications
         TO redis_main CHANNEL 'dns_out_{{test_id}}'
         MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING notification_codec
-        INHERIT ALL FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        INHERIT ALL FLUSH IMMEDIATE;
       START;
       """
     Then within "30s" DESCRIBE INGESTOR "redis_in" on the leader node contains
@@ -195,13 +190,11 @@ Feature: Redis name resolution
         FROM redis_main CHANNEL 'dns_in_{{test_id}}' MODE NO ACK
         ON QUIESCE DROP DECODE USING notification_codec
         TO notifications INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE REDIS PUBSUB EMITTER redis_out FROM notifications
         TO redis_main CHANNEL 'dns_out_{{test_id}}'
         MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 1s ENCODE USING notification_codec
-        INHERIT ALL FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        INHERIT ALL FLUSH IMMEDIATE;
       START;
       """
     Then Redis channel "dns_in_{{test_id}}" eventually has 1 subscribers

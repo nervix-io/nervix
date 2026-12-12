@@ -1074,13 +1074,13 @@ mod tests {
 
     use meticulous::{OptionExt as _, ResultExt as _};
     use nervix_models::{
-        CodecName, CreateStatement, GeneralErrorPolicy, HttpIngestorEntity, HttpRequestHeader,
-        HttpRequestHeaderValue, IngestDeliveryKind, IngestQuiesceKind, IngestQuiesceOverflow,
-        IngestStartPosition, IngestorEntity, IngestorEntityKind, KafkaIngestor,
-        KafkaIngestorEntity, KafkaOffsetMode, Model, ModelKind, ModelName, MqttIngestMode,
-        MqttIngestor, MqttIngestorEntity, MqttQos, MqttSession, NatsIngestorEntity, NodeRef,
-        PulsarIngestor, PulsarIngestorEntity, PulsarSubscriptionOwnership, RedisIngestorEntity,
-        RequestedResourceVersion, Statement, WebsocketsIngestorEntity,
+        CodecName, CreateStatement, HttpIngestorEntity, HttpRequestHeader, HttpRequestHeaderValue,
+        IngestDeliveryKind, IngestQuiesceKind, IngestQuiesceOverflow, IngestStartPosition,
+        IngestorEntity, IngestorEntityKind, KafkaIngestor, KafkaIngestorEntity, KafkaOffsetMode,
+        Model, ModelKind, ModelName, MqttIngestMode, MqttIngestor, MqttIngestorEntity, MqttQos,
+        MqttSession, NatsIngestorEntity, NodeRef, PulsarIngestor, PulsarIngestorEntity,
+        PulsarSubscriptionOwnership, RedisIngestorEntity, RequestedResourceVersion, Statement,
+        WebsocketsIngestorEntity,
     };
     use nervix_plexus::statement::parse_statement;
     use strum::IntoEnumIterator as _;
@@ -1603,7 +1603,6 @@ mod tests {
             ingestor.routes[0].inherit = InheritDraft::All;
             ingestor.routes[0].parametrization.choose_unparametrized();
             ingestor.routes[0].flush = FlushDraft::Immediate;
-            ingestor.general_error = Some(GeneralErrorPolicy::Log);
             let statement = Statement::Create(CreateStatement::new(
                 Box::new(Model::<RequestedResourceVersion>::Ingestor(
                     ingestor.build().assured("complete ingestor builds"),

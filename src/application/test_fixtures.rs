@@ -522,7 +522,7 @@ fn model_of_kind(identifier_raw: &str, kind: ModelKind) -> Model {
                 codec: named("events_codec"),
             }),
             timestamp_source: None,
-            general_error_policy: nervix_models::GeneralErrorPolicy::Log,
+            error_arms: nervix_models::ErrorArms::NONE,
             filter_where: None,
         }),
         ModelKind::Emitter => Model::Emitter(CreateEmitter {
@@ -550,7 +550,6 @@ fn model_of_kind(identifier_raw: &str, kind: ModelKind) -> Model {
             batch: None,
             flush_policy: nervix_models::FlushPolicy::Immediate,
             error_arms: nervix_models::ErrorArms::NONE,
-            general_error_policy: nervix_models::GeneralErrorPolicy::Log,
             mode: AckMode::Attached,
             construction: nervix_models::RouteConstruction::default(),
             materialized_state: Vec::new(),
@@ -564,6 +563,7 @@ fn model_of_kind(identifier_raw: &str, kind: ModelKind) -> Model {
             mode: AckMode::Attached,
             filter_where: None,
             materialized_state: Vec::new(),
+            error_arms: nervix_models::ErrorArms::NONE,
         }),
         ModelKind::Deduplicator => Model::Deduplicator(CreateDeduplicator {
             labels: Default::default(),
@@ -576,6 +576,7 @@ fn model_of_kind(identifier_raw: &str, kind: ModelKind) -> Model {
             mode: AckMode::Attached,
             filter_where: None,
             materialized_state: Vec::new(),
+            error_arms: nervix_models::ErrorArms::NONE,
         }),
         ModelKind::WasmProcessor => Model::WasmProcessor(CreateWasmProcessor {
             labels: Default::default(),
@@ -591,7 +592,7 @@ fn model_of_kind(identifier_raw: &str, kind: ModelKind) -> Model {
                 max_memory_bytes: nonzero!(67_108_864u64),
                 max_table_elements: 4_096,
             },
-            global_error_policy: nervix_models::GeneralErrorPolicy::Log,
+            error_arms: nervix_models::ErrorArms::NONE,
             rejected_state_policy: Default::default(),
             mode: AckMode::Attached,
             filter_where: None,
@@ -963,6 +964,11 @@ async fn build_test_service_configured(
                         nervix_arbitrary::Domain::Vocabulary,
                     )
                     .node_membership_capabilities(),
+                    cpu_permits: nervix_models::CpuPermitCapabilities {
+                        data_path: std::num::NonZeroU64::MIN,
+                        password: std::num::NonZeroU64::MIN,
+                        control: std::num::NonZeroU64::MIN,
+                    },
                     listeners: crate::application::listener_settings::ListenerSettings::default()
                         .bounds(),
                     cpu_count: Some(std::num::NonZeroU64::MIN),

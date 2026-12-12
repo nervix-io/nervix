@@ -17,14 +17,14 @@ use std::fs;
 use nervix_models::{
     AckMode, AckWindow, ClientConfigEntry, ClientConfigSchemaError, ClientName, CodecName,
     CodecWireFormat, CreateClientHttp, CreateClientPrometheus, CreateClientS3, CreateClientSqs,
-    CreateWireSchema, EmitterEntityKind, ErrorArms, FlushPolicy, GeneralErrorPolicy,
-    HttpEndpointIngestor, HttpIngestor, HttpRequestFieldError, HttpRequestIngestMode,
-    HttpRequestIngestor, IcebergCatalog, IcebergTableEmitter, IngestorEntity, IngestorName,
-    JsonType, KafkaConsumerGroupName, KafkaEmitter, KafkaIngestMode, KafkaIngestor,
-    KafkaOffsetMode, KafkaTopicEmitter, KafkaTopicIngestor, LostInFlightAction::Resend,
-    MaterializedRelayState, MqttIngestMode, MqttIngestor, MqttQos, MqttSession, MqttTopicIngestor,
-    NatsEmitter, NatsSubjectEmitter, OtelAggregationTemporality, OtelLogsEmitter, OtelMetric,
-    OtelValueMapping, PostgresEmitter, PostgresTableEmitter, ProcessorInputs, ProcessorOutputs,
+    CreateWireSchema, EmitterEntityKind, ErrorArms, FlushPolicy, HttpEndpointIngestor,
+    HttpIngestor, HttpRequestFieldError, HttpRequestIngestMode, HttpRequestIngestor,
+    IcebergCatalog, IcebergTableEmitter, IngestorEntity, IngestorName, JsonType,
+    KafkaConsumerGroupName, KafkaEmitter, KafkaIngestMode, KafkaIngestor, KafkaOffsetMode,
+    KafkaTopicEmitter, KafkaTopicIngestor, LostInFlightAction::Resend, MaterializedRelayState,
+    MqttIngestMode, MqttIngestor, MqttQos, MqttSession, MqttTopicIngestor, NatsEmitter,
+    NatsSubjectEmitter, OtelAggregationTemporality, OtelLogsEmitter, OtelMetric, OtelValueMapping,
+    PostgresEmitter, PostgresTableEmitter, ProcessorInputs, ProcessorOutputs,
     PrometheusApiRootError, PulsarEmitter, PulsarEmitterEntity, PulsarTopicEmitter,
     RabbitMqEmitter, RabbitMqEmitterEntity, RabbitMqQueueEmitter, RetryPolicy,
     RouteParametrization, SentryEmitter, SentryEventEmitter, SignalingProtobufConfig,
@@ -937,7 +937,6 @@ fn emitter_header_invocations_are_rejected_for_unsupported_emitters() {
         },
         mode: AckMode::Attached,
         error_arms: nervix_models::ErrorArms::NONE,
-        general_error_policy: GeneralErrorPolicy::Log,
         construction: nervix_plexus::parse_route_construction(
             "INHERIT ALL INVOKE write_header(\"tenant\", input.tenant)",
         )
@@ -1043,7 +1042,6 @@ fn a_repeated_literal_header_write_is_refused_where_the_emitter_keeps_one_value_
         },
         mode: AckMode::Attached,
         error_arms: nervix_models::ErrorArms::NONE,
-        general_error_policy: GeneralErrorPolicy::Log,
         construction: nervix_plexus::parse_route_construction(
             "INHERIT ALL INVOKE write_header('route', 'a'), write_header('tenant', input.tenant), \
              write_header('route', 'b')",
@@ -1230,7 +1228,7 @@ fn mqtt_instances_greater_than_one_are_valid() {
                     },
                 ),
                 timestamp_source: None,
-                general_error_policy: GeneralErrorPolicy::Log,
+                error_arms: nervix_models::ErrorArms::NONE,
                 filter_where: None,
             }),
         ],
@@ -1314,7 +1312,7 @@ fn ingestor_timestamp_field_must_use_rfc3339_schema_type() {
                 timestamp_source: Some(IngestTimestampSource::At(
                     FieldName::parse("occurred_at").expect("valid field name"),
                 )),
-                general_error_policy: GeneralErrorPolicy::Log,
+                error_arms: nervix_models::ErrorArms::NONE,
 
                 filter_where: None,
             }),
@@ -1342,7 +1340,7 @@ fn client_ingestor(mode: nervix_models::ClientIngestMode) -> Model {
             rate_limits: nervix_models::RateLimits::NONE,
         }),
         timestamp_source: None,
-        general_error_policy: GeneralErrorPolicy::Log,
+        error_arms: nervix_models::ErrorArms::NONE,
         filter_where: None,
     })
 }
@@ -1830,7 +1828,7 @@ fn ingestor_route_validation_accepts_explicit_projection() {
                         },
                     ),
                     timestamp_source: None,
-                    general_error_policy: GeneralErrorPolicy::Log,
+                    error_arms: nervix_models::ErrorArms::NONE,
                     filter_where: None,
                 }),
             ],
@@ -1919,7 +1917,7 @@ fn ingestor_filter_map_compile_errors_are_reported_on_leader() {
                     },
                 ),
                 timestamp_source: None,
-                general_error_policy: GeneralErrorPolicy::Log,
+                error_arms: nervix_models::ErrorArms::NONE,
 
                 filter_where: None,
             }),
@@ -2019,7 +2017,7 @@ fn ingestor_inherit_all_except_rejects_required_uninitialized_field() {
                     },
                 ),
                 timestamp_source: None,
-                general_error_policy: GeneralErrorPolicy::Log,
+                error_arms: nervix_models::ErrorArms::NONE,
 
                 filter_where: None,
             }),
@@ -2299,7 +2297,7 @@ fn an_endpoint_ingestor_rejects_an_endpoint_of_the_other_type() {
                         },
                     ),
                     timestamp_source: None,
-                    general_error_policy: GeneralErrorPolicy::Log,
+                    error_arms: nervix_models::ErrorArms::NONE,
                     filter_where: None,
                 }),
             ],

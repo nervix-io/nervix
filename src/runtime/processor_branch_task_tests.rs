@@ -7,8 +7,8 @@ use std::time::Duration;
 
 use ahash::HashMap;
 use nervix_models::{
-    CommandExecutionReference, CreateSchema, GeneralErrorPolicy, ModelKind, ModelName, NodeRef,
-    ParseAsType, RelayName, SchemaField,
+    CommandExecutionReference, CreateSchema, ModelKind, ModelName, NodeRef, ParseAsType, RelayName,
+    SchemaField,
 };
 use nervix_primitives::{
     sync::{
@@ -40,7 +40,6 @@ fn reset_target_template(entity_kind: ModelKind, parametrized: bool) -> BranchTe
         parametrizer: parametrized.then(|| named("by_tenant")),
         branch_ttl: None,
         branch_max_branches: None,
-        general_error_policy: GeneralErrorPolicy::Log,
         relays: HashMap::default(),
         processors: HashMap::default(),
         wasm_state_reset: None,
@@ -194,8 +193,11 @@ async fn waiting_branch_task_for_test(
         let charge = executor
             .try_reserve(nervix_execution::MemoryClass::Relay, 1)
             .assured("the test's accepted job has one byte of working memory");
-        let mut run =
-            Box::pin(executor.run_cpu(nervix_execution::CpuClass::Data, charge, |_, _| ()));
+        let mut run = Box::pin(executor.run_behind(
+            nervix_execution::CpuSemaphore::DataPath,
+            charge,
+            |_, _| (),
+        ));
         assert!(futures_util::poll!(run.as_mut()).is_pending());
         ready
             .send(())
@@ -221,7 +223,7 @@ async fn waiting_branch_task_for_test(
 #[nervix_primitives::test]
 async fn a_planned_stop_waits_for_the_accepted_work_its_branch_holds() {
     let executor = single_worker_executor();
-    let filled = FilledCpuPlace::fill(&executor, nervix_execution::CpuClass::Data).await;
+    let filled = FilledCpuPlace::fill(&executor, nervix_execution::CpuSemaphore::DataPath).await;
     let (entry, ended) = waiting_branch_task_for_test(&executor).await;
     let (response, _answer) = oneshot::channel();
     entry
@@ -256,7 +258,7 @@ async fn a_planned_stop_waits_for_the_accepted_work_its_branch_holds() {
     ended
         .await
         .expect_err("the branch ended on its own, dropping its completion guard");
-    assert_eq!(executor.snapshot().data_cpu.waiting, 0);
+    assert_eq!(executor.snapshot().data_path.waiting, 0);
 }
 
 /// An enforced stop ends a branch at once, also a branch that waits for a worker with its command
@@ -265,7 +267,7 @@ async fn a_planned_stop_waits_for_the_accepted_work_its_branch_holds() {
 #[nervix_primitives::test]
 async fn an_enforced_stop_ends_a_waiting_branch_with_a_full_command_queue_at_once() {
     let executor = single_worker_executor();
-    let filled = FilledCpuPlace::fill(&executor, nervix_execution::CpuClass::Data).await;
+    let filled = FilledCpuPlace::fill(&executor, nervix_execution::CpuSemaphore::DataPath).await;
     let (entry, ended) = waiting_branch_task_for_test(&executor).await;
     let (response, _answer) = oneshot::channel();
     entry
@@ -297,7 +299,7 @@ async fn an_enforced_stop_ends_a_waiting_branch_with_a_full_command_queue_at_onc
         .expect_err("ending the task drops its unsent completion guard");
     assert_eq!(executor.snapshot().relay_memory.reserved_bytes, 0);
     filled.release().await;
-    assert_eq!(executor.snapshot().data_cpu.waiting, 0);
+    assert_eq!(executor.snapshot().data_path.waiting, 0);
 }
 
 #[cfg(feature = "shuttle")]
@@ -329,7 +331,7 @@ mod accepted_work_shuttle {
                     let executor = single_worker_executor();
                     let filled = FilledCpuPlace::fill_with_bulk_charge(
                         &executor,
-                        nervix_execution::CpuClass::Data,
+                        nervix_execution::CpuSemaphore::DataPath,
                     )
                     .await;
                     let (entry, ended) = waiting_branch_task_for_test(&executor).await;
@@ -366,7 +368,7 @@ mod accepted_work_shuttle {
                     ending
                         .await
                         .assured("the real registry ends or evicts its branch");
-                    releasing.await.assured("the occupied class is released");
+                    releasing.await.assured("the held permit is released");
                     ended
                         .await
                         .expect_err("the branch body ends and drops its completion guard");
@@ -376,19 +378,19 @@ mod accepted_work_shuttle {
                         .try_reserve(nervix_execution::MemoryClass::Relay, 1)
                         .assured("the probe's one-byte charge fits");
                     executor
-                        .run_cpu(nervix_execution::CpuClass::Data, probe, |_, _| ())
+                        .run_behind(nervix_execution::CpuSemaphore::DataPath, probe, |_, _| ())
                         .await
                         .assured("ending the branch withdraws its actual waiting job");
                     let snapshot = executor.snapshot();
                     assert_eq!(snapshot.relay_memory.reserved_bytes, 0);
                     assert_eq!(snapshot.bulk_memory.reserved_bytes, 0);
-                    assert_eq!(snapshot.data_cpu.running, 0);
-                    assert_eq!(snapshot.data_cpu.waiting, 0);
-                    // The branch may be withdrawn after admission but before a worker takes it.
-                    assert!((3..=4).contains(&snapshot.data_cpu.admitted));
-                    assert!((3..=4).contains(&snapshot.data_cpu.completed));
-                    assert!(snapshot.data_cpu.completed <= snapshot.data_cpu.admitted);
-                    assert!(snapshot.data_cpu.admitted - snapshot.data_cpu.completed <= 1);
+                    assert_eq!(snapshot.data_path.running, 0);
+                    assert_eq!(snapshot.data_path.waiting, 0);
+                    // The branch may be withdrawn after it was granted a permit but before it ran.
+                    assert!((3..=4).contains(&snapshot.data_path.admitted));
+                    assert!((3..=4).contains(&snapshot.data_path.completed));
+                    assert!(snapshot.data_path.completed <= snapshot.data_path.admitted);
+                    assert!(snapshot.data_path.admitted - snapshot.data_path.completed <= 1);
                 }
             });
         });
@@ -426,7 +428,6 @@ async fn processor_branch_tasks_are_created_and_reused_per_branch_key() {
         parametrizer: None,
         branch_ttl: None,
         branch_max_branches: None,
-        general_error_policy: GeneralErrorPolicy::Log,
         relays: [(
             named("projected_orders"),
             RelayProcessorRelayTemplate {
@@ -442,7 +443,6 @@ async fn processor_branch_tasks_are_created_and_reused_per_branch_key() {
                 processor: named("dedup_users"),
                 input_relays: vec![named("orders")],
                 input_collect_policies: HashMap::default(),
-                general_error_policy: GeneralErrorPolicy::Log,
                 from_where: HashMap::default(),
                 compiled_from_where: HashMap::default(),
                 filter_where: None,
@@ -1219,9 +1219,9 @@ async fn scheduled_processor_handoff_reports_a_failed_task_join() {
 }
 
 mod beside_a_waiting_batch {
-    //! A real processor branch answering its commands while one of its batches waits for a data
-    //! worker: the class the batch's program needs is held full, so the batch waits for as long as
-    //! the test keeps it full.
+    //! A real processor branch answering its commands while one of its batches waits for a
+    //! data-path permit: the semaphore the batch's program runs behind is held full, so the batch
+    //! waits for as long as the test keeps it full.
 
     use nervix_models::DiscardedWorkKind;
 
@@ -1249,8 +1249,9 @@ mod beside_a_waiting_batch {
         }
     }
 
-    /// A branch of `processor` whose every program runs on the one data worker of its executor.
-    async fn branch_on_one_worker(
+    /// A branch of `processor` whose every program runs behind the one data-path permit of its
+    /// executor.
+    async fn branch_on_one_permit(
         processor: FixtureProcessor,
     ) -> (ProcessorBranchFixture, nervix_execution::Executor) {
         let executor = single_worker_executor();
@@ -1258,30 +1259,30 @@ mod beside_a_waiting_batch {
             processor,
             FixtureExecution {
                 executor: executor.clone(),
-                on_workers: true,
+                behind_data_path: true,
             },
         )
         .await;
         (fixture, executor)
     }
 
-    /// Fills the data class, hands `batch` to the branch, and returns once the batch's program
-    /// waits behind the fill for the class's one worker.
+    /// Holds the data-path semaphore full, hands `batch` to the branch, and returns once the batch's
+    /// program waits behind the fill for the semaphore's one permit.
     async fn hand_a_batch_that_waits(
         fixture: &ProcessorBranchFixture,
         executor: &nervix_execution::Executor,
         batch: RelayRecordBatch,
     ) -> FilledCpuPlace {
-        let filled = FilledCpuPlace::fill(executor, nervix_execution::CpuClass::Data).await;
-        let waiting_before = executor.snapshot().data_cpu.waiting;
+        let filled = FilledCpuPlace::fill(executor, nervix_execution::CpuSemaphore::DataPath).await;
+        let waiting_before = executor.snapshot().data_path.waiting;
         fixture.hand(0, batch).await;
         timeout(PROMPTLY, async {
-            while executor.snapshot().data_cpu.waiting <= waiting_before {
+            while executor.snapshot().data_path.waiting <= waiting_before {
                 nervix_primitives::task::yield_now().await;
             }
         })
         .await
-        .expect("the batch's program waits for the data worker");
+        .expect("the batch's program waits for the data-path permit");
         assert!(fixture.holds_accepted_work());
         filled
     }
@@ -1319,13 +1320,13 @@ mod beside_a_waiting_batch {
         answer
     }
 
-    /// A reorderer branch whose batch waits for a data worker still answers an inspection, with the
+    /// A reorderer branch whose batch waits for a data-path permit still answers an inspection, with the
     /// whole batches it held before that batch, and both checkpoints, which publish nothing for a
     /// reorderer. A planned stop sent meanwhile waits for the batch, and the branch keeps
     /// answering inspections until the batch has finished.
     #[nervix_primitives::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_reorderer_answers_inspections_and_checkpoints_while_its_batch_waits_for_a_worker() {
-        let (fixture, executor) = branch_on_one_worker(FixtureProcessor::Reorderer {
+    async fn a_reorderer_answers_inspections_and_checkpoints_while_its_batch_waits_for_a_permit() {
+        let (fixture, executor) = branch_on_one_permit(FixtureProcessor::Reorderer {
             max_time: "1h",
             flush: FixtureFlush::Hourly,
         })
@@ -1343,7 +1344,7 @@ mod beside_a_waiting_batch {
 
         let copy = timeout(PROMPTLY, read_branch_state(&fixture.task, every_row()))
             .await
-            .expect("an inspection does not wait for the batch's worker")
+            .expect("an inspection does not wait for the batch's permit")
             .expect("a reorderer branch answers an inspection");
         assert_eq!(
             copy.events, 1,
@@ -1360,7 +1361,7 @@ mod beside_a_waiting_batch {
             let answer = checkpoint(&fixture, purpose).await;
             timeout(PROMPTLY, answer)
                 .await
-                .expect("a reorderer's checkpoint does not wait for the batch's worker")
+                .expect("a reorderer's checkpoint does not wait for the batch's permit")
                 .expect("the branch answers its checkpoint")
                 .expect("a reorderer's checkpoint publishes nothing and succeeds");
         }
@@ -1387,7 +1388,7 @@ mod beside_a_waiting_batch {
         filled.release().await;
         timeout(PROMPTLY, fixture.settled())
             .await
-            .expect("the batch finishes once its worker is free");
+            .expect("the batch finishes once its permit is free");
         let ended = fixture
             .task
             .task
@@ -1406,7 +1407,7 @@ mod beside_a_waiting_batch {
     /// deduplicator does not support, is refused at once.
     #[nervix_primitives::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_deduplicator_checkpoint_waits_for_its_batch_while_inspections_are_answered() {
-        let (fixture, executor) = branch_on_one_worker(FixtureProcessor::Deduplicator).await;
+        let (fixture, executor) = branch_on_one_permit(FixtureProcessor::Deduplicator).await;
         let filled = hand_a_batch_that_waits(
             &fixture,
             &executor,
@@ -1416,7 +1417,7 @@ mod beside_a_waiting_batch {
         let mut answer = checkpoint(&fixture, ProcessorCheckpointPurpose::BackupCut).await;
         let refused = timeout(PROMPTLY, read_branch_state(&fixture.task, every_row()))
             .await
-            .expect("an inspection does not wait for the batch's worker")
+            .expect("an inspection does not wait for the batch's permit")
             .expect_err("a deduplicator holds no rows an inspection reads");
         assert!(matches!(
             refused.current_context(),
@@ -1441,12 +1442,12 @@ mod beside_a_waiting_batch {
             .await;
     }
 
-    /// The drop that destroys the processor ends a branch whose batch waits for a data worker at
+    /// The drop that destroys the processor ends a branch whose batch waits for a data-path permit at
     /// once: the rows the branch held are released as done and counted, while the waiting batch is
     /// thrown away and its messages refused, so their source can send them again.
     #[nervix_primitives::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_drop_ends_a_branch_whose_batch_waits_for_a_worker_at_once() {
-        let (fixture, executor) = branch_on_one_worker(FixtureProcessor::Reorderer {
+    async fn a_drop_ends_a_branch_whose_batch_waits_for_a_permit_at_once() {
+        let (fixture, executor) = branch_on_one_permit(FixtureProcessor::Reorderer {
             max_time: "1h",
             flush: FixtureFlush::Hourly,
         })
@@ -1472,7 +1473,7 @@ mod beside_a_waiting_batch {
             ),
         )
         .await
-        .expect("a drop does not wait for the batch's worker");
+        .expect("a drop does not wait for the batch's permit");
         let released = answer
             .await
             .expect("the dropped branch reports what it released");

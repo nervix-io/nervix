@@ -26,7 +26,7 @@ use nervix_consensus::{
     CommandExecutionEffect, ConsensusError, LeaderTenure, LeadershipObservation,
     LicenseDecisionError, ReceivedLicenseDecision,
 };
-use nervix_execution::{CpuClass, MemoryClass};
+use nervix_execution::{CpuForm, CpuSemaphore, MemoryClass};
 use nervix_licensing_protocol::{
     problems::ProblemKind,
     requests::{RefreshState, Secret},
@@ -188,8 +188,8 @@ impl SessionServiceImpl {
         let kind = activate.kind;
         let state = basis.state;
         let prepared = executor
-            .run_cpu(
-                CpuClass::Control,
+            .run(
+                CpuForm::Behind(CpuSemaphore::Control),
                 reservation,
                 move |_reservation, cancellation| -> Result<CommandExecutionEffect, Report<LicensingOperationError>> {
                     cancellation
@@ -326,8 +326,8 @@ impl SessionServiceImpl {
             .await
             .change_context(LicensingOperationError::Admission)?;
         let received = executor
-            .run_cpu(
-                CpuClass::Control,
+            .run(
+                CpuForm::Behind(CpuSemaphore::Control),
                 reservation,
                 move |_reservation, cancellation| -> Result<ReceivedLicenseDecision, Report<LicensingOperationError>> {
                     cancellation

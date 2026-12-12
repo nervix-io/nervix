@@ -25,8 +25,7 @@ Feature: MySQL pool minimum
         MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s
         VALUES { "mysql_user_id" = input.user_id, "mysql_action" = input.action }
         BATCH MAX MESSAGES 10 MAX SIZE 1MiB
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     Then the stallable endpoint "mysql_counted" eventually accepts <minimum> connections

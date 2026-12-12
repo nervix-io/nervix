@@ -21,8 +21,8 @@ use thiserror::Error;
 
 use crate::{
     AckWindow, BatchUnavailability, ClientName, CodecName, EmitterBatchLegality, EmitterEntity,
-    EmitterName, EmitterRetryPolicy, ErrorArms, FlushPolicy, GeneralErrorPolicy,
-    InputCollectPolicy, ProcessorInputWhere, ProcessorInputs, RelayName,
+    EmitterName, EmitterRetryPolicy, ErrorArms, FlushPolicy, InputCollectPolicy,
+    ProcessorInputWhere, ProcessorInputs, RelayName,
 };
 
 #[derive(
@@ -45,9 +45,9 @@ pub struct CreateEmitter {
     /// message. A emitter whose [`EmitterEntity::batch_legality`] requires it never omits it.
     pub batch: Option<crate::EmitterBatchPolicy>,
     pub flush_policy: FlushPolicy,
-    /// What the emitter does with the errors of its rows, tried in the order it writes them.
+    /// What the emitter does with the errors of its rows, tried in the order it writes them. An
+    /// emitter has no routes, so this one list handles every error that names a row.
     pub error_arms: ErrorArms,
-    pub general_error_policy: GeneralErrorPolicy,
     #[serde(default)]
     pub mode: AckMode,
     #[serde(default)]
@@ -212,10 +212,6 @@ impl CreateEmitter {
             AlterEmitterOperation::DropBatch => self.drop_batch(),
             AlterEmitterOperation::SetFlush { flush_policy } => {
                 self.flush_policy = flush_policy.clone();
-                Ok(())
-            }
-            AlterEmitterOperation::SetGeneralError { policy } => {
-                self.general_error_policy = policy.clone();
                 Ok(())
             }
             AlterEmitterOperation::SetInstances { instances } => self.set_instances(*instances),
@@ -478,9 +474,6 @@ pub enum AlterEmitterOperation {
     DropBatch,
     SetFlush {
         flush_policy: FlushPolicy,
-    },
-    SetGeneralError {
-        policy: crate::GeneralErrorPolicy,
     },
     /// `SET INSTANCES <count>` or `SET INSTANCES PER PARTITION`.
     SetInstances {

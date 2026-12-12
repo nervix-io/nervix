@@ -126,6 +126,9 @@ pub enum PreflightError {
     },
     #[error("failed to load the name resolver configuration")]
     Resolver,
+    #[cfg(feature = "fips")]
+    #[error("the AWS-LC module of this FIPS server failed its start-up verification")]
+    CryptoModule,
 }
 
 /// What a node that passed its preflight starts with.
@@ -195,6 +198,13 @@ impl Preflight<'_> {
         self,
         protected_blocking: Option<BlockingRuntime>,
     ) -> Result<PreflightOutcome, Report<PreflightError>> {
+        // A FIPS server serves only on the FIPS module it was built with, in approved mode with its
+        // integrity test and self-tests passed, and refuses to start on anything else.
+        #[cfg(feature = "fips")]
+        let crypto_module = nervix_crypto::provider::verify_fips_module()
+            .change_context(PreflightError::CryptoModule)?;
+        #[cfg(not(feature = "fips"))]
+        let crypto_module = nervix_crypto::provider::module_status();
         self.settings
             .execution
             .validate()
@@ -227,9 +237,11 @@ impl Preflight<'_> {
         let memory_bytes = memory
             .limit()
             .and_then(|limit| std::num::NonZeroU64::new(limit.as_u64()));
-        let config = ExecutionSettings::resolve(self.settings.execution, cpu_count, memory_bytes)
-            .change_context(PreflightError::ExecutionLimits)?
-            .config();
+        let execution =
+            ExecutionSettings::resolve(self.settings.execution, cpu_count, memory_bytes)
+                .change_context(PreflightError::ExecutionLimits)?;
+        let cpu_permits = execution.permits.capabilities();
+        let config = execution.config();
         self.settings
             .listeners
             .validate_intake(config.budgets.intake)
@@ -237,7 +249,6 @@ impl Preflight<'_> {
         let runtime_threads = super::RuntimeThreadSettings::resolve(
             self.settings.runtime_threads,
             cpu_count,
-            config.workers,
             config.permits,
             config.connector_blocking_permits,
             memory_bytes,
@@ -333,6 +344,7 @@ impl Preflight<'_> {
             engines: self.settings.runtime.engine_capabilities(),
             connector_host: self.settings.runtime.connector_host.capabilities(),
             membership: self.settings.membership.capabilities(),
+            cpu_permits,
             listeners: self.settings.listeners.bounds(),
             cpu_count,
             memory_bytes,
@@ -352,6 +364,7 @@ impl Preflight<'_> {
             .await;
 
         info!(
+            crypto_module = ?crypto_module,
             capabilities = ?capabilities,
             properties = ?properties,
             memory = %memory,

@@ -43,6 +43,9 @@ pub(super) struct MessageErrorRemains<'a> {
     pub(super) partial_output: Option<&'a RuntimeRecordBatch>,
     pub(super) materialized_state: &'a HashMap<String, RuntimeValue>,
     pub(super) ingest_metadata: Option<&'a IngestFilterMapMetadata>,
+    /// The bytes of a payload that failed before it became rows, which an arm reads as
+    /// `error.payload`.
+    pub(super) payload: Option<&'a bytes::Bytes>,
 }
 
 /// Delivery context for one error. A failed output can carry its branch and time without a row.
@@ -73,6 +76,9 @@ pub(super) struct MessageErrorProgramScope<'a> {
     namespace_batches: Vec<(&'a str, &'a RuntimeRecordBatch)>,
     side_inputs: HashMap<String, RuntimeValue>,
     ingest_metadata: Option<&'a IngestFilterMapMetadata>,
+    /// The field of the `error` scope no scalar holds, the payload's bytes or null, as one
+    /// record.
+    error_record: RuntimeRecordBatch,
 }
 
 impl<'a> MessageErrorProgramScope<'a> {
@@ -85,6 +91,7 @@ impl<'a> MessageErrorProgramScope<'a> {
             partial_output,
             materialized_state,
             ingest_metadata,
+            payload,
         } = remains;
         let namespace_batches = match partial_output {
             Some(batch) => vec![("partial_output", batch)],
@@ -151,7 +158,16 @@ impl<'a> MessageErrorProgramScope<'a> {
             namespace_batches,
             side_inputs,
             ingest_metadata,
+            error_record: error_payload_record(payload),
         }
+    }
+
+    /// The namespaces whose fields a program reads from a record: what the failed operation left
+    /// of its output, and the payload's bytes.
+    fn namespaces(&self) -> Vec<(&str, &RuntimeRecordBatch)> {
+        let mut namespaces = self.namespace_batches.clone();
+        namespaces.push(("error", &self.error_record));
+        namespaces
     }
 
     /// Whether `condition` holds for the row: true, rather than false or null.
@@ -189,6 +205,7 @@ impl<'a> MessageErrorProgramScope<'a> {
         program: &CompiledProgramWithMaterializedInterest,
     ) -> error_stack::Result<nervix_vm::ExecutionResult, MessageErrorProgramError> {
         let keys = std::slice::from_ref(self.input.key);
+        let namespaces = self.namespaces();
         let lookup_columns = run
             .ack_timing
             .keep_alive_while_pending(
@@ -198,7 +215,7 @@ impl<'a> MessageErrorProgramScope<'a> {
                     program,
                     &FilterMapBatchInputs {
                         carrier: &self.carrier,
-                        namespace_batches: &self.namespace_batches,
+                        namespace_batches: &namespaces,
                         keys,
                         side_inputs: &self.side_inputs,
                         ingest_metadata: self.ingest_metadata,
@@ -223,7 +240,7 @@ impl<'a> MessageErrorProgramScope<'a> {
             &program.compiled.input_schema,
             &VmInputProjectionSources {
                 carrier: &self.carrier,
-                namespace_batches: &self.namespace_batches,
+                namespace_batches: &namespaces,
                 strict_namespaces: &["partial_output"],
                 keys,
                 side_inputs: &self.side_inputs,
@@ -263,6 +280,23 @@ impl<'a> MessageErrorProgramScope<'a> {
         }
         Ok(result)
     }
+}
+
+/// The one record of the `error` scope's `payload` field, which holds `payload`'s bytes, or null
+/// for a failure no refused payload stands for.
+fn error_payload_record(payload: Option<&bytes::Bytes>) -> RuntimeRecordBatch {
+    let field = arrow_schema::Field::new(
+        message_error_scope::PAYLOAD,
+        arrow_schema::DataType::Binary,
+        true,
+    );
+    let schema = StdArc::new(arrow_schema::Schema::new(vec![field]));
+    let bytes = payload.map(|payload| payload.as_ref());
+    let column: ArrayRef = StdArc::new(arrow_array::BinaryArray::from(vec![bytes]));
+    let records = RecordBatch::try_new(schema.clone(), vec![column])
+        .assured("one binary column of one row matches the one binary field declared above");
+    RuntimeRecordBatch::from_record_batch(schema, records)
+        .assured("a binary column is a type every runtime record holds")
 }
 
 /// A program evaluates one error even when it has no input fields.
@@ -416,6 +450,8 @@ mod tests {
                 partial_output: Some(partial_schema),
                 current_parametrization: ResolvedParametrization::unparametrized(),
                 allow_header_reads: false,
+                sides_optional: false,
+                ingest_metadata: None,
             },
             RuntimeVmCompileContext {
                 settings: offloaded_vm_settings(),
@@ -434,11 +470,12 @@ mod tests {
                 partial_output: Some(&partial_output),
                 materialized_state: &materialized_state,
                 ingest_metadata: None,
+                payload: None,
             },
         );
         let output = accepted_work_after_cpu_room(
             &executor,
-            nervix_execution::CpuClass::Data,
+            nervix_execution::CpuSemaphore::DataPath,
             scope.record(
                 ProgramRun {
                     executor: &executor,
@@ -506,6 +543,8 @@ mod tests {
                 partial_output: None,
                 current_parametrization: ResolvedParametrization::unparametrized(),
                 allow_header_reads: false,
+                sides_optional: false,
+                ingest_metadata: None,
             },
             RuntimeVmCompileContext {
                 settings: nervix_vm::VmSettings::default(),
@@ -543,6 +582,7 @@ mod tests {
                 partial_output: None,
                 materialized_state: &materialized_state,
                 ingest_metadata: None,
+                payload: None,
             },
         );
         let source = scope
@@ -629,6 +669,7 @@ mod tests {
                 partial_output: Some(&partial_output),
                 materialized_state: &materialized_state,
                 ingest_metadata: None,
+                payload: None,
             },
         );
         let executor = Executor::default();

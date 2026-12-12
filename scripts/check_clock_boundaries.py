@@ -151,6 +151,7 @@ def main() -> int:
         runtime_root / "ingestors/kafka.rs",
         runtime_root / "ingestors/connector.rs",
         runtime_root / "ingestors/connector_arriving.rs",
+        runtime_root / "ingestors/connector_rate_limit.rs",
         runtime_root / "ingestors/syslog.rs",
         runtime_root / "ingestors/websockets.rs",
     }

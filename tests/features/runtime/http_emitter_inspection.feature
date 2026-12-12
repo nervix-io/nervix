@@ -53,7 +53,7 @@ Feature: HTTP REQUEST emitter inspection, errors and metrics
       CREATE HTTP ENDPOINT INGESTOR outgoing_ingestor
         FROM outgoing_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING outbound_events_codec
-        TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT encoded_client CONFIG {
         'endpoint' = '{{http_receiver.encoded_api}}', 'timeout_ms' = 60000,
         'secret.api_token' = 's3cr3t-token'
@@ -80,8 +80,7 @@ Feature: HTTP REQUEST emitter inspection, errors and metrics
               error_code = error.class,
               operation = error.operation,
               operation_index = error.operation_index,
-              error_message = error.message
-        ON GENERAL ERROR LOG;
+              error_message = error.message;
       CREATE HTTP REQUEST EMITTER empty FROM outgoing
         TO empty_client
           METHOD 'POST'
@@ -99,8 +98,7 @@ Feature: HTTP REQUEST emitter inspection, errors and metrics
               error_code = error.class,
               operation = error.operation,
               operation_index = error.operation_index,
-              error_message = error.message
-        ON GENERAL ERROR LOG;
+              error_message = error.message;
       CREATE SUBSCRIPTION rejected_requests_subscription TO rejected_requests;
       START;
       """
@@ -245,7 +243,7 @@ Feature: HTTP REQUEST emitter inspection, errors and metrics
       | 3            |
 
   @http_emitter_inspection
-  Scenario Outline: ON GENERAL ERROR IGNORE never delivers an HTTP request whose endpoint has not accepted it
+  Scenario Outline: An emitter's ON ANY ERROR DROP never delivers an HTTP request whose endpoint has not accepted it
     Given Kafka is running
     And HTTP receiver "api" is running
     And HTTP receiver "api" answers with
@@ -278,8 +276,7 @@ Feature: HTTP REQUEST emitter inspection, errors and metrics
         TO outgoing
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE HTTP CLIENT api CONFIG {
         'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 60000
       };
@@ -288,7 +285,7 @@ Feature: HTTP REQUEST emitter inspection, errors and metrics
         TO api METHOD 'POST' PATH '/events'
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 100ms WITHOUT BODY
         FLUSH IMMEDIATE
-        ON GENERAL ERROR IGNORE;
+        ON ANY ERROR DROP;
       START;
       """
     Then Kafka consumer group "http_ignore_group_{{test_id}}" eventually has 1 consumers
@@ -299,7 +296,7 @@ Feature: HTTP REQUEST emitter inspection, errors and metrics
     Then HTTP receiver "api" eventually receives at least 2 requests
     And HTTP receiver "api" request 2 repeats request 1
     # The retried request is held until the scenario releases it, so it is pending for as long as
-    # these steps observe it: the emitter reports why, and the general error policy acknowledges
+    # these steps observe it: the emitter reports why, and its ON ANY ERROR DROP arm acknowledges
     # nothing, so the attached source's offset stays uncommitted past its one-second ACK TIMEOUT.
     And within "30s" DESCRIBE EMITTER "published" on the leader node contains
       """

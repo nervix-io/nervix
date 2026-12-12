@@ -526,7 +526,7 @@ Preparation then verifies and describes the archive under admitted memory, on wo
    and a description larger than the whole class is refused at once, before anything changes.
 3. **Description.** A second read decodes every record into the archive description under that
    reservation, with each domain's model text, at most 64 MiB.
-4. **Parsing.** Each domain's text is parsed as admitted bulk CPU work. Every statement must create
+4. **Parsing.** Each domain's text is parsed behind the node's control semaphore. Every statement must create
    one model, without `IF NOT EXISTS`; a failure names the domain, the statement's number and its
    line.
 
@@ -567,13 +567,13 @@ them:
   native row views and the decoded columns it keeps through installation from one `state_read`
   share, which it waits for while it holds nothing of that class; a load that outgrows its share
   gives everything back and loads again within the share it needed, rather than refusing further
-  groups. Row projection
-  and Arrow encoding share one admission and one bounded bulk CPU job, so projected columns never
-  wait for a second grant while retaining the first, and typed native identities convert only after
-  their allocation is charged.
+  groups. Row projection and Arrow encoding share one admission and one bounded job behind the
+  control semaphore, so projected columns never wait for a second grant while retaining the first,
+  and typed native identities convert only after their allocation is charged.
 - **Deduplicator keyspaces.** Every key group decodes under the exact Arrow schema the restored
-  `DEDUPLICATE ON` expressions give it, one bounded group at a time on the bulk CPU workers, charged to
-  bulk memory only while it converts. The conversion holds the keyspace as the runtime holds a
+  `DEDUPLICATE ON` expressions give it, one bounded group at a time, charged to bulk memory only
+  while it converts. The restoring task admits a group's keys in cooperative units of 1,024 rows,
+  yielding between them. The conversion holds the keyspace as the runtime holds a
   restored one, every key normalized in an expiry map, which is how a key the archive holds twice is
   found and refused; each key's entry, parts, values and serializer resolver are charged to
   `restore_metadata` as its group is admitted. The native checkpoint then streams from the resident
@@ -614,7 +614,7 @@ therefore grows with entry count, while strings and encoded checkpoint output st
 and received uploads retain their staged file and its disk quota through the storage job that reads
 them, including its cancellation.
 
-A full memory class or worker queue never fails a restore. Each conversion is one attempt within its
+A full memory class or held CPU permits never fail a restore. Each conversion is one attempt within its
 own share of bulk memory, which it waits for while it holds nothing of the class: a keyspace's share
 for its groups and its encoding; a window's, and a materialized relay's conversion or regrouping, for
 everything. Every bulk charge the attempt takes is drawn from its share, the archived sections it
@@ -653,7 +653,8 @@ with the bytes they need and the bytes the node has.
 
 The restore planner is a synchronous pure function. Its inputs are the statement, the archive
 description with its parsed Models, the existing users and domains, and the steps the restore
-already recorded; its output is the plan, or a typed refusal. It runs as admitted bulk CPU work.
+already recorded; its output is the plan, or a typed refusal. It runs behind the node's control
+semaphore.
 
 - **Scope.** `RESTORE CLUSTER` takes a cluster archive and every domain in it; `RESTORE DOMAIN` one
   domain of a cluster or domain archive, under its archived name or `AS` a new one.

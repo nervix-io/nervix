@@ -32,7 +32,7 @@ use arrow_schema::{DataType as ArrowDataType, Schema as ArrowSchema};
 use bytes::Bytes;
 use error_stack::{Report, ResultExt as _};
 use meticulous::OptionExt as _;
-use nervix_execution::{CpuClass, ExecutionError, Executor, MemoryClass};
+use nervix_execution::{CpuForm, CpuSemaphore, ExecutionError, Executor, MemoryClass};
 use nervix_models::ClientBatchDefect;
 use nervix_primitives::sync::StdArc;
 use thiserror::Error;
@@ -257,7 +257,7 @@ impl CompiledSchema {
     /// batch of this schema within `limits`; anything else is refused with the defect it has,
     /// checked before the columns it describes are allocated wherever the framing allows.
     ///
-    /// The decode runs on the executor's data workers under a relay charge. A full relay class
+    /// The decode runs behind the data-path semaphore under a relay charge. A full relay class
     /// holds the batch back until it has room: the producer's link takes nothing further meanwhile,
     /// which is the backpressure its client sees.
     pub async fn decode_client_batch(
@@ -286,17 +286,21 @@ impl CompiledSchema {
             .change_context(ClientBatchError::Busy)?;
         let expected = StdArc::clone(&self.arrow_schema);
         let decoded = executor
-            .run_cpu(CpuClass::Data, reservation, move |_charge, cancellation| {
-                cancellation
-                    .check()
-                    .change_context(ClientBatchError::Busy)?;
-                RuntimeRecordBatch::from_client_body(
-                    &body,
-                    &expected,
-                    limits.max_rows,
-                    decoded_limit,
-                )
-            })
+            .run(
+                CpuForm::Behind(CpuSemaphore::DataPath),
+                reservation,
+                move |_charge, cancellation| {
+                    cancellation
+                        .check()
+                        .change_context(ClientBatchError::Busy)?;
+                    RuntimeRecordBatch::from_client_body(
+                        &body,
+                        &expected,
+                        limits.max_rows,
+                        decoded_limit,
+                    )
+                },
+            )
             .await;
         match decoded {
             Ok(batch) => batch,

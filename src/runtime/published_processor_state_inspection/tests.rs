@@ -48,21 +48,25 @@ async fn page(
         Some((None, offset))
     };
     executor
-        .run_cpu(CpuClass::Bulk, memory, move |memory, cancellation| {
-            PublishedPage::build(
-                branches,
-                plan,
-                now,
-                after,
-                ProcessorStatePageBounds {
-                    rows,
-                    bytes: 1024 * 1024,
-                    reply: PageReply::Local,
-                },
-                memory,
-                cancellation,
-            )
-        })
+        .run(
+            nervix_execution::CpuForm::Inline,
+            memory,
+            move |memory, cancellation| {
+                PublishedPage::build(
+                    branches,
+                    plan,
+                    now,
+                    after,
+                    ProcessorStatePageBounds {
+                        rows,
+                        bytes: 1024 * 1024,
+                        reply: PageReply::Local,
+                    },
+                    memory,
+                    cancellation,
+                )
+            },
+        )
         .await
         .expect("the bounded job finishes")
         .expect("the fixture page builds")
@@ -580,21 +584,25 @@ async fn a_window_page_beyond_the_bulk_class_ends_where_it_runs_out_and_the_rest
             .try_reserve(MemoryClass::Bulk, 1)
             .expect("bounded fixture admission");
         let page = executor
-            .run_cpu(CpuClass::Bulk, memory, move |memory, cancellation| {
-                PublishedPage::build(
-                    vec![branch],
-                    read,
-                    Timestamp::from_unix_nanos(43),
-                    after,
-                    ProcessorStatePageBounds {
-                        rows: 1024,
-                        bytes: 64 * 1024 * 1024,
-                        reply: PageReply::Local,
-                    },
-                    memory,
-                    cancellation,
-                )
-            })
+            .run(
+                nervix_execution::CpuForm::Inline,
+                memory,
+                move |memory, cancellation| {
+                    PublishedPage::build(
+                        vec![branch],
+                        read,
+                        Timestamp::from_unix_nanos(43),
+                        after,
+                        ProcessorStatePageBounds {
+                            rows: 1024,
+                            bytes: 64 * 1024 * 1024,
+                            reply: PageReply::Local,
+                        },
+                        memory,
+                        cancellation,
+                    )
+                },
+            )
             .await
             .expect("the bounded job finishes")
             .expect("a page ends where the bulk class runs out instead of refusing the read");
@@ -667,21 +675,25 @@ async fn a_page_another_node_reads_sets_aside_its_reply_and_ends_sooner() {
             .try_reserve(MemoryClass::Bulk, 1)
             .expect("bounded fixture admission");
         let mut page = executor
-            .run_cpu(CpuClass::Bulk, memory, move |memory, cancellation| {
-                PublishedPage::build(
-                    vec![branch],
-                    read,
-                    Timestamp::from_unix_nanos(43),
-                    None,
-                    ProcessorStatePageBounds {
-                        rows: 1024,
-                        bytes: 64 * 1024 * 1024,
-                        reply,
-                    },
-                    memory,
-                    cancellation,
-                )
-            })
+            .run(
+                nervix_execution::CpuForm::Inline,
+                memory,
+                move |memory, cancellation| {
+                    PublishedPage::build(
+                        vec![branch],
+                        read,
+                        Timestamp::from_unix_nanos(43),
+                        None,
+                        ProcessorStatePageBounds {
+                            rows: 1024,
+                            bytes: 64 * 1024 * 1024,
+                            reply,
+                        },
+                        memory,
+                        cancellation,
+                    )
+                },
+            )
             .await
             .expect("the bounded job finishes")
             .expect("both pages answer with the rows that fit");

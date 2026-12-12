@@ -378,9 +378,9 @@ pub use names::{
 };
 pub use nervix_licensing_vocabulary::ActivationKind;
 pub use node_capabilities::{
-    ConnectorHostCapabilities, ConsensusCapabilities, DnsAddressFamilies, DnsCapabilities,
-    EngineCapabilities, InterconnectCapabilities, MembershipCapabilities, NodeCapabilities,
-    NodeCapabilityRecord, PeerReceiveBounds, ShutdownCapabilities,
+    ConnectorHostCapabilities, ConsensusCapabilities, CpuPermitCapabilities, DnsAddressFamilies,
+    DnsCapabilities, EngineCapabilities, InterconnectCapabilities, MembershipCapabilities,
+    NodeCapabilities, NodeCapabilityRecord, PeerReceiveBounds, ShutdownCapabilities,
 };
 pub use node_endpoint::{
     NodeEndpoint, NodeEndpointParseError, NodeServiceUrl, NodeServiceUrlParseError,
@@ -415,18 +415,20 @@ pub use prerequisites::{
     timing_text,
 };
 pub use processor::{
-    AlterDeduplicator, AlterDeduplicatorError, AlterDeduplicatorOperation, AlterJunction,
+    AlterCorrelator, AlterDeduplicator, AlterDeduplicatorError, AlterDeduplicatorOperation,
+    AlterErrorArmsError, AlterErrorArmsOperation, AlterInferencer, AlterJunction,
     AlterJunctionError, AlterProcessorError, AlterProcessorOperation, AlterReingestor,
     AlterReingestorError, AlterReorderer, AlterReordererError, AlterReordererOperation,
-    CorrelationTimeoutAction, CorrelationTimeoutPolicy, CorrelatorMatchPolicy, CreateCorrelator,
-    CreateDeduplicator, CreateInferencer, CreateJunction, CreateReingestor, CreateReorderer,
-    CreateWasmProcessor, CreateWindowProcessor, DescribeInferencer, DescribeWasmProcessor,
-    FlushPolicy, InferencerExecutionMode, InferencerStateBinding, InferencerStateInitial,
-    InferencerTensorDeclaration, InferencerTensorDimension, InferencerTensorElementType,
-    InferencerTensorMapping, InferencerTensorRepresentation, InferencerTensorSchema,
-    InferencerTensorSchemaError, InferencerWorkingMemory, InputCollectPolicy, ProcessorInputWhere,
-    ProcessorInputs, ProcessorOutput, ProcessorOutputs, WasmProcessorLimits,
-    WasmRejectedStatePolicy, WindowBound, WindowStateLimit,
+    AlterWasmProcessor, AlterWindowProcessor, CorrelationTimeoutAction, CorrelationTimeoutPolicy,
+    CorrelatorMatchPolicy, CreateCorrelator, CreateDeduplicator, CreateInferencer, CreateJunction,
+    CreateReingestor, CreateReorderer, CreateWasmProcessor, CreateWindowProcessor,
+    DescribeInferencer, DescribeWasmProcessor, FlushPolicy, InferencerExecutionMode,
+    InferencerStateBinding, InferencerStateInitial, InferencerTensorDeclaration,
+    InferencerTensorDimension, InferencerTensorElementType, InferencerTensorMapping,
+    InferencerTensorRepresentation, InferencerTensorSchema, InferencerTensorSchemaError,
+    InferencerWorkingMemory, InputCollectPolicy, ProcessorInputWhere, ProcessorInputs,
+    ProcessorOutput, ProcessorOutputs, WasmProcessorLimits, WasmRejectedStatePolicy, WindowBound,
+    WindowStateLimit,
 };
 pub use quiesce::{
     ActivationAction, ActivationImpact, ActualExecutionStepImpact, ActualQuiescence,
@@ -521,17 +523,17 @@ pub use statement::{
     DescribeResource, DescribeTransaction, DescribeUdf, DescribeWindowProcessor, DomainConfig,
     DomainLifecycleCommand, DomainPace, DomainStartPoint, DomainState, DomainStatus, DomainTick,
     DrainNode, DropModel, DropNode, DurationRounding, EmitterRetryPolicy, EndpointKind,
-    EndpointType, GeneralErrorPolicy, IngestTimestampSource, InspectionFormat, LookupQuery,
-    MaterializedRelayState, Model, ModelKind, NodeParametrization, PartitionSeed,
-    RelayParametrization, Relocation, RelocationMember, RelocationPreferenceOverride,
-    RelocationPreferenceStrategy, RelocationSelection, RelocationUnitSelection,
-    ResolvedCodecWireFormat, ResolvedParametrization, RetryPolicy, ShowClusterStatus, ShowCreate,
-    ShowEmitters, ShowIngestors, ShowNodes, ShowPlacements, ShowProcessorState,
-    ShowRelayMaterializedState, ShowTransactions, ShowUdfs, SignalingProtobufConfig,
-    SignalingProtocolOnConnect, SignalingStep, SignalingWaitStep, SignalingWireFormat, StartDomain,
-    StateInspectedProcessor, StateInspectionPageRequest, Statement, StopDomain,
-    SubscriptionBinding, SubscriptionDeliveryBehavior, SubscriptionLiteral, UncordonNode,
-    UniquelyKindedModel, UploadResource, VhostTlsResource, WireSchemaLookup, default_relay_buffer,
+    EndpointType, IngestTimestampSource, InspectionFormat, LookupQuery, MaterializedRelayState,
+    Model, ModelKind, NodeParametrization, PartitionSeed, RelayParametrization, Relocation,
+    RelocationMember, RelocationPreferenceOverride, RelocationPreferenceStrategy,
+    RelocationSelection, RelocationUnitSelection, ResolvedCodecWireFormat, ResolvedParametrization,
+    RetryPolicy, ShowClusterStatus, ShowCreate, ShowEmitters, ShowIngestors, ShowNodes,
+    ShowPlacements, ShowProcessorState, ShowRelayMaterializedState, ShowTransactions, ShowUdfs,
+    SignalingProtobufConfig, SignalingProtocolOnConnect, SignalingStep, SignalingWaitStep,
+    SignalingWireFormat, StartDomain, StateInspectedProcessor, StateInspectionPageRequest,
+    Statement, StopDomain, SubscriptionBinding, SubscriptionDeliveryBehavior, SubscriptionLiteral,
+    UncordonNode, UniquelyKindedModel, UploadResource, VhostTlsResource, WireSchemaLookup,
+    default_relay_buffer,
 };
 pub use timestamp::{AtomicTimestamp, Timestamp, TimestampError};
 pub use udf::{CreateUdf, UdfArgument, UdfLanguage, UdfReturn};

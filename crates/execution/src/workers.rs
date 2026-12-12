@@ -1,17 +1,14 @@
-//! One class's workers, the jobs waiting for them in the order they asked, and cancellation at the
-//! waiting-to-running boundary.
+//! The consensus store's ordered lane: its worker, the jobs waiting for it in the order they asked,
+//! and cancellation at the waiting-to-running boundary.
 //!
 //! Layer: engines and infrastructure.
-//! - **Owns.** A class's fixed workers, like the permits of a semaphore; the jobs waiting for one;
-//!   workers that take the next waiting job themselves, in the order the jobs asked; and the state a
-//!   job carries for its caller, handed back when the job never runs.
+//! - **Owns.** The lane's fixed worker; the jobs waiting for it; a worker that takes the next
+//!   waiting job itself, in the order the jobs asked; and the state a job carries for its caller,
+//!   handed back when the job never runs.
 //! - **Depends on.** Execution charges and cancellation, and the primitive boundary's mechanisms.
 //! - **Must not know.** What a job computes or which graph, domain or peer submitted it.
 
-use std::{
-    any::Any, collections::BTreeMap, fmt, num::NonZeroUsize, panic::AssertUnwindSafe,
-    time::Duration,
-};
+use std::{collections::BTreeMap, fmt, num::NonZeroUsize, panic::AssertUnwindSafe, time::Duration};
 
 use error_stack::Report;
 use meticulous::{OptionExt as _, ResultExt as _};
@@ -28,63 +25,54 @@ use nervix_recovery::NoReceiver as _;
 use thiserror::Error;
 
 use crate::{
-    BlockingRuntime, CapacityWaits, CpuClass,
+    BlockingRuntime, CapacityWaits,
     cancellation::{ArmedCancellation, CancelOnDrop, Cancellation},
     memory::Reservation,
 };
 
-#[derive(Debug, Clone, Copy)]
-pub(crate) enum QueueOwner {
-    Cpu(CpuClass),
-    Consensus,
-}
-
-impl QueueOwner {
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::Cpu(class) => class.as_str(),
-            Self::Consensus => "ordered consensus I/O",
-        }
-    }
-}
+/// The name a lane's failure reports.
+#[cfg_attr(
+    nervix_lint,
+    nervix::constant(fixed, reason = "names the one lane this module serves in its errors")
+)]
+const LANE: &str = "ordered consensus I/O";
 
 /// Why a job did not produce a value.
 ///
-/// Busy workers are not among the reasons. A class is a fixed number of workers, like the permits
-/// of a semaphore: a job that finds every worker busy waits for one, workers take waiting jobs in
-/// the order they asked, and nothing bounds how many jobs wait. The caller bounds its job's wait
+/// A busy worker is not among the reasons: a job that finds the lane busy waits for it, the lane
+/// takes waiting jobs in the order they asked, and nothing bounds how many jobs wait. The caller bounds its job's wait
 /// by dropping the future, which withdraws the job and returns its charge.
 #[derive(Debug, Error)]
 pub enum ExecutionError {
-    #[error("the {class} pool was shut down")]
+    #[error("the {class} executor was shut down")]
     PoolClosed { class: &'static str },
     #[error("the {class} job panicked")]
     JobPanicked { class: &'static str },
 }
 
-/// What one worker class is currently doing, and how much it has done.
+/// What the ordered lane is currently doing, and how much it has done.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct WorkerClassSnapshot {
+pub struct OrderedLaneSnapshot {
     pub workers: usize,
     pub running: usize,
-    /// Jobs waiting for a worker: each was handed to the class while every worker was busy, and no
+    /// Jobs waiting for the worker: each was handed to the lane while its worker was busy, and no
     /// worker has taken it yet. A job stops counting here once a worker takes it or its caller stops
     /// waiting.
     pub waiting: usize,
-    /// Jobs this class has admitted since the node started. A caller that must prove it submitted
+    /// Jobs this lane has admitted since the node started. A caller that must prove it submitted
     /// one job rather than several reads the difference across its own operation.
     pub admitted: u64,
     /// Jobs that have left a worker, whether they produced a value or the caller stopped waiting.
     pub completed: u64,
-    /// Time admitted jobs spent waiting for a worker of this class. Divided by `admitted` it is
-    /// the wait an operation of this class currently pays before it starts.
+    /// Time admitted jobs spent waiting for the lane's worker. Divided by `admitted` it is the wait
+    /// an operation on this lane currently pays before it starts.
     pub waited: Duration,
-    /// Time completed jobs spent holding a worker of this class.
+    /// Time completed jobs spent holding the lane's worker.
     pub worked: Duration,
 }
 
-/// A fixed number of workers and the jobs waiting for them. Cloning a worker or cancellation guard
-/// retains the complete class with one reference count.
+/// The lane's worker and the jobs waiting for it. Cloning a worker or cancellation guard retains the
+/// complete lane with one reference count.
 #[derive(Debug, Clone)]
 #[cfg_attr(
     nervix_lint,
@@ -92,7 +80,7 @@ pub struct WorkerClassSnapshot {
         bounded,
         reason = "one class retains the jobs waiting for its workers and cancels its exact \
                   waiting entries",
-        key = "one executor worker class",
+        key = "the consensus store's ordered lane",
         bound = "configured worker count; one insert, removal or selection per fence; no callback \
                  or await under the fence"
     )
@@ -112,7 +100,7 @@ pub struct OrderedConsensusIo {
 impl OrderedConsensusIo {
     pub(crate) fn new(runtime: BlockingRuntime, waits: Option<CapacityWaits>) -> Self {
         Self {
-            pool: WorkerPool::new(QueueOwner::Consensus, NonZeroUsize::MIN, runtime),
+            pool: WorkerPool::new(NonZeroUsize::MIN, runtime),
             waits,
         }
     }
@@ -136,7 +124,7 @@ impl OrderedConsensusIo {
     }
 
     #[doc(hidden)]
-    pub fn snapshot(&self) -> WorkerClassSnapshot {
+    pub fn snapshot(&self) -> OrderedLaneSnapshot {
         self.pool.snapshot()
     }
 }
@@ -147,13 +135,12 @@ impl OrderedConsensusIo {
     nervix::context(
         bounded,
         reason = "a class serializes submission with its workers' empty-to-idle transition",
-        key = "one executor worker class",
+        key = "the consensus store's ordered lane",
         bound = "configured worker count; one synchronous transition of the waiting jobs without \
                  callbacks"
     )
 )]
 struct PoolShared {
-    owner: QueueOwner,
     runtime: BlockingRuntime,
     workers: usize,
     // This fence only inserts, removes or selects one job. No callback, result destruction or
@@ -168,7 +155,7 @@ struct PoolShared {
     dispatches: AtomicU64,
 }
 
-/// How many of a class's workers are taken, and the jobs waiting for one in the order they asked.
+/// How many of the lane's workers are taken, and the jobs waiting for one in the order they asked.
 #[derive(Debug, Default)]
 struct Workers {
     next_id: u64,
@@ -177,10 +164,9 @@ struct Workers {
 }
 
 impl WorkerPool {
-    pub(crate) fn new(owner: QueueOwner, workers: NonZeroUsize, runtime: BlockingRuntime) -> Self {
+    pub(crate) fn new(workers: NonZeroUsize, runtime: BlockingRuntime) -> Self {
         Self {
             inner: Arc::new(PoolShared {
-                owner,
                 runtime,
                 workers: workers.get(),
                 state: Mutex::new(Workers::default()),
@@ -194,12 +180,12 @@ impl WorkerPool {
         }
     }
 
-    pub(crate) fn snapshot(&self) -> WorkerClassSnapshot {
+    pub(crate) fn snapshot(&self) -> OrderedLaneSnapshot {
         let (running, waiting) = {
             let state = self.inner.state.lock();
             (state.running, state.waiting.len())
         };
-        WorkerClassSnapshot {
+        OrderedLaneSnapshot {
             workers: self.inner.workers,
             running,
             waiting,
@@ -234,9 +220,7 @@ impl WorkerPool {
     }
 
     fn closed(&self, cause: oneshot::error::RecvError) -> Report<ExecutionError> {
-        Report::new(cause).change_context(ExecutionError::PoolClosed {
-            class: self.inner.owner.as_str(),
-        })
+        Report::new(cause).change_context(ExecutionError::PoolClosed { class: LANE })
     }
 
     /// Return once the job has been handed to a worker, waiting for one like every job when every
@@ -288,64 +272,6 @@ impl WorkerPool {
         started.await.map_err(|cause| self.closed(cause))?;
         drop(told);
         Ok(running)
-    }
-
-    /// Run `job` with `state`, which the job hands back with its outcome, waiting for a worker like
-    /// every job when every worker is busy. The state is the caller's again in `home` whenever the
-    /// job ends without the caller losing it: when the caller withdraws the job before a worker
-    /// takes it, and when the job returns. Only a job that panicked, or one a stopping runtime
-    /// abandoned, takes the state with it.
-    pub(crate) async fn run_carrying<S, T>(
-        &self,
-        waits: Option<&CapacityWaits>,
-        reservation: Reservation,
-        state: S,
-        home: &mut Option<S>,
-        job: impl FnOnce(S, Reservation, &Cancellation) -> (S, T) + Send + 'static,
-    ) -> Result<T, Report<ExecutionError>>
-    where
-        S: Send + 'static,
-        T: Send + 'static,
-    {
-        let ArmedCancellation { obligation, signal } = Cancellation::armed();
-        let (result, handle) = oneshot::channel();
-        let (started, has_started) = oneshot::channel();
-        let work = WaitingJob {
-            requested_at: Instant::now(),
-            started,
-            work: Box::new(CarryingJob {
-                state,
-                job,
-                reservation,
-                cancellation: signal,
-                result,
-            }),
-        };
-        let Admitted { id, admission } = self.admit(work);
-        // The withdrawal below removes the waiting job and takes its state back, so this guard only
-        // raises the job's cancellation once a worker has it.
-        let obligation = WaitingCancellation {
-            pool: Arc::clone(&self.inner),
-            id: None,
-            cancellation: Some(obligation),
-        };
-        let withdrawal = CarriedWithdrawal {
-            pool: &self.inner,
-            id,
-            home: Some(home),
-        };
-        let told = match (admission, waits) {
-            (Admission::Waiting, Some(waits)) => Some(waits.begin_wait()),
-            (Admission::Waiting, None) | (Admission::Taken, _) => None,
-        };
-        has_started.await.map_err(|cause| self.closed(cause))?;
-        drop(told);
-        let home = withdrawal.disarm();
-        let outcome = handle.await.map_err(|cause| self.closed(cause))?;
-        obligation.disarm();
-        let (state, value) = outcome?;
-        *home = Some(state);
-        Ok(value)
     }
 
     fn enqueue<T>(
@@ -428,7 +354,7 @@ impl PoolShared {
     fn dispatch(&self, mut worker: Worker) {
         #[cfg(test)]
         self.dispatches.fetch_add(1, Ordering::Relaxed);
-        let handle = self.runtime.dispatch(self.owner, move || worker.run_next());
+        let handle = self.runtime.dispatch(move || worker.run_next());
         // Each callback catches its own panic and completes its own result; the worker is detached.
         drop(handle);
     }
@@ -482,9 +408,6 @@ impl WaitingJob {
 )]
 trait Work: Send {
     fn execute(self: Box<Self>, worker: &mut Worker);
-
-    /// The state the job carries for its caller, handed back because the job will never run.
-    fn into_carried(self: Box<Self>) -> Option<Box<dyn Any + Send>>;
 }
 
 struct Job<T, F> {
@@ -516,9 +439,7 @@ where
         let outcome =
             match std::panic::catch_unwind(AssertUnwindSafe(|| job(reservation, &cancellation))) {
                 Ok(value) => Ok(value),
-                Err(_panic) => Err(Report::new(ExecutionError::JobPanicked {
-                    class: worker.pool.owner.as_str(),
-                })),
+                Err(_panic) => Err(Report::new(ExecutionError::JobPanicked { class: LANE })),
             };
         worker
             .pool
@@ -532,67 +453,6 @@ where
             .send(outcome)
             .means_peer_left("the caller awaiting an execution result");
     }
-
-    fn into_carried(self: Box<Self>) -> Option<Box<dyn Any + Send>> {
-        None
-    }
-}
-
-/// A job that carries state for its caller: the job hands it back with its outcome, and a job that
-/// never runs hands it back from its entry among those waiting.
-struct CarryingJob<S, T, F> {
-    state: S,
-    job: F,
-    reservation: Reservation,
-    cancellation: Cancellation,
-    result: oneshot::Sender<Result<(S, T), Report<ExecutionError>>>,
-}
-
-impl<S, T, F> Work for CarryingJob<S, T, F>
-where
-    S: Send + 'static,
-    T: Send + 'static,
-    F: FnOnce(S, Reservation, &Cancellation) -> (S, T) + Send + 'static,
-{
-    #[cfg_attr(
-        nervix_lint,
-        nervix::dispatch(reason = "invokes one caller-owned synchronous callback outside the \
-                                   waiting jobs' fence; the worker owns admission, cancellation \
-                                   and completion, not callback effects")
-    )]
-    fn execute(self: Box<Self>, worker: &mut Worker) {
-        let Self {
-            state,
-            job,
-            reservation,
-            cancellation,
-            result,
-        } = *self;
-        let started_at = Instant::now();
-        let outcome = match std::panic::catch_unwind(AssertUnwindSafe(|| {
-            job(state, reservation, &cancellation)
-        })) {
-            Ok(carried) => Ok(carried),
-            Err(_panic) => Err(Report::new(ExecutionError::JobPanicked {
-                class: worker.pool.owner.as_str(),
-            })),
-        };
-        worker
-            .pool
-            .worked_nanos
-            .fetch_add(elapsed_nanos(started_at), Ordering::AcqRel);
-        worker.pool.completed.fetch_add(1, Ordering::AcqRel);
-        // Publish the next selected job or the idle transition before the completed result. An
-        // observer of completion therefore sees the worker returned when no job waits.
-        worker.advance();
-        result
-            .send(outcome)
-            .means_peer_left("the caller awaiting an execution result");
-    }
-
-    fn into_carried(self: Box<Self>) -> Option<Box<dyn Any + Send>> {
-        Some(Box::new(self.state))
-    }
 }
 
 #[cfg_attr(
@@ -600,7 +460,7 @@ where
     nervix::context(
         bounded,
         reason = "each worker takes the next waiting job or returns its active place atomically",
-        key = "one executor worker class",
+        key = "the consensus store's ordered lane",
         bound = "one selection per bounded callback; no callback under the waiting jobs' fence"
     )
 )]
@@ -722,53 +582,6 @@ impl Drop for WaitingCancellation {
     }
 }
 
-/// A carrying job's entry among those waiting, removed when its caller stops waiting before a
-/// worker takes it; the state the job carried then goes back to the caller's `home`. Once a worker
-/// has the job, the state travels with it.
-#[cfg_attr(
-    nervix_lint,
-    nervix::context(
-        bounded,
-        reason = "a caller removes only its exact waiting carrying job when it withdraws, and \
-                  takes back the state that job carried",
-        key = "one admitted executor job",
-        bound = "one keyed removal; destruction and the state's return happen after the fence"
-    )
-)]
-struct CarriedWithdrawal<'a, S: 'static> {
-    pool: &'a Arc<PoolShared>,
-    id: u64,
-    /// The caller's home for the state, held until a worker has the job.
-    home: Option<&'a mut Option<S>>,
-}
-
-impl<'a, S: 'static> CarriedWithdrawal<'a, S> {
-    /// The worker has the job: nothing waits to be withdrawn, and `home` is the caller's again.
-    fn disarm(mut self) -> &'a mut Option<S> {
-        self.home
-            .take()
-            .verified("a withdrawal holds the caller's home until it is disarmed, once")
-    }
-}
-
-impl<S: 'static> Drop for CarriedWithdrawal<'_, S> {
-    fn drop(&mut self) {
-        let Some(home) = self.home.take() else {
-            return;
-        };
-        let withdrawn = self.pool.state.lock().waiting.remove(&self.id);
-        // Destroy the entry, and take back the state it carried, outside the fence.
-        if let Some(withdrawn) = withdrawn
-            && let Some(carried) = withdrawn.work.into_carried()
-        {
-            let state = carried
-                .downcast::<S>()
-                .verified("the withdrawn entry is the carrying job this guard admitted");
-            *home = Some(*state);
-        }
-    }
-}
-
 fn elapsed_nanos(started_at: Instant) -> u64 {
     u64::try_from(started_at.elapsed().as_nanos()).assured(
         "a node would have to run for 584 years for one wait or job to overflow nanosecond \
@@ -816,12 +629,12 @@ impl Drop for HeldWorker {
 }
 
 #[cfg(all(test, not(feature = "loom")))]
-fn test_pool(class: CpuClass, workers: NonZeroUsize) -> WorkerPool {
+fn test_pool(workers: NonZeroUsize) -> WorkerPool {
     let config = crate::ExecutionConfig::default()
         .validate()
         .expect("the default capacity fits");
     let runtime = BlockingRuntime::on_caller_runtime(config.blocking);
-    WorkerPool::new(QueueOwner::Cpu(class), workers, runtime)
+    WorkerPool::new(workers, runtime)
 }
 
 #[cfg(all(
@@ -841,14 +654,14 @@ mod worker_admission_checks {
     };
 
     use super::*;
-    use crate::{CpuClass, Executor, MemoryClass};
+    use crate::{Executor, MemoryClass};
 
     /// A job that finds every worker busy waits for one, however many jobs already wait, and runs
     /// once a worker takes it. It keeps its charge while it waits, and its owner is told it waits
     /// for exactly as long as it does.
     #[nervix_primitives::test]
     async fn a_job_that_finds_every_worker_busy_waits_for_one_and_its_owner_is_told() {
-        let pool = test_pool(CpuClass::Data, NonZeroUsize::MIN);
+        let pool = test_pool(NonZeroUsize::MIN);
         let executor = Executor::default();
         let waits = CapacityWaits::new();
         let occupied = HeldWorker::new(&pool);
@@ -913,7 +726,7 @@ mod worker_admission_checks {
     /// A job a free worker takes at once is not a wait for capacity: its owner is never told.
     #[nervix_primitives::test]
     async fn a_job_a_free_worker_takes_at_once_is_not_counted_as_waiting() {
-        let pool = test_pool(CpuClass::Data, NonZeroUsize::MIN);
+        let pool = test_pool(NonZeroUsize::MIN);
         let executor = Executor::default();
         let waits = CapacityWaits::new();
         let charge = executor
@@ -947,7 +760,7 @@ mod simulation_checks {
     };
 
     use super::*;
-    use crate::{CpuClass, Executor, MemoryClass};
+    use crate::{Executor, MemoryClass};
 
     fn one() -> NonZeroUsize {
         NonZeroUsize::MIN
@@ -955,7 +768,7 @@ mod simulation_checks {
 
     #[nervix_primitives::test]
     async fn dropped_waiting_jobs_return_their_charges_and_leave_no_waiting_job() {
-        let pool = test_pool(CpuClass::Data, one());
+        let pool = test_pool(one());
         let executor = Executor::default();
         let occupied = HeldWorker::new(&pool);
 
@@ -1007,7 +820,7 @@ mod simulation_checks {
 
     #[nervix_primitives::test]
     async fn waiting_jobs_take_the_worker_in_the_order_they_asked() {
-        let pool = test_pool(CpuClass::Data, one());
+        let pool = test_pool(one());
         let executor = Executor::default();
         let occupied = HeldWorker::new(&pool);
         let (completed, mut observed) = nervix_primitives::sync::mpsc::unbounded_channel();
@@ -1065,7 +878,7 @@ mod simulation_checks {
 
     #[nervix_primitives::test]
     async fn cancelled_running_job_keeps_its_charge_until_exit() {
-        let pool = test_pool(CpuClass::Control, one());
+        let pool = test_pool(one());
         let executor = Executor::default();
         let charge = executor
             .try_reserve(MemoryClass::Management, 8192)

@@ -101,9 +101,10 @@ use pulsar::{
     Authentication, ConsumerOptions as PulsarConsumerOptions, Pulsar, SubType as PulsarSubType,
     TokioExecutor, consumer::InitialPosition as PulsarInitialPosition,
 };
-use rcgen::{
-    BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, KeyPair, KeyUsagePurpose,
-    SanType, date_time_ymd,
+use rcgen_pq::{
+    BasicConstraints, CertificateParams, CertifiedIssuer, ExtendedKeyUsagePurpose, IsCa, KeyPair,
+    KeyUsagePurpose, PKCS_ECDSA_P256_SHA256, PKCS_ML_DSA_65, SanType, SignatureAlgorithm,
+    date_time_ymd,
 };
 use redis::{AsyncCommands, acl::Rule as AclRule};
 use rumqttc::{
@@ -633,9 +634,33 @@ fn uploads_resource(commands: &str) -> bool {
 }
 
 pub(crate) struct InterconnectTestCa {
-    certificate: rcgen::Certificate,
-    key: KeyPair,
+    issuer: CertifiedIssuer<'static, KeyPair>,
     pub(crate) path: PathBuf,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum InterconnectCertificateProfile {
+    Classical,
+    PostQuantum,
+}
+
+impl Default for InterconnectCertificateProfile {
+    fn default() -> Self {
+        if nervix_crypto::provider::module_mode() == nervix_crypto::provider::ModuleMode::Fips {
+            Self::PostQuantum
+        } else {
+            Self::Classical
+        }
+    }
+}
+
+impl InterconnectCertificateProfile {
+    fn algorithm(self) -> &'static SignatureAlgorithm {
+        match self {
+            Self::Classical => &PKCS_ECDSA_P256_SHA256,
+            Self::PostQuantum => &PKCS_ML_DSA_65,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -655,11 +680,14 @@ impl std::fmt::Debug for InterconnectTestCa {
 
 impl InterconnectTestCa {
     pub(crate) fn new(root: &TempDir) -> io::Result<Self> {
-        Self::new_in(root.path())
+        Self::new_in(root.path(), InterconnectCertificateProfile::default())
     }
 
     /// A fresh authority whose certificate is written into `directory`.
-    fn new_in(directory: &std::path::Path) -> io::Result<Self> {
+    fn new_in(
+        directory: &std::path::Path,
+        profile: InterconnectCertificateProfile,
+    ) -> io::Result<Self> {
         let mut params = CertificateParams::default();
         params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
         params.key_usages = vec![
@@ -667,15 +695,11 @@ impl InterconnectTestCa {
             KeyUsagePurpose::KeyCertSign,
             KeyUsagePurpose::CrlSign,
         ];
-        let key = KeyPair::generate().map_err(io::Error::other)?;
-        let certificate = params.self_signed(&key).map_err(io::Error::other)?;
+        let key = KeyPair::generate_for(profile.algorithm()).map_err(io::Error::other)?;
+        let issuer = CertifiedIssuer::self_signed(params, key).map_err(io::Error::other)?;
         let path = directory.join("interconnect-ca.pem");
-        std::fs::write(&path, certificate.pem())?;
-        Ok(Self {
-            certificate,
-            key,
-            path,
-        })
+        std::fs::write(&path, issuer.pem())?;
+        Ok(Self { issuer, path })
     }
 
     fn issue_node(
@@ -721,9 +745,9 @@ impl InterconnectTestCa {
             ExtendedKeyUsagePurpose::ServerAuth,
             ExtendedKeyUsagePurpose::ClientAuth,
         ];
-        let key = KeyPair::generate().map_err(io::Error::other)?;
+        let key = KeyPair::generate_for(self.issuer.key().algorithm()).map_err(io::Error::other)?;
         let certificate = params
-            .signed_by(&key, &self.certificate, &self.key)
+            .signed_by(&key, &self.issuer)
             .map_err(io::Error::other)?;
         let certificate_path = directory.join("interconnect.pem");
         let key_path = directory.join("interconnect-key.pem");
@@ -1142,6 +1166,7 @@ pub(crate) struct TestClusterConfig {
     pub transaction_max_source_bytes: u64,
     pub transaction_max_open: usize,
     pub grpc_mode: InternalTransportMode,
+    pub interconnect_certificate_profile: InterconnectCertificateProfile,
     /// The loopback family used by HTTP and WebSocket intake in this scenario.
     pub http_intake_ip: IpAddr,
     /// Whether the console's reserved port serves HTTP or HTTPS in this scenario.
@@ -1189,6 +1214,7 @@ impl Default for TestClusterConfig {
             transaction_max_source_bytes: 1024 * 1024,
             transaction_max_open: 1024,
             grpc_mode: InternalTransportMode::Http,
+            interconnect_certificate_profile: InterconnectCertificateProfile::default(),
             http_intake_ip: HOST,
             web_console_mode: InternalTransportMode::Http,
             graceful_shutdown_drain: false,
@@ -1310,7 +1336,8 @@ impl Cluster {
         truncate_test_log_once()?;
         init_tracing_to_file(std::path::Path::new(TEST_LOG_FILE))?;
         let storage = tempdir()?;
-        let interconnect_ca = InterconnectTestCa::new(&storage)?;
+        let interconnect_ca =
+            InterconnectTestCa::new_in(storage.path(), config.interconnect_certificate_profile)?;
         let roots = Arc::new(ClusterRoots {
             storage,
             live: LiveClusterRegistration::start(scenario),
@@ -5913,7 +5940,8 @@ impl NodeSpec {
     ) -> io::Result<()> {
         let directory = self.base_dir.join("additional-authority");
         std::fs::create_dir_all(&directory)?;
-        let additional = InterconnectTestCa::new_in(&directory)?;
+        let additional =
+            InterconnectTestCa::new_in(&directory, InterconnectCertificateProfile::default())?;
         let mut bundle = std::fs::read_to_string(&interconnect_ca.path)?;
         bundle.push_str(&std::fs::read_to_string(&additional.path)?);
         let bundle_path = self.base_dir.join("interconnect-ca-bundle.pem");

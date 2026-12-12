@@ -319,7 +319,6 @@ pub(super) struct ReordererFlushContext<'a> {
     pub(super) branch: &'a mut BranchRuntime,
     pub(super) node_kind: ModelKind,
     pub(super) processor: &'a ModelName,
-    pub(super) general_error_policy: &'a GeneralErrorPolicy,
     pub(super) output_routes: &'a mut RelayProcessorOutputsNode,
     pub(super) materialized_state: &'a [nervix_models::MaterializedStateDependency],
     pub(super) execution_now: Timestamp,
@@ -332,7 +331,6 @@ pub(super) async fn flush_branch_reorderer_output(
 ) {
     let node_kind = context.node_kind;
     let processor = context.processor;
-    let general_error_policy = context.general_error_policy;
     let output_routes = context.output_routes;
     let materialized_state = context.materialized_state;
     let execution_now = context.execution_now;
@@ -350,7 +348,6 @@ pub(super) async fn flush_branch_reorderer_output(
                 &branch.domain,
                 node_kind,
                 processor,
-                general_error_policy,
                 failure.batches.iter().flat_map(|batch| batch.acks.iter()),
                 &failure.error,
             );
@@ -364,7 +361,6 @@ pub(super) async fn flush_branch_reorderer_output(
             node_kind,
             entity_kind: ModelKind::Reorderer,
             processor,
-            general_error_policy,
             materialized_state: ProcessorMaterializedState::ResolvedAtDispatch(materialized_state),
             execution_now,
         },
@@ -964,7 +960,7 @@ mod tests {
         let executor = single_worker_executor();
         let output = accepted_work_after_cpu_room(
             &executor,
-            nervix_execution::CpuClass::Data,
+            nervix_execution::CpuSemaphore::DataPath,
             execute_program_with_selection_in_context(
                 &executor,
                 &program.program,

@@ -444,14 +444,17 @@ impl Runtime {
         /// What the ingestor binds from its domain's execution, read under one lookup.
         struct BindingExecution {
             routing: StdArc<DomainRoutingSnapshot>,
+            publication: SharedDomainRouting,
             generation: u64,
         }
         let BindingExecution {
             routing,
+            publication,
             generation,
         } = match self.inner.executions.get(domain) {
             Some(execution) => BindingExecution {
                 routing: execution.routing.staged(),
+                publication: execution.routing.shared(),
                 generation: execution.start_version,
             },
             None => {
@@ -514,6 +517,7 @@ impl Runtime {
         Ok(BoundIngestor {
             input,
             dependencies: IngestorDependencies {
+                routing: publication,
                 handles: self
                     .ingest_task_handles(domain, &ingestor.name, ingestor.unit)
                     .change_context_lazy(|| IngestorStartError::Bind {
@@ -541,10 +545,10 @@ mod tests {
         ClientConfigEntry, ClientName, ClusterNodeName, ClusterSchedule, CodecName,
         CodecWireFormat, CreateClientMqtt, CreateCodec, CreateIngestor, CreateJsonWireSchema,
         CreateRelay, CreateSchema, DomainConfig, DomainPace, DomainState, DomainStatus,
-        GeneralErrorPolicy, IngestorEntity, IngestorName, JsonType, MqttIngestMode, MqttIngestor,
-        MqttQos, MqttSession, MqttTopicIngestor, ParseAsType, ProcessorOutputs, RelayName,
-        RelayParametrization, RouteParametrization, ScheduledDomain, SchemaField, SchemaName,
-        WireSchemaField, WireSchemaName,
+        IngestorEntity, IngestorName, JsonType, MqttIngestMode, MqttIngestor, MqttQos, MqttSession,
+        MqttTopicIngestor, ParseAsType, ProcessorOutputs, RelayName, RelayParametrization,
+        RouteParametrization, ScheduledDomain, SchemaField, SchemaName, WireSchemaField,
+        WireSchemaName,
     };
     use nonzero_ext::nonzero;
 
@@ -671,7 +675,7 @@ mod tests {
                                 },
                             ),
                             timestamp_source: None,
-                            general_error_policy: GeneralErrorPolicy::Log,
+                            error_arms: nervix_models::ErrorArms::NONE,
                             filter_where: None,
                         })),
                     ],

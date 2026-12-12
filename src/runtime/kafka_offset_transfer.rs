@@ -23,7 +23,7 @@ use arch_into::ArchInto as _;
 use error_stack::{Report, ResultExt as _};
 use futures_util::{StreamExt as _, stream};
 use meticulous::{OptionExt as _, ResultExt as _};
-use nervix_execution::{CpuClass, MemoryClass};
+use nervix_execution::{CpuForm, CpuSemaphore, MemoryClass};
 use nervix_interconnect::{
     DescribeKafkaOffsets, KafkaOffsetRevision, RemoteOperationFailure, RemoteOperationSubject,
     StreamHandlerError, StreamingResponse, SyncKafkaOffsets,
@@ -388,8 +388,8 @@ impl Runtime {
         let installer = installer.clone();
         self.inner
             .executor
-            .run_cpu(
-                CpuClass::Bulk,
+            .run(
+                CpuForm::Behind(CpuSemaphore::DataPath),
                 decode_charge,
                 move |_charge, cancellation| {
                     cancellation

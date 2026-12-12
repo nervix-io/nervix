@@ -20,7 +20,7 @@ Feature: Bounded typed reorderer and correlator state inspection
       CREATE HTTP ENDPOINT INGESTOR notifications FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
         TO incoming INHERIT ALL PARAMETRIZED BY by_region SET region = message.region
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE REORDERER held_notifications
         FROM incoming
         BY input.sequence
@@ -177,11 +177,11 @@ Feature: Bounded typed reorderer and correlator state inspection
       CREATE HTTP ENDPOINT INGESTOR order_ingestor FROM order_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING order_codec
         TO orders INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE HTTP ENDPOINT INGESTOR payment_ingestor FROM payment_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING payment_codec
         TO payments INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE CORRELATOR settle_orders
         LEFT FROM orders
         RIGHT FROM payments
@@ -310,7 +310,7 @@ Feature: Bounded typed reorderer and correlator state inspection
       CREATE HTTP ENDPOINT INGESTOR notifications FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
         TO incoming INHERIT ALL PARAMETRIZED BY by_region SET region = message.region
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE REORDERER steady_notifications
         FROM incoming
         BY input.sequence
@@ -383,7 +383,7 @@ Feature: Bounded typed reorderer and correlator state inspection
       CREATE HTTP ENDPOINT INGESTOR notifications FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
         TO incoming INHERIT ALL PARAMETRIZED BY by_region SET region = message.region
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE REORDERER held_notifications
         FROM incoming
         BY input.sequence
@@ -438,6 +438,7 @@ Feature: Bounded typed reorderer and correlator state inspection
       """
       persistent state: false
       replicated state: false
+      error arms: none
       outputs: 1
       output 0: into=ordered construction=present parametrized_by=NODE-WIDE flush=1h max-batch-size=1MiB
       output 0 error arms: none
@@ -454,6 +455,7 @@ Feature: Bounded typed reorderer and correlator state inspection
       """
       persistent state: false
       replicated state: false
+      error arms: none
       outputs: 1
       output 0: into=settled construction=present parametrized_by=NODE-WIDE flush=IMMEDIATE
       output 0 error arms: none
@@ -503,7 +505,7 @@ Feature: Bounded typed reorderer and correlator state inspection
       CREATE HTTP ENDPOINT INGESTOR events FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 4MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO incoming INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE REORDERER held
         FROM incoming
         BY input.value
@@ -558,7 +560,7 @@ Feature: Bounded typed reorderer and correlator state inspection
       CREATE HTTP ENDPOINT INGESTOR events FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 4MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO incoming INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE REORDERER held
         FROM incoming
         BY input.value
@@ -591,7 +593,7 @@ Feature: Bounded typed reorderer and correlator state inspection
       | 3            |
 
   @processor_state_inspection
-  Scenario Outline: A reorderer answers inspections while one branch's batch waits for a data worker on <cluster_size> nodes
+  Scenario Outline: A reorderer answers inspections while one branch's batch waits for a data-path permit on <cluster_size> nodes
     Given node-1 starts with vm-inline-row-limit = 0
     And node-2 starts with vm-inline-row-limit = 0
     And node-3 starts with vm-inline-row-limit = 0
@@ -614,7 +616,7 @@ Feature: Bounded typed reorderer and correlator state inspection
       CREATE HTTP ENDPOINT INGESTOR notifications FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
         TO incoming INHERIT ALL PARAMETRIZED BY by_region SET region = message.region
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE REORDERER held_notifications
         FROM incoming
         BY input.sequence
@@ -648,10 +650,10 @@ Feature: Bounded typed reorderer and correlator state inspection
       {"region":"east","sequence":2}
       """
     Then processor "reorderer" "held_notifications" has accepted its paused input
-    When accepted-work CPU place "data" is full on every node
+    When accepted-work CPU place "data-path" is full on every node
     And processor "reorderer" "held_notifications" first polls its paused input
     And processor "reorderer" "held_notifications" resumes its paused input
-    # The east branch's batch waits for a data worker for its order key. Its branch answers every
+    # The east branch's batch waits for a data-path permit for its order key. Its branch answers every
     # read at once with the rows it held before that batch, while the batch keeps waiting.
     Then within "5s" client "reader" sees reorderer "held_notifications" hold 4 rows
     And the last processor state counts 4 rows in 2 branches
@@ -674,7 +676,7 @@ Feature: Bounded typed reorderer and correlator state inspection
       | 3            |
 
   @processor_state_inspection
-  Scenario: A reorderer's relocation waits for a batch that waits for a data worker while its branches keep answering inspections
+  Scenario: A reorderer's relocation waits for a batch that waits for a data-path permit while its branches keep answering inspections
     Given node-1 starts with vm-inline-row-limit = 0
     And node-2 starts with vm-inline-row-limit = 0
     And node-3 starts with vm-inline-row-limit = 0
@@ -705,7 +707,7 @@ Feature: Bounded typed reorderer and correlator state inspection
       CREATE HTTP ENDPOINT INGESTOR notifications FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
         TO incoming INHERIT ALL PARAMETRIZED BY by_region SET region = message.region
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE REORDERER held_notifications
         FROM incoming
         BY input.sequence
@@ -735,11 +737,11 @@ Feature: Bounded typed reorderer and correlator state inspection
       {"region":"east","sequence":1}
       """
     Then processor "reorderer" "held_notifications" has accepted its paused input
-    When accepted-work CPU place "data" is full on every node
+    When accepted-work CPU place "data-path" is full on every node
     And processor "reorderer" "held_notifications" first polls its paused input
     And processor "reorderer" "held_notifications" resumes its paused input
     # A planned move costs backpressure, never data: the relocation drains the batch the east branch
-    # accepted, so it waits for that batch's data worker. Meanwhile both branches keep answering
+    # accepted, so it waits for that batch's data-path permit. Meanwhile both branches keep answering
     # every read with the rows they held before that batch.
     When these Plexus commands begin executing in the background as "move"
       """
@@ -799,7 +801,7 @@ Feature: Bounded typed reorderer and correlator state inspection
       CREATE HTTP ENDPOINT INGESTOR incoming_orders FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO orders INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE CORRELATOR pairing LEFT FROM orders RIGHT FROM payments
         CORRELATE WHERE left.id = right.id MATCH EARLIEST MAX TIME 10m
         ON CORRELATION TIMEOUT DROP, DROP

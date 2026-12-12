@@ -120,9 +120,9 @@ families for ingestors and emitters. Nervix also records these raw metric famili
 - `nervix_branch_evictions_total`: total branches evicted on the physical node, split by
   `reason="lru"` or `reason="ttl"`
 - `nervix_message_errors_total{domain,node_kind,node,class,operation}`: total message errors each
-  graph node handled, every record offered to a route's error arms and every payload an ingestor's
-  codec, connector or `RATE LIMIT` rejected, whatever was done with them. A failure
-  that ends a node's work without a record, which only `ON GENERAL ERROR` reports, is not counted
+  graph node handled, every record offered to a route's or a node's own error arms and every
+  payload an ingestor's codec, connector or `RATE LIMIT` rejected, whatever was done with them. A
+  batch failure, which ends a node's work without a record and is always reported, is not counted
   here. `class` is one of the eleven [error
   classes](./errors-and-diagnostics.md#the-message-error-record) (`codec`, `validation`,
   `evaluation`, `limit`, `destination_limit`, `refused`, `unavailable`, `throttled`, `timeout`,
@@ -414,8 +414,8 @@ identifier.
 
 `class` is the traffic class on transport series — `management`, `commands`, `replication`, `relay`,
 or `bulk` — and the execution class on admission series — `management`, `commands`, `relay`, `bulk`,
-`state_read`, `state_read_cache`, `bulk_window`, `restore_metadata`, `credentials` for memory, and `control_cpu`, `data_cpu` and
-`bulk_cpu` for CPU workers. `semaphore` names a CPU semaphore: `data_path` or `password`. Execution byte-limit
+`state_read`, `state_read_cache`, `bulk_window`, `restore_metadata` and `credentials` for memory.
+`semaphore` names a CPU semaphore: `data_path`, `password` or `control`. Execution byte-limit
 series use `operation` values `relay_encoded`, `relay_decoded`, `relay_scratch` and `bulk_chunk`.
 On transport series, `operation` is the reserved request subquota: `shared`, `append`, `resource`, `snapshot`,
 `discovery`, `liveness`, `progress`, `admission`, `cancellation`, or `terminal`.
@@ -510,29 +510,21 @@ lifetimes when a broker stops answering.
   class was closed. A charge that waits for room is not refused, and an optional charge that finds
   no room, such as a retained read view, is not counted.
 - `nervix_execution_operation_limit_bytes` and `nervix_execution_resident_replication_batches`: resolved relay/bulk byte ceilings and replication window.
-- `nervix_execution_workers` and `nervix_execution_jobs_running`: how many jobs one class may have
-  on the blocking pool at once, and how many it holds. Workers and memory capacities report the
-  actual [resolved execution settings](node-settings.md#execution-capabilities).
-- `nervix_execution_jobs_waiting`: jobs that found every worker of their class busy and wait for
-  one. Every job waits this way, requests included, and nothing bounds how many wait, so a nonzero
-  value is backpressure, never loss: workers take the waiting jobs in the order they asked, and a
-  caller that stops waiting gives up its turn
-- `nervix_execution_jobs_total` and `nervix_execution_jobs_completed_total`: jobs admitted and jobs
-  that left a worker. No job is refused for busy workers
 
 For `state_read_cache`, an optional retained view that finds no room is not retained, and the
 generator still returns a complete uncached read using `state_read` admission. Active decoded
 snapshots hold that class until a state is built from them, or through source evaluation and
 dispatch, and a reopened window until its rows are the running window's. Both read
 classes default to the relay budget, accept independent overrides and count separately in the startup total.
-- `nervix_execution_job_queue_seconds_total` and `nervix_execution_job_work_seconds_total`: time
-  admitted jobs spent waiting for a worker, and time completed jobs spent holding one
+
 - `nervix_execution_permits` and `nervix_execution_permit_jobs_running`: how many jobs one CPU
   semaphore lets run on the blocking pool at once, and how many permits are held now, by running
-  jobs or by jobs granted one that their task has not taken yet. The permits report the actual
-  [resolved execution settings](node-settings.md#execution-capabilities).
+  jobs or by jobs granted one that their task has not taken yet. The permits and memory capacities
+  report the actual [resolved execution settings](node-settings.md#execution-capabilities), such as
+  `nervix_execution_permits{semaphore="control"}`, one by default.
 - `nervix_execution_permit_jobs_waiting`: jobs that found every permit of their semaphore held and
-  wait for one, until their task takes the permit granted to them. Every job waits this way, and nothing bounds how many wait, so a nonzero value is
+  wait for one, until their task takes the permit granted to them. Every job waits this way,
+  requests included, and nothing bounds how many wait, so a nonzero value is
   backpressure, never loss: permits go to the waiting jobs in the order they asked, and a caller
   that stops waiting gives up its place
 - `nervix_execution_permit_jobs_total` and `nervix_execution_permit_jobs_completed_total`: jobs a
@@ -885,7 +877,7 @@ decode rejection is also available separately as a diagnostic.
 | `nervix_ingestor_quiesce_dropped_total` | Counter | Payloads discarded by `DROP`, buffer overflow, memory-pressure zero capacity or an interrupting termination. |
 | `nervix_ingestor_quiesce_rejected_total` | Counter | Endpoint requests or connections quiesce refused, once per request for each refusing ingestor. |
 | `nervix_ingestor_transport_redeliveries_total` | Counter | Pending settlement positions discarded after a RabbitMQ, SQS or MQTT ingestor reconnects because its broker will redeliver the unconfirmed positions. |
-| `nervix_ingestor_decode_rejections_total` | Counter | Payloads consumed after the codec refused them, and messages of a paced poll its connector could not decode, each reported under `ON GENERAL ERROR`. |
+| `nervix_ingestor_decode_rejections_total` | Counter | Payloads consumed after the codec refused them, and messages of a paced poll its connector could not decode, each offered to the ingestor's own error arms. |
 | `nervix_ingestor_oversized_payloads_total` | Counter | Payloads dropped because they exceeded the entity's message-size bound, such as a Syslog UDP datagram above `max_message_size`. |
 
 These three additional counters are available in `/metrics`:
@@ -952,7 +944,7 @@ whose ingestor writes no `RATE LIMIT` has none of them.
 | --- | --- | --- |
 | `nervix_ingestor_rate_limit_held_total` | Counter | Every time the unit held its source back because its allowance had no room: before a read, or for a payload already read whose measured cost did not fit yet. A hold counts as it starts, so a long one is visible while it lasts. |
 | `nervix_ingestor_rate_limit_hold_seconds_total` | Counter | The seconds those holds lasted on the node's physical clock, added as each ends, a hold that a quiesce change or a stop ended included. |
-| `nervix_ingestor_rate_limit_rejected_total` | Counter | Payloads consumed because they cost more than a clause's `BURST`, each reported with operation `rate_limit` under the ingestor's `ON GENERAL ERROR` policy. |
+| `nervix_ingestor_rate_limit_rejected_total` | Counter | Payloads consumed because they cost more than a clause's `BURST`, each offered with operation `rate_limit` to the ingestor's own error arms. |
 | `nervix_ingestor_rate_limit_program_rejections_total` | Counter | Payloads consumed because a clause's measure failed on them, reported the same way. |
 
 `DESCRIBE INGESTOR` writes each of the unit's clauses as a `rate limit:` line after its `mode:`

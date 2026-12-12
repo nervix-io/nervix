@@ -24,7 +24,7 @@ use std::collections::BTreeSet;
 use arrow_array::builder::{Float32Builder, ListBuilder, StringBuilder, UInt64Builder};
 use error_stack::{Report, ResultExt as _};
 use meticulous::{OptionExt as _, ResultExt as _};
-use nervix_execution::{Cancellation, CpuClass, Executor, MemoryClass, Reservation};
+use nervix_execution::{Cancellation, CpuForm, CpuSemaphore, Executor, MemoryClass, Reservation};
 use nervix_models::{
     BranchKeyFingerprint, ClusterNodeName, ModelKind, NodeUnitRef, ProcessorStateSection,
     StateInspectionBranchSelection, StateInspectionCounts, Unit,

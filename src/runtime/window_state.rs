@@ -16,11 +16,12 @@ pub(in crate::runtime) mod layout;
 
 use std::io::Write as _;
 
+use arch_into::ArchInto as _;
 use arrow_schema::Schema as ArrowSchema;
 use error_stack::{Report, ResultExt as _};
 use meticulous::OptionExt as _;
 use nervix_execution::{
-    BudgetedBuffer, ChargedBytes, CpuClass, Executor, MemoryClass, Reservation,
+    BudgetedBuffer, ChargedBytes, CpuForm, CpuSemaphore, Executor, MemoryClass, Reservation,
 };
 use nervix_models::Timestamp;
 use nervix_primitives::sync::{Arc, StdArc};
@@ -675,51 +676,53 @@ async fn encode_window_processor_snapshot_within(
         .reserve(MemoryClass::Bulk, length_u64)
         .await
         .change_context(WindowSnapshotError::Admission)?;
-    let sealed = executor
-        .run_cpu(CpuClass::Bulk, reservation, move |charge, cancellation| {
-            cancellation
-                .check()
-                .change_context(WindowSnapshotError::Execution)?;
-            let mut buffer = BudgetedBuffer::with_limit(charge, length_u64);
-            buffer
-                .write_all(&framed)
-                .change_context(WindowSnapshotError::Encode {
-                    section: WindowSnapshotSection::Header,
-                })?;
-            buffer
-                .write_all(input.as_ref())
-                .change_context(WindowSnapshotError::Encode {
-                    section: WindowSnapshotSection::Input,
-                })?;
-            buffer
-                .write_all(arguments.as_ref())
-                .change_context(WindowSnapshotError::Encode {
-                    section: WindowSnapshotSection::Arguments,
-                })?;
-            for section in typed_sections {
-                cancellation
-                    .check()
-                    .change_context(WindowSnapshotError::Execution)?;
-                let section_length =
-                    u32::try_from(section.len()).change_context(WindowSnapshotError::Encode {
-                        section: WindowSnapshotSection::DelayedRemovals,
-                    })?;
-                buffer
-                    .write_all(&section_length.to_le_bytes())
-                    .change_context(WindowSnapshotError::Encode {
-                        section: WindowSnapshotSection::DelayedRemovals,
-                    })?;
-                buffer
-                    .write_all(section.as_ref())
-                    .change_context(WindowSnapshotError::Encode {
-                        section: WindowSnapshotSection::DelayedRemovals,
-                    })?;
-            }
-            Ok::<_, Report<WindowSnapshotError>>(ChargedBytes::from_buffer(buffer))
-        })
-        .await
-        .change_context(WindowSnapshotError::Execution)??;
+    // Copying the sections runs on this task in cooperative units, yielding between them, so a
+    // large window never keeps the async worker from its other tasks.
+    let mut buffer = BudgetedBuffer::with_limit(reservation, length_u64);
+    write_in_units(&mut buffer, &framed, WindowSnapshotSection::Header).await?;
+    write_in_units(&mut buffer, input.as_ref(), WindowSnapshotSection::Input).await?;
+    write_in_units(
+        &mut buffer,
+        arguments.as_ref(),
+        WindowSnapshotSection::Arguments,
+    )
+    .await?;
+    for section in typed_sections {
+        let section_length =
+            u32::try_from(section.len()).change_context(WindowSnapshotError::Encode {
+                section: WindowSnapshotSection::DelayedRemovals,
+            })?;
+        write_in_units(
+            &mut buffer,
+            &section_length.to_le_bytes(),
+            WindowSnapshotSection::DelayedRemovals,
+        )
+        .await?;
+        write_in_units(
+            &mut buffer,
+            section.as_ref(),
+            WindowSnapshotSection::DelayedRemovals,
+        )
+        .await?;
+    }
+    let sealed = ChargedBytes::from_buffer(buffer);
     Ok(sealed.as_ref().to_vec())
+}
+
+/// Write `bytes` into `buffer` one cooperative unit at a time, yielding between units.
+async fn write_in_units(
+    buffer: &mut BudgetedBuffer,
+    bytes: &[u8],
+    section: WindowSnapshotSection,
+) -> Result<(), Report<WindowSnapshotError>> {
+    let unit: usize = nervix_execution::COOPERATIVE_UNIT_BYTES.arch_into();
+    for chunk in bytes.chunks(unit) {
+        buffer
+            .write_all(chunk)
+            .change_context(WindowSnapshotError::Encode { section })?;
+        nervix_execution::yield_unit().await;
+    }
+    Ok(())
 }
 
 /// A window checkpoint staged group by group on quota-owned disk.
@@ -989,7 +992,7 @@ pub(super) struct WindowSnapshotSchemas<'a> {
 }
 
 /// Decode a sealed window checkpoint for the branch lifetime `lifetime` names, its decoding jobs
-/// waiting for places on the bulk workers.
+/// above the inline size waiting for data-path permits.
 pub(super) async fn decode_window_processor_snapshot(
     payload: &[u8],
     executor: &Executor,
@@ -1119,8 +1122,8 @@ pub(in crate::runtime) struct AdmittedWindowSnapshot {
     pub(in crate::runtime) metadata: Option<nervix_execution::Reservation>,
 }
 
-/// Open the two Arrow sections of a parsed window checkpoint, their decoding jobs waiting for
-/// places on the bulk workers.
+/// Open the two Arrow sections of a parsed window checkpoint, their decoding jobs above the inline
+/// size waiting for data-path permits.
 ///
 /// The rows of both sections keep their state-read memory until the window is dropped, and the
 /// opening takes it as one share before it opens either section. So any number of windows reopen
@@ -1274,8 +1277,9 @@ impl ReplicatedWindowProcessorState {
     }
 
     /// Build the live window a branch task owns from the window published last, opening a sealed
-    /// window on `executor`, whose decoding jobs wait for places on the bulk workers. The rows of a
-    /// window reopened this way give their state-read memory back once they are the live window's.
+    /// window on `executor`, whose decoding jobs above the inline size wait for data-path permits.
+    /// The rows of a window reopened this way give their state-read memory back once they are the
+    /// live window's.
     pub(super) async fn restore_state(
         &self,
         plan: &WindowAccumulatorPlan,

@@ -17,8 +17,9 @@ use std::fmt;
 use error_stack::{Context, Report};
 use nervix_models::{
     ClientName, CodecName, ConnectorKind, DomainName, EmitterEntityKind, EndpointName,
-    EndpointType, ErrorArmPosition, FieldName, IngestorEntityKind, IngestorMetadataType, ModelKind,
-    ModelName, NodeParametrization, ParametrizerName, ReingestorName, RelayName,
+    EndpointType, ErrorArmPosition, FieldName, IngestorEntityKind, IngestorMetadataType,
+    MessageErrorClass, ModelKind, ModelName, NodeParametrization, ParametrizerName, ReingestorName,
+    RelayName,
 };
 use nervix_vm::program::WindowAggregateFunction;
 use thiserror::Error;
@@ -41,6 +42,23 @@ impl fmt::Display for DeclaredIngestorPayload {
             write!(formatter, "payload.{}", field.name())?;
         }
         Ok(())
+    }
+}
+
+/// The list of error arms a refusal names: one route's, or the node's own, which the refusal
+/// names by the node alone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ErrorArmList {
+    Route(RelayName),
+    Node,
+}
+
+impl fmt::Display for ErrorArmList {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Route(relay) => write!(formatter, " route '{relay}'"),
+            Self::Node => Ok(()),
+        }
     }
 }
 
@@ -880,7 +898,7 @@ pub(crate) enum RegistryError {
         direction: &'static str,
     },
     #[error(
-        "{} '{node}' route '{route}' error arm sends to relay '{error_relay}', which is \
+        "{} '{node}'{list} error arm sends to relay '{error_relay}', which is \
          {actual_parametrization}, expected {expected_parametrization} in domain '{domain}'",
         .node_kind.as_str()
     )]
@@ -888,7 +906,7 @@ pub(crate) enum RegistryError {
         domain: DomainName,
         node_kind: ModelKind,
         node: ModelName,
-        route: RelayName,
+        list: ErrorArmList,
         error_relay: RelayName,
         actual_parametrization: NodeParametrization,
         expected_parametrization: NodeParametrization,
@@ -896,26 +914,42 @@ pub(crate) enum RegistryError {
     /// The arm no error reaches, and the arm above it that handles every error it covers, are in
     /// the report beneath.
     #[error(
-        "{} '{node}' route '{route}' in domain '{domain}' writes an error arm no error reaches",
+        "{} '{node}'{list} in domain '{domain}' writes an error arm no error reaches",
         .node_kind.as_str()
     )]
     UnreachableErrorArm {
         domain: DomainName,
         node_kind: ModelKind,
         node: ModelName,
-        route: RelayName,
+        list: ErrorArmList,
     },
     #[error(
-        "{} '{node}' route '{route}' in domain '{domain}' has an invalid {part} in error arm {arm}",
+        "{} '{node}'{list} in domain '{domain}' has an invalid {part} in error arm {arm}",
         .node_kind.as_str()
     )]
     InvalidErrorArm {
         domain: DomainName,
         node_kind: ModelKind,
         node: ModelName,
-        route: RelayName,
+        list: ErrorArmList,
         arm: ErrorArmPosition,
         part: ErrorArmPart,
+    },
+    /// An arm of a node's own list reads a scope that an error its class covers never carries,
+    /// such as the `input` of a payload that failed before it became a row.
+    #[error(
+        "{} '{node}' in domain '{domain}' error arm {arm} reads {scope}, which a {} error of the \
+         node reaches its own error arms without",
+        .node_kind.as_str(),
+        .class.as_str()
+    )]
+    ErrorArmReadsAbsentScope {
+        domain: DomainName,
+        node_kind: ModelKind,
+        node: ModelName,
+        arm: ErrorArmPosition,
+        scope: &'static str,
+        class: MessageErrorClass,
     },
     #[error(
         "emitter '{emitter}' in domain '{domain}' VALUES target '{target}' for {connector} would \

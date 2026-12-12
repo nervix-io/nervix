@@ -50,6 +50,31 @@ To expose an NVIDIA GPU, install a host driver supporting CUDA 13.2 and the NVID
 Toolkit, set `NERVIX_IMAGE=nervix:cuda`, and add `--gpus all` to the `docker run` commands below.
 The container toolkit supplies the host driver; CUDA and cuDNN are supplied by the image.
 
+## FIPS Images
+
+Build a local FIPS candidate image from a repository checkout with `just docker-build-fips`, the CPU
+image for Linux AMD64 or ARM64, or `just docker-build-cuda-fips`, the CUDA image for Linux AMD64;
+the build requirements are in [Developing Nervix](developing-nervix.md#build-container-images). They
+use the `cpu-fips` and `cuda-fips` targets in `Dockerfile.al2023`. Their `nervix-server`, each of
+its CPU-dispatch payloads and `nervix-cli` are built on AWS-LC's FIPS module, AWS-LC FIPS 4.2.0
+from `aws-lc-fips-sys`, and link no other cryptography library; the build produces no image
+otherwise. Run them as the CPU and CUDA images, with `NERVIX_IMAGE=nervix:fips` or
+`NERVIX_IMAGE=nervix:cuda-fips` in the commands below.
+
+A FIPS image is a candidate. Its label `io.nervix.fips.qualification` is `candidate`, and
+`io.nervix.crypto.module` names its module. It claims no validated module until release
+qualification; [FIPS Module Claims](cryptography.md#fips-module-claims) decides what a released
+image and each deployment of it may claim. Print the module an executable runs, without starting a
+node:
+
+```bash
+docker run --rm nervix:fips nervix-server crypto-module
+```
+
+It prints `{"mode":"fips","version":"AWS-LC FIPS 4.2.0","approved_mode":true}` and fails when the
+module fails a check. A FIPS server verifies its module the same way in its [startup
+preflight](node-settings.md#the-startup-preflight) and refuses to start when a check fails.
+
 ## Run Three Nodes With Docker
 
 Choose the image and initial password. The password environment variable is expanded by the shell
