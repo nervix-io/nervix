@@ -264,9 +264,7 @@ impl ParametrizerPartition {
             .branches()
             .filter(|(key, _)| active(key))
             .count();
-        let Some(excess) = active_count.checked_sub(self.limit.get()) else {
-            return None;
-        };
+        let excess = active_count.checked_sub(self.limit.get())?;
         if excess == 0 {
             return None;
         }
