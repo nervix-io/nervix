@@ -18,8 +18,8 @@
         bounded,
         key = "one authenticated peer transport and its process epochs",
         bound = "configured incoming capacity bounds attempts, grants and outbound correlations, \
-                 and the node's total bounds the watermarks retained after them; no guard \
-                 crosses await",
+                 and the node's total bounds the watermarks retained after them; no guard crosses \
+                 await",
         reason = "the retained peer owner serializes admission identity and channel ordering \
                   transitions"
     )

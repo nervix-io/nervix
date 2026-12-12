@@ -1271,11 +1271,11 @@ pub(super) async fn evaluate_window_aggregate(
             .encode_arrow_ipc_as(executor, nervix_execution::DataKind::Completion)
             .await
             .map_err(|error| {
-            window_output_with_partial(
-                error.change_context(WindowProcessorError::CollectionOutput),
-                super::message_error::finalized_partial_output(&batch, 0),
-            )
-        })?;
+                window_output_with_partial(
+                    error.change_context(WindowProcessorError::CollectionOutput),
+                    super::message_error::finalized_partial_output(&batch, 0),
+                )
+            })?;
         drop(encoded);
     }
     Ok(batch)

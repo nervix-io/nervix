@@ -2155,10 +2155,7 @@ impl Runtime {
     /// domain is named, until the returned engagements are dropped.
     #[cfg_attr(
         nervix_lint,
-        nervix::context(
-            lifecycle,
-            reason = "a quiesce engages its units once, as it begins"
-        )
+        nervix::context(lifecycle, reason = "a quiesce engages its units once, as it begins")
     )]
     pub(super) fn engage_domain_quiesce(
         &self,

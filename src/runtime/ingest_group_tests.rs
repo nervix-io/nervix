@@ -2149,10 +2149,7 @@ async fn ingestor_and_reingestor_routes_apply_size_boundaries_independently_per_
 #[nervix_primitives::test]
 async fn accepted_work_parametrized_input_waits_for_room_and_keeps_its_acknowledgements() {
     let executor = single_worker_executor();
-    let held = crate::runtime::fill_room_for(
-        &executor,
-        nervix_execution::DataKind::Completion,
-    );
+    let held = crate::runtime::fill_room_for(&executor, nervix_execution::DataKind::Completion);
 
     let ack_timing = SharedRemoteAckTiming::default();
     let mut prepared = Box::pin(prepare_parametrized_entrypoint_input(
@@ -2185,10 +2182,7 @@ async fn accepted_work_parametrized_input_waits_for_room_and_keeps_its_acknowled
 #[nervix_primitives::test]
 async fn accepted_work_branch_input_keeps_acknowledgements_alive_during_wait() {
     let executor = single_worker_executor();
-    let held = crate::runtime::fill_room_for(
-        &executor,
-        nervix_execution::DataKind::Completion,
-    );
+    let held = crate::runtime::fill_room_for(&executor, nervix_execution::DataKind::Completion);
     let (acks, mut completion) = AckSet::root();
     let row = parametrized_input("acme", 10);
     let mut input = RelayRecordBatch::concat(vec![row.clone(), row.clone(), row])

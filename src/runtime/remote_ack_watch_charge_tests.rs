@@ -22,7 +22,6 @@ fn total(executor: &Executor) -> DataSnapshot {
     executor.data_memory()
 }
 
-
 fn watches(count: usize) -> NonZeroUsize {
     NonZeroUsize::new(count).assured("the fixture holds at least one watch")
 }

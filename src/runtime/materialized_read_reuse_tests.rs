@@ -743,12 +743,7 @@ async fn unchanged_remote_generations_transfer_once_and_replaced_contents_are_re
     drop(repeated);
 
     assert_eq!(
-        fixture
-            .reader
-            .inner
-            .executor
-            .data_memory()
-            .total_bytes,
+        fixture.reader.inner.executor.data_memory().total_bytes,
         0,
         "an idle retained read leaves Data available"
     );
@@ -912,12 +907,7 @@ async fn unchanged_remote_generations_transfer_once_and_replaced_contents_are_re
             "cache pressure leaves a complete uncached read"
         );
         assert_eq!(
-            fixture
-                .reader
-                .inner
-                .executor
-                .data_memory()
-                .total_bytes,
+            fixture.reader.inner.executor.data_memory().total_bytes,
             0,
             "consuming an uncached read returns its transient charge in the node's total"
         );

@@ -200,11 +200,8 @@ impl<'a> InferencerAdmission<'a> {
                         .remote_ack_timing
                         .keep_alive_while_pending(
                             batch.acks.as_slice(),
-                            self.session.run(
-                                &self.branch.executor,
-                                self.prepared,
-                                &mapped,
-                            ),
+                            self.session
+                                .run(&self.branch.executor, self.prepared, &mapped),
                         )
                         .await;
                 }

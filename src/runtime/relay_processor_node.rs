@@ -1271,9 +1271,7 @@ impl RelayProcessorNode {
                             }
                         };
                     }
-                    batch.claim_once(&crate::runtime_schema::HeldArrowPool::of(
-                        &branch.executor,
-                    ));
+                    batch.claim_once(&crate::runtime_schema::HeldArrowPool::of(&branch.executor));
                     let held = super::state_memory::line(&branch.executor);
                     let row_ordering = Arc::new(ReordererOrdering::new(row_ordering, Some(&held)));
                     let domain_clock = branch.domain_clock.clone();

@@ -451,10 +451,7 @@ impl CorrelationCase {
                 );
             }
         }
-        assert_eq!(
-            self.owners.executor.snapshot().data.total_bytes,
-            0
-        );
+        assert_eq!(self.owners.executor.snapshot().data.total_bytes, 0);
         self.shutdown();
         self.assert_matches();
         self.shutdown();

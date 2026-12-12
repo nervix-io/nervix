@@ -1006,9 +1006,9 @@ pub(super) async fn wasm_envelope_from_relay_batch(
         )
         .await
         .change_context(WasmInstanceError::EncodeInput)?;
-    let (arrow_ipc_batch, charge) = encoded.into_owned().assured(
-        "a body encoded just above is the one handle on its whole allocation",
-    );
+    let (arrow_ipc_batch, charge) = encoded
+        .into_owned()
+        .assured("a body encoded just above is the one handle on its whole allocation");
     let row_count = batch.batch.batch().num_rows();
     if row_count != batch.acks.len() || row_count != batch.metadata.len() {
         return Err(Report::new(WasmInstanceError::InputRowCount {

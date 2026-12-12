@@ -240,7 +240,10 @@ fn bounded_cpu_job_runs_on_the_simulated_scheduler() {
                             (CpuSemaphore::DataPath, Charge::from(MemoryClass::Commands)),
                             (CpuSemaphore::DataPath, Charge::from(DataKind::Transfer)),
                             (CpuSemaphore::DataPath, Charge::from(MemoryClass::Bulk)),
-                            (CpuSemaphore::Password, Charge::from(MemoryClass::Credentials)),
+                            (
+                                CpuSemaphore::Password,
+                                Charge::from(MemoryClass::Credentials),
+                            ),
                         ] {
                             nervix_primitives::task::consume_budget().await;
                             let reservation = executor

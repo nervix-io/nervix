@@ -262,10 +262,7 @@ async fn a_cancelled_remote_delivery_resolves_its_records_and_returns_its_owner(
         AckOutcome::NoAck("remote delivery ended before admission".to_string())
     );
     assert!(!dispatcher.registry.holds_ack(registration.ack_id));
-    assert_eq!(
-        dispatcher.executor.snapshot().data.total_bytes,
-        0
-    );
+    assert_eq!(dispatcher.executor.snapshot().data.total_bytes, 0);
     runtime.shutdown().await;
 }
 
@@ -289,10 +286,7 @@ async fn remote_ack_watcher_memory_is_released_when_the_registrar_run_differs() 
     })
     .await
     .assured("the published registrar incarnation ends the stale watcher");
-    assert_eq!(
-        dispatcher.executor.snapshot().data.total_bytes,
-        0
-    );
+    assert_eq!(dispatcher.executor.snapshot().data.total_bytes, 0);
     acks.ack_success();
     runtime.shutdown().await;
 }
@@ -335,10 +329,7 @@ async fn wide_remote_ack_batch_owns_one_charged_task_and_releases_it_on_shutdown
         nervix_models::RemoteAckTiming::default(),
     );
     assert_eq!(runtime.inner.remote_ack_watcher_tasks.len(), 2);
-    assert_eq!(
-        executor.snapshot().data.total_bytes,
-        expected_bytes,
-    );
+    assert_eq!(executor.snapshot().data.total_bytes, expected_bytes,);
     runtime.shutdown().await;
     assert_eq!(executor.snapshot().data.total_bytes, 0,);
     drop(roots);
@@ -349,10 +340,8 @@ async fn wide_remote_ack_batch_owns_one_charged_task_and_releases_it_on_shutdown
 #[nervix_primitives::test]
 async fn a_watcher_held_by_a_full_total_starts_once_room_returns() {
     let (runtime, dispatcher) = joined_runtime().await;
-    let occupied = crate::runtime::fill_room_for(
-        &dispatcher.executor,
-        nervix_execution::DataKind::Transfer,
-    );
+    let occupied =
+        crate::runtime::fill_room_for(&dispatcher.executor, nervix_execution::DataKind::Transfer);
     let (acks, completion) = AckSet::root();
     let watcher = runtime.spawn_remote_ack_watcher(
         named::<DomainName>("watcher"),
@@ -370,16 +359,10 @@ async fn a_watcher_held_by_a_full_total_starts_once_room_returns() {
         .assured("the watcher takes its charge as soon as room returns")
         .assured("one watch fits the emptied total");
     assert_eq!(runtime.inner.remote_ack_watcher_tasks.len(), 2);
-    assert_eq!(
-        dispatcher.executor.snapshot().data.total_bytes,
-        1024 + 4096
-    );
+    assert_eq!(dispatcher.executor.snapshot().data.total_bytes, 1024 + 4096);
     acks.ack_success();
     runtime.shutdown().await;
-    assert_eq!(
-        dispatcher.executor.snapshot().data.total_bytes,
-        0
-    );
+    assert_eq!(dispatcher.executor.snapshot().data.total_bytes, 0);
 }
 
 /// A registration the fixture's registering node handed out in its run `incarnation`.

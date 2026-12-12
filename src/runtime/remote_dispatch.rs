@@ -549,7 +549,14 @@ impl RemoteDispatcher {
         }
         let storage = self
             .registry
-            .store_acks(executor, receiver.clone(), acks, deadline, timing, cancelled)
+            .store_acks(
+                executor,
+                receiver.clone(),
+                acks,
+                deadline,
+                timing,
+                cancelled,
+            )
             .await?;
         let (ids, timing) = match storage {
             RecordStorage::Stored {
@@ -2218,13 +2225,8 @@ impl Runtime {
                 dispatcher.local_node_id(),
                 &dispatcher.executor,
             );
-        match RemoteAckWatchCharge::hold(
-            &dispatcher.executor,
-            watches,
-            cancelled,
-            total_timeout,
-        )
-        .await?
+        match RemoteAckWatchCharge::hold(&dispatcher.executor, watches, cancelled, total_timeout)
+            .await?
         {
             RemoteAckWatchHold::Charged(charge) => {
                 Ok(RemoteAckWatchAdmission::Charged { dispatcher, charge })

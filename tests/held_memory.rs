@@ -89,7 +89,9 @@ async fn total_is_state(world: &ScenarioWorld, node: &str) -> Result<Option<Stri
         .cluster()
         .read_observability_metric(node, "nervix_held_memory_by_holder_bytes", &state_label)
         .await
-        .map_err(|error| format!("nervix_held_memory_by_holder_bytes {state_label:?} on {node}: {error}"))?;
+        .map_err(|error| {
+            format!("nervix_held_memory_by_holder_bytes {state_label:?} on {node}: {error}")
+        })?;
     if total == state {
         return Ok(None);
     }

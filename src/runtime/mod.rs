@@ -362,7 +362,6 @@ mod relay_interaction;
 #[cfg(feature = "benchmarks")]
 #[doc(hidden)]
 pub mod relay_interaction_benchmark;
-mod transfer_hold;
 mod relay_processor_node;
 mod relay_repartition;
 mod relay_send_attempts;
@@ -380,6 +379,7 @@ mod resources;
 #[cfg(feature = "testing")]
 #[doc(hidden)]
 pub mod revision_index_inspection;
+mod transfer_hold;
 pub(crate) use resources::RuntimeResourceError;
 mod connector_host_settings;
 mod runtime_lifecycle;

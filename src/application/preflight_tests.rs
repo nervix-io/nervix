@@ -265,9 +265,8 @@ async fn a_node_whose_memory_is_unknown_refuses_to_start_naming_the_memory_limit
     let db_path = scratch.path().join("db");
     let detection = supplied_properties();
     let dns = DnsConfiguration::system();
-    let unknown = crate::capacity::MemoryDetection::Resolved(crate::capacity::DetectedMemory {
-        limit: None,
-    });
+    let unknown =
+        crate::capacity::MemoryDetection::Resolved(crate::capacity::DetectedMemory { limit: None });
     let defaults = NodeSettings::default();
     let refusing = Preflight {
         settings: &defaults,

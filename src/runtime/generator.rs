@@ -843,8 +843,9 @@ impl Runtime {
                     // generator produces it, holding nothing, so a node whose Data is full stops
                     // generating until room returns. The admission is kept until the occurrence's
                     // records are buffered, where their bytes count on their own.
-                    let mut reserving =
-                        std::pin::pin!(task_executor.reserve_admission(nervix_execution::DataKind::Source));
+                    let mut reserving = std::pin::pin!(
+                        task_executor.reserve_admission(nervix_execution::DataKind::Source)
+                    );
                     let admitted = loop {
                         nervix_primitives::select! {
                             biased;

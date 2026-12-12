@@ -690,10 +690,7 @@ async fn a_payload_larger_than_data_decodes_in_pieces() {
     let codec = unfolding_codec(CodecJaqFormat::Json, ".");
     let payload = json_lines(6_000);
     let executor = narrow_data_executor(ByteUnit::Kibibyte(64));
-    assert!(
-        payload.len() > 64 * 1024,
-        "the payload is larger than Data"
-    );
+    assert!(payload.len() > 64 * 1024, "the payload is larger than Data");
     let mut builder = codec.schema().batch_builder(6_000);
 
     let decoded = decode_on(&executor, &codec, &mut builder, &payload, 1_024).await;

@@ -276,10 +276,7 @@ mod tests {
                 AckOutcome::NoAck("remote delivery ended before admission".to_string())
             );
         }
-        assert_eq!(
-            dispatcher.executor.snapshot().data.total_bytes,
-            0
-        );
+        assert_eq!(dispatcher.executor.snapshot().data.total_bytes, 0);
         runtime.shutdown().await;
     }
 }

@@ -1178,10 +1178,7 @@ mod framing_tests {
             .assured("Data holds a three-row body");
         // Every byte of room the body left in Data and the Completion Extra is held, so its
         // decode, accepted work, waits for room.
-        let held = crate::runtime::fill_room_for(
-            &executor,
-            nervix_execution::DataKind::Completion,
-        );
+        let held = crate::runtime::fill_room_for(&executor, nervix_execution::DataKind::Completion);
         let mut decoding = Box::pin(schema.decode_arrow_body(
             &executor,
             input,
@@ -1193,9 +1190,7 @@ mod framing_tests {
             first.is_pending(),
             "an accepted relay body waits without becoming a delivery failure"
         );
-        let decoded = decoding
-            .await
-            .assured("the body opens once room frees");
+        let decoded = decoding.await.assured("the body opens once room frees");
         assert_eq!(decoded.batch().num_rows(), 3);
         assert_eq!(executor.snapshot().data.total_bytes, 0);
     }

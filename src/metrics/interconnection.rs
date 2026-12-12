@@ -943,7 +943,10 @@ fn data_families(families: &mut Families, data: &nervix_execution::DataSnapshot)
     }
     let mut waits = families.open("nervix_data_waits_total");
     for kind in nervix_execution::DataKind::ALL {
-        waits.sample(&[("kind", kind.as_str())], data.waits_of(kind).approx_into());
+        waits.sample(
+            &[("kind", kind.as_str())],
+            data.waits_of(kind).approx_into(),
+        );
     }
     let mut waited = families.open("nervix_data_wait_seconds_total");
     for kind in nervix_execution::DataKind::ALL {

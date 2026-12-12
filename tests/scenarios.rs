@@ -17786,9 +17786,7 @@ async fn when_node_fills_data_leaving_room_for_no_grant(
     let node_id = expand_placeholders(world, &node_id);
     world
         .fault_injection
-        .fill_data_leaving_room_for_no_grant_on(&crate::common::cluster::node_name(
-            &node_id,
-        ));
+        .fill_data_leaving_room_for_no_grant_on(&crate::common::cluster::node_name(&node_id));
 }
 
 /// Takes all of a node's free room in Data now and holds it: every source and every batch arriving

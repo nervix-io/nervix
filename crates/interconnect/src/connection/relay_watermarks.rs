@@ -21,9 +21,9 @@
     nervix::context(
         bounded,
         key = "one authenticated peer transport and its process epoch",
-        bound = "the node's total bounds retained watermarks and floors: each is charged \
-                 while it is retained and a grant that would open another watermark waits for \
-                 room; only the peer's protocol guard reaches them",
+        bound = "the node's total bounds retained watermarks and floors: each is charged while it \
+                 is retained and a grant that would open another watermark waits for room; only \
+                 the peer's protocol guard reaches them",
         reason = "the peer owner records, consults and expires channel watermarks under its \
                   protocol guard"
     )

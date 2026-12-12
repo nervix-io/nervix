@@ -173,7 +173,8 @@ impl RelayBoundaryServices {
         // The channel is taken under the gates, so it belongs to the route the owner above was
         // read from, including a route change the gates held this delivery back for.
         let ingress_slot = branch.ingress();
-        let channel = RelayDeliveryChannel::new(&ingress_slot, producer_lifetime, producer.executor);
+        let channel =
+            RelayDeliveryChannel::new(&ingress_slot, producer_lifetime, producer.executor);
         let Some(slot) = channel
             .while_producer_lives(channel.slot.lock_for_delivery())
             .await

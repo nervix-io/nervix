@@ -84,10 +84,9 @@ impl FaultInjection {
     /// acknowledgement records of the next delivery it sends another node, and to hold that
     /// memory until the scenario releases it.
     pub fn fill_transfer_room_before_next_record_storage_on(&self, node_id: ClusterNodeName) {
-        self.inner.room_fills.insert(
-            node_id,
-            RoomFill::Armed(RoomFillPoint::RecordStorage),
-        );
+        self.inner
+            .room_fills
+            .insert(node_id, RoomFill::Armed(RoomFillPoint::RecordStorage));
     }
 
     /// Takes all of the free room of `node_id`'s Data now, except one operation's decode scratch
@@ -102,9 +101,7 @@ impl FaultInjection {
             .inner
             .room_fill_executors
             .get(node_id)
-            .verified(
-                "a node registers its executor as it joins the cluster the scenario started",
-            )
+            .verified("a node registers its executor as it joins the cluster the scenario started")
             .value()
             .clone();
         // A grant reserves within Data, so Data's room alone holds every grant back.
@@ -115,10 +112,9 @@ impl FaultInjection {
                 transfer_extra: false,
             },
         );
-        self.inner.room_fills.insert(
-            node_id.clone(),
-            RoomFill::Holding { _memory: memory },
-        );
+        self.inner
+            .room_fills
+            .insert(node_id.clone(), RoomFill::Holding { _memory: memory });
     }
 
     /// Takes all of the free room in Data of `node_id` now, and holds it until the scenario releases
@@ -129,9 +125,7 @@ impl FaultInjection {
             .inner
             .room_fill_executors
             .get(node_id)
-            .verified(
-                "a node registers its executor as it joins the cluster the scenario started",
-            )
+            .verified("a node registers its executor as it joins the cluster the scenario started")
             .value()
             .clone();
         let memory = take_free_room(
@@ -141,10 +135,9 @@ impl FaultInjection {
                 transfer_extra: false,
             },
         );
-        self.inner.room_fills.insert(
-            node_id.clone(),
-            RoomFill::Holding { _memory: memory },
-        );
+        self.inner
+            .room_fills
+            .insert(node_id.clone(), RoomFill::Holding { _memory: memory });
     }
 
     /// Returns the room an armed fill took on `node_id`, and disarms a fill that has not
@@ -167,8 +160,8 @@ impl FaultInjection {
         nervix_lint,
         nervix::context(
             bounded,
-            reason = "the scenario fills the room of a node's total only before the first watches the \
-                      node charges after the fill was armed",
+            reason = "the scenario fills the room of a node's total only before the first watches \
+                      the node charges after the fill was armed",
             key = "one test node's armed room fill",
             bound = "one keyed entry and one charge of the free room; no guard across await"
         )
@@ -178,11 +171,7 @@ impl FaultInjection {
         node_id: &ClusterNodeName,
         executor: &Executor,
     ) {
-        self.fill_transfer_room_at(
-            node_id,
-            executor,
-            RoomFillPoint::AcknowledgementWatches,
-        );
+        self.fill_transfer_room_at(node_id, executor, RoomFillPoint::AcknowledgementWatches);
     }
 
     /// Takes all of `node_id`'s free room, once, when a scenario armed the fill before the
@@ -209,8 +198,8 @@ impl FaultInjection {
         nervix_lint,
         nervix::context(
             bounded,
-            reason = "the scenario fills the room of a node's total only at the first point of its \
-                      relay work it armed the fill for",
+            reason = "the scenario fills the room of a node's total only at the first point of \
+                      its relay work it armed the fill for",
             key = "one test node's armed room fill",
             bound = "one keyed entry and one charge of the free room; no guard across await"
         )

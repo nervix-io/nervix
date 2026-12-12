@@ -33,8 +33,8 @@ use nervix_primitives::{
 };
 
 use super::{
-    transfer_hold::{TransferHold, TransferHolding},
     remote_dispatch::{RelayAdmissionUpdate, RemoteDispatchError},
+    transfer_hold::{TransferHold, TransferHolding},
     *,
 };
 

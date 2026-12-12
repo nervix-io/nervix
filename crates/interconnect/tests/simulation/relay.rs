@@ -615,8 +615,8 @@ fn exercise_receiver_at_data(run: ScenarioRun) -> Result<(), SimulationError> {
 fn a_relay_to_a_receiver_at_data_waits_and_is_admitted_once_room_returns() {
     let scenario = Scenario {
         name: "relay to a receiver at Data",
-        fault_plan: "fill the receiver's Data before the relay is sent, release it once the \
-                     grant waits for room; no fault on the link",
+        fault_plan: "fill the receiver's Data before the relay is sent, release it once the grant \
+                     waits for room; no fault on the link",
         seeds: &[131],
     };
     scenario.check(fault_config, exercise_receiver_at_data);
