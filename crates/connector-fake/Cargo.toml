@@ -17,6 +17,12 @@ shuttle = [
   "nervix-execution/shuttle",
   "nervix-primitives/shuttle",
 ]
+turmoil = [
+  "nervix-connector/turmoil",
+  "nervix-dns/turmoil",
+  "nervix-execution/turmoil",
+  "nervix-primitives/turmoil",
+]
 
 [dependencies]
 arrow-array = { workspace = true }

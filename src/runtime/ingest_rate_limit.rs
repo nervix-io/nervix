@@ -30,6 +30,7 @@ use arrow_array::RecordBatchOptions;
 use error_stack::ResultExt as _;
 use nervix_connector::{IngestMetadataRow, IngestorReadBudget};
 use nervix_models::IngestorPayloadField;
+use nervix_primitives::time::uuid_v7;
 use nervix_rate_limit::{Admission, Charge, Clause, Limiter, Quota, UnitCapacity};
 use uuid::Uuid;
 
@@ -577,7 +578,7 @@ impl RateLimitRejection {
         occurred_at: Timestamp,
     ) -> Self {
         Self {
-            reference: Uuid::now_v7(),
+            reference: uuid_v7(),
             clause,
             cause,
             position: metadata.position.map(TransportPosition::retain),

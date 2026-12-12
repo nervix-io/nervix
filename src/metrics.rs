@@ -27,7 +27,7 @@ use std::{
     cmp::Ordering,
     collections::{BTreeMap, BTreeSet, VecDeque},
     num::NonZeroU64,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, UNIX_EPOCH},
 };
 
 use arch_into::ArchInto as _;
@@ -5796,7 +5796,9 @@ fn current_wall_unix_seconds() -> Option<f64> {
 /// A host clock set before 1970, or past the year 2262, has no `i64` nanosecond reading. Rates and
 /// ages derived from it are simply not reported for as long as that holds.
 fn current_wall_unix_nanos() -> Option<i64> {
-    let duration = SystemTime::now().duration_since(UNIX_EPOCH).ok()?;
+    let duration = nervix_primitives::time::system_time()
+        .duration_since(UNIX_EPOCH)
+        .ok()?;
     i64::try_from(duration.as_nanos()).ok()
 }
 

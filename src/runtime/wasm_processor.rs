@@ -435,7 +435,7 @@ async fn fail_messages_without_instance<C: error_stack::Context>(
                 arms: Some(ErrorArmsSite::Node),
                 message,
                 error: RaisedMessageError {
-                    reference: uuid::Uuid::now_v7(),
+                    reference: nervix_primitives::time::uuid_v7(),
                     class: MessageErrorClass::INTERNAL,
                     message: reason.clone(),
                     operation: MessageErrorOperation::Wasm,

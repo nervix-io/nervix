@@ -34,7 +34,7 @@ use nervix_primitives::{
         atomic::{AtomicBool, Ordering},
         mpsc, oneshot,
     },
-    time::{Instant, sleep_until},
+    time::{Instant, sleep_until, uuid_v7},
 };
 use nervix_recovery::NoReceiver as _;
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
@@ -231,15 +231,7 @@ impl ClientEmitterEndpoint {
             domain = domain.as_str(),
             emitter = emitter.as_str()
         );
-        Self::new_with_references(
-            description,
-            executor,
-            series,
-            Uuid::now_v7,
-            true,
-            span,
-            clock,
-        )
+        Self::new_with_references(description, executor, series, uuid_v7, true, span, clock)
     }
 
     #[cfg(test)]
@@ -268,7 +260,7 @@ impl ClientEmitterEndpoint {
             description,
             executor,
             series,
-            Uuid::now_v7,
+            uuid_v7,
             true,
             tracing::Span::none(),
             clock,

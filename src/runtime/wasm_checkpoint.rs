@@ -113,7 +113,7 @@ impl WasmCallbackReporting<'_> {
                         acks,
                     },
                     error: RaisedMessageError {
-                        reference: uuid::Uuid::now_v7(),
+                        reference: nervix_primitives::time::uuid_v7(),
                         class,
                         message: reason.clone(),
                         operation: MessageErrorOperation::Wasm,

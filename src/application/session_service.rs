@@ -38,6 +38,7 @@ use nervix_plexus::{
 use nervix_primitives::{
     collections::DashMap,
     sync::{Arc, CancellationToken, Mutex as AsyncMutex, StdArc, broadcast},
+    time::uuid_v7,
 };
 use nervix_recovery::Discarded;
 use nervix_vm::program::{FunctionName, WindowAggregateFunction};
@@ -1833,7 +1834,7 @@ impl SessionServiceImpl {
                 Some(SessionCommandOperation::Begin { .. })
             ) {
                 CommandExecutionTransactionTarget::New {
-                    id: uuid::Uuid::now_v7().to_string(),
+                    id: uuid_v7().to_string(),
                     activity: self.transaction_activity(),
                 }
             } else {
