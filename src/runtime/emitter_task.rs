@@ -92,6 +92,8 @@ pub(in crate::runtime) struct EmitterConnectorContext {
     /// connector. The task holds the guard that cancels it; every clone of this context only
     /// observes it.
     pub(super) task_end: CancellationToken,
+    /// A terminal client failure ends transport work at its owning task.
+    pub(super) client_stop: nervix_connector::ClientReceiveStop,
     /// What the host does with the records a transfer that broke had already written, as the
     /// emitter's `ON LOST IN FLIGHT` declares it; absent where no transfer can break partway.
     pub(super) lost_in_flight: Option<nervix_models::LostInFlightAction>,
@@ -734,6 +736,8 @@ enum EmitterEnding {
     InteractionStopped,
     /// Terminal teardown ended the loop wherever it was, possibly in the middle of a publish.
     Teardown,
+    /// A receive-limit violation ended the transport while the entity was running.
+    ClientStopped,
     /// The drop that destroys the emitter ended the loop wherever it was, possibly in the middle
     /// of a publish: everything the emitter holds is released as done and nothing is finished.
     Discard,
@@ -1194,6 +1198,8 @@ impl EmitterTask {
         let (stop_signal, mut stop_rx) = watch::channel(None);
         let (discard, task_discard) = super::emitter_supervision::emitter_discard_channel();
         let task_stop_signal = stop_signal.clone();
+        let client_stop = nervix_connector::ClientReceiveStop::default();
+        let task_client_stop = client_stop.clone();
 
         let task = nervix_primitives::task::spawn(async move {
             // The installation that started this emitter publishes its domain's routing once the
@@ -1298,6 +1304,7 @@ impl EmitterTask {
             let _task_end = task_end.clone().drop_guard();
             let context = EmitterConnectorContext {
                 task_end,
+                client_stop: task_client_stop,
                 readiness: runtime.register_emitter_readiness(&emitter_key),
                 routing: shared_routing,
                 metrics_dirty: runtime.unit_branch_metrics_mark(
@@ -1397,6 +1404,7 @@ impl EmitterTask {
             drop(work_cancel_forwarder);
         });
         Ok(ScheduledEmitterTask {
+            client_stop,
             commands,
             flush_policy,
             stop_signal,
@@ -1422,8 +1430,14 @@ impl EmitterTaskLoop<'_> {
         discard: super::emitter_supervision::EmitterDiscardSignal,
         mut flush_policy_updates: watch::Receiver<FlushPolicy>,
     ) {
+        let client_stop = self.context.client_stop.clone();
         let ending = nervix_primitives::select! {
             biased;
+            failure = client_stop.wait() => {
+                nervix_connector::EmitterReadiness::mark_unready(self.context);
+                nervix_connector::EmitterEventReporter::report_error(self.context, failure.to_string());
+                EmitterEnding::ClientStopped
+            }
             _ = super::emitter_publishing::wait_for_emitter_work_cancel(terminal_shutdown_rx) => {
                 EmitterEnding::Teardown
             }
@@ -1433,6 +1447,7 @@ impl EmitterTaskLoop<'_> {
         drop(flush_policy_updates);
         match ending {
             EmitterEnding::Stop => {}
+            EmitterEnding::ClientStopped => self.state.connector.record_unfinished_ending(),
             EmitterEnding::Discard => {
                 let released = self.release_held_work_as_done();
                 discard.answer(released);

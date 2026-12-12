@@ -463,10 +463,12 @@ are every check: the first checks formatting, the ordinary, Turmoil and Deloxide
 source, dependency and documentation validations, and the second lints the Shuttle and Loom modes and
 the compiler tooling and runs the typed ratchet once its own lints have finished. CI's `checks` job
 runs the two parts as the shards `checks (1 of 2)` and `checks (2 of 2)` on two Boat runners, and the
-second also runs the script tests with the ratchet tools it built. Each passes four jobs, because
-memory limits it rather than CPUs: each recipe's Cargo already uses
-every CPU, and in Check 41126961308, which compiled the server cold, one recipe per CPU overlapped
-enough Clippy compilations to pass the runner's 32 GB and one was killed. The typed ratchet's
+second also runs the script tests with the ratchet tools it built. The first shard passes one job:
+four overlapping server Clippy builds exceeded its 32 GB twice in Check 48887704333 and Check
+48894234906. The second shard passes four jobs. Memory limits both rather than CPUs: each recipe's
+Cargo already uses every CPU, and in Check 41126961308, which compiled the server cold, one recipe
+per CPU overlapped enough Clippy compilations to pass the runner's 32 GB and one was killed. The
+typed ratchet's
 admission queue admits its server analyses as if nothing else ran: beside the lints, the kernel's
 out-of-memory killer ended the ratchet's Shuttle analysis of the server in Check 41066649586.
 `just test-ratchet-units` fails when the shards stop being every check or the gate stops running

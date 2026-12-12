@@ -31,8 +31,7 @@ use tokio::io::{
     AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader,
 };
 
-/// The longest operation line a client sends in these scenarios, which bounds what one frame's line
-/// may take: a `CONNECT` with its options is the longest, at a few hundred bytes.
+/// Bounds one operation line. Greetings and connects in these scenarios are a few hundred bytes.
 const MAX_OPERATION_LINE: u64 = 64 * 1024;
 
 /// A controlled endpoint serves at most the scenario's few NATS clients at once.
@@ -43,6 +42,8 @@ const CONTROLLED_LISTEN_BACKLOG: u32 = 128;
 enum NatsEndpointMode {
     /// Every connection is forwarded in both directions.
     Forwarding,
+    /// New connections see this `max_payload` in the broker's greeting.
+    ForwardingWithMaxPayload { bytes: u32 },
     /// Each connection forwards what its client sends until it forwarded `publishes` publishes
     /// after the endpoint entered this mode, and then stops reading from its client.
     HoldingAfter { publishes: usize },
@@ -132,6 +133,12 @@ impl NatsEndpoint {
     /// Forwards everything clients send from now on, and accepts new connections again.
     pub(crate) fn forward_everything(&self) {
         self.mode.send_replace(NatsEndpointMode::Forwarding);
+    }
+
+    /// Restores forwarding and replaces the limit the server advertises on each new connection.
+    pub(crate) fn forward_with_max_payload(&self, bytes: u32) {
+        self.mode
+            .send_replace(NatsEndpointMode::ForwardingWithMaxPayload { bytes });
     }
 
     /// Lets each connection forward `publishes` more publishes from its client, and then stops
@@ -290,6 +297,11 @@ impl NatsEndpoint {
         dropping: watch::Receiver<bool>,
         discarded: watch::Sender<u64>,
     ) -> io::Result<()> {
+        let mut server = BufReader::new(server);
+        let greeting_mode = *mode.borrow();
+        if let NatsEndpointMode::ForwardingWithMaxPayload { bytes } = greeting_mode {
+            Self::forward_advertised_max_payload(&mut server, client, bytes).await?;
+        }
         let mut bytes = [0_u8; 16 * 1024];
         loop {
             let read = server.read(&mut bytes).await?;
@@ -308,6 +320,30 @@ impl NatsEndpoint {
             }
             client.write_all(&bytes[..read]).await?;
         }
+    }
+
+    /// Changes the broker's advertisement while letting it send ordinary messages at its real limit.
+    async fn forward_advertised_max_payload(
+        server: &mut (impl AsyncBufRead + Unpin),
+        client: &mut (impl AsyncWrite + Unpin),
+        bytes: u32,
+    ) -> io::Result<()> {
+        let mut greeting = Vec::new();
+        server
+            .take(MAX_OPERATION_LINE)
+            .read_until(b'\n', &mut greeting)
+            .await?;
+        let json = greeting
+            .strip_prefix(b"INFO ")
+            .and_then(|line| line.strip_suffix(b"\r\n"))
+            .ok_or_else(|| io::Error::other("NATS did not send a complete INFO greeting"))?;
+        let mut info: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_slice(json).map_err(io::Error::other)?;
+        info.insert("max_payload".to_owned(), bytes.into());
+        let info = serde_json::to_string(&info).map_err(io::Error::other)?;
+        client
+            .write_all(format!("INFO {info}\r\n").as_bytes())
+            .await
     }
 
     /// Forwards what a client sends one whole frame at a time. While the endpoint holds what the
@@ -336,7 +372,8 @@ impl NatsEndpoint {
                 }
                 let current = *mode.borrow_and_update();
                 let may_forward = match current {
-                    NatsEndpointMode::Forwarding => true,
+                    NatsEndpointMode::Forwarding
+                    | NatsEndpointMode::ForwardingWithMaxPayload { .. } => true,
                     NatsEndpointMode::HoldingAfter { publishes } => {
                         !frame.is_publish || publishes_since_mode_change < publishes
                     }

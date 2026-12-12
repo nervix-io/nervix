@@ -889,6 +889,9 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   PUSH sends one payload frame without a receiver receipt. TCP hostnames use the ZeroMQ driver's
   system resolver. Read [Ingestors](../../../docs/src/ingestors.md#zeromq) and
   [Emitters](../../../docs/src/emitters.md#zeromq) before setting bind direction and deadlines.
+- Set the required `max_message_size` in every `NATS CLIENT` before creating its ingestors or
+  emitters. Read [NATS client configuration](../../../docs/src/ingestors.md#nats) for what counts
+  towards this limit and how to recover a client that stops.
 - Client deadline keys mean the same thing everywhere: `timeout_ms` bounds a whole request,
   name resolution, connection and TLS included, `connect_timeout_ms` bounds establishing a
   connection, the protocol handshake included, and `idle_timeout_ms` bounds how long a connection

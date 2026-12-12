@@ -17,6 +17,14 @@
     nervix_lint,
     nervix::layer(data_plane, reason = "owns the data plane boundary declared above")
 )]
+#![cfg_attr(
+    nervix_lint,
+    nervix::host_services(
+        cancellation,
+        status,
+        reason = "the host watches a connector's terminal client fault and reports its status"
+    )
+)]
 
 use std::{pin::pin, time::Duration};
 
@@ -371,6 +379,7 @@ impl Runtime {
         let instance_index = ingestor.instance_index();
         let readiness = self.prepare_ingestor_readiness(domain, &ingestor.name, ingestor.unit);
         let (shutdown_tx, _) = watch::channel(false);
+        let shutdown_tx = StdArc::new(shutdown_tx);
         let mut tasks = Vec::new();
         let host = RuntimeIngestorHost::new(RuntimeIngestorHostSpec {
             kind,
@@ -394,7 +403,10 @@ impl Runtime {
             rate_limit,
             connector_host,
         });
-        let run = instance.start(host, shutdown_tx.subscribe());
+        let connector_host = host.connector_host.handle().clone();
+        let client_stop = connector_host.client_receive_stop();
+        let shutdown = StdArc::downgrade(&shutdown_tx);
+        let mut run = instance.start(host, shutdown_tx.subscribe());
         let task_domain = domain.clone();
         let task_ingestor = ingestor.name.clone();
         let connector = kind.connector();
@@ -407,7 +419,19 @@ impl Runtime {
                 instance = instance_index,
                 "started ingestor instance"
             );
-            run.await;
+            nervix_primitives::select! {
+                biased;
+                failure = client_stop.wait() => {
+                    connector_host.report_error(failure.to_string());
+                    // Send the usual stop signal so the loop closes its connector and settles
+                    // the work it was keeping. Do not keep the registry's shutdown sender alive.
+                    if let Some(shutdown) = shutdown.upgrade() {
+                        shutdown.send_replace(true);
+                    }
+                    run.await;
+                }
+                () = &mut run => {}
+            }
             info!(
                 domain = task_domain.as_str(),
                 ingestor = task_ingestor.as_str(),
