@@ -75,7 +75,7 @@ impl Runtime {
         // An HTTP or reingestor entry point can run on a node without a scheduled graph unit.
         // Give that node the complete table once, then include it in later publications. Without
         // this enrollment, each new key on that node fetches the growing table again.
-        if &source != &service.scheduled_owner && !owner.peers.contains(&source) {
+        if source != service.scheduled_owner && !owner.peers.contains(&source) {
             owner.peers.push(source.clone());
             owner.needs_resync = true;
             tracing::info!(
