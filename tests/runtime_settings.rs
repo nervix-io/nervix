@@ -55,7 +55,7 @@ async fn distinct_materialized_rows(
                 panic!("materialized fixture batch {next}..{end} was not acknowledged: {error}")
             });
         next = end;
-        if next % 1024 == 0 || next == count {
+        if next.is_multiple_of(1024) || next == count {
             eprintln!(
                 "materialized fixture acknowledged {next}/{count} rows after {:?}",
                 started.elapsed()
