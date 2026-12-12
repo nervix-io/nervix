@@ -38,8 +38,7 @@ Feature: Inferencer admission
         INHERIT ALL
         PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE INFERENCER one_run_score FROM features
         USING RESOURCE inference VERSION 1
         FILE 'models/batch_score.onnx' WORKING MEMORY RELEASED
@@ -139,7 +138,7 @@ Feature: Inferencer admission
         FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING features_codec
         TO features INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE INFERENCER checked FROM features
         USING RESOURCE inference VERSION 1 FILE 'models/checked_running_sum.onnx' WORKING MEMORY RELEASED
         INPUTS {
@@ -211,7 +210,7 @@ Feature: Inferencer admission
         FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING features_codec
         TO features INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE INFERENCER ratio_score FROM features
         USING RESOURCE inference VERSION 1 FILE 'models/simple_score.onnx' WORKING MEMORY RELEASED
         INPUTS { 'features' <tensor_type>[2] = input.vector }
@@ -282,8 +281,7 @@ Feature: Inferencer admission
         INHERIT ALL
         PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE INFERENCER collected_score FROM features
         COLLECT FOR 1h MAX BATCH SIZE 72B
         USING RESOURCE inference VERSION 1

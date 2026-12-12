@@ -8,6 +8,9 @@ version.workspace = true
 [lints]
 workspace = true
 
+[features]
+turmoil = ["nervix-primitives/turmoil"]
+
 [dependencies]
 arch-into = { workspace = true }
 aws-smithy-runtime-api = { workspace = true }

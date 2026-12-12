@@ -132,7 +132,13 @@ impl ConfiguredPool {
     async fn connection(&self) -> error_stack::Result<MySqlConnection, MySqlWriteError> {
         let place = self.places.acquire().await;
         let acquisition = self.driver.get_conn();
-        let acquired = match timeout(self.checkout.bound(), acquisition).await {
+        let acquired = match nervix_primitives::declare_timer!(
+            deadline,
+            "Bounds the wait by the operation's deadline",
+            timeout(self.checkout.bound(), acquisition)
+        )
+        .await
+        {
             Ok(acquired) => acquired,
             Err(_) => {
                 return Err(MySqlWriteError::report_deadline(
@@ -166,7 +172,13 @@ impl MySqlConnection {
             .connection
             .exec_drop(statement.sql(rows), Params::Positional(params));
         let executed = match self.timeout {
-            Some(deadline) => match timeout(deadline.bound(), execution).await {
+            Some(deadline) => match nervix_primitives::declare_timer!(
+                deadline,
+                "Bounds the wait by the operation's deadline",
+                timeout(deadline.bound(), execution)
+            )
+            .await
+            {
                 Ok(executed) => executed,
                 // Cancelling mysql_async's command routine leaves the connection disconnected;
                 // its recycler discards it instead of waiting for this unanswered command.
@@ -192,7 +204,13 @@ impl MySqlConnection {
     async fn prepare(&mut self, sql: String) -> error_stack::Result<(), MySqlLookupError> {
         let preparation = self.connection.prep(sql);
         let prepared = match self.timeout {
-            Some(deadline) => match timeout(deadline.bound(), preparation).await {
+            Some(deadline) => match nervix_primitives::declare_timer!(
+                deadline,
+                "Bounds the wait by the operation's deadline",
+                timeout(deadline.bound(), preparation)
+            )
+            .await
+            {
                 Ok(prepared) => prepared,
                 Err(_) => {
                     return Err(
@@ -231,7 +249,13 @@ impl MySqlConnection {
             .connection
             .exec::<String, _, _>(TABLE_COLUMNS_SQL, (database, name));
         let looked_up = match self.timeout {
-            Some(deadline) => match timeout(deadline.bound(), lookup).await {
+            Some(deadline) => match nervix_primitives::declare_timer!(
+                deadline,
+                "Bounds the wait by the operation's deadline",
+                timeout(deadline.bound(), lookup)
+            )
+            .await
+            {
                 Ok(looked_up) => looked_up,
                 Err(_) => {
                     return Err(MySqlWriteError::report_deadline(
@@ -898,7 +922,13 @@ impl MySqlPool {
             Ok::<(), Report<MySqlWriteError>>(())
         };
         let validated = match operation_timeout {
-            Some(deadline) => match timeout(deadline.bound(), validation).await {
+            Some(deadline) => match nervix_primitives::declare_timer!(
+                deadline,
+                "Bounds the wait by the operation's deadline",
+                timeout(deadline.bound(), validation)
+            )
+            .await
+            {
                 Ok(validated) => validated,
                 Err(_) => {
                     return Err(MySqlWriteError::report_deadline(

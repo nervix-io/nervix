@@ -23,9 +23,11 @@ use nervix_primitives::{
     sync::StdArc,
     time::{Instant, timeout},
 };
+#[cfg(not(feature = "turmoil"))]
+use rustls::time_provider::DefaultTimeProvider;
 use rustls::{
     pki_types::{CertificateDer, ServerName},
-    time_provider::{DefaultTimeProvider, TimeProvider},
+    time_provider::TimeProvider,
 };
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_rustls::{TlsAcceptor, TlsConnector, client, server};
@@ -48,11 +50,13 @@ pub struct TransportClock {
 }
 
 impl TransportClock {
-    /// The process wall clock, which every production node uses.
+    /// The wall clock provided to this node by its execution mode.
     pub fn system() -> Self {
-        Self {
-            provider: StdArc::new(DefaultTimeProvider),
-        }
+        #[cfg(not(feature = "turmoil"))]
+        let provider = StdArc::new(DefaultTimeProvider);
+        #[cfg(feature = "turmoil")]
+        let provider = StdArc::new(SimulatedHostTime);
+        Self { provider }
     }
 
     /// A clock supplied by the owner of a controlled environment, such as a simulation.
@@ -118,6 +122,19 @@ impl TransportClock {
                 )
             })?;
         Ok(deadline)
+    }
+}
+
+#[cfg(feature = "turmoil")]
+#[derive(Debug)]
+struct SimulatedHostTime;
+
+#[cfg(feature = "turmoil")]
+impl TimeProvider for SimulatedHostTime {
+    fn current_time(&self) -> Option<rustls::pki_types::UnixTime> {
+        let observed = nervix_primitives::time::system_time();
+        let elapsed = observed.duration_since(std::time::UNIX_EPOCH).ok()?;
+        Some(rustls::pki_types::UnixTime::since_unix_epoch(elapsed))
     }
 }
 
@@ -191,7 +208,13 @@ impl TlsConfigBundle {
             .ensure_current(&self.certificate)
             .map_err(|error| TransportError::with_cause(error, TransportError::InvalidHandshake))?;
         let handshake = TlsAcceptor::from(StdArc::clone(&self.server_config)).accept(io);
-        let Ok(accepted) = timeout(setup_timeout, handshake).await else {
+        let Ok(accepted) = nervix_primitives::declare_timer!(
+            deadline,
+            "Bounds the wait by the operation's deadline",
+            timeout(setup_timeout, handshake)
+        )
+        .await
+        else {
             return Err(Report::new(TransportError::ConnectionSetupTimeout {
                 peer: NodeEndpoint::from(peer_addr),
                 timeout: setup_timeout,

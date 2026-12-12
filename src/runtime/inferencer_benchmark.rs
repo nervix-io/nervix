@@ -313,6 +313,7 @@ impl InferencerBranchFixture {
             mode: AckMode::Attached,
             filter_where: None,
             materialized_state: Vec::new(),
+            error_arms: nervix_models::ErrorArms::NONE,
         });
         if !model.state.is_empty() {
             // Schedule application publishes the identity a stateful branch's replicated state is

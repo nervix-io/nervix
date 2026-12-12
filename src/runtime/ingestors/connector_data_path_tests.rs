@@ -183,6 +183,7 @@ impl UnfoldingDomain {
             panic!("the fixture's ingestor reads a transport");
         };
         let IngestorDependencies {
+            routing,
             handles,
             output_routes,
             filter_where,
@@ -198,6 +199,7 @@ impl UnfoldingDomain {
         self.entrypoints.extend(entrypoints.runtimes);
         RuntimeIngestorHost::new(RuntimeIngestorHostSpec {
             kind: plan.ingestor.declared_input.entity_kind(),
+            routing,
             handles,
             runtime: self.runtime.clone(),
             domain: self.domain.clone(),
@@ -218,7 +220,6 @@ impl UnfoldingDomain {
             ),
             intake,
             retry: super::tests::cadence_of(HELD_TRANSPORT_POLICY),
-            general_error_policy: plan.ingestor.general_error_policy.clone(),
             rate_limit,
             connector_host,
         })

@@ -463,7 +463,7 @@ impl SessionServiceImpl {
         let reach = CutReach::of(schedule.domain(domain));
         let mut nodes = self.cut_live_nodes().await;
         nodes.extend(reach.executors().cloned());
-        let mut polling = interval(self.cluster_parameters().domain_drain_poll_interval());
+        let mut polling = nervix_primitives::expect_lint!(nervix::undeclared_timer, "Backup cut drain. asks every node for admitted work until quiet and confirmed. https://app.clickup.com/t/86bd9gnh3", interval(self.cluster_parameters().domain_drain_poll_interval()));
         polling.set_missed_tick_behavior(nervix_primitives::time::MissedTickBehavior::Skip);
         let mut confirming = false;
         loop {
@@ -569,7 +569,7 @@ impl SessionServiceImpl {
         }
 
         let deadline = nervix_primitives::time::Instant::now() + timeout;
-        let mut polling = interval(self.cluster_parameters().domain_drain_poll_interval());
+        let mut polling = nervix_primitives::expect_lint!(nervix::undeclared_timer, "Paused-domain drain. asks every node for its drain counts. https://app.clickup.com/t/86bd9gnh3", interval(self.cluster_parameters().domain_drain_poll_interval()));
         polling.set_missed_tick_behavior(nervix_primitives::time::MissedTickBehavior::Skip);
         let mut last_pending = None::<(ClusterNodeName, DomainDrainStatusEnvelope)>;
         let mut last_status_error = None;

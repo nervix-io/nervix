@@ -60,8 +60,7 @@ Feature: Relay branch presence
         INHERIT ALL
         PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
 
       CREATE HTTP ENDPOINT INGESTOR http_notifications
         FROM ingress MODE NO ACK
@@ -70,8 +69,7 @@ Feature: Relay branch presence
         INHERIT ALL
         PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
 
       CREATE DEDUPLICATOR enrich_notifications
         FROM incoming_notifications

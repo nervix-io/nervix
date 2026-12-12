@@ -44,7 +44,7 @@ use nervix_models::{
 };
 use nervix_primitives::{
     sync::{Arc, CancellationToken},
-    time::Instant,
+    time::{Instant, uuid_v7},
 };
 use nervix_tls::OutwardTlsPolicy;
 use thiserror::Error;
@@ -513,7 +513,7 @@ impl UnavailableRowRequest {
         Self {
             id,
             error: RaisedMessageError {
-                reference: uuid::Uuid::now_v7(),
+                reference: uuid_v7(),
                 class: FailedErrorClass::Unavailable,
                 message,
                 operation: MessageErrorOperation::Publish,
@@ -744,7 +744,7 @@ impl<Id> RejectedEmitterMember<Id> {
         Self {
             id,
             error: RaisedMessageError {
-                reference: uuid::Uuid::now_v7(),
+                reference: uuid_v7(),
                 class,
                 message,
                 operation,
@@ -1516,11 +1516,11 @@ pub trait EmitterStagingDirectory: Send + Sync + 'static {
                   acknowledgements"
     )
 )]
-pub trait EmitterGeneralErrorHandler: Send + Sync + 'static {
-    /// Applies the node's general error policy to `acks` for a failure of `class` that the
-    /// connector describes in `reason`; the connector names the class because only it knows what
-    /// failed.
-    fn handle_general_error(
+pub trait EmitterBatchFailureHandler: Send + Sync + 'static {
+    /// Reports a failure of `class` that the connector describes in `reason`, which no row of the
+    /// batch is at fault for, and refuses `acks` with it; the connector names the class because
+    /// only it knows what failed.
+    fn handle_batch_failure(
         &self,
         acks: &EmitterRecordAcknowledgements,
         class: MessageErrorClass,
@@ -1612,7 +1612,7 @@ pub trait EmitterHostServices:
     + EmitterReadiness
     + EmitterEventReporter
     + EmitterStagingDirectory
-    + EmitterGeneralErrorHandler
+    + EmitterBatchFailureHandler
     + EmitterBoundedExecution
     + EmitterNameResolution
     + EmitterOutwardTls
@@ -1630,7 +1630,7 @@ impl<T> EmitterHostServices for T where
         + EmitterReadiness
         + EmitterEventReporter
         + EmitterStagingDirectory
-        + EmitterGeneralErrorHandler
+        + EmitterBatchFailureHandler
         + EmitterBoundedExecution
         + EmitterNameResolution
         + EmitterOutwardTls
@@ -1931,16 +1931,16 @@ impl EmitterHost {
         }
     }
 
-    /// Applies the node's general error policy to acknowledgements this connector retained, for a
-    /// failure of `class` that it describes in `reason`.
+    /// Reports a failure of `class` that this connector describes in `reason`, which no row is at
+    /// fault for, and refuses the acknowledgements it retained with it.
     #[cfg_attr(
         nervix_lint,
         nervix::host_service(
-            general_errors,
-            reason = "applies the node's general error policy to retained acknowledgements"
+            batch_failures,
+            reason = "reports a batch failure and refuses the retained acknowledgements with it"
         )
     )]
-    pub fn handle_general_error(
+    pub fn handle_batch_failure(
         &self,
         acks: &EmitterRecordAcknowledgements,
         class: MessageErrorClass,
@@ -1948,7 +1948,7 @@ impl EmitterHost {
     ) {
         self.inner
             .services
-            .handle_general_error(acks, class, reason);
+            .handle_batch_failure(acks, class, reason);
     }
 }
 

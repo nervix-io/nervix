@@ -107,6 +107,27 @@ testing = [
   "nervix-connector-syslog/testing",
   "nervix-consensus/testing",
 ]
+# The library that each whole-node simulation host runs. Release binaries reject this mode.
+turmoil = [
+  "chitchat/seeded-gossip",
+  "dep:httpdate",
+  "dep:tower",
+  "nervix-client-core/turmoil",
+  "nervix-connector-fake?/turmoil",
+  "nervix-connector-mqtt/turmoil",
+  "nervix-connector-redis/turmoil",
+  "nervix-connector-syslog/turmoil",
+  "nervix-connector/turmoil",
+  "nervix-consensus/turmoil",
+  "nervix-dns/turmoil",
+  "nervix-execution/turmoil",
+  "nervix-interconnect/turmoil",
+  "nervix-model-harness/turmoil",
+  "nervix-primitives/turmoil",
+  "nervix-rate-limit/turmoil",
+  "nervix-storage-keys/turmoil",
+  "nervix-tls/turmoil",
+]
 
 [dependencies]
 ahash = { workspace = true }
@@ -143,6 +164,7 @@ governor = { workspace = true }
 hdrhistogram = { workspace = true }
 http = { workspace = true }
 http-body-util = { workspace = true }
+httpdate = { workspace = true, optional = true }
 humantime = { workspace = true }
 hyper = { workspace = true, features = ["http1", "server"] }
 hyper-util = { workspace = true, features = [
@@ -261,6 +283,7 @@ tokio = { workspace = true, features = ["full"] }
 tokio-rustls = { workspace = true }
 tokio-tungstenite = { workspace = true, features = ["__rustls-tls", "connect"] }
 tonic = { workspace = true }
+tower = { workspace = true, features = ["util"], optional = true }
 tower-service = { workspace = true }
 tracing = { workspace = true }
 tracing-opentelemetry = { workspace = true }
@@ -739,6 +762,8 @@ opendal-http-transport-reqwest = { version = "0.58", default-features = false }
 openraft = { version = "=0.10.0-alpha.33", default-features = false, features = [
   "tokio-rt",
 ] }
+openraft-rt = "=0.10.0"
+openraft-rt-tokio = "=0.10.0"
 opentelemetry = "0.31"
 opentelemetry-proto = { version = "0.31", default-features = false }
 opentelemetry_sdk = "0.31"
@@ -782,6 +807,8 @@ rcgen = { version = "0.13", default-features = false, features = [
   "aws_lc_rs",
   "pem",
 ] }
+# The cluster test fixture uses the newer maintained generator for ML-DSA-65 certificates.
+rcgen-pq = { package = "rcgen", version = "0.14.10", default-features = false }
 # Keep the AWS-LC support from PR #850 and the librdkafka 2.12.1 backport of duplicate FETCH_STOP fix #5574.
 # The fork builds librdkafka's TLS on the aws-lc-sys that aws-lc-rs links, so an aws-lc-rs upgrade
 # that moves to another aws-lc-sys or aws-lc-fips-sys moves the fork too; `just ratchet` refuses a
@@ -889,6 +916,7 @@ tokio-tungstenite = "0.24"
 tokio-util = { version = "0.7", features = ["rt"] }
 toml = "0.8"
 # The resolver service `hyper-util`'s connector resolves hosts through, implemented by nervix-dns.
+tower = { version = "0.5", default-features = false }
 tower-service = "0.3"
 # Keep tonic/build on 0.13 for the workspace's Prost 0.13 API while selecting AWS-LC TLS.
 any_spawner = "0.3.0"
@@ -959,8 +987,9 @@ rumqttc-v5-next = { git = "https://github.com/nervix-io/rumqtt.git", rev = "1c9d
 # stream memory, the small DATA frame budget and the empty DATA frame limit.
 tonic = { git = "https://github.com/nervix-io/grpc-rust.git", rev = "7a64787a71bb42e495a28c5153c4cfd1c660f219" }
 # h2 0.4.21 fixes its limit on empty DATA frames without END_STREAM at 100 per connection; take it
-# as a builder setting.
-h2 = { git = "https://github.com/nervix-io/h2.git", rev = "4c8ed4cc9bf514554fac95831c2e1f7683628c81" }
+# as a builder setting. The `tokio-time` feature lets Turmoil expire locally reset streams on the
+# host's paused clock.
+h2 = { git = "https://github.com/nervix-io/h2.git", rev = "1799e262b00fdaa5c74ba1a5e49d3812f5c70f5e" }
 # hyper 1.13.1 exposes neither h2's small DATA frame budget nor its empty DATA frame limit, nor the
 # server's reset stream memory; take them as client and server builder settings.
 hyper = { git = "https://github.com/nervix-io/hyper.git", rev = "961ed5ac5157371b00cc9925791b0a5cf4f833c3" }
@@ -986,7 +1015,7 @@ async-nats = { git = "https://github.com/nervix-io/nats.rs.git", rev = "3d010776
 # one 65,507-byte message: a digest close to that size panics the gossip server task, and a larger
 # one makes a message too large to send. Pin the 0.10.1 fork whose digests leave out the oldest dead
 # runs rather than outgrow the message, until a release bounds them.
-chitchat = { git = "https://github.com/nervix-io/chitchat.git", rev = "381e6888e128d6d9b4279e2e2daaaba1c1f66c01" }
+chitchat = { git = "https://github.com/nervix-io/chitchat.git", rev = "668d8becb065309585e2430536b688ba1557beb5" }
 # zeromq 0.4.1 reserves whatever frame length a peer announces, before any of the frame arrives:
 # one connection announcing a terabyte aborts the node. Its decoder also calls itself once per
 # frame, so a burst of empty frames overflows the stack of the task that reads them, and a command

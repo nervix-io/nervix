@@ -44,10 +44,10 @@ use async_trait::async_trait;
 use bytes::Bytes;
 pub use emitter::{HttpRequestEmitter, HttpRequestEmitterConfig, HttpRequestHead};
 use error_stack::{Report, ResultExt as _};
-use meticulous::{OptionExt as _, ResultExt as _};
+use meticulous::OptionExt as _;
 use nervix_connector::{
-    ArrivingIngestMetadata, ArrivingPollMessage, BackoffHint, ClientConfigError,
-    ClientConfigResult, ConfiguredDeadline, HeldBytes, HeldLine, HttpClientConfig,
+    ArrivingIngestMetadata, ArrivingPollMessage, BackoffHint, BodyChunk, BoundedBody,
+    ClientConfigError, ClientConfigResult, ConfiguredDeadline, HeldLine, HttpClientConfig,
     IngestorConnector, IngestorError, IngestorHost, IngestorPoll, IngestorPollAnswer,
     IngestorPollBody, IngestorPollMessage, IngestorResult, PacedIngestorConnector,
     RetainedIngestHeaders, RetainedIngestMetadata, RetainedIngestMetadataValue,
@@ -236,18 +236,16 @@ impl PacedIngestorConnector for HttpRequestIngestor {
         let (headers, dropped_header_values) = Self::retained_response_headers(response.headers());
         let status = response.status().as_u16();
         let values = Self::poll_metadata_values(status, scheduled_at);
-        let mut held_body = match self.reading {
-            ResponseReading::Whole { .. } => self.buffer_memory.as_ref().map(|line| line.hold(0)),
-            ResponseReading::Arriving { .. } => None,
-        };
         let answer = match self.reading {
             ResponseReading::Whole { max_body_size } => {
-                let payload = Self::bounded_body(response, max_body_size, held_body.as_mut())
+                // The body's count stays on the ingest line until the poll is answered.
+                let read = Self::bounded_body(response, max_body_size, self.buffer_memory.as_ref())
                     .await
-                    .change_context(IngestorError::Read { connector: HTTP })?;
-                let metadata = RetainedIngestMetadata::from_values(payload.len(), values);
+                    .change_context(IngestorError::Read { connector: HTTP })?
+                    .into_read();
+                let metadata = RetainedIngestMetadata::from_values(read.bytes.len(), values);
                 IngestorPollAnswer::Messages(vec![IngestorPollMessage {
-                    payload,
+                    payload: read.bytes,
                     headers,
                     metadata,
                 }])
@@ -360,9 +358,12 @@ impl HttpRequestIngestor {
             let sent = match self.reading {
                 ResponseReading::Whole { .. } => request.timeout(deadline.remaining()).send().await,
                 ResponseReading::Arriving { head, .. } => {
-                    let sent =
+                    let sent = nervix_primitives::declare_timer!(
+                        deadline,
+                        "Bounds the wait by the operation's deadline",
                         nervix_primitives::time::timeout(deadline.remaining(), request.send())
-                            .await;
+                    )
+                    .await;
                     let Ok(sent) = sent else {
                         return Err(Report::new(head.elapsed(FINAL_HEAD))
                             .change_context(HttpRequestIngestorError::Request));
@@ -400,11 +401,18 @@ impl HttpRequestIngestor {
         location.to_str().ok()
     }
 
+    /// The body of `response`, read only while it stays within `limit`, its allocation counted on
+    /// `line`.
+    ///
+    /// A response that announces a longer body fails before any of it is read, and one that
+    /// carries more than it announced, or announces nothing, fails at the first chunk that takes it
+    /// past the bound. The body's allocation never passes the bound either, so a poll never holds
+    /// more than `limit` bytes of it. The client's `timeout_ms` still bounds the whole read.
     async fn bounded_body(
         mut response: reqwest::Response,
         limit: PayloadSizeLimit,
-        mut held_body: Option<&mut HeldBytes>,
-    ) -> Result<Vec<u8>, Report<HttpRequestIngestorError>> {
+        line: Option<&HeldLine>,
+    ) -> Result<BoundedBody, Report<HttpRequestIngestorError>> {
         let limit_bytes = limit.bytes().get();
         if response
             .content_length()
@@ -414,26 +422,18 @@ impl HttpRequestIngestor {
                 limit,
             }));
         }
-        let mut body = Vec::new();
+        let mut body = BoundedBody::empty(limit_bytes, line);
         while let Some(chunk) = response.chunk().await.map_err(|source| {
             Report::new(source.without_url()).change_context(HttpRequestIngestorError::ResponseBody)
         })? {
             nervix_primitives::task::consume_budget().await;
-            let read = u64::try_from(body.len())
-                .assured("a length held in memory fits u64 on every supported target");
-            let remaining = limit_bytes
-                .checked_sub(read)
-                .verified("every chunk taken so far kept the body within the limit");
-            let chunk_bytes = u64::try_from(chunk.len())
-                .assured("a length held in memory fits u64 on every supported target");
-            if chunk_bytes > remaining {
-                return Err(Report::new(HttpRequestIngestorError::ResponseTooLarge {
-                    limit,
-                }));
-            }
-            body.extend_from_slice(&chunk);
-            if let Some(held) = held_body.as_deref_mut() {
-                held.resize(u64::try_from(body.capacity()).assured("a body allocation fits u64"));
+            match body.take(&chunk) {
+                BodyChunk::Taken => {}
+                BodyChunk::PastBound => {
+                    return Err(Report::new(HttpRequestIngestorError::ResponseTooLarge {
+                        limit,
+                    }));
+                }
             }
         }
         Ok(body)
@@ -474,7 +474,12 @@ impl IngestorPollBody for ArrivingResponseBody {
             idle.bound().saturating_sub(*silent_for)
         );
         let mut silence = SilenceWait::start(silent_for);
-        let read = nervix_primitives::time::timeout(left, response.chunk()).await;
+        let read = nervix_primitives::declare_timer!(
+            deadline,
+            "Bounds the wait by the operation's deadline",
+            nervix_primitives::time::timeout(left, response.chunk())
+        )
+        .await;
         let Ok(read) = read else {
             return Err(Report::new(idle.elapsed(NEXT_BODY_BYTES))
                 .change_context(HttpRequestIngestorError::ResponseBody)
@@ -533,6 +538,7 @@ impl Drop for SilenceWait<'_> {
     nervix::layer(harness, reason = "test module remains outside product execution")
 )]
 mod tests {
+    use meticulous::ResultExt as _;
     use nervix_connector::IngestMessageHeaders as _;
     use nervix_models::HttpRequestHeaderValue;
     use reqwest::header::{HeaderName, HeaderValue};
@@ -1082,7 +1088,7 @@ mod tests {
         );
     }
 
-    async fn response_from_wire(wire: &'static [u8]) -> reqwest::Response {
+    async fn response_from_wire(wire: Vec<u8>) -> reqwest::Response {
         let listener =
             nervix_primitives::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
                 .await
@@ -1107,7 +1113,7 @@ mod tests {
                 }
             }
             drop(request);
-            stream.write_all(wire).await.expect("response bytes");
+            stream.write_all(&wire).await.expect("response bytes");
         });
         let response = reqwest::Client::builder()
             .no_proxy()
@@ -1128,7 +1134,7 @@ mod tests {
             &b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello"[..],
             &b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n"[..],
         ] {
-            let response = response_from_wire(wire).await;
+            let response = response_from_wire(wire.to_vec()).await;
             let error = HttpRequestIngestor::bounded_body(response, limit, None)
                 .await
                 .expect_err("five bytes exceed the four-byte limit");
@@ -1138,20 +1144,60 @@ mod tests {
             ));
         }
         let response =
-            response_from_wire(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nbody").await;
+            response_from_wire(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nbody".to_vec()).await;
         let host = nervix_connector_fake::FakeIngestorHost::on(Default::default()).host();
         let executor = host.executor();
         let line = host
             .held_buffer_line()
             .assured("the fixture provides the ingest line");
-        let mut held_body = line.hold(0);
-        let body = HttpRequestIngestor::bounded_body(response, limit, Some(&mut held_body))
+        let read = HttpRequestIngestor::bounded_body(response, limit, Some(&line))
             .await
-            .assured("the body fits the four-byte limit");
-        assert_eq!(body, b"body");
-        let capacity = u64::try_from(body.capacity()).assured("the test body fits u64");
+            .assured("the body fits the four-byte limit")
+            .into_read();
+        assert_eq!(read.bytes, b"body");
+        let capacity = u64::try_from(read.bytes.capacity()).assured("the test body fits u64");
         assert_eq!(executor.held_memory().report().total_bytes, capacity);
-        drop((body, held_body));
+        drop(read);
         assert_eq!(executor.held_memory().report().total_bytes, 0);
+    }
+
+    /// A body exactly as long as its bound, arriving in chunks of at most seven bytes with no
+    /// announced length, is read whole, and neither its allocation nor what the ingest line counts
+    /// for it passes the bound. The bound is 65 bytes, just above a power of two: a vector that
+    /// doubled as these chunks arrived would hold 128 bytes, almost twice the bound.
+    #[nervix_primitives::test]
+    async fn a_body_read_whole_holds_no_more_than_its_bound_however_its_chunks_arrive() {
+        let limit: PayloadSizeLimit = "65B".parse().expect("body limit");
+        let body = [b'b'; 65];
+        let mut wire = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
+        for piece in body.chunks(7) {
+            wire.extend_from_slice(format!("{:x}\r\n", piece.len()).as_bytes());
+            wire.extend_from_slice(piece);
+            wire.extend_from_slice(b"\r\n");
+        }
+        wire.extend_from_slice(b"0\r\n\r\n");
+        let response = response_from_wire(wire).await;
+        let host = nervix_connector_fake::FakeIngestorHost::on(Default::default()).host();
+        let executor = host.executor();
+        let line = host
+            .held_buffer_line()
+            .assured("the fixture provides the ingest line");
+
+        let read = HttpRequestIngestor::bounded_body(response, limit, Some(&line))
+            .await
+            .assured("the body is exactly as long as its bound")
+            .into_read();
+
+        assert_eq!(read.bytes, body);
+        let held = executor.held_memory().report().total_bytes;
+        assert_eq!(
+            held,
+            u64::try_from(read.bytes.capacity()).assured("the test body fits u64"),
+            "the ingest line counts the body's allocation"
+        );
+        assert!(
+            held <= limit.bytes().get(),
+            "the body's allocation of {held} bytes passes its 65-byte bound"
+        );
     }
 }

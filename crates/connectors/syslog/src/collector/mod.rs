@@ -81,7 +81,13 @@ pub struct SyslogCollectorEmitter {
 }
 
 enum SyslogSender {
+    #[cfg(not(feature = "turmoil"))]
     Udp(UdpSocket),
+    #[cfg(feature = "turmoil")]
+    Udp {
+        socket: UdpSocket,
+        peer: SocketAddr,
+    },
     Tcp {
         stream: TcpStream,
         framing: SyslogFraming,
@@ -309,14 +315,26 @@ impl SyslogCollectorEmitter {
                         },
                         0,
                     );
-                    let connected = timeout(attempt.budget, async {
-                        let socket = UdpSocket::bind(local).await?;
-                        socket.connect(attempt.address).await?;
-                        Ok::<UdpSocket, std::io::Error>(socket)
-                    })
+                    let connected = nervix_primitives::declare_timer!(
+                        deadline,
+                        "Bounds the wait by the operation's deadline",
+                        timeout(attempt.budget, async {
+                            let socket = UdpSocket::bind(local).await?;
+                            socket.connect(attempt.address).await?;
+                            Ok::<UdpSocket, std::io::Error>(socket)
+                        })
+                    )
                     .await;
                     match connected {
+                        #[cfg(not(feature = "turmoil"))]
                         Ok(Ok(socket)) => return Ok(SyslogSender::Udp(socket)),
+                        #[cfg(feature = "turmoil")]
+                        Ok(Ok(socket)) => {
+                            return Ok(SyslogSender::Udp {
+                                socket,
+                                peer: attempt.address,
+                            });
+                        }
                         Ok(Err(error)) => failures.push(format!("{}: {error}", attempt.address)),
                         Err(_) => failures.push(format!(
                             "{}: no UDP setup within {:?}",
@@ -335,7 +353,12 @@ impl SyslogCollectorEmitter {
                 let mut failures = Vec::new();
                 for attempt in budget.attempts(&addresses) {
                     nervix_primitives::task::consume_budget().await;
-                    let stream = timeout(attempt.budget, TcpStream::connect(attempt.address)).await;
+                    let stream = nervix_primitives::declare_timer!(
+                        deadline,
+                        "Bounds the wait by the operation's deadline",
+                        timeout(attempt.budget, TcpStream::connect(attempt.address))
+                    )
+                    .await;
                     match stream {
                         Ok(Ok(stream)) => {
                             stream.set_nodelay(true).map_err(Self::start_error)?;
@@ -362,11 +385,15 @@ impl SyslogCollectorEmitter {
                 let mut failures = Vec::new();
                 for attempt in budget.attempts(&addresses) {
                     nervix_primitives::task::consume_budget().await;
-                    let connected = timeout(attempt.budget, async {
-                        let stream = TcpStream::connect(attempt.address).await?;
-                        stream.set_nodelay(true)?;
-                        connector.connect(verified_name.clone(), stream).await
-                    })
+                    let connected = nervix_primitives::declare_timer!(
+                        deadline,
+                        "Bounds the wait by the operation's deadline",
+                        timeout(attempt.budget, async {
+                            let stream = TcpStream::connect(attempt.address).await?;
+                            stream.set_nodelay(true)?;
+                            connector.connect(verified_name.clone(), stream).await
+                        })
+                    )
                     .await;
                     match connected {
                         Ok(Ok(stream)) => return Ok(SyslogSender::Tls(Box::new(stream))),
@@ -441,15 +468,12 @@ impl SyslogCollectorEmitter {
             });
         };
         let written = match &mut sender {
-            SyslogSender::Udp(socket) => {
-                let written = self.bounded(Self::send_datagram(socket, payload)).await;
-                match written {
-                    Ok(()) => Ok(()),
-                    Err(error) => Err(FrameWriteFailure {
-                        error,
-                        transfer: FrameTransfer::Separate,
-                    }),
-                }
+            #[cfg(not(feature = "turmoil"))]
+            SyslogSender::Udp(socket) => self.write_datagram(payload, socket.send(payload)).await,
+            #[cfg(feature = "turmoil")]
+            SyslogSender::Udp { socket, peer } => {
+                self.write_datagram(payload, socket.send_to(payload, *peer))
+                    .await
             }
             SyslogSender::Tcp { stream, framing } => {
                 self.write_stream(stream, StreamFrame::new(*framing, payload))
@@ -501,7 +525,13 @@ impl SyslogCollectorEmitter {
         let Some(deadline) = self.write_timeout else {
             return write.await;
         };
-        match timeout(deadline.bound(), write).await {
+        match nervix_primitives::declare_timer!(
+            deadline,
+            "Bounds the wait by the operation's deadline",
+            timeout(deadline.bound(), write)
+        )
+        .await
+        {
             Ok(written) => written,
             Err(_) => Err(Self::write_elapsed(deadline)),
         }
@@ -517,15 +547,26 @@ impl SyslogCollectorEmitter {
             .attach_printable(message)
     }
 
-    async fn send_datagram(socket: &UdpSocket, payload: &[u8]) -> EmitterWriteResult<()> {
-        let written = socket.send(payload).await.map_err(Self::publish_error)?;
-        if written != payload.len() {
-            return Err(Self::publish_error(format!(
-                "Syslog UDP socket accepted {written} of {} bytes",
-                payload.len()
-            )));
-        }
-        Ok(())
+    async fn write_datagram(
+        &self,
+        payload: &[u8],
+        send: impl std::future::Future<Output = std::io::Result<usize>>,
+    ) -> Result<(), FrameWriteFailure> {
+        self.bounded(async {
+            let written = send.await.map_err(Self::publish_error)?;
+            if written != payload.len() {
+                return Err(Self::publish_error(format!(
+                    "Syslog UDP socket accepted {written} of {} bytes",
+                    payload.len()
+                )));
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|error| FrameWriteFailure {
+            error,
+            transfer: FrameTransfer::Separate,
+        })
     }
 
     fn config_error(error: Report<crate::config::SyslogConfigError>) -> Report<EmitterOpenError> {
@@ -679,7 +720,7 @@ impl nervix_connector::EmitterConnector for SyslogCollectorEmitter {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "turmoil")))]
 #[cfg_attr(
     nervix_lint,
     nervix::layer(harness, reason = "test module remains outside product execution")

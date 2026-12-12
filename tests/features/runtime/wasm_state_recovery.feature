@@ -36,8 +36,7 @@ Feature: Recovery from a rejected WASM guest snapshot
         INHERIT ALL
         PARAMETRIZED BY by_limited_tenant
         SET tenant = message.tenant
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE WASM PROCESSOR recovering_guest FROM limited_input_events
         USING RESOURCE wasm_recovering_guest VERSION 1
         FILE 'processors/filter_even.wasm'
@@ -48,8 +47,7 @@ Feature: Recovery from a rejected WASM guest snapshot
         TO limited_events
         SET tenant = branch.tenant,
             note = coalesce(note, "ok")
-        ON REJECTED STATE PRESERVE
-        ON GLOBAL ERROR LOG;
+        ON REJECTED STATE PRESERVE;
       CREATE SUBSCRIPTION limited_events_subscription TO limited_events;
       START;
       """
@@ -134,8 +132,7 @@ Feature: Recovery from a rejected WASM guest snapshot
         INHERIT ALL
         PARAMETRIZED BY by_limited_tenant
         SET tenant = message.tenant
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE WASM PROCESSOR recovering_guest FROM limited_input_events
         USING RESOURCE wasm_recovering_guest VERSION 1
         FILE 'processors/filter_even.wasm'
@@ -146,8 +143,7 @@ Feature: Recovery from a rejected WASM guest snapshot
         TO limited_events
         SET tenant = branch.tenant,
             note = coalesce(note, "ok")
-        ON REJECTED STATE RESET
-        ON GLOBAL ERROR LOG;
+        ON REJECTED STATE RESET;
       CREATE SUBSCRIPTION limited_events_subscription TO limited_events;
       START;
       """
@@ -231,8 +227,7 @@ Feature: Recovery from a rejected WASM guest snapshot
         INHERIT ALL
         PARAMETRIZED BY by_limited_tenant
         SET tenant = message.tenant
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE WASM PROCESSOR recovering_guest FROM limited_input_events
         USING RESOURCE wasm_recovering_guest VERSION 1
         FILE 'processors/filter_even.wasm'
@@ -243,8 +238,7 @@ Feature: Recovery from a rejected WASM guest snapshot
         TO limited_events
         SET tenant = branch.tenant,
             note = coalesce(note, "ok")
-        ON REJECTED STATE RESET
-        ON GLOBAL ERROR LOG;
+        ON REJECTED STATE RESET;
       CREATE SUBSCRIPTION limited_events_subscription TO limited_events;
       START;
       """

@@ -102,7 +102,7 @@ impl RelayMemoryHold {
             nervix_primitives::select! {
                 biased;
                 () = &mut cancelled => return Ok(RelayMemoryHolding::Cancelled),
-                () = sleep_until(recheck) => {}
+                () = nervix_primitives::expect_lint!(nervix::undeclared_timer, "Poll the relay memory class for room. https://app.clickup.com/t/86bd821rz", sleep_until(recheck)) => {}
             }
         }
     }

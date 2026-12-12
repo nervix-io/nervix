@@ -37,15 +37,13 @@ Feature: MQTT client credentials, identity, keep-alive and admitted publish size
       TO notifications
       INHERIT ALL
       UNPARAMETRIZED
-      FLUSH IMMEDIATE
-      ON GENERAL ERROR LOG;
+      FLUSH IMMEDIATE;
       CREATE MQTT TOPIC EMITTER mqtt_out FROM notifications
       ATTACHED
       TO mqtt_out TOPIC 'auth_out_{{test_id}}' QOS 1 MODE ACK SEQUENTIAL ACK TIMEOUT 5s RETRY POLICY BACKOFF 200ms MAX 1s
       ENCODE USING notification_codec
       INHERIT ALL
-      FLUSH IMMEDIATE
-      ON GENERAL ERROR LOG;
+      FLUSH IMMEDIATE;
       START;
       """
     Then within "30s" DESCRIBE INGESTOR "mqtt_in" on the leader node contains
@@ -90,15 +88,13 @@ Feature: MQTT client credentials, identity, keep-alive and admitted publish size
       TO notifications
       INHERIT ALL
       UNPARAMETRIZED
-      FLUSH IMMEDIATE
-      ON GENERAL ERROR LOG;
+      FLUSH IMMEDIATE;
       CREATE MQTT TOPIC EMITTER mqtt_out FROM notifications
       ATTACHED
       TO refused_login TOPIC 'refused_out_{{test_id}}' QOS 0 MODE NO ACK RETRY POLICY BACKOFF 200ms MAX 1s
       ENCODE USING notification_codec
       INHERIT ALL
-      FLUSH IMMEDIATE
-      ON GENERAL ERROR LOG;
+      FLUSH IMMEDIATE;
       START;
       """
     Then within "30s" DESCRIBE INGESTOR "mqtt_in" on the leader node contains
@@ -157,7 +153,7 @@ Feature: MQTT client credentials, identity, keep-alive and admitted publish size
       CREATE MQTT TOPIC INGESTOR mqtt_in
       FROM broker TOPIC 'shared_{{test_id}}' SESSION CLEAN QOS 0 MODE NO ACK
       ON QUIESCE DROP DECODE USING notification_codec
-      TO notifications INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+      TO notifications INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       START;
       """
     Then within "30s" DESCRIBE INGESTOR "mqtt_in" on the leader node contains
@@ -197,8 +193,7 @@ Feature: MQTT client credentials, identity, keep-alive and admitted publish size
       TO padded_records
       INHERIT ALL
       UNPARAMETRIZED
-      FLUSH IMMEDIATE
-      ON GENERAL ERROR LOG;
+      FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION padded_subscription TO padded_records;
       START;
       """
@@ -245,15 +240,13 @@ Feature: MQTT client credentials, identity, keep-alive and admitted publish size
       TO notifications
       INHERIT ALL
       UNPARAMETRIZED
-      FLUSH IMMEDIATE
-      ON GENERAL ERROR LOG;
+      FLUSH IMMEDIATE;
       CREATE MQTT TOPIC EMITTER mqtt_out FROM notifications
       ATTACHED
       TO mqtt_out TOPIC 'identity_out_{{test_id}}' QOS 1 MODE ACK SEQUENTIAL ACK TIMEOUT 5s RETRY POLICY BACKOFF 200ms MAX 1s
       ENCODE USING notification_codec
       INHERIT ALL
-      FLUSH IMMEDIATE
-      ON GENERAL ERROR LOG;
+      FLUSH IMMEDIATE;
       START;
       """
     Then within "30s" the MQTT broker reports client "nervix-identity-in-{{test_id}}-0" connected
@@ -295,15 +288,13 @@ Feature: MQTT client credentials, identity, keep-alive and admitted publish size
       TO notifications
       INHERIT ALL
       UNPARAMETRIZED
-      FLUSH IMMEDIATE
-      ON GENERAL ERROR LOG;
+      FLUSH IMMEDIATE;
       CREATE MQTT TOPIC EMITTER mqtt_out FROM notifications
       ATTACHED
       TO mqtt_main TOPIC 'default_identity_out_{{test_id}}' QOS 0 MODE NO ACK RETRY POLICY BACKOFF 200ms MAX 1s
       ENCODE USING notification_codec
       INHERIT ALL
-      FLUSH IMMEDIATE
-      ON GENERAL ERROR LOG;
+      FLUSH IMMEDIATE;
       START;
       """
     Then within "30s" the MQTT broker reports client "{{domain}}~mqtt_in~0" connected
@@ -343,15 +334,13 @@ Feature: MQTT client credentials, identity, keep-alive and admitted publish size
       TO notifications
       INHERIT ALL
       UNPARAMETRIZED
-      FLUSH IMMEDIATE
-      ON GENERAL ERROR LOG;
+      FLUSH IMMEDIATE;
       CREATE MQTT TOPIC EMITTER mqtt_out FROM notifications
       ATTACHED
       TO mqtt_out TOPIC 'keep_alive_out_{{test_id}}' QOS 0 MODE NO ACK RETRY POLICY BACKOFF 200ms MAX 1s
       ENCODE USING notification_codec
       INHERIT ALL
-      FLUSH IMMEDIATE
-      ON GENERAL ERROR LOG;
+      FLUSH IMMEDIATE;
       START;
       """
     Then within "30s" the MQTT broker reports client "nervix-keep-alive-in-{{test_id}}" connected with a keep-alive of 7 seconds

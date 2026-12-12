@@ -38,8 +38,7 @@ Feature: Guest saves above the bulk budget
           INHERIT ALL
           PARAMETRIZED BY by_tenant
           SET tenant = message.tenant
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE WASM PROCESSOR filter_even_rows FROM raw_metrics
         USING RESOURCE wasm_filter VERSION 1
         FILE 'processors/filter_even.wasm'
@@ -48,8 +47,7 @@ Feature: Guest saves above the bulk budget
         MAX TABLE ELEMENTS 4096
         PARAMETRIZED BY by_tenant
         TO filtered_metrics
-        SET tenant = branch.tenant, note = coalesce(note, "even")
-        ON GLOBAL ERROR LOG;
+        SET tenant = branch.tenant, note = coalesce(note, "even");
       CREATE SUBSCRIPTION filtered_metrics_subscription TO filtered_metrics;
       START;
       """

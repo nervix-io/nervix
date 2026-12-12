@@ -78,6 +78,7 @@ use nervix_primitives::{
         oneshot,
     },
     task::JoinHandle,
+    time::uuid_v7,
 };
 use nervix_recovery::Discarded as _;
 use sorted_vec::SortedSet;
@@ -425,7 +426,7 @@ impl SessionSubscriptions {
         Self {
             subscriptions: HashMap::new(),
             user,
-            session_id: uuid::Uuid::now_v7().to_string(),
+            session_id: uuid_v7().to_string(),
             transaction_id: None,
             next_generation: NonZeroU64::MIN,
         }
@@ -1202,9 +1203,9 @@ impl SessionServiceImpl {
                         node: target_node_id.clone(),
                     }));
                 }
-                () = nervix_primitives::time::sleep(
+                () = nervix_primitives::expect_lint!(nervix::undeclared_timer, "Re-asks a live peer after a transient transport failure. https://app.clickup.com/t/86bd9guby", nervix_primitives::time::sleep(
                     self.inner.operational.control_plane.membership_interval(),
-                ) => {}
+                )) => {}
             }
         }
     }
@@ -1782,7 +1783,7 @@ impl SessionServiceImpl {
                     match self.resolve_transaction_domain(domain.as_ref()).await {
                         Err(error) => command_error(error.to_string()),
                         Ok(domain) => {
-                            let id = uuid::Uuid::now_v7().to_string();
+                            let id = uuid_v7().to_string();
                             let transaction = ReplicatedTransaction::open(
                                 id.clone(),
                                 domain,

@@ -23,6 +23,12 @@ shuttle = [
   "nervix-model-harness/shuttle",
   "nervix-primitives/shuttle",
 ]
+turmoil = [
+  "dep:tower-service",
+  "nervix-dns/turmoil",
+  "nervix-model-harness/turmoil",
+  "nervix-primitives/turmoil",
+]
 
 [dependencies]
 ahash = { workspace = true }
@@ -59,6 +65,7 @@ tokio = { workspace = true, features = [
   "sync",
 ] }
 tonic = { workspace = true }
+tower-service = { workspace = true, optional = true }
 tracing = { workspace = true }
 url = { workspace = true }
 uuid = { workspace = true, features = ["v7"] }

@@ -63,7 +63,8 @@ impl CallDeadline {
             if Instant::now() >= until {
                 return;
             }
-            sleep_until(until).await;
+            nervix_primitives::declare_timer!(deadline, "Whole-call budget", sleep_until(until))
+                .await;
         }
     }
 

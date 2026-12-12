@@ -1,8 +1,9 @@
 //! The grammar of error arms and of the changes an `ALTER` makes to a list of them.
 //!
 //! Layer: language.
-//! - **Owns.** An arm's class words, condition, actions and ending, the list of arms a route or an
-//!   emitter writes, and the positional and whole-list changes to one.
+//! - **Owns.** An arm's class words, condition, actions and ending, the list of arms a route or a
+//!   node writes, the positional and whole-list changes to one, and the operations of an `ALTER`
+//!   that changes only a processor's lists.
 //! - **Depends on.** Shared language tokens, the shared `SET` construction and `WHERE` grammars and
 //!   vocabulary models.
 //! - **Must not know.** Which statement holds a list, registry state or runtime execution.
@@ -18,14 +19,15 @@
 use chumsky::prelude::*;
 use meticulous::OptionExt as _;
 use nervix_models::{
-    AssignmentTargetScope, ErrorArm, ErrorArmAction, ErrorArmBody, ErrorArmPosition, ErrorArms,
-    ErrorArmsAlteration, ErrorClassSelector, FailedErrorClass, MessageErrorClass,
-    MessageErrorClassGroup, RejectedErrorClass, RouteConstruction,
+    AlterErrorArmsOperation, AssignmentTargetScope, ErrorArm, ErrorArmAction, ErrorArmBody,
+    ErrorArmPosition, ErrorArms, ErrorArmsAlteration, ErrorClassSelector, FailedErrorClass,
+    MessageErrorClass, MessageErrorClassGroup, RejectedErrorClass, RouteConstruction,
 };
 
 use super::{
-    ParseError, RelayRole, kw, kw_phrase2, kw_phrase3, nonzero_u64_value, relay_in_role,
-    set_only_alter_route_construction, set_only_route_construction, where_expression,
+    ParseError, RelayRole, alter_op_separator, altered_route, kw, kw_phrase2, kw_phrase3,
+    nonzero_u64_value, relay_in_role, set_only_alter_route_construction,
+    set_only_route_construction, where_expression,
 };
 use crate::lexer::{Identifier, Token};
 
@@ -76,6 +78,31 @@ pub(crate) fn error_arms_alteration<'src>() -> Grammar<'src, ErrorArmsAlteration
         .then(arm.repeated().collect::<Vec<_>>())
         .map(|(first, rest)| ErrorArmsAlteration::Set { first, rest });
     choice((add.boxed(), drop.boxed(), replace.boxed(), set.boxed())).boxed()
+}
+
+/// One operation of an `ALTER` that changes only a processor's error arms: a change to its own
+/// list, or `ALTER ROUTE TO <relay> <change>` to the list of one of its routes.
+pub(crate) fn alter_error_arms_operation<'src>() -> Grammar<'src, AlterErrorArmsOperation> {
+    let route = altered_route()
+        .then(error_arms_alteration())
+        .map(
+            |(relay, alteration)| AlterErrorArmsOperation::AlterRouteErrorArms {
+                relay,
+                alteration,
+            },
+        );
+    let node = error_arms_alteration()
+        .map(|alteration| AlterErrorArmsOperation::AlterErrorArms { alteration });
+    choice((route.boxed(), node.boxed())).boxed()
+}
+
+/// The operations of such an `ALTER`, at least one, separated as every `ALTER` separates them.
+pub(crate) fn alter_error_arms_operations<'src>() -> Grammar<'src, Vec<AlterErrorArmsOperation>> {
+    alter_error_arms_operation()
+        .separated_by(alter_op_separator())
+        .at_least(1)
+        .collect::<Vec<_>>()
+        .boxed()
 }
 
 /// The number `DESCRIBE` shows beside an arm.

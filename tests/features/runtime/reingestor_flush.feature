@@ -40,8 +40,7 @@ Feature: Reingestor output flushing
           INHERIT ALL
           PARAMETRIZED BY by_ingress
           SET tenant = message.tenant, seq = message.seq
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE REINGESTOR repartition FROM incoming
         TO repartitioned
           INHERIT ALL

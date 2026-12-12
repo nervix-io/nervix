@@ -53,8 +53,7 @@ Feature: A move whose swap fails holds the moved unit until every node applied i
           INHERIT ALL
           PARAMETRIZED BY by_move_tenant
           SET tenant = message.tenant
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE KAFKA TOPIC INGESTOR move_unacked
         FROM move_kafka TOPIC 'move_unacked_{{test_id}}'
           OFFSET BY CONSUMER GROUP 'move_unacked_{{test_id}}' START AT EARLIEST
@@ -64,8 +63,7 @@ Feature: A move whose swap fails holds the moved unit until every node applied i
           INHERIT ALL
           PARAMETRIZED BY by_move_tenant
           SET tenant = message.tenant
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE DEDUPLICATOR move_dedup FROM move_events
         DEDUPLICATE ON input.event_id
         MAX TIME 10m
@@ -79,8 +77,7 @@ Feature: A move whose swap fails holds the moved unit until every node applied i
           RETRY POLICY BACKOFF 200ms MAX 5s
           ENCODE USING move_event_codec
         INHERIT ALL
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     And these Plexus commands are executed through the client on node "node-1"

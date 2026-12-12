@@ -25,7 +25,6 @@ use hyper::{
         CONNECTION, HOST, RETRY_AFTER, SEC_WEBSOCKET_ACCEPT, SEC_WEBSOCKET_KEY,
         SEC_WEBSOCKET_VERSION, UPGRADE,
     },
-    service::service_fn,
     upgrade,
 };
 use hyper_util::rt::TokioIo;
@@ -55,9 +54,12 @@ use tokio_tungstenite::{
 use tracing::warn;
 
 use super::{
-    listener_io::OwedAnswers, listener_settings::ListenerSettings,
-    node_initialization::NodeInitialization, public_listener::PublicListener,
-    service_tasks::ServiceTasks, tls::HttpsListenerCertificates,
+    listener_io::{OwedAnswers, http_service_fn},
+    listener_settings::ListenerSettings,
+    node_initialization::NodeInitialization,
+    public_listener::PublicListener,
+    service_tasks::ServiceTasks,
+    tls::HttpsListenerCertificates,
 };
 use crate::runtime::{
     EndpointDispatchOutcome, EndpointFramePause, EndpointPayload, EndpointRequestOutcome,
@@ -788,7 +790,7 @@ where
     let mut connection = super::listener_io::http_builder(settings)
         .serve_connection(
             TokioIo::new(stream),
-            service_fn(move |request| {
+            http_service_fn(move |request| {
                 handle_http_request(
                     runtime.clone(),
                     initialization.clone(),
@@ -902,7 +904,7 @@ pub(in crate::application) async fn serve_https(
             let acceptor = TlsAcceptor::from(tls_config);
             let accepted = nervix_primitives::select! {
                 () = request_shutdown.cancelled() => return,
-                accepted = nervix_primitives::time::timeout(settings.tls_timeout(), acceptor.accept(stream)) => accepted,
+                accepted = nervix_primitives::declare_timer!(deadline, "Bounds the wait by the operation's deadline", nervix_primitives::time::timeout(settings.tls_timeout(), acceptor.accept(stream))) => accepted,
             };
             match accepted {
                 Ok(Ok(tls_stream)) => {

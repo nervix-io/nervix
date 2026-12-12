@@ -20,7 +20,7 @@ Feature: Typed bytes and native encoding functions
       CREATE HTTP ENDPOINT INGESTOR binary_ingestor
         FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING binary_event_codec
-        TO binary_events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO binary_events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT binary_api CONFIG {
         'endpoint' = '{{http_receiver.binary_api}}', 'timeout_ms' = 5000
       };
@@ -29,7 +29,7 @@ Feature: Typed bytes and native encoding functions
           MODE ACK RETRY POLICY BACKOFF 250ms MAX 1s
           ENCODE USING binary_event_codec
         INHERIT ALL
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     And these Plexus commands are executed on the leader node
@@ -97,8 +97,7 @@ Feature: Typed bytes and native encoding functions
         TO text_inputs
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE JUNCTION binary_transform
         FROM text_inputs
         UNPARAMETRIZED
@@ -153,8 +152,7 @@ Feature: Typed bytes and native encoding functions
         TO encoded_inputs
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE JUNCTION binary_transform
         FROM encoded_inputs
         UNPARAMETRIZED
@@ -208,8 +206,7 @@ Feature: Typed bytes and native encoding functions
         TO binary_inputs
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE JUNCTION binary_transform
         FROM binary_inputs
         UNPARAMETRIZED
@@ -257,8 +254,7 @@ Feature: Typed bytes and native encoding functions
         TO binary_inputs
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE JUNCTION binary_transform
         FROM binary_inputs
         UNPARAMETRIZED

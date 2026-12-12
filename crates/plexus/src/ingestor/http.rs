@@ -123,7 +123,7 @@ mod tests {
     use crate::conformance_support::{assert_offers_exactly, created_model, refused};
 
     const TAIL: &str = "EVERY 1s MODE NO ACK ON QUIESCE SUSPEND DECODE USING codec TO events \
-                        UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;";
+                        UNPARAMETRIZED FLUSH IMMEDIATE;";
 
     #[test]
     fn polling_request_declares_method_headers_and_response_limit() {

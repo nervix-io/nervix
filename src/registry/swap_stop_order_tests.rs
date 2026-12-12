@@ -56,7 +56,7 @@ fn ingestor_into(name: &str, endpoint: &str, relay: &str) -> String {
     format!(
         "CREATE HTTP ENDPOINT INGESTOR {name} FROM {endpoint} MODE NO ACK ON QUIESCE BUFFER MAX \
          SIZE 1MiB RESPOND IMMEDIATE DECODE USING rec_codec TO {relay} INHERIT ALL UNPARAMETRIZED \
-         FLUSH IMMEDIATE ON GENERAL ERROR LOG;"
+         FLUSH IMMEDIATE;"
     )
 }
 

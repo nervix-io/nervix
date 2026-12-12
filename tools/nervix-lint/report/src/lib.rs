@@ -203,6 +203,36 @@ pub fn branch_repair_task(reason: &str) -> Option<&str> {
     (end > 0).then(|| &value[..end])
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TimerKind {
+    Silence,
+    Deadline,
+    Cadence,
+    Measurement,
+    Outside,
+    Pacing,
+    Retry,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(tag = "disposition", rename_all = "snake_case", deny_unknown_fields)]
+pub enum TimerDisposition {
+    Declared { kind: TimerKind },
+    Delegated,
+    Expected { reason: String },
+    Undeclared,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TimerSite {
+    pub owner: String,
+    pub operation: String,
+    pub span: SourceSpan,
+    pub disposition: TimerDisposition,
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct CompilerReport {
@@ -214,6 +244,7 @@ pub struct CompilerReport {
     pub arguments: Vec<String>,
     pub findings: Vec<Finding>,
     pub branch_inversions: Vec<BranchInversion>,
+    pub timer_sites: Vec<TimerSite>,
     /// Review candidates for lint workarounds; aggregation of acquisitions ignores them.
     pub audit: Vec<audit::AuditCandidate>,
     pub excluded_generated: u32,

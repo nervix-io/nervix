@@ -48,6 +48,7 @@ use nervix_models::{
 use nervix_primitives::{
     stream::{StreamExt as _, wrappers::ReceiverStream},
     sync::{Arc, mpsc},
+    time::uuid_v7,
 };
 use nervix_recovery::Reported as _;
 use tokio::{fs::File, io::AsyncReadExt as _};
@@ -182,7 +183,7 @@ impl Client {
         restore: &Restore,
         on_progress: impl Fn(u64) + Send + Sync + Clone + 'static,
     ) -> error_stack::Result<CommandOutcome, ClientError> {
-        let reference = CommandExecutionReference::parse(uuid::Uuid::now_v7().to_string()).assured(
+        let reference = CommandExecutionReference::parse(uuid_v7().to_string()).assured(
             "a hyphenated UUID is 36 ASCII hex digits and hyphens, within the execution reference \
              grammar",
         );
@@ -637,7 +638,13 @@ impl RestoreStreamAttempt {
             }
         };
         match feeding {
-            Feeding::Sent => match nervix_primitives::time::timeout(frame_timeout, call).await {
+            Feeding::Sent => match nervix_primitives::declare_timer!(
+                deadline,
+                "Bounds the wait by the operation's deadline",
+                nervix_primitives::time::timeout(frame_timeout, call)
+            )
+            .await
+            {
                 Ok(reply) => reply,
                 Err(_) => Err(AttemptFailure::Transport(Box::new(
                     Status::deadline_exceeded(
@@ -684,7 +691,13 @@ impl RestoreFeed {
             frame: start,
             completion: None,
         };
-        match nervix_primitives::time::timeout(frame_timeout, frames.send(start)).await {
+        match nervix_primitives::declare_timer!(
+            deadline,
+            "Bounds the wait by the operation's deadline",
+            nervix_primitives::time::timeout(frame_timeout, frames.send(start))
+        )
+        .await
+        {
             Ok(Ok(())) => {}
             Ok(Err(_)) => return Feeding::CallEnded,
             Err(_) => return Feeding::Stalled,
@@ -722,7 +735,13 @@ impl RestoreFeed {
                 frame: chunk,
                 completion: final_chunk,
             };
-            match nervix_primitives::time::timeout(frame_timeout, frames.send(chunk)).await {
+            match nervix_primitives::declare_timer!(
+                deadline,
+                "Bounds the wait by the operation's deadline",
+                nervix_primitives::time::timeout(frame_timeout, frames.send(chunk))
+            )
+            .await
+            {
                 Ok(Ok(())) => on_progress(supplied),
                 Ok(Err(_)) => return Feeding::CallEnded,
                 Err(_) => return Feeding::Stalled,

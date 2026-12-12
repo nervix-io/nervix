@@ -8246,8 +8246,7 @@ fn build_ingestor_logic_commands(
         {}
         PARAMETRIZED BY by_logic_ingestor
         SET tenant = message.tenant
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       {}
 "#,
         output_schema.schema_name(),
@@ -10386,8 +10385,7 @@ async fn configure_wasm_state_reset_graph(world: &mut ScenarioWorld, graph: Wasm
           {processor_parametrization}
           TO counted_secondary_events
           SET tenant = {tenant_expression},
-              note = coalesce(note, "{output_note}")
-          ON GLOBAL ERROR LOG;
+              note = coalesce(note, "{output_note}");
         "#
         )
     } else {
@@ -10410,8 +10408,7 @@ async fn configure_wasm_state_reset_graph(world: &mut ScenarioWorld, graph: Wasm
           TO counted_input_events
           INHERIT ALL
           {ingestor_parametrization}
-          FLUSH IMMEDIATE
-          ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
         CREATE WASM PROCESSOR counting_guest FROM counted_input_events
           USING RESOURCE wasm_reset_guest VERSION 1
           FILE 'processors/filter_even.wasm'
@@ -10421,8 +10418,7 @@ async fn configure_wasm_state_reset_graph(world: &mut ScenarioWorld, graph: Wasm
           {processor_parametrization}
           TO {output_relay}
           SET tenant = {tenant_expression},
-              note = coalesce(note, "{output_note}")
-          ON GLOBAL ERROR LOG;
+              note = coalesce(note, "{output_note}");
         {second_usage_commands}
         CREATE SUBSCRIPTION {subscription} TO {output_relay};
         START;
@@ -14296,6 +14292,50 @@ async fn when_interconnect_certificates_are_rotated(world: &mut ScenarioWorld) {
         .rotate_interconnect_certificates()
         .await
         .expect("failed to rotate interconnect certificates");
+}
+
+#[when(
+    expr = "a {int} node Nervix cluster attempts to start with classical interconnect credentials"
+)]
+async fn when_cluster_starts_with_classical_interconnect_credentials(
+    world: &mut ScenarioWorld,
+    node_count: usize,
+) {
+    initialize_scenario_identity(world);
+    let mut config = world.cluster_config.clone();
+    config.interconnect_certificate_profile =
+        crate::common::cluster::InterconnectCertificateProfile::Classical;
+    let attempt = Cluster::start_with_config(
+        node_count,
+        world.fault_injection.clone(),
+        config,
+        world.scenario_identity(),
+    )
+    .await;
+    match attempt {
+        Ok(cluster) => world.cluster = Some(cluster),
+        Err(error) => world.last_interconnect_attempt_error = Some(error.to_string()),
+    }
+}
+
+#[then("the classical interconnect credentials are allowed only by the ordinary build")]
+fn then_classical_interconnect_credentials_follow_the_build_policy(world: &mut ScenarioWorld) {
+    if nervix_crypto::provider::module_mode() == nervix_crypto::provider::ModuleMode::Fips {
+        assert!(
+            world
+                .last_interconnect_attempt_error
+                .as_deref()
+                .is_some_and(|error| error.contains("ML-DSA-65")),
+            "the FIPS build must require ML-DSA-65 credentials: {:?}",
+            world.last_interconnect_attempt_error
+        );
+    } else {
+        assert!(
+            world.cluster.is_some(),
+            "the ordinary build must accept the classical credentials: {:?}",
+            world.last_interconnect_attempt_error
+        );
+    }
 }
 
 #[when(
@@ -25171,7 +25211,7 @@ impl UnacknowledgedSourceFixture {
         {source}
         DECODE USING unacknowledged_codec
         TO unacknowledged_events INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION unacknowledged_subscription TO unacknowledged_events;
 "#,
             client = self.client_fragment(),

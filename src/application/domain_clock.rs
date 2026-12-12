@@ -204,7 +204,7 @@ impl DomainClockProgressDelivery {
                         biased;
                         _ = shutdown.cancelled() => return,
                         _ = target.lifetime.cancelled() => return,
-                        _ = sleep(service.inner.operational.control_plane.domain_clock_progress_retry_interval()) => {}
+                        _ = nervix_primitives::expect_lint!(nervix::undeclared_timer, "Resends the latest clock progress after a failed delivery. https://app.clickup.com/t/86bd9guby", sleep(service.inner.operational.control_plane.domain_clock_progress_retry_interval())) => {}
                     }
                     retry_pending = true;
                 }
@@ -329,7 +329,7 @@ impl DomainClockAttachmentSender {
                 }
                 nervix_primitives::select! {
                     _ = token.cancelled() => return,
-                    _ = sleep(service.inner.operational.control_plane.domain_clock_progress_retry_interval()) => {}
+                    _ = nervix_primitives::expect_lint!(nervix::undeclared_timer, "Resends a receiver's attachment until the authority accepts it. https://app.clickup.com/t/86bd9gn3y", sleep(service.inner.operational.control_plane.domain_clock_progress_retry_interval())) => {}
                 }
             }
         });
@@ -620,12 +620,16 @@ pub(in crate::application) async fn run_domain_clock_authority_reconciliation(
         // A refused proposal changes nothing this loop observes, so a reassignment that did not
         // commit is proposed again after the node's declared authority retry interval rather than
         // at the next change.
-        let retry = sleep(
-            service
-                .inner
-                .operational
-                .control_plane
-                .domain_clock_authority_retry_interval(),
+        let retry = nervix_primitives::expect_lint!(
+            nervix::undeclared_timer,
+            "Proposes a refused authority reassignment again. https://app.clickup.com/t/86bd9grmn",
+            sleep(
+                service
+                    .inner
+                    .operational
+                    .control_plane
+                    .domain_clock_authority_retry_interval(),
+            )
         );
         tokio::pin!(retry);
         nervix_primitives::select! {
@@ -723,7 +727,7 @@ async fn run_domain_clock(
                     tokio::pin!(cluster_change);
                     nervix_primitives::select! {
                         _ = shutdown.cancelled() => break,
-                        _ = sleep(remaining) => {},
+                        _ = nervix_primitives::declare_timer!(cadence, "Minimum wall spacing between two ticks", sleep(remaining)) => {},
                         _ = &mut cluster_change => {},
                         _ = attachments.changed() => {},
                     }
@@ -792,7 +796,7 @@ async fn run_domain_clock(
         tokio::pin!(cluster_change);
         nervix_primitives::select! {
             _ = shutdown.cancelled() => break,
-            _ = sleep(wait) => {}
+            _ = nervix_primitives::declare_timer!(cadence, "Sleeps to the next tick boundary", sleep(wait)) => {}
             _ = &mut cluster_change => {}
             _ = attachments.changed() => {}
         }
@@ -856,7 +860,8 @@ async fn emit_domain_clock_progress(
 }
 
 pub(in crate::application) fn current_timestamp() -> Timestamp {
-    Timestamp::now()
+    Timestamp::try_from(nervix_primitives::time::system_time())
+        .assured("node wall time fits the signed Unix-nanosecond coordinate")
 }
 
 pub(in crate::application) fn subtract_timestamp_duration(

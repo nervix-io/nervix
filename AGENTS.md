@@ -336,7 +336,7 @@ checklists.
   the position class and acknowledgement confirmation its transport gives, and `acknowledge` returns
   only once that confirmation arrives, so progress, drains and handoffs wait for the transport. A
   cancelled read returns every message it took, and a payload the codec refuses is consumed as a
-  decode rejection through the ingestor's general error policy, never presented again. Every emitter
+  decode rejection, offered to the ingestor's own error arms, never presented again. Every emitter
   implements `finish` for what its client holds, by the host's deadline, and a brokered `MODE ACK`
   emitter awaits its broker through the shared `ConfirmationWindow`, so a retry never resends a
   confirmed record. An emitter entity whose transfer can break partway declares it with its
@@ -623,6 +623,9 @@ own contract.
   pinned nightly's consumers, declarations and compiler flags.
   [Architecture Rules And The Debt Ratchet](docs/src/architecture-enforcement.md) This file
   summarizes the rules under [Architecture Rules and the Debt Ratchet](#architecture-rules-and-the-debt-ratchet).
+- Timer purposes, event delivery and reconciliation waits.
+  [Event-driven waits](docs/src/data-plane-concurrency.md#event-driven-waits)
+  [Declared timers](docs/src/architecture-enforcement.md#declared-timers)
 - Coverage producers and exports, source mapping and exclusions, ordinary report ownership, merge
   records and integrity verdicts, patch coverage, advisory CRAP, workspace union and mandatory
   complexity count. [Coverage Reports And The Complexity Gate](docs/src/coverage-reports.md)
@@ -859,8 +862,12 @@ precedent.
 
 ### Flush and route errors
 
-- `FLUSH` and error arms are route-local contracts; a general or global error policy is
-  node-wide.
+- `FLUSH` is a route-local contract. Error arms are route-local or the node's own: a node with
+  routes, a generator excepted, writes its own arms once before its first `TO`, and they handle
+  only what fails before its routes, a route's arms only what fails inside that route. Neither
+  level handles the other's errors: an error a route's arms rethrow or leave unmatched never
+  reaches the node's arms. A failure that names no row has no arms and is always reported and
+  refused.
 - Every flush-based route requires either `FLUSH EACH <duration> MAX BATCH SIZE <bytes>` or
   `FLUSH IMMEDIATE`; hidden defaults and optional fallback cadences are forbidden. Emitters always
   require a flush policy, and Iceberg also requires an explicit commit cadence and maximum commit
@@ -875,11 +882,15 @@ precedent.
   a defect to repair or report, and sending early or late never by itself loses or repeats a row.
 - Message errors are structured and carry a stable reference, class, operation, affected fields,
   timestamp and non-sensitive message. Error arms may inspect the original eligible input, the exact
-  captured materialized-state snapshot and an all-optional `partial_output` view.
-- A route, or an emitter, which has none, handles the errors of its rows with the ordered `ON
-  <class> ERROR [WHERE …]` arms it writes, and nothing else handles one: the first arm whose class
-  covers the error and whose condition holds runs, an arm no error can reach is refused before the
-  commit, and a row no arm handles is reported and not acknowledged. `LOG`, an unhandled error and a
+  captured materialized-state snapshot and an all-optional `partial_output` view; an ingestor's
+  own arms also read the sensitive `error.payload` of a payload refused before it became rows,
+  and the registry refuses an arm that reads `input` where its class can arrive without a row.
+- A route, a node's own list, or an emitter, which has no routes, handles the errors that reach it
+  with the ordered `ON <class> ERROR [WHERE …]` arms it writes, and nothing else handles one: the
+  first arm whose class covers the error and whose condition holds runs, an arm no error can reach
+  is refused before the commit, and a row no arm handles is reported and not acknowledged; a
+  payload refused before it became rows is consumed whatever its arms do, since presenting it again
+  would repeat the refusal. `LOG`, an unhandled error and a
   failed arm report; `RETHROW` writes no event and no warning, since rethrowing can be the ordinary
   way to handle data on the hot path. [Message errors](docs/src/processors.md#message-errors) owns
   the outcomes.
@@ -1197,6 +1208,27 @@ or owner shutdown or cancellation.
   [Bounds and deadlines](docs/src/connector-contract.md#bounds-and-deadlines)
 
 The interconnect chapter owns the contract. [Cluster Interconnect](docs/src/interconnect.md#liveness-and-deadlines)
+
+### Event-driven waits
+
+- Use a timer when time is an input to the decision. These purposes are silence detection, a
+  deadline or operation budget, a cadence declared in Plexus, periodic measurement, an outside
+  system that cannot notify, deliberate pacing, and retrying a failure whose recovery nothing
+  can announce. Give that retry its own declared setting and arm it only while a retry is owed.
+- Subscribe to every input before reading any of them. Use an event to trigger a fresh read.
+  Run one pass at a time and coalesce changes during it into one more pass. Wait until the
+  exact instant when a time-dependent state will change. Publish only when state changes so a
+  pass that wakes on its own publication converges.
+- Wait for an input that can clear a failed step, and include each child task's completion in
+  the wait. Periodic safety checks alongside these events are reserved for file reloads. Send live
+  events only through committed state or the interconnect, and preserve any announcement the
+  waiter depends on. Declare each channel's capacity and keep the cooperative
+  budget call in every loop.
+- Declare each timer's purpose at its source operation. Existing polls carry a narrow expectation
+  naming the ClickUp task that removes them. Use the event behind an existing poll when new code
+  needs the same fact. Each changed polling loop names the inputs that will wake it. The set of
+  polling expectations can only shrink.
+  [Event-driven waits](docs/src/data-plane-concurrency.md#event-driven-waits)
 
 ### Time limits belong to whole operations
 
@@ -1622,6 +1654,9 @@ catalog, count allowance or filename exception substitutes for one.
   function reference that reaches a service it does not list, or that no contract covers. Harness
   code, outside the product layer order, declares none. The finite list of services is Rust code
   in the rules.
+- `nervix::timer(<kind>, reason = "...")` classifies one resolved timer operation.
+  `nervix::timer(caller, ...)` gives each caller of a shared timer helper the obligation to classify
+  its call. `nervix::undeclared_timer` enforces the rule across the checked configurations.
 - `nervix::identity(node, ...)` marks the shared vocabulary identity types and every field,
   parameter, alias or return interface whose value is a node identity; a mixed aggregate is not one
   because one member is typed.
@@ -1677,6 +1712,8 @@ cast expressions, struct fields whose presence depends on `cfg(feature = "testin
 whose cyclomatic complexity exceeds 30 over tracked and newly authored Rust,
 [`non_aws_lc_crypto`](#cryptography) over the product dependency graph, and
 [`branch_inversions`](#a-branch-owns-its-runtime) over the complete checked compiler matrix.
+`timer_expectations` pins the resolved polling waits from that matrix. Removing an expectation
+updates its set and count together with `just ratchet --update`.
 Its stable source parser sees inactive branches and named or tuple fields; raw identifiers, import
 aliases, qualified paths and conditional documentation attributes are not those facts. CI fails
 when a structural count exceeds `debt-baseline.json`. A change may lower a count, never raise one;

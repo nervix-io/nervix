@@ -228,7 +228,6 @@ fn filled(value: &CreateEmitter) -> EmitterDraft {
             Some(value) => expression(value),
             None => String::new(),
         },
-        general_error: Some(value.general_error_policy.clone()),
         assignments: assignments(&value.construction.assignments),
         ..EmitterDraft::default()
     };

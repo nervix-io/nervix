@@ -354,7 +354,9 @@ impl Client {
         request: EncodedFrame<BackupDownloadRequestFrame>,
     ) -> Result<Streaming<VerifiedFrame<BackupDownloadFrame>>, Report<BackupDownloadError>> {
         let mut channel = channel;
-        let opened =
+        let opened = nervix_primitives::declare_timer!(
+            deadline,
+            "Bounds the wait by the operation's deadline",
             nervix_primitives::time::timeout(self.inner.connector.request_timeout(), async {
                 crate::session_open::ready(&mut channel)
                     .await
@@ -378,7 +380,8 @@ impl Client {
                 )
                 .await
             })
-            .await;
+        )
+        .await;
         match opened {
             Ok(Ok(opened)) => Ok(opened.frames),
             Ok(Err(status)) => Err(BackupDownloadError::transport(status)),
@@ -391,9 +394,13 @@ impl Client {
         &self,
         frames: &mut Streaming<VerifiedFrame<BackupDownloadFrame>>,
     ) -> Result<BackupDownloadMessage, Report<BackupDownloadError>> {
-        let received = nervix_primitives::time::timeout(
-            self.inner.connector.request_timeout(),
-            frames.message(),
+        let received = nervix_primitives::declare_timer!(
+            deadline,
+            "Bounds the wait by the operation's deadline",
+            nervix_primitives::time::timeout(
+                self.inner.connector.request_timeout(),
+                frames.message(),
+            )
         )
         .await;
         let frame = match received {

@@ -17,7 +17,7 @@ fn connector_and_entity_head_preserves_external_name() {
     let parsed = parse_create_emitter(
         "CREATE KAFKA TOPIC EMITTER outgoing FROM events DETACHED TO kafka_main TOPIC 'Orders' \
          MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 1s ENCODE USING event_codec INHERIT ALL FLUSH \
-         IMMEDIATE ON GENERAL ERROR LOG;",
+         IMMEDIATE;",
     )
     .unwrap_or_else(|error| panic!("the complete Plexus emitter must parse: {error:#}"));
     assert_eq!(parsed.name.as_str(), "outgoing");

@@ -45,16 +45,14 @@ Feature: Rows a route holds on a live node survive a forced recovery elsewhere i
         TO incoming_events
         INHERIT ALL
         PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE HTTP ENDPOINT INGESTOR acknowledged_ingestor
         FROM acknowledged_ingress MODE ACK MAX 8 ACK TIMEOUT 5m
         ON QUIESCE REJECT RETRY AFTER 1s DECODE USING routed_event_codec
         TO incoming_events
         INHERIT ALL
         PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE JUNCTION route_events
         FROM incoming_events
         PARAMETRIZED BY by_tenant

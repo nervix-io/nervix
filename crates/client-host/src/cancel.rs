@@ -65,7 +65,14 @@ impl Cancel {
     ) -> Result<T, Failure> {
         let expiry = async {
             match self.deadline {
-                Some(deadline) => nervix_primitives::time::sleep_until(deadline).await,
+                Some(deadline) => {
+                    nervix_primitives::declare_timer!(
+                        deadline,
+                        "Bounds the wait by the operation's deadline",
+                        nervix_primitives::time::sleep_until(deadline)
+                    )
+                    .await
+                }
                 None => std::future::pending().await,
             }
         };

@@ -24,8 +24,7 @@ CREATE IF NOT EXISTS KAFKA TOPIC EMITTER kafka_notifications
       RETRY POLICY BACKOFF 250ms MAX 30s
     ENCODE USING notification_codec
   INHERIT ALL
-  FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-  ON GENERAL ERROR LOG;
+  FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
 ```
 
 An emitter defines:
@@ -62,8 +61,7 @@ CREATE [IF NOT EXISTS] <CONNECTOR> <ENTITY> EMITTER <name>
   [<construction>]
   [BATCH MAX MESSAGES <count> MAX SIZE <bytes>]
   FLUSH <policy>
-  [<error arm> ...]
-  ON GENERAL ERROR <policy>;
+  [<error arm> ...];
 ```
 
 The declared pairs are `CLIENT CONSUMER`, `HTTP REQUEST`, `KAFKA TOPIC`, `PULSAR TOPIC`,
@@ -99,8 +97,8 @@ bare identifiers. The [capability reference](connector-capabilities.md) gives ea
 the same connector/entity phrase. `SHOW EMITTERS;` lists the domain's emitters with that phrase
 as `to=<CONNECTOR> <ENTITY>`, the codec or `none`, and attachment mode. `SHOW CREATE EMITTER` renders
 the complete current statement. The shared [inspection block](connector-contract.md#shared-entity-presentation)
-shows options, mode, quiesce, envelope, batch, flush and errors in that order, with every error arm
-numbered. Emitter quiesce and envelope are `none` for the current Models.
+shows options, mode, quiesce, envelope, batch and flush in that order, followed by every error arm
+numbered, as `error arm <n>: <arm>`. Emitter quiesce and envelope are `none` for the current Models.
 
 ## Branch Semantics
 
@@ -115,8 +113,7 @@ CREATE KAFKA TOPIC EMITTER combined_notifications
     MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s
     ENCODE USING notification_codec
   INHERIT ALL
-  FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-  ON GENERAL ERROR LOG;
+  FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
 ```
 
 Every listed relay must declare the exact same schema name. Unlike ordinary multi-input
@@ -203,8 +200,11 @@ only at the external export boundary.
 An emitter handles the errors of its rows with the [error arms](processors.md#message-errors) it
 writes after `FLUSH`, which match, act and resolve a row as a route's arms do. This chapter says
 that a record *follows the error arms* when its error is offered to them. An emitter that writes
-none has every such error reported and its row refused. `ON GENERAL ERROR` handles the failures that
-belong to no single row.
+none has every such error reported and its row refused. These arms are the emitter's only error
+handling. A failure that belongs to no single row, such as a connector's failure of a whole batch,
+a commit the emitter gave up or a route's buffered output that cannot be assembled, has no policy:
+it is always reported, as `emitter '<name>' batch failure in domain '<domain>': <cause>`, and every
+row the failed work held is refused.
 
 An arm is written against the emitter's input, whichever row error it handles. Its `WHERE` and the
 `SET` of each `SEND TO` read the failed row's original source record as `input`, the materialized
@@ -228,8 +228,7 @@ CREATE CLIENT CONSUMER EMITTER app_output FROM orders
         amount = input.amount,
         cents = partial_output.cents,
         code = error.class
-  ON UNAVAILABLE ERROR RETHROW
-  ON GENERAL ERROR LOG;
+  ON UNAVAILABLE ERROR RETHROW;
 ```
 
 The arms read the same scopes for every row error the emitter raises: a failure of its own route, a
@@ -256,8 +255,7 @@ CREATE KAFKA TOPIC EMITTER orders_out
       RETRY POLICY BACKOFF 250ms MAX 30s
     ENCODE USING order_codec
   INHERIT ALL
-  FLUSH IMMEDIATE
-  ON GENERAL ERROR LOG;
+  FLUSH IMMEDIATE;
 ```
 
 `INSTANCES <count>` runs that many instances, and `INSTANCES PER PARTITION` one instance for each
@@ -425,8 +423,8 @@ MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 250ms MAX 30s GIVE UP A
   next rows at once.
 - What an Iceberg emitter staged for a catalog commit has its own clock, started at the first
   failed commit attempt. When the limit passes, the emitter drops the staged rows and their staging
-  files. The emitter no longer holds those rows, so the failure names none of them: the emitter's
-  `ON GENERAL ERROR` policy reports it with the class `unavailable` and resolves the rows'
+  files. The emitter no longer holds those rows, so the failure names none of them: the emitter
+  reports it as a batch failure with the class `unavailable` and refuses the rows'
   acknowledgements. Giving up undoes nothing the catalog applied, such as a commit it applied
   without its answer reaching the emitter.
 - `GIVE UP AFTER` belongs to emitters only. An ingestor's retry policy paces how soon a payload is
@@ -550,8 +548,7 @@ CREATE CLIENT CONSUMER EMITTER <name>
     MODE <mode>
   <construction>
   BATCH MAX MESSAGES <count> MAX SIZE <bytes>
-  FLUSH IMMEDIATE
-  ON GENERAL ERROR LOG;
+  FLUSH IMMEDIATE;
 ```
 
 Angle brackets and alternatives form a synopsis; option values shown are declared examples. Choose one complete mode from the table.
@@ -587,7 +584,7 @@ construction, competing consumers, application ACK, buffering and lifecycle in a
 `CLIENT CONSUMER EMITTER ... TO SCHEMA <output_schema>` constructs native Arrow output for applications. It has no
 connector `CLIENT` object, codec, header operations, or direct `VALUES` form. The emitter still
 uses its ordinary `FROM` predicates, optional collection, materialized dependencies, ordered
-`INHERIT` and `SET`, route `WHERE`, error arms, general error policy, placement, and `ATTACHED` or
+`INHERIT` and `SET`, route `WHERE`, error arms, placement, and `ATTACHED` or
 `DETACHED` boundary. A client emitter requires `MODE ACK SEQUENTIAL` or `MODE ACK PARALLEL MAX <n>`,
 an explicit `ACK TIMEOUT` and `RETRY POLICY`, `BATCH MAX MESSAGES <n> MAX SIZE <bytes>`, and its
 ordinary required `FLUSH` policy. `SHOW CREATE EMITTER` preserves this full contract.
@@ -641,8 +638,7 @@ CREATE HTTP REQUEST EMITTER <name>
     MODE <mode>
     ENCODE USING <codec> | WITHOUT BODY
   <construction>
-  FLUSH IMMEDIATE
-  ON GENERAL ERROR LOG;
+  FLUSH IMMEDIATE;
 ```
 
 Angle brackets and alternatives form a synopsis; option values shown are declared examples. Choose one complete mode from the table.
@@ -751,8 +747,7 @@ CREATE HTTP REQUEST EMITTER deliver_event
     MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s
     ENCODE USING event_body_codec
   INHERIT event_id, payload
-  FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-  ON GENERAL ERROR LOG;
+  FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
 
 CREATE HTTP REQUEST EMITTER notify_north
   FROM outgoing WHERE input.tenant = 'north'
@@ -762,8 +757,7 @@ CREATE HTTP REQUEST EMITTER notify_north
     HEADERS { 'authorization' = CLIENT SECRET 'secret.api_token' }
     MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s
     WITHOUT BODY
-  FLUSH IMMEDIATE
-  ON GENERAL ERROR LOG;
+  FLUSH IMMEDIATE;
 ```
 
 Which request a record causes depends on the emitters whose filters keep it, never on a value of
@@ -984,7 +978,6 @@ envelope: none
 batch: none
 flush: FLUSH EACH 100ms MAX BATCH SIZE 1MiB
 error arms: none
-errors: ON GENERAL ERROR LOG
 from: outgoing
 codec: event_body_codec
 body: codec
@@ -1005,9 +998,8 @@ The failure names its cause and, for a response, its status, such as
 `HTTP request timed out before complete final response headers`, or
 `HTTP TLS handshake failed: invalid peer certificate: UnknownIssuer`. A DNS, connection, TLS, send
 or response-header failure keeps the cause beneath it, such as the resolver's
-`resolving 'api.example.com' failed: the name does not exist`. `ON GENERAL ERROR` has no say over a
-response: a retryable failure stays pending and keeps attached acknowledgements alive, and a
-refusal follows the error arms, even with `ON GENERAL ERROR IGNORE`.
+`resolving 'api.example.com' failed: the name does not exist`. A retryable failure stays pending and
+keeps attached acknowledgements alive, and a refusal follows the error arms.
 
 A record's message error names the operation that rejected it: `encode` for a body the codec cannot
 produce, and, for a refused request, the operation `publish` and a message carrying the numeric
@@ -1054,8 +1046,7 @@ CREATE KAFKA TOPIC EMITTER kafka_notifications
     ENCODE USING notification_codec
   INHERIT ALL
   BATCH MAX MESSAGES 500 MAX SIZE 1MiB
-  FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-  ON GENERAL ERROR LOG;
+  FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
 ```
 
 | Emitters | Clause |
@@ -1402,8 +1393,6 @@ ALTER <CONNECTOR> <ENTITY> EMITTER <emitter>
   | SET FLUSH EACH <duration> MAX BATCH SIZE <bytes>
   | SET FLUSH IMMEDIATE
   | <error arm change>
-  | SET GENERAL ERROR IGNORE
-  | SET GENERAL ERROR LOG
   [, ...];
 ```
 
@@ -1463,7 +1452,6 @@ The other operations change one part of the stored emitter and keep the rest of 
 - `ADD <arm> [AT <n>]`, `DROP ON ERROR [<n>]`, `REPLACE ON ERROR <n> <arm>` and `SET <arm> …` change
   the emitter's error arms, as [Altering Error Arms](processors.md#altering-error-arms) describes
   them, without `ALTER ROUTE TO`, since an emitter writes one list.
-- `SET GENERAL ERROR` replaces the emitter's general error policy.
 
 An operation whose result the entity does not keep is refused once every operation of the
 statement has applied, by the registry checks every `CREATE` result also passes. These operations
@@ -1476,13 +1464,12 @@ fails when the source has no predicate.
 Changing only `FLUSH` is a `DYNAMIC` update. The live emitter keeps its pending Arrow batches,
 installs the new cadence, and receives a force-flush kick, so buffered output is neither discarded
 nor re-encoded. Source-predicate, destination, option, publishing-mode, client, codec, envelope,
-construction, collection, batching, attachment, instance, error arm and general error policy changes
-use `ENTITY_PAUSE`: Nervix gates all of the emitter's source relays, drains collected input and
-pending emitter output, replaces that emitter's tasks, one per instance, and releases the gates.
-Changing source membership uses `DOMAIN_PAUSE` because it changes graph topology. Other relays
-continue flowing during an entity pause; sibling consumers of a gated source may see bounded
-backpressure until the gate is released. The complete candidate graph is validated before any change
-is committed.
+construction, collection, batching, attachment, instance and error arm changes use `ENTITY_PAUSE`:
+Nervix gates all of the emitter's source relays, drains collected input and pending emitter output,
+replaces that emitter's tasks, one per instance, and releases the gates. Changing source membership
+uses `DOMAIN_PAUSE` because it changes graph topology. Other relays continue flowing during an
+entity pause; sibling consumers of a gated source may see bounded backpressure until the gate is
+released. The complete candidate graph is validated before any change is committed.
 
 ## Codec-emitter construction
 
@@ -1502,8 +1489,7 @@ CREATE IF NOT EXISTS KAFKA TOPIC EMITTER kafka_notifications
   WHERE output.active
   INVOKE write_header("tenant", input.tenant),
          write_header("route", output.normalized)
-  FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-  ON GENERAL ERROR LOG;
+  FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
 ```
 
 `message.field` reads the [working message](working-message.md), `input.field` always reads the
@@ -1822,8 +1808,7 @@ CREATE KAFKA TOPIC EMITTER <name>
     [TIMESTAMP occurred_at]
   <construction>
   [BATCH MAX MESSAGES <count> MAX SIZE <bytes>]
-  FLUSH IMMEDIATE
-  ON GENERAL ERROR LOG;
+  FLUSH IMMEDIATE;
 ```
 
 Angle brackets and alternatives form a synopsis; option values shown are declared examples. Choose one complete mode from the table.
@@ -2028,8 +2013,7 @@ CREATE PULSAR TOPIC EMITTER <name>
     [DELIVER AFTER 5s]
   <construction>
   [BATCH MAX MESSAGES <count> MAX SIZE <bytes>]
-  FLUSH IMMEDIATE
-  ON GENERAL ERROR LOG;
+  FLUSH IMMEDIATE;
 ```
 
 Angle brackets and alternatives form a synopsis; option values shown are declared examples. Choose one complete mode from the table.
@@ -2213,8 +2197,7 @@ CREATE RABBITMQ QUEUE EMITTER <name>
     [PROPERTIES { '<key>' = <expression>, ... }]
   <construction>
   [BATCH MAX MESSAGES <count> MAX SIZE <bytes>]
-  FLUSH IMMEDIATE
-  ON GENERAL ERROR LOG;
+  FLUSH IMMEDIATE;
 ```
 
 Angle brackets and alternatives form a synopsis; option values shown are declared examples. Choose one complete mode from the table.
@@ -2260,8 +2243,7 @@ CREATE RABBITMQ EXCHANGE EMITTER <name>
     [PROPERTIES { '<key>' = <expression>, ... }]
   <construction>
   [BATCH MAX MESSAGES <count> MAX SIZE <bytes>]
-  FLUSH IMMEDIATE
-  ON GENERAL ERROR LOG;
+  FLUSH IMMEDIATE;
 ```
 
 Angle brackets and alternatives form a synopsis; option values shown are declared examples. Choose one complete mode from the table.
@@ -2367,7 +2349,7 @@ CREATE RABBITMQ QUEUE EMITTER notifications FROM events
   PROPERTIES { 'content_type' = 'application/json', 'message_id' = input.id,
                'priority' = 5 AS U8 }
   INHERIT ALL
-  FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+  FLUSH IMMEDIATE;
 ```
 
 `ALTER RABBITMQ QUEUE EMITTER notifications SET PERSISTENT` and `DROP PERSISTENT` change the flag;
@@ -2492,8 +2474,7 @@ CREATE REDIS PUBSUB EMITTER <name>
     ENCODE USING <codec>
   <construction>
   [BATCH MAX MESSAGES <count> MAX SIZE <bytes>]
-  FLUSH IMMEDIATE
-  ON GENERAL ERROR LOG;
+  FLUSH IMMEDIATE;
 ```
 
 Angle brackets and alternatives form a synopsis; option values shown are declared examples. Choose one complete mode from the table.
@@ -2664,8 +2645,7 @@ CREATE MQTT TOPIC EMITTER <name>
     [PROPERTIES { '<key>' = <expression>, ... }]
   <construction>
   [BATCH MAX MESSAGES <count> MAX SIZE <bytes>]
-  FLUSH IMMEDIATE
-  ON GENERAL ERROR LOG;
+  FLUSH IMMEDIATE;
 ```
 
 Angle brackets and alternatives form a synopsis; option values shown are declared examples. Choose one complete mode from the table.
@@ -2842,8 +2822,7 @@ CREATE NATS SUBJECT EMITTER <name>
     [REPLY TO reply_queue]
   <construction>
   [BATCH MAX MESSAGES <count> MAX SIZE <bytes>]
-  FLUSH IMMEDIATE
-  ON GENERAL ERROR LOG;
+  FLUSH IMMEDIATE;
 ```
 
 Angle brackets and alternatives form a synopsis; option values shown are declared examples. Choose one complete mode from the table.
@@ -2935,8 +2914,7 @@ CREATE NATS STREAM EMITTER <name>
     [MESSAGE ID id]
   <construction>
   [BATCH MAX MESSAGES <count> MAX SIZE <bytes>]
-  FLUSH IMMEDIATE
-  ON GENERAL ERROR LOG;
+  FLUSH IMMEDIATE;
 ```
 
 Angle brackets and alternatives form a synopsis; option values shown are declared examples. Choose one complete mode from the table.
@@ -3023,8 +3001,7 @@ CREATE ZEROMQ PUSH EMITTER <name>
     ENCODE USING <codec>
   <construction>
   [BATCH MAX MESSAGES <count> MAX SIZE <bytes>]
-  FLUSH IMMEDIATE
-  ON GENERAL ERROR LOG;
+  FLUSH IMMEDIATE;
 ```
 
 Angle brackets and alternatives form a synopsis; option values shown are declared examples. Choose one complete mode from the table.
@@ -3142,8 +3119,7 @@ CREATE SYSLOG COLLECTOR EMITTER <name>
     ENCODE USING <codec>
   <construction>
   [BATCH MAX MESSAGES <count> MAX SIZE <bytes>]
-  FLUSH IMMEDIATE
-  ON GENERAL ERROR LOG;
+  FLUSH IMMEDIATE;
 ```
 
 Angle brackets and alternatives form a synopsis; option values shown are declared examples. Choose one complete mode from the table.
@@ -3204,8 +3180,7 @@ CREATE SQS QUEUE EMITTER <name>
     [DEDUPLICATION ID id]
   <construction>
   [BATCH MAX MESSAGES <count> MAX SIZE <bytes>]
-  FLUSH IMMEDIATE
-  ON GENERAL ERROR LOG;
+  FLUSH IMMEDIATE;
 ```
 
 Angle brackets and alternatives form a synopsis; option values shown are declared examples. Choose one complete mode from the table.
@@ -3378,8 +3353,7 @@ CREATE SENTRY EVENT EMITTER <name>
     ENCODE USING <codec>
   <construction>
   [BATCH MAX MESSAGES <count> MAX SIZE <bytes>]
-  FLUSH IMMEDIATE
-  ON GENERAL ERROR LOG;
+  FLUSH IMMEDIATE;
 ```
 
 Angle brackets and alternatives form a synopsis; option values shown are declared examples. Choose one complete mode from the table.
@@ -3427,8 +3401,7 @@ CREATE SENTRY EVENT EMITTER sentry_errors
     MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s
     ENCODE USING sentry_event_codec
   INHERIT ALL
-  FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-  ON GENERAL ERROR LOG;
+  FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
 ```
 
 #### Sentry client
@@ -3561,8 +3534,7 @@ CREATE OTEL LOGS EMITTER <name>
   [SCOPE 'nervix' VERSION '1.0']
   <construction>
   BATCH MAX MESSAGES <count> MAX SIZE <bytes>
-  FLUSH IMMEDIATE
-  ON GENERAL ERROR LOG;
+  FLUSH IMMEDIATE;
 ```
 
 Angle brackets and alternatives form a synopsis; option values shown are declared examples. Choose one complete mode from the table.
@@ -3611,8 +3583,7 @@ CREATE OTEL TRACES EMITTER <name>
   [SCOPE 'nervix' VERSION '1.0']
   <construction>
   BATCH MAX MESSAGES <count> MAX SIZE <bytes>
-  FLUSH IMMEDIATE
-  ON GENERAL ERROR LOG;
+  FLUSH IMMEDIATE;
 ```
 
 Angle brackets and alternatives form a synopsis; option values shown are declared examples. Choose one complete mode from the table.
@@ -3662,8 +3633,7 @@ CREATE OTEL METRICS EMITTER <name>
   [SCOPE 'nervix' VERSION '1.0']
   <construction>
   BATCH MAX MESSAGES <count> MAX SIZE <bytes>
-  FLUSH IMMEDIATE
-  ON GENERAL ERROR LOG;
+  FLUSH IMMEDIATE;
 ```
 
 Angle brackets and alternatives form a synopsis; option values shown are declared examples. Choose one complete mode from the table.
@@ -3779,8 +3749,7 @@ CREATE OTEL LOGS EMITTER audit_to_otel
   }
   SCOPE 'nervix/audit' VERSION '1.0'
   BATCH MAX MESSAGES 1000 MAX SIZE 1MiB
-  FLUSH EACH 2s MAX BATCH SIZE 1MiB
-  ON GENERAL ERROR LOG;
+  FLUSH EACH 2s MAX BATCH SIZE 1MiB;
 ```
 
 The clause order is fixed: destination and metric options, `MODE`, required `VALUES`, optional
@@ -3892,8 +3861,7 @@ CREATE CLICKHOUSE TABLE EMITTER <name>
     VALUES { '<field>' = <expression>, ... }
   <construction>
   BATCH MAX MESSAGES <count> MAX SIZE <bytes>
-  FLUSH IMMEDIATE
-  ON GENERAL ERROR LOG;
+  FLUSH IMMEDIATE;
 ```
 
 Angle brackets and alternatives form a synopsis; option values shown are declared examples. Choose one complete mode from the table.
@@ -3935,8 +3903,7 @@ CREATE CLICKHOUSE TABLE EMITTER to_ch
     "clickhouse_now" = NOW(),
     "clickhouse_action" = LOWER(input.action)
   } BATCH MAX MESSAGES 500 MAX SIZE 8MiB
-  FLUSH EACH 10s MAX BATCH SIZE 1MiB
-  ON GENERAL ERROR LOG;
+  FLUSH EACH 10s MAX BATCH SIZE 1MiB;
 ```
 
 ClickHouse clients use the HTTP endpoint:
@@ -4107,8 +4074,7 @@ CREATE POSTGRES TABLE EMITTER to_pg
     "postgres_now" = NOW() AS STRING,
     "postgres_action" = LOWER(input.action)
   } BATCH MAX MESSAGES 500 MAX SIZE 8MiB
-  FLUSH EACH 10s MAX BATCH SIZE 1MiB
-  ON GENERAL ERROR LOG;
+  FLUSH EACH 10s MAX BATCH SIZE 1MiB;
 ```
 
 Postgres emitters use `VALUES` expressions and insert batches with `INSERT ... SELECT ... FROM
@@ -4187,8 +4153,7 @@ CREATE POSTGRES TABLE EMITTER <name>
   [ON CONFLICT DO NOTHING | ON CONFLICT ('id') DO UPDATE]
   <construction>
   BATCH MAX MESSAGES <count> MAX SIZE <bytes>
-  FLUSH IMMEDIATE
-  ON GENERAL ERROR LOG;
+  FLUSH IMMEDIATE;
 ```
 
 Angle brackets and alternatives form a synopsis; option values shown are declared examples. Choose one complete mode from the table.
@@ -4340,8 +4305,7 @@ CREATE MYSQL TABLE EMITTER to_mysql
     "mysql_now" = NOW() AS STRING,
     "mysql_action" = LOWER(input.action)
   } BATCH MAX MESSAGES 500 MAX SIZE 8MiB
-  FLUSH EACH 10s MAX BATCH SIZE 1MiB
-  ON GENERAL ERROR LOG;
+  FLUSH EACH 10s MAX BATCH SIZE 1MiB;
 ```
 
 MySQL emitters use `VALUES` expressions and insert batches with a multi-row `INSERT ... VALUES (?,
@@ -4364,17 +4328,21 @@ a row whose packet the server still refuses as larger than `max_allowed_packet` 
 `destination_limit` with the code `1153 (08S01)`. Automatic sizing against that server setting is
 outside the current contract.
 
-Before it first writes, the emitter prepares its own insert for one row, with its `ON CONFLICT`
-clause, which MySQL answers as it would the insert itself while it stores nothing. A missing table
-or mapped column shows the emitter as misconfigured, naming it, such as
-`misconfigured: table 'orders' does not exist` or
-`misconfigured: column 'orders.action' does not exist`. A privilege the insert needs, `INSERT` on
+When it opens, before it sends any row, the emitter checks its table: it prepares its own insert
+for one row, with its `ON CONFLICT` clause, which MySQL answers as it would the insert itself while
+it stores nothing. A missing table or mapped column shows the emitter as misconfigured, naming it,
+such as `misconfigured: table 'orders' does not exist` or
+`misconfigured: column 'orders.action' does not exist`; to name a missing column, the emitter reads
+the table's columns from `information_schema.COLUMNS`. A privilege the insert needs, `INSERT` on
 the table or on its mapped columns and `UPDATE` under `ON CONFLICT`, shows as
 `misconfigured: access to table 'orders' was refused`, and a target that cannot take the insert,
 such as a view or a mapped generated column, as `misconfigured: table 'orders' cannot be used as
 configured`. The emitter, which creates nothing, checks again from `BACKOFF` up to its `RETRY POLICY` `MAX`
 until the setup is repaired, and again after any insert MySQL refuses because the setup is wrong,
-such as a table dropped while the emitter writes.
+such as a table dropped while the emitter writes. Any other failure of the check, such as a lost
+connection or a query that runs out of `timeout_ms`, leaves the emitter unready, and it retries on
+its normal transient schedule. A check that passed holds until an insert's answer says the setup
+is wrong, so a lost connection does not repeat it.
 
 MySQL emitters may include an insert conflict policy after `VALUES`:
 
@@ -4388,8 +4356,7 @@ CREATE MYSQL TABLE EMITTER <name>
   [ON CONFLICT DO NOTHING | ON CONFLICT DO UPDATE]
   <construction>
   BATCH MAX MESSAGES <count> MAX SIZE <bytes>
-  FLUSH IMMEDIATE
-  ON GENERAL ERROR LOG;
+  FLUSH IMMEDIATE;
 ```
 
 Angle brackets and alternatives form a synopsis; option values shown are declared examples. Choose one complete mode from the table.
@@ -4413,8 +4380,8 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | ON LOST IN FLIGHT | Not taken: its statements write no `ON LOST IN FLIGHT`. |
 | External outcomes | `1153`: record rejection<br>`1265`: record rejection<br>`1366`: record rejection<br>`3819`: record rejection<br>`1044`: misconfigured<br>`1045`: misconfigured<br>`1049`: misconfigured<br>`1054`: misconfigured<br>`1142`: misconfigured<br>`1143`: misconfigured<br>`1146`: misconfigured<br>`1364`: misconfigured<br>`1471`: misconfigured<br>`1862`: misconfigured<br>`3105`: misconfigured<br>`3118`: misconfigured<br>`1205`: transient<br>`1213`: transient<br>`class 22`: record rejection<br>`class 23`: record rejection<br>`class 08`: transient |
 | Buffers | connections the pool holds: set by POOL SIZE MAX; when full, holds back what fills it |
-| Network waits | room in the client pool: unbounded<br>opening or testing a connection after a pool place is granted, including authentication; timeout_ms also applies when shorter: `pool_acquire_timeout_ms`; when omitted, the client's declared pool_acquire_timeout_ms default<br>initial validation and each insert; also bounds opening or testing a connection when shorter: `timeout_ms`; unbounded when omitted |
-| Driver limits | Without timeout_ms, initial validation after checkout and inserts have no operation deadline.<br>Maximum connection age is checked on reuse, return and the driver's idle scan; active inserts are not interrupted.<br>TLS identity keys use the driver's RSA PKCS#1 private-key format.<br>A prepared insert binds at most 65,535 placeholders; mapped column count narrows its row limit. |
+| Network waits | room in the client pool: unbounded<br>opening or testing a connection after a pool place is granted, including authentication; timeout_ms also applies when shorter: `pool_acquire_timeout_ms`; when omitted, the client's declared pool_acquire_timeout_ms default<br>initial validation, preparing the insert and reading the table's columns in the table check, and each insert; also bounds opening or testing a connection when shorter: `timeout_ms`; unbounded when omitted |
+| Driver limits | Without timeout_ms, initial validation after checkout, the table check and inserts have no operation deadline.<br>Maximum connection age is checked on reuse, return and the driver's idle scan; active inserts are not interrupted.<br>TLS identity keys use the driver's RSA PKCS#1 private-key format.<br>A prepared insert binds at most 65,535 placeholders; mapped column count narrows its row limit. |
 | Stalled-peer checks | `STALLED PEER timeout_ms`<br>`STALLED PEER pool_acquire_timeout_ms` |
 | VALUES held at the top level | `BOOL`: integer 0 or 1; every value<br>`U8`, `I8`, `U16`, `I16`, `U32`, `I32`: signed 64-bit integer; every value<br>`U64`: signed integer through i64::MAX, unsigned integer above it; every value<br>`I64`: signed 64-bit integer; every value<br>`F32`: double, widened from F32; finite values; NaN and infinities are refused<br>`F64`: double; finite values; NaN and infinities are refused<br>`STRING`: UTF-8 bytes; every value<br>`BYTES`: original octets; every value<br>`DATETIME`: MySQL datetime in microseconds; whole microseconds; finer values are refused<br>`DURATION`: refused when the statement is created: no MySQL column holds a DURATION losslessly |
 | VALUES held in a list (recursive JSON text) | `BOOL`: JSON boolean; every value<br>`U8`, `I8`, `U16`, `I16`, `U32`, `I32`, `U64`, `I64`: JSON integer number, through the full U64 range; every value<br>`F32`: JSON number, widened to F64 first; finite values; NaN and infinities are refused<br>`F64`: JSON number; finite values; NaN and infinities are refused<br>`STRING`: JSON string; every value<br>`BYTES`: padded base64 JSON string; every value<br>`DATETIME`: RFC 3339 JSON string with every nanosecond digit; every value<br>`DURATION`: refused when the statement is created: no JSON value holds a DURATION losslessly |
@@ -4473,7 +4440,11 @@ as a read-only server (1290).
 The connector binds the following exact Plexus types through MySQL's binary protocol. Nullable
 values bind as SQL `NULL`. The target table must already exist and provide compatible columns.
 For a MySQL `DATETIME(6)` column, the native datetime parameter holds the UTC calendar fields of
-the Plexus instant; MySQL `DATETIME` itself has no time zone.
+the Plexus instant; MySQL `DATETIME` itself has no time zone. Map a Plexus `DATETIME` to a
+`DATETIME(6)` column to store it exactly. A column with fewer fractional digits keeps only as many
+as it has, and a `TIMESTAMP` column reads the calendar fields in the connection's time zone, which
+Nervix leaves at the server's default, so it stores the intended instant only when that time zone
+is UTC.
 
 | Plexus type | Bound representation |
 | --- | --- |
@@ -4523,10 +4494,11 @@ preserves authored configuration.
 
 `pool_acquire_timeout_ms` bounds each checkout after the pool grants a place, including connection establishment and
 authentication, and defaults to 30 seconds. `timeout_ms`, when configured, also bounds checkout,
-initial validation and each insert as separate operations. Checkout uses the shorter applicable
-bound, including in the minimum keeper. An insert's operation bound starts after checkout, and
-an isolated row's insert gets its own bound. Omitting `timeout_ms` leaves validation after checkout
-and inserts without an operation deadline; it never removes the acquire deadline.
+initial validation, preparing the insert and reading the table's columns in the table check, and
+each insert as separate operations. Checkout uses the shorter applicable bound, including in the
+minimum keeper. An insert's operation bound starts after checkout, and an isolated row's insert
+gets its own bound. Omitting `timeout_ms` leaves validation after checkout, the table check and
+inserts without an operation deadline; it never removes the acquire deadline.
 An elapsed bound is an infrastructure failure naming its key and duration, and the emitter
 retries pending rows on its declared policy. The driver discards a connection whose in-flight
 command was cancelled. A timeout does not establish whether the server committed an insert;
@@ -4543,8 +4515,7 @@ CREATE MONGODB COLLECTION EMITTER to_mongodb
     "mongodb_now" = NOW() AS STRING,
     "mongodb_action" = LOWER(input.action)
   } BATCH MAX MESSAGES 500 MAX SIZE 8MiB
-  FLUSH EACH 10s MAX BATCH SIZE 1MiB
-  ON GENERAL ERROR LOG;
+  FLUSH EACH 10s MAX BATCH SIZE 1MiB;
 ```
 
 MongoDB emitters use `VALUES` expressions and bulk writes. The [batching clause](#batching) is
@@ -4650,8 +4621,7 @@ CREATE MONGODB COLLECTION EMITTER <name>
   [ON CONFLICT ('id') DO NOTHING | ON CONFLICT ('id') DO UPDATE]
   <construction>
   BATCH MAX MESSAGES <count> MAX SIZE <bytes>
-  FLUSH IMMEDIATE
-  ON GENERAL ERROR LOG;
+  FLUSH IMMEDIATE;
 ```
 
 Angle brackets and alternatives form a synopsis; option values shown are declared examples. Choose one complete mode from the table.
@@ -4794,8 +4764,7 @@ CREATE ICEBERG TABLE EMITTER <name>
     VALUES { '<field>' = <expression>, ... }
   <construction>
   [BATCH MAX MESSAGES <count> MAX SIZE <bytes>]
-  FLUSH IMMEDIATE
-  ON GENERAL ERROR LOG;
+  FLUSH IMMEDIATE;
 ```
 
 Angle brackets and alternatives form a synopsis; option values shown are declared examples. Choose one complete mode from the table.
@@ -4852,8 +4821,7 @@ CREATE ICEBERG TABLE EMITTER iceberg_notifications
   CATALOG iceberg_catalog COMMIT EACH 1m MAX SIZE 512MiB MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s VALUES {
     'user_id' = input.user_id,
     'action' = input.action
-  } FLUSH EACH 10s MAX BATCH SIZE 1MiB
-  ON GENERAL ERROR LOG;
+  } FLUSH EACH 10s MAX BATCH SIZE 1MiB;
 ```
 
 Iceberg emitters use explicit `VALUES` expressions and do not declare `ENCODE USING`. The referenced storage client selects the S3, GCS or Azure Blob implementation and supplies the object-store connection for table files. The `CATALOG <client>` clause references a separate `ICEBERG_REST CLIENT` that supplies the REST catalog URI and warehouse. The referenced REST catalog namespace and table must already exist; Nervix loads that table and appends data, but does not create catalog namespaces or tables implicitly. The emitter owns the Iceberg table name, catalog namespace, mapped output columns, table location, catalog client reference, and flush policy. It appends Parquet data files to an unpartitioned table and changes nothing else about it; [Iceberg data files](#iceberg-data-files) describes the files it writes and what it leaves to other tools.
@@ -4952,8 +4920,7 @@ CREATE ICEBERG TABLE EMITTER iceberg_notifications
   CATALOG iceberg_catalog COMMIT EACH 1m MAX SIZE 512MiB MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s VALUES {
     'user_id' = input.user_id,
     'action' = input.action
-  } FLUSH EACH 10s MAX BATCH SIZE 1MiB
-  ON GENERAL ERROR LOG;
+  } FLUSH EACH 10s MAX BATCH SIZE 1MiB;
 ```
 
 Azure uses an `AZURE_BLOB CLIENT` with a `wasbs://` or `abfss://` location, or `wasb://` or
@@ -4981,8 +4948,7 @@ CREATE ICEBERG TABLE EMITTER iceberg_notifications
   CATALOG iceberg_catalog COMMIT EACH 1m MAX SIZE 512MiB MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s VALUES {
     'user_id' = input.user_id,
     'action' = input.action
-  } FLUSH EACH 10s MAX BATCH SIZE 1MiB
-  ON GENERAL ERROR LOG;
+  } FLUSH EACH 10s MAX BATCH SIZE 1MiB;
 ```
 
 The REST catalog is the authority for namespace and table metadata. Nervix does not write a separate object-store catalog pointer file and does not provision catalog entries from the emitter runtime path.
@@ -5247,8 +5213,8 @@ their own. A retry still publishes
 everything staged, and acknowledges only rows a catalog commit holds.
 
 Under `GIVE UP AFTER`, the staged rows give up once the limit has passed since the first failed
-commit attempt: the emitter drops them with their staging files and reports them through its
-`ON GENERAL ERROR` policy, as [Giving up](#giving-up) describes, and takes new input again.
+commit attempt: the emitter drops them with their staging files and reports them as a batch
+failure, as [Giving up](#giving-up) describes, and takes new input again.
 
 Each commit names its append with an identity it records in the snapshot it adds. A commit whose
 catalog answer fails or is lost reloads the table, and the commit and every retry of it look for
@@ -5301,8 +5267,8 @@ stages them, such as while its table check fails, their error carries the last f
 catalog, for example. It carries none after a failure that got no answer, such as a catalog Nervix
 could not reach, a server error other than the catalog's `503`, a missing namespace or table, a
 table that cannot be used as configured, a failure to open the emitter, or an answer the row does
-not name. Rows the emitter staged give up together, through
-its `ON GENERAL ERROR` policy, and that report names no row, as [Giving up](#giving-up) describes.
+not name. Rows the emitter staged give up together, as a batch failure whose report names no row,
+as [Giving up](#giving-up) describes.
 
 ## Codec Behavior On Emission
 

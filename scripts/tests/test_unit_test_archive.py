@@ -532,6 +532,19 @@ class RecipeTests(unittest.TestCase):
     def test_the_messages_lie_where_the_plan_reads_them(self) -> None:
         self.assertIn(archive.MESSAGES.as_posix(), self.recipe("test-coverage-binaries:"))
 
+    def test_ordinary_tests_and_coverage_separate_the_same_execution_mode_packages(self) -> None:
+        exclusions = re.compile(r"^    mode_packages=\(\n(.*?)^    \)", re.MULTILINE | re.DOTALL)
+        ordinary = exclusions.search(self.recipe("test:"))
+        coverage_recipe = self.recipe("test-coverage-binaries:")
+        coverage = exclusions.search(coverage_recipe)
+        self.assertIsNotNone(ordinary)
+        self.assertIsNotNone(coverage)
+        self.assertEqual(ordinary.group(1).split(), coverage.group(1).split())
+
+        tested_packages = set(re.findall(r"--package ['\"]?([a-z0-9*-]+)", coverage_recipe))
+        mode_packages = {package.strip("'") for package in coverage.group(1).split()}
+        self.assertLessEqual(mode_packages, tested_packages)
+
     def test_workspace_tests_prepare_the_embedded_jvm_inputs_before_running(self) -> None:
         self.assertIn("build-client-jvm-tests", self.recipe("test:").splitlines()[0])
         build = self.recipe("test-coverage-binaries:")

@@ -61,8 +61,7 @@ Feature: Narrow schedule activation on ownership change
         INHERIT ALL
         PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
 
       CREATE DEDUPLICATOR dedup_txns FROM inbound
         DEDUPLICATE ON input.transaction_id
@@ -233,8 +232,7 @@ Feature: Narrow schedule activation on ownership change
         INHERIT ALL
         PARAMETRIZED BY by_gauge_tenant
         SET tenant = message.tenant
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
 
       CREATE DEDUPLICATOR dedup_txns FROM inbound
         DEDUPLICATE ON input.transaction_id
@@ -376,8 +374,7 @@ Feature: Narrow schedule activation on ownership change
         INHERIT ALL
         PARAMETRIZED BY by_wait_tenant
         SET tenant = message.tenant
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
 
       CREATE HTTP ENDPOINT INGESTOR event_ingestor
         FROM ingress MODE NO ACK
@@ -386,8 +383,7 @@ Feature: Narrow schedule activation on ownership change
         INHERIT ALL
         PARAMETRIZED BY by_wait_tenant
         SET tenant = message.tenant
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
 
       CREATE JUNCTION enrich_events FROM incoming
         PARAMETRIZED BY by_wait_tenant
@@ -546,8 +542,7 @@ Feature: Narrow schedule activation on ownership change
         INHERIT ALL
         PARAMETRIZED BY by_window_tenant
         SET tenant = message.tenant
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
 
       CREATE WINDOW PROCESSOR latency_window FROM metrics
         WIDTH 4 MESSAGES
@@ -681,8 +676,7 @@ Feature: Narrow schedule activation on ownership change
         INHERIT ALL
         PARAMETRIZED BY by_group_tenant
         SET tenant = message.tenant
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
 
       CREATE DEDUPLICATOR dedup_txns FROM inbound
         DEDUPLICATE ON input.transaction_id
@@ -874,8 +868,7 @@ Feature: Narrow schedule activation on ownership change
         INHERIT ALL
         PARAMETRIZED BY by_move_tenant
         SET tenant = message.tenant
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
 
       CREATE HTTP ENDPOINT INGESTOR event_ingestor
         FROM ingress MODE NO ACK
@@ -884,8 +877,7 @@ Feature: Narrow schedule activation on ownership change
         INHERIT ALL
         PARAMETRIZED BY by_move_tenant
         SET tenant = message.tenant
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       """
     When these Plexus commands are executed through the client on node "node-1"
       """
@@ -998,8 +990,7 @@ Feature: Narrow schedule activation on ownership change
         TO raw_metrics
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       START;
       """
     And these Plexus commands are executed through the client on the leader node
@@ -1068,8 +1059,7 @@ Feature: Narrow schedule activation on ownership change
         TO raw_metrics
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       START;
       """
     And these Plexus commands are executed through the client on the leader node

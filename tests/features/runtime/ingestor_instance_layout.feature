@@ -22,7 +22,7 @@ Feature: Kafka domain offsets survive intake unit layout changes
         MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 5s
         ON QUIESCE SUSPEND DECODE USING event_codec
         TO events INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION observing TO events;
       START AT '2100-01-01T00:00:00Z';
       """
@@ -81,7 +81,7 @@ Feature: Kafka domain offsets survive intake unit layout changes
         FROM broker TOPIC 'events' OFFSET BY DOMAIN INSTANCES 3
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING event_codec
         TO events INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       """
     When these Plexus commands are executed on the leader node
       """
@@ -120,7 +120,7 @@ Feature: Kafka domain offsets survive intake unit layout changes
         MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 5s
         ON QUIESCE SUSPEND DECODE USING event_codec
         TO events INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION observing TO events;
       START AT '2000-01-01T00:00:00Z';
       """

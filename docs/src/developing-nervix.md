@@ -510,10 +510,12 @@ running a solver. `just test-kani relay-exact-fit` checks the production relay b
 for every positive `u64` limit and every used count below that limit when the requested weight
 equals the remaining room. The result includes the exact target, assumptions, three reachable
 boundary witnesses, the verifier and solver versions, and any counterexample under
-`target/kani/results`. The typed evidence reader lives in the separate `tools/nervix-lint`
-workspace and writes a normalized JSON record beside the raw verifier report. A proof
-establishes only its stated sequential decision; use the relay's
-unit, public scenario and concurrency checks for delivery and interleavings.
+`target/kani/results`. The filter selects every proof whose identifier contains it, so
+`just test-kani relay` also checks the relay's whole admission precedence, its packed budget word
+in both directions and its publication slot keys. The typed evidence reader lives in the separate
+`tools/nervix-lint` workspace and writes a normalized JSON record beside the raw verifier report.
+A proof establishes only its stated sequential decision; use the relay's unit, public scenario and
+concurrency checks for delivery and interleavings.
 
 To run one named scenario, quote its name or regular expression as one shell argument:
 
@@ -1333,8 +1335,8 @@ request without the label still checks the book's structure and its tooling.
 
 ### Credential Storage Release Note
 
-This revision requires the `raft_d73eb31711370f90_*` consensus namespace
-and `ClusterState` encoding 82. A stored state with a different namespace or encoding fails with
+This revision requires the `raft_3f89701703624ef4_*` consensus namespace
+and `ClusterState` encoding 83. A stored state with a different namespace or encoding fails with
 `invalid consensus record storage; recreate the node's stored state` before user records or log
 entries are decoded. Recreate the node's stored state; no credential conversion is performed.
 User backup records require version 3 and contain the complete typed credential and the user's

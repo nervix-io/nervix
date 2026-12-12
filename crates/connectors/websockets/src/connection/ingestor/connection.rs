@@ -353,7 +353,11 @@ impl WebsocketConnection {
     }
 
     pub(super) async fn next(&mut self) -> IngestorResult<WebsocketRead> {
-        let read = timeout_at(self.read_deadline(), self.relay.next());
+        let read = nervix_primitives::declare_timer!(
+            deadline,
+            "Bounds the wait by the operation's deadline",
+            timeout_at(self.read_deadline(), self.relay.next())
+        );
         let frame = match self.pings.as_mut() {
             Some(pings) => nervix_primitives::select! {
                 biased;

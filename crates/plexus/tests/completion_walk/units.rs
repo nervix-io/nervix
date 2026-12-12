@@ -128,7 +128,7 @@ fn expression_references_fill_complete_syntactic_units() {
             prefix: "CREATE KAFKA TOPIC EMITTER e FROM incoming TO broker TOPIC 'events' MODE NO \
                      ACK RETRY POLICY BACKOFF 1s MAX 2s ENCODE USING codec INVOKE ",
             label: "ref:expression_invocation",
-            suffix: " FLUSH IMMEDIATE ON GENERAL ERROR LOG;",
+            suffix: " FLUSH IMMEDIATE;",
         },
     ] {
         let filler = materializer
@@ -153,7 +153,7 @@ fn websocket_upgrade_header_completion_builds_a_literal_header_declaration() {
         .expect("upgrade header names have a literal filler");
     let statement = format!(
         "{prefix} {} = 'fixture' }} MODE NO ACK ON QUIESCE DROP DECODE USING nx_codec TO nx_relay \
-         UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;",
+         UNPARAMETRIZED FLUSH IMMEDIATE;",
         header.text
     );
     assert_eq!(
@@ -178,7 +178,7 @@ fn endpoint_request_window_completion_builds_both_endpoint_declarations() {
             .expect("the endpoint request window has a bounded positive completion filler");
         let statement = format!(
             "{prefix} {} ACK TIMEOUT 100ms ON QUIESCE REJECT RETRY AFTER 100ms DECODE USING \
-             nx_codec TO nx_relay INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;",
+             nx_codec TO nx_relay INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;",
             literal.text
         );
         assert_eq!(

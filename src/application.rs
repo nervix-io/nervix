@@ -41,7 +41,7 @@ use std::{
 
 use admitted_connection::AdmittingListener;
 use ahash::{HashMap, HashMapExt, HashSet, RandomState};
-use authentication::prepare_user_record;
+use authentication::{AuthenticationSalts, prepare_user_record};
 use automatic_schedule::AutomaticSchedulePublication;
 use background_task::{
     await_background_task_shutdown, join_public_listeners, request_shutdown_on_completion,
@@ -144,6 +144,7 @@ mod automatic_schedule;
 mod background_task;
 mod backup;
 mod cli;
+#[cfg(not(feature = "turmoil"))]
 mod cli_completions;
 mod cli_values;
 mod client_consumers;
@@ -200,9 +201,11 @@ mod preflight;
 pub use nervix_execution::{
     RuntimeThreadOverrides, RuntimeThreadSettings, RuntimeThreadStackSize, RuntimeWorkerThreads,
 };
+#[cfg(not(feature = "turmoil"))]
 mod process;
+#[cfg(not(feature = "turmoil"))]
 pub use process::run_cli;
-#[cfg(not(feature = "shuttle"))]
+#[cfg(not(any(feature = "shuttle", feature = "turmoil")))]
 pub use process::run_server_process;
 mod listener_capacity;
 mod listener_input;
@@ -234,6 +237,7 @@ mod statement_routing;
 mod storage_keys;
 mod subscription;
 mod teardown_report;
+#[cfg(not(feature = "turmoil"))]
 mod termination_signals;
 #[cfg(test)]
 pub(crate) mod test_fixtures;
@@ -306,15 +310,34 @@ pub struct Application {
     pub shutdown: ShutdownCoordinator,
 }
 
+/// The scenario-owned entropy streams for one incarnation of a simulated Nervix node.
+#[cfg(feature = "turmoil")]
+pub struct SimulationSeeds {
+    /// Transport process identity, relay grant identities and retry jitter.
+    pub transport: nervix_interconnect::TransportEntropy,
+    /// Raft elections and runtime jobs spawned by consensus.
+    pub consensus: u64,
+    /// The peers and updates selected by the gossip server.
+    pub gossip: u64,
+}
+
 impl Application {
+    #[cfg(not(feature = "turmoil"))]
     pub async fn run(self) -> Result<(), Report<AppError>> {
         self.run_with_tracing(None, None).await
+    }
+
+    /// Start the production composition on the current simulated host.
+    #[cfg(feature = "turmoil")]
+    pub async fn run(self, seeds: SimulationSeeds) -> Result<(), Report<AppError>> {
+        self.run_with_tracing(None, None, seeds).await
     }
 
     async fn run_with_tracing(
         self,
         tracing: Option<&TracingGuard>,
         protected_blocking: Option<nervix_execution::BlockingRuntime>,
+        #[cfg(feature = "turmoil")] simulation: SimulationSeeds,
     ) -> Result<(), Report<AppError>> {
         let addr = self.identity.addr;
         let grpc_mode = self.identity.grpc_transport.mode();
@@ -655,6 +678,8 @@ impl Application {
             interconnect_tls,
             nervix_interconnect::TransportOptions {
                 accept_retry_delay: settings.listeners.accept_retry_delay,
+                #[cfg(feature = "turmoil")]
+                entropy: simulation.transport,
                 ..settings.interconnect.options(Some(peer_receive))
             },
             startup.runtime.executor().clone(),
@@ -670,8 +695,12 @@ impl Application {
             }
         };
         startup.interconnect = Some(interconnect.clone());
+        #[cfg(feature = "turmoil")]
+        let _host_registrations = interconnect.bind_to_simulated_host();
 
         let consensus_settings = ConsensusSettings {
+            #[cfg(feature = "turmoil")]
+            simulation_seed: simulation.consensus,
             licensing: self.licensing_test_support.environment(),
             cluster_name: cluster_id.clone(),
             node_id: node_id.clone(),
@@ -744,6 +773,8 @@ impl Application {
         let has_bootstrap_candidates =
             cluster_bootstrap_host.is_some() || !recovered_endpoints.is_empty();
         let cluster_result = cluster::start_cluster(cluster::ClusterSettings {
+            #[cfg(feature = "turmoil")]
+            gossip_seed: simulation.gossip,
             cluster_id,
             node_id: node_id.clone(),
             grpc_listen_addr,
@@ -1068,6 +1099,7 @@ impl Application {
                 authentication_pacing: SessionServiceImpl::new_authentication_pacing(
                     &settings.operational.control_plane,
                 ),
+                authentication_salts: AuthenticationSalts::generate(),
                 traffic: client_traffic::ClientTraffic::new(runtime.metrics().client_traffic()),
                 transaction_bindings: DashMap::with_hasher(RandomState::new()),
                 command_executions: Default::default(),
@@ -1147,6 +1179,10 @@ impl Application {
                     .tls_config(config)
                     .change_context(AppError::LoadGrpcTls)?;
             }
+            #[cfg(feature = "turmoil")]
+            let mut builder = builder.layer(tower::util::MapResponseLayer::new(
+                listener_io::with_simulated_response_date::<tonic::body::Body>,
+            ));
             // Closing admission stops this listener accepting and ends every call it carries, a
             // session's after its ending. The connections it accepted are cut only once
             // shutdown's grace period has passed, so a client that reads nothing holds the
@@ -1249,7 +1285,7 @@ impl Application {
                 .change_context(AppError::Preflight)?;
                 break record;
             }
-            sleep(settings.membership.gossip_interval()).await;
+            nervix_primitives::expect_lint!(nervix::undeclared_timer, "Startup polls gossip (or consensus) for a cluster parameter record. https://app.clickup.com/t/86bd9guqu", sleep(settings.membership.gossip_interval())).await;
         };
         interconnect.install_cluster_parameters(record.values);
         runtime.install_cluster_parameters(record.values);
@@ -1262,7 +1298,7 @@ impl Application {
                 Ok(_) => break,
                 Err(cluster_parameters::ClusterParameterAdmissionError::AwaitingPublication
                     | cluster_parameters::ClusterParameterAdmissionError::AwaitingCatchUp) => {
-                    sleep(settings.membership.gossip_interval()).await;
+                    nervix_primitives::expect_lint!(nervix::undeclared_timer, "Startup polls until applied parameters catch up with the construction record. https://app.clickup.com/t/86bd9guqu", sleep(settings.membership.gossip_interval())).await;
                 }
                 Err(error) => {
                     return Err(Report::new(error).change_context(AppError::InvalidClusterParameters));
@@ -1313,7 +1349,7 @@ impl Application {
         }
         let service_for_reconcile = service.clone();
         background_tasks.push(nervix_primitives::task::spawn(async move {
-            if reconcile_shutdown.run_until_cancelled(sleep(startup_delay)).await.is_none() { return; }
+            if reconcile_shutdown.run_until_cancelled(nervix_primitives::expect_lint!(nervix::undeclared_timer, "The scheduling pass delays its first read by a gossip interval. https://app.clickup.com/t/86bd9guau", sleep(startup_delay))).await.is_none() { return; }
             #[cfg(feature = "testing")]
             {
                 let observation = fault_injection_for_reconcile
@@ -1649,7 +1685,7 @@ impl Application {
                     .finish_relayed_voter_scheduling(consensus_for_reconcile.local_node_id());
                 nervix_primitives::select! {
                     _ = reconcile_shutdown.cancelled() => break,
-                    _ = sleep(scheduling_interval) => {}
+                    _ = nervix_primitives::expect_lint!(nervix::undeclared_timer, "Leader scheduling pass re-reads consensus, run evidence and registry every second. https://app.clickup.com/t/86bd9guau", sleep(scheduling_interval)) => {}
                 }
             }
         }));
@@ -2331,7 +2367,7 @@ impl Application {
                             );
                             nervix_primitives::select! {
                                 _ = transaction_shutdown.cancelled() => break,
-                                _ = sleep(leadership_sync_retry) => {}
+                                _ = nervix_primitives::expect_lint!(nervix::undeclared_timer, "Checks the leadership and registry again after synchronization failed. https://app.clickup.com/t/86bd9gn2u", sleep(leadership_sync_retry)) => {}
                             }
                             continue;
                         }
@@ -2346,7 +2382,7 @@ impl Application {
                 transaction_service.sweep_restore_archives();
                 nervix_primitives::select! {
                     _ = transaction_shutdown.cancelled() => break,
-                    _ = sleep(transaction_sweep_interval) => {}
+                    _ = nervix_primitives::expect_lint!(nervix::undeclared_timer, "250 ms poll for leadership change, command and transaction recovery, and five kinds of expiry. https://app.clickup.com/t/86bd9gn2u", sleep(transaction_sweep_interval)) => {}
                 }
             }
         }));
@@ -2362,7 +2398,7 @@ impl Application {
                 }
                 nervix_primitives::select! {
                     _ = restore_maintenance_shutdown.cancelled() => break,
-                    _ = sleep(restore_staging_interval) => {}
+                    _ = nervix_primitives::expect_lint!(nervix::undeclared_timer, "Restore checkpoint staging reclamation re-reads consensus retention every second. https://app.clickup.com/t/86bd9gn2u", sleep(restore_staging_interval)) => {}
                 }
             }
         }));
@@ -2430,7 +2466,7 @@ impl Application {
         let resource_service = service.clone();
         let resource_shutdown = shutdown.clone();
         background_tasks.push(nervix_primitives::task::spawn(async move {
-            if resource_shutdown.run_until_cancelled(sleep(startup_delay)).await.is_none() { return; }
+            if resource_shutdown.run_until_cancelled(nervix_primitives::expect_lint!(nervix::undeclared_timer, "Resource replication delays its first pass by a gossip interval. https://app.clickup.com/t/86bd9guzd", sleep(startup_delay))).await.is_none() { return; }
             loop {
                 nervix_primitives::task::consume_budget().await;
                 if resource_shutdown.is_cancelled() {
@@ -2439,7 +2475,7 @@ impl Application {
                 resource_service.reconcile_resources_once().await;
                 nervix_primitives::select! {
                     _ = resource_shutdown.cancelled() => break,
-                    _ = sleep(resource_interval) => {}
+                    _ = nervix_primitives::expect_lint!(nervix::undeclared_timer, "Every node re-reads committed resources and availability every second. https://app.clickup.com/t/86bd9guzd", sleep(resource_interval)) => {}
                 }
             }
         }));
@@ -2820,6 +2856,7 @@ impl Application {
 /// `pub(in crate::application)` or narrower, so the binary and the test harness reach the server
 /// only through the names below.
 pub use error::AppError;
+#[cfg(not(feature = "turmoil"))]
 pub use termination_signals::TerminationSignals;
 pub use tracing_setup::{
     NodeTraceExport, TraceCollector, TracingGuard, init_tracing, init_tracing_to_file,
