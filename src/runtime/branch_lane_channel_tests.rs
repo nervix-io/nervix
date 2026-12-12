@@ -336,9 +336,8 @@ async fn an_evicted_entrypoint_branch_ends_only_the_channels_it_publishes_throug
         RelayPartitioning::Whole,
     )));
     shares.hold(&evicted);
-    shares.hold(&retained);
     let excess = shares
-        .excess_of(&retained)
+        .hold(&retained)
         .assured("two branches exceed a share of one");
     let evicted_keys = evict_branches_to_capacity(
         &lane.runtime,

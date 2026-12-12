@@ -27,7 +27,7 @@ use nervix_models::{FieldName, ResolvedParametrizerPartitions, Timestamp, Unit};
 
 use super::{
     branch_key::{BranchKey, RelayPartitioning},
-    route_branch_shares::{RouteBranchLimit, RouteBranchShares},
+    route_branch_shares::{PartitionExcess, RouteBranchLimit, RouteBranchShares},
 };
 use crate::runtime_schema::RuntimeValue;
 
@@ -182,7 +182,7 @@ impl RouteBranchCreationBenchmark {
             .absent
             .pop_front()
             .assured("every run returns a key to the pool");
-        self.insert(key.clone());
+        let excess = self.insert(key.clone());
         let evicted = match self.path {
             RouteLimitPath::RegistryWide => {
                 let mut keys = Vec::new();
@@ -191,7 +191,7 @@ impl RouteBranchCreationBenchmark {
                 }
                 keys
             }
-            RouteLimitPath::PartitionLocal => self.evict_partition_local(&key),
+            RouteLimitPath::PartitionLocal => self.evict_partition_local(excess),
         };
         match self.load {
             RouteLimitLoad::AtTheLimit | RouteLimitLoad::BehindOtherPartitions => {
@@ -208,7 +208,9 @@ impl RouteBranchCreationBenchmark {
         }
     }
 
-    fn insert(&mut self, key: Option<BranchKey>) {
+    /// Creates the branch of `key` and, on the partition-local path, returns how far its partition
+    /// now holds beyond its share.
+    fn insert(&mut self, key: Option<BranchKey>) -> Option<PartitionExcess> {
         self.now = self
             .now
             .checked_add(1)
@@ -217,21 +219,20 @@ impl RouteBranchCreationBenchmark {
             .insert_changed(key.clone(), Timestamp::from_unix_nanos(self.now), ());
         // Only the partition-local path counts branches by partition; the registry-wide path does
         // exactly what routes did before partitions shared the maximum.
-        if self.path == RouteLimitPath::PartitionLocal {
-            self.shares.hold(&key);
+        match self.path {
+            RouteLimitPath::RegistryWide => None,
+            RouteLimitPath::PartitionLocal => self.shares.hold(&key),
         }
     }
 
-    fn evict_partition_local(&mut self, key: &Option<BranchKey>) -> Vec<Option<BranchKey>> {
-        let Some(excess) = self.shares.excess_of(key) else {
+    fn evict_partition_local(&mut self, excess: Option<PartitionExcess>) -> Vec<Option<BranchKey>> {
+        let Some(excess) = excess else {
             return Vec::new();
         };
-        let shares = &self.shares;
+        let members = self.shares.members_of(excess.partition);
         let selected = self
             .registry
-            .evict_lru_matching(excess.excess.get(), |candidate| {
-                shares.counts_in(candidate, excess.partition)
-            });
+            .evict_lru_matching(excess.excess.get(), |candidate| members.contains(candidate));
         let mut keys = Vec::with_capacity(selected.len());
         for (evicted, _) in selected {
             self.shares.release(&evicted);
@@ -242,12 +243,10 @@ impl RouteBranchCreationBenchmark {
 
     fn evict_partition_local_excesses(&mut self) {
         for excess in self.shares.excesses() {
-            let shares = &self.shares;
+            let members = self.shares.members_of(excess.partition);
             let selected = self
                 .registry
-                .evict_lru_matching(excess.excess.get(), |candidate| {
-                    shares.counts_in(candidate, excess.partition)
-                });
+                .evict_lru_matching(excess.excess.get(), |candidate| members.contains(candidate));
             for (evicted, _) in selected {
                 self.shares.release(&evicted);
                 self.absent.push_back(evicted);

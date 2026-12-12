@@ -1,6 +1,7 @@
 //! Owner tests of a route's count of its branches by partition: a partition is over its share only
-//! by its own branches, every way a route gains or loses a branch moves the count, and a route
-//! without a limit or a key without a partition counts nothing.
+//! by its own branches, counting a branch reports its own partition's excess, every way a route
+//! gains or loses a branch moves the count, and a route without a limit or a key without a
+//! partition counts nothing.
 
 use std::num::{NonZeroU16, NonZeroU64, NonZeroUsize};
 
@@ -78,23 +79,29 @@ fn the_documented_keys_land_in_the_partitions_the_tests_count_them_in() {
 #[test]
 fn a_new_key_puts_only_its_own_partition_over_its_share() {
     let mut shares = limit(2, direct(2));
-    shares.hold(&tenant("acme"));
-    shares.hold(&tenant("eta"));
-    assert_eq!(shares.excess_of(&tenant("eta")), None);
+    assert_eq!(shares.hold(&tenant("acme")), None);
+    assert_eq!(shares.hold(&tenant("eta")), None);
     assert!(shares.excesses().is_empty());
 
-    shares.hold(&tenant("theta"));
+    // theta joins eta in partition 0, whose share is 1; acme's partition 1 stays within its share.
     assert_eq!(
-        shares.excess_of(&tenant("theta")),
+        shares.hold(&tenant("theta")),
         Some(excess(Unit::partition(0), 1))
     );
-    assert_eq!(shares.excess_of(&tenant("acme")), None);
     assert_eq!(shares.excesses(), vec![excess(Unit::partition(0), 1)]);
-    assert!(shares.counts_in(&tenant("eta"), Unit::partition(0)));
-    assert!(!shares.counts_in(&tenant("acme"), Unit::partition(0)));
+    assert!(
+        shares
+            .members_of(Unit::partition(0))
+            .contains(&tenant("eta"))
+    );
+    assert!(
+        !shares
+            .members_of(Unit::partition(0))
+            .contains(&tenant("acme"))
+    );
 
     shares.release(&tenant("eta"));
-    assert_eq!(shares.excess_of(&tenant("theta")), None);
+    assert!(shares.excesses().is_empty());
     assert_eq!(shares.held_in(Unit::partition(0)), 1);
     assert_eq!(shares.held_in(Unit::partition(1)), 1);
 }
@@ -103,24 +110,34 @@ fn a_new_key_puts_only_its_own_partition_over_its_share() {
 fn an_uneven_division_gives_the_first_partition_the_larger_share() {
     let mut shares = limit(3, direct(2));
     for name in ["eta", "theta", "acme"] {
-        shares.hold(&tenant(name));
+        assert_eq!(shares.hold(&tenant(name)), None, "{name}");
     }
     assert!(shares.excesses().is_empty());
 
-    shares.hold(&tenant("beta"));
+    assert_eq!(
+        shares.hold(&tenant("beta")),
+        Some(excess(Unit::partition(1), 1))
+    );
     assert_eq!(shares.excesses(), vec![excess(Unit::partition(1), 1)]);
 }
 
 #[test]
 fn a_whole_layout_counts_every_key_against_the_whole_maximum() {
     let mut shares = limit(2, RelayPartitioning::Whole);
-    for name in ["eta", "theta", "acme"] {
-        shares.hold(&tenant(name));
-    }
-    assert_eq!(
-        shares.excess_of(&tenant("acme")),
-        Some(excess(Unit::SINGLE, 1))
+    assert_eq!(shares.hold(&tenant("eta")), None);
+    assert_eq!(shares.hold(&tenant("theta")), None);
+    assert_eq!(shares.hold(&tenant("acme")), Some(excess(Unit::SINGLE, 1)));
+    assert!(shares.members_of(Unit::SINGLE).contains(&tenant("eta")));
+    assert!(
+        !shares
+            .members_of(Unit::partition(0))
+            .contains(&tenant("eta"))
     );
+    assert_eq!(shares.held_in(Unit::SINGLE), 3);
+    assert_eq!(shares.held_in(Unit::partition(0)), 0);
+
+    shares.release(&tenant("theta"));
+    assert!(shares.excesses().is_empty());
 
     shares.release_all();
     assert!(shares.excesses().is_empty());
@@ -140,27 +157,102 @@ fn an_observed_count_above_the_maximum_gives_every_partition_one_branch() {
     }
     assert!(shares.excesses().is_empty());
 
-    shares.hold(&inherited("epsilon", 0));
+    assert_eq!(
+        shares.hold(&inherited("epsilon", 0)),
+        Some(excess(Unit::partition(0), 1))
+    );
     assert_eq!(shares.excesses(), vec![excess(Unit::partition(0), 1)]);
 
-    // The same key admitted from another origin moves to the partition that origin names.
-    shares.rekey(&inherited("epsilon", 0), &inherited("epsilon", 1));
+    // The same key admitted from another origin moves to the partition that origin names, and
+    // reports that partition's excess.
+    assert_eq!(
+        shares.rekey(&inherited("epsilon", 0), &inherited("epsilon", 1)),
+        Some(excess(Unit::partition(1), 1))
+    );
     assert_eq!(shares.excesses(), vec![excess(Unit::partition(1), 1)]);
     assert_eq!(shares.held_in(Unit::partition(0)), 1);
+
+    // A move into a partition with room reports no excess: gamma's release leaves room in
+    // partition 2.
+    shares.release(&inherited("gamma", 2));
+    assert_eq!(
+        shares.rekey(&inherited("epsilon", 1), &inherited("epsilon", 2)),
+        None
+    );
+    assert!(shares.excesses().is_empty());
+    assert_eq!(shares.held_in(Unit::partition(2)), 1);
+}
+
+#[test]
+fn every_partition_over_its_share_is_listed_in_partition_order() {
+    let mut shares = limit(
+        4,
+        RelayPartitioning::of_partitions(ResolvedParametrizerPartitions::Inherited(
+            NonZeroU16::new(4).assured("four partitions are a positive count"),
+        )),
+    );
+    for (name, partition) in [
+        ("gamma", 3),
+        ("alpha", 1),
+        ("delta", 3),
+        ("beta", 1),
+        ("epsilon", 3),
+    ] {
+        shares.hold(&inherited(name, partition));
+    }
+    assert_eq!(
+        shares.excesses(),
+        vec![excess(Unit::partition(1), 1), excess(Unit::partition(3), 2)]
+    );
+    assert_eq!(shares.held_in(Unit::partition(0)), 0);
+    assert_eq!(shares.held_in(Unit::partition(3)), 3);
+
+    shares.release_all();
+    assert!(shares.excesses().is_empty());
+    assert_eq!(shares.held_in(Unit::partition(3)), 0);
+}
+
+#[test]
+fn an_inherited_layout_of_one_partition_counts_only_keys_with_an_external_partition() {
+    let mut shares = limit(
+        1,
+        RelayPartitioning::of_partitions(ResolvedParametrizerPartitions::Inherited(
+            NonZeroU16::MIN,
+        )),
+    );
+    assert_eq!(shares.hold(&inherited("alpha", 0)), None);
+    // Every external partition lies in the layout's one Single unit.
+    assert_eq!(
+        shares.hold(&inherited("beta", 5)),
+        Some(excess(Unit::SINGLE, 1))
+    );
+    assert!(
+        shares
+            .members_of(Unit::SINGLE)
+            .contains(&inherited("alpha", 0))
+    );
+
+    // A key without the external coordinate the layout reads has no partition to count in.
+    assert_eq!(shares.hold(&tenant("gamma")), None);
+    assert!(!shares.members_of(Unit::SINGLE).contains(&tenant("gamma")));
+    assert_eq!(shares.held_in(Unit::SINGLE), 2);
+
+    shares.release(&inherited("beta", 5));
+    assert!(shares.excesses().is_empty());
 }
 
 #[test]
 fn a_route_without_a_limit_and_a_key_without_a_partition_count_nothing() {
     let mut unlimited = RouteBranchShares::new(None);
-    unlimited.hold(&tenant("eta"));
-    assert_eq!(unlimited.excess_of(&tenant("eta")), None);
+    assert_eq!(unlimited.hold(&tenant("eta")), None);
+    assert!(!unlimited.members_of(Unit::SINGLE).contains(&tenant("eta")));
     assert_eq!(unlimited.held_in(Unit::SINGLE), 0);
 
     let mut shares = limit(1, direct(2));
-    shares.hold(&None);
+    assert_eq!(shares.hold(&None), None);
     shares.release(&None);
     assert!(shares.excesses().is_empty());
-    assert_eq!(shares.excess_of(&None), None);
+    assert!(!shares.members_of(Unit::partition(0)).contains(&None));
 
     // A key the route never counted leaves no count behind and takes none from another key.
     shares.hold(&tenant("acme"));
@@ -177,9 +269,9 @@ fn a_layout_awaiting_its_topology_or_a_unit_no_count_schedules_holds_no_share() 
     assert_eq!(awaiting, RelayPartitioning::AwaitingTopology);
     assert_eq!(awaiting.branch_share(maximum, Unit::SINGLE), None);
     let mut shares = RouteBranchShares::new(Some(RouteBranchLimit::new(maximum, awaiting)));
-    shares.hold(&tenant("eta"));
-    assert_eq!(shares.excess_of(&tenant("eta")), None);
+    assert_eq!(shares.hold(&tenant("eta")), None);
     assert!(shares.excesses().is_empty());
+    assert!(!shares.members_of(Unit::SINGLE).contains(&tenant("eta")));
 
     // A unit neither the current nor a previous count schedules holds no share.
     assert_eq!(

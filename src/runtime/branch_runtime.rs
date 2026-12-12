@@ -1705,7 +1705,10 @@ impl BranchExecutionRuntime {
         for message in inputs {
             nervix_primitives::task::consume_budget().await;
             let key = message.batch.key.clone();
-            let mut moved_partition = false;
+            // How far the partition this key adds a branch to now holds beyond its share. Only a
+            // new branch, or a key admitted from another origin, adds to a partition, so a batch of
+            // a branch the route already held leaves it empty.
+            let mut excess = None;
             if (key
                 .as_ref()
                 .is_some_and(|key| key.external_partition().is_some())
@@ -1719,8 +1722,7 @@ impl BranchExecutionRuntime {
             {
                 // The same key admitted from another origin may lie in another partition.
                 if let Some(previous) = instances.stored_key(&key).cloned() {
-                    shares.rekey(&previous, &key);
-                    moved_partition = true;
+                    excess = shares.rekey(&previous, &key);
                 }
                 instances.replace_key(key.clone());
             }
@@ -1762,7 +1764,7 @@ impl BranchExecutionRuntime {
                     }
                 };
                 let state = instances.insert_changed(key.clone(), accepted_at, state);
-                shares.hold(&key);
+                excess = shares.hold(&key);
                 GetOrCreateBranch {
                     state,
                     created: true,
@@ -1787,11 +1789,7 @@ impl BranchExecutionRuntime {
             }
             // The key's partition keeps its share of the parametrizer's maximum: a full partition
             // evicts its own least recently used branches, never a branch of another partition.
-            // Only a new branch, or a key admitted from another origin, adds to a partition, so a
-            // batch of a branch the route already held does no work here.
-            if (instance.created || moved_partition)
-                && let Some(excess) = shares.excess_of(&key)
-            {
+            if let Some(excess) = excess {
                 let evicted = evict_branches_to_capacity(
                     runtime_handle,
                     domain,
@@ -2675,9 +2673,8 @@ pub(super) async fn evict_branches_to_capacity(
     )]
     let mut evicted_keys = Vec::new();
     // The partition's least recently used branches leave, and only that partition's.
-    let selected = instances.evict_lru_matching(excess.excess.get(), |key| {
-        shares.counts_in(key, excess.partition)
-    });
+    let members = shares.members_of(excess.partition);
+    let selected = instances.evict_lru_matching(excess.excess.get(), |key| members.contains(key));
     for (key, state) in selected {
         shares.release(&key);
         nervix_primitives::expect_lint!(
