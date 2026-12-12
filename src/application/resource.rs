@@ -15,6 +15,7 @@
     )
 )]
 
+mod fetch_error;
 mod upload_executions;
 #[cfg(all(test, feature = "shuttle"))]
 mod wake_shuttle_tests;
@@ -27,6 +28,7 @@ use std::{
 
 use ahash::{HashMap, HashSet};
 use error_stack::{Report, ResultExt};
+use fetch_error::ResourceFetchError;
 use futures_util::{StreamExt, stream};
 use meticulous::ResultExt as _;
 use nervix_consensus::ConsensusError;
@@ -56,40 +58,6 @@ use crate::{
         FetchResourceArchive, PublishResourceReplica, ResourceInterconnectError,
     },
 };
-
-#[derive(Debug, Error)]
-enum ResourceFetchError {
-    #[error("resource '{}@{}' archive exceeds the configured limit", .id.identifier, .id.version)]
-    ArchiveQuota { id: ResourceId },
-    #[cfg(feature = "testing")]
-    #[error("injected resource fetch failure for '{}@{}'", .id.identifier, .id.version)]
-    Injected { id: ResourceId },
-    #[error("resource '{}@{}' fetch request to node '{node}' failed", .id.identifier, .id.version)]
-    Request {
-        id: ResourceId,
-        node: ClusterNodeIdentity,
-    },
-    #[error("resource archive size mismatch: expected {expected}, source declared {actual}")]
-    SourceSize { expected: u64, actual: u64 },
-    #[error("failed to create temporary resource archive")]
-    Stage,
-    #[error("resource fetch failed")]
-    Read,
-    #[error("resource chunk length is invalid")]
-    ChunkLength,
-    #[error("resource archive offset overflowed")]
-    OffsetOverflow,
-    #[error("resource archive size exceeds published size {published}")]
-    ExceedsPublishedSize { published: u64 },
-    #[error("failed to write temporary resource archive")]
-    Write,
-    #[error("resource archive size mismatch: expected {expected}, received {received}")]
-    Incomplete { expected: u64, received: u64 },
-    #[error("failed to flush temporary resource archive")]
-    Finish,
-    #[error("resource archive staging size mismatch: received {received}, wrote {written}")]
-    StagingSize { received: u64, written: u64 },
-}
 
 #[derive(Debug, Error)]
 enum ResourceReplicaPublishError {
