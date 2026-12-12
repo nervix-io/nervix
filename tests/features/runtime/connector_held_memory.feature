@@ -189,8 +189,8 @@ Feature: Connector buffers contribute to the node's held memory
       | 1     |
       | 3     |
 
-  Scenario Outline: <broker> read-ahead is counted while the previous message is held on <nodes> nodes
-    Given <broker> is running
+  Scenario Outline: Redis reads no message ahead of intake while the previous one is held on <nodes> nodes
+    Given Redis is running
     And runtime replication is configured with replica count 0 and snapshot interval "100ms"
     And a <nodes> node nervix cluster is started
     And the leader node is configured with these Plexus commands
@@ -200,8 +200,8 @@ Feature: Connector buffers contribute to the node's held memory
       CREATE WIRE JSON SCHEMA wire_event MODE STRICT (seq integer, body string);
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA wire_event TO SCHEMA event;
       CREATE RELAY events SCHEMA event UNPARAMETRIZED;
-      <client>
-      CREATE <kind> INGESTOR intake FROM broker <locator> MODE NO ACK
+      CREATE REDIS CLIENT broker POOL SIZE MIN 1 MAX 1 CONFIG {'addr' = '{{redis_addr}}', 'max_message_size' = '4096', 'idle_timeout_ms' = '60000'};
+      CREATE REDIS PUBSUB INGESTOR intake FROM broker CHANNEL 'held_{{test_id}}' MODE NO ACK
         ON QUIESCE DROP DECODE USING event_codec
         TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION received TO events;
@@ -209,19 +209,21 @@ Feature: Connector buffers contribute to the node's held memory
       """
     Then within "10s" node "node-1" eventually reports describe ingestor "intake" as "status: running"
     And the last command output owner is saved as placeholder "owner"
+    And Redis channel "held_{{test_id}}" eventually has 1 subscribers
     Given ingestor "intake" pauses inside dispatch
-    When <broker> message is published to <destination> "held_{{test_id}}"
+    When Redis message is published to channel "held_{{test_id}}"
       """
       {"seq":1,"body":"first"}
       """
     Then ingestor "intake" reaches the dispatch pause
     And node "{{owner}}" eventually reports held memory "ingest" between 1 and 64 bytes
-    When <broker> message is published to <destination> "held_{{test_id}}"
+    When Redis message is published to channel "held_{{test_id}}"
       """
       {"seq":2,"body":"abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz"}
       """
-    Then node "{{owner}}" eventually reports held memory "ingest" between 300 and 4096 bytes
-    And node "{{owner}}" eventually reports held memory "total" between 300 and 4096 bytes
+    # The ingestor reads only the batch the host asks for, so the second message waits in Redis's
+    # connection instead of in the node's held memory.
+    Then node "{{owner}}" keeps reporting held memory "ingest" between 1 and 64 bytes for "2s"
     When ingestor "intake" leaves the dispatch pause
     Then within "10s" the relay subscription receives payloads in order
       """
@@ -235,6 +237,6 @@ Feature: Connector buffers contribute to the node's held memory
     Then every node eventually reports held memory "total" between 0 and 0 bytes
 
     Examples:
-      | nodes | broker | client                                                                                                                                                  | kind         | locator                    | destination |
-      | 1     | Redis  | CREATE REDIS CLIENT broker POOL SIZE MIN 1 MAX 1 CONFIG {'addr' = '{{redis_addr}}', 'subscription_buffer_messages' = '2', 'idle_timeout_ms' = '60000'}; | REDIS PUBSUB | CHANNEL 'held_{{test_id}}' | channel     |
-      | 3     | Redis  | CREATE REDIS CLIENT broker POOL SIZE MIN 1 MAX 1 CONFIG {'addr' = '{{redis_addr}}', 'subscription_buffer_messages' = '2', 'idle_timeout_ms' = '60000'}; | REDIS PUBSUB | CHANNEL 'held_{{test_id}}' | channel     |
+      | nodes |
+      | 1     |
+      | 3     |

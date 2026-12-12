@@ -16,7 +16,7 @@ Feature: Redis ingestion
       CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE REDIS CLIENT redis_main POOL SIZE MIN 0 MAX 1 CONFIG {
         'addr' = '{{wrong_redis_addr}}',
-        'subscription_buffer_messages' = '2',
+        'max_message_size' = '1048576',
         'idle_timeout_ms' = '30000'
       };
       CREATE REDIS PUBSUB INGESTOR refused
@@ -51,7 +51,7 @@ Feature: Redis ingestion
       CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE REDIS CLIENT redis_main POOL SIZE MIN 0 MAX 1 CONFIG {
         'addr' = '{{refused_redis_addr}}',
-        'subscription_buffer_messages' = '2',
+        'max_message_size' = '1048576',
         'idle_timeout_ms' = '30000'
       };
       CREATE REDIS PUBSUB INGESTOR refused
@@ -93,7 +93,7 @@ Feature: Redis ingestion
       CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE REDIS CLIENT redis_main POOL SIZE MIN 1 MAX 1 CONFIG {
         'addr' = '{{redis_addr}}',
-        'subscription_buffer_messages' = '2',
+        'max_message_size' = '1048576',
         'idle_timeout_ms' = '30000'
       };
       CREATE REDIS PUBSUB INGESTOR redis_notifications
@@ -152,6 +152,63 @@ Feature: Redis ingestion
       | 1            | DROP                                        | 0        | 0     | 256     |
       | 3            | DROP                                        | 0        | 0     | 256     |
 
+  Scenario Outline: A Redis subscription skips a message above max_message_size, counts it and goes on delivering on <cluster_size> nodes
+    Given Redis is running
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus statements
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    When these Plexus statements are executed
+      """
+      CREATE SCHEMA notification (user_id I64, note STRING);
+      CREATE WIRE JSON SCHEMA notification_wire MODE STRICT (user_id integer, note string);
+      CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
+      CREATE REDIS CLIENT redis_main POOL SIZE MIN 1 MAX 1 CONFIG {
+        'addr' = '{{redis_addr}}',
+        'max_message_size' = '160',
+        'idle_timeout_ms' = '30000'
+      };
+      CREATE REDIS PUBSUB INGESTOR redis_notifications
+        FROM redis_main CHANNEL 'sized_{{test_id}}' MODE NO ACK
+        ON QUIESCE DROP DECODE USING notification_codec
+        TO notifications INHERIT ALL UNPARAMETRIZED
+        FLUSH IMMEDIATE;
+      CREATE SUBSCRIPTION notifications_subscription TO notifications;
+      START;
+      """
+    Then Redis channel "sized_{{test_id}}" eventually has 1 subscribers
+    # Each message counts its channel, payload and Redis framing against max_message_size: about
+    # 90 bytes for the short ones and about 300 for the long one.
+    When Redis message is published to channel "sized_{{test_id}}"
+      """
+      {"user_id":1,"note":"before"}
+      """
+    And Redis message is published to channel "sized_{{test_id}}"
+      """
+      {"user_id":2,"note":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"}
+      """
+    And Redis message is published to channel "sized_{{test_id}}"
+      """
+      {"user_id":3,"note":"after"}
+      """
+    Then within "10s" the relay subscription receives payloads in order
+      """
+      "user_id":1
+      "user_id":3
+      """
+    And within "20s" DESCRIBE INGESTOR "redis_notifications" on the leader node contains
+      """
+      nervix_ingestor_oversized_payloads_total: 1
+      """
+    And Redis channel "sized_{{test_id}}" eventually has 1 subscribers
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
   @redis_idle_subscription @deloxide_stress
   Scenario Outline: An idle Redis subscription detects a silent connection and resubscribes
     Given Redis is running
@@ -170,7 +227,7 @@ Feature: Redis ingestion
       CREATE REDIS CLIENT redis_main POOL SIZE MIN 1 MAX 1 CONFIG {
         'addr' = '{{redis_idle_peer}}',
         'idle_timeout_ms' = '1000',
-        'subscription_buffer_messages' = '2'
+        'max_message_size' = '1048576'
       };
       CREATE REDIS PUBSUB INGESTOR redis_notifications
         FROM redis_main CHANNEL 'idle_{{test_id}}' MODE NO ACK
@@ -230,7 +287,7 @@ Feature: Redis ingestion
         POOL SIZE MIN 1 MAX 4
         CONFIG {
           'addr' = '{{redis_addr}}',
-          'subscription_buffer_messages' = '1024',
+          'max_message_size' = '1048576',
           'idle_timeout_ms' = '30000'
         };
         CREATE REDIS PUBSUB INGESTOR redis_notifications
@@ -286,7 +343,7 @@ Feature: Redis ingestion
       CREATE RELAY notifications SCHEMA delivered_notification UNPARAMETRIZED;
       CREATE REDIS CLIENT redis_main POOL SIZE MIN 1 MAX 1 CONFIG {
         'addr' = '{{redis_addr}}',
-        'subscription_buffer_messages' = '16',
+        'max_message_size' = '1048576',
         'idle_timeout_ms' = '30000'
       };
       CREATE REDIS PUBSUB INGESTOR redis_notifications
@@ -399,7 +456,7 @@ Feature: Redis ingestion
         POOL SIZE MIN 1 MAX 4
         CONFIG {
           'addr' = '{{redis_addr}}',
-          'subscription_buffer_messages' = '1024',
+          'max_message_size' = '1048576',
           'idle_timeout_ms' = '30000'
         };
         CREATE REDIS PUBSUB INGESTOR redis_notifications
