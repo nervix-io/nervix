@@ -410,7 +410,7 @@ impl WireCase {
             key,
             batch_ipc: executor
                 .try_charge_owned(nervix_execution::DataKind::Transfer, body)
-                .assured("a bounded body fits the relay budget"),
+                .assured("a bounded body fits the node's total"),
             metadata,
             acks,
             admission,
@@ -1129,7 +1129,7 @@ fn bolero_damaged_relay_messages_fail_typed_or_decode_to_a_message() {
                 drop(valid);
                 let damaged = executor
                     .try_charge_owned(nervix_execution::DataKind::Transfer, damaged_bytes)
-                    .assured("a bounded message fits the relay budget");
+                    .assured("a bounded message fits the node's total");
                 match read_as {
                     ReadAs::GrantRequest => {
                         check_damaged::<RelayGrantRequest>(&executor, damaged, |decoded, again| {

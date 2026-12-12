@@ -62,7 +62,7 @@ async fn remote_relay_frame_cost() {
                 key: nervix_models::RemoteBranchKey::Unparametrized,
                 batch_ipc: executor
                     .try_charge_owned(nervix_execution::DataKind::Transfer, bytes.clone())
-                    .assured("one Arrow frame fits the relay budget"),
+                    .assured("one Arrow frame fits the node's total"),
                 metadata: Vec::new(),
                 acks: Vec::new(),
                 admission: Some(registration.clone()),
@@ -159,7 +159,7 @@ async fn peer_departure_reclaims_an_admitted_relays_capacity() {
         key: nervix_models::RemoteBranchKey::Unparametrized,
         batch_ipc: Executor::default()
             .try_charge_owned(nervix_execution::DataKind::Transfer, vec![1])
-            .assured("one byte fits the fixture's relay budget"),
+            .assured("one byte fits the fixture's total"),
         metadata: Vec::new(),
         acks: Vec::new(),
         admission: Some(registration(91, &pair.node_a)),
@@ -220,7 +220,7 @@ fn turnover_payload(
         key: nervix_models::RemoteBranchKey::Unparametrized,
         batch_ipc: Executor::default()
             .try_charge_owned(nervix_execution::DataKind::Transfer, vec![1])
-            .assured("one byte fits the fixture's relay budget"),
+            .assured("one byte fits the fixture's total"),
         metadata: Vec::new(),
         acks: Vec::new(),
         admission: Some(registration(ack_id, registrar)),
@@ -283,7 +283,7 @@ fn one_second_timing() -> nervix_models::RemoteAckTiming {
 }
 
 /// A receiver keeps the watermark of every channel a sender opened through the authenticated
-/// connection, charged to its relay memory, however many channels turned over, and answers a
+/// connection, reserved in its total, however many channels turned over, and answers a
 /// repeated request for one of them from that watermark instead of admitting it again. Each
 /// watermark keeps the retention its delivery captured: once that has passed, the receiver's own
 /// sweep forgets the watermarks and returns their charge, and a request for a forgotten channel is
@@ -440,7 +440,7 @@ async fn a_receiver_charges_every_channel_watermark_until_its_retention_passes()
 }
 
 /// A cancellation that fences a position its receiver never granted takes that watermark's relay
-/// charge first. While the receiver's relay budget has no room for it, the cancellation waits,
+/// charge first. While the receiver's total has no room for it, the cancellation waits,
 /// holding none of the class, rather than being answered `Unknown`; once room returns it is
 /// answered as cancelled, and the fence keeps that position cancelled.
 #[nervix_primitives::test]

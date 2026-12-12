@@ -352,7 +352,7 @@ impl RelayAdmissionStatus {
 )]
 #[strum(serialize_all = "snake_case")]
 pub enum RelayGrantRefusal {
-    /// The receiver had no room for the grant within the wait its sender declared: relay memory for
+    /// The receiver had no room for the grant within the wait its sender declared: room in Data for
     /// the request, the body, the largest decoded batch and the decode scratch a grant reserves, or a
     /// worker to decode the request. A grant larger than the whole budget is refused this way too.
     Memory,
@@ -1279,7 +1279,7 @@ impl Transport {
             .install_relay_retention(RelayChannelRetention::committed(&values));
     }
 
-    /// What one relay channel watermark a receiver retains is charged to its relay memory class,
+    /// What one relay channel watermark a receiver retains is reserved in its total,
     /// besides the text of a rejection reason it keeps. The grant that opens a channel reserves it
     /// with the delivery's own memory, and the receiver holds it for the watermark's retention.
     pub fn relay_channel_watermark_bytes() -> u64 {

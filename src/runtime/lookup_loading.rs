@@ -4,7 +4,7 @@
 //! - **Owns.** Reading a lookup's resource file through its codec: value by value through the
 //!   shared payload decoding for a codec that reads payloads in pieces, and line by line, one
 //!   payload per line, for every other codec, a line longer than the read buffer counted in the
-//!   relay memory class while it is held; the lookup's record batch and key index; and naming where
+//!   node's total while it is held; the lookup's record batch and key index; and naming where
 //!   in the file each entry came from.
 //! - **Depends on.** The resource store's content paths, the shared payload decoding, the compiled
 //!   codec, the bounded executor and the byte-class kernels.

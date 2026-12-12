@@ -228,7 +228,7 @@ struct MaterializedRecordLayout {
 /// Whose rows an opened container restores, which decides how many row views it may hold.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::runtime) enum RestoredRows {
-    /// A relay's materialized records, within the resolved relay memory budget.
+    /// A relay's materialized records, within Data.
     Relay,
     /// A window's retained rows, which the window's own model bounds: as many as the state-read memory
     /// class holds while the window reopens.

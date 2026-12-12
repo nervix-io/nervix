@@ -108,8 +108,8 @@ impl CollectionContainer {
 }
 
 impl CollectedSequence {
-    /// Capture cooperatively, then gather behind the data-path semaphore under a relay-memory
-    /// charge.
+    /// Capture cooperatively, then gather behind the data-path semaphore under a charge in
+    /// the node's total.
     #[cfg_attr(
         nervix_lint,
         nervix::dispatch(reason = "the retained run supplies synchronous iteration over \

@@ -1,10 +1,10 @@
 //! The relay channel watermarks one peer's protocol owner retains, each for its own channel's
-//! retention, and the relay memory they are charged for.
+//! retention, and the memory in the node's total they are charged for.
 //!
 //! Layer: engines and infrastructure.
 //! - **Owns.** Which channel watermarks one peer retains, when each one's retention ends, the
-//!   retired-channel floors at or below which every channel it forgot lies, and the relay memory
-//!   charged for them.
+//!   retired-channel floors at or below which every channel it forgot lies, and the memory in the
+//!   node's total charged for them.
 //! - **Depends on.** The connection's relay channel identities and watermarks, relay channel
 //!   retention and the executor's memory reservations.
 //! - **Must not know.** Runtime graphs, branch processing, placement or connector behavior.
@@ -21,7 +21,7 @@
     nervix::context(
         bounded,
         key = "one authenticated peer transport and its process epoch",
-        bound = "the relay memory class bounds retained watermarks and floors: each is charged \
+        bound = "the node's total bounds retained watermarks and floors: each is charged \
                  while it is retained and a grant that would open another watermark waits for \
                  room; only the peer's protocol guard reaches them",
         reason = "the peer owner records, consults and expires channel watermarks under its \
@@ -39,7 +39,7 @@ use crate::RelayChannelRetention;
 /// The channel watermarks one peer's protocol owner retains.
 ///
 /// A watermark is part of what its channel's deliveries need, so nothing forgets one to make room.
-/// Each is charged to the relay memory class for as long as it is retained: the grant that opens a
+/// Each is reserved in the node's total for as long as it is retained: the grant that opens a
 /// channel waits for the charge together with the delivery's own memory, and a class without room
 /// holds the peer's new channel back, through that wait and then a capacity refusal its sender
 /// retries, instead of costing another channel its position. A watermark keeps the longest retention among the deliveries whose
@@ -68,8 +68,8 @@ pub(crate) struct RelayChannelWatermarks {
     /// longer retention's floor lies below it, so the floors fall as their retention grows, and the
     /// first floor at or above a retention is the highest floor of every retention at least as long.
     floors: BTreeMap<RelayChannelRetention, [u8; 16]>,
-    /// The relay memory every retained watermark and floor is charged for, or `None` while the set
-    /// retains neither.
+    /// The memory in the node's total every retained watermark and floor is charged for, or `None`
+    /// while the set retains neither.
     charge: Option<Reservation>,
 }
 
@@ -116,7 +116,7 @@ impl RelayChannelWatermarks {
         }
     }
 
-    /// What retaining one watermark is charged to the relay memory class, besides the text of a
+    /// What retaining one watermark is reserved in the node's total, besides the text of a
     /// rejection reason it keeps: its entry in the channel table and its entry in the expiry order,
     /// each with its own copy of the channel key.
     pub(crate) fn watermark_charge() -> u64 {
@@ -126,7 +126,7 @@ impl RelayChannelWatermarks {
         bytes
     }
 
-    /// What one retired-channel floor is charged to the relay memory class: its retention and
+    /// What one retired-channel floor is reserved in the node's total: its retention and
     /// incarnation.
     pub(crate) fn floor_charge() -> u64 {
         let bytes: u64 = (size_of::<RelayChannelRetention>() + size_of::<[u8; 16]>()).arch_into();
@@ -170,7 +170,7 @@ impl RelayChannelWatermarks {
     /// `note` is the charge the delivery's grant, or the cancellation that fenced its position,
     /// reserved for its channel's watermark. A channel the set retains nothing for takes it; a
     /// channel whose watermark the set already retains holds its charge, so a `note` given for it
-    /// returns to the relay memory class, and an attempt registered while that watermark was
+    /// returns to the node's total, and an attempt registered while that watermark was
     /// retained gives none.
     pub(super) fn record(
         &mut self,
@@ -249,7 +249,7 @@ impl RelayChannelWatermarks {
     }
 
     /// Forget every watermark whose retention has ended by `now`, except those of the channels
-    /// `in_use` reports an attempt outstanding on, and return their charge to the relay memory
+    /// `in_use` reports an attempt outstanding on, and return their charge to the node's total
     /// class.
     ///
     /// The scan stops at the first watermark whose retention has not ended, because every later
@@ -284,14 +284,14 @@ impl RelayChannelWatermarks {
             let reason = Self::reason_bytes(&retained.watermark.status);
             let watermark = Self::watermark_charge()
                 .checked_add(reason)
-                .verified("a retained watermark's charge fits the relay memory class");
+                .verified("a retained watermark's charge fits the node's total");
             let raise = self.raise_floor(&channel, retained.retention);
             // The floors the raise removed return their charge with the watermark's, and the floor
             // it set keeps its own out of the watermark's.
             let removed: u64 = raise.removed.arch_into();
             let removed_floors = Self::floor_charge()
                 .checked_mul(removed)
-                .verified("the removed floors were charged within the relay memory class");
+                .verified("the removed floors were charged within the node's total");
             let mut released = watermark
                 .checked_add(removed_floors)
                 .verified("the set held the charge of the watermark and floors it releases");
@@ -306,7 +306,7 @@ impl RelayChannelWatermarks {
     }
 
     /// Forget every watermark and floor, as when the peer binds another process epoch, and return
-    /// their whole charge to the relay memory class.
+    /// their whole charge to the node's total.
     pub(super) fn clear(&mut self) {
         self.retained.clear();
         self.expiries.clear();
@@ -343,7 +343,7 @@ impl RelayChannelWatermarks {
         self.charge = Some(charge);
     }
 
-    /// Charge `status`'s rejection reason on top of the set's charge. When the relay memory class
+    /// Charge `status`'s rejection reason on top of the set's charge. When the node's total
     /// has no room for that text, the watermark keeps the rejection without it: the outcome is
     /// what reconciling the channel needs, and its reason only explains it.
     fn charged(&mut self, status: RelayAdmissionStatus) -> RelayAdmissionStatus {
@@ -363,7 +363,7 @@ impl RelayChannelWatermarks {
             Err(refusal) => {
                 debug!(
                     error = %format_args!("{refusal:#}"),
-                    "the relay memory class has no room for a rejection reason; the channel's \
+                    "the node's total has no room for a rejection reason; the channel's \
                      watermark keeps the rejection without its text"
                 );
                 RelayAdmissionStatus::Rejected(String::new())
@@ -371,7 +371,7 @@ impl RelayChannelWatermarks {
         }
     }
 
-    /// Return `bytes` of the set's charge to the relay memory class.
+    /// Return `bytes` of the set's charge to the node's total.
     fn release(&mut self, bytes: u64) {
         if bytes == 0 {
             return;
@@ -462,7 +462,7 @@ impl WatermarkExpiry {
 
 #[cfg(test)]
 impl RelayChannelWatermarks {
-    /// The relay memory the set holds charged for its watermarks.
+    /// The memory in the node's total the set holds charged for its watermarks.
     pub(super) fn charged_bytes(&self) -> u64 {
         match &self.charge {
             Some(charge) => charge.bytes(),

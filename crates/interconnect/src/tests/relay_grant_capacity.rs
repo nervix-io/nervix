@@ -1,8 +1,8 @@
-//! Grant requests a receiver answers while its relay budget has no room for them.
+//! Grant requests a receiver answers while its total has no room for them.
 //!
 //! Layer: test harness.
 //!
-//! - **Owns.** Assertions that a grant request a full relay budget has no room for waits for that
+//! - **Owns.** Assertions that a grant request a full Data has no room for waits for that
 //!   room rather than being refused, and that the delivery is granted once room returns.
 //! - **Depends on.** The authenticated interconnect test fixture, the wire codec and the executor
 //!   snapshot.
@@ -163,7 +163,7 @@ async fn receive_bound_refusal_creates_no_attempt_and_a_revised_claim_is_adopted
         .await;
 }
 
-/// A receiver whose relay budget has no room left at all holds a grant request back until room
+/// A receiver whose Data has no room left at all holds a grant request back until room
 /// returns, rather than refusing it for capacity, and grants the delivery then.
 #[nervix_primitives::test]
 async fn a_grant_asked_while_the_relay_budget_is_full_waits_and_is_granted_once_room_returns() {
@@ -283,10 +283,10 @@ async fn a_grant_request_larger_than_the_free_relay_room_waits_and_is_granted_on
         .expect("an idle receiver's total is within Data");
     let taken = room
         .checked_sub(left)
-        .expect("an idle receiver's relay budget has more room than the test leaves");
+        .expect("an idle receiver's Data has more room than the test leaves");
     let occupied = executor_b
         .try_reserve(nervix_execution::DataKind::Transfer, taken)
-        .expect("an idle receiver's relay budget takes the rest of its room");
+        .expect("an idle receiver's Data takes the rest of its room");
 
     let sender = transport_a.clone();
     let sending = nervix_primitives::task::spawn(async move {
@@ -319,7 +319,7 @@ async fn a_grant_request_larger_than_the_free_relay_room_waits_and_is_granted_on
     transport_b.shutdown(crate::test_teardown_ceiling()).await;
 }
 
-/// A grant whose receiver's relay budget stays full for as long as its sender lets the receiver hold
+/// A grant whose receiver's total stays full for as long as its sender lets the receiver hold
 /// it, the delivery's retry ceiling, is answered with the capacity refusal the delivery is held back
 /// on, which both ends count, and the same delivery is granted once room returns.
 #[nervix_primitives::test]

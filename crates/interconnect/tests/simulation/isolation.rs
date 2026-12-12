@@ -324,8 +324,9 @@ impl Observation {
         self.transport.leased_streams[class.index()]
     }
 
-    /// The relay memory charged for the channel watermarks this host retains, and for `pending`
-    /// more whose charge an outstanding relay attempt holds until its outcome is recorded.
+    /// The memory in the node's total charged for the channel watermarks this host retains, and
+    /// for `pending` more whose charge an outstanding relay attempt holds until its outcome is
+    /// recorded.
     fn watermark_bytes(&self, pending: usize) -> u64 {
         let watermarks = self
             .transport
@@ -776,7 +777,7 @@ impl PeerHost {
         let batch_ipc = self
             .executor
             .try_charge_owned(DataKind::Transfer, arrow_batch())
-            .assured("the Arrow fixture fits the relay memory budget");
+            .assured("the Arrow fixture fits the node's total");
         RelayPayload {
             ack_timing: nervix_models::RemoteAckTiming::default(),
             decoded_bytes: 0,

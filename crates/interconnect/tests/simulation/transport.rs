@@ -572,7 +572,7 @@ fn exchange_typed_arrow_batch(run: ScenarioRun) -> Result<(), SimulationError> {
                     trace.record("client", "typed Arrow request answered");
                     let batch_ipc = Executor::default()
                         .try_charge_owned(DataKind::Transfer, arrow_batch())
-                        .assured("the Arrow fixture fits the relay memory budget");
+                        .assured("the Arrow fixture fits the node's total");
                     let relay = RelayPayload {
                         ack_timing: nervix_models::RemoteAckTiming::default(),
                         decoded_bytes: 0,

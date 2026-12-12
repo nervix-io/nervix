@@ -3,7 +3,8 @@
 //! Layer: engines and infrastructure.
 //!
 //! - **Owns.** A submitted stream's exact schema, its row and byte limits, the defect each refusal
-//!   names, and decoding its one record batch off the async workers under the relay budget.
+//!   names, and decoding its one record batch off the async workers, reserved in Data as a source's
+//!   new work.
 //! - **Depends on.** The executor that admits and charges the work, the IPC stream scan that checks
 //!   the stream before any column is allocated and opens Arrow's reader over it, and the
 //!   vocabulary's batch defects.

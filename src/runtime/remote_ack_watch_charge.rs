@@ -7,7 +7,7 @@
 //! - **Owns.** The fixed charge of one acknowledgement watch and of the task that multiplexes a
 //!   batch's watches, the hold of an unadmitted delivery while the node's total cannot take that
 //!   charge, and the return of each watch's share as that watch ends.
-//! - **Depends on.** The executor's admission and the relay memory hold.
+//! - **Depends on.** The executor's admission and the transfer hold.
 //! - **Must not know.** The interconnect protocol, relays, branches, or the rows a watch reports.
 
 #![cfg_attr(
@@ -135,7 +135,7 @@ impl RemoteAckWatchCharge {
         }
     }
 
-    /// The relay memory this charge holds now.
+    /// The memory in the node's total this charge holds now.
     #[cfg(test)]
     pub(super) fn bytes_held(&self) -> u64 {
         self.reservation.bytes()

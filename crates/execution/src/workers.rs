@@ -673,7 +673,7 @@ mod worker_admission_checks {
 
         let first_charge = executor
             .try_reserve(DataKind::Completion, 1024)
-            .assured("the untouched relay budget has room");
+            .assured("the untouched total has room");
         let mut first = Box::pin(pool.start(Some(&waits), first_charge, |_, _| ()));
         let first_state = poll_fn(|context| Poll::Ready(first.as_mut().poll(context))).await;
         assert!(
@@ -684,7 +684,7 @@ mod worker_admission_checks {
 
         let second_charge = executor
             .try_reserve(DataKind::Completion, 4096)
-            .assured("the relay budget has room for the second job");
+            .assured("the total has room for the second job");
         let mut second = Box::pin(pool.start(Some(&waits), second_charge, |_, _| 7));
         let second_state = poll_fn(|context| Poll::Ready(second.as_mut().poll(context))).await;
         assert!(
@@ -736,7 +736,7 @@ mod worker_admission_checks {
         let waits = CapacityWaits::new();
         let charge = executor
             .try_reserve(DataKind::Completion, 1024)
-            .assured("the untouched relay budget has room");
+            .assured("the untouched total has room");
         let mut job = Box::pin(pool.run(Some(&waits), charge, |_, _| 3));
         let state = poll_fn(|context| Poll::Ready(job.as_mut().poll(context))).await;
         if state.is_pending() {
@@ -779,7 +779,7 @@ mod simulation_checks {
 
         let first_charge = executor
             .try_reserve(DataKind::Completion, 1024)
-            .assured("the untouched relay budget has room");
+            .assured("the untouched total has room");
         let mut first = Box::pin(pool.start(None, first_charge, |_, _| ()));
         let state = poll_fn(|context| Poll::Ready(first.as_mut().poll(context))).await;
         assert!(matches!(state, Poll::Pending));
@@ -832,7 +832,7 @@ mod simulation_checks {
 
         let first_charge = executor
             .try_reserve(DataKind::Completion, 1024)
-            .assured("the untouched relay budget admits the first job");
+            .assured("the untouched total admits the first job");
         let first_completed = completed.clone();
         let mut first = Box::pin(pool.start(None, first_charge, move |_, _| {
             first_completed
@@ -844,7 +844,7 @@ mod simulation_checks {
 
         let second_charge = executor
             .try_reserve(DataKind::Completion, 1024)
-            .assured("the relay budget admits the second job");
+            .assured("the total admits the second job");
         let mut second = Box::pin(pool.start(None, second_charge, move |_, _| {
             completed
                 .send(2)

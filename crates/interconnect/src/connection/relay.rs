@@ -449,9 +449,10 @@ impl TransportState {
                 return Err(error);
             }
         };
-        // The receiver has already decided the grant, and a grant it issued holds its relay memory
-        // until this delivery uses or cancels it, so a full class holds the answer back rather than
-        // leaving the grant to be reconciled. It was read with the room its decoding takes.
+        // The receiver has already decided the grant, and a grant it issued holds its room in the
+        // node's total until this delivery uses or cancels it, so a full total holds the answer
+        // back rather than leaving the grant to be reconciled. It was read with the room its
+        // decoding takes.
         let grant = wire::decode_rkyv_within::<RelayGrantResponse>(
             &self.executor,
             grant_response.bytes,
@@ -858,7 +859,7 @@ impl TransportState {
                 Err(refusal) => {
                     debug!(
                         error = %format_args!("{refusal:#}"),
-                        "relay memory cannot take a cancelled position's fence"
+                        "the node's total cannot take a cancelled position's fence"
                     );
                     None
                 }

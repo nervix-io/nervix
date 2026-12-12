@@ -678,9 +678,9 @@ struct RelayAdmissionProtocol {
     phase: RelayBodyPhase,
     rejection: Option<RelayAdmissionRejection>,
     capacity: Option<RelayAdmissionCapacity>,
-    /// The relay memory charge of the channel watermark this attempt's outcome records, reserved
-    /// with its grant. Recording the outcome hands it to the channel's watermarks, and ending the
-    /// attempt any other way returns it.
+    /// The charge in the node's total of the channel watermark this attempt's outcome records,
+    /// reserved with its grant. Recording the outcome hands it to the channel's watermarks, and
+    /// ending the attempt any other way returns it.
     note: Option<Reservation>,
     last_progress: Instant,
 }

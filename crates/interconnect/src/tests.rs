@@ -1820,7 +1820,7 @@ async fn a_relay_grant_that_skips_its_channels_next_position_is_refused_out_of_o
     transport_b.shutdown(crate::test_teardown_ceiling()).await;
 }
 
-/// A grant the receiver's relay budget has no room for waits for that room instead of being refused
+/// A grant the receiver's total has no room for waits for that room instead of being refused
 /// for capacity, and the delivery is granted and received once the room returns. Neither end
 /// counts a capacity refusal.
 #[nervix_primitives::test]

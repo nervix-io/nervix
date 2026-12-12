@@ -1390,7 +1390,7 @@ async fn acknowledgement_watches_larger_than_transfer_work_may_hold_keep_their_t
         format!("{error:#}"),
         format!(
             "could not own remote acknowledgements in domain 'default': an operation of \
-             {requested} bytes exceeds the whole relay memory budget of {capacity} bytes"
+             {requested} bytes exceeds the whole data (transfer) memory budget of {capacity} bytes"
         )
     );
     owner.runtime.shutdown().await;

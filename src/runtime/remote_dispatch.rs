@@ -126,7 +126,7 @@ pub(super) enum RemoteDispatchError {
     CorrelationCapacity { capacity: usize },
     #[error("remote correlation identity space is exhausted")]
     CorrelationIdentityExhausted,
-    #[error("remote acknowledgement owner could not reserve relay memory")]
+    #[error("remote acknowledgement owner could not reserve memory in the node's total")]
     CorrelationMemory,
     #[error("relay branch delivery {sequence} to node '{target}' was evicted before admission")]
     BranchEvicted {
@@ -255,7 +255,7 @@ enum RemoteAckWatchAdmission {
     /// No row asks this node to report its acknowledgement, or this node has not joined a cluster
     /// to report one to.
     Unwatched,
-    /// The relay budget took the watches' charge, and `dispatcher` reports their outcomes.
+    /// The node's total took the watches' charge, and `dispatcher` reports their outcomes.
     Charged {
         dispatcher: StdArc<RemoteDispatcher>,
         charge: RemoteAckWatchCharge,
@@ -1776,7 +1776,7 @@ impl Runtime {
     /// The grant the body arrived under charged room to decode it. Once it is decoded, the body's
     /// charge keeps the body and the decoded columns, which the runtime holds until it has taken
     /// the batch in, and returns the decode room they did not need, so a delivery waiting for its
-    /// relay's buffer holds no more relay memory than its data.
+    /// relay's buffer holds no more memory in the node's total than its data.
     async fn decode_remote_rows(
         &self,
         schema: &CompiledSchema,
@@ -2194,8 +2194,8 @@ impl Runtime {
         }
     }
 
-    /// Charge the relay budget for the acknowledgement watches of `watches` delivered rows,
-    /// holding the delivery back while the budget has no room for them.
+    /// Reserve in the node's total, as transfer work, the acknowledgement watches of `watches`
+    /// delivered rows, holding the delivery back while the total has no room for them.
     ///
     /// The delivery is not admitted while it is held, so its sender keeps waiting for the
     /// admission and the transport keeps reporting the delivery alive to it. The hold ends when

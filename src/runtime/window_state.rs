@@ -2589,7 +2589,7 @@ mod tests {
     }
 
     /// A window may retain more rows than one relay's row-view metadata ceiling, and a branch
-    /// reopens all of them, charged to the relay memory class while it does.
+    /// reopens all of them, reserved in the node's total while it does.
     #[nervix_primitives::test]
     async fn a_window_beyond_one_relays_row_view_ceiling_reopens() {
         use meticulous::{OptionExt as _, ResultExt as _};

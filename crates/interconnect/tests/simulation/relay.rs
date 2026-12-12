@@ -94,7 +94,7 @@ fn payload(case: RelayCase, sender: &Transport) -> RelayPayload {
 fn relay_payload(delivery: RelayDelivery, ack_id: u64, sender: &Transport) -> RelayPayload {
     let batch_ipc = Executor::default()
         .try_charge_owned(DataKind::Transfer, arrow_batch())
-        .assured("the Arrow fixture fits the relay memory budget");
+        .assured("the Arrow fixture fits the node's total");
     RelayPayload {
         ack_timing: nervix_models::RemoteAckTiming::default(),
         decoded_bytes: 0,
