@@ -64,6 +64,12 @@ label = "turmoil"
 name = "turmoil"
 
 [[method]]
+checks = ["kani"]
+description = "Every registered Kani proof after compiled discovery of every proof package, each verified with its required witnesses reached, beside the proof packages' unit tests, judged complete for the tested revision"
+label = "kani"
+name = "kani"
+
+[[method]]
 checks = [
   "deloxide (deloxide)",
   "deloxide (deloxide-order)",
