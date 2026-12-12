@@ -357,15 +357,18 @@ Feature: Client ingestors
 
   # A node limited to 1 GiB of memory once allowed its producers 32 MiB of windows in total, and
   # refused every producer beyond that with "node capacity exhausted". A window reserves nothing
-  # now: each batch is granted credit once the node has reserved memory for it.
+  # now: each batch is granted credit once the node has reserved memory for it in its intake pool,
+  # here the 128 MiB pool of a 1 GiB node. The scenario sets that pool rather than the node's
+  # memory, whose memory-pressure watermark in-process nodes would compare with the whole test
+  # process, and would then suspend the ingestor.
   @client_ingestor
   Scenario Outline: Producers whose windows together exceed what a small node once allowed all open and deliver
     Given HTTP receiver "emitter" is running
     And HTTP receiver "emitter" answers unscripted requests with "respond 200"
     And runtime replication is configured with replica count 0 and snapshot interval "100ms"
-    And node-1 starts with memory-limit = 1GiB
-    And node-2 starts with memory-limit = 1GiB
-    And node-3 starts with memory-limit = 1GiB
+    And node-1 starts with execution-intake-memory-bytes = 128MiB
+    And node-2 starts with execution-intake-memory-bytes = 128MiB
+    And node-3 starts with execution-intake-memory-bytes = 128MiB
     And a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus commands
       """

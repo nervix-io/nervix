@@ -840,15 +840,17 @@ Feature: Client emitters
   # A node limited to 1 GiB of memory once allowed its consumers 32 MiB of windows in total, four
   # default 8 MiB windows, and refused every consumer beyond that with "node capacity exhausted".
   # A consumer on the emitter's own node reserves nothing for its window now: each batch prepared
-  # for a consumer is charged when it is ready. The emitter is pinned to the sessions' node, so on
-  # three nodes no consumer is served through another node.
+  # for a consumer is charged to the bulk pool when it is ready, here the 32 MiB pool of a 1 GiB
+  # node. The scenario sets that pool rather than the node's memory, whose memory-pressure
+  # watermark in-process nodes would compare with the whole test process. The emitter is pinned to
+  # the sessions' node, so on three nodes no consumer is served through another node.
   @client_emitter
   Scenario Outline: Consumers on the emitter's node whose windows together exceed what a small node once allowed all open, and the last one receives
     Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
     And the production sticky scheduler is configured
-    And node-1 starts with memory-limit = 1GiB
-    And node-2 starts with memory-limit = 1GiB
-    And node-3 starts with memory-limit = 1GiB
+    And node-1 starts with execution-bulk-memory-bytes = 32MiB
+    And node-2 starts with execution-bulk-memory-bytes = 32MiB
+    And node-3 starts with execution-bulk-memory-bytes = 32MiB
     And a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus commands
       """
@@ -901,16 +903,17 @@ Feature: Client emitters
       | 3            | WebSocket session "first" | WebSocket session "second" |
 
   # A consumer served through another node holds its whole window in that node's bulk pool while it
-  # is open, so that relaying a delivery never waits for memory. On a 1 GiB node the pool holds
-  # 32 MiB, four default 8 MiB windows: the next such consumer's open waits for one of them to close,
-  # instead of being refused.
+  # is open, so that relaying a delivery never waits for memory. The pool is set to the 32 MiB of a
+  # 1 GiB node, four default 8 MiB windows: the next such consumer's open waits for one of them to
+  # close, instead of being refused. The scenario sets the pool rather than the node's memory, whose
+  # memory-pressure watermark in-process nodes would compare with the whole test process.
   @client_emitter
   Scenario: A consumer served through another node waits at open while that node's bulk pool holds four windows, and opens and receives once one closes
     Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
     And the production sticky scheduler is configured
-    And node-1 starts with memory-limit = 1GiB
-    And node-2 starts with memory-limit = 1GiB
-    And node-3 starts with memory-limit = 1GiB
+    And node-1 starts with execution-bulk-memory-bytes = 32MiB
+    And node-2 starts with execution-bulk-memory-bytes = 32MiB
+    And node-3 starts with execution-bulk-memory-bytes = 32MiB
     And a 3 node nervix cluster is started
     And the leader node is configured with these Plexus commands
       """
@@ -972,14 +975,15 @@ Feature: Client emitters
 
   # A consumer open runs on its session's ordered lane, and the session's end waits for that lane.
   # An open that waits for room in its serving node's bulk pool is withdrawn when its session's
-  # connection ends, so the session ends at once and the open takes no window.
+  # connection ends, so the session ends at once and the open takes no window. The pool is set to
+  # the 32 MiB of a 1 GiB node, which four default windows fill.
   @client_emitter
   Scenario: A session whose connection ends while its consumer's open waits for the serving node's bulk pool ends there at once
     Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
     And the production sticky scheduler is configured
-    And node-1 starts with memory-limit = 1GiB
-    And node-2 starts with memory-limit = 1GiB
-    And node-3 starts with memory-limit = 1GiB
+    And node-1 starts with execution-bulk-memory-bytes = 32MiB
+    And node-2 starts with execution-bulk-memory-bytes = 32MiB
+    And node-3 starts with execution-bulk-memory-bytes = 32MiB
     And a 3 node nervix cluster is started
     And the leader node is configured with these Plexus commands
       """

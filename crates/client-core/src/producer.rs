@@ -1542,7 +1542,6 @@ mod arrow_batch {
 mod shuttle_tests {
     use std::num::NonZeroU64;
 
-    use meticulous::OptionExt as _;
     use nervix_client_wire::RequestId;
     use nervix_model_harness::shuttle::check_random_and_pct;
 
