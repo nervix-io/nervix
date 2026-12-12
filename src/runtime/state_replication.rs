@@ -711,7 +711,7 @@ impl Runtime {
                     changed.is_ok() && !*shutdown_rx.borrow()
                 }
                 _ = replication.next_announcement() => true,
-                _ = sleep(poll_interval) => true,
+                _ = nervix_primitives::expect_lint!(nervix::undeclared_timer, "Replica sync trigger (hybrid). https://app.clickup.com/t/86bd9gucu", sleep(poll_interval)) => true,
             }
         }
     }

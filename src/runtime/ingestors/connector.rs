@@ -812,7 +812,7 @@ impl WaitingTransport<'_> {
             let transport = reborrow_maintenance(&mut self.maintenance);
             let servicing = async move {
                 if let Some(delay) = retry_after {
-                    sleep(delay).await;
+                    nervix_primitives::declare_timer!(retry, "Re-service a held transport after a failure", setting = "RETRY POLICY BACKOFF, MAX or runtime-reconnect-initial, runtime-reconnect-max" => sleep(delay)).await;
                 }
                 maintain_held_transport(transport, None).await
             };
@@ -2406,7 +2406,13 @@ pub(super) async fn run_ingestor_instance_with_retry<C>(
                 Ok(IngestorResume::Waiting { retry_after }) => {
                     ready = false;
                     host.mark_unready();
-                    if !wait_for_retry(&mut host, &mut shutdown, retry_after).await {
+                    if !nervix_primitives::expect_lint!(
+                        nervix::undeclared_timer,
+                        "Rechecks whether the Kafka ingestor has a domain offset assignment. https://app.clickup.com/t/86bd9gv0y",
+                        wait_for_retry(&mut host, &mut shutdown, retry_after)
+                    )
+                    .await
+                    {
                         break;
                     }
                     continue;
@@ -2420,7 +2426,13 @@ pub(super) async fn run_ingestor_instance_with_retry<C>(
                     let delay = cadence.take_wait().after(&error);
                     host.record_transport_failure(&error, delay);
                     host.report_error(format!("{error:#}"));
-                    if !wait_for_retry(&mut host, &mut shutdown, delay).await {
+                    if !nervix_primitives::declare_timer!(
+                        retry,
+                        "Spaces resume attempts after a broker ingestor failure",
+                        setting = "RETRY POLICY BACKOFF, MAX or runtime-reconnect-initial, runtime-reconnect-max" => wait_for_retry(&mut host, &mut shutdown, delay)
+                    )
+                    .await
+                    {
                         break;
                     }
                     continue;
@@ -2454,7 +2466,13 @@ pub(super) async fn run_ingestor_instance_with_retry<C>(
                 host.mark_unready();
                 // The suspension took time of its own, so the wait it precedes is shown from now.
                 host.record_transport_failure(&error, delay);
-                if !wait_for_retry(&mut host, &mut shutdown, delay).await {
+                if !nervix_primitives::declare_timer!(
+                    retry,
+                    "Spaces retries after failing to rewind the broker cursor",
+                    setting = "RETRY POLICY BACKOFF, MAX or runtime-reconnect-initial, runtime-reconnect-max" => wait_for_retry(&mut host, &mut shutdown, delay)
+                )
+                .await
+                {
                     break;
                 }
                 continue;
@@ -2479,7 +2497,13 @@ pub(super) async fn run_ingestor_instance_with_retry<C>(
                         let delay = cadence.take_wait().after(&error);
                         host.record_transport_failure(&error, delay);
                         host.report_error(format!("{error:#}"));
-                        if !wait_for_retry(&mut host, &mut shutdown, delay).await {
+                        if !nervix_primitives::declare_timer!(
+                            retry,
+                            "Spaces retries after the held broker transport fails",
+                            setting = "RETRY POLICY BACKOFF, MAX or runtime-reconnect-initial, runtime-reconnect-max" => wait_for_retry(&mut host, &mut shutdown, delay)
+                        )
+                        .await
+                        {
                             break;
                         }
                         continue;
@@ -2611,6 +2635,13 @@ async fn flush_for_lifecycle(host: &mut IngestorLoopHost) {
     }
 }
 
+#[cfg_attr(
+    nervix_lint,
+    nervix::timer(
+        caller,
+        reason = "The ingestor caller supplies why it will resume or retry"
+    )
+)]
 async fn wait_for_retry(
     host: &mut IngestorLoopHost,
     shutdown: &mut watch::Receiver<bool>,

@@ -337,7 +337,7 @@ async fn wait_remote_ack_progress(
     timing: &nervix_models::RemoteAckTiming,
 ) -> (RemoteAckWatch, Option<AckProgress>) {
     let progress = nervix_primitives::select! {
-        _ = sleep(timing.remote_ack_alive_interval) => None,
+        _ = nervix_primitives::declare_timer!(silence, "Receiver's per-row acknowledgement progress report", sleep(timing.remote_ack_alive_interval)) => None,
         progress = watch.completion.wait_for_progress() => Some(progress),
     };
     (watch, progress)
@@ -693,7 +693,7 @@ impl RemoteDispatcher {
                                 sequence: payload.delivery.sequence,
                             }));
                         }
-                        () = sleep_until(retry_at) => {}
+                        () = nervix_primitives::expect_lint!(nervix::undeclared_timer, "The next delivery position waits on the resend delay after an interrupted body. https://app.clickup.com/t/86bd7cnbk", sleep_until(retry_at)) => {}
                     }
                     if Instant::now() >= deadline {
                         break Err(error.change_context(
@@ -972,7 +972,7 @@ impl RemoteDispatcher {
             nervix_primitives::select! {
                 biased;
                 () = &mut target_left => return indeterminate(original_error),
-                () = sleep_until(ask_again) => {}
+                () = nervix_primitives::expect_lint!(nervix::undeclared_timer, "Re-ask the status of a cancelled relay delivery. https://app.clickup.com/t/86bd8220c", sleep_until(ask_again)) => {}
             }
         };
         match status {
@@ -1091,7 +1091,7 @@ impl RemoteDispatcher {
                     }
                 }
                 gone = &mut receiver_gone => return Err(gone),
-                () = sleep_until(total_deadline) => {
+                () = nervix_primitives::declare_timer!(deadline, "Bounds the wait by the operation's deadline", sleep_until(total_deadline)) => {
                     return Err(Report::new(RemoteDispatchError::AdmissionTotalTimeout {
                         target: node_id.clone(),
                         timeout: total_timeout,
@@ -1259,10 +1259,10 @@ impl RemoteDispatcher {
                         target: node_id.clone(),
                     }));
                 }
-                sent = nervix_primitives::time::timeout_at(
+                sent = nervix_primitives::declare_timer!(deadline, "Bounds the wait by the operation's deadline", nervix_primitives::time::timeout_at(
                     attempts.admission_deadline(),
                     self.interconnect.send_relay(node_id, payload.clone(), progress),
-                ) => sent,
+                )) => sent,
             };
             let error = match sent {
                 Ok(Ok(())) => return Ok(()),
@@ -1348,7 +1348,7 @@ impl RemoteDispatcher {
                                 target: node_id.clone(),
                             }));
                         }
-                        () = sleep_until(retry_at) => {}
+                        () = nervix_primitives::expect_lint!(nervix::undeclared_timer, "Resend after a capacity refusal or a failed send. https://app.clickup.com/t/86bd7cnbk", sleep_until(retry_at)) => {}
                     }
                 }
                 RelaySendStep::End(end) => {
@@ -1457,7 +1457,7 @@ impl RemoteDispatcher {
                         target: node_id.clone(),
                     }));
                 }
-                () = sleep_until(send_again) => {}
+                () = nervix_primitives::expect_lint!(nervix::undeclared_timer, "Resend an envelope after a transport failure. https://app.clickup.com/t/86bd7cnbk", sleep_until(send_again)) => {}
             }
         }
     }
@@ -1745,7 +1745,7 @@ impl Runtime {
             nervix_primitives::select! {
                 biased;
                 () = &mut cancelled => return Ok(None),
-                () = sleep_until(ask_again) => {}
+                () = nervix_primitives::expect_lint!(nervix::undeclared_timer, "Held delivery waits for its relay to be instantiated. https://app.clickup.com/t/86bd8220c", sleep_until(ask_again)) => {}
             }
         }
     }

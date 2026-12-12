@@ -66,9 +66,13 @@ async fn await_until_emitter_stop_deadline<T>(
         nervix_primitives::task::consume_budget().await;
         let stop_deadline = *stop_rx.borrow();
         if let Some(deadline) = stop_deadline {
-            return nervix_primitives::time::timeout_at(deadline, &mut future)
-                .await
-                .map_err(|_| ());
+            return nervix_primitives::declare_timer!(
+                deadline,
+                "Bounds the wait by the operation's deadline",
+                nervix_primitives::time::timeout_at(deadline, &mut future)
+            )
+            .await
+            .map_err(|_| ());
         }
         nervix_primitives::select! {
             output = &mut future => return Ok(output),
@@ -412,9 +416,13 @@ impl EmitterConnectorState {
         kind: EmitterPublishAttemptKind,
     ) -> EmitterStopDrainOutcome {
         self.retain_after_stop_failure();
-        let drained = nervix_primitives::time::timeout_at(
+        let drained = nervix_primitives::declare_timer!(
             deadline,
-            self.flush_all(label, context, control, buffer, kind),
+            "Bounds the wait by the operation's deadline",
+            nervix_primitives::time::timeout_at(
+                deadline,
+                self.flush_all(label, context, control, buffer, kind),
+            )
         )
         .await;
         let report = match drained {

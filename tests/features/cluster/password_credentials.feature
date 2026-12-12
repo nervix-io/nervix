@@ -3,6 +3,7 @@ Feature: Bounded password credentials
 
   Scenario Outline: A committed password policy creates credentials that survive restart and restore
     Given a <cluster_size> node nervix cluster is started
+    Then user "default" with password "nervix-test-password" is accepted by the HTTP and WebSocket listeners
     When these Plexus commands are executed through the client on the leader node
       """
       ALTER CLUSTER SET PASSWORD_ITERATIONS = 210000;
@@ -33,10 +34,17 @@ Feature: Bounded password credentials
     And user "credential_user" with password "created-password" is accepted by the HTTP and WebSocket listeners
     When these Plexus commands are executed through the client on the leader node
       """
+      ALTER CLUSTER SET PASSWORD_ITERATIONS = 210001;
       ALTER CLUSTER SET PASSWORD_ITERATIONS = 1;
-      CREATE USER changed_policy_user WITH PASSWORD 'changed-policy-password';
+      CREATE USER changed_policy_user WITH PASSWORD 'x';
+      CREATE USER long_password_user WITH PASSWORD 'test-password-0123456789-0123456789-0123456789-0123456789-0123456789-0123456789';
       """
-    When the client connects to the leader node as user "changed_policy_user" with password "changed-policy-password"
+    When the client connects to the leader node as user "changed_policy_user" with password "x"
+    Then the last command output contains
+      """
+      raft.current_leader:
+      """
+    When the client connects to the leader node as user "long_password_user" with password "test-password-0123456789-0123456789-0123456789-0123456789-0123456789-0123456789"
     Then the last command output contains
       """
       raft.current_leader:
@@ -46,12 +54,7 @@ Feature: Bounded password credentials
       """
       raft.current_leader:
       """
-    When the client connects to the leader node as user "credential_user" with password "wrong-password"
-    Then the last command error contains
-      """
-      authentication failed
-      """
-    And user "credential_user" with password "wrong-password" is refused by the HTTP and WebSocket listeners
+    And user "credential_user" and missing user "missing_user" are refused alike with password "wrong-password" on every node
     When the cluster is restarted
     And the client connects to the leader node as user "credential_user" with password "created-password"
     Then the last command output contains
@@ -59,6 +62,7 @@ Feature: Bounded password credentials
       raft.current_leader:
       """
     And user "credential_user" with password "created-password" is accepted by the HTTP and WebSocket listeners
+    And user "changed_policy_user" and missing user "missing_user" are refused alike with password "wrong-password" on every node
     When the web console is opened as user "credential_user" with password "created-password"
     Then selector ".topbar-status .pill.ok" contains "CONNECTED"
 

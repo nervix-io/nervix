@@ -684,9 +684,13 @@ impl SessionServiceImpl {
         let deadline = nervix_primitives::time::Instant::now()
             .checked_add(*settings.read_timeout.value())
             .assured("the inspection read deadline is a bounded setting");
-        let result = nervix_primitives::time::timeout_at(
+        let result = nervix_primitives::declare_timer!(
             deadline,
-            self.inspect_processor_state(domain, &show, deadline),
+            "Bounds the wait by the operation's deadline",
+            nervix_primitives::time::timeout_at(
+                deadline,
+                self.inspect_processor_state(domain, &show, deadline),
+            )
         )
         .await;
         let state = StateInspection {
@@ -1343,7 +1347,14 @@ impl SessionServiceImpl {
         // The page ends when its caller stops waiting for it, and only then: a read with a
         // deadline sends what remains of it, and a count with none waits as long as this node lives.
         let answered = match request.remaining {
-            Some(remaining) => timeout(remaining, page).await,
+            Some(remaining) => {
+                nervix_primitives::declare_timer!(
+                    deadline,
+                    "Bounds the wait by the operation's deadline",
+                    timeout(remaining, page)
+                )
+                .await
+            }
             None => Ok(page.await),
         };
         let refusal = match answered {

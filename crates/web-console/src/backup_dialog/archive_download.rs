@@ -304,8 +304,8 @@ impl ArchiveDownload {
             }
             if let NextAttempt::AfterPause = next {
                 consoles.paused_at(self.base_url.as_deref());
-                browser
-                    .wait(self.pacing.web_console().restoration_backoff())
+                nervix_primitives::expect_lint!(nervix::undeclared_timer, "Tries the archive download again after a refused attempt. https://app.clickup.com/t/86bd9gtxu", browser
+                    .wait(self.pacing.web_console().restoration_backoff()))
                     .await;
             }
         }
@@ -398,7 +398,11 @@ async fn next_frame<B: Browser>(
     timeout: Duration,
 ) -> Result<BackupDownloadMessage, Report<DownloadError>> {
     let received = pin!(socket.receive());
-    let waited = pin!(browser.wait(timeout));
+    let waited = pin!(nervix_primitives::declare_timer!(
+        deadline,
+        "Bounds the wait for the next archive or restore response",
+        browser.wait(timeout)
+    ));
     let received = match select(received, waited).await {
         Either::Left((received, _)) => received,
         Either::Right(((), _)) => return Err(Report::new(DownloadError::Stalled { timeout })),

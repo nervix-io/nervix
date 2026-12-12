@@ -56,6 +56,9 @@ fn fixture_callee(name: &str) -> Option<&'static str> {
         "host_services_metadata_allowed" | "host_services_metadata_use" => {
             Some("host_services_metadata")
         }
+        "timer_wait_metadata_allowed" | "timer_wait_metadata_unmarked" => {
+            Some("timer_wait_metadata")
+        }
         _ => None,
     }
 }
@@ -278,6 +281,7 @@ impl ContractCompiler {
             "error_metadata_failure",
             "cross_crate_callee",
             "host_services_metadata",
+            "timer_wait_metadata",
         ];
         for name in callees {
             self.compile(

@@ -589,9 +589,9 @@ impl SessionServiceImpl {
                 Ok(acquired) => break acquired,
                 Err(error) if nervix_primitives::time::Instant::now() < deadline => {
                     tracing::debug!(domain = %domain, error = %format_args!("{error:#}"), "waiting for backup domain mutation lease");
-                    nervix_primitives::time::sleep(
+                    nervix_primitives::expect_lint!(nervix::undeclared_timer, "Asks again for the domain mutation lease. https://app.clickup.com/t/86bd9guq6", nervix_primitives::time::sleep(
                         self.inner.operational.control_plane.backup_retry_interval(),
-                    )
+                    ))
                     .await;
                 }
                 Err(error) => {
@@ -651,9 +651,9 @@ impl SessionServiceImpl {
                 if nervix_primitives::time::Instant::now() >= deadline {
                     return Err(Report::new(progress.timeout()));
                 }
-                nervix_primitives::time::sleep(
+                nervix_primitives::expect_lint!(nervix::undeclared_timer, "Tries again to take the node's alteration guard. https://app.clickup.com/t/86bd9guq6", nervix_primitives::time::sleep(
                     self.inner.operational.control_plane.backup_retry_interval(),
-                )
+                ))
                 .await;
             };
             #[cfg(feature = "testing")]
@@ -666,10 +666,10 @@ impl SessionServiceImpl {
             self.refuse_unreached_quiesced_cut(domain, schedule.domain(domain))
                 .await?;
             progress.enter_within(CutPhase::OpeningCounters, deadline)?;
-            let before = nervix_primitives::time::timeout_at(
+            let before = nervix_primitives::declare_timer!(deadline, "Bounds the wait by the operation's deadline", nervix_primitives::time::timeout_at(
                 deadline,
                 self.read_backup_quiesce_counters(domain, schedule.domain(domain)),
-            )
+            ))
             .await
             .map_err(|_| Report::new(progress.timeout()))??;
             progress.enter_within(CutPhase::Drain, deadline)?;
@@ -682,7 +682,7 @@ impl SessionServiceImpl {
             )
             .await
             .map_err(|error| progress.drain_failure(error))?;
-            let cut_result = nervix_primitives::time::timeout_at(deadline, async {
+            let cut_result = nervix_primitives::declare_timer!(deadline, "Bounds the wait by the operation's deadline", nervix_primitives::time::timeout_at(deadline, async {
                 progress.enter_within(CutPhase::Capture, deadline)?;
                 #[cfg(feature = "testing")]
                 self.inner
@@ -734,7 +734,7 @@ impl SessionServiceImpl {
                 progress.ensure_within(deadline)?;
                 progress.log_completed();
                 Ok::<_, Report<BackupError>>((capture, domain_captured_at, inventories, after))
-            })
+            }))
             .await
             .map_err(|_| Report::new(progress.timeout()));
             let resumed = self
@@ -1120,9 +1120,9 @@ impl SessionServiceImpl {
                 {
                     Ok(body) => break Ok(body),
                     Err(refused) if refused.current_context().is_capacity_exhaustion() => {
-                        nervix_primitives::time::sleep(
+                        nervix_primitives::expect_lint!(nervix::undeclared_timer, "Reopens a section stream its owner refused for capacity. https://app.clickup.com/t/86bd9guq6", nervix_primitives::time::sleep(
                             self.inner.operational.control_plane.backup_retry_interval(),
-                        )
+                        ))
                         .await;
                     }
                     Err(failure) => break Err(failure),

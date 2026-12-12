@@ -536,8 +536,8 @@ impl<F: ArchiveFile> RestoreUpload<F> {
     /// Pauses before the next attempt, which goes to the console the restore is addressed to.
     async fn pause<B: Browser>(&self, browser: &B, consoles: &mut RedirectChain) {
         consoles.paused_at(self.base_url.as_deref());
-        browser
-            .wait(self.pacing.web_console().restoration_backoff())
+        nervix_primitives::expect_lint!(nervix::undeclared_timer, "Tries the restore again after leadership or completion was uncertain. https://app.clickup.com/t/86bd9gtxu", browser
+            .wait(self.pacing.web_console().restoration_backoff()))
             .await;
     }
 
@@ -696,7 +696,12 @@ async fn wait_for_room<B: Browser>(
                 timeout: room.timeout,
             }));
         }
-        browser.wait(DRAIN_POLL).await;
+        nervix_primitives::declare_timer!(
+            outside,
+            "The browser offers no notification when its buffered output drains",
+            browser.wait(DRAIN_POLL)
+        )
+        .await;
         polls = polls
             .checked_add(1)
             .verified("the polls stop at the request timeout's drain polls, far below u128::MAX");
@@ -712,7 +717,11 @@ async fn next_reply<B: Browser>(
     timeout: Duration,
 ) -> Result<RestoreReply, Report<RestoreStreamError>> {
     let received = pin!(socket.receive());
-    let waited = pin!(browser.wait(timeout));
+    let waited = pin!(nervix_primitives::declare_timer!(
+        deadline,
+        "Bounds the wait for the next archive or restore response",
+        browser.wait(timeout)
+    ));
     let received = match select(received, waited).await {
         Either::Left((received, _)) => received,
         Either::Right(((), _)) => return Err(Report::new(RestoreStreamError::NoReply { timeout })),

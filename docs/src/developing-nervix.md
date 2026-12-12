@@ -512,10 +512,12 @@ running a solver. `just test-kani relay-exact-fit` checks the production relay b
 for every positive `u64` limit and every used count below that limit when the requested weight
 equals the remaining room. The result includes the exact target, assumptions, three reachable
 boundary witnesses, the verifier and solver versions, and any counterexample under
-`target/kani/results`. The typed evidence reader lives in the separate `tools/nervix-lint`
-workspace and writes a normalized JSON record beside the raw verifier report. A proof
-establishes only its stated sequential decision; use the relay's
-unit, public scenario and concurrency checks for delivery and interleavings.
+`target/kani/results`. The filter selects every proof whose identifier contains it, so
+`just test-kani relay` also checks the relay's whole admission precedence, its packed budget word
+in both directions and its publication slot keys. The typed evidence reader lives in the separate
+`tools/nervix-lint` workspace and writes a normalized JSON record beside the raw verifier report.
+A proof establishes only its stated sequential decision; use the relay's unit, public scenario and
+concurrency checks for delivery and interleavings.
 
 To run one named scenario, quote its name or regular expression as one shell argument:
 

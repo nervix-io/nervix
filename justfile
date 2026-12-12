@@ -3018,7 +3018,9 @@ test-relay-channel-mutants *args:
         'replace Channel<T, K>::finish_retirements with \(\)$'
         'replace != with == in Snapshot<T, K>::check$'
     )
-    arguments=(--package nervix-relay-channel --timeout 10)
+    # The ordinary tests never compile the cfg(kani) proof modules, so no test can catch a mutant
+    # of them; `just test-kani` owns their evidence.
+    arguments=(--package nervix-relay-channel --timeout 10 --exclude 'kani_proofs.rs')
     for selector in "${selectors[@]}"; do arguments+=(--re "$selector"); done
     listed=$(cargo mutants "${arguments[@]}" --list)
     for selector in "${selectors[@]}"; do
@@ -4831,6 +4833,11 @@ audit:
 # ratchet remains the complete workspace gate and reads no coverage for its complexity verdict.
 complexity-path path: typed-ratchet-source-build install-cargo-crap
     {{ quote(cargo_target_dir / "typed-ratchet/source/debug/nervix-ratchet") }} crap run -- --path {{ quote(path) }} --no-default-excludes --format json --sort file
+
+# Sample voluntary context switches per idle Nervix server process on Linux.
+[positional-arguments]
+measure-idle-wakeups seconds +pids:
+    python3 scripts/measure_idle_wakeups.py "$@"
 
 # Count the architecture debt and fail when a count is above its baseline in debt-baseline.json.
 ratchet *args: typed-ratchet-build typed-ratchet-source-build install-cargo-crap

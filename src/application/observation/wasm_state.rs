@@ -383,7 +383,13 @@ impl SessionServiceImpl {
             .checked_add(*settings.read_timeout.value())
             .assured("the inspection read timeout is bounded");
         let read = self.inspect_wasm_state(&show, &entity, deadline, output);
-        let reason = match timeout_at(deadline, read).await {
+        let reason = match nervix_primitives::declare_timer!(
+            deadline,
+            "Bounds the wait by the operation's deadline",
+            timeout_at(deadline, read)
+        )
+        .await
+        {
             Ok(Ok(())) => return command_ok(String::new()),
             Ok(Err(reason)) => reason,
             Err(_) => StateInspectionRejection::Deadline,
@@ -844,9 +850,13 @@ impl SessionServiceImpl {
                                 "WASM state read duration cannot be represented",
                             ))
                         })?;
-                    let records = match timeout_at(
+                    let records = match nervix_primitives::declare_timer!(
                         deadline,
-                        service.native_wasm_state_frames(request, deadline),
+                        "Bounds the wait by the operation's deadline",
+                        timeout_at(
+                            deadline,
+                            service.native_wasm_state_frames(request, deadline),
+                        )
                     )
                     .await
                     {
@@ -984,7 +994,12 @@ impl WasmOwnerRecords {
             match fault {
                 Some(WasmStatePageFault::BeyondOneEntry) => return Some(self.end(true)),
                 Some(WasmStatePageFault::HoldAfterFirstEntry) => {
-                    nervix_primitives::time::sleep_until(self.deadline).await;
+                    nervix_primitives::declare_timer!(
+                        deadline,
+                        "The injected hold ends at the inspection request's deadline",
+                        nervix_primitives::time::sleep_until(self.deadline)
+                    )
+                    .await;
                     return Some(self.refuse(StateInspectionRejection::Deadline));
                 }
                 _ => {}

@@ -140,7 +140,12 @@ impl Runtime {
                     );
                 }
             }
-            sleep(*self.inner.checkpoint_announcement_retry.value()).await;
+            nervix_primitives::expect_lint!(
+                nervix::undeclared_timer,
+                "Re-offer a checkpoint to lagging replicas. https://app.clickup.com/t/86bd9gucu",
+                sleep(*self.inner.checkpoint_announcement_retry.value())
+            )
+            .await;
         }
     }
 

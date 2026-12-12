@@ -1587,7 +1587,7 @@ impl Runtime {
         );
         nervix_primitives::select! {
             changed = shutdown_rx.changed() => changed.is_err() || *shutdown_rx.borrow(),
-            _ = sleep(recheck) => false,
+            _ = nervix_primitives::declare_timer!(pacing, "The injected intake failure supplies the delay before intake is attempted again", sleep(recheck)) => false,
         }
     }
 

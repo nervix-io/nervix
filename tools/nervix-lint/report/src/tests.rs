@@ -36,6 +36,16 @@ fn report(seed: &[u8; 32]) -> CompilerReport {
             expectation_reason: seed[3].is_multiple_of(2).then(|| text(seed)),
         })
         .collect();
+    let timer_sites = findings
+        .iter()
+        .enumerate()
+        .map(|(index, finding)| TimerSite {
+            owner: finding.owner.clone(),
+            operation: text(seed),
+            span: finding.span.clone(),
+            disposition: timer_disposition(seed[index], seed),
+        })
+        .collect();
     CompilerReport {
         compiler: text(seed),
         identity: text(seed),
@@ -46,10 +56,27 @@ fn report(seed: &[u8; 32]) -> CompilerReport {
         audit,
         findings,
         branch_inversions,
+        timer_sites,
         excluded_generated: integer(seed, 6),
         excluded_external: integer(seed, 7),
         complete: seed[14].is_multiple_of(2),
     }
+}
+
+fn timer_disposition(value: u8, seed: &[u8; 32]) -> TimerDisposition {
+    let kind = match value % 10 {
+        0 => TimerKind::Silence,
+        1 => TimerKind::Deadline,
+        2 => TimerKind::Cadence,
+        3 => TimerKind::Measurement,
+        4 => TimerKind::Outside,
+        5 => TimerKind::Pacing,
+        6 => TimerKind::Retry,
+        7 => return TimerDisposition::Delegated,
+        8 => return TimerDisposition::Expected { reason: text(seed) },
+        _ => return TimerDisposition::Undeclared,
+    };
+    TimerDisposition::Declared { kind }
 }
 
 fn text(seed: &[u8; 32]) -> String {
@@ -672,5 +699,61 @@ fn completion_and_expansion_instances_are_preserved() {
         aggregate(&[])
             .assured("the empty report slice has no incomplete report")
             .is_empty()
+    );
+}
+
+#[test]
+fn timer_catalogue_checks_the_operation_and_its_owner() {
+    for (owner, operation, family) in [
+        ("tokio::time::sleep", "sleep", "async"),
+        ("shuttle_tokio_impl_inner::time", "timeout_at", "async"),
+        ("std::thread::functions", "park_timeout", "thread"),
+        ("std::sync::mpsc::Receiver", "recv_deadline", "receive"),
+        ("parking_lot::condvar::Condvar", "wait_for", "condition"),
+        ("leptos_dom::helpers", "set_interval_with_handle", "browser"),
+        (
+            "web_sys::features::gen_Window::Window",
+            "set_timeout_with_callback_and_timeout_and_arguments_7",
+            "browser",
+        ),
+        (
+            "web_sys::features::gen_Window::Window",
+            "set_interval_with_str_and_timeout_and_unused",
+            "browser",
+        ),
+        (
+            "rdkafka::consumer::base_consumer::BaseConsumer",
+            "poll",
+            "driver",
+        ),
+        (
+            "async_nats::jetstream::consumer::Consumer",
+            "request_batch",
+            "driver",
+        ),
+        (
+            "aws_sdk_sqs::operation::receive_message::builders::ReceiveMessageFluentBuilder",
+            "wait_time_seconds",
+            "driver",
+        ),
+        (
+            "nervix_server::runtime::branch_buffering::RuntimeWake",
+            "after",
+            "runtime_wake",
+        ),
+    ] {
+        assert_eq!(rules::timer_family(owner, operation), Some(family));
+        assert_eq!(rules::timer_family("unrelated::Owner", operation), None);
+    }
+    assert_eq!(
+        rules::timer_family("tokio::time::instant::Instant", "now"),
+        None
+    );
+    assert_eq!(
+        rules::timer_family(
+            "web_sys::features::gen_Window::Window",
+            "set_timeout_with_callback_and_timeout_and_arguments_8"
+        ),
+        None
     );
 }

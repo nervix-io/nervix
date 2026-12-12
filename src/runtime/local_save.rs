@@ -141,7 +141,12 @@ impl Runtime {
             if rested {
                 break;
             }
-            sleep(self.cluster_parameters().domain_drain_poll_interval()).await;
+            nervix_primitives::expect_lint!(
+                nervix::undeclared_timer,
+                "Node save. poll until every domain rests. https://app.clickup.com/t/86bd9gqbz",
+                sleep(self.cluster_parameters().domain_drain_poll_interval())
+            )
+            .await;
         }
         info!(
             elapsed = ?started.elapsed(),
@@ -261,7 +266,7 @@ impl Runtime {
             if tracker.confirming() == 0 {
                 return;
             }
-            sleep(self.cluster_parameters().domain_drain_poll_interval()).await;
+            nervix_primitives::expect_lint!(nervix::undeclared_timer, "Node save. poll until transport confirmations end. https://app.clickup.com/t/86bd9gqbz", sleep(self.cluster_parameters().domain_drain_poll_interval())).await;
         }
     }
 

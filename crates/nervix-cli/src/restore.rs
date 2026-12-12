@@ -275,7 +275,11 @@ impl ProgressLine {
             let state = state.clone();
             let source = source.to_string();
             drawing = Some(nervix_primitives::task::spawn(async move {
-                let mut interval = nervix_primitives::time::interval(Self::REDRAW_INTERVAL);
+                let mut interval = nervix_primitives::declare_timer!(
+                    measurement,
+                    "Restore progress line, samples a local byte counter",
+                    nervix_primitives::time::interval(Self::REDRAW_INTERVAL)
+                );
                 loop {
                     interval.tick().await;
                     if state.finished.load(Ordering::Relaxed) {
