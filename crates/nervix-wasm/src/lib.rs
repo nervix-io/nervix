@@ -5860,6 +5860,67 @@ mod tests {
         assert!(right.timeout_requests().is_empty());
     }
 
+    /// A copy the host reads out of a guest counts in the node's total for as long as any of its
+    /// bytes live: an emitted envelope's generated batch is a slice of the copy, so the copy stays
+    /// counted, under buffers, until that slice drops, and nothing of it is left once it does.
+    #[nervix_primitives::test]
+    async fn an_emitted_envelope_counts_in_the_total_until_its_last_slice_drops() {
+        let executor = Executor::default();
+        let compiled = runtime()
+            .compile_processor(&executor, TEST_WASM)
+            .await
+            .expect("module must compile");
+        let mut branch = compiled
+            .instantiate_branch(&executor, limits(), init(), test_execution_context(), None)
+            .await
+            .expect("branch must instantiate");
+        // The echo guest emits the bytes it was given, so an output envelope comes back as one.
+        let sent = WasmEnvelope::output(vec![7; 512], Vec::new());
+        let copy_bytes = u64::try_from(sent.encode().expect("envelope must encode").len())
+            .expect("an envelope's length fits u64");
+        let total_before = executor.data_memory().total_bytes;
+
+        let mut emitted = branch
+            .process_envelope(&sent, test_execution_context())
+            .await
+            .expect("the guest must process the envelope");
+
+        assert_eq!(emitted, vec![sent]);
+        assert_eq!(held_buffers(&executor), copy_bytes);
+        assert_eq!(
+            executor.data_memory().total_bytes,
+            total_before
+                .checked_add(copy_bytes)
+                .expect("a test envelope fits the total")
+        );
+        let Some(WasmEnvelope::Output {
+            generated_arrow_ipc_batch,
+            ..
+        }) = emitted.pop()
+        else {
+            panic!("the guest must emit the output envelope it was given");
+        };
+        assert!(emitted.is_empty());
+        assert_eq!(
+            held_buffers(&executor),
+            copy_bytes,
+            "the generated batch keeps the whole copy counted"
+        );
+
+        drop(generated_arrow_ipc_batch);
+        assert_eq!(held_buffers(&executor), 0);
+        assert_eq!(executor.data_memory().total_bytes, total_before);
+    }
+
+    /// What `executor`'s held memory counts under buffers now.
+    fn held_buffers(executor: &Executor) -> u64 {
+        executor
+            .held_memory()
+            .report()
+            .bytes_of(HeldMemoryHolder::Buffers)
+            .expect("the report has a line for every holder")
+    }
+
     #[nervix_primitives::test]
     async fn every_guest_invocation_uses_its_explicit_context() {
         let runtime = runtime();
