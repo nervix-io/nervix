@@ -1358,6 +1358,24 @@ function serverLines(frame: Uint8Array, schema: OpenedSchema): string[] {
               throw new Error(`undeclared open disposition ${outcome.dispositionType()}`);
           }
         }
+        case wire.ReplyBody.ProducerCreditOutcome: {
+          const outcome = member(reply.body(new wire.ProducerCreditOutcome()) as wire.ProducerCreditOutcome | null);
+          const message = text(bytesOf((encoding) => outcome.message(encoding)));
+          switch (outcome.dispositionType()) {
+            case wire.ProducerCreditDisposition.ProducerCreditGranted:
+              return [`REPLY ${id} PRODUCER_CREDIT granted message=${message}`];
+            case wire.ProducerCreditDisposition.ProducerCreditNotGranted: {
+              const notGranted = member(
+                outcome.disposition(new wire.ProducerCreditNotGranted()) as wire.ProducerCreditNotGranted | null,
+              );
+              return [
+                `REPLY ${id} PRODUCER_CREDIT not_granted refusal=${wire.ProducerCreditRefusal[member(notGranted.refusal())]} message=${message}`,
+              ];
+            }
+            default:
+              throw new Error(`undeclared credit disposition ${outcome.dispositionType()}`);
+          }
+        }
         case wire.ReplyBody.SubmissionOutcome:
           return [
             submissionLine(id, member(reply.body(new wire.SubmissionOutcome()) as wire.SubmissionOutcome | null)),
@@ -1583,9 +1601,13 @@ function clientRequestLines(message: wire.ClientMessage): string[] {
       }
       return lines;
     }
+    case wire.ClientRequest.ProducerCreditRequest: {
+      const credit = member(message.request(new wire.ProducerCreditRequest()) as wire.ProducerCreditRequest | null);
+      return [`REQUEST ${id} PRODUCER_CREDIT producer=${credit.producer()} bytes=${credit.bytes()}`];
+    }
     case wire.ClientRequest.SubmitBatchRequest: {
       const submit = member(message.request(new wire.SubmitBatchRequest()) as wire.SubmitBatchRequest | null);
-      return [`REQUEST ${id} SUBMIT_BATCH producer=${submit.producer()} batch=${hex(member(submit.batchArray()))}`];
+      return [`REQUEST ${id} SUBMIT_BATCH producer=${submit.producer()} credit=${submit.credit()} batch=${hex(member(submit.batchArray()))}`];
     }
     case wire.ClientRequest.CloseIngestorRequest: {
       const close = member(message.request(new wire.CloseIngestorRequest()) as wire.CloseIngestorRequest | null);
