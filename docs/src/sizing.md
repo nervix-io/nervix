@@ -13,6 +13,12 @@ every option `nervix-server` accepts. Every setting option has an environment va
 `NERVIX_` followed by the option in upper case with its hyphens replaced by underscores, such as
 `NERVIX_CPU_COUNT` for `--cpu-count`.
 
+Resource replication has no idle polling rate to size. A node checks for a missing copy when the
+catalog, source availability or leadership changes. Only a copy whose fetch or local installation
+failed is retried on `--control-plane-resource-replication-retry-interval`, which defaults to one
+second and is independent of CPU and memory sizing. More failed copies can add transfer and disk
+work; changing the interval changes their retry pace, not the work of healthy copies.
+
 ## The Two Inputs
 
 | Input | Option | Environment variable | Without the option |

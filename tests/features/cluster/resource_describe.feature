@@ -1,5 +1,110 @@
 Feature: Resource lifecycle
 
+  Scenario Outline: Idle nodes stop inspecting resources on a timer
+    Given a <cluster_size> node nervix cluster is started
+    Then within "10s" node "node-<cluster_size>" resource replication makes no new pass for "2s"
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
+  Scenario Outline: An uploaded resource reaches every node without waiting for a replication tick
+    Given a <cluster_size> node nervix cluster is started
+    Given the active domain is "{{domain}}"
+    And node "node-1" has resource directory "quick_resource" containing
+      """
+      {
+        "content.txt": "ready"
+      }
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE DOMAIN {{domain}};
+      CREATE RESOURCE quick_resource;
+      """
+    Given client "uploader" is connected to the leader node
+    When client "uploader" selects domain "{{domain}}"
+    And client "uploader" begins uploading resource "quick_resource" from "{{quick_resource}}" with identity "event-wait" in the background
+    Then within "5s" the background Plexus execution reaches a successful outcome
+    And within "5s" node "node-<cluster_size>" eventually reports describe resource as "state=ready"
+      """
+      DESCRIBE RESOURCE quick_resource VERSION 1;
+      """
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
+  Scenario: A failed copy does not write its unchanged status again
+    Given node-3 starts with control-plane-resource-replication-retry-interval = 1s
+    And a 3 node nervix cluster is started
+    When leadership is transferred to node "node-1"
+    Given the active domain is "{{domain}}"
+    And node "node-1" has resource directory "failed_once" containing
+      """
+      {
+        "content.txt": "ready"
+      }
+      """
+    Then the current leader node is saved as placeholder "upload_leader"
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE DOMAIN {{domain}};
+      CREATE RESOURCE failed_once;
+      """
+    Given client "uploader" is connected to the leader node
+    When client "uploader" selects domain "{{domain}}"
+    Given resource fetches on node "node-3" fail until released
+    When client "uploader" upload of resource "failed_once" from "{{failed_once}}" with identity "failure-once" fails with "for version 1 failed"
+    Then within "5s" node "node-3" eventually reports describe resource as "- node-3 topology=alive state=failed"
+      """
+      DESCRIBE RESOURCE failed_once VERSION 1;
+      """
+    And within "5s" node "node-2" eventually reports describe resource as "- node-2 topology=alive state=ready"
+      """
+      DESCRIBE RESOURCE failed_once VERSION 1;
+      """
+    Then within "3s" node "node-3" has at least 2 failed resource fetches
+    When physical time passes for "2s"
+    Given node "{{upload_leader}}" resource revision is saved
+    Then node "{{upload_leader}}" resource revision remains unchanged for "3s"
+    When resource fetches on node "node-3" resume
+    Then within "3s" node "node-3" eventually reports describe resource as "- node-3 topology=alive state=ready"
+      """
+      DESCRIBE RESOURCE failed_once VERSION 1;
+      """
+
+  Scenario: A locally failed copy recovers on its retry without retrying healthy copies
+    Given node-3 starts with control-plane-resource-replication-retry-interval = 2s
+    And a 3 node nervix cluster is started
+    When leadership is transferred to node "node-1"
+    Given the active domain is "{{domain}}"
+    And node "node-1" has resource directory "retry_copy" containing
+      """
+      {
+        "content.txt": "ready"
+      }
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE DOMAIN {{domain}};
+      CREATE RESOURCE retry_copy;
+      """
+    Given client "uploader" is connected to the leader node
+    When client "uploader" selects domain "{{domain}}"
+    Given resource installation on node "node-3" fails before promotion
+    When client "uploader" upload of resource "retry_copy" from "{{retry_copy}}" with identity "retry-once" fails with "for version 1 failed"
+    # One 2s retry interval, with 500ms for the scenario runner to observe the committed status.
+    Then within "2500ms" node "node-3" eventually reports describe resource as "- node-3 topology=alive state=ready"
+      """
+      DESCRIBE RESOURCE retry_copy VERSION 1;
+      """
+    And node "node-2" resource fetch attempt count is 1
+    # The first fetch left a verified local archive; the retry can report it ready without fetching again.
+    And node "node-3" resource fetch attempt count is 1
+
   Scenario Outline: A malformed resource archive retains its storage decoding cause
     Given a <cluster_size> node nervix cluster is started
     And the active domain is "{{domain}}"

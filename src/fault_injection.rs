@@ -344,6 +344,18 @@ struct FaultInjectionState {
     materialized_snapshot_fetch_holds: DashMap<ClusterNodeName, Arc<TestPause>, RandomState>,
     /// One-shot installation failures, consumed by the next resource version a node installs.
     failed_resource_installations: DashMap<ClusterNodeName, (), RandomState>,
+    /// A reachable source's fetch is refused until a scenario releases the fault.
+    blocked_resource_fetches: DashMap<ClusterNodeName, (), RandomState>,
+    /// The test-only source visibility gate announces its release to a resource owner.
+    resource_source_discovery_changes: watch::Sender<u64>,
+    /// Testing-only observations of resource owner passes, including idle passes that write no
+    /// status and therefore cannot be counted through the committed resource revision.
+    resource_reconciliation_passes: DashMap<ClusterNodeName, u64, RandomState>,
+    /// Count actual archive fetch attempts so scenarios can distinguish a failed copy's retry
+    /// from unnecessary work on copies that already reached Ready.
+    resource_fetch_attempts: DashMap<ClusterNodeName, u64, RandomState>,
+    /// Failed archive fetches observed by whole-node simulations before repairing a cut source.
+    resource_fetch_failures: DashMap<ClusterNodeName, u64, RandomState>,
     /// Refusals of a node's next uploaded-version publication, each keeping whether a publication
     /// met it and whether the node's reconciliation took the refused upload up.
     refused_resource_publications:
@@ -687,6 +699,11 @@ impl Default for FaultInjection {
                 wasm_state_page_faults: DashMap::default(),
                 materialized_snapshot_fetch_holds: DashMap::default(),
                 failed_resource_installations: DashMap::default(),
+                blocked_resource_fetches: DashMap::default(),
+                resource_source_discovery_changes: watch::channel(0).0,
+                resource_reconciliation_passes: DashMap::default(),
+                resource_fetch_attempts: DashMap::default(),
+                resource_fetch_failures: DashMap::default(),
                 refused_resource_publications: DashMap::default(),
                 lost_resource_upload_replies: DashMap::default(),
                 refused_resource_upload_starts: DashMap::default(),
@@ -1414,6 +1431,72 @@ impl FaultInjection {
         self.inner.failed_resource_installations.insert(node_id, ());
     }
 
+    pub fn block_resource_fetches_on(&self, node_id: ClusterNodeName) {
+        self.inner.blocked_resource_fetches.insert(node_id, ());
+    }
+
+    pub fn allow_resource_fetches_on(&self, node_id: &ClusterNodeName) {
+        self.inner.blocked_resource_fetches.remove(node_id);
+    }
+
+    pub(crate) fn resource_fetch_is_blocked(&self, node_id: &ClusterNodeName) -> bool {
+        self.inner.blocked_resource_fetches.contains_key(node_id)
+    }
+
+    pub(crate) fn record_resource_reconciliation_pass(&self, node_id: &ClusterNodeName) {
+        let mut passes = self
+            .inner
+            .resource_reconciliation_passes
+            .entry(node_id.clone())
+            .or_insert(0);
+        *passes = (*passes)
+            .checked_add(1)
+            .assured("the scenario pass count fits in u64");
+    }
+
+    pub fn resource_reconciliation_passes(&self, node_id: &ClusterNodeName) -> u64 {
+        match self.inner.resource_reconciliation_passes.get(node_id) {
+            Some(passes) => *passes,
+            None => 0,
+        }
+    }
+
+    pub(crate) fn record_resource_fetch_attempt(&self, node_id: &ClusterNodeName) {
+        let mut attempts = self
+            .inner
+            .resource_fetch_attempts
+            .entry(node_id.clone())
+            .or_insert(0);
+        *attempts = (*attempts)
+            .checked_add(1)
+            .assured("the scenario fetch count fits in u64");
+    }
+
+    pub fn resource_fetch_attempts(&self, node_id: &ClusterNodeName) -> u64 {
+        match self.inner.resource_fetch_attempts.get(node_id) {
+            Some(attempts) => *attempts,
+            None => 0,
+        }
+    }
+
+    pub(crate) fn record_resource_fetch_failure(&self, node_id: &ClusterNodeName) {
+        let mut failures = self
+            .inner
+            .resource_fetch_failures
+            .entry(node_id.clone())
+            .or_insert(0);
+        *failures = (*failures)
+            .checked_add(1)
+            .assured("the scenario failure count fits in u64");
+    }
+
+    pub fn resource_fetch_failures(&self, node_id: &ClusterNodeName) -> u64 {
+        match self.inner.resource_fetch_failures.get(node_id) {
+            Some(failures) => *failures,
+            None => 0,
+        }
+    }
+
     /// Fails the next HTTPS listener configuration `node_id` installs, after it loaded the
     /// certificates and before it replaces the configuration its listener serves.
     pub fn fail_next_https_listener_installation_on(&self, node_id: ClusterNodeName) {
@@ -1529,6 +1612,19 @@ impl FaultInjection {
 
     pub fn release_resource_installation_pause(&self, node_id: &ClusterNodeName) {
         self.release_command_pause(&CommandPausePoint::ResourceInstallation(node_id.clone()));
+    }
+
+    pub fn pause_resource_fetch_after_first_chunk_on(&self, node_id: ClusterNodeName) {
+        self.arm_command_pause(CommandPausePoint::ResourceFetchChunk(node_id));
+    }
+
+    pub async fn wait_for_resource_fetch_chunk_pause(&self, node_id: &ClusterNodeName) {
+        self.wait_for_command_pause(&CommandPausePoint::ResourceFetchChunk(node_id.clone()))
+            .await;
+    }
+
+    pub fn release_resource_fetch_chunk_pause(&self, node_id: &ClusterNodeName) {
+        self.release_command_pause(&CommandPausePoint::ResourceFetchChunk(node_id.clone()));
     }
 
     /// Holds the next restore on `node_id` just before it applies `step`, once.
@@ -2375,6 +2471,11 @@ impl FaultInjection {
 
     pub(crate) async fn pause_resource_installation_if_armed(&self, node_id: &ClusterNodeName) {
         self.pause_command_if_armed(CommandPausePoint::ResourceInstallation(node_id.clone()))
+            .await;
+    }
+
+    pub(crate) async fn pause_resource_fetch_chunk_if_armed(&self, node_id: &ClusterNodeName) {
+        self.pause_command_if_armed(CommandPausePoint::ResourceFetchChunk(node_id.clone()))
             .await;
     }
 
