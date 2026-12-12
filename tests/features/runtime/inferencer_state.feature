@@ -334,9 +334,9 @@ Feature: Stateful inferencer tensors
           INITIAL [1 AS F32, 10 AS F32] }
         OUTPUT SCHEMA { 'score' <tensor_type>[1] }
         UNPARAMETRIZED
-        TO scored SET score = score FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-          ON ANY ERROR SEND TO rejected
-            SET failed_id = input.id, message = error.message;
+        ON EVALUATION ERROR SEND TO rejected
+          SET failed_id = input.id, message = error.message
+        TO scored SET score = score FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       """
     When these Plexus commands are executed on the leader node
       """
@@ -431,8 +431,9 @@ Feature: Stateful inferencer tensors
         INPUTS { 'features' <tensor_type>[2] = input.vector }
         STATE { 'state_in' FROM 'state_out' <tensor_type>[2] INITIAL ZEROS }
         OUTPUT SCHEMA { 'score' <tensor_type>[1] }
-        UNPARAMETRIZED TO scored SET score = score FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-          ON ANY ERROR SEND TO rejected SET failed_id = input.id;
+        UNPARAMETRIZED
+        ON REFUSED ERROR SEND TO rejected SET failed_id = input.id
+        TO scored SET score = score FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       """
     When these Plexus commands are executed on the leader node
       """
