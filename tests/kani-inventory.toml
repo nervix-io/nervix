@@ -7,6 +7,54 @@ target = "x86_64-unknown-linux-gnu"
 version = 1
 
 [[proof]]
+assumptions = "any valid buffer after at most two earlier writes, without a refusal; the new chunk fits"
+bound = "an arbitrary prefix of 0 to 8 bytes, an arbitrary chunk of 0 to 4 bytes, and a limit of 1 to 12 bytes"
+harness = "kani_proofs::a_fitting_write_appends_the_whole_chunk"
+id = "bounded-write-accept"
+invariant = "the production write returns the whole count, appends the exact bytes, and preserves the writer's limit and capacity bounds"
+package = "nervix-bounded-write"
+solver = "cadical"
+source = "crates/bounded-write/src/kani_proofs.rs"
+timeout_seconds = 90
+witnesses = 3
+
+[[proof]]
+assumptions = "any valid buffer after at most two earlier writes; the limit has already been crossed or the new chunk crosses it"
+bound = "an arbitrary prefix of 0 to 8 bytes, an arbitrary chunk of 0 to 4 bytes, and a limit of 1 to 12 bytes"
+harness = "kani_proofs::a_crossing_or_later_write_preserves_the_prefix"
+id = "bounded-write-refuse"
+invariant = "the production write reports refusal and remembers it while preserving the exact prefix, limit, and capacity bounds"
+package = "nervix-bounded-write"
+solver = "cadical"
+source = "crates/bounded-write/src/kani_proofs.rs"
+timeout_seconds = 90
+witnesses = 3
+
+[[proof]]
+assumptions = "compose with the accepted and refused write proofs; the encoder can finish in any valid state after zero to three writes"
+bound = "a positive limit of 1 to 12 bytes, arbitrary retained bytes up to that limit, both refusal states, and success or any u8 encoder error"
+harness = "kani_proofs::write_with_starts_empty_and_classifies_the_encoder_result"
+id = "bounded-write-outcome"
+invariant = "write_with starts empty with the requested limit and returns exact completed bytes or the encoder's original error; a refusal takes precedence over both"
+package = "nervix-bounded-write"
+solver = "cadical"
+source = "crates/bounded-write/src/kani_proofs.rs"
+timeout_seconds = 45
+witnesses = 6
+
+[[proof]]
+assumptions = "an encoder continues after a refusal and returns success"
+bound = "three writes of 2, 2, and 1 arbitrary bytes with a limit of 3 bytes"
+harness = "kani_proofs::the_third_write_is_refused_after_a_crossing"
+id = "bounded-write-sticky-example"
+invariant = "a refused second write preserves the first chunk and prevents the otherwise fitting third write"
+package = "nervix-bounded-write"
+solver = "cadical"
+source = "crates/bounded-write/src/kani_proofs.rs"
+timeout_seconds = 45
+witnesses = 1
+
+[[proof]]
 assumptions = "three distinct replica identities; the map contract gives each identity its own optional revision slot"
 bound = "zero to four reports for arbitrary identities and full-width u64 revisions, checked after each report"
 harness = "progress::kani_proofs::a_report_preserves_the_per_replica_maxima"
