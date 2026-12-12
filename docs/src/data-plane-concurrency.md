@@ -479,6 +479,16 @@ and the wait then wakes the waiter. Treat the event as permission to read the cu
 Keep one active pass and coalesce changes during the pass into one more read. Publish a result
 only when it changes so a publication that wakes its own owner converges on the next pass.
 
+Wake on the publication the read uses. When an owner publishes one change in two places, one
+after the other, an event from the first must not reach a waiter that reads the second until the
+second shows the change. Otherwise the waiter reads the state before the change and waits again,
+for a change that already happened. Raft publishes a change of leadership, vote or membership in
+its server metrics and then in its complete metrics, which every reading of a node's leadership
+uses. So the consensus topology watch reports a change only once the complete metrics show it. A
+wait dropped in between, as when another input wins a `select!`, leaves the change to the next
+wait. The production-owner Shuttle checks in `nervix-consensus`'s `topology_watch` explore both
+cases.
+
 A timer belongs in the same wait when time itself changes the answer. For example, compute the
 instant a silent member becomes unavailable and wait for that instant alongside the member's
 updates. After a refusal, wait for the signal that can clear it. For an external failure whose

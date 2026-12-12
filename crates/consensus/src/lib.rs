@@ -71,14 +71,13 @@ use openraft::{
     BasicNode, ChangeMembers, Config, LogId, Raft, RaftNetworkFactory, Snapshot, SnapshotMeta,
     StoredMembership, Vote,
     error::{ClientWriteError, RPCError, RaftError, StreamingError},
-    metrics::RaftServerMetrics,
     network::{RPCOption, RaftNetworkV2},
     raft::{
         ReadPolicy,
         linearizable_read::{Linearizer, ReadLogId},
     },
     type_config::{
-        alias::{CommittedLeaderIdOf, EntryOf, LeaderIdOf, WatchReceiverOf},
+        alias::{CommittedLeaderIdOf, EntryOf, LeaderIdOf},
         async_runtime::watch::WatchReceiver,
     },
 };
@@ -152,6 +151,7 @@ mod retention;
 mod schedule_records;
 mod settings;
 mod snapshot;
+mod topology_watch;
 pub use command_execution::{
     CommandExecution, CommandExecutionAdmissionError, CommandExecutionAdmissionPolicy,
     CommandExecutionDiagnostic, CommandExecutionDisposition, CommandExecutionEffect,
@@ -198,6 +198,7 @@ pub use settings::{
     RetentionInterval, SnapshotTransferTimeout, StateMachineChannelCapacity,
 };
 pub use snapshot::{SealedSnapshot, SnapshotRetention};
+pub use topology_watch::RaftTopologyWatcher;
 mod storage;
 mod storage_fault;
 mod transaction_plan;
@@ -2717,21 +2718,6 @@ pub struct Observer {
     inner: Arc<ConsensusState>,
 }
 
-/// Retained Raft leadership and membership observation.
-pub struct RaftTopologyWatcher {
-    state: WatchReceiverOf<TypeConfig, RaftServerMetrics<TypeConfig>>,
-}
-
-impl RaftTopologyWatcher {
-    /// Wait for a server-state change, returning `false` after the Raft core has stopped.
-    pub async fn changed(&mut self) -> bool {
-        match self.state.changed().await {
-            Ok(()) => true,
-            Err(_) => false,
-        }
-    }
-}
-
 /// Proposes replicated commands and includes read-only observation.
 ///
 /// This capability authorizes proposal attempts. Leadership may change after an earlier
@@ -3839,9 +3825,7 @@ impl Observer {
 
     /// Observe retained leadership and membership changes without exposing OpenRaft to callers.
     pub fn subscribe_topology(&self) -> RaftTopologyWatcher {
-        RaftTopologyWatcher {
-            state: self.inner.raft.server_metrics(),
-        }
+        RaftTopologyWatcher::of(&self.inner.raft)
     }
 
     pub async fn current_schedule(&self) -> ClusterSchedule {
