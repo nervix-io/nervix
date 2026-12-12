@@ -35,8 +35,8 @@ Feature: Connector names head client definitions
       | 3            | PROMETHEUS   |                       | 'addr' = 'http://127.0.0.1:9090', 'timeout_ms' = '5000'                                                                                 |
       | 1            | MQTT         |                       | 'addr' = 'mqtt://127.0.0.1:1883'                                                                                                        |
       | 3            | MQTT         |                       | 'addr' = 'mqtt://127.0.0.1:1883'                                                                                                        |
-      | 1            | NATS         |                       | 'addr' = 'nats://127.0.0.1:4222'                                                                                                        |
-      | 3            | NATS         |                       | 'addr' = 'nats://127.0.0.1:4222'                                                                                                        |
+      | 1            | NATS         |                       | 'addr' = 'nats://127.0.0.1:4222', 'max_message_size' = 1048576                                                                          |
+      | 3            | NATS         |                       | 'addr' = 'nats://127.0.0.1:4222', 'max_message_size' = 1048576                                                                          |
       | 1            | RABBITMQ     |                       | 'addr' = 'amqp://127.0.0.1:5672/%2f'                                                                                                    |
       | 3            | RABBITMQ     |                       | 'addr' = 'amqp://127.0.0.1:5672/%2f'                                                                                                    |
       | 1            | REDIS        | POOL SIZE MIN 0 MAX 1 | 'addr' = 'redis://127.0.0.1:6379'                                                                                                       |

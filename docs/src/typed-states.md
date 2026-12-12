@@ -224,11 +224,12 @@ admission prefixes remain volatile. A peer-pool publication retains the committe
 slots, and `RelaySliceCursor` advances a contiguous prefix only after confirmed admission.
 
 A Redis ingestor's plan carries its client's resolved entries and its subscription. Opening the
-ingestor reads a nonzero bounded message capacity and a validated idle deadline from those entries,
-so an opened instance always holds both. The ingestor's absent subscription means it needs a resume.
-An installed subscription owns its bounded receiver and exact reader task; close and suspend join
-that task before replacing it. Queued messages precede its terminal read failure. These handles,
-queued payloads and parsing state remain volatile and are never part of a persisted Model.
+ingestor reads a validated `max_message_size` and idle deadline from those entries, so an opened
+instance always holds both. The ingestor's absent subscription means it needs a resume. An
+installed subscription owns its connection, its bounded reply reader and its idle probe's progress;
+a read the host cancels leaves them for the next read, and close, suspend and a failed read drop
+them. The connection, partial replies and probe state remain volatile and are never part of a
+persisted Model.
 
 Running MQTT acknowledgement state distinguishes automatic acknowledgement from manual
 acknowledgement with its bounded QoS 0 capacity. Each queued QoS 0 outcome owns its permit until
@@ -390,8 +391,8 @@ complete unsigned 64-bit range. Duration settings preserve their declared range 
 precision in eight bytes. Decoding validates the same declaration before publishing a parameter
 value.
 
-Consensus's `raft_3c51204bce0b3e46_` keyspaces and `ClusterState`
-metadata encoding 84 identify its stored shapes, including a domain's Models apart from the record of each of its units, the MQTT session retirements a write of its Models left owed, the licensing transitions that keep a removed capability, what a change of a domain reads and writes, the verdicts that a recorded run is lost, the outcome a `CANCEL` or `ENFORCE` by id records with its command, the withdrawal of a `STOP` request, the publication revision and targets
+Consensus's `raft_0092966508808530_` keyspaces and `ClusterState`
+metadata encoding 85 identify its stored shapes, including a domain's Models apart from the record of each of its units, the MQTT session retirements a write of its Models left owed, the licensing transitions that keep a removed capability, what a change of a domain reads and writes, the verdicts that a recorded run is lost, the outcome a `CANCEL` or `ENFORCE` by id records with its command, the withdrawal of a `STOP` request, the publication revision and targets
 kept by a completed drop step, the drop report and the stop report a command's stored result keeps,
 the `parametrizer` kind text, endpoint pause response choices,
 domain, resource and user labels, the one label edit that sets and removes keys, node selector statements, placement node rules,

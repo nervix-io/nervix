@@ -220,11 +220,6 @@ mod branch_lifecycle_state;
 mod branch_lru_state;
 mod branch_runtime;
 mod capacity_attempt;
-mod client_endpoint_capacity;
-pub use client_endpoint_capacity::{
-    ClientConsumerNodeBytes, ClientEndpointCapacityError, ClientEndpointOverrides,
-    ClientEndpointSettings, ClientProducerNodeBytes,
-};
 mod client_emitter;
 mod client_ingestor;
 mod correlator;
@@ -379,6 +374,10 @@ mod resources;
 #[cfg(feature = "testing")]
 #[doc(hidden)]
 pub mod revision_index_inspection;
+#[cfg(feature = "benchmarks")]
+#[doc(hidden)]
+pub mod route_branch_limit_benchmark;
+mod route_branch_shares;
 mod transfer_hold;
 pub(crate) use resources::RuntimeResourceError;
 mod connector_host_settings;
@@ -449,13 +448,11 @@ use branch_runtime::{
 use capacity_attempt::AttemptProgress;
 pub(crate) use client_emitter::{
     ClientEmitterAnswer, ClientEmitterDelivery, ClientEmitterDescription, ClientEmitterEndpoint,
-    ClientEmitterGrant, ClientEmitterPayload, ClientEmitterRefusal, ClientEmitterResponder,
-    ClientEmitterResult,
+    ClientEmitterPayload, ClientEmitterRefusal, ClientEmitterResponder, ClientEmitterResult,
 };
 pub(crate) use client_ingestor::{
     ClientIngestorGauges, ClientProducerEvent, ClientProducerEvents, ClientProducerHandle,
-    ClientProducerOpenRequest, ClientProducerReservation, ClientProducerRetention,
-    ClientSubmissionId, OpenedClientProducer,
+    ClientProducerOpenRequest, ClientProducerRetention, ClientSubmissionId, OpenedClientProducer,
 };
 use correlator::{
     CorrelatorBranchState, CorrelatorComparisonContext, CorrelatorError, CorrelatorMatchedBatch,

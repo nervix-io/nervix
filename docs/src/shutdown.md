@@ -1006,10 +1006,10 @@ both follow.
 
 ### Ingestors
 
-A Redis Pub/Sub ingestor stops its dedicated reader and joins it before close or suspend returns.
-Its bounded read-ahead queue is volatile, unadmitted input and is discarded when that subscription
-ends. Redis Pub/Sub provides no acknowledgement or replay for those messages; an idle probe does
-not change that delivery contract.
+A Redis Pub/Sub ingestor reads its subscription only while the host reads, so close and suspend
+have no reader to stop: they close the subscription's connection. Messages Redis had already sent
+that the ingestor had not read are lost with it. Redis Pub/Sub provides no acknowledgement or
+replay for those messages; an idle probe does not change that delivery contract.
 
 An MQTT execution stop or ownership move retains its persistent broker sessions for resume.
 Removing or changing the declared input retires its external state separately, after its exact

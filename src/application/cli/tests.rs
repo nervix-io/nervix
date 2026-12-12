@@ -8,7 +8,10 @@
 //!   connector declarations' bounds.
 //! - **Must not know.** Production ownership beyond the module under test.
 
-use std::{collections::BTreeSet, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    time::Duration,
+};
 
 use nervix_consensus::RaftTimingError;
 use ubyte::ByteUnit;
@@ -46,7 +49,7 @@ const SETTINGS_HEADINGS: [&str; 22] = [
 ];
 
 /// Every setting the settings groups declare, by the name its definition gives it.
-const SETTING_NAMES: [&str; 255] = [
+const SETTING_NAMES: [&str; 252] = [
     "runtime-delivery-capacity",
     "runtime-ingest-group-max-rows",
     "runtime-ingest-group-idle-flush",
@@ -75,7 +78,6 @@ const SETTING_NAMES: [&str; 255] = [
     "partition-topology-poll-interval",
     "syslog-intake-queue-capacity",
     "syslog-read-chunk-bytes",
-    "mqtt-read-ahead-headroom",
     "wasm-stack-bytes",
     "wasm-memory-reservation-bytes",
     "wasm-memory-guard-bytes",
@@ -190,8 +192,6 @@ const SETTING_NAMES: [&str; 255] = [
     "execution-bulk-chunk-bytes",
     "runtime-worker-threads",
     "runtime-thread-stack-size",
-    "client-producer-node-bytes",
-    "client-consumer-node-bytes",
     "listener-max-connections",
     "listener-header-bytes",
     "listener-max-headers",
@@ -208,17 +208,17 @@ const SETTING_NAMES: [&str; 255] = [
     "websocket-message-bytes",
     "websocket-frame-bytes",
     "websocket-write-buffer-bytes",
-    "grpc-header-bytes",
-    "grpc-concurrency",
-    "grpc-request-timeout",
-    "grpc-max-streams",
-    "grpc-stream-window-bytes",
-    "grpc-connection-window-bytes",
-    "grpc-send-buffer-bytes",
-    "grpc-max-pending-reset-streams",
-    "grpc-max-error-reset-streams",
-    "grpc-keepalive-interval",
-    "grpc-keepalive-timeout",
+    "client-session-grpc-server-max-header-list-bytes",
+    "client-session-grpc-server-max-handlers-per-connection",
+    "client-session-grpc-server-request-handler-timeout",
+    "client-session-grpc-server-max-streams-per-connection",
+    "client-session-grpc-server-stream-receive-window-bytes",
+    "client-session-grpc-server-connection-receive-window-bytes",
+    "client-session-grpc-server-stream-send-buffer-bytes",
+    "client-session-grpc-server-max-pending-reset-streams",
+    "client-session-grpc-server-max-error-reset-streams",
+    "client-session-grpc-server-keepalive-ping-interval",
+    "client-session-grpc-server-keepalive-ping-timeout",
     "listener-tcp-keepalive-time",
     "listener-tcp-keepalive-interval",
     "listener-tcp-keepalive-retries",
@@ -252,7 +252,7 @@ const SETTING_NAMES: [&str; 255] = [
     "client-batch-rows",
     "control-plane-membership-interval",
     "control-plane-scheduling-interval",
-    "control-plane-resource-replication-interval",
+    "control-plane-resource-replication-retry-interval",
     "control-plane-health-probe-interval",
     "control-plane-leadership-sync-retry",
     "control-plane-runtime-state-retry-interval",
@@ -557,6 +557,55 @@ fn every_settings_option_is_named_by_its_definition_and_read_from_its_environmen
 }
 
 #[test]
+fn native_session_server_options_have_named_environment_twins_and_help() {
+    let mut command = Args::command();
+    let help = command.render_long_help().to_string();
+    assert!(
+        help.contains(
+            "Nervix node serving native client sessions, HTTP endpoints, and cluster peers"
+        )
+    );
+    assert!(help.contains("Transport used by the native client-session gRPC server"));
+    let options = command
+        .get_arguments()
+        .filter_map(|argument| {
+            Some((
+                argument.get_long()?,
+                argument.get_env().and_then(|value| value.to_str()),
+            ))
+        })
+        .collect::<BTreeMap<_, _>>();
+
+    for name in [
+        "client-session-grpc-server-http-listen-addr",
+        "client-session-grpc-server-http-advertise-addr",
+        "client-session-grpc-server-transport-mode",
+        "client-session-grpc-server-https-listen-addr",
+        "client-session-grpc-server-https-advertise-addr",
+        "client-session-grpc-server-tls-cert",
+        "client-session-grpc-server-tls-key",
+        "client-session-grpc-server-max-handlers-per-connection",
+        "client-session-grpc-server-max-header-list-bytes",
+        "client-session-grpc-server-request-handler-timeout",
+        "client-session-grpc-server-max-streams-per-connection",
+        "client-session-grpc-server-stream-receive-window-bytes",
+        "client-session-grpc-server-connection-receive-window-bytes",
+        "client-session-grpc-server-stream-send-buffer-bytes",
+        "client-session-grpc-server-max-pending-reset-streams",
+        "client-session-grpc-server-max-error-reset-streams",
+        "client-session-grpc-server-keepalive-ping-interval",
+        "client-session-grpc-server-keepalive-ping-timeout",
+    ] {
+        let environment = format!("NERVIX_{}", name.to_uppercase().replace('-', "_"));
+        assert_eq!(
+            options.get(name),
+            Some(&Some(environment.as_str())),
+            "{name}"
+        );
+    }
+}
+
+#[test]
 fn every_node_setting_a_connector_declaration_names_is_a_settings_option() {
     let mut named = BTreeSet::new();
     for kind in nervix_models::IngestorEntityKind::all() {
@@ -756,12 +805,11 @@ fn a_gossip_interval_below_one_millisecond_refuses_the_node() {
 }
 
 #[test]
-fn gossip_and_mqtt_read_ahead_capabilities_read_back_as_configured() {
+fn gossip_capabilities_read_back_as_configured() {
     let settings = NodeSettings::default()
         .with_overrides(&[
             override_of("gossip-receive-queue-capacity", "512"),
             override_of("gossip-tombstone-grace-period", "90s"),
-            override_of("mqtt-read-ahead-headroom", "32"),
         ])
         .assured("positive capacities within their channel bounds and a positive grace are valid");
 
@@ -778,7 +826,6 @@ fn gossip_and_mqtt_read_ahead_capabilities_read_back_as_configured() {
         settings.membership.gossip_tombstone_grace_period(),
         Duration::from_secs(90)
     );
-    assert_eq!(settings.runtime.connector_host.mqtt.headroom().get(), 32);
     let defaults = NodeSettings::default();
     assert_eq!(
         defaults.membership.gossip_receive_queue_capacity().get(),
@@ -788,93 +835,52 @@ fn gossip_and_mqtt_read_ahead_capabilities_read_back_as_configured() {
         defaults.membership.gossip_tombstone_grace_period(),
         Duration::from_secs(60)
     );
-    assert_eq!(defaults.runtime.connector_host.mqtt.headroom().get(), 64);
 }
 
 #[test]
-fn gossip_and_mqtt_read_ahead_capabilities_outside_their_bounds_refuse_the_node() {
-    struct Refusal {
-        name: &'static str,
-        value: String,
-        membership: bool,
-    }
-
+fn gossip_capabilities_outside_their_bounds_refuse_the_node() {
     let beyond_channel = nervix_primitives::sync::Semaphore::MAX_PERMITS
         .checked_add(1)
         .assured("the channel bound leaves its three high bits free")
         .to_string();
     let refusals = [
-        Refusal {
-            name: "gossip-receive-queue-capacity",
-            value: beyond_channel.clone(),
-            membership: true,
-        },
-        Refusal {
-            name: "gossip-tombstone-grace-period",
-            value: "0s".to_string(),
-            membership: true,
-        },
-        Refusal {
-            name: "gossip-tombstone-grace-period",
-            value: "4294967296s".to_string(),
-            membership: true,
-        },
-        Refusal {
-            name: "mqtt-read-ahead-headroom",
-            value: beyond_channel,
-            membership: false,
-        },
+        ("gossip-receive-queue-capacity", beyond_channel.as_str()),
+        ("gossip-tombstone-grace-period", "0s"),
+        ("gossip-tombstone-grace-period", "4294967296s"),
     ];
-    for refusal in refusals {
+    for (name, value) in refusals {
         let refused = NodeSettings::default()
-            .with_overrides(&[override_of(refusal.name, &refusal.value)])
+            .with_overrides(&[override_of(name, value)])
             .err()
             .assured("a value outside the capability's bounds is refused before startup");
-        if refusal.membership {
-            assert!(
-                matches!(
-                    refused.current_context(),
-                    AppError::InvalidMembershipSettings
-                ),
-                "{}={}: {refused:#}",
-                refusal.name,
-                refusal.value
-            );
-            assert!(refused.contains::<crate::cluster::MembershipSettingsError>());
-        } else {
-            assert!(
-                matches!(
-                    refused.current_context(),
-                    AppError::InvalidConnectorHostSettings
-                ),
-                "{}={}: {refused:#}",
-                refusal.name,
-                refusal.value
-            );
-            assert!(refused.contains::<nervix_connector_mqtt::MqttReadAheadSettingsError>());
-        }
         assert!(
-            format!("{refused:#}").contains(refusal.name),
-            "the refusal names {}: {refused:#}",
-            refusal.name
+            matches!(
+                refused.current_context(),
+                AppError::InvalidMembershipSettings
+            ),
+            "{name}={value}: {refused:#}"
+        );
+        assert!(refused.contains::<crate::cluster::MembershipSettingsError>());
+        assert!(
+            format!("{refused:#}").contains(name),
+            "the refusal names {name}: {refused:#}"
         );
     }
 }
 
 #[test]
-fn a_zero_gossip_queue_or_mqtt_headroom_cannot_be_read() {
-    for name in ["gossip-receive-queue-capacity", "mqtt-read-ahead-headroom"] {
-        let refused = NodeSettings::default()
-            .with_overrides(&[override_of(name, "0")])
-            .err()
-            .assured("a capacity of no items is refused before startup");
-        assert!(matches!(refused.current_context(), AppError::ReadSettings));
-        let kind = refused
-            .downcast_ref::<clap::Error>()
-            .assured("the command line refuses the value it cannot read")
-            .kind();
-        assert_eq!(kind, clap::error::ErrorKind::ValueValidation, "{name}");
-    }
+fn a_zero_gossip_queue_capacity_cannot_be_read() {
+    let name = "gossip-receive-queue-capacity";
+    let refused = NodeSettings::default()
+        .with_overrides(&[override_of(name, "0")])
+        .err()
+        .assured("a capacity of no items is refused before startup");
+    assert!(matches!(refused.current_context(), AppError::ReadSettings));
+    let kind = refused
+        .downcast_ref::<clap::Error>()
+        .assured("the command line refuses the value it cannot read")
+        .kind();
+    assert_eq!(kind, clap::error::ErrorKind::ValueValidation, "{name}");
 }
 
 #[test]

@@ -215,7 +215,7 @@ before its first observation.
 | --- | --- | --- | --- |
 | `nervix_sessions` | gauge | `transport` | Sessions the node serves now, from the moment a session's call is authenticated until the session has released its subscriptions and its transaction binding. |
 | `nervix_sessions_opened_total` | counter | `transport` | Sessions the node has served. |
-| `nervix_session_requests_total` | counter | `transport`, `request` | Requests the sessions decoded, by kind: `command`, `suggest`, `choice`, `list_domains`, `select_domain`, `attach_transaction`, `inspect_transaction`, `subscribe`, `unsubscribe`, `cancel`, `attach_domain_clock`, `detach_domain_clock`, `open_ingestor`, `submit_batch`, `close_ingestor`, `open_emitter`, `read_emitter_batch`, `settle_emitter_batch` or `close_emitter`. A frame that does not decode names no kind and counts only as a rejection. |
+| `nervix_session_requests_total` | counter | `transport`, `request` | Requests the sessions decoded, by kind: `command`, `suggest`, `choice`, `list_domains`, `select_domain`, `attach_transaction`, `inspect_transaction`, `subscribe`, `unsubscribe`, `cancel`, `attach_domain_clock`, `detach_domain_clock`, `open_ingestor`, `producer_credit`, `submit_batch`, `close_ingestor`, `open_emitter`, `read_emitter_batch`, `settle_emitter_batch` or `close_emitter`. A frame that does not decode names no kind and counts only as a rejection. |
 | `nervix_session_rejections_total` | counter | `transport`, `rejection` | Requests answered with a rejection, by its reason: `invalid_request`, `unsupported_request`, `unsupported_value`, `duplicate_request_id`, `reply_too_large`, `too_many_requests_in_flight` or `server_busy`. A reply replaced by a rejection because it could not be encoded counts under the replacement's reason. |
 | `nervix_session_cancellations_total` | counter | `transport`, `stage` | Requests a cancellation ended, by whether it found them `before_admission` or `after_admission`. A cancellation whose target was already answered ended nothing and is not counted here; the cancel request itself counts under `request="cancel"`. |
 | `nervix_session_transfer_parts_total` | counter | `transport` | Transfer parts queued for replies larger than one frame. |
@@ -568,9 +568,11 @@ Control-plane configuration:
 
 - `nervix_control_plane_cadence_seconds{operation="..."}` is a gauge of the scraped node's
   configured reconcile cadence or failure retry delay. Its fixed `operation` values are
-  `membership`, `scheduling`, `resource_replication`, `health`, `leadership_sync_retry`,
+  `membership`, `scheduling`, `health`, `leadership_sync_retry`,
   `runtime_state_retry`, `transaction_sweep` and `restore_staging`. The default values are
-  respectively 1, 1, 1, 1, 0.25, 0.5, 0.25 and 1 seconds. These immutable local capabilities
+  respectively 1, 1, 1, 0.25, 0.5, 0.25 and 1 seconds. Resource replication follows committed
+  changes rather than a cadence; its separate failure retry setting does not schedule idle passes.
+  These immutable local capabilities
   change on restart; they do not describe the duration of a pass or its observed frequency. A post-work delay starts after the
   pass completes. [Node Settings](node-settings.md#control-plane-and-session-capabilities)
   lists the options and the matching incarnation claim in `DESCRIBE CLUSTER`.
@@ -911,7 +913,6 @@ These three additional counters are available in `/metrics`:
 | --- | --- |
 | `nervix_ingestor_unfolding_refused_total` | Endpoint request bodies answered as refused because the node could not unfold them at all: it is stopping, or the unfolding needs a charge larger than its whole memory class. Their senders send them again. Every payload, endpoint bodies included, otherwise waits for a data-path permit, and waiting leaves the count unchanged. [When Every Data-Path Permit Is Held](ingestors.md#when-every-data-path-permit-is-held) explains the admission paths. |
 | `nervix_ingestor_header_values_dropped_total` | Invalid UTF-8 header values skipped while retaining their valid siblings and the payload. Applies to `HTTP REQUEST` responses, `HTTP ENDPOINT` requests and `WEBSOCKETS ENDPOINT` upgrades. Requests and upgrades count once per invalid value for each bound ingestor. |
-| `nervix_ingestor_read_ahead_dropped_payloads_total` | QoS 0 publishes that exceed the separate read-ahead quota of an ACK-mode MQTT ingestor, counted immediately, including during a downstream acknowledgement wait. [MQTT ingestor connections](connector-contract.md#mqtt-ingestor-connections) owns the bound. |
 
 ### Ingestor Acknowledgement And Lifecycle
 
@@ -1117,8 +1118,8 @@ Prometheus exposes branch lifecycle state without a branch-key label:
   runtime state for it.
 - `nervix_branch_evictions_total{domain,parametrizer,physical_node_id,reason}` counts each concrete key
   once when branch eviction begins on that physical node, even if multiple local graph nodes hold
-  the key. `reason="lru"` is a `MAX BRANCHES ... EVICT LRU` capacity eviction; `reason="ttl"` is
-  idle expiration.
+  the key. `reason="lru"` is a `MAX BRANCHES ... EVICT LRU` capacity eviction, of a branch whose
+  partition held more than its share of `MAX BRANCHES`; `reason="ttl"` is idle expiration.
 - `nervix_parametrizer_partition_epoch{domain,parametrizer,physical_node_id}` is the partition epoch
   the parametrizer executes in on that physical node: `1` until its first partition count change,
   then one more for each committed change.

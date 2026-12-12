@@ -9,7 +9,6 @@ struct RenderedPlanCase {
     persistent: bool,
     qos: u8,
     acknowledged_window: Option<u16>,
-    headroom: u8,
     #[generator(bolero::generator::produce_with::<Vec<Option<bool>>>().len(1_usize..=4))]
     configured_ids: Vec<Option<bool>>,
 }
@@ -55,11 +54,6 @@ fn bolero_rendered_mqtt_ingestor_plan_preserves_every_setting() {
             {
                 window = NonZeroU64::new(u64::from(configured) + 1);
             }
-            let headroom = NonZeroUsize::new(usize::from(case.headroom) + 1)
-                .assured("the fixture adds one to the generated read-ahead setting");
-            let read_ahead = MqttReadAheadSettings::resolve(Some(headroom))
-                .assured("this fixture's read-ahead fits within the client's channel");
-
             let client_ids = case.rendered_client_ids();
             let mut rendered = Vec::with_capacity(client_ids.len());
             for client_id in &client_ids {
@@ -84,26 +78,23 @@ fn bolero_rendered_mqtt_ingestor_plan_preserves_every_setting() {
                 session,
                 qos,
                 acknowledgement_window: window,
-                read_ahead,
             });
             assert_eq!(plan.instances.as_ref(), rendered.as_slice());
             assert_eq!(plan.subscribe_filter, format!("$share/{base_id}/{topic}"));
             assert_eq!(plan.session, session);
             assert_eq!(plan.qos, wire_qos);
-            let expected_acknowledgement = match window {
-                Some(window) => {
-                    let total = window.get() + u64::from(case.headroom) + 1;
-                    let bounded = u16::try_from(total).unwrap_or(u16::MAX);
-                    let receive_maximum = NonZeroU16::new(bounded)
-                        .assured("the sum of two positive values is bounded by the MQTT limit");
-                    IngestorAcknowledgement::Manual {
-                        receive_maximum,
-                        headroom,
-                    }
-                }
-                None => IngestorAcknowledgement::OnReceipt { headroom },
+            let expected_maximum = match window {
+                Some(window) => window.get().min(u64::from(u16::MAX)),
+                None => u64::from(u16::MAX),
             };
-            assert_eq!(plan.acknowledgement, expected_acknowledgement);
+            assert_eq!(
+                u64::from(plan.acknowledgement.receive_maximum().get()),
+                expected_maximum
+            );
+            assert_eq!(
+                plan.acknowledgement.ack_mode() == AckMode::Manual,
+                window.is_some()
+            );
 
             for (index, client_id) in (0_u64..).zip(&client_ids) {
                 let identity = plan

@@ -360,7 +360,7 @@ impl Runtime {
             self.inner.ingestors.insert(
                 ingestor.runtime_key(),
                 IngestorRuntime {
-                    shutdown,
+                    shutdown: StdArc::new(shutdown),
                     parametrized: Vec::new(),
                     tasks: Vec::new(),
                     domain_offsets: None,

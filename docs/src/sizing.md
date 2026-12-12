@@ -2,8 +2,9 @@
 
 A Nervix node sizes itself from two inputs: how many CPUs it has and how much memory it may use.
 It detects both when it starts, and either can be overridden. Every CPU-class and database worker
-count, thread count, memory budget, client credit, operation limit and memory-pressure watermark the
-node is not given explicitly derives from them, and the node refuses to start when its memory cannot hold what it derived. Its other node settings have fixed defaults, while cluster parameters hold one value for
+count, thread count, memory budget, operation limit and memory-pressure watermark the node is not
+given explicitly derives from them, and the node refuses to start when its memory cannot hold what
+it derived. Its other node settings have fixed defaults, while cluster parameters hold one value for
 the whole cluster and prerequisites must agree between the nodes that run together.
 
 This chapter is the operator's view of those settings. [Node Settings](node-settings.md) owns their
@@ -12,6 +13,12 @@ workload within these budgets, and the [nervix-server Reference](nervix-server-r
 every option `nervix-server` accepts. Every setting option has an environment variable named
 `NERVIX_` followed by the option in upper case with its hyphens replaced by underscores, such as
 `NERVIX_CPU_COUNT` for `--cpu-count`.
+
+Resource replication has no idle polling rate to size. A node checks for a missing copy when the
+catalog, source availability or leadership changes. Only a copy whose fetch or local installation
+failed is retried on `--control-plane-resource-replication-retry-interval`, which defaults to one
+second and is independent of CPU and memory sizing. More failed copies can add transfer and disk
+work; changing the interval changes their retry pace, not the work of healthy copies.
 
 ## The Two Inputs
 
@@ -138,8 +145,8 @@ every guest the node's branches keep live at once, for as long as each lives. Si
 the reads: a guest that finds no room waits and holds its branch's input back, and a guest larger
 than the whole pool fails. See [Guest Memory On A Node](wasm-processor-guests.md#guest-memory-on-a-node).
 
-The limits of single operations, the bounds a node accepts from its peers, the client credit and
-the memory-pressure watermarks follow from the same memory:
+The limits of single operations, the bounds a node accepts from its peers and the memory-pressure
+watermarks follow from the same memory:
 
 | Capacity | Option | Default |
 | --- | --- | --- |
@@ -149,12 +156,10 @@ the memory-pressure watermarks follow from the same memory:
 | Bulk chunk | `--execution-bulk-chunk-bytes` | 1/512 of the bulk pool, at most 64 KiB |
 | Largest relay body and decoded batch the node accepts from a peer | `--interconnect-relay-batch-bytes`, `--interconnect-relay-decoded-bytes` | The node's own relay operation limits |
 | Largest bulk chunk the node accepts from a peer | `--interconnect-bulk-chunk-bytes` | The node's own bulk chunk |
-| Producer and consumer byte credit | `--client-producer-node-bytes`, `--client-consumer-node-bytes` | 1/32 of memory each, at least 32 MiB |
 | Memory-pressure high and low watermarks | `--memory-high-watermark`, `--memory-low-watermark` | 7/8 and 3/4 of memory |
 
-A peer receive bound given explicitly cannot exceed the node's own operation limit, and client
-credit cannot exceed known memory. The watermarks are given together or not at all, the low one
-below the high one, and the high one within known memory; an explicit pair keeps its exact values.
+A peer receive bound given explicitly cannot exceed the node's own operation limit. The watermarks
+are given together or not at all, the low one below the high one, and the high one within known memory; an explicit pair keeps its exact values.
 They govern the bytes the node's allocator reports allocated, pausing every ingestor at the high
 watermark until allocation falls to the low one, and reserve nothing.
 [Execution Capabilities](node-settings.md#execution-capabilities) owns these relationships.
@@ -163,12 +168,10 @@ A 1 GiB node lets its graphs hold 716.8 MiB: Data 573.44 MiB and 35.84 MiB for e
 eight pools derive `management` 8 MiB, `commands` 32 MiB, `state_read` and `state_read_cache`
 64 MiB each, `bulk` 32 MiB, `bulk_window` 16 MiB, `restore_metadata` 128 MiB and `credentials`
 19 MiB. Its relay operations take 1/96 and 1/192 of its memory, it keeps four resident replication
-batches and a 64 KiB bulk chunk, it grants 32 MiB of producer credit and 32 MiB of consumer
-credit, and it pauses ingestors at 896 MiB and resumes them at 768 MiB.
+batches and a 64 KiB bulk chunk, and it pauses ingestors at 896 MiB and resumes them at 768 MiB.
 
 The startup check counts Data, the four extras and the two database caches against the node's
-memory. The eight pools and the client credit keep their own budgets until their removal and are
-not counted:
+memory. The eight pools keep their own budgets until their removal and are not counted:
 
 | Memory | Data and extras | Database caches | Checked total | High and low watermarks |
 | --- | --- | --- | --- | --- |
@@ -176,11 +179,20 @@ not counted:
 | 4 GiB | 2,867.2 MiB | 64 MiB | 2,931.2 MiB | 3.5 GiB and 3 GiB |
 | 16 GiB | 11,468.8 MiB | 64 MiB | 11,532.8 MiB | 14 GiB and 12 GiB |
 
+Client producers and consumers add nothing to this total. A producer's credit is reserved in Data,
+as new work from a source, for each batch it is about to send, and a consumer's deliveries are held
+in the `bulk` pool until the application settles them, so they wait for room there rather than
+being refused ([Client Session Protocol](client-session-protocol.md)). A consumer attached through
+another node holds its whole window in that node's `bulk` pool while it is open, so a node serves at
+most as many such consumers at once as its `bulk` pool holds windows, fewer while backups or state
+copies use the pool: four default 8 MiB windows on a 1 GiB node. The next one's open waits for
+room.
+
 These are ceilings that admission charges work against, not memory allocated at startup. Graph
 state, engines and thread stacks need memory beside them; the 8 MiB `--runtime-thread-stack-size`
 of each runtime thread, for example, is not part of any pool. Neither are the public listeners'
 transport buffers, which their [listener bounds](node-settings.md#listener-bounds) cap instead:
-gRPC clients hold at most `--listener-max-connections` times `--grpc-connection-window-bytes` of
+gRPC clients hold at most `--listener-max-connections` times `--client-session-grpc-server-connection-receive-window-bytes` of
 input on a node, 1 GiB at the defaults. Nor are the databases' memtables, the buffers that collect
 new writes before they reach disk. Each of the 15 keyspaces, 11 in the node database and 4 in the
 consensus database, fills one up to 64 MiB, and a keyspace whose writes outpace its disk writes
@@ -504,7 +516,7 @@ node=node-3 cluster parameters running=not installed
 | `adopted peer receive bounds: node=node-2 incarnation=1763745911204836625` | The receive bounds the answering node's connections use for each peer. A peer's newly committed claim is adopted on the cadence of `--control-plane-runtime-state-retry-interval`, `500ms` by default |
 | `replica-count committed=2 revision=4` | The committed value of each parameter and the revision that committed it |
 | `node=node-3 replica-count running=2 revision=4` | The value each live node has installed and its revision; `node=node-3 cluster parameters running=not installed` while a node has installed none |
-| `local execution capacity:` | The answering node's own blocking threads and semaphore permits, memory pools, client credit and operation limits, such as `blocking execution: threads=512 connector_permits=256 data_path_permits=8 password_permits=1 control_permits=1` |
+| `local execution capacity:` | The answering node's own blocking threads and semaphore permits, memory pools and operation limits, such as `blocking execution: threads=512 connector_permits=256 data_path_permits=8 password_permits=1 control_permits=1` |
 
 Byte values print as byte counts: `memory-bytes=8589934592` is 8 GiB, and a byte parameter reads
 like `udf-code-bytes committed=65536B revision=4`. The consensus-floor prerequisite lines print in

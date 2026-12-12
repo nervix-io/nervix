@@ -29,9 +29,9 @@ use nervix_primitives::{
 use rumqttc::{Publish, QoS, SubscribeReasonCode};
 
 use super::{
-    GatherPublishOutcome, MqttReadAheadSettings, MqttTopicIngestor, MqttTopicIngestorError,
-    MqttTopicIngestorMessage, MqttTopicIngestorPlan, MqttTopicIngestorResult,
-    MqttTopicIngestorSettings, PublishRead, PublishReadOutcome,
+    GatherPublishOutcome, MqttTopicIngestor, MqttTopicIngestorError, MqttTopicIngestorMessage,
+    MqttTopicIngestorPlan, MqttTopicIngestorResult, MqttTopicIngestorSettings, PublishRead,
+    PublishReadOutcome,
 };
 use crate::topic::{
     scripted_broker::{ScriptedBroker, ScriptedConnection},
@@ -49,7 +49,7 @@ const OBSERVATION_BUDGET: Duration = Duration::from_secs(30);
 const RECEIVE_INTERVAL: Duration = Duration::from_millis(10);
 
 /// A connection whose publishes the check delivers through a channel, as the connection's driver
-/// hands them to the ingestor through its read-ahead: a read that stops waiting for the next publish
+/// hands them to the ingestor on request: a read that stops waiting for the next publish
 /// loses nothing a later read would have returned.
 struct DeliveredPublishes {
     publishes: mpsc::UnboundedReceiver<Publish>,
@@ -356,16 +356,12 @@ fn acknowledged_plan_at(addr: &str, window: NonZeroU64, qos: MqttQos) -> MqttTop
         session: MqttSession::Persistent,
         qos,
         acknowledgement_window: Some(window),
-        read_ahead: MqttReadAheadSettings::default(),
     })
 }
 
-/// The acknowledgement of a plan whose client acknowledges every publish on receipt, reading the
-/// node's default headroom ahead.
+/// The acknowledgement policy of a client that acknowledges on receipt.
 fn on_receipt() -> super::IngestorAcknowledgement {
-    super::IngestorAcknowledgement::OnReceipt {
-        headroom: MqttReadAheadSettings::default().headroom(),
-    }
+    super::IngestorAcknowledgement::OnReceipt
 }
 
 /// An ingestor of `plan`, opened and resumed with `host`, that `broker` granted its subscription at
@@ -404,51 +400,48 @@ async fn cancelled_reads_through_the_client_hand_over_every_publish_the_broker_s
     let fixture = DnsFixture::start().await;
     let host = resolving_host(&fixture);
     let broker = ScriptedBroker::start().await;
-    let plan = acknowledged_plan(&broker.addr(), NonZeroU64::MIN);
+    let plan = on_receipt_plan(&broker.addr());
     let (mut ingestor, mut connection) = subscribed(plan, &host, &broker).await;
     connection.write_publish(1, b"1").await;
-    connection.write_publish(2, b"2").await;
 
-    // A read the host has already cancelled takes only the publishes the client already holds, so
-    // the check reads again until the client has received both.
+    // A cancelled read with no active request takes nothing from the socket.
+    let cancelled = IngestorReadCancellation::new();
+    cancelled.cancel();
+    let batch = ingestor
+        .next_batch(&host, request(8, Some(LONG_BATCH_TIMEOUT)), &cancelled)
+        .await
+        .assured("the scripted broker keeps the connection open");
+    assert!(matches!(batch, IngestorBatch::Interrupted { gathered } if gathered.is_empty()));
+
     let cancellation = IngestorReadCancellation::new();
-    cancellation.cancel();
-    let deadline = Instant::now()
-        .checked_add(OBSERVATION_BUDGET)
-        .assured("thirty seconds after now fits the monotonic clock");
-    let mut handed_over = Vec::new();
-    while handed_over.len() < 2 {
-        nervix_primitives::task::consume_budget().await;
-        let reading =
-            ingestor.next_batch(&host, request(8, Some(LONG_BATCH_TIMEOUT)), &cancellation);
-        let Ok(batch) = timeout(OBSERVATION_BUDGET, reading).await else {
-            panic!(
-                "a read the host cancelled was still gathering after {OBSERVATION_BUDGET:?}, \
-                 waiting for its batch timeout"
-            );
-        };
-        let batch = batch.assured("the scripted broker keeps the connection open");
-        let IngestorBatch::Interrupted { gathered } = batch else {
-            panic!("a read the host cancelled ends interrupted");
-        };
-        if gathered.is_empty() {
-            assert!(
-                Instant::now() < deadline,
-                "the client received the publishes within {OBSERVATION_BUDGET:?}"
-            );
-            sleep(RECEIVE_INTERVAL).await;
-            continue;
-        }
-        for message in &gathered {
-            handed_over.push(message.payload().to_vec());
-        }
-    }
+    let cancel_on_delivery = async {
+        assert_eq!(connection.read_puback().await, 1);
+        cancellation.cancel();
+    };
+    let (batch, ()) = timeout(OBSERVATION_BUDGET, async {
+        tokio::join!(
+            ingestor.next_batch(&host, request(8, Some(LONG_BATCH_TIMEOUT)), &cancellation),
+            cancel_on_delivery,
+        )
+    })
+    .await
+    .assured("the active read delivers a publish, then finishes on cancellation");
+    let IngestorBatch::Interrupted { gathered } =
+        batch.assured("the scripted broker keeps the connection open")
+    else {
+        panic!("cancellation ends the active read without waiting for the batch timeout");
+    };
+    let mut handed_over = gathered
+        .iter()
+        .map(|message| message.payload().to_vec())
+        .collect::<Vec<_>>();
 
-    assert_eq!(
-        handed_over,
-        [b"1".to_vec(), b"2".to_vec()],
-        "the interrupted reads handed over every publish the broker sent, each once and in order"
-    );
+    connection.write_publish(2, b"2").await;
+    for _ in handed_over.len()..2 {
+        let batch = read_whole_batch(&mut ingestor, &host, 1).await;
+        handed_over.extend(batch.iter().map(|message| message.payload().to_vec()));
+    }
+    assert_eq!(handed_over, [b"1".to_vec(), b"2".to_vec()]);
 }
 
 #[nervix_primitives::test]
@@ -967,7 +960,7 @@ async fn an_acknowledgement_after_its_connection_ended_fails_and_drops_the_conne
     loop {
         nervix_primitives::task::consume_budget().await;
         let ended = match &ingestor.connection {
-            super::MqttIngestorConnection::Running(connection) => connection.has_ended(),
+            super::MqttIngestorConnection::Running { connection, .. } => connection.has_ended(),
             super::MqttIngestorConnection::Disconnected
             | super::MqttIngestorConnection::RetiringSubscription
             | super::MqttIngestorConnection::Establishing(_)
@@ -1798,7 +1791,6 @@ fn on_receipt_plan(addr: &str) -> MqttTopicIngestorPlan {
         session: MqttSession::Persistent,
         qos: MqttQos::Qos1,
         acknowledgement_window: None,
-        read_ahead: MqttReadAheadSettings::default(),
     })
 }
 
@@ -1871,43 +1863,86 @@ async fn a_started_instance_keeps_the_publishes_a_kept_session_delivers_before_i
 }
 
 #[nervix_primitives::test]
-async fn a_started_instance_reads_a_kept_session_that_fills_its_read_ahead_before_its_grant() {
+async fn a_started_instance_reads_publishes_that_precede_the_subscription_grant() {
+    for kept in [false, true] {
+        let fixture = DnsFixture::start().await;
+        let host = resolving_host(&fixture);
+        let broker = ScriptedBroker::start().await;
+        let plan = on_receipt_plan(&broker.addr());
+        let mut ingestor = MqttTopicIngestor::open(plan, &host, 0)
+            .await
+            .assured("opening does not connect");
+        let delivery = async {
+            let mut connection = if kept {
+                broker.accept_retained_session().await
+            } else {
+                broker.accept().await
+            };
+            connection.write_publish(1, &[1]).await;
+            connection.write_publish(2, &[2]).await;
+            connection.grant_subscription().await;
+            connection.write_publish(3, &[3]).await;
+            connection
+        };
+        let (result, _connection) = timeout(OBSERVATION_BUDGET, async {
+            tokio::join!(ingestor.resume(&host), delivery)
+        })
+        .await
+        .assured("resume makes the publishes available even when they precede the grant");
+        result.assured("the session's publishes are ready to read");
+        for payload in 1..=3 {
+            assert_eq!(
+                read_one(&mut ingestor, &host).await,
+                Read::Completed(vec![payload])
+            );
+        }
+    }
+}
+
+#[nervix_primitives::test]
+async fn a_late_downgrade_of_a_fresh_subscription_still_requires_retirement() {
     let fixture = DnsFixture::start().await;
     let host = resolving_host(&fixture);
     let broker = ScriptedBroker::start().await;
-    let plan = on_receipt_plan(&broker.addr());
-    let mut ingestor = MqttTopicIngestor::open(plan.clone(), &host, 0)
+    let plan = acknowledged_plan_at(&broker.addr(), NonZeroU64::MIN, MqttQos::Qos2);
+    let mut ingestor = MqttTopicIngestor::open(plan, &host, 0)
         .await
         .assured("opening does not connect");
-    // Two more than the read-ahead holds: one the driver holds, and one it has not read.
-    let queued = plan
-        .acknowledgement
-        .read_ahead()
-        .get()
-        .checked_add(2)
-        .assured("the read-ahead is a small node setting");
-    let flood = async {
-        let mut connection = broker.accept_retained_session().await;
-        for id in 1..=queued {
-            let id = u16::try_from(id).assured("the read-ahead fits a packet identifier");
-            let payload = u8::try_from(id).assured("the default read-ahead fits a byte");
-            connection.write_publish(id, &[payload]).await;
-        }
+    let downgraded = async {
+        let mut connection = broker.accept().await;
+        connection.write_publish(1, &[1]).await;
+        connection.grant_subscription_at(1).await;
         connection
     };
-    let (result, _connection) = timeout(OBSERVATION_BUDGET, async {
-        tokio::join!(ingestor.resume(&host), flood)
+    let (resumed, _connection) = timeout(OBSERVATION_BUDGET, async {
+        tokio::join!(ingestor.resume(&host), downgraded)
     })
     .await
-    .assured("a full read-ahead never holds the resume behind the grant it blocks");
-    result.assured("the kept session's publishes are ready to read");
-    for id in 1..=queued {
-        let payload = u8::try_from(id).assured("the default read-ahead fits a byte");
-        assert_eq!(
-            read_one(&mut ingestor, &host).await,
-            Read::Completed(vec![payload])
-        );
-    }
+    .assured("the first publish lets the ingestor start reading");
+    resumed.assured("the waiting publish precedes the subscription answer");
+    assert_eq!(
+        read_one(&mut ingestor, &host).await,
+        Read::Completed(vec![1])
+    );
+    let error = timeout(
+        OBSERVATION_BUDGET,
+        ingestor.next_batch(&host, request(1, None), &IngestorReadCancellation::new()),
+    )
+    .await
+    .assured("the answer follows the publish")
+    .err()
+    .assured("the lower grant stops delivery");
+    assert!(matches!(
+        error.downcast_ref::<MqttTopicIngestorError>(),
+        Some(MqttTopicIngestorError::SubscriptionDowngraded {
+            requested: MqttQos::Qos2,
+            granted: MqttQos::Qos1,
+        })
+    ));
+    assert!(matches!(
+        ingestor.connection,
+        super::MqttIngestorConnection::RetiringSubscription
+    ));
 }
 
 #[nervix_primitives::test]

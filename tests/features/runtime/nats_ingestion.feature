@@ -1,4 +1,80 @@
 Feature: NATS ingestion
+  Scenario Outline: The Nervix client receive limit stops a NATS ingestor after reconnect
+    Given NATS is running
+    And a NATS endpoint the scenario controls is configured
+    And runtime replication is configured with replica count <replica_count> and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    And client "observer" is connected to the leader node
+    When the controlled NATS endpoint forwards with an advertised maximum of 512 bytes
+    And these Plexus commands are executed on the leader node
+      """
+      CREATE SCHEMA event (seq I64);
+      CREATE WIRE JSON SCHEMA event_wire MODE STRICT (seq integer);
+      CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
+      CREATE NATS CLIENT receive_client
+        CONFIG { 'addr' = '{{nats_controlled_addr}}', 'max_message_size' = 1024 };
+      CREATE NATS SUBJECT INGESTOR intake
+        FROM receive_client SUBJECT 'receive_limit_{{test_id}}'
+        QUEUE GROUP 'reader_{{test_id}}' INSTANCES 1 MODE NO ACK
+        ON QUIESCE DROP DECODE USING event_codec
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
+      CREATE SUBSCRIPTION events_subscription TO events;
+      START;
+      """
+    Then within "20s" DESCRIBE INGESTOR "intake" on the leader node contains
+      """
+      ready: true
+      """
+    When NATS message is published to subject "receive_limit_{{test_id}}"
+      """
+      {"seq":1}
+      """
+    Then within "20s" the relay subscription receives payloads
+      """
+      "seq":1
+      """
+    When the controlled NATS endpoint goes down
+    Then the controlled NATS endpoint refuses a client that reconnects
+    When the controlled NATS endpoint forwards with an advertised maximum of <server_max> bytes
+    Then within "20s" DESCRIBE INGESTOR "intake" on the leader node contains
+      """
+      ready: true
+      """
+    When NATS message is published to subject "receive_limit_{{test_id}}"
+      """
+      {"seq":2}
+      """
+    Then within "20s" the relay subscription receives payloads
+      """
+      "seq":2
+      """
+    When a NATS message carrying records 1 to 150 by field "seq" is published to subject "receive_limit_{{test_id}}"
+    Then within "20s" client "observer" receives a runtime error containing "configured maximum is 1024 bytes"
+    When NATS message is published to subject "receive_limit_{{test_id}}"
+      """
+      {"seq":151}
+      """
+    Then the relay subscription does not receive a payload containing fragments within "3s"
+      """
+      "seq":151
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      STOP;
+      """
+
+    Examples:
+      | cluster_size | replica_count | server_max |
+      | 1            | 0             | 512        |
+      | 3            | 1             | 512        |
+      | 1            | 0             | 8192       |
+      | 3            | 1             | 8192       |
+
   Scenario Outline: NATS ingestor delivers JSON payloads to a subscribed relay
     Given NATS is running
     Given runtime replication is configured with replica count <replica_count> and snapshot interval "100ms"
@@ -23,7 +99,7 @@ Feature: NATS ingestion
         CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_nats_notifications;
         CREATE NATS CLIENT nats_main
         CONFIG {
-          'addr' = '{{nats_addr}}'
+          'addr' = '{{nats_addr}}', 'max_message_size' = 1048576
         };
         CREATE NATS SUBJECT INGESTOR nats_notifications
         FROM nats_main SUBJECT '<subscribe_subject>' QUEUE GROUP 'nats_notifications_group_{{test_id}}' INSTANCES <instances> MODE NO ACK
@@ -84,7 +160,7 @@ Feature: NATS ingestion
         CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_nats_notifications;
         CREATE NATS CLIENT nats_main
         CONFIG {
-          'addr' = '{{nats_addr}}'
+          'addr' = '{{nats_addr}}', 'max_message_size' = 1048576
         };
         CREATE NATS SUBJECT INGESTOR nats_notifications
         FROM nats_main SUBJECT 'notifications_reconnect_{{test_id}}' QUEUE GROUP 'nats_notifications_reconnect_group_{{test_id}}' INSTANCES 1 MODE NO ACK
@@ -146,7 +222,7 @@ Feature: NATS ingestion
       CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE NATS CLIENT nats_main
         CONFIG {
-          'addr' = '{{nats_controlled_addr}}'
+          'addr' = '{{nats_controlled_addr}}', 'max_message_size' = 1048576
         };
       CREATE NATS SUBJECT INGESTOR nats_notifications
         FROM nats_main SUBJECT 'notifications_lost_{{test_id}}' QUEUE GROUP 'nats_notifications_lost_group_{{test_id}}' INSTANCES 1 MODE NO ACK
@@ -231,7 +307,7 @@ Feature: NATS ingestion
       CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
       CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE NATS CLIENT nats_main CONFIG {
-        'addr' = '{{nats_addr}}'
+        'addr' = '{{nats_addr}}', 'max_message_size' = 1048576
       } INGESTOR { 'max_pull_bytes' = 1048576 };
       CREATE NATS STREAM INGESTOR nats_orders
         FROM nats_main STREAM 'orders_{{test_id}}' CONSUMER 'nervix_{{test_id}}'
@@ -301,7 +377,7 @@ Feature: NATS ingestion
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (name string);
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE RELAY events SCHEMA event UNPARAMETRIZED;
-      CREATE NATS CLIENT nats_main CONFIG { 'addr' = '{{nats_controlled_addr}}' }
+      CREATE NATS CLIENT nats_main CONFIG { 'addr' = '{{nats_controlled_addr}}', 'max_message_size' = 1048576 }
         INGESTOR { 'max_pull_bytes' = '256' };
       CREATE NATS STREAM INGESTOR intake
         FROM nats_main STREAM 'sized_{{test_id}}' CONSUMER 'nervix_{{test_id}}' MODE <mode>
@@ -359,7 +435,7 @@ Feature: NATS ingestion
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (name string);
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE RELAY events SCHEMA event UNPARAMETRIZED;
-      CREATE NATS CLIENT nats_main CONFIG { 'addr' = '{{nats_addr}}' }
+      CREATE NATS CLIENT nats_main CONFIG { 'addr' = '{{nats_addr}}', 'max_message_size' = 1048576 }
         INGESTOR { 'max_pull_bytes' = 256 };
       CREATE NATS STREAM INGESTOR intake
         FROM nats_main STREAM 'limited_{{test_id}}' CONSUMER 'nervix_{{test_id}}'
@@ -404,7 +480,7 @@ Feature: NATS ingestion
       CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
       CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE NATS CLIENT nats_main CONFIG {
-        'addr' = '{{nats_addr}}'
+        'addr' = '{{nats_addr}}', 'max_message_size' = 1048576
       } INGESTOR { 'max_pull_bytes' = 33554432 };
       CREATE NATS STREAM INGESTOR nats_bulk
         FROM nats_main STREAM 'bulk_{{test_id}}' CONSUMER 'nervix_{{test_id}}'
@@ -445,7 +521,7 @@ Feature: NATS ingestion
       CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
       CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE NATS CLIENT nats_main CONFIG {
-        'addr' = '{{nats_addr}}'
+        'addr' = '{{nats_addr}}', 'max_message_size' = 1048576
       } INGESTOR { 'max_pull_bytes' = 1048576 };
       CREATE NATS STREAM INGESTOR nats_orders
         FROM nats_main STREAM 'redelivered_{{test_id}}' CONSUMER 'nervix_{{test_id}}'
@@ -507,7 +583,7 @@ Feature: NATS ingestion
       CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
       CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE NATS CLIENT nats_main CONFIG {
-        'addr' = '{{nats_addr}}'
+        'addr' = '{{nats_addr}}', 'max_message_size' = 1048576
       } INGESTOR { 'max_pull_bytes' = 1048576 };
       CREATE NATS STREAM INGESTOR nats_orders
         FROM nats_main STREAM 'absent_{{test_id}}' CONSUMER 'nervix_{{test_id}}'
@@ -549,7 +625,7 @@ Feature: NATS ingestion
       CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
       CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE NATS CLIENT nats_main CONFIG {
-        'addr' = '{{nats_addr}}'
+        'addr' = '{{nats_addr}}', 'max_message_size' = 1048576
       } INGESTOR { 'max_pull_bytes' = 1048576 };
       CREATE NATS STREAM INGESTOR nats_orders
         FROM nats_main STREAM 'unconsumed_{{test_id}}' CONSUMER 'missing_{{test_id}}'
@@ -596,7 +672,7 @@ Feature: NATS ingestion
       CREATE WIRE JSON CODEC notification_codec_v2 FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
       CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE NATS CLIENT nats_main CONFIG {
-        'addr' = '{{nats_addr}}'
+        'addr' = '{{nats_addr}}', 'max_message_size' = 1048576
       } INGESTOR { 'max_pull_bytes' = 1048576 };
       CREATE NATS STREAM INGESTOR nats_orders
         FROM nats_main STREAM 'suspended_{{test_id}}' CONSUMER 'nervix_{{test_id}}'
@@ -666,7 +742,7 @@ Feature: NATS ingestion
       CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
       CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE NATS CLIENT nats_main CONFIG {
-        'addr' = '{{nats_release_peer}}', 'timeout_ms' = 500
+        'addr' = '{{nats_release_peer}}', 'max_message_size' = 1048576, 'timeout_ms' = 500
       } INGESTOR { 'max_pull_bytes' = 1048576 };
       CREATE NATS STREAM INGESTOR nats_orders
         FROM nats_main STREAM 'release_{{test_id}}' CONSUMER 'nervix_{{test_id}}'
@@ -717,7 +793,7 @@ Feature: NATS ingestion
       CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
       CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE NATS CLIENT nats_main CONFIG {
-        'addr' = '{{nats_addr}}'
+        'addr' = '{{nats_addr}}', 'max_message_size' = 1048576
       } INGESTOR { 'max_pull_bytes' = 1048576 };
       CREATE NATS STREAM INGESTOR nats_orders
         FROM nats_main STREAM 'first_{{test_id}}' CONSUMER 'nervix_{{test_id}}'
@@ -804,7 +880,7 @@ Feature: NATS ingestion
       CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
       CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE NATS CLIENT nats_main CONFIG {
-        'addr' = '{{nats_addr}}'
+        'addr' = '{{nats_addr}}', 'max_message_size' = 1048576
       } INGESTOR { 'max_pull_bytes' = 1048576 };
       CREATE NATS STREAM INGESTOR nats_orders
         FROM nats_main STREAM 'failover_{{test_id}}' CONSUMER 'nervix_{{test_id}}'

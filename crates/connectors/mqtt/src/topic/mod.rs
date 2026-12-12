@@ -8,7 +8,7 @@
 //!   and reports transient connection status through the host handle. The emitter owns publication
 //!   quality of service, retain flags and MQTT 5 properties, rejection at the broker's Maximum
 //!   Packet Size, QoS 0 publishes the client still holds, and classification of broker confirmations.
-//!   The ingestor submodule owns subscriptions, read-ahead and acknowledgements on its connection.
+//!   The ingestor submodule owns subscriptions, demand-driven reads and acknowledgements on its connection.
 //! - **Depends on.** The connector contract, DNS and status services supplied by its host handles,
 //!   typed vocabulary values, `error-stack`, Tokio and `rumqttc`.
 //! - **Must not know.** Runtime batches, relays, branches, placement, registry state, host record
@@ -76,9 +76,9 @@ pub use connection::MqttConnectionError;
 use error_stack::{Report, ResultExt as _};
 use futures_util::FutureExt as _;
 pub use ingestor::{
-    MqttClientIdError, MqttReadAheadHeadroom, MqttReadAheadSettings, MqttReadAheadSettingsError,
-    MqttTopicIngestor, MqttTopicIngestorError, MqttTopicIngestorMessage, MqttTopicIngestorPlan,
-    MqttTopicIngestorPosition, MqttTopicIngestorSessions, MqttTopicIngestorSettings,
+    MqttClientIdError, MqttTopicIngestor, MqttTopicIngestorError, MqttTopicIngestorMessage,
+    MqttTopicIngestorPlan, MqttTopicIngestorPosition, MqttTopicIngestorSessions,
+    MqttTopicIngestorSettings,
 };
 use meticulous::{OptionExt as _, ResultExt as _};
 #[cfg(test)]

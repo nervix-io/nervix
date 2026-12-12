@@ -279,29 +279,39 @@ const WEBSOCKET_FRAME_HEADER_BYTES: usize = 14;
 
 definition!(
     GrpcHeaderBytes,
-    "grpc-header-bytes",
+    "client-session-grpc-server-max-header-list-bytes",
     ByteUnit,
     ByteUnit::Byte(16384),
     |v: &ByteUnit| v.as_u64() > 0 && u32::try_from(v.as_u64()).is_ok()
 );
 
-definition!(GrpcConcurrency, "grpc-concurrency", u32, 128, |v: &u32| *v
-    > 0
-    && usize::try_from(*v).is_ok_and(|n| n <= Semaphore::MAX_PERMITS)
-    && *v <= i32::MAX.unsigned_abs());
+definition!(
+    GrpcConcurrency,
+    "client-session-grpc-server-max-handlers-per-connection",
+    u32,
+    128,
+    |v: &u32| *v > 0
+        && usize::try_from(*v).is_ok_and(|n| n <= Semaphore::MAX_PERMITS)
+        && *v <= i32::MAX.unsigned_abs()
+);
 
 definition!(
     GrpcRequestTimeout,
-    "grpc-request-timeout",
+    "client-session-grpc-server-request-handler-timeout",
     Duration,
     Duration::from_secs(120),
     |v: &Duration| !v.is_zero() && Instant::now().checked_add(*v).is_some()
 );
 
-definition!(GrpcMaxStreams, "grpc-max-streams", u32, 256, |v: &u32| *v
-    > 0
-    && usize::try_from(*v).is_ok_and(|n| n <= Semaphore::MAX_PERMITS)
-    && *v <= i32::MAX.unsigned_abs());
+definition!(
+    GrpcMaxStreams,
+    "client-session-grpc-server-max-streams-per-connection",
+    u32,
+    256,
+    |v: &u32| *v > 0
+        && usize::try_from(*v).is_ok_and(|n| n <= Semaphore::MAX_PERMITS)
+        && *v <= i32::MAX.unsigned_abs()
+);
 
 /// Refuses a window HTTP/2 cannot advertise or that does not bound what it declares.
 fn http2_window(
@@ -327,7 +337,7 @@ impl SettingDefinition for GrpcStreamWindowBytes {
     type Value = ByteUnit;
     type Context = ();
     type Error = ListenerSettingsError;
-    const NAME: &'static str = "grpc-stream-window-bytes";
+    const NAME: &'static str = "client-session-grpc-server-stream-receive-window-bytes";
     const DERIVATION: Option<&'static str> = None;
     fn default_value(_: &()) -> ByteUnit {
         ByteUnit::Mebibyte(1)
@@ -345,7 +355,7 @@ impl SettingDefinition for GrpcConnectionWindowBytes {
     type Value = ByteUnit;
     type Context = ();
     type Error = ListenerSettingsError;
-    const NAME: &'static str = "grpc-connection-window-bytes";
+    const NAME: &'static str = "client-session-grpc-server-connection-receive-window-bytes";
     const DERIVATION: Option<&'static str> = None;
     fn default_value(_: &()) -> ByteUnit {
         ByteUnit::Mebibyte(1)
@@ -359,7 +369,7 @@ impl SettingDefinition for GrpcConnectionWindowBytes {
 // most `u32::MAX`.
 definition!(
     GrpcSendBufferBytes,
-    "grpc-send-buffer-bytes",
+    "client-session-grpc-server-stream-send-buffer-bytes",
     ByteUnit,
     ByteUnit::Kibibyte(400),
     |v: &ByteUnit| v.as_u64() > 0
@@ -371,7 +381,7 @@ definition!(
 // with ENHANCE_YOUR_CALM, the HTTP/2 rapid-reset protection.
 definition!(
     GrpcMaxPendingResetStreams,
-    "grpc-max-pending-reset-streams",
+    "client-session-grpc-server-max-pending-reset-streams",
     u32,
     20,
     |v: &u32| *v > 0 && usize::try_from(*v).is_ok()
@@ -381,7 +391,7 @@ definition!(
 // ENHANCE_YOUR_CALM.
 definition!(
     GrpcMaxErrorResetStreams,
-    "grpc-max-error-reset-streams",
+    "client-session-grpc-server-max-error-reset-streams",
     u32,
     1024,
     |v: &u32| *v > 0 && usize::try_from(*v).is_ok()
@@ -389,7 +399,7 @@ definition!(
 
 definition!(
     GrpcKeepaliveInterval,
-    "grpc-keepalive-interval",
+    "client-session-grpc-server-keepalive-ping-interval",
     Duration,
     Duration::from_secs(30),
     |v: &Duration| !v.is_zero() && Instant::now().checked_add(*v).is_some()
@@ -397,7 +407,7 @@ definition!(
 
 definition!(
     GrpcKeepaliveTimeout,
-    "grpc-keepalive-timeout",
+    "client-session-grpc-server-keepalive-ping-timeout",
     Duration,
     Duration::from_secs(20),
     |v: &Duration| !v.is_zero() && Instant::now().checked_add(*v).is_some()

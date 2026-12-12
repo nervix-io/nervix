@@ -1203,7 +1203,7 @@ pub(in crate::runtime) struct RestoredMaterializedSnapshot {
 }
 
 impl RestoredMaterializedSnapshot {
-    /// Admit optional retention without occupying the live relay pool between reads. A full
+    /// Admit optional retention without occupying the live state-read pool between reads. A full
     /// cache leaves the snapshot's current admission intact for this one uncached read.
     pub(in crate::runtime) fn try_retain_for_reads(
         &mut self,

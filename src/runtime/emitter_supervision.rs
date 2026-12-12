@@ -110,6 +110,8 @@ impl RelayInteractionCommand for EmitterTaskCommand {
 
 #[derive(Debug)]
 pub(super) struct ScheduledEmitterTask {
+    /// A client that stopped itself has no transport to drain. Its task still owns cleanup.
+    pub(super) client_stop: nervix_connector::ClientReceiveStop,
     pub(super) commands: mpsc::Sender<EmitterTaskCommand>,
     /// The latest flush policy of this instance. The buffer's owner observes changes at its
     /// collection boundary, including when a command arrives during a publish.
@@ -275,6 +277,7 @@ impl ScheduledEmitterTask {
             stop_signal,
             mut task,
             discard,
+            client_stop: _,
         } = self;
         let EmitterDiscardHandle { signal, released } = discard;
         signal.cancel();
@@ -336,6 +339,10 @@ impl ScheduledEmitterTask {
         drain_timeout: Duration,
         wait: TaskStopWait,
     ) -> Result<(), ScheduledEmitterStopFailure> {
+        if self.client_stop.failure().is_some() {
+            self.join_stopped(wait).await;
+            return Ok(());
+        }
         let (response, receiver) = oneshot::channel();
         let deadline = Instant::now() + drain_timeout;
         let command = EmitterTaskCommand::Stop { deadline, response };
@@ -347,6 +354,10 @@ impl ScheduledEmitterTask {
         .await
         {
             Ok(Ok(())) => {}
+            Ok(Err(_)) if self.client_stop.failure().is_some() => {
+                self.join_stopped(wait).await;
+                return Ok(());
+            }
             Ok(Err(_)) => {
                 return Err(ScheduledEmitterStopFailure::new(
                     Report::new(ScheduledEmitterStopError::Unavailable),
@@ -371,6 +382,10 @@ impl ScheduledEmitterTask {
             .await;
         let response = match answered {
             TaskStopOutcome::Finished(Ok(response)) => response,
+            TaskStopOutcome::Finished(Err(_)) if self.client_stop.failure().is_some() => {
+                self.join_stopped(wait).await;
+                return Ok(());
+            }
             TaskStopOutcome::Finished(Err(_)) => {
                 clear_emitter_stop_signal(&self.stop_signal, deadline);
                 return Err(ScheduledEmitterStopFailure::new(
@@ -401,6 +416,11 @@ impl ScheduledEmitterTask {
                 self,
             ));
         }
+        self.join_stopped(wait).await;
+        Ok(())
+    }
+
+    async fn join_stopped(&mut self, wait: TaskStopWait) {
         let ended = wait
             .wait(&mut self.task, |waited| {
                 warn!(
@@ -410,17 +430,17 @@ impl ScheduledEmitterTask {
             })
             .await;
         match ended {
-            TaskStopOutcome::Finished(Ok(())) => Ok(()),
+            TaskStopOutcome::Finished(Ok(())) => {}
             TaskStopOutcome::Finished(Err(error)) => {
-                // A successful stop response means the buffered work and transport drain already
-                // completed. The task has no work left to preserve even if its final join failed.
-                warn!(error = %error, "scheduled emitter task join failed after a successful drain");
-                Ok(())
+                // The task either answered a planned stop or reported its terminal client fault.
+                // Both paths have already ended publication, so a failed join is logged here.
+                warn!(error = %error, "scheduled emitter task join failed after it stopped");
             }
             TaskStopOutcome::Enforced => {
                 self.task.abort();
-                self.task.join_after_shutdown("scheduled emitter").await;
-                Ok(())
+                (&mut self.task)
+                    .join_after_shutdown("scheduled emitter")
+                    .await;
             }
             TaskStopOutcome::LimitPassed => {
                 warn!(
@@ -428,8 +448,9 @@ impl ScheduledEmitterTask {
                      stop passed; ending it"
                 );
                 self.task.abort();
-                self.task.join_after_shutdown("scheduled emitter").await;
-                Ok(())
+                (&mut self.task)
+                    .join_after_shutdown("scheduled emitter")
+                    .await;
             }
         }
     }
@@ -883,6 +904,7 @@ mod tests {
             let _ = response.send(Ok(()));
         });
         let scheduled = ScheduledEmitterTask {
+            client_stop: nervix_connector::ClientReceiveStop::default(),
             commands,
             flush_policy: watch::channel(FlushPolicy::Immediate).0,
             stop_signal,
@@ -927,6 +949,7 @@ mod tests {
             drop(response);
         });
         let scheduled = ScheduledEmitterTask {
+            client_stop: nervix_connector::ClientReceiveStop::default(),
             commands,
             flush_policy: watch::channel(FlushPolicy::Immediate).0,
             stop_signal,
@@ -970,6 +993,7 @@ mod tests {
             task_finished.store(true, Ordering::Release);
         });
         let scheduled = ScheduledEmitterTask {
+            client_stop: nervix_connector::ClientReceiveStop::default(),
             commands,
             flush_policy: watch::channel(FlushPolicy::Immediate).0,
             stop_signal,
@@ -1019,6 +1043,7 @@ mod tests {
             std::future::pending::<()>().await;
         });
         let scheduled = ScheduledEmitterTask {
+            client_stop: nervix_connector::ClientReceiveStop::default(),
             commands,
             flush_policy: watch::channel(FlushPolicy::Immediate).0,
             stop_signal,
@@ -1064,6 +1089,7 @@ mod tests {
                 .expect("the stop waits for the emitter's answer");
         });
         let scheduled = ScheduledEmitterTask {
+            client_stop: nervix_connector::ClientReceiveStop::default(),
             commands,
             flush_policy: watch::channel(FlushPolicy::Immediate).0,
             stop_signal,
@@ -1142,11 +1168,41 @@ mod tests {
     }
 
     #[nervix_primitives::test]
+    async fn a_client_receive_failure_does_not_block_a_later_planned_stop() {
+        let (commands, command_rx) = mpsc::channel(1);
+        drop(command_rx);
+        let (stop_signal, _) = watch::channel(None);
+        let client_stop = nervix_connector::ClientReceiveStop::default();
+        client_stop.stop(nervix_connector::ClientReceiveLimitExceeded {
+            required: 2048,
+            maximum: 1024,
+        });
+        let scheduled = ScheduledEmitterTask {
+            client_stop,
+            commands,
+            flush_policy: watch::channel(FlushPolicy::Immediate).0,
+            stop_signal,
+            task: nervix_primitives::task::spawn(async {}),
+            discard: emitter_discard_channel().0,
+        };
+        scheduled
+            .stop(
+                Duration::from_secs(1),
+                TaskStopWait::Finish {
+                    report_after: Duration::from_millis(5),
+                },
+            )
+            .await
+            .assured("an emitter that lost its client only needs to join its task");
+    }
+
+    #[nervix_primitives::test]
     async fn a_stop_its_task_cannot_take_retains_the_task_and_says_why() {
         let (commands, command_rx) = mpsc::channel(1);
         drop(command_rx);
         let (stop_signal, _) = watch::channel(None);
         let closed = ScheduledEmitterTask {
+            client_stop: nervix_connector::ClientReceiveStop::default(),
             commands,
             flush_policy: watch::channel(FlushPolicy::Immediate).0,
             stop_signal,
@@ -1180,6 +1236,7 @@ mod tests {
             .expect("the command queue holds one command");
         let (stop_signal, _) = watch::channel(None);
         let busy = ScheduledEmitterTask {
+            client_stop: nervix_connector::ClientReceiveStop::default(),
             commands,
             flush_policy: watch::channel(FlushPolicy::Immediate).0,
             stop_signal,

@@ -77,17 +77,17 @@ Each public listener enforces its own connection ceiling, independently of place
 | `--websocket-message-bytes` | 64 MiB | Ingest endpoint WebSocket message |
 | `--websocket-frame-bytes` | 16 MiB | Ingest endpoint WebSocket frame |
 | `--websocket-write-buffer-bytes` | 128 KiB | Outgoing bytes an endpoint or console WebSocket collects before writing |
-| `--grpc-header-bytes` | 16 KiB | HTTP/2 header list |
-| `--grpc-concurrency` | 128 | Concurrent request handlers per gRPC connection |
-| `--grpc-request-timeout` | 120 s | gRPC handler response deadline; an established streaming response keeps its lifetime |
-| `--grpc-max-streams` | 256 | HTTP/2 streams per gRPC connection |
-| `--grpc-stream-window-bytes` | 1 MiB | HTTP/2 receive window of one gRPC stream |
-| `--grpc-connection-window-bytes` | 1 MiB | HTTP/2 receive window of one gRPC connection |
-| `--grpc-send-buffer-bytes` | 400 KiB | Response bytes one gRPC stream queues before it waits |
-| `--grpc-max-pending-reset-streams` | 20 | Client-reset gRPC streams that may wait unaccepted |
-| `--grpc-max-error-reset-streams` | 1,024 | gRPC streams the listener resets for a client's protocol errors |
-| `--grpc-keepalive-interval` | 30 s | HTTP/2 server ping interval |
-| `--grpc-keepalive-timeout` | 20 s | HTTP/2 ping acknowledgement budget |
+| `--client-session-grpc-server-max-header-list-bytes` | 16 KiB | HTTP/2 header list |
+| `--client-session-grpc-server-max-handlers-per-connection` | 128 | Concurrent request handlers per gRPC connection |
+| `--client-session-grpc-server-request-handler-timeout` | 120 s | gRPC handler response deadline; an established streaming response keeps its lifetime |
+| `--client-session-grpc-server-max-streams-per-connection` | 256 | HTTP/2 streams per gRPC connection |
+| `--client-session-grpc-server-stream-receive-window-bytes` | 1 MiB | HTTP/2 receive window of one gRPC stream |
+| `--client-session-grpc-server-connection-receive-window-bytes` | 1 MiB | HTTP/2 receive window of one gRPC connection |
+| `--client-session-grpc-server-stream-send-buffer-bytes` | 400 KiB | Response bytes one gRPC stream queues before it waits |
+| `--client-session-grpc-server-max-pending-reset-streams` | 20 | Client-reset gRPC streams that may wait unaccepted |
+| `--client-session-grpc-server-max-error-reset-streams` | 1,024 | gRPC streams the listener resets for a client's protocol errors |
+| `--client-session-grpc-server-keepalive-ping-interval` | 30 s | HTTP/2 server ping interval |
+| `--client-session-grpc-server-keepalive-ping-timeout` | 20 s | HTTP/2 ping acknowledgement budget |
 | `--listener-tcp-keepalive-time` | 60 s | Kernel TCP keepalive idle time |
 | `--listener-tcp-keepalive-interval` | 10 s | Kernel keepalive probe interval |
 | `--listener-tcp-keepalive-retries` | 3 | Kernel unanswered probe count |
@@ -110,20 +110,20 @@ bound, so the default refuses nothing the byte bound admits.
 
 The gRPC listener sets every HTTP/2 limit itself rather than inheriting a library default. Its
 receive windows bound what clients send ahead of the listener's reading: one stream at most
-`--grpc-stream-window-bytes`, one connection across all of its streams at most
-`--grpc-connection-window-bytes`. Both are at most 2,147,483,647 bytes, the largest window HTTP/2
+`--client-session-grpc-server-stream-receive-window-bytes`, one connection across all of its streams at most
+`--client-session-grpc-server-connection-receive-window-bytes`. Both are at most 2,147,483,647 bytes, the largest window HTTP/2
 can advertise, and the connection window is at least 65,535 bytes, the window RFC 9113 gives every
 new connection, which a receiver can only raise. Clients of the gRPC listener therefore hold at
 most `--listener-max-connections` connection windows of input on a node, 1 GiB at the defaults. Each
-stream queues at most `--grpc-send-buffer-bytes` of responses before it waits for its client, at
-most 4,294,967,295 bytes, so one connection queues at most `--grpc-max-streams` times that. These
+stream queues at most `--client-session-grpc-server-stream-send-buffer-bytes` of responses before it waits for its client, at
+most 4,294,967,295 bytes, so one connection queues at most `--client-session-grpc-server-max-streams-per-connection` times that. These
 bounds are declared rather than reserved in Data, and the startup memory check does not add
 them. The windows never adapt to measured bandwidth, which would grow them past their declared
 size. The listener accepts HTTP/2 frames of up to 16 KiB, the frame every HTTP/2 peer must accept;
 the windows, not the frame size, bound what a connection buffers. HTTP/2's rapid-reset protection
 ends a connection with `ENHANCE_YOUR_CALM` when its client resets more than
-`--grpc-max-pending-reset-streams` streams the listener has not accepted yet, or makes the listener
-reset more than `--grpc-max-error-reset-streams` streams for its protocol errors.
+`--client-session-grpc-server-max-pending-reset-streams` streams the listener has not accepted yet, or makes the listener
+reset more than `--client-session-grpc-server-max-error-reset-streams` streams for its protocol errors.
 
 An endpoint or console WebSocket collects up to `--websocket-write-buffer-bytes` of outgoing frames
 before writing them to its connection. A peer that stops reading holds at most that buffer, one
@@ -211,8 +211,8 @@ while its owner reaps another completed connection.
 `--memory-limit` (`NERVIX_MEMORY_LIMIT`) overrides the cgroup/physical-memory detector.
 Both overrides must be positive. A failed host query remains `unknown`; memory preflight, the
 derived execution settings and the committed claim use the same resolved measurement. The startup
-log includes these resolved values and the receive bounds. Semaphore permits, budgets, client
-credit and watermarks derive from them through their own setting owners, as
+log includes these resolved values and the receive bounds. Semaphore permits, budgets and
+watermarks derive from them through their own setting owners, as
 [Execution Capabilities](#execution-capabilities) states; [Sizing A Node](sizing.md) presents every
 derivation for operators.
 
@@ -415,12 +415,16 @@ whole-transfer deadlines and the explicit maintained OpenRaft configuration.
 Each incarnation's claim also records its resolved control-plane, session, client-link, trace export
 and web console capabilities. `DESCRIBE CLUSTER` reports those values for live and departed nodes.
 Reconcile cadences are exported locally as `nervix_control_plane_cadence_seconds{operation="..."}`;
-`membership` and `scheduling` identify their respective passes. A cadence changes when that node
-restarts. It changes neither the cluster's accepted Models nor an existing operation's deadline.
+`membership` and `scheduling` identify their respective passes. Resource replication instead wakes
+when the committed catalog, node availability or leadership changes. Only a copy whose fetch or
+local installation failed waits for `--control-plane-resource-replication-retry-interval`, which
+defaults to one second. A node capability changes when that node restarts. It changes neither the
+cluster's accepted Models nor an existing operation's deadline.
 
 | Capability | Default |
 | --- | --- |
-| Membership, scheduling, resource replication and application-health rounds | 1s |
+| Membership, scheduling and application-health rounds | 1s |
+| Retry after a resource fetch or local installation failed | 1s |
 | Transaction/archive sweep and leadership-sync retry | 250ms |
 | Runtime-state admission, installation and capability-announcement retry | 500ms |
 | Restore-staging sweep and interconnect TLS reload | 1s |
@@ -1167,13 +1171,13 @@ It refuses to start at the first check that fails, exiting with status `1` and
    of its control group and the groups above it, in the unified hierarchy or the version 1 memory
    hierarchy, or its physical memory when no group limit is smaller. A node whose memory neither
    names refuses to start and names `memory-limit`. It derives the execution settings, Data and the
-   four extras included, client byte credit, omitted receive limits and memory-pressure watermarks
-   from these capacities, and checks the listener body limits against Data, the runtime threads
-   against the CPU claim, and the consensus append window against the largest replication batch.
-   Data, the four extras and the configured node and consensus database caches must fit its memory.
-   The memory pools that remain until their removal and the client credit keep their own budgets
-   and are not counted, and the databases' memtables are not part of this total. A failed CPU
-   detector leaves the CPU count unknown and uses the declared capacity-independent defaults.
+   four extras included, omitted receive limits and memory-pressure watermarks from these
+   capacities, and checks the listener body limits against Data, the runtime threads against the
+   CPU claim, and the consensus append window against the largest replication batch. Data, the four
+   extras and the configured node and consensus database caches must fit its memory. The memory
+   pools that remain until their removal keep their own budgets and are not counted, and the
+   databases' memtables are not part of this total. A failed CPU detector leaves the CPU count
+   unknown and uses the declared capacity-independent defaults.
 4. It creates its database directory and its temporary directory when they are absent, proves each
    writable with a probe file it removes again, and measures the total size of the volume each
    lives on.
@@ -1330,14 +1334,15 @@ line reads it through a buffer of one chunk, and reserves a longer line in Data,
 work, while it holds it ([Lookups](lookups.md)). Existing operation working-set checks still apply. Peer receive
 limits derive from these final limits before transport construction.
 
-`--client-producer-node-bytes` and `--client-consumer-node-bytes` each default to 1/32 of node
-memory, holding at least the default 32 MiB session window, or 128 MiB with unknown memory.
-They reserve node admission independently; committed per-session limits keep their own policy.
-The full startup total counts both capacities, all ten executor pools and both database caches.
-A 1 GiB node uses 555 MiB of executor ceilings, 64 MiB of node client credit and 64 MiB of database
-caches, 683 MiB in total. These are ceilings, not eagerly allocated buffers; graph state, engines
-and thread stacks need additional headroom. Explicit totals that exceed known memory refuse
-startup. [Sizing A Node](sizing.md#what-memory-sizes) shows how the totals scale with memory.
+Client producers and consumers have no memory budget of their own. A producer's credit is reserved
+in the `intake` pool batch by batch, and a batch prepared for a consumer is charged to the `bulk`
+pool until the application settles it; committed per-session windows keep their own policy
+([Client Session Protocol](client-session-protocol.md#producers)). The full startup total counts
+all ten executor pools and both database caches. A 1 GiB node uses 555 MiB of executor ceilings
+and 64 MiB of database caches, 619 MiB in total. These are ceilings, not eagerly allocated
+buffers; graph state, engines and thread stacks need additional headroom. Explicit totals that
+exceed known memory refuse startup. [Sizing A Node](sizing.md#what-memory-sizes) shows how the
+totals scale with memory.
 
 The native process uses `--runtime-worker-threads` (default: resolved CPU count, or one) and
 `--runtime-thread-stack-size` (default: 8 MiB). Runtime workers cannot exceed the CPU claim.
@@ -1369,7 +1374,7 @@ together, low below high, and high must fit known memory. Watermarks govern obse
 they do not reserve another copy of the admission ceilings.
 
 `DESCRIBE CLUSTER` appends the answering node's blocking threads and semaphore permits, memory
-capacities, client credit and operation limits. Its per-node capability records report committed
+capacities and operation limits. Its per-node capability records report committed
 CPU, memory, semaphore permits and peer receive bounds. Executor snapshots and observability metrics expose the actual
 permits, waiting jobs and memory capacities; see [Metrics And Observability](metrics-and-observability.md#interconnection-metrics).
 
@@ -1512,7 +1517,7 @@ on defaults too. Typed reports retain the definition owner's cause without flatt
 `nervix-server` reads its command line as one options group per area, each in its own file at the
 server's command-line edge and printed under its own heading by `--help`. One group holds the
 node's identity, its tags, listen and advertised addresses, the session transport mode
-(`--grpc-mode`), TLS files, name resolution files, storage paths, the collector it exports its own
+(`--client-session-grpc-server-transport-mode`), TLS files, name resolution files, storage paths, the collector it exports its own
 traces to, how it bootstraps or joins the cluster (`--allow-bootstrap`, `--cluster-bootstrap-host`),
 its initial administrator (`--default-user`, `--init-default-user-password`) and its storage key
 document (`--storage-keys-file` or `--storage-keys`, [Storage Keys](storage-keys.md)). Those are
@@ -1525,8 +1530,8 @@ named by its definition's
 the default its definition returns. Cluster-parameter help identifies it as a bootstrap default. Durations and byte quantities print in the edge's forms, such as `250ms`,
 `15m` and `64MiB`, which read back to exactly the same value.
 
-The session listener's `--grpc-tls-cert` and `--grpc-tls-key` paths belong to that provisioning
-group, with `NERVIX_GRPC_TLS_CERT` and `NERVIX_GRPC_TLS_KEY` as their environment variables. They
+The session listener's `--client-session-grpc-server-tls-cert` and `--client-session-grpc-server-tls-key` paths belong to that provisioning
+group, with `NERVIX_CLIENT_SESSION_GRPC_SERVER_TLS_CERT` and `NERVIX_CLIENT_SESSION_GRPC_SERVER_TLS_KEY` as their environment variables. They
 have no default and are both required in HTTPS mode; HTTP mode refuses them. Resolution produces
 an HTTP transport or an HTTPS transport carrying both paths. Material is validated and loaded
 once before startup opens listeners; changing it requires a node restart. Console TLS paths have
@@ -1550,8 +1555,8 @@ describes, defaults included.
 | `--dns-cache-entries`, `--dns-positive-max-ttl`, `--dns-negative-max-ttl`, `--dns-hook-lookup-budget`, `--dns-address-family-policy`, `--dns-trust-negative-answers`, `--dns-concurrent-lookups` | node capability | name resolution |
 | `--interconnect-concurrent-handshakes` and the other [transport capacities](#transport-resolver-and-database-capacities) | node capability | interconnect transport |
 | `--interconnect-relay-batch-bytes`, `--interconnect-relay-decoded-bytes`, `--interconnect-bulk-chunk-bytes`, `--interconnect-bulk-receive-window` | node capability | peer receive bounds |
-| `--listener-*`, `--http-body-bytes`, `--http-body-copy-bytes`, `--http-body-timeout`, `--http-refusal-drain-timeout`, `--websocket-message-bytes`, `--websocket-frame-bytes`, `--grpc-header-bytes`, `--grpc-concurrency`, `--grpc-request-timeout`, `--grpc-max-streams`, `--grpc-keepalive-interval`, `--grpc-keepalive-timeout` | node capability | [listener bounds](#listener-bounds) |
-| `--vm-*`, `--wasm-stack-bytes`, `--wasm-memory-reservation-bytes`, `--udf-watchdog`, `--connector-retry-multiplier`, `--connector-retry-jitter-percent`, `--kafka-domain-assignment-retry`, `--partition-topology-poll-interval`, `--syslog-intake-queue-capacity`, `--syslog-read-chunk-bytes`, `--mqtt-read-ahead-headroom` | node capability | [engine and connector host](#engine-and-connector-host-capabilities) |
+| `--listener-*`, `--http-body-bytes`, `--http-body-copy-bytes`, `--http-body-timeout`, `--http-refusal-drain-timeout`, `--websocket-message-bytes`, `--websocket-frame-bytes`, `--client-session-grpc-server-max-header-list-bytes`, `--client-session-grpc-server-max-handlers-per-connection`, `--client-session-grpc-server-request-handler-timeout`, `--client-session-grpc-server-max-streams-per-connection`, `--client-session-grpc-server-keepalive-ping-interval`, `--client-session-grpc-server-keepalive-ping-timeout` | node capability | [listener bounds](#listener-bounds) |
+| `--vm-*`, `--wasm-stack-bytes`, `--wasm-memory-reservation-bytes`, `--udf-watchdog`, `--connector-retry-multiplier`, `--connector-retry-jitter-percent`, `--kafka-domain-assignment-retry`, `--partition-topology-poll-interval`, `--syslog-intake-queue-capacity`, `--syslog-read-chunk-bytes` | node capability | [engine and connector host](#engine-and-connector-host-capabilities) |
 | `--inspection-max-rows`, `--inspection-max-sections`, `--inspection-read-timeout` | node capability | [state inspection](#state-inspection-capabilities) |
 | `--entity-labels-max-count`, `--entity-labels-max-key-bytes`, `--entity-labels-max-value-bytes`, `--entity-labels-max-bytes` | cluster parameter | [entity label limits](#entity-label-limits) |
 | `--node-unavailability-timeout` | cluster parameter | membership |
@@ -1574,7 +1579,6 @@ describes, defaults included.
 | `--web-console-request-timeout`, `--web-console-connect-timeout`, `--web-console-retry-backoff`, `--web-console-retry-max-backoff`, `--web-console-restoration-backoff`, `--web-console-restore-frame-capacity` | node capability | [web console pacing](#web-console-pacing) |
 | `--cpu-count`, `--memory-limit`, `--node-detection-timeout` | node capability | capacity |
 | `--execution-*`, `--runtime-worker-threads`, `--runtime-thread-stack-size` | node capability | execution |
-| `--client-producer-node-bytes`, `--client-consumer-node-bytes` | node capability | client admission |
 | `--control-plane-*` | node capability | local maintenance and recovery |
 | `--session-*` | node capability | session verification, queues and observations |
 | `--client-link-*` | node capability | producer and consumer forwarding |
@@ -1615,7 +1619,6 @@ not alter a graph's stored execution contract. Each flag has an environment twin
 | `--partition-topology-poll-interval` | 1 s | positive Pulsar partition inspection and topology observer reconciliation cadence; Kafka inspection follows `--control-plane-kafka-partition-watch-interval` |
 | `--syslog-intake-queue-capacity` | 64 frames | positive, within the native channel permit bound; stream intake backpressures when full |
 | `--syslog-read-chunk-bytes` | 8 KiB | positive, addressable bytes per stream read, further limited by the frame bound |
-| `--mqtt-read-ahead-headroom` | 64 publishes | positive, and MQTT's widest Receive Maximum, 65,535, plus it within the native channel permit bound; what every ACK-mode `CONNECT` advertises beyond the acknowledgement window, up to 65,535, the ACK-mode QoS 0 quota, whose overflow is dropped and counted, and the whole `NO ACK` read-ahead |
 
 The Kafka durations and topology polling interval accept at most `u32::MAX` whole seconds. VM programs carry the compiling
 node's resolved settings into prepared regex calls and execution. A program that calls a UDF still
@@ -1672,13 +1675,6 @@ External broker timeouts, connection pools, keep-alive and request behavior rema
 `CONFIG` keys or entity clauses. Read the owning connector section in
 [Ingestors](ingestors.md) or [Emitters](emitters.md) before choosing those values.
 
-The MQTT read-ahead headroom is the host's choice for every MQTT topic ingestor the node runs,
-beside each statement's `ACK PARALLEL MAX`: a larger headroom keeps a connection reading longer
-while the host holds a batch, and in an `ACK` mode lets more QoS 0 publishes wait instead of being
-dropped, at the cost of memory for that many more admitted publishes per connection, each at most
-the client's `max_packet_size`. The connector's declaration names the setting as the capacity of those
-read-ahead buffers, so the [generated capability matrix](connector-capabilities.md) shows it.
-
 ### Membership Capabilities
 
 The membership group holds two local `NodeCapabilities` beside its gossip interval and clock-skew
@@ -1713,8 +1709,6 @@ store, binds a listener or starts a task:
 - The gossip interval and the clock-skew tolerance are each at least one millisecond, and twenty
   gossip intervals fit a duration. The gossip receive queue fits the native channel permit bound
   and the gossip tombstone grace period is positive and at most `u32::MAX` whole seconds.
-- The MQTT read-ahead headroom, beside MQTT's widest Receive Maximum, fits the native channel permit
-  bound.
 - A memory limit and a CPU count, when one is given, are above zero, and so is the node detection
   timeout.
 - The node's tags follow the [tag rules](#tags): at most 64, each key once.
@@ -1901,6 +1895,10 @@ validation and the inventory of TLS stacks the policy governs. The interconnect'
 [fixed contract](cryptography.md#interconnect-tls) that no setting reaches, because nothing a node
 needs to reach the cluster depends on a cluster parameter. Protocol versions and signature schemes
 have no additional cluster parameter.
+
+The `fips` alias selects a list of TLS algorithms. FIPS image qualification reviews the shipped
+image and Nervix-owned services. Customers assess the settings and peers used by their connectors.
+See [Customer connector uses](cryptography.md#customer-connector-uses).
 
 ## Fixed Values And The Source Ratchet
 

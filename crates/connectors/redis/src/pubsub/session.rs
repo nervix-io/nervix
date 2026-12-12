@@ -44,7 +44,7 @@ pub(super) type RedisDecoder = Decoder<AnySendSyncPartialState, PointerOffset<[u
 /// The name and version a command connection tells Redis its client library has, which are the
 /// driver's own: `CLIENT LIST` shows them.
 const DRIVER_NAME: &str = "redis-rs";
-const DRIVER_VERSION: &str = "1.8.1";
+const DRIVER_VERSION: &str = "1.8.4";
 
 /// Whose password a login sends.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

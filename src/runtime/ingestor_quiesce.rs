@@ -2341,7 +2341,7 @@ mod tests {
         runtime.inner.ingestors.insert(
             key.clone(),
             IngestorRuntime {
-                shutdown: shutdown_tx,
+                shutdown: StdArc::new(shutdown_tx),
                 parametrized: Vec::new(),
                 tasks: vec![task],
                 domain_offsets: None,

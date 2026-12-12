@@ -320,8 +320,7 @@ async fn a_node_whose_memory_is_unknown_refuses_to_start_naming_the_memory_limit
     );
 }
 
-/// Data, the four extras and the two database caches must fit the node's memory. The client byte
-/// credit is not part of that total, however large it is set.
+/// Data, the four extras and the two database caches must fit the node's memory.
 #[nervix_primitives::test]
 async fn the_startup_total_is_data_the_four_extras_and_the_database_caches() {
     let scratch = scratch();
@@ -331,10 +330,6 @@ async fn the_startup_total_is_data_the_four_extras_and_the_database_caches() {
         // Twentieths of 1040 MiB are whole mebibytes: Data is 832 MiB and each extra 52 MiB.
         execution: nervix_execution::ExecutionOverrides {
             graph_memory_bytes: Some(ByteUnit::Mebibyte(1040)),
-            ..Default::default()
-        },
-        client_endpoints: crate::runtime::ClientEndpointOverrides {
-            producer_node_bytes: Some(ByteUnit::Mebibyte(800)),
             ..Default::default()
         },
         node_database: nervix_models::DatabaseSettings::resolve(
@@ -358,7 +353,6 @@ async fn the_startup_total_is_data_the_four_extras_and_the_database_caches() {
         panic!("Data, the extras and the caches must fit together: {refused:?}");
     };
     // Data and the four extras are the whole graph memory, 1040 MiB, and the caches add 3 MiB.
-    // The 800 MiB client credit adds nothing.
     assert_eq!(*budgets, ByteUnit::Mebibyte(1043));
     assert_eq!(
         refused.current_context().to_string(),
@@ -385,7 +379,26 @@ async fn the_startup_total_is_data_the_four_extras_and_the_database_caches() {
     }
     .run(None)
     .await
-    .assured("1020 MiB of graph memory and 3 MiB of caches fit 1 GiB, whatever the client credit");
+    .assured("1020 MiB of graph memory and 3 MiB of caches fit 1 GiB");
+}
+
+/// The refusal Sizing A Node quotes: with every default, a 200 MiB node lets its graphs hold
+/// 140 MiB, Data and the four extras, and both database caches, 32 MiB each, bring the total to
+/// 204 MiB.
+#[nervix_primitives::test]
+async fn a_memory_limit_below_the_default_total_is_refused_naming_both_values() {
+    let scratch = scratch();
+    let settings = NodeSettings {
+        capacity: CapacitySettings::resolve(Some(ByteUnit::Mebibyte(200)), None, None)
+            .assured("200 MiB is a memory limit"),
+        ..Default::default()
+    };
+    let refused = refusal(&settings, &scratch.path().join("db"), scratch.path()).await;
+    assert_eq!(
+        refused.current_context().to_string(),
+        "memory-limit (200MiB) cannot hold Data, the four extras and the database caches, 204MiB"
+    );
+    assert!(!scratch.path().join("db").exists());
 }
 
 #[nervix_primitives::test]
