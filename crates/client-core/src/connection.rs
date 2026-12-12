@@ -19,6 +19,7 @@ use std::{
 use arch_into::ArchInto as _;
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use error_stack::{Report, ResultExt as _};
+#[cfg(not(feature = "turmoil"))]
 use hyper_util::client::legacy::connect::HttpConnector;
 use indexmap::IndexSet;
 use meticulous::OptionExt as _;
@@ -33,12 +34,18 @@ use url::Url;
 
 use crate::{ClientCapabilities, error::ClientError};
 
+#[cfg(feature = "turmoil")]
+mod simulated;
+
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum EndpointValidationError {
     #[error("the server URL is not a plain HTTP or HTTPS origin")]
     InvalidOrigin,
     #[error("the server URL does not satisfy the TLS requirement")]
     TlsRequired,
+    #[cfg(feature = "turmoil")]
+    #[error("the simulated client listener requires a cleartext HTTP origin")]
+    SimulatedTls,
 }
 
 impl EndpointValidationError {
@@ -48,6 +55,8 @@ impl EndpointValidationError {
         let failure = match report.current_context() {
             Self::InvalidOrigin => ClientError::InvalidServerEndpoint,
             Self::TlsRequired => ClientError::TlsRequired,
+            #[cfg(feature = "turmoil")]
+            Self::SimulatedTls => ClientError::InvalidServerEndpoint,
         };
         report.change_context(failure)
     }
@@ -400,8 +409,18 @@ impl GrpcConnector {
 
     pub(crate) async fn connect(&self, server: &Url) -> error_stack::Result<Channel, ClientError> {
         let endpoint = self.endpoint(server)?;
+        #[cfg(not(feature = "turmoil"))]
+        let connector = self.http_connector();
+        #[cfg(feature = "turmoil")]
+        let connector = simulated::Dialer::new(
+            self.dns
+                .as_ref()
+                .assured("Client::connect_with_options loads DNS before opening any server channel")
+                .clone(),
+            self.capabilities.connect_timeout(),
+        );
         endpoint
-            .connect_with_connector(self.http_connector())
+            .connect_with_connector(connector)
             .await
             .map_err(|error| Report::new(ClientError::ConnectServer(error)))
     }
@@ -409,6 +428,7 @@ impl GrpcConnector {
     /// The connector every connection of this client dials through: the loaded resolver, the TCP
     /// options, the connection deadline, and how long an attempt to a host name's first address
     /// family runs before its other family is tried too.
+    #[cfg(not(feature = "turmoil"))]
     pub(crate) fn http_connector(&self) -> HttpConnector<DnsResolver> {
         let dns = self
             .dns
@@ -445,6 +465,10 @@ impl GrpcConnector {
             return Err(error_stack::Report::new(
                 EndpointValidationError::TlsRequired,
             ));
+        }
+        #[cfg(feature = "turmoil")]
+        if server.scheme() == "https" {
+            return Err(Report::new(EndpointValidationError::SimulatedTls));
         }
         Ok(())
     }

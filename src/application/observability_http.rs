@@ -17,7 +17,6 @@ use http_body_util::Full;
 use hyper::{
     Method, Request as HyperRequest, Response as HyperResponse, StatusCode,
     body::{Bytes, Incoming as HyperIncoming},
-    service::service_fn,
 };
 use hyper_util::rt::TokioIo;
 use nervix_consensus::Observer;
@@ -28,8 +27,8 @@ use nervix_primitives::{
 use tracing::warn;
 
 use super::{
-    http_endpoint::text_response, node_initialization::NodeInitialization,
-    public_listener::PublicListener,
+    http_endpoint::text_response, listener_io::http_service_fn,
+    node_initialization::NodeInitialization, public_listener::PublicListener,
 };
 
 const OBSERVABILITY_LIVEZ_PATH: &str = "/livez";
@@ -95,7 +94,7 @@ pub(in crate::application) async fn serve_observability_http(
             if let Err(error) = super::listener_io::http_builder(settings)
                 .serve_connection(
                     io,
-                    service_fn(move |request| {
+                    http_service_fn(move |request| {
                         handle_observability_request(
                             consensus.clone(),
                             initialization.clone(),

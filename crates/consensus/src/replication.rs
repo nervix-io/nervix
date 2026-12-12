@@ -40,6 +40,8 @@ use std::{pin::pin, time::Duration};
 
 use arch_into::ArchInto as _;
 use error_stack::Report;
+#[cfg(feature = "turmoil")]
+use futures_util::FutureExt as _;
 use futures_util::{Stream, StreamExt as _, stream::BoxStream};
 use meticulous::OptionExt as _;
 use nervix_execution::{Executor, Reservation};
@@ -749,7 +751,16 @@ impl ProtocolReceiver {
                 Some((request, (items, peer_node_id, charged)))
             },
         );
+        #[cfg(not(feature = "turmoil"))]
         let answers = self.inner.raft.stream_append(requests);
+        // This ingress task belongs to the interconnect runtime. Starting OpenRaft's append
+        // worker here gives it the same seeded context as workers started by the Raft core.
+        #[cfg(feature = "turmoil")]
+        let answers = crate::RaftRuntime::scope(self.inner.simulation_seed, async {
+            self.inner.raft.stream_append(requests)
+        })
+        .now_or_never()
+        .assured("OpenRaft spawns the append worker and returns its stream synchronously");
         let answers = futures_util::stream::unfold(
             (Box::pin(answers), release),
             |(mut answers, mut release)| async move {

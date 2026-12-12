@@ -24,6 +24,11 @@ loom = [
 # Runs Shuttle checks, and selects Shuttle's primitives for the whole graph through
 # nervix-primitives. A crate with Shuttle checks forwards its own `shuttle` feature here.
 shuttle = ["dep:shuttle", "nervix-primitives/shuttle"]
+turmoil = [
+  "dep:turmoil",
+  "nervix-primitives/native",
+  "nervix-primitives/turmoil",
+]
 
 [dependencies]
 # The checkpoint records the schedule a failed execution took, so the failure can be replayed.
@@ -37,3 +42,4 @@ tracing-subscriber = { workspace = true, features = [
   "env-filter",
   "fmt",
 ], optional = true }
+turmoil = { workspace = true, optional = true }

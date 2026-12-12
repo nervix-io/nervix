@@ -852,6 +852,13 @@ bootstrap leader can use surviving peers as authenticated gossip seeds. The stor
 contact hints; current peer identity, incarnation, and endpoint still come from discovery. See
 [Cluster Interconnect](./interconnect.md#listener-and-peer-topology).
 
+The [whole-node Turmoil scenarios](./interconnect-simulation.md#whole-node-scenarios) start the
+normal Raft members with seeded election draws and simulated time. A member also supplies its
+seed when an inbound append stream starts a Raft worker. Each replacement host opens the files
+of the member it replaces. Replayed scenarios establish the observed election,
+replication and application progress under the named faults. The real-process recovery suites
+establish behavior across the durability boundaries and forced process endings above.
+
 ## Observability
 
 The command-history observer projects the applying, finished and expired index lengths and the

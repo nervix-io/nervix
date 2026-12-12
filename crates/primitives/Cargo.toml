@@ -24,6 +24,7 @@ native = [
   "dep:socket2",
   "dep:tokio-stream",
   "dep:tokio-util",
+  "dep:uuid",
 ]
 # The controls a test uses to pause, advance and resume a runtime's clock, so it can measure the
 # elapsed-time behavior of a timer without waiting for it. A native capability that no production
@@ -111,6 +112,7 @@ tokio = { workspace = true, features = [
 tokio-stream = { workspace = true, features = ["net"], optional = true }
 tokio-util = { workspace = true, features = ["rt"], optional = true }
 turmoil = { workspace = true, optional = true }
+uuid = { workspace = true, features = ["v7"], optional = true }
 
 [dev-dependencies]
 criterion = { workspace = true }
