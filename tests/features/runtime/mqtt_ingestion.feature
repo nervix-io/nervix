@@ -722,7 +722,7 @@ Feature: MQTT ingestion
       """
       CREATE UNPACED DOMAIN {{domain}};
       """
-    And MQTT topic "keepalive_noack_out_{{test_id}}" is observed
+    And MQTT topic "keepalive_noack_out_{{test_id}}" is observed at the quality of service it is published with
     When these Plexus statements are executed
       """
       CREATE SCHEMA notification (
@@ -755,7 +755,7 @@ Feature: MQTT ingestion
         PARAMETRIZED BY by_mqtt_notifications
         SET user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
-        CREATE MQTT TOPIC EMITTER mqtt_forward FROM notifications TO mqtt_out TOPIC 'keepalive_noack_out_{{test_id}}' QOS 0 MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 1s ENCODE USING notification_codec
+        CREATE MQTT TOPIC EMITTER mqtt_forward FROM notifications TO mqtt_out TOPIC 'keepalive_noack_out_{{test_id}}' QOS 1 MODE ACK SEQUENTIAL ACK TIMEOUT 5s RETRY POLICY BACKOFF 250ms MAX 1s ENCODE USING notification_codec
         INHERIT ALL
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE SUBSCRIPTION notifications_subscription TO notifications WHERE user_id = 61 OR user_id = 63;
@@ -779,11 +779,18 @@ Feature: MQTT ingestion
     And physical time passes for "20s"
     Then within "5s" the MQTT broker reports client "nervix-cucumber-ingestor-keepalive-noack-in-{{test_id}}" connected with a keep-alive of 10 seconds
     When ingestor "mqtt_notifications" leaves the dispatch pause
-    Then within "30s" the observed broker receives exactly 130 messages
-    And the last observed broker payload contains
+    Then cluster observability metric "nervix_ingestor_read_payloads_total" with labels eventually totals 130
       """
+      domain="{{domain}}"
+      ingestor="mqtt_notifications"
+      """
+    And within "10s" the relay subscription receives payloads
+      """
+      "user_id":61
       "user_id":63
       """
+    # Confirmed output keeps the count independent of best-effort delivery to the observer.
+    And within "30s" the observed broker receives exactly 130 messages
     And within "10s" DESCRIBE INGESTOR "mqtt_notifications" on the leader node contains
       """
       nervix_ingestor_transport_redeliveries_total: 0
