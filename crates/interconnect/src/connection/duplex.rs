@@ -37,7 +37,7 @@ use futures_util::{Stream, StreamExt as _};
 use h2::{Reason, RecvStream, SendStream, server};
 use http::{Method, Request, Response, StatusCode, Version};
 use meticulous::{OptionExt as _, ResultExt as _};
-use nervix_execution::{ChargedBytes, Executor, MemoryClass, Reservation};
+use nervix_execution::{Charge, ChargedBytes, Executor, Reservation};
 use nervix_models::ClusterNodeName;
 use nervix_primitives::{
     sync::{
@@ -119,14 +119,14 @@ pub(crate) struct FrameReader {
     frame_limit: u64,
     charge: Reservation,
     executor: Executor,
-    class: MemoryClass,
+    class: Charge,
     finished: bool,
 }
 
 impl FrameReader {
     pub(crate) async fn open(
         executor: &Executor,
-        class: MemoryClass,
+        class: Charge,
         frame_limit: u64,
         body: RecvStream,
     ) -> Result<Self, Report<TransportError>> {
@@ -731,7 +731,7 @@ impl ClientConnection {
                 )?;
                 let message = read_body(
                     &state.executor,
-                    class.memory_class(),
+                    class.charge(),
                     declared,
                     response.into_body(),
                 )
@@ -789,8 +789,7 @@ impl TransportState {
             .open_duplex_raw(self, DUPLEX_PATH, class, body, end_with_opening, deadline)
             .await?;
         let frame_limit = class.payload_limit(&self.executor);
-        let reader =
-            FrameReader::open(&self.executor, class.memory_class(), frame_limit, body).await?;
+        let reader = FrameReader::open(&self.executor, class.charge(), frame_limit, body).await?;
         let hold = Arc::new(DuplexHold {
             _lease: lease,
             _admission: admission,
@@ -829,7 +828,7 @@ impl TransportState {
         // opening holds part of the class, so the peer's reset ends those waits with the stream.
         let receiving = async {
             let mut reader =
-                FrameReader::open(&self.executor, class.memory_class(), frame_limit, body).await?;
+                FrameReader::open(&self.executor, class.charge(), frame_limit, body).await?;
             let opening = reader.next_frame().await?;
             Ok::<_, Report<TransportError>>((reader, opening))
         };
@@ -847,11 +846,7 @@ impl TransportState {
         };
         let opening = until_reset(
             &mut respond,
-            wire::decode_rkyv_payload::<RequestEnvelope>(
-                &self.executor,
-                class.memory_class(),
-                opening,
-            ),
+            wire::decode_rkyv_payload::<RequestEnvelope>(&self.executor, class.charge(), opening),
         )
         .await;
         let opening = match opening {

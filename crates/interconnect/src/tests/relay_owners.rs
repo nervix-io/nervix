@@ -61,7 +61,7 @@ async fn remote_relay_frame_cost() {
                 unit: nervix_models::Unit::SINGLE,
                 key: nervix_models::RemoteBranchKey::Unparametrized,
                 batch_ipc: executor
-                    .try_charge_owned(MemoryClass::Relay, bytes.clone())
+                    .try_charge_owned(nervix_execution::DataKind::Transfer, bytes.clone())
                     .assured("one Arrow frame fits the relay budget"),
                 metadata: Vec::new(),
                 acks: Vec::new(),
@@ -158,7 +158,7 @@ async fn peer_departure_reclaims_an_admitted_relays_capacity() {
         unit: nervix_models::Unit::SINGLE,
         key: nervix_models::RemoteBranchKey::Unparametrized,
         batch_ipc: Executor::default()
-            .try_charge_owned(MemoryClass::Relay, vec![1])
+            .try_charge_owned(nervix_execution::DataKind::Transfer, vec![1])
             .assured("one byte fits the fixture's relay budget"),
         metadata: Vec::new(),
         acks: Vec::new(),
@@ -219,7 +219,7 @@ fn turnover_payload(
         unit: nervix_models::Unit::SINGLE,
         key: nervix_models::RemoteBranchKey::Unparametrized,
         batch_ipc: Executor::default()
-            .try_charge_owned(MemoryClass::Relay, vec![1])
+            .try_charge_owned(nervix_execution::DataKind::Transfer, vec![1])
             .assured("one byte fits the fixture's relay budget"),
         metadata: Vec::new(),
         acks: Vec::new(),
@@ -354,7 +354,7 @@ async fn a_receiver_charges_every_channel_watermark_until_its_retention_passes()
     }
     assert_eq!(pair.transport_b.snapshot().relay_channel_watermarks, 6);
     assert_eq!(
-        pair.executor_b.snapshot().relay_memory.reserved_bytes,
+        pair.executor_b.snapshot().data.total_bytes,
         6 * crate::connection::RelayChannelWatermarks::watermark_charge(),
         "the receiver holds exactly the charge of the six watermarks it keeps"
     );
@@ -382,7 +382,7 @@ async fn a_receiver_charges_every_channel_watermark_until_its_retention_passes()
         loop {
             nervix_primitives::task::consume_budget().await;
             let watermarks = pair.transport_b.snapshot().relay_channel_watermarks;
-            let reserved = pair.executor_b.snapshot().relay_memory.reserved_bytes;
+            let reserved = pair.executor_b.snapshot().data.total_bytes;
             // The six channels shared one retention, so one retired-channel floor stays charged.
             if watermarks == 0
                 && reserved == crate::connection::RelayChannelWatermarks::floor_charge()
@@ -447,15 +447,26 @@ async fn a_receiver_charges_every_channel_watermark_until_its_retention_passes()
 async fn a_cancellation_that_fences_a_position_waits_for_its_watermark_charge() {
     let pair = connected_transports().await;
     let timing = nervix_models::RemoteAckTiming::default();
-    let relay_memory = pair.executor_b.memory(MemoryClass::Relay);
-    let room = relay_memory
-        .capacity_bytes
-        .checked_sub(relay_memory.reserved_bytes)
-        .verified("a budget never reserves more than its capacity");
-    let occupied = pair
-        .executor_b
-        .try_reserve(MemoryClass::Relay, room)
-        .assured("an idle receiver's relay budget takes all of its room");
+    // A fence is a transfer's bookkeeping: it waits only once Data and the Transfer Extra are
+    // both full.
+    let data = pair.executor_b.data_memory();
+    let room = data
+        .limits
+        .data
+        .as_u64()
+        .checked_sub(data.total_bytes)
+        .verified("an idle receiver's total is within Data");
+    let occupied = (
+        pair.executor_b
+            .try_reserve(nervix_execution::DataKind::Source, room)
+            .assured("an idle receiver's Data takes all of its room"),
+        pair.executor_b
+            .try_reserve(
+                nervix_execution::DataKind::Transfer,
+                data.limits.transfer_extra.as_u64(),
+            )
+            .assured("an idle receiver's Transfer Extra takes all of its room"),
+    );
     let delivery = RelayDelivery {
         channel_incarnation: [9; 16],
         sequence: 0,

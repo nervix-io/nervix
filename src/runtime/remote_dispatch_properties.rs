@@ -19,7 +19,7 @@ use std::collections::BTreeMap;
 
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_arbitrary::{Arbitrary, Domain};
-use nervix_execution::{ChargedBytes, MemoryClass};
+use nervix_execution::ChargedBytes;
 use nervix_interconnect::{RelayDelivery, RelayMessagePosition, RelayPayload};
 use nervix_models::{
     AckMode, ClusterNodeName, DomainName, RelayName, RemoteAckRegistration, RemoteRuntimeField,
@@ -323,12 +323,12 @@ fn a_decoded_body_keeps_its_bytes_and_columns_charged_and_returns_the_rest_of_it
             .checked_add(decode_room)
             .assured("a bounded body and its decode room fit in u64");
         let grant = executor
-            .try_reserve(MemoryClass::Relay, granted)
-            .assured("an idle relay budget takes one grant");
+            .try_reserve(nervix_execution::DataKind::Arriving, granted)
+            .assured("an idle Data takes one grant");
         // The body arrives as a grant delivers it: charged for its own bytes and the room to
         // decode them. Replacing the sender's body returns that body's own charge.
         payload.batch_ipc = ChargedBytes::from_owned(body, grant);
-        assert_eq!(executor.memory(MemoryClass::Relay).reserved_bytes, granted);
+        assert_eq!(executor.data_memory().total_bytes, granted);
 
         let decoded = receiver
             .decode_remote_rows(&case.schema.compiled, &mut payload)
@@ -343,9 +343,9 @@ fn a_decoded_body_keeps_its_bytes_and_columns_charged_and_returns_the_rest_of_it
             kept < granted,
             "decoding a bounded body needs less than its grant"
         );
-        assert_eq!(executor.memory(MemoryClass::Relay).reserved_bytes, kept);
+        assert_eq!(executor.data_memory().total_bytes, kept);
         drop(payload);
-        assert_eq!(executor.memory(MemoryClass::Relay).reserved_bytes, 0);
+        assert_eq!(executor.data_memory().total_bytes, 0);
     });
 }
 

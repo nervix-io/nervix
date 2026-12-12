@@ -93,7 +93,7 @@ fn payload(case: RelayCase, sender: &Transport) -> RelayPayload {
 
 fn relay_payload(delivery: RelayDelivery, ack_id: u64, sender: &Transport) -> RelayPayload {
     let batch_ipc = Executor::default()
-        .try_charge_owned(MemoryClass::Relay, arrow_batch())
+        .try_charge_owned(DataKind::Transfer, arrow_batch())
         .assured("the Arrow fixture fits the relay memory budget");
     RelayPayload {
         ack_timing: nervix_models::RemoteAckTiming::default(),
@@ -462,6 +462,164 @@ fn relay_reconciliation_and_cancellation_survive_lost_replies() {
         };
         scenario.check(fault_config, |run| exercise_relay(case, run));
     }
+}
+
+/// A relay sent to a receiver whose Data is full, on today's grant path: the receiver's grant
+/// reserves the delivery as an arriving batch, which waits in line holding nothing while Data has no
+/// room, and the delivery is admitted once the receiver's room returns.
+fn exercise_receiver_at_data(run: ScenarioRun) -> Result<(), SimulationError> {
+    const DELIVERY: RelayDelivery = RelayDelivery {
+        channel_incarnation: [131; 16],
+        sequence: 0,
+    };
+    const ACK_ID: u64 = 131;
+    let seed = run.seed();
+    let server_trace = run.trace();
+    let client_trace = run.trace();
+    let authority = Authority::new();
+    let server_credentials = authority.issue("server");
+    let client_credentials = authority.issue("client");
+    let (ready_tx, ready_rx) = watch::channel(false);
+    let (done_tx, done_rx) = watch::channel(false);
+    let (finished_tx, finished_rx) = watch::channel(0_usize);
+    run.simulate(move |simulation| {
+        let server_finished = finished_tx.clone();
+        simulation.host("server", move || {
+            let credentials = server_credentials.clone();
+            let ready = ready_tx.clone();
+            let mut done = done_rx.clone();
+            let finished = server_finished.clone();
+            let trace = server_trace.clone();
+            async move {
+                let result = HostSupervisor::run(async move {
+                    let executor = Executor::default();
+                    let waits = CapacityWaits::new();
+                    // Every byte of Data is taken before the transport serves anything, so the
+                    // grant finds no room for the delivery.
+                    let filled = executor
+                        .try_reserve(DataKind::Source, executor.data_limits().data.as_u64())
+                        .assured("an idle receiver takes the whole of its Data");
+                    let (server, mut incoming) = bind_with_incoming_on(
+                        "server",
+                        credentials,
+                        seed,
+                        TransportOptions::default(),
+                        executor.reporting_waits_to(&waits),
+                    )
+                    .await;
+                    let live = ["client", "server"]
+                        .into_iter()
+                        .map(|name| {
+                            ClusterNodeName::parse(name).assured("fixture node name is valid")
+                        })
+                        .collect::<BTreeSet<_>>();
+                    server.replace_live_nodes(&live);
+                    ready.send_replace(true);
+                    nervix_primitives::time::timeout(HOST_DEADLINE, waits.began())
+                        .await
+                        .assured("the grant waits for room in the receiver's Data");
+                    assert_eq!(
+                        executor.data_memory().waiting_of(DataKind::Arriving),
+                        1,
+                        "the grant waits as a batch arriving from another node"
+                    );
+                    assert!(
+                        incoming.try_recv().is_err(),
+                        "nothing is admitted while Data has no room for the delivery"
+                    );
+                    trace.record("server", "the grant waits for room in Data");
+                    drop(filled);
+                    trace.record("server", "the receiver's Data has room again");
+                    let envelope = nervix_primitives::time::timeout(HOST_DEADLINE, incoming.recv())
+                        .await
+                        .assured("the delivery reaches the receiver once its Data has room")
+                        .assured("the relay receiver remains open");
+                    let Envelope::RelayPayload(ref body) = envelope.envelope else {
+                        panic!("the relay channel carries a relay payload");
+                    };
+                    assert_eq!(body.delivery, DELIVERY);
+                    assert_eq!(decode_arrow(&body.batch_ipc), 3);
+                    assert_eq!(
+                        envelope
+                            .relay_admission
+                            .assured("relay has admission token")
+                            .admit(),
+                        RelayAdmissionDecision::Admitted
+                    );
+                    trace.record("server", "the delivery is admitted");
+                    wait_for(&mut done).await;
+                    assert_eq!(
+                        executor.data_memory().refused,
+                        0,
+                        "the receiver refused nothing for want of room"
+                    );
+                    server.shutdown(super::teardown_ceiling()).await;
+                    Ok::<(), io::Error>(())
+                })
+                .await;
+                finished.send_modify(|count| {
+                    *count = count.checked_add(1).assured("two fixture hosts finish")
+                });
+                result
+            }
+        });
+        let client_finished = finished_tx.clone();
+        simulation.host("client", move || {
+            let credentials = client_credentials.clone();
+            let mut ready = ready_rx.clone();
+            let done = done_tx.clone();
+            let finished = client_finished.clone();
+            let trace = client_trace.clone();
+            async move {
+                let result = HostSupervisor::run(async move {
+                    let (client, _incoming) = bind_with_incoming(
+                        "client",
+                        credentials,
+                        seed.checked_add(1).assured("fixture seed fits"),
+                    )
+                    .await;
+                    let peer =
+                        ClusterNodeName::parse("server").assured("fixture node name is valid");
+                    client.replace_live_nodes(&BTreeSet::from([
+                        client.node_id().clone(),
+                        peer.clone(),
+                    ]));
+                    wait_for(&mut ready).await;
+                    register_peer(&client, "server").await;
+                    let body = relay_payload(DELIVERY, ACK_ID, &client);
+                    client
+                        .send(&peer, Envelope::RelayPayload(body))
+                        .await
+                        .assured("the delivery is sent once the receiver has room for it");
+                    trace.record("client", "the delivery the receiver held is sent");
+                    done.send_replace(true);
+                    client.shutdown(super::teardown_ceiling()).await;
+                    Ok::<(), io::Error>(())
+                })
+                .await;
+                finished.send_modify(|count| {
+                    *count = count.checked_add(1).assured("two fixture hosts finish")
+                });
+                result
+            }
+        });
+        simulation.client("observer", async move {
+            let mut finished = finished_rx;
+            wait_for_count(&mut finished, 2).await;
+            Ok(())
+        });
+    })
+}
+
+#[test]
+fn a_relay_to_a_receiver_at_data_waits_and_is_admitted_once_room_returns() {
+    let scenario = Scenario {
+        name: "relay to a receiver at Data",
+        fault_plan: "fill the receiver's Data before the relay is sent, release it once the \
+                     grant waits for room; no fault on the link",
+        seeds: &[131],
+    };
+    scenario.check(fault_config, exercise_receiver_at_data);
 }
 
 /// One partition's delivery of a partitioned relay: the unit it names, its own channel and its

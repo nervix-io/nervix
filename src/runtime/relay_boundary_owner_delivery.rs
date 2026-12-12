@@ -30,6 +30,15 @@
 use super::*;
 use crate::runtime::remote_dispatch::RemoteDispatchError;
 
+/// The producer an owner delivery is made for: its own lifetime when it has one, and its unit's
+/// executor, bound to that unit's quiesce scope, which the delivery encodes its body and stores its
+/// records through.
+#[derive(Clone, Copy)]
+pub(in crate::runtime) struct DeliveryProducer<'a> {
+    pub(in crate::runtime) lifetime: Option<&'a CancellationToken>,
+    pub(in crate::runtime) executor: &'a Executor,
+}
+
 /// How a delivery of a batch to the owner of its relay unit on another node ended.
 #[derive(Debug)]
 pub(in crate::runtime) enum OwnerDelivery {
@@ -85,15 +94,20 @@ impl RelayBoundaryServices {
         relay: &RelayName,
         batch: &RelayRecordBatch,
         unit: Unit,
+        executor: &Executor,
     ) -> OwnerDelivery {
         let branch = self.channels.bind_relay(&batch.key, unit);
-        self.dispatch_to_owner_through(domain, relay, unit, batch, &branch, None)
+        let producer = DeliveryProducer {
+            lifetime: None,
+            executor,
+        };
+        self.dispatch_to_owner_through(domain, relay, unit, batch, &branch, producer)
             .await
     }
 
     /// Delivers `batch` to the owner of `unit` on another node through the channels of the branch
-    /// incarnation `branch`, as [`Self::dispatch_to_owner`] does, for the producer whose own
-    /// lifetime `producer_lifetime` names when it has one.
+    /// incarnation `branch`, as [`Self::dispatch_to_owner`] does, for `producer`: within its own
+    /// lifetime when it has one, encoding the body and storing the records through its executor.
     pub(super) async fn dispatch_to_owner_through(
         &self,
         domain: &DomainName,
@@ -101,12 +115,12 @@ impl RelayBoundaryServices {
         unit: Unit,
         batch: &RelayRecordBatch,
         branch: &RelayBranchChannels,
-        producer_lifetime: Option<&CancellationToken>,
+        producer: DeliveryProducer<'_>,
     ) -> OwnerDelivery {
         self.remote_ack_timing
             .keep_alive_while_pending(
                 batch,
-                self.deliver_to_owner(domain, relay, unit, batch, branch, producer_lifetime),
+                self.deliver_to_owner(domain, relay, unit, batch, branch, producer),
             )
             .await
     }
@@ -118,8 +132,9 @@ impl RelayBoundaryServices {
         unit: Unit,
         batch: &RelayRecordBatch,
         branch: &RelayBranchChannels,
-        producer_lifetime: Option<&CancellationToken>,
+        producer: DeliveryProducer<'_>,
     ) -> OwnerDelivery {
+        let producer_lifetime = producer.lifetime;
         // A batch on its way to the relay's owner on another node waits for that owner to take
         // it, through every gate, encoding and attempt, until the delivery ends.
         let _waiting = self.fanout.held_messages().wait_for_room(batch);
@@ -158,7 +173,7 @@ impl RelayBoundaryServices {
         // The channel is taken under the gates, so it belongs to the route the owner above was
         // read from, including a route change the gates held this delivery back for.
         let ingress_slot = branch.ingress();
-        let channel = RelayDeliveryChannel::new(&ingress_slot, producer_lifetime);
+        let channel = RelayDeliveryChannel::new(&ingress_slot, producer_lifetime, producer.executor);
         let Some(slot) = channel
             .while_producer_lives(channel.slot.lock_for_delivery())
             .await
@@ -177,6 +192,7 @@ impl RelayBoundaryServices {
             .collect();
         let storage = dispatcher
             .store_pending_acks(
+                channel.executor(),
                 &owner_node,
                 forwarded,
                 deadline,
@@ -211,7 +227,7 @@ impl RelayBoundaryServices {
                 return OwnerDelivery::Failed(Box::new(batch.clone()));
             }
         };
-        let encoding = batch.batch.encode_arrow_ipc(dispatcher.executor());
+        let encoding = batch.batch.encode_arrow_ipc(channel.executor());
         let batch_ipc = match channel.while_producer_lives(encoding).await {
             Some(Ok(bytes)) => bytes.held_as(&dispatcher.held_deliveries),
             Some(Err(error)) => {

@@ -32,7 +32,7 @@ pub enum ListenerSettingsError {
     BufferTooSmall,
     #[error("listener accept retry delay is invalid")]
     AcceptRetryDelay,
-    #[error("HTTP body and read scratch exceed the intake memory budget of {capacity} bytes")]
+    #[error("two HTTP bodies and their read scratch exceed Data, {capacity} bytes")]
     InputExceedsMemory { capacity: u64 },
     #[error("{name} must be from {minimum} through {maximum} bytes")]
     Http2Window {

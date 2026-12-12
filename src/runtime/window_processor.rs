@@ -1270,7 +1270,10 @@ pub(super) async fn evaluate_window_aggregate(
         }
         // Qualify the complete emitted row before any route can publish it. The maintained IPC
         // writer owns the encoded limit; its typed error stays a window emission failure.
-        let encoded = batch.encode_arrow_ipc(executor).await.map_err(|error| {
+        let encoded = batch
+            .encode_arrow_ipc_as(executor, nervix_execution::DataKind::Completion)
+            .await
+            .map_err(|error| {
             window_output_with_partial(
                 error.change_context(WindowProcessorError::CollectionOutput),
                 super::message_error::finalized_partial_output(&batch, 0),

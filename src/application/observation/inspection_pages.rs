@@ -308,7 +308,9 @@ impl ReadShares {
             .split(self.census)
             .verified("the charge holds the census beside the pages' share");
         Ok(ReadMemory {
-            pages: executor.allowance_of(pages),
+            pages: executor
+                .allowance_of(pages)
+                .verified("the pages' share was split from a charge of the state-read class"),
             census: Some(census),
         })
     }

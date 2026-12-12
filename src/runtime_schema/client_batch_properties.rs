@@ -149,7 +149,7 @@ fn bolero_producer_batches_decode_to_the_submitted_rows() {
                 }
             });
             assert_eq!(
-                executor.snapshot().relay_memory.reserved_bytes,
+                executor.snapshot().data.total_bytes,
                 0,
                 "no decode charge outlives its batch"
             );

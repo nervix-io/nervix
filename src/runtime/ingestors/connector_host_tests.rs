@@ -17,7 +17,6 @@ use nervix_connector::{
     DomainOffsetInitialization, DomainOffsetPosition, DomainOffsetResult, DomainOffsetServices,
     DomainOffsetStart, DomainOffsets, HostServiceError,
 };
-use nervix_execution::MemoryClass;
 
 use super::{
     data_path_tests::{UnfoldingDomain, WAITING_INTAKE},
@@ -110,21 +109,13 @@ async fn a_connector_reaches_its_nodes_own_services_through_its_handle() {
     let handle = connector_host.handle();
     let mut events = fixture.runtime.events().subscribe();
 
-    let before = fixture
-        .runtime
-        .executor()
-        .memory(MemoryClass::Intake)
-        .reserved_bytes;
+    let before = fixture.runtime.executor().data_memory().total_bytes;
     let charge = handle
         .executor()
-        .try_reserve(MemoryClass::Intake, 64)
-        .expect("the fixture's intake class has room for sixty-four bytes");
+        .try_reserve(nervix_execution::DataKind::Source, 64)
+        .expect("the fixture's Data has room for sixty-four bytes");
     assert_eq!(
-        fixture
-            .runtime
-            .executor()
-            .memory(MemoryClass::Intake)
-            .reserved_bytes,
+        fixture.runtime.executor().data_memory().total_bytes,
         before + 64,
         "a charge taken through the handle is a charge on the node's executor"
     );

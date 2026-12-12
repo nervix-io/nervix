@@ -126,9 +126,7 @@ pub use crate::{
     capacity_waits::CapacityWaits,
     cooperative::{COOPERATIVE_UNIT_BYTES, COOPERATIVE_UNIT_ITEMS, CooperativeUnits, yield_unit},
     cpu_semaphore::{CpuSemaphore, CpuSemaphoreSnapshot},
-    data::{
-        DataExtra, DataKind, DataLimits, DataSnapshot, QuiesceEngagement, QuiesceScope,
-    },
+    data::{DataExtra, DataKind, DataLimits, DataSnapshot, QuiesceEngagement, QuiesceScope},
     executor::{
         ADMISSION_TOKEN_BYTES, CpuForm, DeferredBlockingCleanup, ExecutionFailure, Executor,
         ExecutorSnapshot, INLINE_JOB_BYTES,

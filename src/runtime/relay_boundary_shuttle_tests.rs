@@ -242,6 +242,7 @@ fn shuttle_a_partition_handoff_fences_its_delivery_and_materialized_reads_while_
                             &before,
                             &ConfiguredFaultInjection::default(),
                             &owner_stop,
+                            &nervix_execution::Executor::default(),
                         )
                         .await
                 });
@@ -289,6 +290,7 @@ fn shuttle_a_partition_handoff_fences_its_delivery_and_materialized_reads_while_
                         &after,
                         &ConfiguredFaultInjection::default(),
                         &watch::channel(false).1,
+                        &nervix_execution::Executor::default(),
                     )
                     .await
                     .assured("the sibling is never fenced by the moving partition");
@@ -416,6 +418,7 @@ fn shuttle_emitter_instances_receive_only_their_partitions_while_a_sibling_moves
                                 &batch,
                                 &ConfiguredFaultInjection::default(),
                                 &owner_stop,
+                                &nervix_execution::Executor::default(),
                             )
                             .await;
                         results.push((unit, result.is_ok()));
@@ -547,6 +550,7 @@ fn shuttle_owner_fanout_waits_for_an_attached_consumer_move_and_is_acknowledged(
                             &batch,
                             &ConfiguredFaultInjection::default(),
                             &owner_stop,
+                            &nervix_execution::Executor::default(),
                         )
                         .await
                 });
@@ -607,6 +611,7 @@ fn shuttle_owner_fanout_waits_for_an_attached_consumer_move_and_is_acknowledged(
                         &retry,
                         &ConfiguredFaultInjection::default(),
                         &watch::channel(false).1,
+                        &nervix_execution::Executor::default(),
                     )
                     .await
                     .assured("a released gate admits a retry to its live sibling");
@@ -837,6 +842,7 @@ fn shuttle_a_batch_held_through_a_failed_swap_reaches_the_restored_consumer_once
                                     &batch,
                                     &ConfiguredFaultInjection::default(),
                                     &owner_stop,
+                                    &nervix_execution::Executor::default(),
                                 )
                                 .await
                         });
@@ -952,6 +958,7 @@ fn shuttle_a_swap_fence_never_waits_for_a_producer_that_waits_for_the_owner_buff
                                 &batch,
                                 &ConfiguredFaultInjection::default(),
                                 &owner_stop,
+                                &nervix_execution::Executor::default(),
                             )
                             .await
                             .assured("the relay keeps its one attached consumer");

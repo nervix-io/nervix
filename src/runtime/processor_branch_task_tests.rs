@@ -192,7 +192,7 @@ async fn waiting_branch_task_for_test(
         let _command_rx = command_rx;
         let _ended = ended;
         let charge = executor
-            .try_reserve(nervix_execution::MemoryClass::Relay, 1)
+            .try_reserve(nervix_execution::DataKind::Completion, 1)
             .assured("the test's accepted job has one byte of working memory");
         let mut run = Box::pin(executor.run_behind(
             nervix_execution::CpuSemaphore::DataPath,
@@ -298,7 +298,7 @@ async fn an_enforced_stop_ends_a_waiting_branch_with_a_full_command_queue_at_onc
     ended
         .await
         .expect_err("ending the task drops its unsent completion guard");
-    assert_eq!(executor.snapshot().relay_memory.reserved_bytes, 0);
+    assert_eq!(executor.snapshot().data.total_bytes, 0);
     filled.release().await;
     assert_eq!(executor.snapshot().data_path.waiting, 0);
 }
@@ -336,7 +336,7 @@ mod accepted_work_shuttle {
                     )
                     .await;
                     let (entry, ended) = waiting_branch_task_for_test(&executor).await;
-                    assert_eq!(executor.snapshot().relay_memory.reserved_bytes, 1);
+                    assert_eq!(executor.snapshot().data.total_bytes, 1);
                     let mut instances = ProcessorBranches::new();
                     let at = Timestamp::from_unix_nanos(0);
                     drop(instances.insert_restored(None, at, 1, ProcessorBranchSlot::Live(entry)));
@@ -376,14 +376,14 @@ mod accepted_work_shuttle {
                     // A later requester must obtain the returned place; a counter alone
                     // would miss a semaphore permit stranded by a cancelled queue waiter.
                     let probe = executor
-                        .try_reserve(nervix_execution::MemoryClass::Relay, 1)
+                        .try_reserve(nervix_execution::DataKind::Completion, 1)
                         .assured("the probe's one-byte charge fits");
                     executor
                         .run_behind(nervix_execution::CpuSemaphore::DataPath, probe, |_, _| ())
                         .await
                         .assured("ending the branch withdraws its actual waiting job");
                     let snapshot = executor.snapshot();
-                    assert_eq!(snapshot.relay_memory.reserved_bytes, 0);
+                    assert_eq!(snapshot.data.total_bytes, 0);
                     assert_eq!(snapshot.bulk_memory.reserved_bytes, 0);
                     assert_eq!(snapshot.data_path.running, 0);
                     assert_eq!(snapshot.data_path.waiting, 0);

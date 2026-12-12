@@ -245,13 +245,13 @@ impl UnfoldingDomain {
             .assured("a running ingestor holds its quiesce control")
     }
 
-    /// Waits until a payload's unfolding reaches the fully held data-path semaphore. It charges the
-    /// payload's memory before it asks the semaphore for a permit, and the fill charges none.
+    /// Waits until a payload's unfolding reaches the fully held data-path semaphore: it charges the
+    /// payload's memory and then waits for a permit behind the fill's own waiting job.
     async fn reach_unfolding(&self) {
         nervix_primitives::time::timeout(Duration::from_secs(10), async {
             loop {
                 let snapshot = self.executor.snapshot();
-                if snapshot.relay_memory.reserved_bytes > 0 {
+                if snapshot.semaphore(CpuSemaphore::DataPath).waiting > 1 {
                     return;
                 }
                 nervix_primitives::task::yield_now().await;
@@ -463,7 +463,7 @@ async fn a_polls_line_counts_only_the_batches_not_taken_in_yet() {
     let executor = fixture.executor.clone();
     let holder = nervix_primitives::task::spawn(async move {
         let reservation = executor
-            .try_reserve(nervix_execution::MemoryClass::Relay, 0)
+            .try_reserve(nervix_execution::DataKind::Completion, 0)
             .expect("an empty charge fits");
         executor
             .run_behind(

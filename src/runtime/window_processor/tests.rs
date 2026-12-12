@@ -1382,7 +1382,7 @@ async fn accepted_work_window_keeps_rows_and_accumulators_while_waiting() {
         1025,
         "abandoning a wait does not partially admit rows"
     );
-    assert_eq!(executor.snapshot().relay_memory.reserved_bytes, 0);
+    assert_eq!(executor.snapshot().data.total_bytes, 0);
     filled.release().await;
 }
 
@@ -1420,7 +1420,7 @@ async fn accepted_work_window_emission_keeps_rows_and_accumulators_while_waiting
     assert!(futures_util::poll!(waiting.as_mut()).is_pending());
     drop(waiting);
     assert_eq!(window.state.entries.len(), 2);
-    assert_eq!(executor.snapshot().relay_memory.reserved_bytes, 0);
+    assert_eq!(executor.snapshot().data.total_bytes, 0);
     filled.release().await;
 }
 

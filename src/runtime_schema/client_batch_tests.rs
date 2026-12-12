@@ -16,7 +16,7 @@ use arrow_schema::{DataType, Field, Schema};
 use bytes::Bytes;
 use flatbuffers::FlatBufferBuilder;
 use meticulous::{OptionExt as _, ResultExt as _};
-use nervix_execution::{Executor, MemoryClass, Reservation};
+use nervix_execution::{DataKind, Executor};
 use nervix_models::{
     ClientBatchDefect, CreateSchema, FieldName, ParseAsType, SchemaField, SchemaName,
 };
@@ -615,15 +615,12 @@ async fn columns_that_break_their_type_are_invalid_data() {
     );
 }
 
-/// A node whose relay memory is full holds a batch back until room frees and then decodes it: a
-/// full class is no reason to answer the producer `Busy`.
+/// A node whose Data is full holds a batch back until room frees and then decodes it: a full Data
+/// is no reason to answer the producer `Busy`.
 #[nervix_primitives::test]
-async fn a_node_without_relay_memory_holds_the_batch_until_room_frees() {
+async fn a_node_whose_data_is_full_holds_the_batch_until_room_frees() {
     let executor = Executor::default();
-    let mut held = Vec::<Reservation>::new();
-    while let Ok(reservation) = executor.try_reserve(MemoryClass::Relay, 1024 * 1024) {
-        held.push(reservation);
-    }
+    let held = crate::runtime::fill_room_for(&executor, DataKind::Source);
     let body = stream(&arrow_schema(), &[batch_of(arrow_schema(), &[1])]);
     let schema = schema();
     let mut decoding =
@@ -632,10 +629,10 @@ async fn a_node_without_relay_memory_holds_the_batch_until_room_frees() {
         nervix_primitives::time::timeout(std::time::Duration::from_millis(200), decoding.as_mut())
             .await
             .is_err(),
-        "a full relay class holds the batch back instead of answering it busy"
+        "a full Data holds the batch back instead of answering it busy"
     );
     drop(held);
     decoding
         .await
-        .assured("the batch decodes once its class has room");
+        .assured("the batch decodes once Data has room");
 }

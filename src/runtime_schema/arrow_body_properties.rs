@@ -19,7 +19,7 @@ use arrow_ipc::writer::StreamWriter;
 use arrow_schema::Schema as ArrowSchema;
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_arbitrary::{Arbitrary, Domain};
-use nervix_execution::{ChargedBytes, ExecutionConfig, Executor, MemoryClass, OperationLimits};
+use nervix_execution::{ChargedBytes, DataKind, ExecutionConfig, Executor, OperationLimits};
 use nervix_primitives::sync::StdArc;
 use rstest::rstest;
 use ubyte::ByteUnit;
@@ -88,8 +88,8 @@ fn property_runtime() -> nervix_primitives::runtime::Runtime {
 
 fn charged(executor: &Executor, bytes: Vec<u8>) -> ChargedBytes {
     executor
-        .try_charge_owned(MemoryClass::Relay, bytes)
-        .assured("a bounded test body fits the relay budget")
+        .try_charge_owned(DataKind::Arriving, bytes)
+        .assured("a bounded test body fits Data")
 }
 
 /// The batch `sections` copies of `rows` decode into when a decoder concatenates them.
@@ -193,8 +193,8 @@ fn bolero_arrow_bodies_restore_every_column_value_and_null() {
             });
             let snapshot = executor.snapshot();
             assert_eq!(
-                snapshot.relay_memory.reserved_bytes, 0,
-                "no relay charge outlives its body"
+                snapshot.data.total_bytes, 0,
+                "no charge in the node's total outlives its body"
             );
             assert_eq!(
                 snapshot.bulk_memory.reserved_bytes, 0,
@@ -244,8 +244,8 @@ fn bolero_damaged_arrow_bodies_are_refused_typed_or_decode_canonically() {
             });
             let snapshot = executor.snapshot();
             assert_eq!(
-                snapshot.relay_memory.reserved_bytes, 0,
-                "no relay charge outlives its body"
+                snapshot.data.total_bytes, 0,
+                "no charge in the node's total outlives its body"
             );
             assert_eq!(
                 snapshot.bulk_memory.reserved_bytes, 0,

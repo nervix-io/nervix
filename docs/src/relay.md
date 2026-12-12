@@ -291,9 +291,9 @@ partition waits once its owner buffer and the fixed dispatch slots leading to it
 the relay's other partitions keep flowing. A producer waits for room in a full owner buffer before
 its batch enters the relay, so a change that fences the relay never waits for a producer that waits
 for the owner. A producer on another node also
-waits while the owner has no relay memory left for the acknowledgement watches of the rows it
+waits while the owner's total has no room left for the acknowledgement watches of the rows it
 sends, until the owner has reported enough earlier rows, or for the grant of its next delivery, and
-while its own node has no relay memory left to store the acknowledgements of the rows it sends; see
+while its own node's total has no room left to store the acknowledgements of the rows it sends; see
 [Capacity Planning](./capacity-planning.md) and
 [Held Deliveries](./interconnect.md#held-deliveries).
 
@@ -525,8 +525,7 @@ This is still recovery-oriented state, not transactional exactly-once storage.
 
 ## Runtime Capacity And Snapshots
 
-Nervix resolves materialized row-view metadata against the relay memory budget at both capture and
-restore. The same bound applies to branch identity metadata; streamed record sections remain
+Nervix resolves materialized row-view metadata against Data at both capture and restore. The same bound applies to branch identity metadata; streamed record sections remain
 independently charged and bounded. Temporary snapshots use the node's validated staging quotas,
 and chunk readers and writers use the executor bulk chunk bound. Configure these capacities and
 remote delivery timing through [Node Settings](node-settings.md#data-plane-runtime-policy-and-capacity).

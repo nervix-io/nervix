@@ -509,7 +509,7 @@ async fn a_batch_the_node_cannot_unfold_now_waits_for_a_data_path_permit() {
     // The first payload's piece is charged before its job asks the fully held semaphore for a
     // permit.
     timeout(Duration::from_secs(10), async {
-        while executor.snapshot().relay_memory.reserved_bytes == 0 {
+        while executor.snapshot().data.total_bytes == 0 {
             nervix_primitives::task::yield_now().await;
         }
     })
@@ -1340,7 +1340,7 @@ async fn parametrized_entrypoint_batch_groups_and_filters_each_branch() {
     // poll without a data-path permit, and the charge came back with them.
     let snapshot = executor.snapshot();
     assert_eq!(snapshot.semaphore(CpuSemaphore::DataPath).admitted, 0);
-    assert_eq!(snapshot.relay_memory.reserved_bytes, 0);
+    assert_eq!(snapshot.data.total_bytes, 0);
 }
 
 #[nervix_primitives::test]
@@ -1377,6 +1377,7 @@ async fn parametrized_root_without_children_acks_success() {
     let mut root = BranchRuntime {
         key: root_key.clone(),
         remote_ack_timing: runtime.remote_ack_timing().clone(),
+        executor: runtime.executor().clone(),
         runtime: runtime.clone(),
         domain: root_domain.clone(),
         routing: None,
@@ -1392,6 +1393,7 @@ async fn parametrized_root_without_children_acks_success() {
             root_relay.clone(),
             ConcreteRelayRuntime::new(ConcreteRelayRuntimeBuild {
                 delivery_lifetime: CancellationToken::new(),
+                executor: runtime.executor().clone(),
                 runtime,
                 domain: root_domain,
                 relay: root_relay,
@@ -2061,12 +2063,10 @@ async fn ingestor_and_reingestor_routes_apply_size_boundaries_independently_per_
 #[nervix_primitives::test]
 async fn accepted_work_parametrized_input_waits_for_room_and_keeps_its_acknowledgements() {
     let executor = single_worker_executor();
-    let held = executor
-        .try_reserve(
-            MemoryClass::Relay,
-            executor.memory(MemoryClass::Relay).available_bytes(),
-        )
-        .assured("the idle relay class admits all its free room");
+    let held = crate::runtime::fill_room_for(
+        &executor,
+        nervix_execution::DataKind::Completion,
+    );
 
     let ack_timing = SharedRemoteAckTiming::default();
     let mut prepared = Box::pin(prepare_parametrized_entrypoint_input(
@@ -2078,13 +2078,13 @@ async fn accepted_work_parametrized_input_waits_for_room_and_keeps_its_acknowled
 
     assert!(
         futures_util::poll!(prepared.as_mut()).is_pending(),
-        "accepted input must wait for relay room without failing or losing its acknowledgements"
+        "accepted input must wait for room without failing or losing its acknowledgements"
     );
     drop(held);
 
     let branches = prepared
         .await
-        .assured("the input is valid and the relay class has room again");
+        .assured("the input is valid and the total has room again");
     assert_eq!(branches.len(), 1);
     let batch = branches
         .into_iter()
@@ -2093,18 +2093,16 @@ async fn accepted_work_parametrized_input_waits_for_room_and_keeps_its_acknowled
         .assured("the input's only branch is valid");
     assert_eq!(batch.message_count(), 1);
     assert_eq!(batch.acks.len(), 1);
-    assert_eq!(executor.snapshot().relay_memory.reserved_bytes, 0);
+    assert_eq!(executor.snapshot().data.total_bytes, 0);
 }
 
 #[nervix_primitives::test]
 async fn accepted_work_branch_input_keeps_acknowledgements_alive_during_wait() {
     let executor = single_worker_executor();
-    let held = executor
-        .try_reserve(
-            MemoryClass::Relay,
-            executor.memory(MemoryClass::Relay).available_bytes(),
-        )
-        .assured("the idle relay class admits all its free room");
+    let held = crate::runtime::fill_room_for(
+        &executor,
+        nervix_execution::DataKind::Completion,
+    );
     let (acks, mut completion) = AckSet::root();
     let row = parametrized_input("acme", 10);
     let mut input = RelayRecordBatch::concat(vec![row.clone(), row.clone(), row])
@@ -2133,7 +2131,7 @@ async fn accepted_work_branch_input_keeps_acknowledgements_alive_during_wait() {
     drop(held);
     let branches = prepared
         .await
-        .assured("the input completes after relay room frees");
+        .assured("the input completes after room frees");
     for branch in branches {
         let branch = branch.assured("the retained branch is valid");
         assert_eq!(branch.message_count(), 3);
@@ -2170,7 +2168,7 @@ async fn an_unfolding_payload_runs_behind_the_data_path_semaphore() {
     assert_eq!(data_path.admitted, 1);
     assert_eq!(data_path.completed, 1);
     assert_eq!(
-        snapshot.relay_memory.reserved_bytes, 0,
+        snapshot.data.total_bytes, 0,
         "the job's charge goes back once its messages are appended"
     );
 }

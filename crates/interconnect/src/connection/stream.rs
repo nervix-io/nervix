@@ -100,7 +100,7 @@ impl IncomingByteStream {
             .verified("the chunk's length was measured when it was received");
         let reservation = match self
             .executor
-            .reserve(self.class.memory_class(), chunk_bytes)
+            .reserve(self.class.charge(), chunk_bytes)
             .await
         {
             Ok(reservation) => reservation,
@@ -312,7 +312,7 @@ impl TransportState {
             declared_length(request.headers(), class.control_body_limit(&self.executor))?;
         let reading = read_body_to_decode(
             &self.executor,
-            class.memory_class(),
+            class.charge(),
             declared,
             request.into_body(),
         );

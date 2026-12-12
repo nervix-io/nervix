@@ -40,7 +40,9 @@ use http::{Method, Request, StatusCode, Version};
 use imbl::{GenericHashMap, shared_ptr::DefaultSharedPtr};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_dns::{LookupShare, OperationBudget};
-use nervix_execution::{BudgetedBuffer, ChargedBytes, Executor, MemoryClass, Reservation};
+use nervix_execution::{
+    BudgetedBuffer, ChargedBytes, DataKind, Executor, MemoryClass, Reservation,
+};
 use nervix_models::{
     ClusterNodeName, CoordinationIdentity, NodeEndpoint, RemoteAckOutcome, RemoteAckRegistration,
 };
@@ -2051,7 +2053,7 @@ impl TransportState {
                     // encoding back.
                     let bytes = wire::encode_rkyv(
                         &self.executor,
-                        class.memory_class(),
+                        class.charge(),
                         class.control_body_limit(&self.executor),
                         ack,
                     )
@@ -2079,7 +2081,7 @@ impl TransportState {
                     }
                     let bytes = wire::encode_rkyv(
                         &self.executor,
-                        class.memory_class(),
+                        class.charge(),
                         class.control_body_limit(&self.executor),
                         control,
                     )

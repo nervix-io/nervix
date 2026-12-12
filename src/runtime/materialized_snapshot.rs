@@ -1514,7 +1514,7 @@ impl RestoredMaterializedSnapshot {
         let header = cursor.take_header(executor, semaphore).await?;
         let identity_limit = executor.limits().snapshot_record_bytes.as_u64();
         let section_limit = executor.limits().snapshot_section_bytes.as_u64();
-        let relay_capacity = executor.memory(MemoryClass::Relay).capacity_bytes;
+        let relay_capacity = executor.data_limits().data.as_u64();
         let layout = header.metadata_layout(rows, relay_capacity)?;
         let metadata_bytes = layout.metadata_bytes.max(1);
         let mut retained = share

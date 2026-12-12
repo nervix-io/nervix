@@ -3041,26 +3041,27 @@ with `BulkReceiveWindowUnbacked`, which carries the window and the budget as num
 
 The interconnect validates and bounds the wire request before its operation handler runs. A delivery
 correlation that has no free position reports `CorrelationCapacity`; an exhausted generation reports
-`CorrelationIdentityExhausted`. Record storage the sender's relay budget has no room for waits for
-room before the delivery's body is encoded, because that lack of room is temporary, and reports
-`CorrelationMemory`, with the budget's typed `AdmissionError` beneath it, only when it is larger
-than the whole budget or still without room when the delivery's five-minute bound has passed. A
+`CorrelationIdentityExhausted`. Record storage the sender's total has no room for waits for room,
+as transfer work, before the delivery's body is encoded, because that lack of room is temporary,
+and reports `CorrelationMemory`, with the typed `AdmissionError` beneath it, only when it is larger
+than transfer work may ever hold or still without room when the delivery's five-minute bound has
+passed. A
 receiver that cannot issue a relay grant answers with a typed `RelayGrantRefusal`, never an HTTP
 status, and the sender decides from the refusal's class, a method of the refusal, without reading
-any text. A grant request waits for the relay memory its reading, decoding and operation need, as
-one charge taken while the grant holds nothing of the budget, for as long as its sender declared it
+any text. A grant request waits for the room in Data its reading, decoding and operation need, as
+one charge taken while the grant holds nothing of the node's total, for as long as its sender declared it
 may be held: half the delivery's dispatch timeout. A grant still without room when that wait ends
 is answered with the memory refusal, a capacity refusal the delivery is held back on, and so are an
-operation larger than the whole relay budget and a budget closed because the node stops. The sender's transport reports the refusal as
+operation larger than Data and a total closed because the node stops. The sender's transport reports the refusal as
 `TransportError::RelayGrantRefused`. A capacity refusal is temporary: the delivery is held back, the
 refusal counts as the receiver's progress, and the sender asks for the grant again. A permanent
 refusal fails the delivery at once with `RemoteDispatchError::GrantRefused`, which names the target
 and the refusal and keeps the transport report beneath it. A delivery still held when its bound
 passes fails with `AdmissionTotalTimeout`, with the last capacity refusal beneath it. A receiver
-whose relay budget has no room for a batch's acknowledgement watches holds the batch back unadmitted
+whose total has no room for a batch's acknowledgement watches holds the batch back unadmitted
 rather than failing it, because that lack of room is temporary. It reports `RemoteAckAdmission`,
 with the typed `AdmissionError` beneath it rather than rendered into its own text, only for watches
-larger than the whole budget or a hold still without room when the five-minute admission bound has
+larger than transfer work may ever hold or a hold still without room when the five-minute admission bound has
 passed, before runtime admission. These refusals judge no payload and preserve ingestor retry
 ownership. Ending a registered delivery before admission or shutting its owner down resolves its
 held shares negatively once. Stale generations and registrar runs are ordinary unmatched reports

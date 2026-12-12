@@ -1338,6 +1338,28 @@ impl ChargedBytes {
         }
     }
 
+    /// The whole allocation and the charge that backs it, when this handle is the allocation's
+    /// only one and covers all of it; otherwise the handle back. The bytes are not copied: the
+    /// charge goes on covering them for as long as its holder keeps it.
+    pub fn into_owned(self) -> Result<(Vec<u8>, Reservation), Self> {
+        if self.start != 0 || self.end != self.allocation.bytes.len() {
+            return Err(self);
+        }
+        let Self {
+            allocation,
+            start,
+            end,
+        } = self;
+        match Arc::try_unwrap(allocation) {
+            Ok(ChargedAllocation { bytes, reservation }) => Ok((bytes, reservation)),
+            Err(allocation) => Err(Self {
+                allocation,
+                start,
+                end,
+            }),
+        }
+    }
+
     /// Return to its class the charge this allocation holds beyond its own bytes and `additional`
     /// bytes more, when this handle is the allocation's only one.
     ///

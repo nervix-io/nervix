@@ -169,11 +169,8 @@ async fn an_open_waits_for_state_read_room_while_it_holds_no_bulk_charge() {
         records: summary.records,
         groups: summary.groups,
     }
-    .metadata_layout(
-        RestoredRows::Relay,
-        executor.memory(MemoryClass::Relay).capacity_bytes,
-    )
-    .assured("the header's records fit the relay budget")
+    .metadata_layout(RestoredRows::Relay, executor.data_limits().data.as_u64())
+    .assured("the header's records fit Data")
     .metadata_bytes
     .max(1);
     let capacity = executor.memory(MemoryClass::StateRead).capacity_bytes;

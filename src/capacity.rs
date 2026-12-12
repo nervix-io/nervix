@@ -49,6 +49,15 @@ pub enum CpuDetection {
     Resolved(Option<NonZeroU64>),
 }
 
+/// Whether the node detects its memory as it starts, or its composition root supplies what the
+/// platform reported.
+#[derive(Debug, Clone, Copy, Default)]
+pub enum MemoryDetection {
+    #[default]
+    Pending,
+    Resolved(DetectedMemory),
+}
+
 /// The parallel CPU capacity of this process, detected with its control-group quota by default.
 pub struct CpuCount;
 
@@ -226,7 +235,8 @@ pub enum NodeMemory {
     Configured(ByteUnit),
     /// The operating system reported it.
     Detected(ByteUnit),
-    /// Neither gave one, so nothing can be checked against it.
+    /// Neither gave one. Data and the extras are shares of the node's memory, so the node
+    /// refuses to start and names `memory-limit`.
     Unknown,
 }
 

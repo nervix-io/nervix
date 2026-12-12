@@ -202,7 +202,7 @@ fn bolero_host_envelopes_preserve_views_owned_bytes_and_sidecars() {
                     view.to_owned().assured("valid sidecars become owned"),
                     original
                 );
-                let retained = WasmEnvelope::decode_owned(encoded)
+                let retained = WasmEnvelope::decode_owned(bytes::Bytes::from(encoded))
                     .assured("the host retains its output bytes");
                 assert_eq!(retained, host);
                 let clone = retained.clone();

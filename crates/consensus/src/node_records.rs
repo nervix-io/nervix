@@ -234,6 +234,11 @@ mod tests {
                         nervix_arbitrary::Domain::Vocabulary,
                     )
                     .node_cpu_permit_capabilities(),
+                    data_memory: nervix_arbitrary::Arbitrary::new(
+                        &[],
+                        nervix_arbitrary::Domain::Vocabulary,
+                    )
+                    .node_data_memory_capabilities(),
                     runtime: nervix_models::DataPlaneSettings::default().capabilities(),
                     shutdown: nervix_models::ShutdownSettings::default().capabilities(),
                     interconnect: nervix_interconnect::TransportSettings::default().capabilities(),

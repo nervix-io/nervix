@@ -26,7 +26,8 @@ use bytes::Bytes;
 use error_stack::{Report, ResultExt as _};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_execution::{
-    AdmissionError, Cancellation, CpuSemaphore, ExecutionError, Executor, MemoryClass, Reservation,
+    AdmissionError, Cancellation, Charge, CpuSemaphore, DataKind, ExecutionError, Executor,
+    Reservation,
 };
 use nervix_jaq::{
     CompiledJaqProgram, JaqFormatError, JaqInput, JaqProgramError, JaqStreamingFormat, PieceReach,
@@ -707,7 +708,7 @@ impl PayloadDecoding {
         let whole = matches!(self.input, DecodingInput::Whole { .. });
         self.input = DecodingInput::Ended;
         let cause = Report::new(AdmissionError::ExceedsBudget {
-            class: MemoryClass::Relay.as_str(),
+            class: Charge::from(DataKind::Source).as_str(),
             requested,
             capacity,
         })
@@ -1261,13 +1262,13 @@ impl PayloadDecoding {
                 PieceChoice::Done(set) => {
                     return Ok(ChargedSet {
                         set,
-                        charge: executor.charge_nothing(MemoryClass::Relay),
+                        charge: executor.charge_nothing(DataKind::Source),
                     });
                 }
             };
             let piece_bytes: u64 = span.bytes.arch_into();
             let reservation = match executor
-                .reserve(MemoryClass::Relay, share.max(piece_bytes))
+                .reserve(DataKind::Source, share.max(piece_bytes))
                 .await
             {
                 Ok(reservation) => reservation,
@@ -1289,7 +1290,7 @@ impl PayloadDecoding {
                     let set = state.refused(requested, capacity);
                     return Ok(ChargedSet {
                         set,
-                        charge: executor.charge_nothing(MemoryClass::Relay),
+                        charge: executor.charge_nothing(DataKind::Source),
                     });
                 }
             };
@@ -1328,7 +1329,7 @@ impl PayloadDecoding {
                 }
                 UnfoldStep::Again => {}
                 UnfoldStep::Short { needed } => {
-                    share = executor.next_share(MemoryClass::Relay, reservation.bytes(), needed);
+                    share = executor.next_share(DataKind::Source, reservation.bytes(), needed);
                 }
                 UnfoldStep::Cancelled => {
                     return Err(SourcedStop::Decoding(DecodingStopped::Cancelled));
@@ -1356,7 +1357,7 @@ impl PayloadDecoding {
                 PieceChoice::Read(span) => {
                     let piece =
                         Bytes::copy_from_slice(&payload[span.start..span.start + span.bytes]);
-                    let mut charge = executor.charge_nothing(MemoryClass::Relay);
+                    let mut charge = executor.charge_nothing(DataKind::Source);
                     let limit = SetLimit {
                         messages: usize::MAX,
                         before_position: None,

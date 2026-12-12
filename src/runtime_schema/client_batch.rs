@@ -32,7 +32,7 @@ use arrow_schema::{DataType as ArrowDataType, Schema as ArrowSchema};
 use bytes::Bytes;
 use error_stack::{Report, ResultExt as _};
 use meticulous::OptionExt as _;
-use nervix_execution::{CpuForm, CpuSemaphore, ExecutionError, Executor, MemoryClass};
+use nervix_execution::{CpuForm, CpuSemaphore, DataKind, ExecutionError, Executor};
 use nervix_models::ClientBatchDefect;
 use nervix_primitives::sync::StdArc;
 use thiserror::Error;
@@ -281,7 +281,7 @@ impl CompiledSchema {
             .assured("a batch within its producer's byte grant is far below half of u64::MAX")
             .min(decoded_limit);
         let reservation = executor
-            .reserve(MemoryClass::Relay, charge)
+            .reserve(DataKind::Source, charge)
             .await
             .change_context(ClientBatchError::Busy)?;
         let expected = StdArc::clone(&self.arrow_schema);

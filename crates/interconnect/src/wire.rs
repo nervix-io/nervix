@@ -19,8 +19,8 @@ use std::num::NonZeroUsize;
 use arch_into::ArchInto as _;
 use error_stack::Report;
 use nervix_execution::{
-    Attempt, BudgetedBuffer, Cancellation, ChargedBytes, CpuForm, CpuSemaphore, Executor,
-    MemoryClass, Reservation,
+    Attempt, BudgetedBuffer, Cancellation, Charge, ChargedBytes, CpuForm, CpuSemaphore, Executor,
+    Reservation,
 };
 use nervix_models::{
     ClusterNodeName, NodePrerequisites, PrerequisiteMismatch, WireContractFingerprint,
@@ -60,8 +60,8 @@ const INITIAL_MESSAGE_CHARGE: u64 = 4 * 1024;
     )
 )]
 pub const WIRE_CONTRACT: WireContractFingerprint = WireContractFingerprint::from_digest([
-    0x89, 0xed, 0x24, 0x1c, 0x69, 0xe0, 0x49, 0xb2, 0xbe, 0x10, 0x27, 0x5d, 0x10, 0x24, 0xe4, 0x50,
-    0x44, 0xc3, 0x82, 0x8f, 0xde, 0x3b, 0xda, 0x65, 0x41, 0x84, 0x91, 0xd6, 0x60, 0x1d, 0x97, 0x6b,
+    0x0d, 0x02, 0xb4, 0x4c, 0x07, 0xdd, 0x09, 0xb6, 0xeb, 0xe6, 0x87, 0xa9, 0x78, 0x50, 0x0b, 0x47,
+    0x8b, 0x68, 0xff, 0xe9, 0x2b, 0x6b, 0xe7, 0x31, 0x05, 0xc1, 0xb0, 0x9c, 0x60, 0x33, 0x0a, 0x7a,
 ]);
 
 /// The first message of every connection: who dials, for which pool, and everything the dialing
@@ -311,7 +311,7 @@ const WIRE_SEMAPHORE: CpuSemaphore = CpuSemaphore::DataPath;
 /// output larger than its limit or its whole class fails.
 async fn encode_rkyv_buffer<T>(
     executor: &Executor,
-    class: MemoryClass,
+    class: Charge,
     limit: u64,
     value: T,
 ) -> Result<BudgetedBuffer, Report<TransportError>>
@@ -346,7 +346,7 @@ async fn encode_rkyv_buffer_within<T>(
 where
     T: Send + 'static + for<'a, 'b> Serialize<MessageSerializer<'a, 'b>>,
 {
-    let class = reservation.class();
+    let class = reservation.charge();
     let encoding = RkyvEncoding { value };
     let attempt = executor
         .run(
@@ -379,20 +379,21 @@ pub(crate) async fn encode_stream_request(
 ) -> Result<ChargedBytes, Report<TransportError>> {
     let class = envelope.request.class;
     let limit = class.control_body_limit(executor);
-    let buffer = encode_rkyv_buffer(executor, class.memory_class(), limit, envelope).await?;
+    let buffer = encode_rkyv_buffer(executor, class.charge(), limit, envelope).await?;
     Ok(ChargedBytes::from_buffer(buffer))
 }
 
 /// Serialize one typed value directly into a budgeted writer, in [`WIRE_FORM`].
 pub(crate) async fn encode_rkyv<T>(
     executor: &Executor,
-    class: MemoryClass,
+    class: impl Into<Charge>,
     limit: u64,
     value: T,
 ) -> Result<ChargedBytes, Report<TransportError>>
 where
     T: Send + 'static + for<'a, 'b> Serialize<MessageSerializer<'a, 'b>>,
 {
+    let class: Charge = class.into();
     let buffer = encode_rkyv_buffer(executor, class, limit, value).await?;
     Ok(ChargedBytes::from_buffer(buffer))
 }
@@ -434,7 +435,7 @@ pub(crate) async fn until_ended<T>(
 /// left to answer. A failure `ended` reports instead is returned as it is.
 pub(crate) async fn encode_answer<T>(
     executor: &Executor,
-    class: MemoryClass,
+    class: impl Into<Charge>,
     limit: u64,
     value: T,
     ended: impl Future<Output = Result<(), Report<TransportError>>>,
@@ -442,6 +443,7 @@ pub(crate) async fn encode_answer<T>(
 where
     T: Send + 'static + for<'a, 'b> Serialize<MessageSerializer<'a, 'b>>,
 {
+    let class: Charge = class.into();
     let encoding = encode_rkyv(executor, class, limit, value);
     match until_ended(ended, encoding).await? {
         Some(encoded) => Ok(AnswerEncoding::Encoded(encoded)),
@@ -452,13 +454,14 @@ where
 /// Serialize a nested typed-request value while retaining its charge beside the resulting Vec.
 pub(crate) async fn encode_rkyv_payload<T>(
     executor: &Executor,
-    class: MemoryClass,
+    class: impl Into<Charge>,
     limit: u64,
     value: T,
 ) -> Result<EncodedPayload, Report<TransportError>>
 where
     T: Send + 'static + for<'a, 'b> Serialize<MessageSerializer<'a, 'b>>,
 {
+    let class: Charge = class.into();
     let buffer = encode_rkyv_buffer(executor, class, limit, value).await?;
     let (bytes, reservation) = buffer.into_parts();
     Ok(EncodedPayload { bytes, reservation })
@@ -562,7 +565,7 @@ where
 /// kind, its stream. A request it serves keeps its stream open until its handler answers.
 pub(crate) async fn decode_rkyv_payload<T>(
     executor: &Executor,
-    class: MemoryClass,
+    class: impl Into<Charge>,
     bytes: Vec<u8>,
 ) -> Result<Decoded<T>, Report<TransportError>>
 where
@@ -570,6 +573,7 @@ where
     T::Archived: for<'a> rkyv::bytecheck::CheckBytes<rkyv::api::high::HighValidator<'a, RkyvError>>
         + rkyv::Deserialize<T, rkyv::api::high::HighDeserializer<RkyvError>>,
 {
+    let class: Charge = class.into();
     let length: u64 = bytes.len().arch_into();
     let whole = length.checked_mul(2).ok_or_else(|| {
         Report::new(TransportError::Decode(format!(

@@ -48,6 +48,9 @@ pub(crate) struct StopLedgerEntry {
     /// The domain's start version when the stop that this teardown serves ended it.
     start_version: u64,
     progress: StopLedgerProgress,
+    /// The domain's units held for the stop's drain from its beginning until its teardown ends,
+    /// so the work the drain finishes may go on into the Quiesce Extra.
+    quiesce: Arc<Vec<nervix_execution::QuiesceEngagement>>,
 }
 
 /// How far one node's teardown of a stopped domain has come.
@@ -442,6 +445,7 @@ impl Runtime {
             StopLedgerEntry {
                 start_version: teardown.start_version,
                 progress: StopLedgerProgress::Begun,
+                quiesce: Arc::new(self.engage_domain_quiesce(Some(domain))),
             },
         );
     }
@@ -471,11 +475,19 @@ impl Runtime {
     /// Records what the teardown of `domain` is about to cut, until the stop's owner collects it.
     pub(in crate::runtime) fn record_stop_cuts(&self, domain: &DomainName, teardown: StopTeardown) {
         let cuts = self.teardown_cuts(domain, teardown);
+        // The drain the stop began goes on until its teardown ends, so its units stay held.
+        let quiesce = match self.inner.stop_ledgers.get(domain) {
+            Some(entry) if entry.start_version == teardown.start_version => {
+                Arc::clone(&entry.quiesce)
+            }
+            _ => Arc::new(self.engage_domain_quiesce(Some(domain))),
+        };
         self.inner.stop_ledgers.insert(
             domain.clone(),
             StopLedgerEntry {
                 start_version: teardown.start_version,
                 progress: StopLedgerProgress::Recorded(cuts),
+                quiesce,
             },
         );
     }
@@ -521,6 +533,8 @@ impl Runtime {
             && entry.start_version == teardown.start_version
         {
             entry.progress.torn_down();
+            // The teardown ended, and with it the drain that held the domain's units.
+            entry.quiesce = Arc::new(Vec::new());
         }
     }
 

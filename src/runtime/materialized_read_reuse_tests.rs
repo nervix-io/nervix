@@ -747,10 +747,10 @@ async fn unchanged_remote_generations_transfer_once_and_replaced_contents_are_re
             .reader
             .inner
             .executor
-            .memory(MemoryClass::Relay)
-            .reserved_bytes,
+            .data_memory()
+            .total_bytes,
         0,
-        "an idle retained read leaves live relay capacity available"
+        "an idle retained read leaves Data available"
     );
     let memory = fixture
         .reader
@@ -884,20 +884,13 @@ async fn unchanged_remote_generations_transfer_once_and_replaced_contents_are_re
             > 0,
         "an active uncached view retains its independent source-read admission"
     );
-    let relay_capacity = fixture
-        .reader
-        .inner
-        .executor
-        .memory(MemoryClass::Relay)
-        .capacity_bytes;
+    let data = fixture.reader.inner.executor.data_limits().data.as_u64();
     let live_work = fixture
         .reader
         .inner
         .executor
-        .try_reserve(MemoryClass::Relay, relay_capacity)
-        .expect(
-            "an active uncached source read leaves relay admission for evaluation and dispatch",
-        );
+        .try_reserve(nervix_execution::DataKind::Source, data)
+        .expect("an active uncached source read leaves Data for evaluation and dispatch");
     drop(live_work);
     drop(uncached);
     assert_eq!(
@@ -923,10 +916,10 @@ async fn unchanged_remote_generations_transfer_once_and_replaced_contents_are_re
                 .reader
                 .inner
                 .executor
-                .memory(MemoryClass::Relay)
-                .reserved_bytes,
+                .data_memory()
+                .total_bytes,
             0,
-            "consuming an uncached read returns its transient relay charge"
+            "consuming an uncached read returns its transient charge in the node's total"
         );
     }
     assert!(

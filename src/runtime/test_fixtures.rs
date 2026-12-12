@@ -851,14 +851,15 @@ pub(super) async fn wasm_input_for_records(
     let batch = super::RelayRecordBatch::from_messages(Arc::clone(schema), messages)
         .expect("test relay batch must build");
     let mut next_token = 1;
-    wasm_envelope_from_relay_batch(
+    let input = wasm_envelope_from_relay_batch(
         &Executor::default(),
         &SharedRemoteAckTiming::default(),
         &batch,
         &mut next_token,
     )
     .await
-    .expect("WASM input envelope must build")
+    .expect("WASM input envelope must build");
+    (input.envelope, input.ack_map)
 }
 
 pub(super) async fn wasm_input_for_values(
@@ -1532,6 +1533,7 @@ pub(super) fn emitter_context() -> EmitterConnectorContext {
         remote_ack_timing: runtime.remote_ack_timing().clone(),
         task_end: nervix_primitives::sync::CancellationToken::new(),
         lost_in_flight: None,
+        executor: runtime.executor().clone(),
         runtime,
         clock: test_domain_clock(&domain),
         domain,
@@ -1704,8 +1706,7 @@ async fn accepted_work_with_full_cpu_place<F: std::future::Future>(
     expect_zero_charge: bool,
 ) -> F::Output {
     let filled = FilledCpuPlace::fill(executor, place).await;
-    let reserved =
-        |snapshot: nervix_execution::ExecutorSnapshot| snapshot.relay_memory.reserved_bytes;
+    let reserved = |snapshot: nervix_execution::ExecutorSnapshot| snapshot.data.total_bytes;
     let baseline = reserved(executor.snapshot());
     let mut future = std::pin::pin!(future);
     let mut first = None;
@@ -1737,6 +1738,34 @@ async fn accepted_work_with_full_cpu_place<F: std::future::Future>(
     }
 }
 
+/// Takes all of the room work of `kind` may use on `executor` now, the free room of Data and the
+/// kind's own extra beside it when it has one, so the next request of that kind waits in line until
+/// the reservations drop.
+pub(crate) fn fill_room_for(
+    executor: &Executor,
+    kind: nervix_execution::DataKind,
+) -> Vec<nervix_execution::Reservation> {
+    let limits = executor.data_limits();
+    let free = limits
+        .data
+        .as_u64()
+        .checked_sub(executor.data_memory().total_bytes)
+        .expect("the fixture fills a total that is within Data");
+    let mut held = vec![
+        executor
+            .try_reserve(nervix_execution::DataKind::Source, free)
+            .expect("the fixture takes exactly the free room of Data"),
+    ];
+    if let Some(extra) = kind.extra() {
+        held.push(
+            executor
+                .try_reserve(kind, limits.extra(extra).as_u64())
+                .expect("the kind takes exactly its whole extra above a full Data"),
+        );
+    }
+    held
+}
+
 /// The only permit of one CPU semaphore of a [`single_worker_executor`], held with one job waiting
 /// behind it, so the next job submitted behind that semaphore waits too.
 pub(crate) struct FilledCpuPlace {
@@ -1752,15 +1781,15 @@ impl FilledCpuPlace {
         Self::fill_with_charge(
             executor,
             place.into(),
-            nervix_execution::MemoryClass::Relay,
+            nervix_execution::DataKind::Completion.into(),
             0,
         )
         .await
     }
 
     /// The modeled semaphore requires positive acquisitions. These dummy jobs take the admission
-    /// token of Bulk memory each, leaving the real branch's Relay accounting independently
-    /// observable.
+    /// token of Bulk memory each, leaving the real branch's charges in the node's total
+    /// independently observable.
     #[cfg(feature = "shuttle")]
     pub(crate) async fn fill_with_bulk_charge(
         executor: &Executor,
@@ -1769,7 +1798,7 @@ impl FilledCpuPlace {
         Self::fill_with_charge(
             executor,
             place.into(),
-            nervix_execution::MemoryClass::Bulk,
+            nervix_execution::MemoryClass::Bulk.into(),
             nervix_execution::ADMISSION_TOKEN_BYTES,
         )
         .await
@@ -1778,7 +1807,7 @@ impl FilledCpuPlace {
     async fn fill_with_charge(
         executor: &Executor,
         place: CpuPlace,
-        memory: nervix_execution::MemoryClass,
+        memory: nervix_execution::Charge,
         bytes: u64,
     ) -> Self {
         let (release, held) = nervix_primitives::sync::blocking::mpsc::channel::<()>();

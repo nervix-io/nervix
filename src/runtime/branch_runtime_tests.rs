@@ -441,6 +441,7 @@ async fn ownership_handoff_flushes_the_route_before_freezing_its_state() {
     let (_route_sender, route_input) = mpsc::channel(TWO_ITEM_TEST_CHANNEL_CAPACITY);
     let (stop, stop_rx) = watch::channel(None);
     let mut route_task = IngestorRouteTask {
+        executor: runtime.executor().clone(),
         remote_ack_timing: runtime.remote_ack_timing().clone(),
         held: super::held_batches::HeldBatchLine::detached(
             nervix_models::HeldMemoryHolder::Buffers,
@@ -595,6 +596,7 @@ async fn force_flush_releases_held_ingestor_route_buffers() {
     let (route_sender, route_input) = mpsc::channel(TWO_ITEM_TEST_CHANNEL_CAPACITY);
     let (stop, stop_rx) = watch::channel(None);
     let route_task = IngestorRouteTask {
+        executor: runtime.executor().clone(),
         remote_ack_timing: runtime.remote_ack_timing().clone(),
         held: super::held_batches::HeldBatchLine::detached(
             nervix_models::HeldMemoryHolder::Buffers,

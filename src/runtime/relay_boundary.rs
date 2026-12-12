@@ -44,7 +44,7 @@ pub(super) use routed::{
 
 #[path = "relay_boundary_owner_delivery.rs"]
 mod owner_delivery;
-pub(super) use owner_delivery::OwnerDelivery;
+pub(super) use owner_delivery::{DeliveryProducer, OwnerDelivery};
 
 #[cfg(all(test, feature = "shuttle"))]
 #[path = "relay_boundary_shuttle_tests.rs"]
@@ -215,6 +215,9 @@ pub(super) struct ConcreteRelayRuntime {
     unit: Result<Unit, RelayPartitionError>,
     channels: RelayProducerChannels,
     delivery_lifetime: CancellationToken,
+    /// The producing unit's executor, bound to its quiesce scope, which this producer's deliveries
+    /// to another node reserve through.
+    executor: Executor,
 }
 
 enum RelayProducerChannels {
@@ -229,6 +232,8 @@ pub(super) struct ConcreteRelayRuntimeBuild {
     pub(super) relay: RelayName,
     pub(super) services: Arc<RelayBoundaryServices>,
     pub(super) delivery_lifetime: CancellationToken,
+    /// The producing unit's executor, bound to its quiesce scope.
+    pub(super) executor: Executor,
 }
 
 #[derive(Debug)]
@@ -656,6 +661,9 @@ pub(super) struct RelayOwnerBranchState {
     domain_clock: Option<DomainClock>,
     /// Turns true when this owner is told to stop; a fan-out a swap holds back stops waiting then.
     pub(super) owner_stop: watch::Receiver<bool>,
+    /// The relay unit's executor, bound to its quiesce scope, which this owner's deliveries to the
+    /// relay's consumers on other nodes reserve through.
+    pub(super) executor: Executor,
 }
 
 impl RelayOwnerBranchState {
@@ -2167,6 +2175,7 @@ impl RelayBoundaryServices {
         batch: &RelayRecordBatch,
         fault_injection: &ConfiguredFaultInjection,
         owner_stop: &watch::Receiver<bool>,
+        executor: &Executor,
     ) -> RelayDispatchResult {
         fault_injection
             .pause_owner_relay_fanout_if_armed(domain)
@@ -2195,7 +2204,7 @@ impl RelayBoundaryServices {
             return Err(failed);
         }
         let result = self
-            .dispatch_remote_runtime_consumers(domain, unit, batch)
+            .dispatch_remote_runtime_consumers(domain, unit, batch, executor)
             .await;
         batch.ack_success();
         result
@@ -2263,6 +2272,7 @@ impl ConcreteRelayRuntime {
             relay,
             services,
             delivery_lifetime,
+            executor,
         } = build;
         let unit = services
             .partitioning
@@ -2281,6 +2291,7 @@ impl ConcreteRelayRuntime {
             unit,
             channels,
             delivery_lifetime,
+            executor,
         }
     }
 
@@ -2390,7 +2401,10 @@ impl ConcreteRelayRuntime {
                     unit,
                     pending,
                     channels,
-                    Some(&self.delivery_lifetime),
+                    DeliveryProducer {
+                        lifetime: Some(&self.delivery_lifetime),
+                        executor: &self.executor,
+                    },
                 )
                 .await;
             match delivery {
@@ -2556,6 +2570,7 @@ impl Runtime {
                 batch,
                 &self.inner.fault_injection,
                 &branches.owner_stop,
+                &branches.executor,
             )
             .await;
         self.inner
@@ -2714,6 +2729,12 @@ impl Runtime {
         );
         let (mut receiver, owner_buffer) =
             services.activate_owner_buffer(unit, global_metrics.clone());
+        // The owner's deliveries are work in motion behind the relay unit's gates: while a quiesce
+        // holds the unit, they may go into the Quiesce Extra.
+        let executor = self.unit_executor(&self.unit_quiesce_counters(
+            domain,
+            NodeUnitRef::new(NodeRef::new(ModelKind::Relay, relay), unit),
+        ));
         let runtime = self.clone();
         let domain = domain.clone();
         let relay = relay.clone();
@@ -2748,6 +2769,7 @@ impl Runtime {
                 capacity: branch_capacity,
                 domain_clock: None,
                 owner_stop: shutdown_rx.clone(),
+                executor,
             };
             let mut next_expiration_scan = Instant::now() + expiration_scan_interval;
             loop {
@@ -2884,22 +2906,31 @@ impl Drop for RelayOwnerRelease {
     }
 }
 
-/// The ordered channel shared by senders and the optional lifetime of this particular sender.
+/// The ordered channel shared by senders, the optional lifetime of this particular sender, and the
+/// executor its delivery reserves through: the sending unit's, bound to that unit's quiesce scope.
 #[derive(Clone, Copy)]
 pub(super) struct RelayDeliveryChannel<'a> {
     pub(super) slot: &'a RelayOutboundSlot,
     producer_lifetime: Option<&'a CancellationToken>,
+    executor: &'a Executor,
 }
 
 impl<'a> RelayDeliveryChannel<'a> {
     pub(super) fn new(
         slot: &'a RelayOutboundSlot,
         producer_lifetime: Option<&'a CancellationToken>,
+        executor: &'a Executor,
     ) -> Self {
         Self {
             slot,
             producer_lifetime,
+            executor,
         }
+    }
+
+    /// The executor the delivery encodes its body and stores its records through.
+    pub(super) fn executor(self) -> &'a Executor {
+        self.executor
     }
 
     pub(super) fn producer_ended(self) -> bool {

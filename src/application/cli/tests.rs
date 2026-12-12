@@ -46,7 +46,7 @@ const SETTINGS_HEADINGS: [&str; 22] = [
 ];
 
 /// Every setting the settings groups declare, by the name its definition gives it.
-const SETTING_NAMES: [&str; 252] = [
+const SETTING_NAMES: [&str; 255] = [
     "runtime-delivery-capacity",
     "runtime-ingest-group-max-rows",
     "runtime-ingest-group-idle-flush",
@@ -55,7 +55,6 @@ const SETTING_NAMES: [&str; 252] = [
     "runtime-reconnect-max",
     "runtime-branch-expiration-scan",
     "runtime-replication-poll",
-    "runtime-relay-memory-recheck",
     "runtime-checkpoint-announcement-retry",
     "runtime-replica-confirmation-recheck",
     "runtime-stop-report-after",
@@ -172,13 +171,17 @@ const SETTING_NAMES: [&str; 252] = [
     "execution-connector-blocking-permits",
     "execution-management-memory-bytes",
     "execution-commands-memory-bytes",
-    "execution-relay-memory-bytes",
+    "execution-graph-memory-bytes",
+    "execution-data-memory-bytes",
+    "execution-completion-extra-bytes",
+    "execution-transfer-extra-bytes",
+    "execution-emitting-extra-bytes",
+    "execution-quiesce-extra-bytes",
     "execution-state-read-memory-bytes",
     "execution-state-read-cache-memory-bytes",
     "execution-bulk-memory-bytes",
     "execution-bulk-window-memory-bytes",
     "execution-restore-metadata-memory-bytes",
-    "execution-intake-memory-bytes",
     "execution-credentials-memory-bytes",
     "execution-relay-encoded-bytes",
     "execution-relay-decoded-bytes",

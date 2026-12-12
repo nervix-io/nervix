@@ -13,11 +13,12 @@
 use std::num::{NonZeroU32, NonZeroUsize};
 
 use nervix_execution::{
-    BulkChunkBytes, BulkMemory, BulkWindowMemory, CommandsMemory, ConnectorBlockingPermits,
-    ControlPermits, CredentialsMemory, DataPathPermits, ExecutionOverrides, IntakeMemory,
-    ManagementMemory, PasswordPermits, RelayDecodedBytes, RelayEncodedBytes, RelayMemory,
-    RelayScratchBytes, ResidentReplicationBatches, RestoreMetadataMemory, StateReadCacheMemory,
-    StateReadMemory,
+    BulkChunkBytes, BulkMemory, BulkWindowMemory, CommandsMemory, CompletionExtra,
+    ConnectorBlockingPermits, ControlPermits, CredentialsMemory, DataMemory, DataPathPermits,
+    EmittingExtra, ExecutionOverrides, GraphMemory, ManagementMemory, PasswordPermits,
+    QuiesceExtra, RelayDecodedBytes, RelayEncodedBytes, RelayScratchBytes,
+    ResidentReplicationBatches, RestoreMetadataMemory, StateReadCacheMemory, StateReadMemory,
+    TransferExtra,
 };
 use nervix_models::SettingDefinition;
 
@@ -56,8 +57,18 @@ pub struct ExecutionArgs {
     pub management_memory_bytes: Option<HumanBytes>,
     #[arg(id = CommandsMemory::NAME, long = CommandsMemory::NAME, env = "NERVIX_EXECUTION_COMMANDS_MEMORY_BYTES", help = "Reserved commands capacity; omitted values derive from node memory")]
     pub commands_memory_bytes: Option<HumanBytes>,
-    #[arg(id = RelayMemory::NAME, long = RelayMemory::NAME, env = "NERVIX_EXECUTION_RELAY_MEMORY_BYTES", help = "Reserved relay capacity; omitted values derive from node memory")]
-    pub relay_memory_bytes: Option<HumanBytes>,
+    #[arg(id = GraphMemory::NAME, long = GraphMemory::NAME, env = "NERVIX_EXECUTION_GRAPH_MEMORY_BYTES", help = "The most the node's graphs may hold, Data and the four extras together; defaults to 70% of memory-limit's value")]
+    pub graph_memory_bytes: Option<HumanBytes>,
+    #[arg(id = DataMemory::NAME, long = DataMemory::NAME, env = "NERVIX_EXECUTION_DATA_MEMORY_BYTES", help = "Data, the limit on the node's total for sources and batches arriving from other nodes; defaults to 80% of execution-graph-memory-bytes")]
+    pub data_memory_bytes: Option<HumanBytes>,
+    #[arg(id = CompletionExtra::NAME, long = CompletionExtra::NAME, env = "NERVIX_EXECUTION_COMPLETION_EXTRA_BYTES", help = "How far accepted work may take the total past Data to finish; defaults to 5% of execution-graph-memory-bytes")]
+    pub completion_extra_bytes: Option<HumanBytes>,
+    #[arg(id = TransferExtra::NAME, long = TransferExtra::NAME, env = "NERVIX_EXECUTION_TRANSFER_EXTRA_BYTES", help = "How far transfers between nodes may take the total past Data; defaults to 5% of execution-graph-memory-bytes")]
+    pub transfer_extra_bytes: Option<HumanBytes>,
+    #[arg(id = EmittingExtra::NAME, long = EmittingExtra::NAME, env = "NERVIX_EXECUTION_EMITTING_EXTRA_BYTES", help = "How far sends to external systems may take the total past Data; defaults to 5% of execution-graph-memory-bytes")]
+    pub emitting_extra_bytes: Option<HumanBytes>,
+    #[arg(id = QuiesceExtra::NAME, long = QuiesceExtra::NAME, env = "NERVIX_EXECUTION_QUIESCE_EXTRA_BYTES", help = "How far the work a quiesce holds may take the total past Data and its own extra; defaults to 5% of execution-graph-memory-bytes")]
+    pub quiesce_extra_bytes: Option<HumanBytes>,
     #[arg(id = StateReadMemory::NAME, long = StateReadMemory::NAME, env = "NERVIX_EXECUTION_STATE_READ_MEMORY_BYTES", help = "Reserved state read capacity; omitted values derive from node memory")]
     pub state_read_memory_bytes: Option<HumanBytes>,
     #[arg(id = StateReadCacheMemory::NAME, long = StateReadCacheMemory::NAME, env = "NERVIX_EXECUTION_STATE_READ_CACHE_MEMORY_BYTES", help = "Reserved state read cache capacity; omitted values derive from node memory")]
@@ -70,13 +81,11 @@ pub struct ExecutionArgs {
     pub restore_metadata_memory_bytes: Option<HumanBytes>,
     #[arg(id = CredentialsMemory::NAME, long = CredentialsMemory::NAME, env = "NERVIX_EXECUTION_CREDENTIALS_MEMORY_BYTES", help = "Reserved credentials capacity; omitted values derive from node memory")]
     pub credentials_memory_bytes: Option<HumanBytes>,
-    #[arg(id = IntakeMemory::NAME, long = IntakeMemory::NAME, env = "NERVIX_EXECUTION_INTAKE_MEMORY_BYTES", help = "Retained public input capacity, separate from decode workers; defaults to a share of node memory")]
-    pub intake_memory_bytes: Option<HumanBytes>,
-    #[arg(id = RelayEncodedBytes::NAME, long = RelayEncodedBytes::NAME, env = "NERVIX_EXECUTION_RELAY_ENCODED_BYTES", help = "Local relay encoded bytes bound; omitted values fit the resolved class budget")]
+    #[arg(id = RelayEncodedBytes::NAME, long = RelayEncodedBytes::NAME, env = "NERVIX_EXECUTION_RELAY_ENCODED_BYTES", help = "Local relay encoded bytes bound; omitted values derive from node memory")]
     pub relay_encoded_bytes: Option<HumanBytes>,
-    #[arg(id = RelayDecodedBytes::NAME, long = RelayDecodedBytes::NAME, env = "NERVIX_EXECUTION_RELAY_DECODED_BYTES", help = "Local relay decoded bytes bound; omitted values fit the resolved class budget")]
+    #[arg(id = RelayDecodedBytes::NAME, long = RelayDecodedBytes::NAME, env = "NERVIX_EXECUTION_RELAY_DECODED_BYTES", help = "Local relay decoded bytes bound; omitted values derive from node memory")]
     pub relay_decoded_bytes: Option<HumanBytes>,
-    #[arg(id = RelayScratchBytes::NAME, long = RelayScratchBytes::NAME, env = "NERVIX_EXECUTION_RELAY_SCRATCH_BYTES", help = "Local relay scratch bytes bound; omitted values fit the resolved class budget")]
+    #[arg(id = RelayScratchBytes::NAME, long = RelayScratchBytes::NAME, env = "NERVIX_EXECUTION_RELAY_SCRATCH_BYTES", help = "Local relay scratch bytes bound; omitted values derive from node memory")]
     pub relay_scratch_bytes: Option<HumanBytes>,
     #[arg(id = ResidentReplicationBatches::NAME, long = ResidentReplicationBatches::NAME, env = "NERVIX_EXECUTION_RESIDENT_REPLICATION_BATCHES", help = "Local resident replication batches bound; omitted values fit the resolved class budget")]
     pub resident_replication_batches: Option<NonZeroU32>,
@@ -109,14 +118,18 @@ impl ExecutionArgs {
             connector_blocking_permits: self.connector_blocking_permits,
             management_memory_bytes: self.management_memory_bytes.map(|bytes| bytes.0),
             commands_memory_bytes: self.commands_memory_bytes.map(|bytes| bytes.0),
-            relay_memory_bytes: self.relay_memory_bytes.map(|bytes| bytes.0),
+            graph_memory_bytes: self.graph_memory_bytes.map(|bytes| bytes.0),
+            data_memory_bytes: self.data_memory_bytes.map(|bytes| bytes.0),
+            completion_extra_bytes: self.completion_extra_bytes.map(|bytes| bytes.0),
+            transfer_extra_bytes: self.transfer_extra_bytes.map(|bytes| bytes.0),
+            emitting_extra_bytes: self.emitting_extra_bytes.map(|bytes| bytes.0),
+            quiesce_extra_bytes: self.quiesce_extra_bytes.map(|bytes| bytes.0),
             state_read_memory_bytes: self.state_read_memory_bytes.map(|bytes| bytes.0),
             state_read_cache_memory_bytes: self.state_read_cache_memory_bytes.map(|bytes| bytes.0),
             bulk_memory_bytes: self.bulk_memory_bytes.map(|bytes| bytes.0),
             bulk_window_memory_bytes: self.bulk_window_memory_bytes.map(|bytes| bytes.0),
             restore_metadata_memory_bytes: self.restore_metadata_memory_bytes.map(|bytes| bytes.0),
             credentials_memory_bytes: self.credentials_memory_bytes.map(|bytes| bytes.0),
-            intake_memory_bytes: self.intake_memory_bytes.map(|bytes| bytes.0),
             relay_encoded_bytes: self.relay_encoded_bytes.map(|bytes| bytes.0),
             relay_decoded_bytes: self.relay_decoded_bytes.map(|bytes| bytes.0),
             relay_scratch_bytes: self.relay_scratch_bytes.map(|bytes| bytes.0),
@@ -141,14 +154,18 @@ impl ExecutionArgs {
             connector_blocking_permits: settings.connector_blocking_permits,
             management_memory_bytes: settings.management_memory_bytes.map(HumanBytes),
             commands_memory_bytes: settings.commands_memory_bytes.map(HumanBytes),
-            relay_memory_bytes: settings.relay_memory_bytes.map(HumanBytes),
+            graph_memory_bytes: settings.graph_memory_bytes.map(HumanBytes),
+            data_memory_bytes: settings.data_memory_bytes.map(HumanBytes),
+            completion_extra_bytes: settings.completion_extra_bytes.map(HumanBytes),
+            transfer_extra_bytes: settings.transfer_extra_bytes.map(HumanBytes),
+            emitting_extra_bytes: settings.emitting_extra_bytes.map(HumanBytes),
+            quiesce_extra_bytes: settings.quiesce_extra_bytes.map(HumanBytes),
             state_read_memory_bytes: settings.state_read_memory_bytes.map(HumanBytes),
             state_read_cache_memory_bytes: settings.state_read_cache_memory_bytes.map(HumanBytes),
             bulk_memory_bytes: settings.bulk_memory_bytes.map(HumanBytes),
             bulk_window_memory_bytes: settings.bulk_window_memory_bytes.map(HumanBytes),
             restore_metadata_memory_bytes: settings.restore_metadata_memory_bytes.map(HumanBytes),
             credentials_memory_bytes: settings.credentials_memory_bytes.map(HumanBytes),
-            intake_memory_bytes: settings.intake_memory_bytes.map(HumanBytes),
             relay_encoded_bytes: settings.relay_encoded_bytes.map(HumanBytes),
             relay_decoded_bytes: settings.relay_decoded_bytes.map(HumanBytes),
             relay_scratch_bytes: settings.relay_scratch_bytes.map(HumanBytes),
@@ -177,7 +194,12 @@ impl ExecutionArgs {
         );
         command_line.optional(ManagementMemory::NAME, self.management_memory_bytes);
         command_line.optional(CommandsMemory::NAME, self.commands_memory_bytes);
-        command_line.optional(RelayMemory::NAME, self.relay_memory_bytes);
+        command_line.optional(GraphMemory::NAME, self.graph_memory_bytes);
+        command_line.optional(DataMemory::NAME, self.data_memory_bytes);
+        command_line.optional(CompletionExtra::NAME, self.completion_extra_bytes);
+        command_line.optional(TransferExtra::NAME, self.transfer_extra_bytes);
+        command_line.optional(EmittingExtra::NAME, self.emitting_extra_bytes);
+        command_line.optional(QuiesceExtra::NAME, self.quiesce_extra_bytes);
         command_line.optional(StateReadMemory::NAME, self.state_read_memory_bytes);
         command_line.optional(
             StateReadCacheMemory::NAME,
@@ -190,7 +212,6 @@ impl ExecutionArgs {
             self.restore_metadata_memory_bytes,
         );
         command_line.optional(CredentialsMemory::NAME, self.credentials_memory_bytes);
-        command_line.optional(IntakeMemory::NAME, self.intake_memory_bytes);
         command_line.optional(RelayEncodedBytes::NAME, self.relay_encoded_bytes);
         command_line.optional(RelayDecodedBytes::NAME, self.relay_decoded_bytes);
         command_line.optional(RelayScratchBytes::NAME, self.relay_scratch_bytes);

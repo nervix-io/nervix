@@ -526,10 +526,12 @@ impl RemoteDispatcher {
     }
 
     /// Stores the records of `acks` to be resolved by `receiver`, the node the returned
-    /// registrations are sent to, holding the delivery back while this node's relay budget has no
-    /// room for them, until `deadline` or until `cancelled` resolves.
+    /// registrations are sent to, reserved through `executor`, the sending unit's, as transfer work.
+    /// The delivery waits in line while this node's total has no room for them, until `deadline` or
+    /// until `cancelled` resolves.
     pub(super) async fn store_pending_acks(
         &self,
+        executor: &Executor,
         receiver: &ClusterNodeName,
         acks: Vec<AckSet>,
         deadline: Instant,
@@ -545,7 +547,7 @@ impl RemoteDispatcher {
         }
         let storage = self
             .registry
-            .store_acks(receiver.clone(), acks, deadline, timing, cancelled)
+            .store_acks(executor, receiver.clone(), acks, deadline, timing, cancelled)
             .await?;
         let (ids, timing) = match storage {
             RecordStorage::Stored {
@@ -1204,7 +1206,7 @@ impl RemoteDispatcher {
                     admission: None,
                 },
                 &batch.batch,
-                RelayDeliveryChannel::new(&outbound_slot, None),
+                RelayDeliveryChannel::new(&outbound_slot, None, self.executor()),
                 deadline,
                 None,
             );
@@ -2025,6 +2027,7 @@ impl Runtime {
                     &remote.relay,
                     &services,
                     &batch,
+                    self.executor(),
                 ),
             )
             .await
@@ -2218,7 +2221,6 @@ impl Runtime {
             watches,
             cancelled,
             total_timeout,
-            self.inner.remote_dispatch.relay_memory_recheck(),
         )
         .await?
         {

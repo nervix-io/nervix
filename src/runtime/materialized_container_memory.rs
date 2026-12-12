@@ -633,7 +633,7 @@ impl<'a> OpeningCount<'a> {
         rows: RestoredRows,
     ) -> Result<Self, Report<MaterializedSnapshotError>> {
         let limits = executor.limits();
-        let relay_budget = executor.memory(MemoryClass::Relay).capacity_bytes;
+        let relay_budget = executor.data_limits().data.as_u64();
         let layout = MaterializedRecordLayout::of(records, groups, rows, relay_budget)?;
         let metadata = layout.metadata_bytes.max(1);
         Ok(Self {

@@ -358,7 +358,7 @@ impl TransportState {
         };
         let metadata = wire::encode_rkyv(
             &self.executor,
-            MemoryClass::Relay,
+            DataKind::Transfer,
             self.executor.limits().relay_encoded_bytes.as_u64(),
             grant,
         )
@@ -835,12 +835,13 @@ impl TransportState {
         let attempt = self.relay_attempt_key(peer_node_id, request.sender_epoch, request.delivery);
         let control = if cancel {
             // A cancellation that fences a position this node never granted records a watermark
-            // there, so it takes that watermark's charge first. The request holds nothing of the
-            // relay class, so it waits for room for as long as its sender keeps it open. Only a
-            // closed executor leaves the fence unrecorded, and the sender, answered `Unknown`,
-            // asks again.
+            // there, so it takes that watermark's charge first. The fence is a transfer's
+            // bookkeeping, which frees what its sender holds, so it may use the Transfer Extra on
+            // a full node. The request holds nothing of the node's total, so it waits for room for
+            // as long as its sender keeps it open. Only a closed executor leaves the fence
+            // unrecorded, and the sender, answered `Unknown`, asks again.
             let reserving = self.executor.reserve(
-                MemoryClass::Relay,
+                DataKind::Transfer,
                 RelayChannelWatermarks::watermark_charge(),
             );
             let reserving = async { Ok::<_, Report<TransportError>>(reserving.await) };
@@ -972,7 +973,7 @@ impl TransportState {
             held_until,
             read_body_to_decode(
                 &self.executor,
-                MemoryClass::Relay,
+                DataKind::Arriving,
                 declared,
                 request.into_body(),
             ),
@@ -1152,7 +1153,7 @@ impl TransportState {
             parent: &grant_trace,
             "relay grant memory wait started"
         );
-        let charging = timeout_at(held_until, self.executor.reserve(MemoryClass::Relay, whole));
+        let charging = timeout_at(held_until, self.executor.reserve(DataKind::Arriving, whole));
         let charging = async { Ok::<_, Report<TransportError>>(charging.await) };
         let charged = until_reset(&mut respond, charging).await;
         if let Some(started) = started {
@@ -1633,7 +1634,7 @@ mod interrupted_body_tests {
             unit: nervix_models::Unit::SINGLE,
             key: nervix_models::RemoteBranchKey::Unparametrized,
             batch_ipc: Executor::default()
-                .try_charge_owned(MemoryClass::Relay, vec![7; 8])
+                .try_charge_owned(DataKind::Arriving, vec![7; 8])
                 .expect("body fits the fixture budget"),
             metadata: Vec::new(),
             acks: Vec::new(),
@@ -1677,7 +1678,7 @@ mod interrupted_body_tests {
         };
         let encoded = wire::encode_rkyv(
             &state.executor,
-            MemoryClass::Relay,
+            DataKind::Transfer,
             state.executor.limits().relay_encoded_bytes.as_u64(),
             request,
         )

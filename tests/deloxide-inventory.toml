@@ -2724,13 +2724,13 @@ scenario = "A node whose heartbeat is outside the compatibility bound is refused
 selections = ["deloxide", "deloxide-order"]
 
 [[workload]]
-coverage = "A node whose memory limit cannot hold its memory budgets is refused by the startup preflight before any store opens or listener binds, then starts with a sufficient limit and rejoins. The preflight's capacity detection, and on the accepted start its directory probes, run as ordinary blocking calls, which hand each job to a blocking thread through the tracked queued-work lock in crates/execution/src/blocking.rs."
+coverage = "A node whose memory cannot hold Data, the four extras and the database caches is refused by the startup preflight before any store opens or listener binds, then starts with a sufficient limit and rejoins. The preflight's capacity detection, and on the accepted start its directory probes, run as ordinary blocking calls, which hand each job to a blocking thread through the tracked queued-work lock in crates/execution/src/blocking.rs."
 examples = 2
 feature = "tests/features/cluster/node_prerequisites.feature"
 id = "scenario.prerequisite-preflight-refusal"
-invariant = "A refused preflight leaves nothing behind that keeps the same node from starting again with a limit that holds its budgets."
+invariant = "A refused preflight leaves nothing behind that keeps the same node from starting again with a memory limit that holds Data, the extras and the caches."
 invocation = "scenarios"
-scenario = "A node whose memory limit cannot hold its memory budgets refuses to start at preflight on a cluster of <cluster_size>"
+scenario = "A node whose memory cannot hold Data, the four extras and the database caches refuses to start at preflight on a cluster of <cluster_size>"
 selections = ["deloxide", "deloxide-order"]
 
 [[workload]]
@@ -3074,13 +3074,13 @@ scenario = "A node whose heartbeat is outside the compatibility bound is refused
 selections = ["deloxide-stress"]
 
 [[workload]]
-coverage = "Under scheduling stress: a node whose memory limit cannot hold its memory budgets is refused by the startup preflight before any store opens or listener binds, then starts with a sufficient limit and rejoins. The preflight's capacity detection, and on the accepted start its directory probes, run as ordinary blocking calls, which hand each job to a blocking thread through the tracked queued-work lock in crates/execution/src/blocking.rs."
+coverage = "Under scheduling stress: a node whose memory cannot hold Data, the four extras and the database caches is refused by the startup preflight before any store opens or listener binds, then starts with a sufficient limit and rejoins. The preflight's capacity detection, and on the accepted start its directory probes, run as ordinary blocking calls, which hand each job to a blocking thread through the tracked queued-work lock in crates/execution/src/blocking.rs."
 examples = 2
 feature = "tests/features/cluster/node_prerequisites.feature"
 id = "stress.prerequisite-preflight-refusal"
-invariant = "A refused preflight leaves nothing behind that keeps the same node from starting again with a limit that holds its budgets."
+invariant = "A refused preflight leaves nothing behind that keeps the same node from starting again with a memory limit that holds Data, the extras and the caches."
 invocation = "stress-scenarios"
-scenario = "A node whose memory limit cannot hold its memory budgets refuses to start at preflight on a cluster of <cluster_size>"
+scenario = "A node whose memory cannot hold Data, the four extras and the database caches refuses to start at preflight on a cluster of <cluster_size>"
 selections = ["deloxide-stress"]
 
 [[workload]]

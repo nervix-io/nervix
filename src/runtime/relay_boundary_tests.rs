@@ -80,6 +80,7 @@ async fn runtime_report_chain_detached_relay_delivery_log() {
         &domain("default"),
         Unit::SINGLE,
         &batch,
+        &nervix_execution::Executor::default(),
     ))
     .await
     .assured("a detached delivery reports its failure without rejecting the local batch");
@@ -405,6 +406,7 @@ async fn a_swap_fence_completes_while_a_producer_waits_for_room_in_the_owner_buf
                     &producer_relay,
                     &producer_services,
                     &batch,
+                    producing.executor(),
                 )
                 .await;
             // The producer's own share of the batch, as a route resolves it after its dispatch.
@@ -519,7 +521,7 @@ async fn relay_dispatch_detaches_subscription_delivery_from_ack_chain() {
     .expect("batch should build");
 
     runtime
-        .ingest_stream_boundary_message(&domain, &relay, &services, &batch)
+        .ingest_stream_boundary_message(&domain, &relay, &services, &batch, runtime.executor())
         .await
         .expect("dispatch should succeed");
 
@@ -584,7 +586,7 @@ async fn relay_dispatch_detaches_detached_runtime_consumers_from_ack_chain() {
     .expect("batch should build");
 
     runtime
-        .ingest_stream_boundary_message(&domain, &relay, &services, &batch)
+        .ingest_stream_boundary_message(&domain, &relay, &services, &batch, runtime.executor())
         .await
         .expect("dispatch should succeed");
 
@@ -643,7 +645,7 @@ async fn relay_runtime_consumer_broadcast_fans_out_to_multiple_attached_receiver
     .expect("batch should build");
 
     runtime
-        .ingest_stream_boundary_message(&domain, &relay, &services, &batch)
+        .ingest_stream_boundary_message(&domain, &relay, &services, &batch, runtime.executor())
         .await
         .expect("dispatch should succeed");
     acks.ack_success();
@@ -710,6 +712,7 @@ async fn concrete_relay_reuses_branch_collapse_for_runtime_consumers() {
         .expect("a whole relay schedules its single unit");
     let mut relay_runtime = ConcreteRelayRuntime::new(ConcreteRelayRuntimeBuild {
         delivery_lifetime: CancellationToken::new(),
+        executor: runtime.executor().clone(),
         runtime: runtime.clone(),
         domain: domain.clone(),
         relay: relay.clone(),
@@ -1268,15 +1271,13 @@ impl JoinedRelayOwner {
         }
     }
 
-    fn relay_memory(&self) -> nervix_execution::MemoryBudgetSnapshot {
-        self.runtime
-            .executor()
-            .memory(nervix_execution::MemoryClass::Relay)
+    fn total(&self) -> nervix_execution::DataSnapshot {
+        self.runtime.executor().data_memory()
     }
 }
 
-/// A delivery whose acknowledgement watches the relay budget cannot hold yet is held back before
-/// admission rather than refused, and reaches its relay once the memory that filled the budget
+/// A delivery whose acknowledgement watches the node's total cannot hold yet is held back before
+/// admission rather than refused, and reaches its relay once the memory that filled the total
 /// returns.
 #[nervix_primitives::test]
 async fn a_delivery_held_for_its_acknowledgement_watches_reaches_its_relay_once_room_returns() {
@@ -1293,16 +1294,10 @@ async fn a_delivery_held_for_its_acknowledgement_watches_reaches_its_relay_once_
             RelayRetention::default(),
         )
         .expect("a whole relay schedules its single unit");
-    let memory = owner.relay_memory();
-    let room = memory
-        .capacity_bytes
-        .checked_sub(memory.reserved_bytes)
-        .expect("a budget never reserves more than its capacity");
-    let occupied = owner
-        .runtime
-        .executor()
-        .try_reserve(nervix_execution::MemoryClass::Relay, room)
-        .expect("the fixture takes the rest of the relay budget");
+    let occupied = crate::runtime::fill_room_for(
+        owner.runtime.executor(),
+        nervix_execution::DataKind::Transfer,
+    );
 
     let handling = owner
         .runtime
@@ -1311,7 +1306,7 @@ async fn a_delivery_held_for_its_acknowledgement_watches_reaches_its_relay_once_
     let held = timeout(Duration::from_millis(200), handling.as_mut()).await;
     assert!(
         held.is_err(),
-        "a delivery whose watches the full budget cannot hold is held back, not refused"
+        "a delivery whose watches the full total cannot hold is held back, not refused"
     );
     assert!(
         !owner
@@ -1320,7 +1315,7 @@ async fn a_delivery_held_for_its_acknowledgement_watches_reaches_its_relay_once_
             .expect("stream existence should be queryable"),
         "a held delivery has not reached its relay"
     );
-    assert_eq!(owner.relay_memory().refused, 0);
+    assert_eq!(owner.total().refused, 0);
 
     drop(occupied);
     timeout(Duration::from_secs(30), handling)
@@ -1351,14 +1346,18 @@ async fn a_delivery_held_for_its_acknowledgement_watches_reaches_its_relay_once_
     owner.runtime.shutdown().await;
 }
 
-/// Watches the whole relay budget could never hold are refused before the rows are decoded, and
-/// the refusal keeps the execution admission cause beneath the runtime context, rendered once.
+/// Watches transfer work could never hold are refused before the rows are decoded, and the refusal
+/// keeps the execution admission cause beneath the runtime context, rendered once.
 #[nervix_primitives::test]
-async fn acknowledgement_watches_larger_than_the_relay_budget_keep_their_typed_cause() {
+async fn acknowledgement_watches_larger_than_transfer_work_may_hold_keep_their_typed_cause() {
     let owner = JoinedRelayOwner::start().await;
-    let capacity = owner.relay_memory().capacity_bytes;
+    let capacity = owner
+        .total()
+        .limits
+        .ceiling(nervix_execution::DataKind::Transfer)
+        .expect("the default Data and Transfer Extra add up to a byte count");
     let too_many = usize::try_from(capacity / 1024 + 1)
-        .expect("the default relay budget's watch count fits in usize");
+        .expect("the default ceiling's watch count fits in usize");
     let delivery = owner.delivery(&None, too_many).await;
 
     let Err(error) = owner
@@ -1366,7 +1365,7 @@ async fn acknowledgement_watches_larger_than_the_relay_budget_keep_their_typed_c
         .handle_remote_stream_payload_with_owner_ingress(delivery, true)
         .await
     else {
-        panic!("watches larger than the whole relay budget are refused");
+        panic!("watches larger than transfer work may ever hold are refused");
     };
 
     assert!(matches!(
@@ -2271,6 +2270,7 @@ async fn an_ended_producer_cannot_attach_to_a_recreated_relay_branch() {
     let services = test_relay_boundary_services();
     let mut producer = ConcreteRelayRuntime::new(ConcreteRelayRuntimeBuild {
         delivery_lifetime: CancellationToken::new(),
+        executor: runtime.executor().clone(),
         runtime,
         domain: domain("default"),
         relay: named("orders"),
@@ -2854,7 +2854,7 @@ async fn a_three_destination_fanout_shares_one_encoded_body() {
         claimed: false,
     };
 
-    let granted_before = executor.snapshot().relay_memory.granted;
+    let granted_before = executor.snapshot().data.granted;
     let body = batch
         .batch
         .encode_arrow_ipc(&executor)
@@ -2863,7 +2863,7 @@ async fn a_three_destination_fanout_shares_one_encoded_body() {
     assert_eq!(
         executor
             .snapshot()
-            .relay_memory
+            .data
             .granted
             .checked_sub(granted_before)
             .expect("the granted count only grows"),

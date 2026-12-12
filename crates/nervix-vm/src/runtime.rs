@@ -59,7 +59,7 @@ use chrono::DateTime;
 use error_stack::Report;
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_approx_into::ApproxInto as _;
-use nervix_execution::{Cancellation, CpuSemaphore, ExecutionError, Executor, MemoryClass};
+use nervix_execution::{Cancellation, CpuSemaphore, DataKind, ExecutionError, Executor};
 use nervix_models::Timestamp;
 use nervix_primitives::sync::StdArc;
 use nervix_recovery::Reported as _;
@@ -862,7 +862,7 @@ async fn execute_program_for_work(
         Some(bytes) => bytes.min(decoded_limit),
         None => decoded_limit,
     };
-    let reservation = match executor.reserve(MemoryClass::Relay, charge).await {
+    let reservation = match executor.reserve(DataKind::Completion, charge).await {
         Ok(reservation) => reservation,
         Err(error) => return Err(error.change_context(RuntimeError::ExecutionNotAdmitted)),
     };

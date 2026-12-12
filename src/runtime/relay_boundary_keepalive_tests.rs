@@ -122,7 +122,9 @@ async fn a_delivery_to_a_remote_consumer_reports_its_records_alive_while_it_wait
         .expect("the open channel serves an earlier delivery");
     let domain = domain("default");
     let beat = services.remote_ack_timing.ack_alive_interval();
-    let delivery = services.dispatch_remote_runtime_consumers(&domain, Unit::SINGLE, &batch);
+    let executor = nervix_execution::Executor::default();
+    let delivery =
+        services.dispatch_remote_runtime_consumers(&domain, Unit::SINGLE, &batch, &executor);
     tokio::pin!(delivery);
 
     for interval in 1..=3 {
@@ -201,7 +203,9 @@ async fn a_held_delivery_reports_its_records_alive_at_the_committed_alive_interv
         .expect("the open channel serves an earlier delivery");
     let domain = domain("default");
     let started = Instant::now();
-    let delivery = services.dispatch_remote_runtime_consumers(&domain, Unit::SINGLE, &batch);
+    let executor = nervix_execution::Executor::default();
+    let delivery =
+        services.dispatch_remote_runtime_consumers(&domain, Unit::SINGLE, &batch, &executor);
     tokio::pin!(delivery);
 
     for beat in 1..=2_u32 {

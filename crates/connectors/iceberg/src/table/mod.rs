@@ -502,7 +502,8 @@ impl IcebergLoadCharge {
             AdmissionError::BudgetExhausted { .. } => self.waiting(),
             AdmissionError::ExceedsBudget { .. }
             | AdmissionError::BudgetClosed { .. }
-            | AdmissionError::DifferentBudget { .. } => format!(
+            | AdmissionError::DifferentBudget { .. }
+            | AdmissionError::NoAllowance { .. } => format!(
                 "Iceberg commit could not charge the bulk memory class: {}",
                 refusal.current_context()
             ),

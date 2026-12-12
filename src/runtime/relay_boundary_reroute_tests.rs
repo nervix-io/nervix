@@ -73,6 +73,7 @@ fn relay_producer(
         relay: named("orders"),
         services: services.clone(),
         delivery_lifetime: lifetime.clone(),
+        executor: runtime.executor().clone(),
     })
 }
 
@@ -193,7 +194,7 @@ async fn a_batch_forwarded_to_a_departed_owner_follows_the_route_that_replaces_i
         let services = services.clone();
         async move {
             runtime
-                .ingest_stream_boundary_message(&domain, &relay, &services, &batch)
+                .ingest_stream_boundary_message(&domain, &relay, &services, &batch, runtime.executor())
                 .await
         }
     });
@@ -326,7 +327,7 @@ fn spawn_forward(
     let services = services.clone();
     nervix_primitives::task::spawn(async move {
         runtime
-            .ingest_stream_boundary_message(&domain("default"), &named("orders"), &services, &batch)
+            .ingest_stream_boundary_message(&domain("default"), &named("orders"), &services, &batch, runtime.executor())
             .await
     })
 }
@@ -561,7 +562,7 @@ async fn a_batch_held_before_its_grant_follows_the_route_that_replaces_its_depar
         let domain = domain.clone();
         async move {
             runtime
-                .ingest_stream_boundary_message(&domain, &relay, &services, &batch)
+                .ingest_stream_boundary_message(&domain, &relay, &services, &batch, runtime.executor())
                 .await
         }
     });
@@ -615,7 +616,7 @@ async fn a_batch_waiting_to_store_its_records_follows_the_route_that_replaces_it
         let services = services.clone();
         async move {
             runtime
-                .ingest_stream_boundary_message(&domain, &relay, &services, &batch)
+                .ingest_stream_boundary_message(&domain, &relay, &services, &batch, runtime.executor())
                 .await
         }
     });

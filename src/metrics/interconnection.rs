@@ -246,6 +246,8 @@ const OPERATION_OUTCOME: &[&str] = &["operation", "outcome"];
 const OUTCOME: &[&str] = &["outcome"];
 const SEMAPHORE: &[&str] = &["semaphore"];
 const HOLDER: &[&str] = &["holder"];
+const KIND: &[&str] = &["kind"];
+const EXTRA: &[&str] = &["extra"];
 const GRAPH_NODE: &[&str] = &["domain", "kind", "node"];
 const NO_LABELS: &[&str] = &[];
 
@@ -390,6 +392,60 @@ const SERIES: &[SeriesSpec] = &[
         help: "Memory charges one execution class refused outright.",
         kind: SeriesKind::Counter,
         labels: CLASS,
+    },
+    SeriesSpec {
+        name: "nervix_data_limit_bytes",
+        help: "Data: the limit on the node's total for every request without an extra.",
+        kind: SeriesKind::Gauge,
+        labels: NO_LABELS,
+    },
+    SeriesSpec {
+        name: "nervix_data_extra_bytes",
+        help: "How far one extra lets its kind of accepted work take the node's total past Data.",
+        kind: SeriesKind::Gauge,
+        labels: EXTRA,
+    },
+    SeriesSpec {
+        name: "nervix_data_extra_used_bytes",
+        help: "The part of the node's total above Data that one extra stands for now.",
+        kind: SeriesKind::Gauge,
+        labels: EXTRA,
+    },
+    SeriesSpec {
+        name: "nervix_data_extra_grants_total",
+        help: "Grants one extra let past Data, each taking part of its room until it ended.",
+        kind: SeriesKind::Counter,
+        labels: EXTRA,
+    },
+    SeriesSpec {
+        name: "nervix_data_requests_waiting",
+        help: "Requests of one kind waiting for room in the node's total now, holding nothing.",
+        kind: SeriesKind::Gauge,
+        labels: KIND,
+    },
+    SeriesSpec {
+        name: "nervix_data_waits_total",
+        help: "Requests of one kind granted room in the node's total after waiting for it.",
+        kind: SeriesKind::Counter,
+        labels: KIND,
+    },
+    SeriesSpec {
+        name: "nervix_data_wait_seconds_total",
+        help: "Time the requests of one kind granted after a wait spent waiting for room.",
+        kind: SeriesKind::Counter,
+        labels: KIND,
+    },
+    SeriesSpec {
+        name: "nervix_data_reservations_total",
+        help: "Requests the node's total granted, at once or after a wait.",
+        kind: SeriesKind::Counter,
+        labels: NO_LABELS,
+    },
+    SeriesSpec {
+        name: "nervix_data_rejections_total",
+        help: "Requests the node's total refused at once as larger than their kind may ever hold.",
+        kind: SeriesKind::Counter,
+        labels: NO_LABELS,
     },
     SeriesSpec {
         name: "nervix_execution_permits",
@@ -848,6 +904,56 @@ struct MemoryClassSample {
 }
 
 /// The node's held memory: the total, and one series for each kind of holder.
+/// Data and the extras, what each extra stands for above Data, and the requests that wait for room
+/// in the node's total. The total itself is `nervix_held_memory_bytes`.
+fn data_families(families: &mut Families, data: &nervix_execution::DataSnapshot) {
+    let mut limit = families.open("nervix_data_limit_bytes");
+    limit.sample(&[], data.limits.data.as_u64().approx_into());
+    let mut extras = families.open("nervix_data_extra_bytes");
+    for extra in nervix_execution::DataExtra::ALL {
+        extras.sample(
+            &[("extra", extra.as_str())],
+            data.limits.extra(extra).as_u64().approx_into(),
+        );
+    }
+    let mut used = families.open("nervix_data_extra_used_bytes");
+    for extra in nervix_execution::DataExtra::ALL {
+        used.sample(
+            &[("extra", extra.as_str())],
+            data.extra_used(extra).approx_into(),
+        );
+    }
+    let mut grants = families.open("nervix_data_extra_grants_total");
+    for extra in nervix_execution::DataExtra::ALL {
+        grants.sample(
+            &[("extra", extra.as_str())],
+            data.extra_grants_of(extra).approx_into(),
+        );
+    }
+    let mut waiting = families.open("nervix_data_requests_waiting");
+    for kind in nervix_execution::DataKind::ALL {
+        waiting.sample(
+            &[("kind", kind.as_str())],
+            data.waiting_of(kind).approx_into(),
+        );
+    }
+    let mut waits = families.open("nervix_data_waits_total");
+    for kind in nervix_execution::DataKind::ALL {
+        waits.sample(&[("kind", kind.as_str())], data.waits_of(kind).approx_into());
+    }
+    let mut waited = families.open("nervix_data_wait_seconds_total");
+    for kind in nervix_execution::DataKind::ALL {
+        waited.sample(
+            &[("kind", kind.as_str())],
+            data.waited_of(kind).as_secs_f64(),
+        );
+    }
+    let mut granted = families.open("nervix_data_reservations_total");
+    granted.sample(&[], data.granted.approx_into());
+    let mut refused = families.open("nervix_data_rejections_total");
+    refused.sample(&[], data.refused.approx_into());
+}
+
 fn held_memory_families(families: &mut Families, held: &nervix_models::HeldMemoryReport) {
     let mut total = families.open("nervix_held_memory_bytes");
     total.sample(&[], held.total_bytes.approx_into());
@@ -894,20 +1000,12 @@ fn graph_state_labels(node: &nervix_models::DomainNodeRef) -> [(&'static str, &s
 fn execution_families(families: &mut Families, executor: &nervix_execution::ExecutorSnapshot) {
     let memory = [
         MemoryClassSample {
-            class: "intake",
-            budget: executor.intake_memory,
-        },
-        MemoryClassSample {
             class: "management",
             budget: executor.management_memory,
         },
         MemoryClassSample {
             class: "commands",
             budget: executor.commands_memory,
-        },
-        MemoryClassSample {
-            class: "relay",
-            budget: executor.relay_memory,
         },
         MemoryClassSample {
             class: "state_read",
@@ -976,6 +1074,7 @@ fn execution_families(families: &mut Families, executor: &nervix_execution::Exec
             entry.budget.refused.approx_into(),
         );
     }
+    data_families(families, &executor.data);
 
     let semaphores = executor.semaphores();
     let mut permits = families.open("nervix_execution_permits");

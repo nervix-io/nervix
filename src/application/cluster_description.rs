@@ -105,6 +105,17 @@ impl LocalExecutionDescription<'_> {
                 memory.capacity_bytes
             ));
         }
+        let data = snapshot.data;
+        lines.push(format!(
+            "  data memory: data={} completion_extra={} transfer_extra={} emitting_extra={} \
+             quiesce_extra={} total={}",
+            data.limits.data.as_u64(),
+            data.limits.completion_extra.as_u64(),
+            data.limits.transfer_extra.as_u64(),
+            data.limits.emitting_extra.as_u64(),
+            data.limits.quiesce_extra.as_u64(),
+            data.total_bytes,
+        ));
         lines.push(format!(
             "  client byte credit: producer={} consumer={}",
             runtime.client_endpoint_capacities().0,
@@ -570,13 +581,23 @@ fn capability_line(record: &NodeCapabilityRecord) -> String {
     format!(
         "  capabilities: committed {} cpu-count={cpu} memory-bytes={memory} \
          database-volume-bytes={} execution-data-path-permits={} execution-password-permits={} \
-         execution-control-permits={} {} {} {} {} shutdown-timeout={} task-grace-period={} \
-         listeners={:?} {operational}",
+         execution-control-permits={} {}={} {}={} {}={} {}={} {}={} {} {} {} {} \
+         shutdown-timeout={} task-grace-period={} listeners={:?} {operational}",
         record.identity,
         capabilities.database_volume_bytes,
         capabilities.cpu_permits.data_path,
         capabilities.cpu_permits.password,
         capabilities.cpu_permits.control,
+        nervix_execution::DataMemory::NAME,
+        capabilities.data_memory.data,
+        nervix_execution::CompletionExtra::NAME,
+        capabilities.data_memory.completion_extra,
+        nervix_execution::TransferExtra::NAME,
+        capabilities.data_memory.transfer_extra,
+        nervix_execution::EmittingExtra::NAME,
+        capabilities.data_memory.emitting_extra,
+        nervix_execution::QuiesceExtra::NAME,
+        capabilities.data_memory.quiesce_extra,
         bounds_line(capabilities.receive),
         engine_capability_line(capabilities.engines),
         connector_host_capability_line(capabilities.connector_host),
@@ -921,6 +942,13 @@ mod tests {
                         password: std::num::NonZeroU64::MIN,
                         control: std::num::NonZeroU64::MIN,
                     },
+                    data_memory: nervix_models::DataMemoryCapabilities {
+                        data: std::num::NonZeroU64::MIN,
+                        completion_extra: std::num::NonZeroU64::MIN,
+                        transfer_extra: std::num::NonZeroU64::MIN,
+                        emitting_extra: std::num::NonZeroU64::MIN,
+                        quiesce_extra: std::num::NonZeroU64::MIN,
+                    },
                     listeners: crate::application::listener_settings::ListenerSettings::default()
                         .bounds(),
                     cpu_count: None,
@@ -1053,6 +1081,13 @@ mod tests {
                     data_path: std::num::NonZeroU64::MIN,
                     password: std::num::NonZeroU64::MIN,
                     control: std::num::NonZeroU64::MIN,
+                },
+                data_memory: nervix_models::DataMemoryCapabilities {
+                    data: std::num::NonZeroU64::MIN,
+                    completion_extra: std::num::NonZeroU64::MIN,
+                    transfer_extra: std::num::NonZeroU64::MIN,
+                    emitting_extra: std::num::NonZeroU64::MIN,
+                    quiesce_extra: std::num::NonZeroU64::MIN,
                 },
                 listeners: crate::application::listener_settings::ListenerSettings::default()
                     .bounds(),

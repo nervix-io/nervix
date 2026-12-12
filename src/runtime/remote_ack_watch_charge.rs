@@ -1,12 +1,13 @@
-//! The relay memory a node charges for the acknowledgement watches of a batch another node
-//! delivered to it, and the hold that keeps such a delivery back until that memory has room.
+//! The memory a node reserves for the acknowledgement watches of a batch another node delivered to
+//! it, as transfer work in its total, and the hold that keeps such a delivery back until the total
+//! has room for it.
 //!
 //! Layer: data plane.
 //!
 //! - **Owns.** The fixed charge of one acknowledgement watch and of the task that multiplexes a
-//!   batch's watches, the hold of an unadmitted delivery while the relay budget cannot take that
+//!   batch's watches, the hold of an unadmitted delivery while the node's total cannot take that
 //!   charge, and the return of each watch's share as that watch ends.
-//! - **Depends on.** The execution budgets and the relay memory hold.
+//! - **Depends on.** The executor's admission and the relay memory hold.
 //! - **Must not know.** The interconnect protocol, relays, branches, or the rows a watch reports.
 
 #![cfg_attr(
@@ -24,14 +25,13 @@
 use std::future::Future;
 
 use nervix_execution::{AdmissionError, Reservation};
-use nervix_models::{RuntimeRelayMemoryRecheck, Setting};
 
 use super::{
     relay_memory_hold::{RelayMemoryHold, RelayMemoryHolding},
     *,
 };
 
-/// The relay memory one acknowledgement watch holds: its row's poll future, its queue node, its ACK
+/// The memory one acknowledgement watch holds: its row's poll future, its queue node, its ACK
 /// root and its registration fit within it.
 #[cfg_attr(
     nervix_lint,
@@ -42,7 +42,7 @@ use super::{
 )]
 const WATCH_BYTES: u64 = 1024;
 
-/// The relay memory of the one task that multiplexes a batch's watches, with its scheduler
+/// The memory of the one task that multiplexes a batch's watches, with its scheduler
 /// allocation, however many rows the batch carries.
 #[cfg_attr(
     nervix_lint,
@@ -54,10 +54,10 @@ const WATCH_BYTES: u64 = 1024;
 )]
 const TASK_BYTES: u64 = 4096;
 
-/// The relay memory the acknowledgement watches of one admitted batch hold.
+/// The memory the acknowledgement watches of one admitted batch hold.
 ///
 /// It covers one share per watch and one for the task that polls them. A watch's share returns to
-/// the budget as soon as that watch ends, so the charge measures the watches still polled rather
+/// the node's total as soon as that watch ends, so the charge measures the watches still polled rather
 /// than the batch they arrived in; the task's share returns when the charge is dropped.
 #[derive(Debug)]
 pub(super) struct RemoteAckWatchCharge {
@@ -68,14 +68,14 @@ pub(super) struct RemoteAckWatchCharge {
 /// How holding a delivery for its watches' charge ended without a refusal.
 #[derive(Debug)]
 pub(super) enum RemoteAckWatchHold {
-    /// The relay budget took the charge.
+    /// The node's total took the charge.
     Charged(RemoteAckWatchCharge),
     /// The delivery stopped being admissible while it was held, so it needs no charge.
     Cancelled,
 }
 
 impl RemoteAckWatchCharge {
-    /// What `watches` acknowledgement watches of one batch cost the relay budget.
+    /// What `watches` acknowledgement watches of one batch cost.
     fn bytes(watches: NonZeroUsize) -> u64 {
         let watches: u64 = watches.get().arch_into();
         let watch_bytes = watches.checked_mul(WATCH_BYTES).assured(
@@ -87,26 +87,25 @@ impl RemoteAckWatchCharge {
             .assured("a bounded frame's watch charge leaves room for one task's share in u64")
     }
 
-    /// Charge the relay budget for `watches` acknowledgement watches, holding the delivery back
-    /// while the budget has no room for them.
+    /// Reserve `watches` acknowledgement watches as transfer work in the node's total, holding the
+    /// delivery back while the total has no room for them.
     ///
     /// A held delivery is neither admitted nor refused: its sender keeps waiting for the admission,
-    /// and the hold takes the charge once the budget has room. It ends without a charge as soon as
-    /// `cancelled` resolves. Watches the whole budget could never hold are refused at once, and a
-    /// hold still without room once it has lasted as long as a sender waits for an admission is
-    /// refused with the budget's last refusal.
+    /// and the hold takes the charge once the total has room. It ends without a charge as soon as
+    /// `cancelled` resolves. Watches transfer work could never hold are refused at once, and a hold
+    /// still without room once it has lasted as long as a sender waits for an admission is refused
+    /// as without room.
     pub(super) async fn hold(
         executor: &Executor,
         watches: NonZeroUsize,
         cancelled: impl Future<Output = ()>,
         total_timeout: Duration,
-        recheck: Setting<RuntimeRelayMemoryRecheck>,
     ) -> Result<RemoteAckWatchHold, Report<AdmissionError>> {
         let deadline = Instant::now()
             .checked_add(total_timeout)
             .assured("the fixed relay admission bound fits the monotonic clock");
         let holding = RelayMemoryHold::new(Self::bytes(watches), deadline)
-            .charge(executor, recheck, cancelled)
+            .charge(executor, cancelled)
             .await?;
         let RelayMemoryHolding::Charged(reservation) = holding else {
             return Ok(RemoteAckWatchHold::Cancelled);

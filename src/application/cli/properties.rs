@@ -90,13 +90,6 @@ impl<'bytes> GeneratedSettings<'bytes> {
     fn execution(&mut self) -> nervix_execution::ExecutionOverrides {
         let workers = self.execution_permits();
         nervix_execution::ExecutionOverrides {
-            intake_memory_bytes: if self.entropy.flag() {
-                Some(ByteUnit::Byte(
-                    self.entropy.between(1..=u64::from(u32::MAX)),
-                ))
-            } else {
-                None
-            },
             management_memory_bytes: if self.entropy.flag() {
                 Some(ByteUnit::Byte(
                     self.entropy.between(1..=u64::from(u32::MAX)),
@@ -111,7 +104,42 @@ impl<'bytes> GeneratedSettings<'bytes> {
             } else {
                 None
             },
-            relay_memory_bytes: if self.entropy.flag() {
+            graph_memory_bytes: if self.entropy.flag() {
+                Some(ByteUnit::Byte(
+                    self.entropy.between(1..=u64::from(u32::MAX)),
+                ))
+            } else {
+                None
+            },
+            data_memory_bytes: if self.entropy.flag() {
+                Some(ByteUnit::Byte(
+                    self.entropy.between(1..=u64::from(u32::MAX)),
+                ))
+            } else {
+                None
+            },
+            completion_extra_bytes: if self.entropy.flag() {
+                Some(ByteUnit::Byte(
+                    self.entropy.between(1..=u64::from(u32::MAX)),
+                ))
+            } else {
+                None
+            },
+            transfer_extra_bytes: if self.entropy.flag() {
+                Some(ByteUnit::Byte(
+                    self.entropy.between(1..=u64::from(u32::MAX)),
+                ))
+            } else {
+                None
+            },
+            emitting_extra_bytes: if self.entropy.flag() {
+                Some(ByteUnit::Byte(
+                    self.entropy.between(1..=u64::from(u32::MAX)),
+                ))
+            } else {
+                None
+            },
+            quiesce_extra_bytes: if self.entropy.flag() {
                 Some(ByteUnit::Byte(
                     self.entropy.between(1..=u64::from(u32::MAX)),
                 ))
@@ -588,7 +616,6 @@ impl<'bytes> GeneratedSettings<'bytes> {
                 reconnect_max: Some(unit),
                 branch_expiration_scan: Some(unit),
                 replication_poll: Some(unit),
-                relay_memory_recheck: Some(self.cluster_duration()),
                 checkpoint_announcement_retry: Some(self.cluster_duration()),
                 replica_confirmation_recheck: Some(self.cluster_duration()),
                 stop_report_after: Some(self.cluster_duration()),

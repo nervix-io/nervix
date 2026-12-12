@@ -238,6 +238,7 @@ async fn accepted_work_reingestor_filter_keeps_its_batch_and_acknowledgements() 
         nervix_execution::CpuSemaphore::DataPath,
         runtime.filter_reingestor_batch(
             ReingestorDispatchContext {
+                executor: runtime.executor(),
                 routing: &routing,
                 domain: &domain,
                 reingestor: &reingestor,
@@ -327,6 +328,7 @@ async fn a_drop_ends_an_input_predicate_waiting_for_a_data_worker_and_releases_i
     let filtered = {
         let mut filtering = std::pin::pin!(runtime.filter_reingestor_batch(
             ReingestorDispatchContext {
+                executor: runtime.executor(),
                 routing: &routing,
                 domain: &domain,
                 reingestor: &reingestor,
@@ -448,6 +450,7 @@ async fn reingestor_parametrized_entrypoint_reuses_existing_branches() {
     let mut instances = BranchRegistry::new();
     let (branch_sender, _) = mpsc::channel(1);
     let route_task = IngestorRouteTask {
+        executor: runtime.executor().clone(),
         remote_ack_timing: runtime.remote_ack_timing().clone(),
         held: super::held_batches::HeldBatchLine::detached(
             nervix_models::HeldMemoryHolder::Buffers,
@@ -696,6 +699,7 @@ async fn reingestor_propagates_attached_ack_into_parametrized_entrypoint() {
     let general_error_policy = GeneralErrorPolicy::Log;
     let remote_ack_timing = SharedRemoteAckTiming::default();
     let mut context = ReingestorDispatchContext {
+        executor: runtime.executor(),
         routing: &routing,
         domain: &domain,
         reingestor: &input.reingestor,

@@ -27,6 +27,12 @@ fn limits() -> DataLimits {
 /// An executor whose Data is small enough to fill in a test, with relay operations small enough
 /// for a pair of them to fit it.
 fn executor() -> Executor {
+    executor_with(limits())
+}
+
+/// An executor with `data` for its limits, and relay operations small enough for a pair of them
+/// to fit them.
+fn executor_with(data: DataLimits) -> Executor {
     Executor::new(ExecutionConfig {
         permits: CpuPermitCounts {
             data_path: NonZeroUsize::MIN,
@@ -35,7 +41,7 @@ fn executor() -> Executor {
         },
         connector_blocking_permits: Some(NonZeroUsize::MIN),
         budgets: MemoryBudgets::default(),
-        data: limits(),
+        data,
         limits: OperationLimits {
             relay_encoded_bytes: ByteUnit::Kibibyte(1),
             relay_decoded_bytes: ByteUnit::Kibibyte(1),
@@ -103,7 +109,9 @@ async fn a_source_reads_within_data_and_waits_at_it() {
     assert_eq!(executor.data_memory().waiting_of(DataKind::Source), 1);
 
     drop(first);
-    let second = second.await.expect("the freed room serves the waiting read");
+    let second = second
+        .await
+        .expect("the freed room serves the waiting read");
     let snapshot = executor.data_memory();
     assert_eq!(snapshot.total_bytes, 200);
     assert_eq!(snapshot.waiting_of(DataKind::Source), 0);
@@ -139,6 +147,94 @@ async fn accepted_work_goes_past_data_within_its_own_extra_and_the_extras_do_not
     for extra in DataExtra::ALL {
         assert_eq!(snapshot.extra_used(extra), 0, "{extra:?} is returned");
     }
+}
+
+const MIB: u64 = 1024 * 1024;
+
+/// Data of 100 MiB, a Quiesce Extra of 10 MiB and a Transfer Extra of 20 MiB.
+fn walkthrough_limits() -> DataLimits {
+    DataLimits {
+        data: ByteUnit::Mebibyte(100),
+        completion_extra: ByteUnit::Mebibyte(10),
+        transfer_extra: ByteUnit::Mebibyte(20),
+        emitting_extra: ByteUnit::Mebibyte(10),
+        quiesce_extra: ByteUnit::Mebibyte(10),
+    }
+}
+
+/// One total, and extras that let some kinds of request past Data: each reservation keeps how many
+/// of its bytes its extra let it take past Data, and gives exactly those back to that extra when
+/// it ends.
+#[nervix_primitives::test]
+async fn each_reservation_gives_back_what_its_extra_let_it_take() {
+    let executor = executor_with(walkthrough_limits());
+    let _held = try_take(&executor, DataKind::Source, 95 * MIB);
+    // A request without an extra would pass Data, so it waits.
+    assert_refused_for_room(&executor, DataKind::Source, 8 * MIB);
+
+    let quiesce = try_take(&executor, DataKind::Quiesce, 8 * MIB);
+    let snapshot = executor.data_memory();
+    assert_eq!(snapshot.total_bytes, 103 * MIB);
+    assert_eq!(snapshot.extra_used(DataExtra::Quiesce), 3 * MIB);
+
+    let transfer = try_take(&executor, DataKind::Transfer, 15 * MIB);
+    let snapshot = executor.data_memory();
+    assert_eq!(snapshot.total_bytes, 118 * MIB);
+    assert_eq!(snapshot.extra_used(DataExtra::Quiesce), 3 * MIB);
+    assert_eq!(snapshot.extra_used(DataExtra::Transfer), 15 * MIB);
+
+    drop(transfer);
+    let snapshot = executor.data_memory();
+    assert_eq!(snapshot.total_bytes, 103 * MIB);
+    assert_eq!(snapshot.extra_used(DataExtra::Transfer), 0);
+    assert_eq!(snapshot.extra_used(DataExtra::Quiesce), 3 * MIB);
+
+    drop(quiesce);
+    let snapshot = executor.data_memory();
+    assert_eq!(snapshot.total_bytes, 95 * MIB);
+    assert_eq!(snapshot.extra_used(DataExtra::Quiesce), 0);
+}
+
+/// The same walkthrough continued. While the quiesce keeps the 8 MiB it took, 3 MiB of them past
+/// Data, the drain behind its gate lets go of 10 MiB the node held within Data: the total falls to
+/// 93 MiB, so nothing is past Data, and the Quiesce Extra stands for nothing. The quiesce then saves
+/// what it holds: 17 MiB take the total to 110 MiB, Data and the whole Quiesce Extra, and are granted
+/// at once. Were the extra's use kept at the 3 MiB the quiesce's first reservation took, the save
+/// could take only 7 MiB past Data and would wait for that reservation, which the quiesce keeps
+/// until it ends.
+#[nervix_primitives::test]
+async fn a_quiesce_gets_the_room_its_own_drain_freed() {
+    let executor = executor_with(walkthrough_limits());
+    let held = try_take(&executor, DataKind::Source, 95 * MIB);
+    let input = try_take(&executor, DataKind::Quiesce, 8 * MIB);
+    let transfer = try_take(&executor, DataKind::Transfer, 15 * MIB);
+    drop(transfer);
+    assert_eq!(
+        executor.data_memory().extra_used(DataExtra::Quiesce),
+        3 * MIB
+    );
+
+    let (held, drained) = held.split(85 * MIB).expect("the held batches split");
+    drop(drained);
+    let snapshot = executor.data_memory();
+    assert_eq!(snapshot.total_bytes, 93 * MIB);
+    assert_eq!(
+        snapshot.extra_used(DataExtra::Quiesce),
+        0,
+        "nothing is past Data any more"
+    );
+
+    let save = try_take(&executor, DataKind::Quiesce, 17 * MIB);
+    let snapshot = executor.data_memory();
+    assert_eq!(snapshot.total_bytes, 110 * MIB);
+    assert_eq!(snapshot.extra_used(DataExtra::Quiesce), 10 * MIB);
+
+    drop(save);
+    drop(input);
+    let snapshot = executor.data_memory();
+    assert_eq!(snapshot.total_bytes, 85 * MIB);
+    assert_eq!(snapshot.extra_used(DataExtra::Quiesce), 0);
+    drop(held);
 }
 
 #[nervix_primitives::test]
@@ -204,7 +300,11 @@ async fn freed_memory_goes_to_accepted_work_then_arriving_batches_then_sources()
     // The completion that ends returns its own extra's room, which only accepted work may use.
     drop(full);
     let completion = assert_granted(completion.as_mut(), "accepted work asked last").await;
-    assert_waits(arriving.as_mut(), "a batch arriving while the total is at Data").await;
+    assert_waits(
+        arriving.as_mut(),
+        "a batch arriving while the total is at Data",
+    )
+    .await;
     assert_waits(source.as_mut(), "a read while the total is at Data").await;
 
     drop(completion);
@@ -223,9 +323,17 @@ async fn while_accepted_work_waits_nothing_without_an_extra_is_served() {
     let executor = executor();
     let data = try_take(&executor, DataKind::Source, DATA - 100);
     let mut completion = std::pin::pin!(executor.reserve(DataKind::Completion, EXTRA + 200));
-    assert_waits(completion.as_mut(), "accepted work larger than the room left").await;
+    assert_waits(
+        completion.as_mut(),
+        "accepted work larger than the room left",
+    )
+    .await;
     let mut arriving = std::pin::pin!(executor.reserve(DataKind::Arriving, 50));
-    assert_waits(arriving.as_mut(), "a batch arriving behind waiting accepted work").await;
+    assert_waits(
+        arriving.as_mut(),
+        "a batch arriving behind waiting accepted work",
+    )
+    .await;
     assert_refused_for_room(&executor, DataKind::Source, 1);
 
     drop(data);
@@ -312,10 +420,7 @@ async fn a_quiesce_lets_the_work_it_holds_into_the_quiesce_extra() {
     assert_waits(held.as_mut(), "accepted work no quiesce holds yet").await;
     let engagement = scope.engage();
     let held = assert_granted(held.as_mut(), "work the engaged quiesce holds").await;
-    assert_eq!(
-        executor.data_memory().extra_used(DataExtra::Quiesce),
-        100
-    );
+    assert_eq!(executor.data_memory().extra_used(DataExtra::Quiesce), 100);
     assert_refused_for_room(&executor, DataKind::Completion, 100);
 
     drop(engagement);

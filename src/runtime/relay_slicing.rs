@@ -113,7 +113,7 @@ impl RemoteDispatcher {
                     }
                     // A relay delivery answers no waiting caller, so a full queue holds the
                     // delivery back rather than failing it.
-                    let encoding = selected.encode_arrow_ipc(self.executor());
+                    let encoding = selected.encode_arrow_ipc(channel.executor());
                     let encoded = channel
                         .while_producer_lives(encoding)
                         .await
@@ -242,6 +242,7 @@ mod tests {
         let (third, third_completion) = AckSet::root();
         let storage = dispatcher
             .store_pending_acks(
+                dispatcher.executor(),
                 &receiver,
                 vec![first, second, third],
                 dispatcher.delivery_deadline(nervix_models::RemoteAckTiming::default()),
@@ -276,7 +277,7 @@ mod tests {
             );
         }
         assert_eq!(
-            dispatcher.executor.snapshot().relay_memory.reserved_bytes,
+            dispatcher.executor.snapshot().data.total_bytes,
             0
         );
         runtime.shutdown().await;

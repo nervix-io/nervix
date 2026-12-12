@@ -86,9 +86,9 @@ Feature: Server command-line values
     And the server process log does not contain "panicked"
 
     Examples:
-      | option                         | value | refusal                          |
-      | --runtime-thread-stack-size    | 0B    | must be positive and addressable |
-      | --execution-relay-memory-bytes | 0B    | execution-relay-memory-bytes     |
+      | option                        | value | refusal                          |
+      | --runtime-thread-stack-size   | 0B    | must be positive and addressable |
+      | --execution-data-memory-bytes | 0B    | execution-data-memory-bytes      |
 
   Scenario: A native node refuses an unaddressable connector permit count before startup
     When a nervix-server process is started with command-line option "--execution-connector-blocking-permits" set to "18446744073709551615"

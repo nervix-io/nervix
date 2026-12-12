@@ -23,6 +23,17 @@
 
 use super::*;
 
+/// One batch an owner delivers to its relay's runtime consumers on other nodes: the batch, where it
+/// stands in the relay, and the relay unit's executor its deliveries reserve through.
+#[derive(Clone, Copy)]
+struct RemoteConsumerDelivery<'a> {
+    domain: &'a DomainName,
+    unit: Unit,
+    batch: &'a RelayRecordBatch,
+    first_message: RelayMessagePosition,
+    executor: &'a Executor,
+}
+
 impl RelayBoundaryServices {
     #[cfg_attr(
         nervix_lint,
@@ -34,11 +45,14 @@ impl RelayBoundaryServices {
                      dispatch gate"
         )
     )]
+    /// Delivers `batch` to each runtime consumer of `unit` on another node, encoding the body and
+    /// storing the records through `executor`, the relay unit's.
     pub(super) async fn dispatch_remote_runtime_consumers(
         &self,
         domain: &DomainName,
         unit: Unit,
         batch: &RelayRecordBatch,
+        executor: &Executor,
     ) -> RelayDispatchResult {
         let remote_runtime_consumers = self.remote_runtime_consumers.load_full();
         if remote_runtime_consumers.is_empty() {
@@ -64,10 +78,13 @@ impl RelayBoundaryServices {
             .keep_alive_while_pending(
                 batch,
                 self.deliver_to_remote_runtime_consumers(
-                    domain,
-                    unit,
-                    batch,
-                    first_message,
+                    RemoteConsumerDelivery {
+                        domain,
+                        unit,
+                        batch,
+                        first_message,
+                        executor,
+                    },
                     &remote_runtime_consumers,
                 ),
             )
@@ -76,12 +93,16 @@ impl RelayBoundaryServices {
 
     async fn deliver_to_remote_runtime_consumers(
         &self,
-        domain: &DomainName,
-        unit: Unit,
-        batch: &RelayRecordBatch,
-        first_message: RelayMessagePosition,
+        delivery: RemoteConsumerDelivery<'_>,
         remote_runtime_consumers: &[RemoteRuntimeConsumer],
     ) -> RelayDispatchResult {
+        let RemoteConsumerDelivery {
+            domain,
+            unit,
+            batch,
+            first_message,
+            executor,
+        } = delivery;
         let Some(dispatcher) = &self.remote_dispatcher else {
             if remote_runtime_consumers
                 .iter()
@@ -132,6 +153,7 @@ impl RelayBoundaryServices {
             let mut registration_owner = if mode == AckMode::Attached {
                 let storage = dispatcher
                     .store_pending_acks(
+                        executor,
                         &consumer.node_id,
                         remote_batch.acks.to_vec(),
                         deadline,
@@ -160,7 +182,7 @@ impl RelayBoundaryServices {
             };
             let (batch_ipc, decoded_bytes) = match encoded_body.clone() {
                 Some(bytes) => bytes,
-                None => match batch.batch.encode_arrow_ipc(dispatcher.executor()).await {
+                None => match batch.batch.encode_arrow_ipc(executor).await {
                     Ok(bytes) => {
                         let bytes = (
                             bytes.held_as(&dispatcher.held_deliveries),
@@ -213,7 +235,7 @@ impl RelayBoundaryServices {
                         acks: remote_acks.clone(),
                     }),
                     &remote_batch.batch,
-                    RelayDeliveryChannel::new(&outbound_slot, None),
+                    RelayDeliveryChannel::new(&outbound_slot, None, executor),
                     deadline,
                     registration_owner.as_mut(),
                 )

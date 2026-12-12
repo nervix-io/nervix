@@ -70,7 +70,7 @@ async fn assert_round_trip(executor: &Executor, event: RuntimeErrorEvent) {
     let class = PoolClass::Management;
     let bytes = wire::encode_rkyv(
         executor,
-        class.memory_class(),
+        class.charge(),
         class.control_body_limit(executor),
         control.clone(),
     )
@@ -81,7 +81,7 @@ async fn assert_round_trip(executor: &Executor, event: RuntimeErrorEvent) {
     let length =
         u64::try_from(bytes.len()).assured("a bounded runtime error event's length fits u64");
     let decoding = executor
-        .reserve(class.memory_class(), length)
+        .reserve(class.charge(), length)
         .await
         .assured("the management class holds a bounded runtime error event's decoding");
     let decoded = wire::decode_rkyv_within::<ControlEnvelope>(executor, bytes, decoding)

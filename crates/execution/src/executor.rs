@@ -370,7 +370,10 @@ impl Executor {
         match charge.into() {
             Charge::Class(class) => self.budget(class).try_reserve(bytes),
             Charge::Data(kind) => {
-                let above = self.held_memory().total().try_take(bytes, self.request(kind))?;
+                let above = self
+                    .held_memory()
+                    .total()
+                    .try_take(bytes, self.request(kind))?;
                 Ok(self.data_reservation(kind, bytes, above))
             }
         }
@@ -455,9 +458,9 @@ impl Executor {
             kind,
             bytes,
             above,
-            self.data_limits().ceiling(kind).assured(
-                "an executor's limits were validated to add up to a byte count",
-            ),
+            self.data_limits()
+                .ceiling(kind)
+                .assured("an executor's limits were validated to add up to a byte count"),
             self.inner.held.clone(),
             self.quiesce.clone(),
         )
@@ -646,6 +649,15 @@ impl Executor {
     /// itself, not an allowance this executor draws from.
     pub fn memory(&self, class: MemoryClass) -> MemoryBudgetSnapshot {
         self.class_budget(class).snapshot()
+    }
+
+    /// What the budget of `charge` holds now: what its class reserves, or the node's total, which
+    /// holds every charge of work in motion and the bytes its holders keep.
+    pub fn reserved(&self, charge: impl Into<Charge>) -> u64 {
+        match charge.into() {
+            Charge::Class(class) => self.memory(class).reserved_bytes,
+            Charge::Data(_) => self.inner.held.total().bytes(),
+        }
     }
 
     /// Wait for a share of `bytes` of `class` for one operation's whole working set, and return

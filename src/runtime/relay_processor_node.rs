@@ -555,7 +555,7 @@ impl RelayProcessorNode {
         };
         let plan = match plan_filter_map_messages(
             ProgramRun {
-                executor: branch.runtime.executor(),
+                executor: &branch.executor,
                 now: execution_now,
                 ack_timing: &self.remote_ack_timing,
             },
@@ -793,7 +793,7 @@ impl RelayProcessorNode {
                         .keep_alive_while_pending(
                             &batch,
                             execute_program_with_selection_in_context(
-                                branch.runtime.executor(),
+                                &branch.executor,
                                 &key_program.program,
                                 &vm_batch,
                                 &VmExecutionContext {
@@ -970,7 +970,7 @@ impl RelayProcessorNode {
                         .keep_alive_while_pending(
                             messages.as_slice(),
                             evaluate_window_arguments(
-                                branch.runtime.executor(),
+                                &branch.executor,
                                 plan,
                                 compiled_aggregates,
                                 first_message.record.batch(),
@@ -1187,7 +1187,7 @@ impl RelayProcessorNode {
                             self.remote_ack_timing.keep_alive_while_pending(
                                 output_buffers.as_slice(),
                                 execute_program_with_selection_in_context(
-                                    branch.runtime.executor(),
+                                    &branch.executor,
                                     &program.program,
                                     &vm_batch,
                                     &VmExecutionContext {
@@ -1295,9 +1295,9 @@ impl RelayProcessorNode {
                         };
                     }
                     batch.claim_once(&crate::runtime_schema::HeldArrowPool::of(
-                        branch.runtime.executor(),
+                        &branch.executor,
                     ));
-                    let held = super::state_memory::line(branch.runtime.executor());
+                    let held = super::state_memory::line(&branch.executor);
                     let row_ordering = Arc::new(ReordererOrdering::new(row_ordering, Some(&held)));
                     let domain_clock = branch.domain_clock.clone();
                     let flush_snapshot = match domain_clock.snapshot() {
@@ -1450,7 +1450,7 @@ impl RelayProcessorNode {
                                     correlations.as_slice(),
                                     correlate_incoming_message(
                                         ProgramRun {
-                                            executor: branch.runtime.executor(),
+                                            executor: &branch.executor,
                                             now: execution_now,
                                             ack_timing: &self.remote_ack_timing,
                                         },
@@ -1559,7 +1559,7 @@ impl RelayProcessorNode {
                                 &*state,
                                 evaluate_correlator_output_batch(
                                     ProgramRun {
-                                        executor: branch.runtime.executor(),
+                                        executor: &branch.executor,
                                         now: execution_now,
                                         ack_timing: &self.remote_ack_timing,
                                     },

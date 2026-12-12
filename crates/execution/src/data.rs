@@ -20,12 +20,12 @@
 //! accepted kind whose extra has no room does not hold back another accepted kind: the extras do
 //! not compete. While accepted work waits, nothing without an extra is served.
 //!
-//! An extra's use is the part of the total above Data that grants of its kind put there. A grant
-//! that takes the total past Data counts what lies above Data as its kind's use, and, for work a
-//! quiesce holds, as the Quiesce Extra's once its own extra is full. The reservation keeps that part
-//! and gives it back to the same extras when it ends, so ending a reservation returns its own room.
-//! When the total falls below Data and the extras' use for any other reason, such as a batch at
-//! rest that is let go, the use of the extra taken first shrinks first. Bytes that join the total
+//! There are no pools: one total, and extras that let some kinds of request past Data. A grant
+//! that takes the total past Data records what lies above Data as taken from its kind's extra, and,
+//! for work a quiesce holds, from the Quiesce Extra once its own extra is full. The reservation keeps
+//! that record and gives exactly those bytes back to the same extras when it ends. Whenever space
+//! frees and the extras' use adds up to more than the total holds above Data, such as when a batch
+//! at rest is let go, the use leaks back into Data, the extra taken first first. Bytes that join the total
 //! without a grant, such as a batch kept after the work that made it ended, count against Data and
 //! against no extra: they hold back sources and arriving batches, and leave every extra's room to
 //! the work that drains them.
@@ -268,6 +268,8 @@ pub struct DataSnapshot {
     pub total_bytes: u64,
     /// The part of the total above Data each extra stands for now, by [`DataExtra::ALL`].
     pub extras_used: [u64; EXTRAS],
+    /// How many grants each extra let past Data since the node started, by [`DataExtra::ALL`].
+    pub extra_grants: [u64; EXTRAS],
     /// How many requests of each kind wait for room now, by [`DataKind::ALL`].
     pub waiting: [u64; KINDS],
     /// How many requests of each kind were granted after waiting for room since the node started,
@@ -285,6 +287,11 @@ impl DataSnapshot {
     /// The part of the total above Data that `extra` stands for now.
     pub fn extra_used(&self, extra: DataExtra) -> u64 {
         self.extras_used[extra.index()]
+    }
+
+    /// How many grants `extra` let past Data since the node started.
+    pub fn extra_grants_of(&self, extra: DataExtra) -> u64 {
+        self.extra_grants[extra.index()]
     }
 
     /// How many requests of `kind` wait for room now.
@@ -543,6 +550,8 @@ struct AdmissionState {
     /// The extras whose use is above zero, in the order their use began; the first shrinks first.
     /// It holds each extra at most once, so a scan of it is bounded by the four extras.
     taken: VecDeque<DataExtra>,
+    /// How many grants each extra let past Data, by [`DataExtra::index`].
+    extra_grants: [u64; EXTRAS],
     /// The requests that wait, one line for each kind, by [`DataKind::index`], each in the order
     /// they asked.
     lines: [VecDeque<Arc<Waiter>>; KINDS],
@@ -860,8 +869,7 @@ impl Admission {
             if after > data {
                 return false;
             }
-            match total.compare_exchange_weak(current, after, Ordering::AcqRel, Ordering::Acquire)
-            {
+            match total.compare_exchange_weak(current, after, Ordering::AcqRel, Ordering::Acquire) {
                 Ok(_) => return true,
                 Err(now) => current = now,
             }
@@ -1065,6 +1073,7 @@ impl Admission {
             limits: self.limits,
             total_bytes,
             extras_used: state.used,
+            extra_grants: state.extra_grants,
             waiting,
             waits: state.waits,
             waited: state.waited,
@@ -1152,6 +1161,9 @@ impl AdmissionState {
 
     fn add(&mut self, extra: DataExtra, bytes: u64) {
         let index = extra.index();
+        self.extra_grants[index] = self.extra_grants[index]
+            .checked_add(1)
+            .assured("a node does not grant 2^64 requests");
         if self.used[index] == 0 {
             self.taken.push_back(extra);
         }
@@ -1235,8 +1247,8 @@ mod shuttle_checks {
     use ubyte::ByteUnit;
 
     use crate::{
-        CpuPermitCounts, DataExtra, DataKind, DataLimits, ExecutionConfig, Executor,
-        MemoryBudgets, OperationLimits,
+        CpuPermitCounts, DataExtra, DataKind, DataLimits, ExecutionConfig, Executor, MemoryBudgets,
+        OperationLimits,
     };
 
     const DATA: u64 = 64 * 1024;
@@ -1300,9 +1312,7 @@ mod shuttle_checks {
                 .reserve(DataKind::Source, 100)
                 .await
                 .assured("a read within Data is never refused");
-            release
-                .await
-                .assured("ending a reservation never panics");
+            release.await.assured("ending a reservation never panics");
             drop(granted);
 
             // Bytes that joined the total without a grant free room the same way when they go.
@@ -1342,9 +1352,7 @@ mod shuttle_checks {
             nervix_primitives::task::consume_budget().await;
             // The release may have served the request already, or not yet.
             drop(waiting);
-            release
-                .await
-                .assured("ending a reservation never panics");
+            release.await.assured("ending a reservation never panics");
             assert_settled(&executor);
         });
     }
@@ -1381,9 +1389,7 @@ mod shuttle_checks {
             finished
                 .send(())
                 .assured("the quiesce waits for the check to end it");
-            engagement
-                .await
-                .assured("an engagement never panics");
+            engagement.await.assured("an engagement never panics");
             drop(granted);
             drop(full);
             drop(data);

@@ -144,6 +144,7 @@ async fn subscription_delivery_can_precede_the_materialized_inspection_generatio
                 &batch,
                 &runtime.inner.fault_injection,
                 &watch::channel(false).1,
+                &nervix_execution::Executor::default(),
             )
             .await
             .assured("the owner fans out to both independent consumers");

@@ -187,9 +187,9 @@ impl PasswordHashError {
     /// so only a hash larger than the whole budget or a closed budget reaches here.
     fn from_admission(error: Report<AdmissionError>) -> Report<Self> {
         let failure = match error.current_context() {
-            AdmissionError::ExceedsBudget { .. } | AdmissionError::DifferentBudget { .. } => {
-                Self::ExceedsBudget
-            }
+            AdmissionError::ExceedsBudget { .. }
+            | AdmissionError::DifferentBudget { .. }
+            | AdmissionError::NoAllowance { .. } => Self::ExceedsBudget,
             AdmissionError::BudgetExhausted { .. } | AdmissionError::BudgetClosed { .. } => {
                 Self::Busy
             }

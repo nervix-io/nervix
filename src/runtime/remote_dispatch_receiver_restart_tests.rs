@@ -17,7 +17,7 @@
 
 use std::{collections::BTreeMap, net::SocketAddr, time::Duration};
 
-use nervix_execution::{Executor, MemoryClass};
+use nervix_execution::Executor;
 use nervix_interconnect::{
     ConnectionDirection, ControlEnvelope, Envelope, PoolClass, ReceivedEnvelope,
     RelayAdmissionDecision, RelayAdmissionOutcome, RelayAdmissionStatus, RelayDelivery,
@@ -140,8 +140,8 @@ impl RelaySender {
             batch_ipc: self
                 .dispatcher
                 .executor()
-                .try_charge_owned(MemoryClass::Relay, vec![7; 8])
-                .expect("an eight-byte body fits the relay budget"),
+                .try_charge_owned(nervix_execution::DataKind::Transfer, vec![7; 8])
+                .expect("an eight-byte body fits the node's total"),
             metadata: Vec::new(),
             acks: Vec::new(),
             admission: None,
@@ -161,7 +161,7 @@ impl RelaySender {
             .dispatch_admitted_relay_payload(
                 &self.receiver,
                 &mut payload,
-                RelayDeliveryChannel::new(&self.slot, None),
+                RelayDeliveryChannel::new(&self.slot, None, self.dispatcher.executor()),
                 deadline,
             )
             .await

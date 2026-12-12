@@ -231,7 +231,7 @@ async fn a_large_batch_runs_behind_the_data_path_semaphore_under_a_relay_charge_
     let data_path = running.semaphore(CpuSemaphore::DataPath);
     assert_eq!(data_path.admitted, 1);
     assert_eq!(data_path.running, 1);
-    assert_eq!(running.relay_memory.reserved_bytes, expected_charge);
+    assert_eq!(running.data.total_bytes, expected_charge);
 
     drop(control.release);
     execution
@@ -240,7 +240,7 @@ async fn a_large_batch_runs_behind_the_data_path_semaphore_under_a_relay_charge_
         .expect("the program executes");
     let finished = executor.snapshot();
     assert_eq!(finished.semaphore(CpuSemaphore::DataPath).completed, 1);
-    assert_eq!(finished.relay_memory.reserved_bytes, 0);
+    assert_eq!(finished.data.total_bytes, 0);
 }
 
 #[nervix_primitives::test]
@@ -261,7 +261,7 @@ async fn an_unbounded_call_runs_behind_the_data_path_semaphore_whatever_the_batc
     let data_path = snapshot.semaphore(CpuSemaphore::DataPath);
     assert_eq!(data_path.admitted, 1);
     assert_eq!(data_path.completed, 1);
-    assert_eq!(snapshot.relay_memory.reserved_bytes, 0);
+    assert_eq!(snapshot.data.total_bytes, 0);
 }
 
 /// A semaphore whose only permit is held is backpressure: a further execution waits for the permit,
@@ -343,7 +343,7 @@ async fn a_held_data_path_permit_holds_the_execution_until_it_frees() {
         .await
         .expect("the execution that found the permit held runs once it is granted the permit");
     assert_eq!(later_control.calls.load(Ordering::Acquire), 2);
-    assert_eq!(executor.snapshot().relay_memory.reserved_bytes, 0);
+    assert_eq!(executor.snapshot().data.total_bytes, 0);
 }
 
 #[nervix_primitives::test]
@@ -378,7 +378,7 @@ async fn an_abandoned_execution_stops_at_its_next_instruction() {
             .running,
         1
     );
-    assert!(executor.snapshot().relay_memory.reserved_bytes > 0);
+    assert!(executor.snapshot().data.total_bytes > 0);
 
     drop(control.release);
     until(|| {
@@ -394,7 +394,7 @@ async fn an_abandoned_execution_stops_at_its_next_instruction() {
         1,
         "the execution ran the instruction after its caller stopped waiting"
     );
-    assert_eq!(executor.snapshot().relay_memory.reserved_bytes, 0);
+    assert_eq!(executor.snapshot().data.total_bytes, 0);
 }
 
 #[nervix_primitives::test]
@@ -417,5 +417,5 @@ async fn a_lowered_inline_limit_runs_a_single_row_behind_the_data_path_semaphore
     let data_path = snapshot.semaphore(CpuSemaphore::DataPath);
     assert_eq!(data_path.admitted, 1);
     assert_eq!(data_path.completed, 1);
-    assert_eq!(snapshot.relay_memory.reserved_bytes, 0);
+    assert_eq!(snapshot.data.total_bytes, 0);
 }

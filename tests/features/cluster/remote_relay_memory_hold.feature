@@ -1,5 +1,5 @@
 @remote_relay_memory_hold
-Feature: Remote relay delivery held back while the relay memory budget is full
+Feature: Remote relay delivery held back while the receiver has no room for it
 
   Scenario: A delivery whose acknowledgement watches find the relay owner's memory full is held back and delivered once room returns
     Given Kafka is running
@@ -56,7 +56,7 @@ Feature: Remote relay delivery held back while the relay memory budget is full
       """
       - domain={{domain}} kind=emitter name=remote_hold_emitter owner=node-2
       """
-    When node "node-2" fills its relay memory before it charges its next acknowledgement watches
+    When node "node-2" fills the room for its transfers before it charges its next acknowledgement watches
     And these Kafka messages are rapidly published to topic "remote_hold_in_{{test_id}}"
       """
       {"event_id":"held-1"}
@@ -68,11 +68,11 @@ Feature: Remote relay delivery held back while the relay memory budget is full
       {"event_id":"held-7"}
       {"event_id":"held-8"}
       """
-    Then within "60s" node "node-2" has filled its relay memory
+    Then within "60s" node "node-2" has filled the room for its transfers
     And within "30s" node "node-2" observability metric "nervix_interconnect_relay_attempts" with labels eventually equals 1
       """
       """
-    When node "node-2" releases its filled relay memory
+    When node "node-2" releases the room it filled
     Then within "60s" the observed broker receives exactly these payloads
       """
       {"event_id":"held-1"}
@@ -87,9 +87,8 @@ Feature: Remote relay delivery held back while the relay memory budget is full
     And within "30s" node "node-2" observability metric "nervix_interconnect_relay_attempts" with labels eventually equals 0
       """
       """
-    And node "node-2" observability metric "nervix_execution_memory_rejections_total" with labels eventually equals 0
+    And node "node-2" observability metric "nervix_data_rejections_total" with labels eventually equals 0
       """
-      class="relay"
       """
 
   @long_running
@@ -179,13 +178,13 @@ Feature: Remote relay delivery held back while the relay memory budget is full
       """
       - domain={{domain}} kind=emitter name=full_hold_second_emitter owner=node-2
       """
-    When node "node-2" fills its relay memory before it charges its next acknowledgement watches
+    When node "node-2" fills the room for its transfers before it charges its next acknowledgement watches
     And these Kafka messages are rapidly published to topic "full_hold_first_in_{{test_id}}"
       """
       {"event_id":"first-1"}
       {"event_id":"first-2"}
       """
-    Then within "60s" node "node-2" has filled its relay memory
+    Then within "60s" node "node-2" has filled the room for its transfers
     When these Kafka messages are rapidly published to topic "full_hold_second_in_{{test_id}}"
       """
       {"event_id":"second-1"}
@@ -196,7 +195,7 @@ Feature: Remote relay delivery held back while the relay memory budget is full
       direction="inbound"
       reason="memory"
       """
-    When node "node-2" keeps its relay memory filled for "8s" before releasing it
+    When node "node-2" keeps the room it filled for "8s" before releasing it
     Then within "60s" the observed broker receives exactly these payloads
       """
       {"event_id":"first-1"}

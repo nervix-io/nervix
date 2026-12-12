@@ -278,13 +278,19 @@ impl HostBounds {
         for budget in [
             executor.management_memory,
             executor.commands_memory,
-            executor.relay_memory,
             executor.bulk_memory,
             executor.bulk_window_memory,
             executor.credentials_memory,
         ] {
             assert!(
                 budget.reserved_bytes <= budget.capacity_bytes,
+                "{host}: {observation:?}"
+            );
+        }
+        // No extra lets its kind of work past Data by more than its allowance.
+        for extra in nervix_execution::DataExtra::ALL {
+            assert!(
+                executor.data.extra_used(extra) <= executor.data.limits.extra(extra).as_u64(),
                 "{host}: {observation:?}"
             );
         }
@@ -364,10 +370,10 @@ impl Observation {
             assert_eq!(permits.running, 0, "{host}: {self:?}");
             assert_eq!(permits.waiting, 0, "{host}: {self:?}");
         }
+        assert_eq!(executor.data.total_bytes, 0, "{host}: {self:?}");
         for budget in [
             executor.management_memory,
             executor.commands_memory,
-            executor.relay_memory,
             executor.bulk_memory,
             executor.bulk_window_memory,
             executor.credentials_memory,
@@ -769,7 +775,7 @@ impl PeerHost {
             .assured("the fixture registers a handful of acknowledgements");
         let batch_ipc = self
             .executor
-            .try_charge_owned(MemoryClass::Relay, arrow_batch())
+            .try_charge_owned(DataKind::Transfer, arrow_batch())
             .assured("the Arrow fixture fits the relay memory budget");
         RelayPayload {
             ack_timing: nervix_models::RemoteAckTiming::default(),
@@ -1439,7 +1445,7 @@ impl HubHost {
             .checked_add(reserved.watermark_bytes(1))
             .assured("one relay operation and a handful of watermarks are addressable");
         assert_eq!(
-            reserved.executor.relay_memory.reserved_bytes, expected,
+            reserved.executor.data.total_bytes, expected,
             "the grant reserved the exact body, retained metadata, largest decoded batch, scratch \
              and its channel watermark, beside the watermarks the hub keeps: {reserved:?}"
         );
@@ -1457,7 +1463,7 @@ impl HubHost {
                 .checked_add(observation.watermark_bytes(1))
                 .assured("one relay operation and a handful of watermarks are addressable");
             observation.transport.relay_attempts == 1
-                && observation.executor.relay_memory.reserved_bytes == held
+                && observation.executor.data.total_bytes == held
         })
         .await;
 
@@ -1479,8 +1485,7 @@ impl HubHost {
             |observation| {
                 observation.transport.relay_attempts == 0
                     && observation.transport.relay_grants == 0
-                    && observation.executor.relay_memory.reserved_bytes
-                        == observation.watermark_bytes(0)
+                    && observation.executor.data.total_bytes == observation.watermark_bytes(0)
             },
         )
         .await;

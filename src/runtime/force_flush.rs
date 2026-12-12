@@ -30,6 +30,9 @@ struct ForceFlushParticipantState {
     counters: Option<Arc<NodeQuiesceCounters>>,
     pending_generation: Option<u64>,
     claimed_generation: Option<u64>,
+    /// The participant's unit held for the flush it owes, so the work the flush moves may go on
+    /// into the Quiesce Extra; present exactly while an obligation is pending.
+    quiesce: Option<nervix_execution::QuiesceEngagement>,
 }
 
 /// An independent polling hint. The coordinator mutex remains the authority for generation and
@@ -142,10 +145,12 @@ impl DomainForceFlush {
         } else {
             ForceFlushAvailability::Idle
         }));
+        let mut quiesce = None;
         if pending_generation.is_some()
             && let Some(counters) = &counters
         {
             counters.begin_force_flush_obligation();
+            quiesce = Some(counters.engage_quiesce());
         }
         state.participants.insert(
             participant,
@@ -154,6 +159,7 @@ impl DomainForceFlush {
                 counters,
                 pending_generation,
                 claimed_generation: None,
+                quiesce,
             },
         );
         let receiver = if let Some(sender) = &state.sender {
@@ -200,6 +206,7 @@ impl DomainForceFlush {
                 && let Some(counters) = &participant.counters
             {
                 counters.begin_force_flush_obligation();
+                participant.quiesce = Some(counters.engage_quiesce());
             }
             participant.pending_generation = Some(generation);
             participant.claimed_generation = None;
@@ -332,6 +339,7 @@ impl DomainForceFlush {
             let held = counters.complete_force_flush_obligation();
             debug_assert!(held > 0, "force-flush obligation count underflow");
         }
+        participant.quiesce = None;
     }
 }
 

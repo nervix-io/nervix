@@ -83,6 +83,9 @@ pub(super) enum BranchEntrypointError {
 pub(super) struct BranchRuntime {
     pub(super) key: Option<BranchKey>,
     pub(super) runtime: Runtime,
+    /// The executor the branch's work runs through: the node's, within its unit's quiesce scope,
+    /// so the work a quiesce of the unit waits for may go on into the Quiesce Extra.
+    pub(super) executor: Executor,
     pub(super) domain: DomainName,
     pub(super) routing: Option<DomainRoutingCache>,
     pub(super) routing_snapshot: Option<StdArc<DomainRoutingSnapshot>>,
@@ -234,6 +237,9 @@ pub(super) struct PendingIngestorRouteBatch {
 
 pub(super) struct IngestorRouteTask {
     pub(super) runtime_handle: Runtime,
+    /// The executor the route's work runs through: the node's, within the ingestor unit's quiesce
+    /// scope, so the work a quiesce of the unit waits for may go on into the Quiesce Extra.
+    pub(super) executor: Executor,
     pub(super) domain: DomainName,
     pub(super) ingestor: IngestorName,
     pub(super) template: IngestorRouteTemplate,
@@ -1200,7 +1206,7 @@ impl IngestorRouteTask {
 
     pub(super) async fn prepare_input(&self, input: EntrypointInput) -> Vec<RelayRecordBatch> {
         let branches = match prepare_parametrized_entrypoint_input(
-            self.runtime_handle.executor(),
+            &self.executor,
             &self.remote_ack_timing,
             input,
             self.template.ack_boundary,
@@ -1604,8 +1610,10 @@ impl IngestorRouteRuntime {
             runtime_handle.unit_quiesce_counters(&domain, template.branch.owner.clone()),
         );
         let force_flush = runtime_handle.force_flush_participant(&domain, quiesce.counters());
+        let executor = runtime_handle.unit_executor(&quiesce.counters());
         let task = nervix_primitives::task::spawn(
             IngestorRouteTask {
+                executor,
                 remote_ack_timing: runtime_handle.remote_ack_timing().clone(),
                 held: super::held_batches::HeldBatchLine::of(
                     runtime_handle.executor(),

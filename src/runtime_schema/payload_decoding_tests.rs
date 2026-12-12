@@ -1,4 +1,4 @@
-use nervix_execution::{ExecutionConfig, MemoryBudgets, OperationLimits};
+use nervix_execution::{DataKind, DataLimits, ExecutionConfig, OperationLimits};
 use nervix_models::{
     CodecJaqFormat, CodecJaqTransformations, CodecWireFormat, CreateCodec, CreateSchema,
     ParseAsType, ResolvedCodecWireFormat, SchemaField,
@@ -600,12 +600,12 @@ async fn a_piece_after_the_first_takes_the_bytes_its_room_of_messages_took() {
     );
 }
 
-/// A node whose relay class holds `relay`, with relay operations small enough for it.
-fn narrow_relay_executor(relay: ByteUnit) -> Executor {
+/// A node whose Data holds `data`, with relay operations small enough for it.
+fn narrow_data_executor(data: ByteUnit) -> Executor {
     Executor::new(ExecutionConfig {
-        budgets: MemoryBudgets {
-            relay,
-            ..MemoryBudgets::default()
+        data: DataLimits {
+            data,
+            ..ExecutionConfig::default().data
         },
         limits: OperationLimits {
             relay_encoded_bytes: ByteUnit::Kibibyte(4),
@@ -615,17 +615,17 @@ fn narrow_relay_executor(relay: ByteUnit) -> Executor {
         },
         ..ExecutionConfig::default()
     })
-    .assured("a relay class that holds two small relay operations is consistent")
+    .assured("a Data that holds two small relay operations is consistent")
 }
 
 #[nervix_primitives::test]
-async fn a_payload_larger_than_the_relay_class_decodes_in_pieces() {
+async fn a_payload_larger_than_data_decodes_in_pieces() {
     let codec = unfolding_codec(CodecJaqFormat::Json, ".");
     let payload = json_lines(6_000);
-    let executor = narrow_relay_executor(ByteUnit::Kibibyte(64));
+    let executor = narrow_data_executor(ByteUnit::Kibibyte(64));
     assert!(
         payload.len() > 64 * 1024,
-        "the payload is larger than the relay class"
+        "the payload is larger than Data"
     );
     let mut builder = codec.schema().batch_builder(6_000);
 
@@ -641,9 +641,9 @@ async fn a_payload_larger_than_the_relay_class_decodes_in_pieces() {
 }
 
 #[nervix_primitives::test]
-async fn a_value_larger_than_the_relay_class_fails_the_payload_after_the_values_before_it() {
+async fn a_value_larger_than_data_fails_the_payload_after_the_values_before_it() {
     let codec = unfolding_codec(CodecJaqFormat::Json, "{user_id: .user_id}");
-    let executor = narrow_relay_executor(ByteUnit::Kibibyte(64));
+    let executor = narrow_data_executor(ByteUnit::Kibibyte(64));
     let mut payload = b"{\"user_id\":1}\n".to_vec();
     payload.extend_from_slice(
         format!("{{\"user_id\":2,\"pad\":\"{}\"}}\n", "x".repeat(100 * 1024)).as_bytes(),
@@ -655,7 +655,7 @@ async fn a_value_larger_than_the_relay_class_fails_the_payload_after_the_values_
 
     let error = decoded
         .failed
-        .expect("a value larger than the relay class fails the payload");
+        .expect("a value larger than Data fails the payload");
     let CodecError::Unfold { position, cause } = error.current_context() else {
         panic!("the refusal places its cause in the payload: {error:?}");
     };
@@ -670,9 +670,12 @@ async fn a_value_larger_than_the_relay_class_fails_the_payload_after_the_values_
     assert!(
         matches!(
             cause.downcast_ref::<AdmissionError>(),
-            Some(AdmissionError::ExceedsBudget { class: "relay", .. })
+            Some(AdmissionError::ExceedsBudget {
+                class: "data (source)",
+                ..
+            })
         ),
-        "the refusal names the class beneath: {cause:?}"
+        "the refusal names Data beneath: {cause:?}"
     );
     assert_eq!(decoded.appended, 1);
     assert_eq!(
@@ -681,19 +684,17 @@ async fn a_value_larger_than_the_relay_class_fails_the_payload_after_the_values_
     );
 }
 
-/// The relay class's capacity on `executor`.
-fn relay_capacity(executor: &Executor) -> u64 {
-    executor.memory(MemoryClass::Relay).capacity_bytes
-}
-
-/// Holds all of the relay class on `executor` but `room` bytes, as other work would.
-fn hold_relay_but(executor: &Executor, room: u64) -> Reservation {
-    let held = relay_capacity(executor)
+/// Holds all of Data on `executor` but `room` bytes, as other work would.
+fn hold_data_but(executor: &Executor, room: u64) -> Reservation {
+    let held = executor
+        .data_limits()
+        .data
+        .as_u64()
         .checked_sub(room)
-        .assured("the test leaves less room than the class holds");
+        .assured("the test leaves less room than Data holds");
     executor
-        .try_reserve(MemoryClass::Relay, held)
-        .assured("an idle relay class grants the test's hold at once")
+        .try_reserve(DataKind::Source, held)
+        .assured("an idle Data grants the test's hold at once")
 }
 
 /// The first value of a job that finds no room beside its piece puts the value back and gives the
@@ -701,11 +702,11 @@ fn hold_relay_but(executor: &Executor, room: u64) -> Reservation {
 #[nervix_primitives::test]
 async fn a_job_without_room_for_its_first_value_waits_for_a_larger_charge_and_runs_again() {
     let codec = unfolding_codec(CodecJaqFormat::Json, ".");
-    let executor = narrow_relay_executor(ByteUnit::Kibibyte(64));
+    let executor = narrow_data_executor(ByteUnit::Kibibyte(64));
     let payload = json_lines(3);
     let piece: u64 = payload.len().arch_into();
     // Room for the first piece, the whole payload, and for nothing the job holds beside it.
-    let held = hold_relay_but(&executor, piece);
+    let held = hold_data_but(&executor, piece);
     let waits = nervix_execution::CapacityWaits::new();
     let reporting = executor.reporting_waits_to(&waits);
     let decoding = PayloadDecoding::new(&codec, payload.len(), PieceHistory::default())
@@ -740,7 +741,7 @@ async fn a_job_without_room_for_its_first_value_waits_for_a_larger_charge_and_ru
     );
     drop(charge);
     assert_eq!(
-        executor.memory(MemoryClass::Relay).reserved_bytes,
+        executor.data_memory().total_bytes,
         0,
         "the decoding keeps nothing once its set's charge is given back"
     );
@@ -751,7 +752,7 @@ async fn a_job_without_room_for_its_first_value_waits_for_a_larger_charge_and_ru
 #[nervix_primitives::test]
 async fn a_job_without_room_after_its_first_messages_hands_them_back_at_a_value_boundary() {
     let codec = unfolding_codec(CodecJaqFormat::Json, "{user_id: .user_id}");
-    let executor = narrow_relay_executor(ByteUnit::Kibibyte(64));
+    let executor = narrow_data_executor(ByteUnit::Kibibyte(64));
     let mut payload = b"{\"user_id\":1}\n".to_vec();
     payload.extend_from_slice(
         format!("{{\"user_id\":2,\"pad\":\"{}\"}}\n", "x".repeat(2_048)).as_bytes(),
@@ -759,7 +760,7 @@ async fn a_job_without_room_after_its_first_messages_hands_them_back_at_a_value_
     let piece: u64 = payload.len().arch_into();
     // Room for the piece, the small first value and its message, and not for the padded second
     // value beside them.
-    let held = hold_relay_but(&executor, piece + 1_024);
+    let held = hold_data_but(&executor, piece + 1_024);
     let mut decoding = Some(
         PayloadDecoding::new(&codec, payload.len(), PieceHistory::default())
             .expect("the codec transforms on ingestion"),
@@ -791,13 +792,13 @@ async fn a_job_without_room_after_its_first_messages_hands_them_back_at_a_value_
     assert!(matches!(rest.set.end(), SetEnd::Ended));
 }
 
-/// A value whose messages need more than the whole relay class, with the rest of its piece, runs
+/// A value whose messages need more than the whole of Data, with the rest of its piece, runs
 /// again in the least piece that reads it, and fails the payload there when even that piece
 /// cannot hold them. Nothing after the value is read.
 #[nervix_primitives::test]
-async fn a_value_whose_messages_outgrow_the_relay_class_runs_in_its_least_piece_and_is_refused() {
+async fn a_value_whose_messages_outgrow_data_runs_in_its_least_piece_and_is_refused() {
     let codec = unfolding_codec(CodecJaqFormat::Json, "range(.n) | {user_id: .}");
-    let executor = narrow_relay_executor(ByteUnit::Kibibyte(64));
+    let executor = narrow_data_executor(ByteUnit::Kibibyte(64));
     let payload: &[u8] = b"{\"n\":100000}\n{\"n\":1}\n{\"n\":2}\n";
     let mut builder = codec.schema().batch_builder(3);
 
@@ -820,9 +821,12 @@ async fn a_value_whose_messages_outgrow_the_relay_class_runs_in_its_least_piece_
     assert!(
         matches!(
             cause.downcast_ref::<AdmissionError>(),
-            Some(AdmissionError::ExceedsBudget { class: "relay", .. })
+            Some(AdmissionError::ExceedsBudget {
+                class: "data (source)",
+                ..
+            })
         ),
-        "the refusal names the class beneath: {cause:?}"
+        "the refusal names Data beneath: {cause:?}"
     );
     assert_eq!(decoded.appended, 0);
     assert_eq!(
@@ -1303,7 +1307,7 @@ fn next_job(
         PieceChoice::Done(set) => return Some(set),
     };
     let piece = Bytes::copy_from_slice(&held[span.start..span.start + span.bytes]);
-    let mut charge = executor.charge_nothing(MemoryClass::Relay);
+    let mut charge = executor.charge_nothing(DataKind::Source);
     let limit = SetLimit {
         messages: usize::MAX,
         before_position: None,
@@ -1311,7 +1315,7 @@ fn next_job(
     match decoding.unfold_piece(&piece, limit, &mut charge, None) {
         UnfoldStep::Unfolded(set) => Some(set),
         UnfoldStep::Again => None,
-        step => panic!("the test executor's relay class holds every test payload: {step:?}"),
+        step => panic!("the test executor's Data holds every test payload: {step:?}"),
     }
 }
 

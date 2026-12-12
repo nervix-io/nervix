@@ -94,6 +94,9 @@ pub(in crate::runtime) struct RuntimeInner {
     /// Whether this node still admits new work. A terminating node closes it once, and ingestors
     /// and generators observe the change.
     pub(in crate::runtime) local_intake: watch::Sender<LocalIntake>,
+    /// Every unit held by the node's local drain, which closes its intake for good.
+    pub(in crate::runtime) local_drain_quiesce:
+        nervix_primitives::sync::blocking::OnceLock<Vec<nervix_execution::QuiesceEngagement>>,
     /// Whether this node still serves, or saves what it holds to stop. A stopping node marks it
     /// once, and every domain clock the node holds, or creates afterwards, reads as stopping.
     pub(in crate::runtime) node_save: watch::Sender<NodeSave>,

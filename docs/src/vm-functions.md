@@ -524,7 +524,7 @@ Retained input keys may repeat, and argument rows are unparametrized. The relay 
 applies one-record-per-branch validation after this shared decoder; that relay invariant
 does not restrict retained window rows. A relay's restored row views stay within its 8 MiB metadata
 ceiling, while a branch reopening its window charges the row views of every retained row to the
-independent `state_read` memory class, whose capacity equals the relay pool's, so a window retaining
+independent `state_read` memory class, 1/16 of the node's memory by default, so a window retaining
 more rows than that ceiling reopens after a restart or a restore. The branch reads in place what the
 rows of both sections keep and takes it as one charge before it opens either section, so windows
 that reopen beside each other wait for each other's room and never hold it while they wait. A window
@@ -805,7 +805,7 @@ The VM's entry point alone decides where a program runs:
 The node resolves its semaphore permits and memory capacities once at startup;
 [Execution Capabilities](node-settings.md#execution-capabilities) defines the local bounds.
 A caller binds the operation to request work or to `AcceptedWork` and awaits the result; it chooses
-neither the semaphore nor the charge. An admitted execution is charged to the relay memory class for
+neither the semaphore nor the charge. An admitted execution reserves in Data, as accepted work, for
 the bytes the batch's columns hold, the usual order of what the program builds from them, and never more
 than one relay batch may decode into. A batch Arrow cannot measure is charged that bound. A UDF
 runs operator-supplied native code the node cannot bound, so its executions run behind the
@@ -1371,7 +1371,7 @@ the resulting list happens in an expression. Nervix's inferencer binds required 
 with fixed axes mapped to the corresponding fixed dimensions. [Inferencer](processors.md#inferencer).
 
 `CollectedSequence` measures selected Arrow slices and reserves their complete gather payload
-and metadata together from relay memory. It captures immutable row addresses cooperatively
+and metadata together in Data, as accepted work. It captures immutable row addresses cooperatively
 and waits for a data-path permit under the branch task's lifetime. The job, on a blocking thread,
 sorts the addresses by `(timestamp, sequence)`, gathers consecutive runs from their Arrow columns
 and checks cancellation between runs. Exact child capacities keep a selected empty vector from
@@ -1387,7 +1387,7 @@ uses a fixed-size Arrow list.
 | Collected values | `CollectedSequence` requires the retained count to fit `i32`. During measurement, `SelectionShape` checks cumulative string bytes and variable-list offsets at each represented level against `i32::MAX`. Child capacities and byte charges use checked arithmetic. |
 | List statistic arguments | `ListPercentile` accepts literal percentiles in the inclusive range 0–100. Numeric elements and results follow the exact type and finite-result rules of the respective list functions. |
 | Expression execution and gather admission | `VmInlineRowLimit` defaults to 1,024 rows for inline VM execution. The gather reserves from `RelayMemory` and runs behind the data-path semaphore, whose permits default to one for each CPU (`--execution-data-path-permits`). |
-| Emitted batch | `RelayDecodedBytes` bounds the final decoded output. A bounded Arrow IPC writer applies `RelayEncodedBytes`. Both defaults take a sixth of the resolved relay memory, capped at 32 MiB. [Node Settings](node-settings.md#execution-capabilities). |
+| Emitted batch | `RelayDecodedBytes` bounds the final decoded output. A bounded Arrow IPC writer applies `RelayEncodedBytes`. Both default to 1/96 of the node's memory, capped at 32 MiB. [Node Settings](node-settings.md#execution-capabilities). |
 
 The `window_collection` benchmark measures full emission, including IPC size qualification.
 A typed gather, admission or output-size failure uses the window emission failure path: the

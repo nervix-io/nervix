@@ -500,6 +500,9 @@ pub(super) struct GeneratorFlushContext<'a> {
     pub(super) output_schema: &'a Arc<CompiledSchema>,
     pub(super) output_services: &'a Arc<RelayBoundaryServices>,
     pub(super) task_events: &'a RuntimeEvents,
+    /// The generator unit's executor, which a delivery of its output to another node reserves
+    /// through.
+    pub(super) executor: &'a Executor,
 }
 
 pub(super) async fn flush_generator_groups(
@@ -514,6 +517,7 @@ pub(super) async fn flush_generator_groups(
         output_schema,
         output_services,
         task_events,
+        executor,
     } = context;
     // Resolved once for the whole flush, never per batch.
     let held = GeneratorHeldOutput::of(runtime.executor());
@@ -534,7 +538,7 @@ pub(super) async fn flush_generator_groups(
         batch.claim_once(&held.pool);
         let _output = held.line.hold_shared(batch.held_bytes());
         let admitted = match runtime
-            .ingest_stream_boundary_message(domain, output_relay, output_services, &batch)
+            .ingest_stream_boundary_message(domain, output_relay, output_services, &batch, executor)
             .await
         {
             Ok(()) => batch.acks.len(),
@@ -601,6 +605,7 @@ impl Runtime {
                     output_schema: &route.output_schema,
                     output_services: &route.output_services,
                     task_events,
+                    executor: self.executor(),
                 },
                 &mut pending_groups,
             )
@@ -682,6 +687,9 @@ impl Runtime {
             domain,
             NodeUnitRef::new(NodeRef::new(ModelKind::Generator, &name), unit),
         );
+        // The generator's admissions and its deliveries to other nodes reserve through its unit's
+        // executor, bound to the unit's quiesce scope.
+        let task_executor = self.unit_executor(&quiesce_counters);
         let mut shutdown_rx = shutdown_tx.subscribe();
         let stop = CancellationToken::new();
         let task_stop = stop.clone();
@@ -831,6 +839,37 @@ impl Runtime {
                 if let Some(occurrence) = pending_occurrence.take() {
                     did_scheduled_work = true;
                     let due_at = occurrence.due_at();
+                    // A generator's output is new work: it waits for room in Data before the
+                    // generator produces it, holding nothing, so a node whose Data is full stops
+                    // generating until room returns. The admission is kept until the occurrence's
+                    // records are buffered, where their bytes count on their own.
+                    let mut reserving =
+                        std::pin::pin!(task_executor.reserve_admission(nervix_execution::DataKind::Source));
+                    let admitted = loop {
+                        nervix_primitives::select! {
+                            biased;
+                            () = task_stop.cancelled() => break None,
+                            changed = shutdown_rx.changed() => {
+                                if changed.is_err() || *shutdown_rx.borrow() {
+                                    break None;
+                                }
+                            }
+                            admitted = &mut reserving => break Some(admitted),
+                        }
+                    };
+                    let _admission = match admitted {
+                        None => break,
+                        Some(Ok(admission)) => admission,
+                        Some(Err(error)) => {
+                            task_events.report_error(format!(
+                                "generator '{}' in domain '{}' was refused room for its output at \
+                                 '{due_at}': {error:#}",
+                                task_generator.as_str(),
+                                task_domain.as_str(),
+                            ));
+                            break;
+                        }
+                    };
 
                     let mut state_load_failed = false;
                     let mut state = match runtime
@@ -1055,6 +1094,7 @@ impl Runtime {
                                                         output_schema: &route.output_schema,
                                                         output_services: &route.output_services,
                                                         task_events: &task_events,
+                                                        executor: &task_executor,
                                                     },
                                                     &mut pending_group,
                                                 )
@@ -1190,6 +1230,7 @@ impl Runtime {
                                     output_schema: &route.output_schema,
                                     output_services: &route.output_services,
                                     task_events: &task_events,
+                                    executor: &task_executor,
                                 },
                                 &mut pending_group,
                             )
@@ -1365,6 +1406,7 @@ mod tests {
             output_schema: &schema,
             output_services: &services,
             task_events: &runtime.inner.events,
+            executor: runtime.executor(),
         };
         let (accepted, accepted_completion) = AckSet::tracked_root(tracker.clone());
         let (refused, refused_completion) = AckSet::tracked_root(tracker.clone());

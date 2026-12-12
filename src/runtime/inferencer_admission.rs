@@ -202,7 +202,7 @@ impl<'a> InferencerAdmission<'a> {
                         .keep_alive_while_pending(
                             batch.acks.as_slice(),
                             self.session.run(
-                                self.branch.runtime.executor(),
+                                &self.branch.executor,
                                 self.prepared,
                                 &mapped,
                             ),
@@ -304,7 +304,7 @@ impl<'a> InferencerAdmission<'a> {
             .keep_alive_while_pending(
                 batch.acks.as_slice(),
                 self.session
-                    .load(self.branch.runtime.executor(), &path, self.prepared),
+                    .load(&self.branch.executor, &path, self.prepared),
             )
             .await;
         if let Err(error) = loaded {
@@ -358,7 +358,7 @@ impl<'a> InferencerAdmission<'a> {
             .keep_alive_while_pending(
                 batch.acks.as_slice(),
                 execute_program_with_selection_in_context(
-                    self.branch.runtime.executor(),
+                    &self.branch.executor,
                     &self.program.compiled,
                     &projected,
                     &VmExecutionContext {

@@ -1,29 +1,30 @@
-//! The relay memory a scenario takes from one node, for public remote relay delivery scenarios.
+//! The room in one node's total a scenario takes, for public remote relay delivery scenarios.
 //!
 //! Layer: test harness, outside the product layer order.
-//! - **Owns.** The nodes armed to take their free relay memory, the point in its relay work at
-//!   which each takes it, the execution budgets the nodes register to be filled at once, and the
-//!   memory each fill holds.
-//! - **Depends on.** Vocabulary identities and the node's execution budgets.
+//! - **Owns.** The nodes armed to take the free room of their total, the point in its relay work at
+//!   which each takes it, the executors the nodes register to be filled at once, and the memory each
+//!   fill holds.
+//! - **Depends on.** Vocabulary identities and the node's executor.
 //! - **Must not know.** Relays, deliveries, acknowledgement watches, record storage or the
 //!   interconnect protocol.
 
 use meticulous::OptionExt as _;
-use nervix_execution::{Executor, MemoryClass, Reservation};
+use nervix_execution::{DataExtra, DataKind, Executor, Reservation};
 use nervix_models::ClusterNodeName;
 
 use super::FaultInjection;
 
-/// The relay memory a scenario fills on one node.
+/// The room of one node's total a scenario fills.
 #[derive(Debug)]
 pub(super) enum RelayMemoryFill {
-    /// The node takes all of its free relay memory when its relay work next reaches this point.
+    /// The node takes the free room its relay work at this point needs when its relay work next
+    /// reaches it.
     Armed(RelayMemoryFillPoint),
-    /// The relay memory the fill took, held until the scenario releases it.
+    /// The room the fill took, held until the scenario releases it.
     Holding {
-        // Held for as long as the fill lasts and never read: the charge is the reservation's
-        // existence, not its value.
-        _memory: Reservation,
+        // Held for as long as the fill lasts and never read: the charge is the reservations'
+        // existence, not their value.
+        _memory: Vec<Reservation>,
     },
 }
 
@@ -36,6 +37,14 @@ pub(super) enum RelayMemoryFillPoint {
     /// Just before the node stores the acknowledgement records of the next delivery it sends
     /// another node.
     RecordStorage,
+}
+
+/// The room a fill takes: Data's free room less what it leaves, and the Transfer Extra's free room
+/// for a fill that holds back transfer work, which may go past Data into that extra.
+#[derive(Debug, Clone, Copy)]
+struct FillRoom {
+    left_in_data: u64,
+    transfer_extra: bool,
 }
 
 impl FaultInjection {
@@ -98,8 +107,40 @@ impl FaultInjection {
             )
             .value()
             .clone();
-        let left = executor.limits().relay_scratch_bytes.as_u64();
-        let memory = take_free_relay_memory(&executor, left);
+        // A grant reserves within Data, so Data's room alone holds every grant back.
+        let memory = take_free_room(
+            &executor,
+            FillRoom {
+                left_in_data: executor.limits().relay_scratch_bytes.as_u64(),
+                transfer_extra: false,
+            },
+        );
+        self.inner.relay_memory_fills.insert(
+            node_id.clone(),
+            RelayMemoryFill::Holding { _memory: memory },
+        );
+    }
+
+    /// Takes all of the free room in Data of `node_id` now, and holds it until the scenario releases
+    /// it: every source and every batch arriving from another node then waits for room, while the
+    /// work the node has accepted goes on within its extras.
+    pub fn fill_data_on(&self, node_id: &ClusterNodeName) {
+        let executor = self
+            .inner
+            .relay_memory_owners
+            .get(node_id)
+            .verified(
+                "a node registers its relay memory as it joins the cluster the scenario started",
+            )
+            .value()
+            .clone();
+        let memory = take_free_room(
+            &executor,
+            FillRoom {
+                left_in_data: 0,
+                transfer_extra: false,
+            },
+        );
         self.inner.relay_memory_fills.insert(
             node_id.clone(),
             RelayMemoryFill::Holding { _memory: memory },
@@ -189,21 +230,38 @@ impl FaultInjection {
         if *armed != point {
             return;
         }
-        let memory = take_free_relay_memory(executor, 0);
+        // Acknowledgement watches and record storage are transfer work, which may use the Transfer
+        // Extra once Data is full.
+        let memory = take_free_room(
+            executor,
+            FillRoom {
+                left_in_data: 0,
+                transfer_extra: true,
+            },
+        );
         *fill.value_mut() = RelayMemoryFill::Holding { _memory: memory };
     }
 }
 
-/// Charges all of `executor`'s free relay memory except `left` bytes of it.
-fn take_free_relay_memory(executor: &Executor, left: u64) -> Reservation {
+/// Takes the free room `room` names of `executor`'s total.
+fn take_free_room(executor: &Executor, room: FillRoom) -> Vec<Reservation> {
+    let mut taken = vec![take_free_data(executor, room.left_in_data)];
+    if room.transfer_extra {
+        taken.push(take_free_transfer_extra(executor));
+    }
+    taken
+}
+
+/// Reserves all of Data's free room except `left` bytes of it.
+fn take_free_data(executor: &Executor, left: u64) -> Reservation {
     // The relay work running beside the fill can take memory between the read and the charge, so
     // the fill charges again what is free then.
     loop {
-        let memory = executor.memory(MemoryClass::Relay);
-        let room = memory
-            .capacity_bytes
-            .checked_sub(memory.reserved_bytes)
-            .assured("a budget never reserves more than its capacity");
+        let memory = executor.data_memory();
+        let room = match memory.limits.data.as_u64().checked_sub(memory.total_bytes) {
+            Some(room) => room,
+            None => 0,
+        };
         // Less free room than the fill leaves is taken as none: leaving that room is the fill's
         // whole meaning.
         let taken = nervix_primitives::expect_lint!(
@@ -211,7 +269,23 @@ fn take_free_relay_memory(executor: &Executor, left: u64) -> Reservation {
             "a fill takes no room when less is free than the room it leaves",
             room.saturating_sub(left)
         );
-        if let Ok(reservation) = executor.try_reserve(MemoryClass::Relay, taken) {
+        if let Ok(reservation) = executor.try_reserve(DataKind::Source, taken) {
+            return reservation;
+        }
+    }
+}
+
+/// Reserves all of the Transfer Extra's free room, once Data is full.
+fn take_free_transfer_extra(executor: &Executor) -> Reservation {
+    loop {
+        let memory = executor.data_memory();
+        let room = memory
+            .limits
+            .transfer_extra
+            .as_u64()
+            .checked_sub(memory.extra_used(DataExtra::Transfer))
+            .assured("an extra's use stays within its room");
+        if let Ok(reservation) = executor.try_reserve(DataKind::Transfer, room) {
             return reservation;
         }
     }

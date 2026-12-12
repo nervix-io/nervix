@@ -2608,7 +2608,7 @@ mod tests {
         assert_eq!(restored.entries.len(), 100_000);
         assert_eq!(restored.entries[99_999].sequence, 100_099);
         drop(restored);
-        assert_eq!(executor.snapshot().relay_memory.reserved_bytes, 0);
+        assert_eq!(executor.snapshot().data.total_bytes, 0);
     }
 
     /// A window whose rows alone exceed the whole bulk budget is refused by the resident encoding

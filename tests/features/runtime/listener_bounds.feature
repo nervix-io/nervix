@@ -3,9 +3,13 @@ Feature: Declared public listener bounds
   stopping the listener or consuming the input as a record.
 
   Scenario Outline: Ordinary fragmented HTTP input within its bounds is admitted on <cluster_size> nodes
-    Given node-1 starts with execution-intake-memory-bytes = 4MiB
+    Given node-1 starts with execution-data-memory-bytes = 5MiB
+    # Data holds two relay operations of 2.5 MiB each.
+    And node-1 starts with execution-relay-encoded-bytes = 1MiB
+    And node-1 starts with execution-relay-decoded-bytes = 1MiB
+    And node-1 starts with execution-relay-scratch-bytes = 512KiB
     And node-1 starts with http-body-bytes = 1MiB
-    # Small read buffers keep the up-front read scratch, four read buffers, small beside the pool.
+    # Small read buffers keep the up-front read scratch, four read buffers, small beside Data.
     And node-1 starts with listener-buffer-bytes = 8KiB
     And a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus commands
@@ -31,7 +35,11 @@ Feature: Declared public listener bounds
       | 3            |
 
   Scenario Outline: HTTP input arriving in small network pieces within its bounds is admitted on <cluster_size> nodes with <framing> framing
-    Given node-1 starts with execution-intake-memory-bytes = 4MiB
+    Given node-1 starts with execution-data-memory-bytes = 5MiB
+    # Data holds two relay operations of 2.5 MiB each.
+    And node-1 starts with execution-relay-encoded-bytes = 1MiB
+    And node-1 starts with execution-relay-decoded-bytes = 1MiB
+    And node-1 starts with execution-relay-scratch-bytes = 512KiB
     And node-1 starts with http-body-bytes = 1MiB
     And a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus commands
@@ -482,7 +490,11 @@ Feature: Declared public listener bounds
       | 3            |
 
   Scenario Outline: Retained HTTP input growth waits for room another request holds and completes once it frees on <cluster_size> nodes
-    Given node-1 starts with execution-intake-memory-bytes = 5MiB
+    Given node-1 starts with execution-data-memory-bytes = 5MiB
+    # Data holds two relay operations of 2.5 MiB each.
+    And node-1 starts with execution-relay-encoded-bytes = 1MiB
+    And node-1 starts with execution-relay-decoded-bytes = 1MiB
+    And node-1 starts with execution-relay-scratch-bytes = 512KiB
     And node-1 starts with http-body-bytes = 1MiB
     And node-1 starts with http-body-timeout = 120s
     And node-1 starts with listener-idle-timeout = 120s
@@ -503,9 +515,9 @@ Feature: Declared public listener bounds
       START;
       """
     Then within "30s" node "node-1" eventually reports describe ingestor "intake_ingestor" as "ready: true"
-    And node "node-1" observability metric "nervix_execution_memory_capacity_bytes" with labels eventually equals 5242880
+    And node "node-1" observability metric "nervix_data_limit_bytes" with labels eventually equals 5242880
       """
-      nervix_execution_memory_capacity_bytes{class="intake"}
+      nervix_data_limit_bytes
       """
     And node "node-1" holds retained HTTP input growth for host "bounded-{{test_id}}.example.com" until other input frees room
     When http payload is posted to node "node-1" with host "bounded-{{test_id}}.example.com" path "/ingest"

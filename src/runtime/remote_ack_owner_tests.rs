@@ -13,6 +13,7 @@
 use futures_util::FutureExt as _;
 
 use super::*;
+use crate::runtime::fill_room_for;
 
 /// The process epoch of the receiver run that admits the fixtures' records.
 const RECEIVER_RUN: u64 = 11;
@@ -27,21 +28,15 @@ fn storage_deadline() -> Instant {
         .assured("the fixed relay admission bound fits the monotonic clock")
 }
 
-/// Records the relay budget has no room for wait for it instead of being refused, claim no
-/// position while they wait, and are stored once the memory that filled the budget returns.
+/// Records the node's total has no room for wait in line for it instead of being refused, claim no
+/// position while they wait, and are stored as soon as the memory that filled the total returns.
 #[nervix_primitives::test(start_paused = true)]
 async fn records_wait_for_room_and_are_stored_once_it_returns() {
-    let recheck_interval = Duration::from_millis(17);
-    let recheck =
-        Setting::resolve(Some(recheck_interval), &()).assured("the test cadence validates");
-    let owners = RemoteDispatchRegistry::new(Executor::default(), 1, recheck);
-    let capacity = owners.executor.snapshot().relay_memory.capacity_bytes;
-    let occupied = owners
-        .executor
-        .try_reserve(MemoryClass::Relay, capacity)
-        .assured("the fixture reserves exactly its relay budget");
+    let owners = RemoteDispatchRegistry::new(Executor::default(), 1);
+    let occupied = fill_room_for(&owners.executor, nervix_execution::DataKind::Transfer);
     let (acks, completion) = AckSet::root();
     let storage = owners.store_acks(
+        &owners.executor,
         receiver(),
         vec![acks, AckSet::empty()],
         storage_deadline(),
@@ -59,29 +54,32 @@ async fn records_wait_for_room_and_are_stored_once_it_returns() {
     nervix_primitives::time::advance(REMOTE_RELAY_TOTAL_TIMEOUT / 2).await;
     assert!(
         storage.as_mut().now_or_never().is_none(),
-        "records the budget has no room for wait"
+        "records the total has no room for wait"
     );
-    assert_eq!(owners.executor.snapshot().relay_memory.refused, 0);
+    assert_eq!(owners.executor.snapshot().data.refused, 0);
+    assert_eq!(
+        owners
+            .executor
+            .snapshot()
+            .data
+            .waiting_of(nervix_execution::DataKind::Transfer),
+        1,
+        "the records wait in line as transfer work"
+    );
     assert_eq!(
         owners.next_delivery.load(Ordering::Relaxed),
         0,
         "a delivery waiting for record storage claims no position"
     );
 
+    // The release serves the waiting records, so they are stored with no time passing.
     drop(occupied);
-    let before_recheck = Duration::from_millis(16);
-    nervix_primitives::time::advance(before_recheck).await;
-    assert!(
-        storage.as_mut().now_or_never().is_none(),
-        "storage checks again at the configured cadence"
-    );
-    nervix_primitives::time::advance(recheck_interval - before_recheck).await;
     let Some(Ok(RecordStorage::Stored {
         registrations: ids,
         timing,
     })) = storage.as_mut().now_or_never()
     else {
-        panic!("the records are stored at the first recheck after room returns");
+        panic!("the records are stored as soon as room returns");
     };
     assert_eq!(
         timing,
@@ -95,25 +93,22 @@ async fn records_wait_for_room_and_are_stored_once_it_returns() {
     );
     let id = ids[0].assured("the first row carries an acknowledgement");
     assert!(owners.holds_ack(id));
-    assert!(owners.executor.snapshot().relay_memory.reserved_bytes > 0);
+    assert!(owners.executor.snapshot().data.total_bytes > 0);
     assert!(owners.resolve_ack(id, AckOutcome::Ack));
     assert_eq!(completion.wait().await, AckOutcome::Ack);
-    assert_eq!(owners.executor.snapshot().relay_memory.reserved_bytes, 0);
-    assert_eq!(owners.executor.snapshot().relay_memory.refused, 0);
+    assert_eq!(owners.executor.snapshot().data.total_bytes, 0);
+    assert_eq!(owners.executor.snapshot().data.refused, 0);
 }
 
-/// Records still without room when their delivery's bound passes are refused, with the budget's
-/// typed refusal beneath `CorrelationMemory`, and claim no position.
+/// Records still without room when their delivery's bound passes are refused, with the typed
+/// admission refusal beneath `CorrelationMemory`, and claim no position.
 #[nervix_primitives::test(start_paused = true)]
 async fn records_still_without_room_at_their_bound_are_refused_with_the_budget_cause() {
     let owners = RemoteDispatchRegistry::with_capacity(1);
-    let capacity = owners.executor.snapshot().relay_memory.capacity_bytes;
-    let occupied = owners
-        .executor
-        .try_reserve(MemoryClass::Relay, capacity)
-        .assured("the fixture reserves exactly its relay budget");
+    let occupied = fill_room_for(&owners.executor, nervix_execution::DataKind::Transfer);
     let (acks, completion) = AckSet::root();
     let storage = owners.store_acks(
+        &owners.executor,
         receiver(),
         vec![acks],
         storage_deadline(),
@@ -138,7 +133,7 @@ async fn records_still_without_room_at_their_bound_are_refused_with_the_budget_c
     assert_eq!(owners.next_delivery.load(Ordering::Relaxed), 0);
     drop(occupied);
     drop(completion);
-    assert_eq!(owners.executor.snapshot().relay_memory.reserved_bytes, 0);
+    assert_eq!(owners.executor.snapshot().data.total_bytes, 0);
 }
 
 /// A delivery whose channel ends while its records wait for room stores nothing, leaves nothing
@@ -146,14 +141,11 @@ async fn records_still_without_room_at_their_bound_are_refused_with_the_budget_c
 #[nervix_primitives::test(start_paused = true)]
 async fn a_storage_wait_ends_without_a_charge_when_its_delivery_is_cancelled() {
     let owners = RemoteDispatchRegistry::with_capacity(1);
-    let capacity = owners.executor.snapshot().relay_memory.capacity_bytes;
-    let occupied = owners
-        .executor
-        .try_reserve(MemoryClass::Relay, capacity)
-        .assured("the fixture reserves exactly its relay budget");
+    let occupied = fill_room_for(&owners.executor, nervix_execution::DataKind::Transfer);
     let (cancel, cancelled) = oneshot::channel::<()>();
     let (acks, completion) = AckSet::root();
     let storage = owners.store_acks(
+        &owners.executor,
         receiver(),
         vec![acks],
         storage_deadline(),
@@ -174,8 +166,8 @@ async fn a_storage_wait_ends_without_a_charge_when_its_delivery_is_cancelled() {
     };
     assert_eq!(owners.next_delivery.load(Ordering::Relaxed), 0);
     drop(occupied);
-    assert_eq!(owners.executor.snapshot().relay_memory.reserved_bytes, 0);
-    assert_eq!(owners.executor.snapshot().relay_memory.refused, 0);
+    assert_eq!(owners.executor.snapshot().data.total_bytes, 0);
+    assert_eq!(owners.executor.snapshot().data.refused, 0);
     assert_eq!(
         unstored.len(),
         1,
@@ -192,17 +184,14 @@ async fn a_storage_wait_ends_without_a_charge_when_its_delivery_is_cancelled() {
 }
 
 /// A delivery whose rows carry no acknowledgement has no records to store, so it neither waits
-/// nor charges anything, even while the relay budget is full.
+/// nor charges anything, even while the room for transfer work is full.
 #[nervix_primitives::test]
 async fn a_delivery_without_acknowledgements_stores_nothing() {
     let owners = RemoteDispatchRegistry::with_capacity(1);
-    let capacity = owners.executor.snapshot().relay_memory.capacity_bytes;
-    let occupied = owners
-        .executor
-        .try_reserve(MemoryClass::Relay, capacity)
-        .assured("the fixture reserves exactly its relay budget");
+    let occupied = fill_room_for(&owners.executor, nervix_execution::DataKind::Transfer);
     let storage = owners
         .store_acks(
+            &owners.executor,
             receiver(),
             vec![AckSet::empty(); 3],
             storage_deadline(),
@@ -219,7 +208,7 @@ async fn a_delivery_without_acknowledgements_stores_nothing() {
     assert_eq!(ids, vec![None; 3]);
     assert_eq!(owners.next_delivery.load(Ordering::Relaxed), 0);
     drop(occupied);
-    assert_eq!(owners.executor.snapshot().relay_memory.reserved_bytes, 0);
+    assert_eq!(owners.executor.snapshot().data.total_bytes, 0);
 }
 
 #[test]
@@ -232,7 +221,6 @@ fn remote_ack_owner_cost() {
     let owners = RemoteDispatchRegistry::new(
         Executor::default(),
         settings.delivery_capacity().arch_into(),
-        settings.relay_memory_recheck,
     );
     for rows in [1, 64] {
         for sample in 0..5 {
@@ -246,7 +234,7 @@ fn remote_ack_owner_cost() {
                 let registrations = owners
                     .register_acks(receiver(), acks)
                     .assured("completed deliveries return their routing positions");
-                peak_bytes = peak_bytes.max(owners.executor.snapshot().relay_memory.reserved_bytes);
+                peak_bytes = peak_bytes.max(owners.executor.snapshot().data.total_bytes);
                 for id in registrations.into_iter().flatten() {
                     owners.admit_ack(id, RECEIVER_RUN);
                     assert!(owners.report_ack(id));
@@ -257,15 +245,15 @@ fn remote_ack_owner_cost() {
                 for completion in completions {
                     assert_eq!(completion.wait().now_or_never(), Some(AckOutcome::Ack));
                 }
-                assert_eq!(owners.executor.snapshot().relay_memory.reserved_bytes, 0);
+                assert_eq!(owners.executor.snapshot().data.total_bytes, 0);
                 timings.push(delivery_start.elapsed().as_nanos());
             }
             let elapsed = start.elapsed();
             let timings = SortedVec::from_unsorted(timings);
             println!(
                 "remote-ack-owner rows={rows} sample={sample} deliveries={} ns_per_ack={} \
-                 p50_delivery_ns={} p95_delivery_ns={} p99_delivery_ns={} peak_relay_bytes={} \
-                 retained_relay_bytes=0",
+                 p50_delivery_ns={} p95_delivery_ns={} p99_delivery_ns={} peak_total_bytes={} \
+                 retained_total_bytes=0",
                 timings.len(),
                 elapsed.as_nanos()
                     / u128::try_from(rows * timings.len()).assured("bounded sample size"),
@@ -353,15 +341,11 @@ fn a_sweep_visits_only_the_positions_a_side_has_claimed() {
 #[test]
 fn a_wide_delivery_uses_row_positions_and_refusal_returns_its_memory() {
     let owners = RemoteDispatchRegistry::with_capacity(1);
-    let capacity = owners.executor.snapshot().relay_memory.capacity_bytes;
-    let occupied = owners
-        .executor
-        .try_reserve(MemoryClass::Relay, capacity)
-        .assured("the fixture reserves exactly its relay budget");
+    let occupied = fill_room_for(&owners.executor, nervix_execution::DataKind::Transfer);
     let (first, completion) = AckSet::root();
     let refused = owners
         .register_acks(receiver(), vec![first.clone()])
-        .expect_err("charged record state cannot exceed the relay budget");
+        .expect_err("charged record state cannot exceed the room for transfer work");
     assert_eq!(
         *refused.current_context(),
         RemoteDispatchError::CorrelationMemory
@@ -389,11 +373,11 @@ fn a_wide_delivery_uses_row_positions_and_refusal_returns_its_memory() {
     assert!(owners.register_ack(receiver(), refused).is_err());
     drop(refused_completion);
     assert!(owners.resolve_ack(last, AckOutcome::Ack));
-    assert!(owners.executor.snapshot().relay_memory.reserved_bytes > 0);
+    assert!(owners.executor.snapshot().data.total_bytes > 0);
     assert!(owners.resolve_ack(first, AckOutcome::Ack));
     assert_eq!(completion.wait().now_or_never(), Some(AckOutcome::Ack));
     assert_eq!(last_completion.wait().now_or_never(), Some(AckOutcome::Ack));
-    assert_eq!(owners.executor.snapshot().relay_memory.reserved_bytes, 0);
+    assert_eq!(owners.executor.snapshot().data.total_bytes, 0);
     assert_eq!(owners.deliveries.len(), 1);
     assert_eq!(
         owners
@@ -487,7 +471,7 @@ fn record_outcomes_are_independent_and_the_delivery_releases_its_memory_last() {
     let first = ids[0].assured("the first row carries a record acknowledgement");
     let second = ids[2].assured("the third row carries a record acknowledgement");
     assert_eq!(ids[1], None);
-    assert!(owners.executor.snapshot().relay_memory.reserved_bytes > 0);
+    assert!(owners.executor.snapshot().data.total_bytes > 0);
     let (admission, updates) = owners
         .register_admission()
         .assured("record capacity leaves independent admission room");
@@ -505,7 +489,7 @@ fn record_outcomes_are_independent_and_the_delivery_releases_its_memory_last() {
         second_wait.as_mut().now_or_never(),
         Some(AckOutcome::NoAck("emitter refused".to_string()))
     );
-    assert_eq!(owners.executor.snapshot().relay_memory.reserved_bytes, 0);
+    assert_eq!(owners.executor.snapshot().data.total_bytes, 0);
     assert!(owners.resolve_ack(admission, AckOutcome::Ack));
     assert!(matches!(*updates.borrow(), RelayAdmissionUpdate::Admitted));
 }
@@ -544,7 +528,7 @@ fn ended_admissions_and_unadmitted_deliveries_return_their_capacity() {
         RelayAdmissionUpdate::Rejected(_)
     ));
     assert!(owners.register_admission().is_err());
-    assert_eq!(owners.executor.snapshot().relay_memory.reserved_bytes, 0);
+    assert_eq!(owners.executor.snapshot().data.total_bytes, 0);
 }
 
 #[test]

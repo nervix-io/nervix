@@ -15,7 +15,7 @@ use arrow_buffer::{BooleanBuffer, BooleanBufferBuilder};
 use error_stack::ResultExt as _;
 use indexmap::{Equivalent, IndexMap};
 use nervix_connector::{IngestMessageMetadata, IngestMetadataRow, IngestMetadataValues};
-use nervix_execution::{CpuForm, CpuSemaphore, MemoryClass};
+use nervix_execution::{CpuForm, CpuSemaphore, DataKind};
 use nervix_models::UserName;
 
 use super::*;
@@ -1373,7 +1373,7 @@ pub(super) async fn prepare_parametrized_entrypoint_input(
         None => decoded_limit,
     };
     let reservation = match ack_timing
-        .keep_alive_while_pending(&acks, executor.reserve(MemoryClass::Relay, charge))
+        .keep_alive_while_pending(&acks, executor.reserve(DataKind::Completion, charge))
         .await
     {
         Ok(reservation) => reservation,
@@ -1447,12 +1447,16 @@ impl Runtime {
     /// that route is in force: the next delivery waits at the unit's dispatch gate, which the change
     /// holds until it has installed the route. Each further delivery follows another such change,
     /// so the rows go round at most once per route change that happens while they travel.
+    ///
+    /// A delivery to another node encodes its body and stores its records through `executor`, the
+    /// executor of the unit that hands the batch on.
     pub(in crate::runtime) async fn ingest_stream_boundary_message(
         &self,
         domain: &DomainName,
         relay: &RelayName,
         services: &RelayBoundaryServices,
         batch: &RelayRecordBatch,
+        executor: &Executor,
     ) -> RelayDispatchResult {
         // A producer on another node sent this batch before it applied the drop that removed the
         // relay, with every producer and consumer of it: the batch counts as done.
@@ -1480,7 +1484,7 @@ impl Runtime {
                 return services.enqueue_owner_batch(pending, unit).await;
             }
             let delivery = services
-                .dispatch_to_owner(domain, relay, pending, unit)
+                .dispatch_to_owner(domain, relay, pending, unit, executor)
                 .await;
             match delivery {
                 OwnerDelivery::Admitted => return Ok(()),

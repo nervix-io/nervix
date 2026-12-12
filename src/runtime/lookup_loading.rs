@@ -32,7 +32,7 @@ use std::{
 
 use bytes::Bytes;
 use error_stack::ResultExt as _;
-use nervix_execution::{AdmissionError, Executor, MemoryClass, Reservation};
+use nervix_execution::{AdmissionError, DataKind, Executor, Reservation};
 use nervix_jaq::JaqStreamingFormat;
 use nervix_simd_kernels::ByteClass;
 use tokio::{
@@ -106,9 +106,9 @@ pub(in crate::runtime) enum LookupRuntimeError {
     /// A line of a file read line by line is not UTF-8. The validation failure beneath names where.
     #[error("lookup '{lookup}' line {line} is not UTF-8 text")]
     LineNotText { lookup: LookupName, line: usize },
-    /// A line needs more memory than its whole memory class holds, which no wait could grant. The
-    /// admission refusal beneath names the class and both sizes.
-    #[error("lookup '{lookup}' line {line} is larger than its memory class can ever hold")]
+    /// A line needs more memory than the whole of Data, which no wait could grant. The admission
+    /// refusal beneath names Data and both sizes.
+    #[error("lookup '{lookup}' line {line} is larger than Data can ever hold")]
     LineExceedsMemory { lookup: LookupName, line: usize },
     #[error("failed to decode lookup '{lookup}' {place}")]
     Decode {
@@ -733,7 +733,7 @@ impl LookupFileReading<'_> {
         'admission: loop {
             let mut charge = self
                 .executor
-                .reserve(MemoryClass::Relay, needed)
+                .reserve(DataKind::Source, needed)
                 .await
                 .map_err(LongLineFailure::Admission)?
                 .held_as(&held);

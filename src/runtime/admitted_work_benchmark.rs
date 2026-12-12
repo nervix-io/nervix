@@ -276,6 +276,7 @@ impl TransformedEncodingBenchmark {
                 remote_ack_timing: node_runtime.remote_ack_timing().clone(),
                 task_end: nervix_primitives::sync::CancellationToken::new(),
                 lost_in_flight: None,
+                executor: node_runtime.executor().clone(),
                 runtime: node_runtime,
                 domain,
                 emitter,

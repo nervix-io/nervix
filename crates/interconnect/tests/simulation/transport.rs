@@ -19,7 +19,7 @@ use arrow_array::{Int32Array, RecordBatch};
 use arrow_ipc::{reader::StreamReader, writer::StreamWriter};
 use arrow_schema::{DataType, Field, Schema};
 use meticulous::{OptionExt as _, ResultExt as _};
-use nervix_execution::{Executor, MemoryClass};
+use nervix_execution::{CapacityWaits, DataKind, Executor, MemoryClass};
 use nervix_interconnect::{
     BootstrapExpectation, ConnectionFailureReason, ControlEnvelope, Envelope, InterconnectRequest,
     JoinTerms, PeerResolver, PeerTarget, PoolClass, ReceivedEnvelope, RelayDelivery, RelayPayload,
@@ -324,7 +324,19 @@ async fn bind_with_incoming_options(
     name: &'static str,
     credentials: Credentials,
     seed: u64,
+    options: TransportOptions,
+) -> (Transport, mpsc::Receiver<ReceivedEnvelope>) {
+    bind_with_incoming_on(name, credentials, seed, options, Executor::default()).await
+}
+
+/// Binds a transport whose admissions, a relay grant's reservation included, go through
+/// `executor`, which the caller keeps to fill or observe.
+async fn bind_with_incoming_on(
+    name: &'static str,
+    credentials: Credentials,
+    seed: u64,
     mut options: TransportOptions,
+    executor: Executor,
 ) -> (Transport, mpsc::Receiver<ReceivedEnvelope>) {
     let entropy = SimulatedEntropy::new(seed, name);
     options.entropy = TransportEntropy::from_source(move || entropy.next_u64());
@@ -338,7 +350,7 @@ async fn bind_with_incoming_options(
         },
         credentials.bundle(),
         options,
-        Executor::default(),
+        executor,
         PeerResolver::simulated(),
     )
     .await
@@ -558,7 +570,7 @@ fn exchange_typed_arrow_batch(run: ScenarioRun) -> Result<(), SimulationError> {
                     assert_eq!(response.peer, *client.node_id());
                     trace.record("client", "typed Arrow request answered");
                     let batch_ipc = Executor::default()
-                        .try_charge_owned(MemoryClass::Relay, arrow_batch())
+                        .try_charge_owned(DataKind::Transfer, arrow_batch())
                         .assured("the Arrow fixture fits the relay memory budget");
                     let relay = RelayPayload {
                         ack_timing: nervix_models::RemoteAckTiming::default(),

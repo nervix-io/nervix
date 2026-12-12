@@ -3,7 +3,7 @@
 //! Outside the layer order: a harness module.
 //! - **Owns.** Reading a node's held memory, its total or one line of its breakdown, from the node's
 //!   metrics, from `DESCRIBE CLUSTER` and from `SHOW NODES` asked of any node, and waiting until it
-//!   lies within a stated range.
+//!   lies within a stated range or the total holds nothing beside the node's state.
 //! - **Depends on.** The scenario cluster's metrics endpoints and the Plexus commands it runs on a
 //!   node.
 //! - **Must not know.** Which holder holds what, or how a node counts a buffer that batches share.
@@ -70,6 +70,32 @@ async fn metric_figure(
         return Ok(None);
     }
     Ok(Some(format!("{node} reports {value}")))
+}
+
+/// Whether everything `node`'s total holds is its state, or what the total holds beside it. A
+/// reservation of work in motion counts in the total and in no line of its own, so a total above the
+/// state line names memory the node still holds for some other work.
+async fn total_is_state(world: &ScenarioWorld, node: &str) -> Result<Option<String>, String> {
+    let state_label = vec![format!(
+        "holder=\"{}\"",
+        nervix_models::HeldMemoryHolder::State.as_str()
+    )];
+    let total = world
+        .cluster()
+        .read_observability_metric(node, "nervix_held_memory_bytes", &[])
+        .await
+        .map_err(|error| format!("nervix_held_memory_bytes on {node}: {error}"))?;
+    let state = world
+        .cluster()
+        .read_observability_metric(node, "nervix_held_memory_by_holder_bytes", &state_label)
+        .await
+        .map_err(|error| format!("nervix_held_memory_by_holder_bytes {state_label:?} on {node}: {error}"))?;
+    if total == state {
+        return Ok(None);
+    }
+    Ok(Some(format!(
+        "{node} holds {total} bytes in its total, {state} of them state"
+    )))
 }
 
 /// Whether `bytes` a reply shows for `node` lie in `range`, or what it shows instead.
@@ -247,6 +273,19 @@ async fn node_reports_held_memory(
 ) {
     let node = expand_placeholders(world, &node);
     metric_within(world, vec![node], &figure, low, high).await;
+}
+
+/// Waits until everything `node`'s total holds is its state: nothing the node still holds for work
+/// in motion, a delivery's body or the records and watches it keeps, is left in it.
+#[then(expr = "node {string} eventually holds nothing in its total beyond its state")]
+async fn node_holds_only_state(world: &mut ScenarioWorld, node: String) {
+    let node = expand_placeholders(world, &node);
+    until_within(
+        "the total holding nothing beyond the state",
+        &[node],
+        |node| async move { total_is_state(world, &node).await },
+    )
+    .await;
 }
 
 #[then(

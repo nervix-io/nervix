@@ -294,7 +294,7 @@ pub(super) async fn evaluate_processor_output_events(
 
     let executed = execute_filter_map_program_on_batch(
         ProgramRun {
-            executor: context.branch.runtime.executor(),
+            executor: &context.branch.executor,
             now: scope.execution_now,
             ack_timing: &context.branch.remote_ack_timing,
         },

@@ -32,8 +32,8 @@ use arrow_schema::{
 };
 use error_stack::{Report, ResultExt as _};
 use nervix_execution::{
-    Attempt, BudgetedBuffer, BufferLimitExceeded, ChargedBytes, CpuForm, CpuSemaphore,
-    ExecutionError, ExecutionFailure, Executor, MemoryClass, Reservation,
+    Attempt, BudgetedBuffer, BufferLimitExceeded, Charge, ChargedBytes, CpuForm, CpuSemaphore,
+    DataKind, ExecutionError, ExecutionFailure, Executor, MemoryClass, Reservation,
 };
 use nervix_primitives::sync::StdArc;
 use thiserror::Error;
@@ -228,17 +228,19 @@ pub(crate) const SNAPSHOT_SECTION_KEPT_BYTES_PER_ENCODED_BYTE: u64 = 1;
 /// share a ceiling or a memory class by accident.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ArrowBodyCarriage {
-    /// One relay batch on the data plane.
-    Relay,
+    /// One relay batch on the data plane, reserved in the node's total as work of its kind: a batch
+    /// encoded to send to another node is transfer work, and one decoded from what the node
+    /// received finishes work it accepted.
+    Relay(DataKind),
     /// One Arrow section of a sealed runtime snapshot on the bulk path.
     SnapshotSection,
 }
 
 impl ArrowBodyCarriage {
-    const fn memory_class(self) -> MemoryClass {
+    const fn charge(self) -> Charge {
         match self {
-            Self::Relay => MemoryClass::Relay,
-            Self::SnapshotSection => MemoryClass::Bulk,
+            Self::Relay(kind) => Charge::Data(kind),
+            Self::SnapshotSection => Charge::Class(MemoryClass::Bulk),
         }
     }
 
@@ -249,7 +251,7 @@ impl ArrowBodyCarriage {
     /// codecs.
     const fn semaphore(self) -> CpuSemaphore {
         match self {
-            Self::Relay | Self::SnapshotSection => CpuSemaphore::DataPath,
+            Self::Relay(_) | Self::SnapshotSection => CpuSemaphore::DataPath,
         }
     }
 
@@ -261,14 +263,14 @@ impl ArrowBodyCarriage {
 
     fn encoded_limit(self, executor: &Executor) -> u64 {
         match self {
-            Self::Relay => executor.limits().relay_encoded_bytes.as_u64(),
+            Self::Relay(_) => executor.limits().relay_encoded_bytes.as_u64(),
             Self::SnapshotSection => executor.limits().snapshot_section_bytes.as_u64(),
         }
     }
 
     fn decoded_limit(self, executor: &Executor) -> u64 {
         match self {
-            Self::Relay => executor.limits().relay_decoded_bytes.as_u64(),
+            Self::Relay(_) => executor.limits().relay_decoded_bytes.as_u64(),
             Self::SnapshotSection => executor.limits().snapshot_section_bytes.as_u64(),
         }
     }
@@ -298,11 +300,25 @@ impl RuntimeRecordBatch {
     /// for another destination costs one refcount and no second copy of the bytes. A full memory
     /// class or a held permit holds the encoding back until it has room; dropping this future ends
     /// the wait and the job.
+    ///
+    /// The encoding is transfer work, for a batch sent to another node.
     pub async fn encode_arrow_ipc(
         &self,
         executor: &Executor,
     ) -> Result<ChargedBytes, Report<ArrowBodyError>> {
-        self.encode_body(executor, ArrowBodyCarriage::Relay).await
+        self.encode_arrow_ipc_as(executor, DataKind::Transfer).await
+    }
+
+    /// Encode this batch into one Arrow IPC body as [`Self::encode_arrow_ipc`] does, reserving it
+    /// in the node's total as work of `kind`: finishing work the node accepted, such as a guest's
+    /// input or a window's emitted row, rather than a transfer.
+    pub async fn encode_arrow_ipc_as(
+        &self,
+        executor: &Executor,
+        kind: DataKind,
+    ) -> Result<ChargedBytes, Report<ArrowBodyError>> {
+        self.encode_body(executor, ArrowBodyCarriage::Relay(kind))
+            .await
     }
 
     /// Encode this batch as one Arrow section of a sealed runtime snapshot, charged to the bulk
@@ -476,7 +492,7 @@ impl RuntimeRecordBatch {
         executor
             .run_growing(
                 carriage.form(),
-                carriage.memory_class(),
+                carriage.charge(),
                 estimate.min(limit),
                 self.batch.clone(),
                 move |batch, charge, cancellation| {
@@ -511,7 +527,7 @@ impl RuntimeRecordBatch {
                 schema: None,
                 decoded_limit: executor.limits().relay_decoded_bytes.as_u64(),
                 max_sections: NonZeroUsize::MAX,
-                carriage: ArrowBodyCarriage::Relay,
+                carriage: ArrowBodyCarriage::Relay(DataKind::Completion),
                 held: None,
             },
         )
@@ -875,7 +891,7 @@ impl CompiledSchema {
                 schema: Some(StdArc::clone(&self.arrow_schema)),
                 decoded_limit,
                 max_sections: NonZeroUsize::MIN,
-                carriage: ArrowBodyCarriage::Relay,
+                carriage: ArrowBodyCarriage::Relay(DataKind::Completion),
                 held: held.cloned(),
             },
         )
@@ -919,13 +935,9 @@ async fn decode_body(
     // snapshot section draws its scratch from the bulk share its operation holds, so a section
     // its share cannot cover reports the shortfall its operation waits for while holding nothing.
     let reservation = match contract.carriage {
-        ArrowBodyCarriage::Relay => {
-            executor
-                .reserve(contract.carriage.memory_class(), charge)
-                .await
-        }
+        ArrowBodyCarriage::Relay(_) => executor.reserve(contract.carriage.charge(), charge).await,
         ArrowBodyCarriage::SnapshotSection => {
-            executor.try_reserve(contract.carriage.memory_class(), charge)
+            executor.try_reserve(contract.carriage.charge(), charge)
         }
     }
     .change_context(ArrowBodyError::Admission)?;
@@ -1139,7 +1151,7 @@ mod framing_tests {
     use super::{super::ipc_stream::CONTINUATION_MARKER, *};
 
     #[nervix_primitives::test]
-    async fn accepted_work_relay_decoding_waits_for_relay_room() {
+    async fn accepted_work_relay_decoding_waits_for_room() {
         let executor = crate::runtime::single_worker_executor();
         let section = SealedSection::sealed(&executor).await;
         let schema = super::super::compile_schema(&nervix_models::CreateSchema {
@@ -1161,16 +1173,15 @@ mod framing_tests {
             .collect(),
         });
         let input = executor
-            .charge_owned(MemoryClass::Relay, section.bytes)
+            .charge_owned(nervix_execution::DataKind::Arriving, section.bytes)
             .await
-            .assured("the relay budget holds a three-row body");
-        // Every byte of relay room the body left is held, so its decode waits for room.
-        let held = executor
-            .try_reserve(
-                MemoryClass::Relay,
-                executor.memory(MemoryClass::Relay).available_bytes(),
-            )
-            .assured("the relay class admits all its free room");
+            .assured("Data holds a three-row body");
+        // Every byte of room the body left in Data and the Completion Extra is held, so its
+        // decode, accepted work, waits for room.
+        let held = crate::runtime::fill_room_for(
+            &executor,
+            nervix_execution::DataKind::Completion,
+        );
         let mut decoding = Box::pin(schema.decode_arrow_body(
             &executor,
             input,
@@ -1184,9 +1195,9 @@ mod framing_tests {
         );
         let decoded = decoding
             .await
-            .assured("the body opens once relay room frees");
+            .assured("the body opens once room frees");
         assert_eq!(decoded.batch().num_rows(), 3);
-        assert_eq!(executor.snapshot().relay_memory.reserved_bytes, 0);
+        assert_eq!(executor.snapshot().data.total_bytes, 0);
     }
 
     /// The length prefix of a message in the current stream format: the continuation marker and

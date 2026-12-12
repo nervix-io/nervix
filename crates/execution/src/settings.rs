@@ -383,8 +383,8 @@ macro_rules! relay_limit_setting {
             type Error = ExecutionConfigError;
             const NAME: &'static str = $name;
             const DERIVATION: Option<&'static str> = Some(
-                "a share of the node's memory, capped by the declared operation default, which \
-                 is also the default when the memory is unknown",
+                "a share of the node's memory, capped by the declared operation default, which is \
+                 also the default when the memory is unknown",
             );
             fn default_value(memory: &Self::Context) -> ByteUnit {
                 let declared = OperationLimits::default().$field.as_u64();
@@ -644,7 +644,8 @@ impl ExecutionSettings {
     /// Data and the four extras, as this node announces them in its capability record.
     pub fn data_capabilities(&self) -> nervix_models::DataMemoryCapabilities {
         let announced = |bytes: &ByteUnit| {
-            NonZeroU64::new(bytes.as_u64()).verified("every size of the total is validated positive")
+            NonZeroU64::new(bytes.as_u64())
+                .verified("every size of the total is validated positive")
         };
         nervix_models::DataMemoryCapabilities {
             data: announced(self.data_memory_bytes.value()),

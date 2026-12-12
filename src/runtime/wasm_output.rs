@@ -987,7 +987,7 @@ pub(super) async fn dispatch_wasm_output_route(
         .keep_alive_while_pending(
             &decoded.batch,
             compute_lookup_hash_map_columns(
-                context.branch.runtime.executor(),
+                &context.branch.executor,
                 program,
                 &FilterMapBatchInputs {
                     carrier: &decoded.batch.batch,
@@ -1058,7 +1058,7 @@ pub(super) async fn dispatch_wasm_output_route(
         .keep_alive_while_pending(
             &decoded.batch,
             execute_program_with_selection_in_context(
-                context.branch.runtime.executor(),
+                &context.branch.executor,
                 &program.compiled,
                 &vm_input,
                 &VmExecutionContext {
@@ -1687,7 +1687,11 @@ mod tests {
         let (acks, completed) = AckSet::root();
         let batch = crate::runtime::test_fixtures::accepted_wide_value_batch(acks);
         let mut next_token = 1;
-        let (envelope, mut ack_map) = accepted_work_after_cpu_room(
+        let crate::runtime::wasm_processor::WasmInput {
+            envelope,
+            mut ack_map,
+            charge: _charge,
+        } = accepted_work_after_cpu_room(
             &executor,
             nervix_execution::CpuSemaphore::DataPath,
             crate::runtime::wasm_processor::wasm_envelope_from_relay_batch(

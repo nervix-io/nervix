@@ -156,6 +156,22 @@ impl Arbitrary<'_> {
         }
     }
 
+    /// A complete current Data claim: Data and every extra positive, with the record's full positive
+    /// range.
+    pub fn node_data_memory_capabilities(&mut self) -> nervix_models::DataMemoryCapabilities {
+        let mut bytes = || {
+            std::num::NonZeroU64::new(self.entropy.boundary_biased(1..=u64::MAX))
+                .assured("the generated size is positive")
+        };
+        nervix_models::DataMemoryCapabilities {
+            data: bytes(),
+            completion_extra: bytes(),
+            transfer_extra: bytes(),
+            emitting_extra: bytes(),
+            quiesce_extra: bytes(),
+        }
+    }
+
     pub fn node_membership_capabilities(&mut self) -> nervix_models::MembershipCapabilities {
         let queue = std::num::NonZeroU64::new(self.entropy.boundary_biased(1..=65_536))
             .assured("the generated gossip queue is positive");
@@ -433,6 +449,7 @@ impl Arbitrary<'_> {
                 connector_host: self.node_connector_host_capabilities(),
                 membership: self.node_membership_capabilities(),
                 cpu_permits: self.node_cpu_permit_capabilities(),
+                data_memory: self.node_data_memory_capabilities(),
                 cpu_count: cpu,
                 memory_bytes: memory,
                 receive,

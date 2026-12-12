@@ -28,6 +28,10 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use crate::{ScenarioWorld, common::cluster::NodeListener, expand_placeholders};
 
 const WAIT: Duration = Duration::from_secs(30);
+/// The held-memory line a request's input is reported under: what an endpoint holds of a request
+/// reserves in Data as a source's new work, and an ingestor's payloads before decoding share the
+/// line.
+const INGEST_LINE: &str = "holder=\"ingest\"";
 
 struct ProxyConnector {
     client: Option<tokio::io::DuplexStream>,
@@ -367,13 +371,11 @@ async fn oversize_body(
         )),
         _ => panic!("the scenario declares its framing"),
     };
-    let metric = "nervix_execution_memory_reserved_bytes";
-    let labels = ["class=\"relay\"".to_string()];
     let before = world
         .cluster()
-        .read_observability_metric(&node, metric, &labels)
+        .read_observability_metric(&node, "nervix_held_memory_bytes", &[])
         .await
-        .assured("the node reports its retained relay memory");
+        .assured("the node reports its total");
     let start = Instant::now();
     let response = reqwest::Client::new()
         .post(format!("http://{address}/ingest"))
@@ -392,19 +394,20 @@ async fn oversize_body(
     }
     let after = world
         .cluster()
-        .read_observability_metric(&node, metric, &labels)
+        .read_observability_metric(&node, "nervix_held_memory_bytes", &[])
         .await
-        .assured("the node reports its retained relay memory after refusal");
+        .assured("the node reports its total after refusal");
     assert_eq!(before, after, "refused HTTP input retains no body memory");
-    let intake = world
+    let input = world
         .cluster()
-        .read_observability_metric(&node, metric, &["class=\"intake\"".to_string()])
+        .read_observability_metric(
+            &node,
+            "nervix_held_memory_by_holder_bytes",
+            &[INGEST_LINE.to_string()],
+        )
         .await
         .assured("the node reports retained input memory");
-    assert_eq!(
-        intake, 0.0,
-        "refused input returns its independent reservation"
-    );
+    assert_eq!(input, 0.0, "refused input returns its reservation");
 }
 
 async fn closed_after(mut stream: TcpStream, delay: Duration, start: Instant) {
@@ -657,8 +660,8 @@ async fn input_memory_above(world: &ScenarioWorld, node: &str, threshold: f64) {
                 .cluster()
                 .read_observability_metric(
                     node,
-                    "nervix_execution_memory_reserved_bytes",
-                    &["class=\"intake\"".to_string()],
+                    "nervix_held_memory_by_holder_bytes",
+                    &[INGEST_LINE.to_string()],
                 )
                 .await
                 .assured("the input memory gauge is public");
@@ -675,7 +678,7 @@ async fn input_memory_above(world: &ScenarioWorld, node: &str, threshold: f64) {
 /// instead of being refused, and completes once the other request ends and gives its charge
 /// back.
 ///
-/// In the scenario's 5 MiB intake class, each request holds its read scratch of four 408 KiB read
+/// In the scenario's 5 MiB Data, each request holds its read scratch of four 408 KiB read
 /// buffers and its 16 KiB head, about 1.61 MiB, and the first request also the 900 KiB its
 /// declared body is admitted with: about 4.1 MiB together, so less than 1 MiB is left. The second
 /// request's undeclared 1 MiB body needs a 1 MiB copy at once, whatever the network's packets, so
@@ -712,7 +715,7 @@ async fn held_input_growth(world: &mut ScenarioWorld, node: String, host: String
             .send()
             .await
     }));
-    // Both requests are admitted: more than 4 MiB of the 5 MiB class is held.
+    // Both requests are admitted: more than 4 MiB of the 5 MiB Data is held.
     input_memory_above(world, &node, 4_194_304.0).await;
     payloads
         .send(Ok(vec![b'x'; 1_048_575]))
@@ -722,7 +725,7 @@ async fn held_input_growth(world: &mut ScenarioWorld, node: String, host: String
     nervix_primitives::time::sleep(Duration::from_secs(2)).await;
     assert!(
         !request.is_finished(),
-        "a full intake class holds the growing request back instead of refusing it"
+        "a full Data holds the growing request back instead of refusing it"
     );
     // The first request ends and gives its charge back, which the waiting growth takes.
     drop(held);
@@ -740,8 +743,8 @@ async fn held_input_growth(world: &mut ScenarioWorld, node: String, host: String
         .cluster()
         .wait_for_observability_metric_value(
             &node,
-            "nervix_execution_memory_reserved_bytes",
-            &["class=\"intake\"".to_string()],
+            "nervix_held_memory_by_holder_bytes",
+            &[INGEST_LINE.to_string()],
             0,
             Some(WAIT),
         )
@@ -780,8 +783,8 @@ async fn admitted_fragmented_body(world: &mut ScenarioWorld, node: String, host:
         .cluster()
         .wait_for_observability_metric_value(
             &node,
-            "nervix_execution_memory_reserved_bytes",
-            &["class=\"intake\"".to_string()],
+            "nervix_held_memory_by_holder_bytes",
+            &[INGEST_LINE.to_string()],
             0,
             Some(WAIT),
         )
@@ -839,7 +842,7 @@ async fn admitted_small_pieces(
     framing: String,
     host: String,
 ) {
-    // Below the scenario's 1 MiB body limit and well inside its 4 MiB pool, and still refused when
+    // Below the scenario's 1 MiB body limit and well inside its 5 MiB Data, and still refused when
     // every read pins a whole read buffer.
     const VALUE_BYTES: usize = 500 * 1024;
     // Long enough that the node reads each piece on its own on an idle host.
@@ -906,8 +909,8 @@ async fn admitted_small_pieces(
         .cluster()
         .wait_for_observability_metric_value(
             &node,
-            "nervix_execution_memory_reserved_bytes",
-            &["class=\"intake\"".to_string()],
+            "nervix_held_memory_by_holder_bytes",
+            &[INGEST_LINE.to_string()],
             0,
             Some(WAIT),
         )
@@ -961,8 +964,8 @@ async fn oversized_trailer(world: &mut ScenarioWorld, node: String, host: String
         .cluster()
         .wait_for_observability_metric_value(
             &node,
-            "nervix_execution_memory_reserved_bytes",
-            &["class=\"intake\"".to_string()],
+            "nervix_held_memory_by_holder_bytes",
+            &[INGEST_LINE.to_string()],
             0,
             Some(WAIT),
         )
