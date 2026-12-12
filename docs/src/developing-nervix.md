@@ -526,9 +526,11 @@ solver time, the time per proof family and in all, and the largest peak memory o
 run started. A run stops at its first failure, and its record names that failure and every proof
 it never reached.
 
-The proofs take minutes where the proof packages' unit tests take seconds, so CI runs them only
-for a pull request labeled `kani` ([CI labels](#ci-labels)), while `just validate-kani`'s
-registration checks run in every `checks (1 of 2)`. The `kani` job builds the pinned verifier and
+On a `boat-large` runner in Check run 49011125460, the proof packages' 90 unit tests took 52 s with
+their build, and discovery and the 24 proofs took 4 min 11 s, 2 min 3 s of it in the solver. So CI
+runs the proofs only for a pull request labeled `kani` ([CI labels](#ci-labels)), while `just
+validate-kani`'s registration checks run in every `checks (1 of 2)`. That job took 7 min 41 s in all
+and peaked at 3.4 GiB of the runner's 16 GB, and its limit is 30 minutes. The `kani` job builds the pinned verifier and
 runs `just test-kani-inventory target/kani/run.json`, the proof packages' unit tests and then
 every registered proof, and `just verify-kani-record target/kani/run.json <revision>`. That
 judgment refuses a record unless every registered proof was discovered and verified on the tested

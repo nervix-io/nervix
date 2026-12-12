@@ -354,11 +354,12 @@ class KaniJobTest(unittest.TestCase):
         self.assertIn('run: echo "identity=$(python3 scripts/kani_runner.py identity)" >> "$GITHUB_OUTPUT"\n', naming)
         start = step_section(self.job, "Start kache remote")
         self.assertIn(
-            "KACHE_MANIFEST_KEY: ${{ github.job }}-${{ runner.os }}-${{ runner.arch }}"
-            "-${{ steps.verifier.outputs.identity }}\n",
+            "KACHE_MANIFEST_KEY: ${{ github.job }}-${{ steps.verifier.outputs.identity }}"
+            "-${{ runner.os }}-${{ runner.arch }}\n",
             start,
         )
-        self.assertLess(self.job.index("- name: Name the pinned verifier"), self.job.index("- name: Start kache remote"))
+        # Named before kache starts, so no step separates the remote from its setup.
+        self.assertLess(self.job.index("- name: Name the pinned verifier"), self.job.index("- name: Setup kache"))
 
     def test_it_installs_the_pinned_verifier_before_the_proofs(self):
         install = step_section(self.job, "Install the pinned Kani verifier")

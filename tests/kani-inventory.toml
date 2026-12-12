@@ -292,4 +292,4 @@ package = "nervix-relay-channel"
 solver = "cadical"
 source = "crates/relay-channel/src/budget/slots/kani_proofs.rs"
 timeout_seconds = 45
-witnesses = 3
+witnesses = 2

@@ -3023,7 +3023,10 @@ jobs:
     name: kani
     if: contains(github.event.pull_request.labels.*.name, 'kani')
     runs-on: boat-large
-    timeout-minutes: 90
+    # A full run took 7 min 41 s in Check run 49011125460 (verifier build 1 min 34 s; 1 min 42 s
+    # cold in 49010099497), peaking at 3.4 GiB of the machine's 16 GB. The limit leaves room for a
+    # growing inventory and a slow download and still ends a hung run.
+    timeout-minutes: 30
     permissions:
       contents: read
     env:
@@ -3066,6 +3069,13 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      # The pinned verifier's driver and wrapper integration, the compiler that builds the proofs,
+      # the backend that solves them and the target name the cache with the runner's platform, so
+      # no other verifier shares it.
+      - name: Name the pinned verifier
+        id: verifier
+        run: echo "identity=$(python3 scripts/kani_runner.py identity)" >> "$GITHUB_OUTPUT"
+
       - name: Setup kache
         uses: kunobi-ninja/kache-action@v1
         with:
@@ -3074,16 +3084,9 @@ jobs:
           cache-executables: "true"
           pr-comment: "false"
 
-      # The pinned verifier's driver and wrapper integration, the compiler that builds the proofs,
-      # the backend that solves them and the target name the cache with the runner's platform, so
-      # no other verifier shares it.
-      - name: Name the pinned verifier
-        id: verifier
-        run: echo "identity=$(python3 scripts/kani_runner.py identity)" >> "$GITHUB_OUTPUT"
-
       - name: Start kache remote
         env:
-          KACHE_MANIFEST_KEY: ${{ github.job }}-${{ runner.os }}-${{ runner.arch }}-${{ steps.verifier.outputs.identity }}
+          KACHE_MANIFEST_KEY: ${{ github.job }}-${{ steps.verifier.outputs.identity }}-${{ runner.os }}-${{ runner.arch }}
           KACHE_S3_BUCKET: ${{ secrets.KACHE_EU_BUCKET }}
           KACHE_S3_REGION: ${{ vars.KACHE_BUCKET_REGION }}
           KACHE_S3_ENDPOINT: ${{ secrets.KACHE_EU_BUCKET_ENDPOINT }}
