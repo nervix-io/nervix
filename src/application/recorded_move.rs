@@ -30,7 +30,9 @@ use std::{
 
 use ahash::RandomState;
 use error_stack::{Report, ResultExt as _};
-use nervix_consensus::{ConsensusConflict, ConsensusError, DomainWriteError, LeaderTenure};
+use nervix_consensus::{
+    ConsensusConflict, ConsensusError, DomainWriteError, LeaderTenure, RaftTopologyWatcher,
+};
 use nervix_interconnect::{
     ActivateOwnershipHandoffStateRequest as RemoteActivateOwnershipHandoffStateRequest,
     OwnershipHandoffFailure,
@@ -40,10 +42,14 @@ use nervix_models::{
     MoveStep, MoveWrite, NodeUnitRef, OwnershipStateRecoveryOutcome, OwnershipStateReset,
     OwnershipStateResetCause, UnitWrite,
 };
-use nervix_primitives::{collections::DashMap, sync::Notify, time::sleep};
+use nervix_primitives::{
+    collections::DashMap,
+    sync::{Notify, watch},
+};
 use tracing::{debug, info, warn};
 
-use super::session_service::SessionServiceImpl;
+use super::{completion::ApplicationProgressObserver, session_service::SessionServiceImpl};
+use crate::cluster::ClusterStateWatcher;
 use crate::runtime::{OwnershipHandoffError, OwnershipHandoffResult};
 
 /// The recorded moves a run of this node carries.
@@ -103,6 +109,17 @@ impl SessionServiceImpl {
     fn leading_tenure(&self) -> Option<LeaderTenure> {
         let tenure = self.inner.consensus.current_leader_tenure()?;
         (tenure.leader_id() == self.inner.consensus.local_node_id()).then_some(tenure)
+    }
+
+    /// The leadership this node holds once its state holds everything written before it, which a
+    /// leader waits for before it acts on the record, or nothing when this node does not lead or
+    /// stops leading or stops first. A leader that caught up is answered at once.
+    async fn caught_up_leading_tenure(&self) -> Option<LeaderTenure> {
+        self.leading_tenure()?;
+        nervix_primitives::select! {
+            caught_up = self.inner.consensus.caught_up_tenure() => caught_up.ok(),
+            _ = self.inner.drain_support_shutdown.cancelled() => None,
+        }
     }
 
     /// Ends move `id` of `domain`, recorded in phase `from`, under `tenure`, and answers the
@@ -422,9 +439,12 @@ impl SessionServiceImpl {
     /// Takes over every move the cluster records that no run of this node carries, while this node
     /// leads: a move that switched is finished, and one that did not is ended without switching, so
     /// its source keeps its units and every copy of it goes. A takeover that fails is tried again
-    /// after the next poll.
+    /// once an input that can clear its failure changes. The executor reads the record again when
+    /// it changes, when a run ends and when leadership changes, which is how this node finds the
+    /// moves it has to take over once it starts to lead.
     pub(in crate::application) async fn run_recorded_move_executor(&self) {
         let mut schedule = self.inner.consensus.subscribe_schedule();
+        let mut topology = self.inner.consensus.subscribe_topology();
         loop {
             nervix_primitives::task::consume_budget().await;
             if self.inner.drain_support_shutdown.is_cancelled() {
@@ -436,7 +456,7 @@ impl SessionServiceImpl {
             let mut run_ended = std::pin::pin!(run_ended);
             run_ended.as_mut().enable();
             drop(schedule.borrow_and_update());
-            if let Some(tenure) = self.leading_tenure() {
+            if let Some(tenure) = self.caught_up_leading_tenure().await {
                 let recorded = self.inner.consensus.recorded_moves();
                 for (id, record) in recorded.moves.iter() {
                     nervix_primitives::task::consume_budget().await;
@@ -461,7 +481,11 @@ impl SessionServiceImpl {
                     }
                 }
                 () = run_ended => {}
-                _ = sleep(self.cluster_parameters().ownership_handoff_poll_interval()) => {}
+                changed = topology.changed() => {
+                    if !changed {
+                        return;
+                    }
+                }
             }
         }
     }
@@ -503,9 +527,43 @@ impl SessionServiceImpl {
         id: MoveId,
         phase: MovePhase,
     ) {
-        let taken_over = match phase {
+        // Subscribed once, before the first attempt reads anything, so an input that changes after
+        // an attempt read it wakes the wait for the next attempt.
+        let mut retry_inputs = self.takeover_retry_inputs().await;
+        let mut phase = phase;
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            if self.attempt_takeover(&tenure, &domain, id, phase).await {
+                break;
+            }
+            // The run is kept while it waits: ending it at once would have the executor try again
+            // with nothing changed.
+            self.wait_for_takeover_retry_input(&mut retry_inputs).await;
+            if self.inner.drain_support_shutdown.is_cancelled()
+                || self.inner.consensus.observed_end_of(&tenure).is_some()
+            {
+                // The next leader takes the move over from the record.
+                break;
+            }
+            match self.inner.consensus.recorded_moves().moves.get(id) {
+                Some(record) => phase = record.phase,
+                None => break,
+            }
+        }
+        drop(run);
+    }
+
+    /// One attempt to take over move `id` in `phase`, and whether it took the move over.
+    async fn attempt_takeover(
+        &self,
+        tenure: &LeaderTenure,
+        domain: &DomainName,
+        id: MoveId,
+        phase: MovePhase,
+    ) -> bool {
+        match phase {
             MovePhase::Preparing => match self
-                .end_recorded_move(&tenure, &domain, id, MovePhase::Preparing)
+                .end_recorded_move(tenure, domain, id, MovePhase::Preparing)
                 .await
             {
                 Ok(_) => {
@@ -528,7 +586,7 @@ impl SessionServiceImpl {
             },
             MovePhase::Switched => {
                 let budget = self.inner.runtime.entity_gate_deadline();
-                match self.finish_switched_move(&tenure, id, budget).await {
+                match self.finish_switched_move(tenure, id, budget).await {
                     Ok(_) => {
                         info!(
                             domain = domain.as_str(),
@@ -548,14 +606,39 @@ impl SessionServiceImpl {
                     }
                 }
             }
-        };
-        if !taken_over {
-            nervix_primitives::select! {
-                _ = self.inner.drain_support_shutdown.cancelled() => {}
-                _ = sleep(self.cluster_parameters().ownership_handoff_poll_interval()) => {}
-            }
         }
-        drop(run);
+    }
+
+    /// The inputs whose change can clear a takeover that failed.
+    async fn takeover_retry_inputs(&self) -> TakeoverRetryInputs<'_> {
+        let mut progress = self.inner.application_progress.observer();
+        drop(progress.observe());
+        TakeoverRetryInputs {
+            schedule: self.inner.consensus.subscribe_schedule(),
+            topology: self.inner.consensus.subscribe_topology(),
+            cluster: self.inner.cluster.subscribe_state_changes().await,
+            progress,
+        }
+    }
+
+    /// Waits until one of `inputs` changes after it was subscribed, or until this node stops.
+    async fn wait_for_takeover_retry_input(&self, inputs: &mut TakeoverRetryInputs<'_>) {
+        let TakeoverRetryInputs {
+            schedule,
+            topology,
+            cluster,
+            progress,
+        } = inputs;
+        let cluster_change = cluster.wait_for_change_or_next_unavailability();
+        // A closed input means its owner stopped with the node, so it ends the wait as well: the
+        // executor then stops on the same closed input instead of trying again.
+        nervix_primitives::select! {
+            _ = self.inner.drain_support_shutdown.cancelled() => {}
+            _ = schedule.changed() => {}
+            _ = topology.changed() => {}
+            () = cluster_change => {}
+            () = progress.changed() => {}
+        }
     }
 
     /// What the moves the command executing under `origin` asked for left it, once none of them is
@@ -628,4 +711,20 @@ impl SessionServiceImpl {
         }
         Ok(())
     }
+}
+
+/// What can clear a takeover that failed, subscribed before the takeover reads anything:
+///
+/// - the record, when another step of the move or another move of its units is recorded;
+/// - Raft's view of the cluster, when leadership, its term or the voters change, as when a lost
+///   quorum returns or this node stops leading;
+/// - the cluster's live members, when a participant joins, leaves, returns with another run or
+///   becomes unavailable;
+/// - the application progress this node holds, when a participant reports that it prepared or
+///   applied another revision.
+struct TakeoverRetryInputs<'a> {
+    schedule: watch::Receiver<u64>,
+    topology: RaftTopologyWatcher,
+    cluster: ClusterStateWatcher<'a>,
+    progress: ApplicationProgressObserver,
 }

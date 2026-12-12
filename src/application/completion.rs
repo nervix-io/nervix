@@ -42,7 +42,7 @@ mod progress;
 #[cfg(test)]
 pub(in crate::application) use progress::record_authoritative_progress;
 pub(in crate::application) use progress::{
-    ApplicationProgressState, register_application_progress_report_handler,
+    ApplicationProgressObserver, ApplicationProgressState, register_application_progress_report_handler,
     spawn_application_progress_reporting, spawn_authoritative_progress_recording,
 };
 

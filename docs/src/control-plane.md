@@ -1174,9 +1174,13 @@ steps in its own task, and that run carries the move. Once the run ends without 
 when the requester is cancelled or its write may still be recorded, or once the leadership changes,
 the executor takes the move over: it finishes a move that switched, activating each moved unit on
 its destination and then ending the move, and it ends a move that did not switch, so its source keeps
-its units. No command has to run for a move to continue. A takeover that fails, as one whose
-destination cannot run its units yet does, is tried again at the cluster's
-`OWNERSHIP_HANDOFF_POLL_INTERVAL`.
+its units. No command has to run for a move to continue. The executor reads the record again when
+it changes, when a run ends and when leadership changes, so a node that starts to lead finds the moves
+it has to take over at once. A takeover that fails, as one whose destination cannot run its units
+yet does, keeps the move until something that can clear its failure changes, and is then tried
+again: the move's record, leadership or the voters, a participant joining, leaving, returning or
+becoming unavailable, or a participant's report that it prepared or applied another revision. No
+timer repeats a takeover.
 
 Every step a node is asked to take for a move (the gate and its drain, capture, preparation,
 confirmation and activation) names the move, the leadership that runs it and the revision that
