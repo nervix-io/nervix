@@ -292,6 +292,12 @@ class VerifierTest(unittest.TestCase):
             self.assertIsNone(kani_runner.solver_seconds(log))
             self.assertIsNone(kani_runner.solver_seconds(Path(directory) / "absent.log"))
 
+    def test_the_proofs_run_the_pinned_build_and_never_the_cargo_kani_cargo_finds(self):
+        # Check run 49010099497: on a Boat runner `cargo kani` started the released cargo-kani from
+        # Cargo's bin directory, which refused the pinned build's `-Z export-json`.
+        source = Path("/checkout/target/kani-src")
+        self.assertEqual(kani_runner.launcher(source), ["/checkout/target/kani-src/scripts/cargo-kani", "kani"])
+
     def test_the_identity_names_driver_wrapper_compiler_backend_and_target(self):
         data, _ = kani_runner.inventory()
         identity = kani_runner.identity(data)

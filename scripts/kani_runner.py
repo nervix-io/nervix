@@ -133,6 +133,16 @@ def relative(path: Path) -> str:
     return path.relative_to(ROOT).as_posix()
 
 
+def launcher(source_dir: Path) -> list[str]:
+    """The pinned build's own launcher, started as cargo starts a subcommand.
+
+    `cargo kani` would let cargo choose: cargo searches Cargo's bin directory first when PATH does
+    not list it, as on a Boat runner, and there the released `cargo-kani` that `just install-kani`
+    installs answered instead of this build. The driver selects its pinned toolchain for the builds
+    it starts."""
+    return [str(source_dir / "scripts/cargo-kani"), "kani"]
+
+
 def invoke(command: list[str], log_file: Path, env: Mapping[str, str] | None = None) -> tuple[int | None, float]:
     """Runs one command to its log and returns its status, or None when it outlived its bound,
     with its wall time."""
@@ -345,7 +355,7 @@ def run(
     (result_dir / "revision.txt").write_text(f"HEAD {revision}\nworking_tree {state}\n{worktree_status}")
     record = new_record(revision, state, attempt, data, selected, all_proofs, selection)
     records = [result_dir / "run.json", *([record_path] if record_path else [])]
-    cargo_kani = ["cargo", f"+{data['rust_toolchain']}", "kani"]
+    cargo_kani = launcher(source_dir)
     target = str(data["target"])
     packages = list(dict.fromkeys(proof["package"] for proof in selected))
     try:
