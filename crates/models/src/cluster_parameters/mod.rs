@@ -155,8 +155,8 @@ pub enum ClusterParameterError {
         suites: nervix_crypto_policy::TlsCipherSuites,
     },
     #[error(
-        "outward-tls-key-exchange-groups ({groups}) must include a TLS 1.2 group for outward-tls-cipher-suites \
-         ({suites})"
+        "outward-tls-key-exchange-groups ({groups}) must include a TLS 1.2 group for \
+         outward-tls-cipher-suites ({suites})"
     )]
     NoTls12KeyExchangeGroup {
         suites: nervix_crypto_policy::TlsCipherSuites,

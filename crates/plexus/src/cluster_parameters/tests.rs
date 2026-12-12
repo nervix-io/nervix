@@ -28,7 +28,8 @@ fn literal(parameter: ClusterParameterKey) -> &'static str {
 fn algorithm_lists_resolve_aliases_and_keep_first_occurrence_preference() {
     let statement = parse_statement(
         "ALTER CLUSTER SET OUTWARD_TLS_CIPHER_SUITES = ('TLS13_CHACHA20_POLY1305_SHA256', 'FiPs', \
-         'tls_aes_128_gcm_sha256'), OUTWARD_TLS_KEY_EXCHANGE_GROUPS = ('X25519', 'secp256r1', 'x25519');",
+         'tls_aes_128_gcm_sha256'), OUTWARD_TLS_KEY_EXCHANGE_GROUPS = ('X25519', 'secp256r1', \
+         'x25519');",
     )
     .assured("declared names and aliases are case insensitive");
     let Statement::AlterCluster(alter) = &statement else {
@@ -61,8 +62,9 @@ fn algorithm_lists_resolve_aliases_and_keep_first_occurrence_preference() {
 
 #[test]
 fn unknown_algorithm_diagnostics_name_the_parameter_and_the_offending_item() {
-    let error = parse_statement("ALTER CLUSTER SET OUTWARD_TLS_CIPHER_SUITES = ('unknown_algorithm');")
-        .expect_err("the catalog names no such algorithm");
+    let error =
+        parse_statement("ALTER CLUSTER SET OUTWARD_TLS_CIPHER_SUITES = ('unknown_algorithm');")
+            .expect_err("the catalog names no such algorithm");
     let diagnostics = error.current_context().diagnostics();
     assert_eq!(diagnostics.len(), 1);
     assert!(
@@ -289,8 +291,8 @@ fn completion_offers_the_one_parameter_the_others_leave() {
     ClusterParameterKey::DomainDrainTimeout
 )]
 #[case::multi_span_duration_repeated_in_lower_case(
-    "ALTER CLUSTER SET DOMAIN_DRAIN_TIMEOUT = 13m 49s, RUNTIME_STATE_REPLICA_COUNT = 2, domain_drain_timeout = \
-     100ms;",
+    "ALTER CLUSTER SET DOMAIN_DRAIN_TIMEOUT = 13m 49s, RUNTIME_STATE_REPLICA_COUNT = 2, \
+     domain_drain_timeout = 100ms;",
     "domain_drain_timeout",
     ClusterParameterKey::DomainDrainTimeout
 )]
@@ -490,11 +492,10 @@ fn the_udf_compile_budget_refuses_every_literal_but_a_duration() {
 
 #[test]
 fn several_parameters_keep_order_and_lower_duration_values_once() {
-    let statement =
-        parse_statement(
-            "aLtEr cLuStEr SeT node_unavailability_timeout = 15s, runtime_state_replica_count = 2;",
-        )
-            .assured("language keywords are case insensitive");
+    let statement = parse_statement(
+        "aLtEr cLuStEr SeT node_unavailability_timeout = 15s, runtime_state_replica_count = 2;",
+    )
+    .assured("language keywords are case insensitive");
     let Statement::AlterCluster(alter) = statement else {
         panic!("the grammar must return cluster administration");
     };

@@ -277,7 +277,10 @@ async fn configured_capabilities(
     let memory = memory
         .parse::<ubyte::ByteUnit>()
         .expect("valid memory quantity");
-    let expected = format!(" node-cpu-count={cpu_count} memory-bytes={}", memory.as_u64());
+    let expected = format!(
+        " node-cpu-count={cpu_count} memory-bytes={}",
+        memory.as_u64()
+    );
     world
         .wait_for_cluster_description(&reader, |description| {
             cluster_description_block(description, &node)

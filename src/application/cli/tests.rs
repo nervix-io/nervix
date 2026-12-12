@@ -468,7 +468,10 @@ fn a_command_line_without_settings_runs_every_definition_default() {
 
 #[test]
 fn tls_algorithm_seeds_resolve_aliases_and_round_trip_as_explicit_selections() {
-    for name in ["outward-tls-cipher-suites", "outward-tls-key-exchange-groups"] {
+    for name in [
+        "outward-tls-cipher-suites",
+        "outward-tls-key-exchange-groups",
+    ] {
         let command = Args::command();
         let argument = command
             .get_arguments()
@@ -481,7 +484,10 @@ fn tls_algorithm_seeds_resolve_aliases_and_round_trip_as_explicit_selections() {
     }
     let settings = NodeSettings::default()
         .with_overrides(&[
-            override_of("outward-tls-cipher-suites", "FiPs,TLS13_CHACHA20_POLY1305_SHA256"),
+            override_of(
+                "outward-tls-cipher-suites",
+                "FiPs,TLS13_CHACHA20_POLY1305_SHA256",
+            ),
             override_of("outward-tls-key-exchange-groups", "fips,X25519,X25519"),
         ])
         .assured("both explicit TLS selections form a valid policy");

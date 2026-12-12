@@ -565,8 +565,8 @@ fn capability_line(record: &NodeCapabilityRecord) -> String {
     format!(
         "  capabilities: committed {} node-cpu-count={cpu} memory-bytes={memory} \
          database-volume-bytes={} execution-data-path-permits={} execution-password-permits={} \
-         execution-control-permits={} {} {} {} {} shutdown-timeout={} shutdown-task-grace-period={} \
-         listeners={:?} {operational}",
+         execution-control-permits={} {} {} {} {} shutdown-timeout={} \
+         shutdown-task-grace-period={} listeners={:?} {operational}",
         record.identity,
         capabilities.database_volume_bytes,
         capabilities.cpu_permits.data_path,

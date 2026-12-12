@@ -59,7 +59,11 @@ macro_rules! tls_setting {
     };
 }
 
-tls_setting!(TlsCipherSuites, TlsCipherSuites, "outward-tls-cipher-suites");
+tls_setting!(
+    TlsCipherSuites,
+    TlsCipherSuites,
+    "outward-tls-cipher-suites"
+);
 tls_setting!(
     TlsKeyExchangeGroups,
     TlsKeyExchangeGroups,

@@ -297,9 +297,9 @@ impl HttpHeaderFields {
         nervix_lint,
         nervix::constant(
             fixed,
-            reason = "Node Settings caps CONNECTOR_HTTP_REQUEST_MAX_HEADER_FIELDS at 16,384 to leave 8,192 \
-                      distinct-field slots of the native request map for client and transport \
-                      headers"
+            reason = "Node Settings caps CONNECTOR_HTTP_REQUEST_MAX_HEADER_FIELDS at 16,384 to \
+                      leave 8,192 distinct-field slots of the native request map for client and \
+                      transport headers"
         )
     )]
     pub const MAXIMUM: u64 = 16_384;

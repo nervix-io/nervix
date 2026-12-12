@@ -222,7 +222,9 @@ impl ServerProcessOption {
             Self::TraceExport { endpoint, service } => {
                 match endpoint {
                     TraceCollectorEndpoint::Option(endpoint) => {
-                        command.arg("--node-trace-export-otlp-endpoint").arg(endpoint);
+                        command
+                            .arg("--node-trace-export-otlp-endpoint")
+                            .arg(endpoint);
                     }
                     TraceCollectorEndpoint::EnvironmentTwin(endpoint) => {
                         command.env("NERVIX_NODE_TRACE_EXPORT_OTLP_ENDPOINT", endpoint);

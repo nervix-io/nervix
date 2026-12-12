@@ -106,7 +106,12 @@ capability_definition!(
     Duration,
     Duration::from_secs(5)
 );
-capability_definition!(TraceQueueCapacity, "node-trace-export-queue-capacity", Count, 2048);
+capability_definition!(
+    TraceQueueCapacity,
+    "node-trace-export-queue-capacity",
+    Count,
+    2048
+);
 
 /// The most spans one export request carries. It cannot exceed the span queue, because the queue
 /// holds every span a batch takes.
@@ -129,7 +134,8 @@ impl SettingDefinition for TraceExportBatchSpans {
     type Context = Setting<TraceQueueCapacity>;
     type Error = NodeOperationalError;
     const NAME: &'static str = "node-trace-export-batch-spans";
-    const DERIVATION: Option<&'static str> = Some("at most the resolved node-trace-export-queue-capacity");
+    const DERIVATION: Option<&'static str> =
+        Some("at most the resolved node-trace-export-queue-capacity");
 
     fn default_value(queue: &Self::Context) -> NonZeroU64 {
         NonZeroU64::new(Self::DEFAULT)
@@ -345,7 +351,8 @@ mod tests {
         );
         assert_eq!(
             refused.current_context().to_string(),
-            "node-trace-export-batch-spans (4096) must not exceed node-trace-export-queue-capacity (2048)"
+            "node-trace-export-batch-spans (4096) must not exceed \
+             node-trace-export-queue-capacity (2048)"
         );
     }
 

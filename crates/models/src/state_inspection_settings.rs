@@ -25,7 +25,9 @@ pub enum StateInspectionSettingsError {
         value: usize,
         limit: usize,
     },
-    #[error("state-inspection-read-timeout must be positive and fit an unsigned 32-bit seconds bound")]
+    #[error(
+        "state-inspection-read-timeout must be positive and fit an unsigned 32-bit seconds bound"
+    )]
     Timeout,
 }
 
@@ -62,7 +64,11 @@ macro_rules! inspection_count {
 }
 
 inspection_count!(StateInspectionMaxRows, "state-inspection-max-rows", 1024);
-inspection_count!(StateInspectionMaxSections, "state-inspection-max-sections", 128);
+inspection_count!(
+    StateInspectionMaxSections,
+    "state-inspection-max-sections",
+    128
+);
 
 impl SettingDefinition for StateInspectionReadTimeout {
     type Class = NodeCapabilities;
