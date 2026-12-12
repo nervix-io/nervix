@@ -809,7 +809,7 @@ While a payload waits, its ingestor keeps its transport within the transport's o
 | `PULSAR TOPIC` | The consumer keeps its connection, and the broker stops sending once the receiver queue's flow permits are spent. |
 | `RABBITMQ QUEUE` | The connection keeps its heartbeats. In an acknowledged mode the prefetch bounds what the broker sends; in `MODE NO ACK` the client keeps receiving deliveries into a buffer without a bound, as it does whenever the ingestor falls behind. |
 | `MQTT TOPIC` | The connection waits for a host read before taking the next publish. Keep-alive pings and requested acknowledgements still go out. The broker and TCP govern unread publishes. |
-| `REDIS PUBSUB` | The dedicated reader keeps reading and probing until `subscription_buffer_messages` messages wait, then stops reading. Redis closes a subscriber whose output buffer passes its `client-output-buffer-limit`. |
+| `REDIS PUBSUB` | Nothing is read and no idle probe is sent, so unread messages wait in the connection. Redis closes a subscriber whose output buffer passes its `client-output-buffer-limit`, and the ingestor subscribes again once its next read finds the connection closed. |
 | `WEBSOCKETS CONNECTION` | The connection keeps reading, so the client answers the server's pings and writes its own on their cadence, and it parks the first data frame it reads. Once a frame is parked it reads nothing further, so a server that pings with a deadline shorter than the rest of the wait closes the connection until the ingestor reconnects. |
 
 A wait never delays a stop or a new quiesce beyond their own limits. A graceful stop, a shutdown
@@ -1176,9 +1176,9 @@ cannot be cancelled; their caller's budget limits waiting while an already-runni
 worker.
 
 Redis Pub/Sub requires `idle_timeout_ms` in its ingestor client's `CONFIG`. It bounds silence on an
-established subscription, including its same-connection liveness probe; time waiting for room in
-the bounded read-ahead handoff is outside that active read. A failed probe reports the key and its
-bound as a transient status and the host reconnects on the ingestor's
+established subscription while the ingestor reads, including its same-connection liveness probe;
+while the ingestor does not read, nothing is read and no probe is sent. A failed probe reports the
+key and its bound as a transient status and the host reconnects on the ingestor's
 [retry cadence](#retry-cadence).
 
 ## Client Ingestors
@@ -2612,7 +2612,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Position class | none |
 | Acknowledgement confirmation | none |
 | External outcomes | `NOAUTH`: misconfigured<br>`WRONGPASS`: misconfigured<br>`NOPERM`: misconfigured<br>`text containing called without any password configured for the default user`: misconfigured<br>`text containing client sent auth, but no password is set`: misconfigured |
-| Buffers | the message the reply decoder is reading, held whole; only the server's proto-max-bulk-len bounds it: unbounded<br>messages read ahead of intake, each held whole: set by subscription_buffer_messages; when full, holds back what fills it |
+| Buffers | the message the reply decoder is reading, counted in bytes as Redis sends it with its channel, pattern and framing, plus one 8 KiB read; nothing is read while the host asks for no batch, and a longer message is discarded as it arrives: set by max_message_size; when full, drops and counts what does not fit |
 | Network waits | subscription: name resolution, address attempts, TLS, Redis setup and SUBSCRIBE or PSUBSCRIBE: `connect_timeout_ms`; 30s when omitted<br>idle subscription activity, including its PING probe: `idle_timeout_ms`; required |
 | Driver limits | Redis closes a subscription whose unsent messages pass the server's client-output-buffer-limit for Pub/Sub clients, by default 32 MiB at once or 8 MiB held for 60 seconds; the messages it held are lost. |
 | Stalled-peer checks | `STALLED PEER connect_timeout_ms`<br>`STALLED PEER idle_timeout_ms` |
@@ -2664,8 +2664,8 @@ suspending the ingestor, and suspending a Redis ingestor closes its subscription
 from then until an instance subscribes again reaches no Nervix subscriber and is lost: after a
 handoff, until the destination subscribes once the new schedule revision activates, and after a
 failed fence or drain, until the former owner subscribes again. A payload intake had already taken
-continues through its routes, while messages still waiting in the subscription's read-ahead are
-discarded with it.
+continues through its routes, while messages Redis had already sent that the ingestor had not read
+are lost with the closed connection.
 
 A `REDIS CLIENT` declares connection-pool bounds even when only ingestors reference it; see
 [Database Client Connection Pools](database-client-pools.md). Each subscription owns a separate
@@ -2691,34 +2691,43 @@ or a malformed certificate, Nervix logs a warning and trusts the certificates it
 opened with it; the ingestor and the emitter each report the refusal as their transient error and
 retry on their policy.
 
-A Redis ingestor's client must set `subscription_buffer_messages` and `idle_timeout_ms` in its
-`CONFIG`; neither key has an implicit default. The message capacity bounds read-ahead separately
-from `BUFFER MAX SIZE`, which bounds retained payload bytes during quiesce. It is a positive whole
-number that fits the bounded channel.
-For example, choose `'subscription_buffer_messages' = '1024'` and `'idle_timeout_ms' = '30000'`
-for a 1,024-message handoff and a 30-second idle interval. A full message handoff stops TCP reads;
-quiesced intake still applies its declared `BUFFER` overflow policy or counts the messages `DROP`
-discards. Malformed capacity values are refused at CREATE CLIENT, including after template
-rendering. The ingestor still requires both keys when it opens. This handoff applies TCP
-backpressure when full; it does not discard a message to make room. Redis Pub/Sub still offers no
-replay or delivery acknowledgement, so neither buffer recovers messages missed during a disconnect.
+A Redis ingestor's client must set `max_message_size` and `idle_timeout_ms` in its `CONFIG`;
+neither key has an implicit default, and a client used only by emitters needs neither.
+`max_message_size` is the longest message the ingestor reads, in bytes as Redis sends it: the
+channel, the pattern of a pattern subscription, the payload and Redis's framing, about 30 bytes plus
+the channel's and pattern's lengths more than the payload. It is a positive whole number of bytes
+that one allocation can hold. For example, choose `'max_message_size' = '1048576'` and
+`'idle_timeout_ms' = '30000'` for messages of up to 1 MiB and a 30-second idle interval. Malformed
+values are refused at CREATE CLIENT, including after template rendering, and the ingestor still
+requires both keys when it opens.
+
+The ingestor reads its subscription only while the host asks it for messages, one message at a
+time, so it keeps no queue of its own: a message the host has not asked for yet waits in the
+connection. While a message arrives, the ingestor holds at most `max_message_size` bytes of it and
+one 8 KiB read. A longer message is read past and discarded as it arrives, never held whole. It does
+not reach the codec and is not a decode rejection: the ingestor counts it in
+`nervix_ingestor_oversized_payloads_total`, which `DESCRIBE INGESTOR` shows, and the next message
+arrives on the same connection. Quiesced intake still applies its declared `BUFFER` overflow policy
+or counts the messages `DROP` discards. Redis Pub/Sub still offers no replay or delivery
+acknowledgement, so no buffer recovers messages missed during a disconnect.
 
 Redis does not wait for a subscriber that stops reading. It keeps what it cannot send in the
 subscriber's output buffer and closes the subscription once that passes its
 `client-output-buffer-limit` for Pub/Sub clients, by default 32 MiB at once or 8 MiB held for 60
 seconds. The messages it held are lost. The ingestor hands intake what it had already read, then
 reports the closed subscription as a transient read failure and subscribes again on its retry
-cadence. Where intake can fall that far behind its publishers, raise the server's limit or expect
-that loss.
+cadence. Since the ingestor reads only what the host asks for, a graph that falls behind leaves
+the unread messages there. Where intake can fall that far behind its publishers, raise the server's
+limit or expect that loss.
 
 `idle_timeout_ms` is a positive whole number of schedulable milliseconds. The
 subscription sends a same-connection `PING` after half that interval without activity and requires
 activity within the remaining half. Activity means a complete Redis message or probe reply.
 A probe that goes unanswered is a transient read failure visible in `DESCRIBE INGESTOR`, followed by
-the existing reconnect backoff. A healthy idle connection stays subscribed. Time spent waiting for
-read-ahead room is outside an active idle read. Neither the message capacity nor the quiesce byte
-bound includes kernel buffers or bytes in a partial wire frame. Configure both bounds for the
-expected payload sizes.
+the existing reconnect backoff. A healthy idle connection stays subscribed. The interval counts only
+while the host is reading: time the host spends with a batch, or holding intake, is not the
+connection's silence. Neither `max_message_size` nor the quiesce byte bound includes kernel buffers.
+Configure both bounds for the expected payload sizes.
 
 #### Redis answers and outcomes
 

@@ -786,12 +786,12 @@ thread-blocking lock guards either, and opening a connection waits only on the b
 network and timers; the registered Shuttle check under
 [Protocols and their checks](#protocols-and-their-checks) drives the production owner.
 
-Each Redis Pub/Sub ingestor has one socket reader and one bounded asynchronous handoff. The reader
-reserves a slot before decoding its next frame, retains one parsing future across its idle probe,
-and hands each decoded message over once. Host read cancellation acts on the receiver and leaves
-the reader's partial frame intact. Suspend and close abort and join that exact reader before a
-replacement is installed. The channel and Tokio I/O are outside Deloxide's tracked locks; ordinary
-owner tests cover binary payload order, capacity, protocol setup and probe outcomes. The public
+Each Redis Pub/Sub ingestor reads its subscription's socket inside the host's read, with no task or
+channel of its own. The subscription keeps each read's progress, the driver reader's partial reply
+and the unwritten part of an idle probe, so a read the host cancels loses nothing and the next read
+continues it. Suspend and close drop the subscription with its socket. Tokio I/O is outside
+Deloxide's tracked locks; ordinary owner tests cover binary payload order, cancelled reads,
+oversized messages, protocol setup and probe outcomes. The public
 BUFFER, DROP and idle recovery cases also run in the active, order and stressed diagnostic
 selections to exercise the existing tracked host controls. No new tracked-lock owner or custom
 memory-ordering protocol is introduced.

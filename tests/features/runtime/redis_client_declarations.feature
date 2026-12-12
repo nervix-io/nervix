@@ -20,15 +20,15 @@ Feature: Redis client declarations
       """
 
     Examples:
-      | cluster_size | config                                                                                                                             | key                          |
-      | 1            | 'idle_timeout_ms' = '30000', 'subscription_buffer_messages' = '16'                                                                 | addr                         |
-      | 3            | 'idle_timeout_ms' = '30000', 'subscription_buffer_messages' = '16'                                                                 | addr                         |
-      | 1            | 'addr' = 'redis://127.0.0.1:1', 'idle_timeout_ms' = '30000', 'subscription_buffer_messages' = '16', 'adrr' = 'redis://127.0.0.1:1' | adrr                         |
-      | 3            | 'addr' = 'redis://127.0.0.1:1', 'idle_timeout_ms' = '30000', 'subscription_buffer_messages' = '16', 'adrr' = 'redis://127.0.0.1:1' | adrr                         |
-      | 1            | 'addr' = 'http://127.0.0.1:1', 'idle_timeout_ms' = '30000', 'subscription_buffer_messages' = '16'                                  | addr                         |
-      | 3            | 'addr' = 'http://127.0.0.1:1', 'idle_timeout_ms' = '30000', 'subscription_buffer_messages' = '16'                                  | addr                         |
-      | 1            | 'addr' = 'redis://127.0.0.1:1', 'idle_timeout_ms' = '30000', 'subscription_buffer_messages' = 'not-a-count'                        | subscription_buffer_messages |
-      | 3            | 'addr' = 'redis://127.0.0.1:1', 'idle_timeout_ms' = '30000', 'subscription_buffer_messages' = 'not-a-count'                        | subscription_buffer_messages |
+      | cluster_size | config                                                                                                                      | key              |
+      | 1            | 'idle_timeout_ms' = '30000', 'max_message_size' = '1048576'                                                                 | addr             |
+      | 3            | 'idle_timeout_ms' = '30000', 'max_message_size' = '1048576'                                                                 | addr             |
+      | 1            | 'addr' = 'redis://127.0.0.1:1', 'idle_timeout_ms' = '30000', 'max_message_size' = '1048576', 'adrr' = 'redis://127.0.0.1:1' | adrr             |
+      | 3            | 'addr' = 'redis://127.0.0.1:1', 'idle_timeout_ms' = '30000', 'max_message_size' = '1048576', 'adrr' = 'redis://127.0.0.1:1' | adrr             |
+      | 1            | 'addr' = 'http://127.0.0.1:1', 'idle_timeout_ms' = '30000', 'max_message_size' = '1048576'                                  | addr             |
+      | 3            | 'addr' = 'http://127.0.0.1:1', 'idle_timeout_ms' = '30000', 'max_message_size' = '1048576'                                  | addr             |
+      | 1            | 'addr' = 'redis://127.0.0.1:1', 'idle_timeout_ms' = '30000', 'max_message_size' = 'not-a-size'                              | max_message_size |
+      | 3            | 'addr' = 'redis://127.0.0.1:1', 'idle_timeout_ms' = '30000', 'max_message_size' = 'not-a-size'                              | max_message_size |
 
   Scenario Outline: Redis client declarations refuse invalid command pool lifetimes at CREATE
     Given a <cluster_size> node nervix cluster is started

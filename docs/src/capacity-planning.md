@@ -347,9 +347,8 @@ defaults.
   number the node's memory limit will apply to. `nervix_held_memory_by_holder_bytes` breaks it down
   by kind of holder, so a sustained `relays` or `waiting_for_room` line shows where data piles up.
   The lines overlap where holders share a batch and need not add up to the total.
-  The `ingest` figure includes owned Syslog frame storage, whole HTTP and Prometheus response
-  bodies and Redis read-ahead. The `emitters` figure includes OTLP export request
-  storage.
+  The `ingest` figure includes owned Syslog frame storage and whole HTTP and Prometheus response
+  bodies. The `emitters` figure includes OTLP export request storage.
   `DESCRIBE CLUSTER` and `SHOW NODES` show the same figures for every live node, each read when the
   command asks that node. See [Bounds and deadlines](connector-contract.md#bounds-and-deadlines).
 - `nervix_graph_node_private_state_bytes` and `nervix_graph_node_shared_state_input_bytes`

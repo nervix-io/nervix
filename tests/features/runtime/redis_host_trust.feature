@@ -25,7 +25,7 @@ Feature: Redis trust in the host's certificates
         TO polled INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE REDIS CLIENT secure POOL SIZE MIN 0 MAX 1 CONFIG {
         'addr' = '{{redis_tls_addr}}',
-        'subscription_buffer_messages' = '1024',
+        'max_message_size' = '1048576',
         'idle_timeout_ms' = '30000'
       };
       CREATE REDIS PUBSUB EMITTER published FROM polled

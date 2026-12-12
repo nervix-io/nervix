@@ -3,12 +3,13 @@
 //! Layer: engines and infrastructure.
 //!
 //! - **Owns.** Protocol setup, the channel or pattern subscription and Redis's confirmation of it,
-//!   the sole RESP reader and the messages it parses, its bounded message handoff, idle probes on
-//!   the same socket, and ending the reader before its ingestor resumes another connection.
-//! - **Depends on.** An open stream to the server, Redis's command encoder and asynchronous RESP
-//!   parser with its `combine` decoder, the vocabulary's subscription target, validated deadlines,
-//!   the operation budget an idle interval is spent from, `error-stack`, the recovery classes,
-//!   Tokio's I/O traits, and the primitives boundary's bounded channel, task and timers.
+//!   reading one reply at a time and only while its ingestor asks for a message, through the
+//!   driver's reader that holds at most `max_message_size` bytes of a reply, the messages it
+//!   parses, and idle probes on the same socket.
+//! - **Depends on.** An open stream to the server, Redis's command encoder and bounded reply
+//!   reader, the vocabulary's subscription target, validated deadlines, the operation budget an
+//!   idle interval is spent from, `error-stack`, Tokio's I/O traits, and the primitives boundary's
+//!   timers.
 //! - **Must not know.** How its stream was resolved, dialled or secured, runtime hosts, graph
 //!   state, quiesce policy, branches or Plexus.
 
@@ -21,32 +22,35 @@
     nervix::input(plans, reason = "receives validated subscription settings")
 )]
 
-use std::{fmt, num::NonZeroUsize};
+use std::{fmt, io, num::NonZeroUsize};
 
 use error_stack::{Report, ResultExt as _};
-use meticulous::{OptionExt as _, ResultExt as _};
-use nervix_connector::{ConfiguredDeadline, HeldBytes, HeldLine};
+use nervix_connector::ConfiguredDeadline;
 use nervix_dns::{LookupShare, OperationBudget};
-use nervix_models::{ConnectorKind, RedisSubscriptionTarget};
-use nervix_primitives::{
-    sync::mpsc,
-    task::{AbortOnDropHandle, consume_budget, spawn},
-    time::{sleep, timeout},
+use nervix_models::RedisSubscriptionTarget;
+use nervix_primitives::time::sleep;
+use redis::{
+    BoundedReply, BoundedReplyReader, Cmd, ProtocolVersion, PushKind, RedisConnectionInfo, Value,
 };
-use nervix_recovery::{Discarded as _, NoReceiver as _};
-use redis::{Cmd, ProtocolVersion, PushKind, RedisConnectionInfo, Value};
 use tokio::io::{AsyncWriteExt as _, ReadHalf, WriteHalf};
 
 use super::{RedisPubSubIngestorError, RedisPubSubIngestorResult};
 use crate::{
     connection::RedisStream,
-    pubsub::session::{self, LoginUser, RedisDecoder},
+    pubsub::session::{self, LoginUser},
 };
 
-/// The ingestor retains this handle while the reader owns the socket and a bounded sender.
+/// One subscription: its socket, the reader of its replies and its idle probe.
+///
+/// Nothing reads the socket while the ingestor is not asking for a message, so Redis keeps what is
+/// published in the meantime. Every read keeps its progress in the subscription, so a read the
+/// host cancels loses nothing.
 pub(super) struct RedisSubscription {
-    messages: mpsc::Receiver<QueuedMessage>,
-    reader: AbortOnDropHandle<RedisPubSubIngestorResult<()>>,
+    input: ReadHalf<RedisStream>,
+    output: WriteHalf<RedisStream>,
+    replies: BoundedReplyReader,
+    idle_timeout: ConfiguredDeadline,
+    probe: Probe,
 }
 
 impl fmt::Debug for RedisSubscription {
@@ -57,109 +61,110 @@ impl fmt::Debug for RedisSubscription {
     }
 }
 
+/// What one read of a subscription returns.
+#[derive(Debug)]
+pub(super) enum Delivery {
+    /// A message published to the subscription.
+    Message(DeliveredMessage),
+    /// A message longer than the client's `max_message_size`. The reader discarded it as it
+    /// arrived, without holding it whole.
+    Oversized,
+}
+
 impl RedisSubscription {
+    /// Sets the connection up, subscribes, and waits for Redis to confirm the subscription.
     pub(super) async fn open(
         stream: RedisStream,
         settings: &RedisConnectionInfo,
         subscription: &RedisSubscriptionTarget,
-        capacity: NonZeroUsize,
+        max_message_size: NonZeroUsize,
         idle_timeout: ConfiguredDeadline,
-        buffer_memory: Option<HeldLine>,
     ) -> RedisPubSubIngestorResult<Self> {
         let (input, output) = tokio::io::split(stream);
-        let mut transport = SubscriptionReader {
+        let mut opened = Self {
             input,
             output,
-            decoder: RedisDecoder::new(),
+            replies: BoundedReplyReader::new(max_message_size),
             idle_timeout,
-            buffer_memory,
+            probe: Probe::default(),
         };
-        transport.setup(settings).await?;
-        transport.subscribe(subscription).await?;
-        let (sender, messages) = mpsc::channel(capacity.get());
-        let reader = AbortOnDropHandle::new(spawn(transport.forward(sender)));
-        Ok(Self { messages, reader })
+        opened.setup(settings).await?;
+        opened.subscribe(subscription).await?;
+        Ok(opened)
     }
 
-    pub(super) async fn next_message(&mut self) -> RedisPubSubIngestorResult<DeliveredMessage> {
-        if let Some(queued) = self.messages.recv().await {
-            // The host counts this payload once the read hands it over.
-            return Ok(queued.message);
-        }
-        match (&mut self.reader).await {
-            Ok(Err(error)) => Err(error),
-            Ok(Ok(())) => Err(Report::new(RedisPubSubIngestorError::SubscriptionClosed)),
-            Err(error) => {
-                Err(Report::new(error).change_context(RedisPubSubIngestorError::SubscriptionTask))
+    /// Reads the subscription's next delivery, reading past the answers to its idle probes.
+    ///
+    /// Cancel safe: a read the host cancels leaves its progress in the subscription, and the next
+    /// read continues it.
+    pub(super) async fn next_delivery(&mut self) -> RedisPubSubIngestorResult<Delivery> {
+        loop {
+            let value = match self.next_reply().await? {
+                BoundedReply::Value(value) => value,
+                BoundedReply::Oversized { .. } => return Ok(Delivery::Oversized),
+                _ => return Err(Self::unexpected_reply()),
+            };
+            let value = value
+                .extract_error()
+                .change_context(RedisPubSubIngestorError::SubscriptionRead)?;
+            if is_pong(&value) {
+                continue;
             }
-        }
-    }
-
-    pub(super) async fn close(self) -> RedisPubSubIngestorResult<()> {
-        self.reader.abort();
-        match self.reader.await {
-            Ok(outcome) => {
-                outcome.discarded(
-                    "terminal ingestor closure ends intake; read outcomes are owed only while \
-                     intake is active",
-                );
-                Ok(())
-            }
-            Err(error) if error.is_cancelled() => Ok(()),
-            Err(error) => {
-                Err(Report::new(error).change_context(RedisPubSubIngestorError::SubscriptionTask))
-            }
+            let Some(message) = DeliveredMessage::from_value(value) else {
+                return Err(Self::unexpected_reply());
+            };
+            return Ok(Delivery::Message(message));
         }
     }
-}
 
-/// Every decoded message has a queue permit before it is read. A full handoff stops this reader
-/// and TCP applies backpressure; no driver task can accumulate another queue behind it.
-struct SubscriptionReader {
-    input: ReadHalf<RedisStream>,
-    output: WriteHalf<RedisStream>,
-    decoder: RedisDecoder,
-    idle_timeout: ConfiguredDeadline,
-    buffer_memory: Option<HeldLine>,
-}
+    fn unexpected_reply() -> Report<RedisPubSubIngestorError> {
+        Report::new(RedisPubSubIngestorError::UnexpectedResponse {
+            operation: "receiving a subscription message",
+        })
+    }
 
-impl SubscriptionReader {
     async fn setup(&mut self, settings: &RedisConnectionInfo) -> RedisPubSubIngestorResult<()> {
         if let Some(login) = session::login(settings, LoginUser::Configured) {
-            let response = self.command(&login).await?;
-            if settings.protocol() != ProtocolVersion::RESP3 {
-                self.expect_ok(response, "AUTH")?;
-            } else if !matches!(response, Value::Map(_)) {
-                return Err(Report::new(RedisPubSubIngestorError::UnexpectedResponse {
-                    operation: "HELLO",
-                }));
+            if settings.protocol() == ProtocolVersion::RESP3 {
+                let response = self.command(&login, "HELLO").await?;
+                if !matches!(response, Value::Map(_)) {
+                    return Err(Report::new(RedisPubSubIngestorError::UnexpectedResponse {
+                        operation: "HELLO",
+                    }));
+                }
+            } else {
+                let response = self.command(&login, "AUTH").await?;
+                expect_ok(response, "AUTH")?;
             }
         }
         if let Some(select) = session::database(settings) {
-            let response = self.command(&select).await?;
-            self.expect_ok(response, "SELECT")?;
+            let response = self.command(&select, "SELECT").await?;
+            expect_ok(response, "SELECT")?;
         }
         Ok(())
     }
 
-    fn expect_ok(&self, response: Value, operation: &'static str) -> RedisPubSubIngestorResult<()> {
-        match response {
-            Value::Okay => Ok(()),
-            Value::SimpleString(value) if value == "OK" => Ok(()),
-            _ => Err(Report::new(RedisPubSubIngestorError::UnexpectedResponse {
-                operation,
-            })),
-        }
-    }
-
-    async fn command(&mut self, command: &Cmd) -> RedisPubSubIngestorResult<Value> {
+    /// Sends `command`, the `operation` of the subscription's setup, and reads Redis's answer.
+    async fn command(
+        &mut self,
+        command: &Cmd,
+        operation: &'static str,
+    ) -> RedisPubSubIngestorResult<Value> {
         self.output
             .write_all(&command.get_packed_command())
             .await
             .change_context(RedisPubSubIngestorError::SubscriptionSetup)?;
-        let response = redis::parse_redis_value_async(&mut self.decoder, &mut self.input)
+        let reply = self
+            .replies
+            .read_reply(&mut self.input)
             .await
             .change_context(RedisPubSubIngestorError::SubscriptionSetup)?;
+        let BoundedReply::Value(response) = reply else {
+            return Err(Report::new(RedisPubSubIngestorError::OversizedReply {
+                operation,
+                max_message_size: self.replies.max_reply_size(),
+            }));
+        };
         response
             .extract_error()
             .change_context(RedisPubSubIngestorError::SubscriptionSetup)
@@ -172,7 +177,7 @@ impl SubscriptionReader {
         let request = SubscriptionRequest::of(subscription);
         let mut command = redis::cmd(request.command());
         command.arg(subscription.as_str());
-        let response = self.command(&command).await?;
+        let response = self.command(&command, request.command()).await?;
         if !request.confirmed_by(&response, subscription.as_str()) {
             return Err(Report::new(RedisPubSubIngestorError::UnexpectedResponse {
                 operation: request.command(),
@@ -181,57 +186,10 @@ impl SubscriptionReader {
         Ok(())
     }
 
-    async fn forward(
-        mut self,
-        sender: mpsc::Sender<QueuedMessage>,
-    ) -> RedisPubSubIngestorResult<()> {
-        loop {
-            consume_budget().await;
-            let permit = match sender.reserve().await {
-                Ok(permit) => permit,
-                Err(error) => {
-                    Err::<(), _>(error)
-                        .means_shutdown(&format!("{} subscription intake", ConnectorKind::Redis));
-                    return Ok(());
-                }
-            };
-            let response = self
-                .next_value()
-                .await?
-                .extract_error()
-                .change_context(RedisPubSubIngestorError::SubscriptionRead)?;
-            let pong = self.is_pong(&response);
-            if let Some(message) = DeliveredMessage::from_value(response) {
-                let held = self
-                    .buffer_memory
-                    .as_ref()
-                    .map(|line| line.hold(message.allocated_bytes()));
-                permit.send(QueuedMessage {
-                    message,
-                    _held: held,
-                });
-            } else if !pong {
-                return Err(Report::new(RedisPubSubIngestorError::UnexpectedResponse {
-                    operation: "receiving a subscription message",
-                }));
-            }
-        }
-    }
-
-    fn is_pong(&self, value: &Value) -> bool {
-        match value {
-            Value::SimpleString(value) => value == "PONG",
-            Value::Array(parts) => matches!(parts.as_slice(),
-                [Value::BulkString(kind), Value::BulkString(payload)]
-                if kind == b"pong" && payload.is_empty()),
-            _ => false,
-        }
-    }
-
-    /// Keep the same parsing future alive while issuing a probe, so a partial RESP frame is never
-    /// abandoned by a timer or by host cancellation. Any activity proves the connection is live.
-    /// Waiting for queue room happens before this read and does not spend its idle interval.
-    async fn next_value(&mut self) -> RedisPubSubIngestorResult<Value> {
+    /// Reads the next reply. Once the connection has been quiet for half of `idle_timeout_ms`, it
+    /// sends a `PING` on the same socket, and once it has been quiet for all of it, the read
+    /// fails. Any reply proves the connection live.
+    async fn next_reply(&mut self) -> RedisPubSubIngestorResult<BoundedReply> {
         let idle = self.idle_timeout;
         let quiet = nervix_primitives::expect_lint!(
             nervix::hidden_tunable,
@@ -240,29 +198,112 @@ impl SubscriptionReader {
             idle.bound() / 2
         );
         let budget = OperationBudget::start(idle.bound(), LookupShare::Whole);
-        let mut incoming = std::pin::pin!(redis::parse_redis_value_async(
-            &mut self.decoder,
-            &mut self.input
+        let elapsed = || {
+            Report::new(idle.elapsed("waiting for subscription activity"))
+                .change_context(RedisPubSubIngestorError::IdleProbe)
+        };
+        let mut quiet_for = std::pin::pin!(nervix_primitives::declare_timer!(
+            silence,
+            "Sends PING once the connection has been quiet for half the idle bound",
+            sleep(quiet)
         ));
-        nervix_primitives::select! {
-            biased;
-            response = &mut incoming => response.change_context(RedisPubSubIngestorError::SubscriptionRead),
-            _ = nervix_primitives::declare_timer!(silence, "Sends PING after half the idle bound of silence, fails at the whole bound", sleep(quiet)) => {
-                let elapsed = || Report::new(idle.elapsed("waiting for subscription activity"))
-                    .change_context(RedisPubSubIngestorError::IdleProbe);
-                if budget.remaining().is_zero() {
-                    return Err(elapsed());
+        let mut probed = false;
+        loop {
+            let Self {
+                input,
+                output,
+                replies,
+                probe,
+                ..
+            } = self;
+            nervix_primitives::select! {
+                biased;
+                reply = replies.read_reply(input) => {
+                    return reply.change_context(RedisPubSubIngestorError::SubscriptionRead);
                 }
-                nervix_primitives::declare_timer!(
+                // A probe an earlier, cancelled read started is finished before anything else is
+                // written.
+                written = probe.advance(output), if probe.pending() => {
+                    written.change_context(RedisPubSubIngestorError::IdleProbe)?;
+                }
+                () = &mut quiet_for, if !probed => {
+                    if budget.remaining().is_zero() {
+                        return Err(elapsed());
+                    }
+                    probed = true;
+                    probe.start();
+                }
+                () = nervix_primitives::declare_timer!(
                     deadline,
-                    "Sends the Redis idle probe within the remaining read budget",
-                    timeout(budget.remaining(), self.output.write_all(&redis::cmd("PING").get_packed_command())).await
-                ).map_err(|_| elapsed())?
-                    .change_context(RedisPubSubIngestorError::IdleProbe)?;
-                nervix_primitives::declare_timer!(deadline, "Bounds the wait by the operation's deadline", timeout(budget.remaining(), &mut incoming)).await.map_err(|_| elapsed())?
-                    .change_context(RedisPubSubIngestorError::SubscriptionRead)
+                    "Fails the idle read once the whole idle bound has passed without a reply",
+                    sleep(budget.remaining())
+                ), if probed => return Err(elapsed()),
             }
         }
+    }
+}
+
+/// Whether `response` is Redis's `+OK`.
+fn expect_ok(response: Value, operation: &'static str) -> RedisPubSubIngestorResult<()> {
+    match response {
+        Value::Okay => Ok(()),
+        Value::SimpleString(value) if value == "OK" => Ok(()),
+        _ => Err(Report::new(RedisPubSubIngestorError::UnexpectedResponse {
+            operation,
+        })),
+    }
+}
+
+/// Whether `value` answers an idle probe: `+PONG`, or a subscribed RESP2 connection's
+/// `pong` array.
+fn is_pong(value: &Value) -> bool {
+    match value {
+        Value::SimpleString(value) => value == "PONG",
+        Value::Array(parts) => matches!(parts.as_slice(),
+            [Value::BulkString(kind), Value::BulkString(payload)]
+            if kind == b"pong" && payload.is_empty()),
+        _ => false,
+    }
+}
+
+/// The idle probe: a `PING` on the subscription's own socket, written one step at a time, so a
+/// read the host cancels never leaves part of it on the wire with the rest forgotten.
+#[derive(Debug, Default)]
+struct Probe {
+    /// The bytes of the probe's `PING` not yet written.
+    unwritten: Vec<u8>,
+    /// Whether written bytes may still wait in the stream's buffers.
+    unflushed: bool,
+}
+
+impl Probe {
+    /// Whether part of a probe is still to be written or flushed.
+    fn pending(&self) -> bool {
+        !self.unwritten.is_empty() || self.unflushed
+    }
+
+    /// Starts a probe, unless one is still being written.
+    fn start(&mut self) {
+        if !self.pending() {
+            self.unwritten = redis::cmd("PING").get_packed_command();
+        }
+    }
+
+    /// Writes or flushes the next part of the probe. Cancel safe: a write that does not complete
+    /// writes nothing, so what is unwritten stays exact.
+    async fn advance(&mut self, output: &mut WriteHalf<RedisStream>) -> io::Result<()> {
+        if self.unwritten.is_empty() {
+            output.flush().await?;
+            self.unflushed = false;
+            return Ok(());
+        }
+        let written = output.write(&self.unwritten).await?;
+        if written == 0 {
+            return Err(io::ErrorKind::WriteZero.into());
+        }
+        self.unwritten.drain(..written);
+        self.unflushed = true;
+        Ok(())
     }
 }
 
@@ -324,12 +365,6 @@ impl SubscriptionRequest {
     }
 }
 
-/// A delivery still owned by the subscription's read-ahead queue.
-struct QueuedMessage {
-    message: DeliveredMessage,
-    _held: Option<HeldBytes>,
-}
-
 /// One message the subscription delivered, as the bytes Redis sent: the channel it was published
 /// to, the pattern that matched it for a pattern subscription, and its payload.
 ///
@@ -388,18 +423,6 @@ impl DeliveredMessage {
         })
     }
 
-    pub(super) fn allocated_bytes(&self) -> u64 {
-        let pattern = match self.pattern.as_ref() {
-            Some(pattern) => pattern.capacity(),
-            None => 0,
-        };
-        let bytes = [self.channel.capacity(), self.payload.capacity(), pattern]
-            .into_iter()
-            .try_fold(0_usize, usize::checked_add)
-            .assured("the three distinct allocations of a message fit usize");
-        u64::try_from(bytes).assured("all supported targets have pointers no wider than u64")
-    }
-
     /// The bytes of a bulk string, the only form Redis sends a channel, a pattern or a payload in.
     fn bytes(value: Value) -> Option<Vec<u8>> {
         match value {
@@ -429,14 +452,24 @@ impl DeliveredMessage {
     nervix::layer(harness, reason = "ordinary in-memory protocol tests")
 )]
 mod tests {
-    use std::time::Duration;
+    use std::{
+        pin::Pin,
+        task::{Context, Poll},
+        time::Duration,
+    };
 
+    use meticulous::{OptionExt as _, ResultExt as _};
     use nervix_connector::DeadlineElapsed;
     use nervix_models::{ClientConfigEntry, DeadlineKey, RedisChannelName, RedisChannelPattern};
-    use nervix_primitives::time::{Instant, advance};
-    use tokio::io::{AsyncReadExt as _, DuplexStream};
+    use nervix_primitives::{
+        sync::oneshot,
+        task::{consume_budget, spawn},
+        time::{Instant, advance, timeout},
+    };
+    use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, DuplexStream, ReadBuf};
 
     use super::*;
+    use crate::pubsub::session::RedisDecoder;
 
     struct Peer {
         stream: DuplexStream,
@@ -526,13 +559,16 @@ mod tests {
             frame.extend_from_slice(b"\r\n");
         }
 
+        /// The frame of a message on `events` carrying `payload`.
+        fn message_frame(&self, payload: &[u8]) -> Vec<u8> {
+            let mut frame = vec![self.subscription_reply_marker()];
+            frame.extend_from_slice(b"3\r\n$7\r\nmessage\r\n$6\r\nevents\r\n");
+            Self::push_bulk(&mut frame, payload);
+            frame
+        }
+
         async fn message(&mut self, payload: u8) {
-            let mut frame = b"*3\r\n$7\r\nmessage\r\n$6\r\nevents\r\n$1\r\n".to_vec();
-            if self.protocol == ProtocolVersion::RESP3 {
-                frame[0] = b'>';
-            }
-            frame.push(payload);
-            frame.extend_from_slice(b"\r\n");
+            let frame = self.message_frame(&[payload]);
             self.answer(&frame).await;
         }
 
@@ -554,8 +590,9 @@ mod tests {
         .assured("the client declares its idle timeout")
     }
 
-    fn capacity() -> NonZeroUsize {
-        NonZeroUsize::new(2).assured("two is nonzero")
+    /// A `max_message_size` every fixture message fits.
+    fn largest() -> NonZeroUsize {
+        NonZeroUsize::new(1024).assured("1,024 is nonzero")
     }
 
     /// The channel subscription every channel fixture confirms.
@@ -572,55 +609,68 @@ mod tests {
         )
     }
 
-    #[nervix_primitives::test]
-    async fn a_queued_message_keeps_its_allocations_counted_until_handoff() {
-        let (client, server) = tokio::io::duplex(128);
-        let peer = spawn(async move {
-            let mut peer = Peer::new(server, ProtocolVersion::RESP2);
-            peer.subscribe().await;
-            peer.message(73).await;
-            peer.ended().await;
-        });
-        let memory = nervix_execution::HeldMemory::new();
-        let line = memory.line(nervix_models::HeldMemoryHolder::Ingest);
-        let mut subscription = RedisSubscription::open(
+    /// The channel subscription of `client`, set up with no login or database.
+    async fn subscribed(client: DuplexStream, max_message_size: NonZeroUsize) -> RedisSubscription {
+        RedisSubscription::open(
             Box::new(client),
             &RedisConnectionInfo::default(),
             &events(),
-            capacity(),
+            max_message_size,
             idle(),
-            Some(line),
         )
         .await
-        .assured("the peer confirms the channel subscription");
-        timeout(Duration::from_secs(5), async {
-            while subscription.messages.is_empty() {
-                nervix_primitives::task::yield_now().await;
+        .assured("the peer confirms the channel subscription")
+    }
+
+    /// The message the subscription's next read delivers.
+    async fn next_message(subscription: &mut RedisSubscription) -> DeliveredMessage {
+        match subscription
+            .next_delivery()
+            .await
+            .assured("the peer delivers a message")
+        {
+            Delivery::Message(message) => message,
+            Delivery::Oversized => panic!("the peer's message fits max_message_size"),
+        }
+    }
+
+    #[nervix_primitives::test(start_paused = true)]
+    async fn a_subscription_reads_nothing_until_its_ingestor_asks() {
+        // The transport holds 64 bytes in each direction, so the peer can write its third
+        // 36-byte message only once something reads the first.
+        let (client, server) = tokio::io::duplex(64);
+        let (sent, all_sent) = oneshot::channel();
+        let peer = spawn(async move {
+            let mut peer = Peer::new(server, ProtocolVersion::RESP2);
+            peer.subscribe().await;
+            for payload in 1..=3 {
+                peer.message(payload).await;
             }
-        })
-        .await
-        .assured("the reader queues the message before intake");
-        let queued_bytes = memory.report().total_bytes;
-        let message = subscription
-            .next_message()
-            .await
-            .assured("the peer sends one message");
-        assert_eq!(message.payload(), &[73]);
+            sent.send(())
+                .assured("the test waits for the peer's messages");
+            peer.ended().await;
+        });
+        let mut subscription = subscribed(client, largest()).await;
+        let mut all_sent = std::pin::pin!(all_sent);
         assert!(
-            message.allocated_bytes() >= 7,
-            "the allocation holds the channel and payload"
+            timeout(Duration::from_secs(60), &mut all_sent)
+                .await
+                .is_err(),
+            "nothing read the messages while the ingestor asked for none"
         );
-        assert_eq!(queued_bytes, message.allocated_bytes());
-        assert_eq!(memory.report().total_bytes, 0);
-        subscription
-            .close()
+        for payload in 1..=3 {
+            let message = next_message(&mut subscription).await;
+            assert_eq!(message.payload(), &[payload]);
+        }
+        all_sent
             .await
-            .assured("closing joins the reader");
+            .assured("the peer's last message is written once the first ones are read");
+        drop(subscription);
         peer.await.assured("the peer observes transport closure");
     }
 
     #[nervix_primitives::test]
-    async fn a_two_message_handoff_preserves_every_binary_payload_and_its_order() {
+    async fn every_binary_payload_arrives_once_and_in_order() {
         let (client, server) = tokio::io::duplex(128);
         let peer = spawn(async move {
             let mut peer = Peer::new(server, ProtocolVersion::RESP2);
@@ -631,33 +681,134 @@ mod tests {
             }
             peer.ended().await;
         });
-        let settings = RedisConnectionInfo::default();
-        let mut subscription = RedisSubscription::open(
-            Box::new(client),
-            &settings,
-            &events(),
-            capacity(),
-            idle(),
-            None,
-        )
-        .await
-        .assured("the peer acknowledges its subscription");
-        assert_eq!(subscription.messages.max_capacity(), capacity().get());
+        let mut subscription = subscribed(client, largest()).await;
         for payload in 0..=u8::MAX {
             consume_budget().await;
-            let received = subscription
-                .next_message()
-                .await
-                .assured("each byte the peer writes is handed over once");
+            let received = next_message(&mut subscription).await;
             assert_eq!(received.channel(), b"events");
             assert_eq!(received.pattern(), None);
             assert_eq!(received.payload(), &[payload]);
         }
-        subscription
-            .close()
-            .await
-            .assured("closing joins the reader");
+        drop(subscription);
         peer.await.assured("the peer observes transport closure");
+    }
+
+    #[nervix_primitives::test]
+    async fn a_message_above_max_message_size_is_read_past_and_the_next_one_arrives() {
+        for protocol in [ProtocolVersion::RESP2, ProtocolVersion::RESP3] {
+            consume_budget().await;
+            let (client, server) = tokio::io::duplex(256);
+            let peer = spawn(async move {
+                let mut peer = Peer::new(server, protocol);
+                if protocol == ProtocolVersion::RESP3 {
+                    peer.command(&["HELLO", "3"]).await;
+                    peer.answer(b"%0\r\n").await;
+                }
+                peer.subscribe().await;
+                peer.message(1).await;
+                let oversized = peer.message_frame(&[b'x'; 4096]);
+                peer.answer(&oversized).await;
+                peer.message(2).await;
+                peer.ended().await;
+            });
+            // The 37-byte frame of a one-byte message fits, and the 4,132-byte one does not.
+            let max_message_size = NonZeroUsize::new(64).assured("64 is nonzero");
+            let mut subscription = RedisSubscription::open(
+                Box::new(client),
+                &RedisConnectionInfo::default().set_protocol(protocol),
+                &events(),
+                max_message_size,
+                idle(),
+            )
+            .await
+            .assured("the peer confirms the channel subscription");
+            assert_eq!(next_message(&mut subscription).await.payload(), &[1]);
+            assert!(matches!(
+                subscription.next_delivery().await,
+                Ok(Delivery::Oversized)
+            ));
+            assert!(
+                subscription.replies.buffered() <= 64 + 8 * 1024,
+                "the reader held at most max_message_size and one read"
+            );
+            assert_eq!(next_message(&mut subscription).await.payload(), &[2]);
+            drop(subscription);
+            peer.await.assured("the peer observes transport closure");
+        }
+    }
+
+    #[nervix_primitives::test]
+    async fn a_read_the_host_cancels_loses_no_part_of_a_message() {
+        let (client, server) = tokio::io::duplex(128);
+        let (first_half_read, first_half_read_seen) = oneshot::channel();
+        let peer = spawn(async move {
+            let mut peer = Peer::new(server, ProtocolVersion::RESP2);
+            peer.subscribe().await;
+            let frame = peer.message_frame(b"split");
+            let (first, second) = frame.split_at(frame.len() / 2);
+            peer.answer(first).await;
+            first_half_read_seen
+                .await
+                .assured("the test cancels a read after the first half");
+            peer.answer(second).await;
+            peer.ended().await;
+        });
+        let mut subscription = subscribed(client, largest()).await;
+        // Each read is cancelled after one poll, until one of them has taken the first half.
+        while subscription.replies.buffered() == 0 {
+            let mut reading = std::pin::pin!(subscription.next_delivery());
+            assert!(futures_util::poll!(&mut reading).is_pending());
+            nervix_primitives::task::yield_now().await;
+        }
+        first_half_read
+            .send(())
+            .assured("the peer waits to send the second half");
+        let message = next_message(&mut subscription).await;
+        assert_eq!(message.payload(), b"split");
+        drop(subscription);
+        peer.await.assured("the peer observes transport closure");
+    }
+
+    #[nervix_primitives::test(start_paused = true)]
+    async fn a_probe_a_cancelled_read_left_half_written_is_finished_before_reading_on() {
+        // Each direction holds 8 bytes, so the 14-byte PING cannot be written in one go while
+        // the peer is not reading.
+        let (client, server) = tokio::io::duplex(8);
+        let (probe_cancelled, probe_cancelled_seen) = oneshot::channel();
+        let peer = spawn(async move {
+            let mut peer = Peer::new(server, ProtocolVersion::RESP2);
+            peer.subscribe().await;
+            probe_cancelled_seen
+                .await
+                .assured("the test cancels the read that started the probe");
+            peer.command(&["PING"]).await;
+            peer.answer(b"*2\r\n$4\r\npong\r\n$0\r\n\r\n").await;
+            peer.message(7).await;
+            peer.ended().await;
+        });
+        let mut subscription = subscribed(client, largest()).await;
+        {
+            let mut reading = std::pin::pin!(subscription.next_delivery());
+            assert!(futures_util::poll!(&mut reading).is_pending());
+            // Half the idle bound passes in silence, so the read starts its probe and writes
+            // what the transport takes of it.
+            advance(Duration::from_millis(600)).await;
+            assert!(futures_util::poll!(&mut reading).is_pending());
+            assert!(futures_util::poll!(&mut reading).is_pending());
+        }
+        assert!(
+            subscription.probe.pending(),
+            "the cancelled read left part of its probe unwritten"
+        );
+        probe_cancelled
+            .send(())
+            .assured("the peer waits until the read is cancelled");
+        let message = next_message(&mut subscription).await;
+        assert_eq!(message.payload(), &[7]);
+        assert!(!subscription.probe.pending());
+        drop(subscription);
+        peer.await
+            .assured("the peer read one whole PING before the message");
     }
 
     #[nervix_primitives::test]
@@ -670,17 +821,8 @@ mod tests {
                 .await;
             peer.ended().await;
         });
-        let mut subscription = RedisSubscription::open(
-            Box::new(client),
-            &RedisConnectionInfo::default(),
-            &events(),
-            capacity(),
-            idle(),
-            None,
-        )
-        .await
-        .assured("the peer acknowledges its subscription before rejecting a read");
-        let error = match subscription.next_message().await {
+        let mut subscription = subscribed(client, largest()).await;
+        let error = match subscription.next_delivery().await {
             Ok(_) => panic!("the peer rejected the read instead of delivering a message"),
             Err(error) => error,
         };
@@ -690,7 +832,7 @@ mod tests {
         assert_eq!(cause.code(), Some("NOPERM"));
         drop(subscription);
         peer.await
-            .assured("the failed subscription reader releases its transport");
+            .assured("the failed subscription releases its transport");
     }
 
     #[nervix_primitives::test(start_paused = true)]
@@ -698,15 +840,15 @@ mod tests {
         let (client, _peer) = tokio::io::duplex(128);
         let stream: RedisStream = Box::new(client);
         let (input, output) = tokio::io::split(stream);
-        let mut reader = SubscriptionReader {
+        let mut subscription = RedisSubscription {
             input,
             output,
-            decoder: RedisDecoder::new(),
+            replies: BoundedReplyReader::new(largest()),
             idle_timeout: idle(),
-            buffer_memory: None,
+            probe: Probe::default(),
         };
         let started = Instant::now();
-        let mut reading = std::pin::pin!(reader.next_value());
+        let mut reading = std::pin::pin!(subscription.next_reply());
         assert!(futures_util::poll!(&mut reading).is_pending());
         advance(Duration::from_secs(2)).await;
         let error = reading
@@ -749,25 +891,13 @@ mod tests {
                 peer.ended().await;
             });
             let settings = RedisConnectionInfo::default().set_protocol(protocol);
-            let mut subscription = RedisSubscription::open(
-                Box::new(client),
-                &settings,
-                &events(),
-                capacity(),
-                idle(),
-                None,
-            )
-            .await
-            .assured("the peer acknowledges its subscription");
-            let message = subscription
-                .next_message()
-                .await
-                .assured("answered probes keep the subscription alive until its message arrives");
+            let mut subscription =
+                RedisSubscription::open(Box::new(client), &settings, &events(), largest(), idle())
+                    .await
+                    .assured("the peer acknowledges its subscription");
+            let message = next_message(&mut subscription).await;
             assert_eq!(message.payload(), &[u8::MAX]);
-            subscription
-                .close()
-                .await
-                .assured("closing joins the idle reader");
+            drop(subscription);
             peer.await
                 .assured("all three probes used the subscription socket");
         }
@@ -782,19 +912,9 @@ mod tests {
             peer.command(&["PING"]).await;
             peer.ended().await;
         });
-        let settings = RedisConnectionInfo::default();
-        let mut subscription = RedisSubscription::open(
-            Box::new(client),
-            &settings,
-            &events(),
-            capacity(),
-            idle(),
-            None,
-        )
-        .await
-        .assured("the peer acknowledges its subscription");
+        let mut subscription = subscribed(client, largest()).await;
         let error = subscription
-            .next_message()
+            .next_delivery()
             .await
             .expect_err("the peer never answers PING");
         assert!(matches!(
@@ -807,7 +927,68 @@ mod tests {
         assert_eq!(deadline.key, DeadlineKey::IdleTimeout);
         assert_eq!(deadline.bound, idle().bound());
         drop(subscription);
-        peer.await.assured("the expired reader closes its socket");
+        peer.await
+            .assured("the expired subscription closes its socket");
+    }
+
+    /// A socket that delivers nothing and takes no byte of what is written to it.
+    struct TakesNoBytes;
+
+    impl AsyncRead for TakesNoBytes {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _context: &mut Context<'_>,
+            _buffer: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Poll::Pending
+        }
+    }
+
+    impl AsyncWrite for TakesNoBytes {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _context: &mut Context<'_>,
+            _bytes: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Poll::Ready(Ok(0))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _context: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _context: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[nervix_primitives::test(start_paused = true)]
+    async fn a_probe_the_socket_takes_no_byte_of_fails_the_read_instead_of_retrying_it() {
+        let stream: RedisStream = Box::new(TakesNoBytes);
+        let (input, output) = tokio::io::split(stream);
+        let mut subscription = RedisSubscription {
+            input,
+            output,
+            replies: BoundedReplyReader::new(largest()),
+            idle_timeout: idle(),
+            probe: Probe::default(),
+        };
+        let error = match subscription.next_delivery().await {
+            Ok(_) => panic!("a socket that delivers nothing has no message to read"),
+            Err(error) => error,
+        };
+        assert!(matches!(
+            error.current_context(),
+            RedisPubSubIngestorError::IdleProbe
+        ));
+        let cause = error
+            .downcast_ref::<io::Error>()
+            .assured("the refused probe keeps the socket's I/O cause");
+        assert_eq!(cause.kind(), io::ErrorKind::WriteZero);
+        assert!(
+            subscription.probe.pending(),
+            "no byte of the PING was written"
+        );
     }
 
     #[nervix_primitives::test]
@@ -840,27 +1021,109 @@ mod tests {
                 .set_username("alice")
                 .set_password("fixture-password")
                 .set_db(3);
-            let mut subscription = RedisSubscription::open(
-                Box::new(client),
-                &settings,
-                &events(),
-                capacity(),
-                idle(),
-                None,
-            )
-            .await
-            .assured("the peer accepts the configured authentication and database");
-            let message = subscription
-                .next_message()
-                .await
-                .assured("the selected subscription receives its message");
+            let mut subscription =
+                RedisSubscription::open(Box::new(client), &settings, &events(), largest(), idle())
+                    .await
+                    .assured("the peer accepts the configured authentication and database");
+            let message = next_message(&mut subscription).await;
             assert_eq!(message.payload(), &[73]);
-            subscription
-                .close()
-                .await
-                .assured("closing joins the authenticated reader");
+            drop(subscription);
             peer.await
                 .assured("the peer observes the authenticated connection ending");
+        }
+    }
+
+    #[nervix_primitives::test]
+    async fn a_setup_reply_above_max_message_size_is_refused_and_named() {
+        let (client, server) = tokio::io::duplex(256);
+        let peer = spawn(async move {
+            let mut peer = Peer::new(server, ProtocolVersion::RESP3);
+            peer.command(&["HELLO", "3"]).await;
+            let mut hello = b"%1\r\n$6\r\nserver\r\n$100\r\n".to_vec();
+            hello.extend_from_slice(&[b'r'; 100]);
+            hello.extend_from_slice(b"\r\n");
+            peer.answer(&hello).await;
+            peer.ended().await;
+        });
+        let error = RedisSubscription::open(
+            Box::new(client),
+            &RedisConnectionInfo::default().set_protocol(ProtocolVersion::RESP3),
+            &events(),
+            NonZeroUsize::new(64).assured("64 is nonzero"),
+            idle(),
+        )
+        .await
+        .expect_err("the HELLO reply is longer than max_message_size");
+        assert!(matches!(
+            error.current_context(),
+            RedisPubSubIngestorError::OversizedReply {
+                operation: "HELLO",
+                max_message_size,
+            } if max_message_size.get() == 64
+        ));
+        peer.await
+            .assured("the refused subscription releases its transport");
+    }
+
+    #[nervix_primitives::test]
+    async fn a_setup_answer_other_than_success_is_refused_and_named() {
+        /// A setup step and the operation its refusal names.
+        struct SetupStep {
+            settings: RedisConnectionInfo,
+            command: &'static [&'static str],
+            operation: &'static str,
+        }
+        let steps = [
+            SetupStep {
+                settings: RedisConnectionInfo::default().set_protocol(ProtocolVersion::RESP3),
+                command: &["HELLO", "3"],
+                operation: "HELLO",
+            },
+            SetupStep {
+                settings: RedisConnectionInfo::default()
+                    .set_username("alice")
+                    .set_password("fixture-password"),
+                command: &["AUTH", "alice", "fixture-password"],
+                operation: "AUTH",
+            },
+            SetupStep {
+                settings: RedisConnectionInfo::default().set_db(3),
+                command: &["SELECT", "3"],
+                operation: "SELECT",
+            },
+        ];
+        for step in steps {
+            consume_budget().await;
+            let (client, server) = tokio::io::duplex(128);
+            let protocol = step.settings.protocol();
+            let command = step.command;
+            let peer = spawn(async move {
+                let mut peer = Peer::new(server, protocol);
+                peer.command(command).await;
+                // An integer is neither the success nor an error the step expects.
+                peer.answer(b":1\r\n").await;
+                peer.ended().await;
+            });
+            let error = RedisSubscription::open(
+                Box::new(client),
+                &step.settings,
+                &events(),
+                largest(),
+                idle(),
+            )
+            .await
+            .expect_err("the peer answers setup with neither success nor an error");
+            assert!(
+                matches!(
+                    error.current_context(),
+                    RedisPubSubIngestorError::UnexpectedResponse { operation }
+                        if *operation == step.operation
+                ),
+                "{}: {error:?}",
+                step.operation
+            );
+            peer.await
+                .assured("the refused subscription releases its transport");
         }
     }
 
@@ -885,30 +1148,20 @@ mod tests {
                 Box::new(client),
                 &settings,
                 &pattern("orders.*"),
-                capacity(),
+                largest(),
                 idle(),
-                None,
             )
             .await
             .assured("the peer confirms the pattern subscription");
-            let first = subscription
-                .next_message()
-                .await
-                .assured("the first matching message is handed over");
+            let first = next_message(&mut subscription).await;
             assert_eq!(first.channel(), b"orders.eu");
             assert_eq!(first.pattern(), Some(&b"orders.*"[..]));
             assert_eq!(first.payload(), b"eu");
-            let second = subscription
-                .next_message()
-                .await
-                .assured("a channel that is not UTF-8 is handed over with its exact bytes");
+            let second = next_message(&mut subscription).await;
             assert_eq!(second.channel(), b"orders.\xff");
             assert_eq!(second.pattern(), Some(&b"orders.*"[..]));
             assert_eq!(second.payload(), b"binary");
-            subscription
-                .close()
-                .await
-                .assured("closing joins the pattern reader");
+            drop(subscription);
             peer.await
                 .assured("the peer observes the pattern subscription ending");
         }
@@ -935,9 +1188,8 @@ mod tests {
                 Box::new(client),
                 &RedisConnectionInfo::default(),
                 &pattern("events"),
-                capacity(),
+                largest(),
                 idle(),
-                None,
             )
             .await
             {
@@ -956,7 +1208,7 @@ mod tests {
     }
 
     #[nervix_primitives::test]
-    async fn a_reply_that_is_neither_a_delivery_nor_a_probe_answer_ends_the_reader() {
+    async fn a_reply_that_is_neither_a_delivery_nor_a_probe_answer_ends_the_subscription() {
         let (client, server) = tokio::io::duplex(128);
         let peer = spawn(async move {
             let mut peer = Peer::new(server, ProtocolVersion::RESP2);
@@ -965,17 +1217,8 @@ mod tests {
                 .await;
             peer.ended().await;
         });
-        let mut subscription = RedisSubscription::open(
-            Box::new(client),
-            &RedisConnectionInfo::default(),
-            &events(),
-            capacity(),
-            idle(),
-            None,
-        )
-        .await
-        .assured("the peer acknowledges its subscription before it ends it");
-        let error = match subscription.next_message().await {
+        let mut subscription = subscribed(client, largest()).await;
+        let error = match subscription.next_delivery().await {
             Ok(_) => panic!("an unsubscribe confirmation is not a delivered message"),
             Err(error) => error,
         };
@@ -987,7 +1230,7 @@ mod tests {
         ));
         drop(subscription);
         peer.await
-            .assured("the ended subscription reader releases its transport");
+            .assured("the ended subscription releases its transport");
     }
 
     #[test]
