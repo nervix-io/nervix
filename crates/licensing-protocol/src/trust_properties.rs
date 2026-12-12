@@ -1,16 +1,128 @@
 //! Bounded malformed-wire and threshold-chain checks with real signatures.
 
+use std::num::NonZeroUsize;
+
 use meticulous::{OptionExt as _, ResultExt as _};
 
 use crate::{
-    document::*, documents::*, representation_properties::number, requests::*, test_fixture::*,
+    document::*,
+    documents::*,
+    keys::PublicKey,
+    representation_properties::{number, text},
+    requests::*,
+    test_fixture::*,
     trust::*,
 };
+
+/// Every trust payload uses the same bounded RFC 7515 compact construction as the maintained
+/// signer. Returned signatures bind the complete input, the selected root and the typed payload.
+#[test]
+fn bolero_external_custodian_jws_handoff() {
+    let fixture = Fixture::new();
+    let root = &fixture.roots[0];
+    bolero::check!()
+        .with_iterations(128)
+        .with_max_len(256)
+        .for_each(|input| {
+            let serial = number(input);
+            let mut authorization = fixture.authorization();
+            authorization.serial = serial;
+            check_external_handoff(root, &authorization, input);
+
+            let revocation = WorkingKeyRevocation {
+                doc: RevocationKind::WorkingKeyRevocation,
+                protocol: 1,
+                serial,
+                issued_at: authorization.issued_at,
+                root_epoch: 0,
+                kid: fixture.working.key_id().clone(),
+                revoked_at: authorization.issued_at,
+                reason: text(input),
+            };
+            check_external_handoff(root, &revocation, input);
+
+            let succession = RootSuccession {
+                doc: SuccessionKind::RootSuccession,
+                protocol: 1,
+                serial,
+                issued_at: authorization.issued_at,
+                from_epoch: 0,
+                to_epoch: 1,
+                roots: fixture
+                    .roots
+                    .iter()
+                    .map(|root| root.public_key().clone())
+                    .collect(),
+                threshold: NonZeroUsize::new(2).assured("two roots"),
+                effective_at: authorization.issued_at,
+            };
+            check_external_handoff(root, &succession, input);
+
+            let proof = ProofOfLife {
+                doc: ProofOfLifeKind::ProofOfLife,
+                protocol: 1,
+                issued_at: authorization.issued_at,
+                root_epoch: 0,
+                kid: root.key_id().clone(),
+            };
+            check_external_handoff(root, &proof, input);
+        });
+}
+
+fn check_external_handoff<T: ExternalCustodianDocument + std::fmt::Debug + PartialEq>(
+    root: &DocumentSigner,
+    document: &T,
+    input: &[u8],
+) {
+    let prepared = ExternalSigningInput::prepare(document, root.public_key(), limits())
+        .assured("bounded typed trust document");
+    let reference = root
+        .sign(document, limits())
+        .assured("maintained signer accepts document");
+    let (reference_input, _) = reference.rsplit_once('.').assured("compact JWS");
+    assert_eq!(prepared.as_bytes(), reference_input.as_bytes());
+    let signature = nervix_crypto::jws::CompactJws::parse(reference.as_bytes())
+        .assured("reference compact JWS")
+        .decode_signature()
+        .assured("reference raw signature");
+    assert_eq!(
+        prepared
+            .complete(&signature)
+            .assured("valid external signature"),
+        reference
+    );
+    assert_eq!(
+        verify::<T>(&reference, root.public_key(), limits()).assured("verified typed payload"),
+        *document
+    );
+
+    let mut changed = signature.clone();
+    let index = usize::from(input.first().copied().unwrap_or(0)) % changed.len();
+    changed[index] ^= input.get(1).copied().unwrap_or(1).max(1);
+    assert!(prepared.complete(&changed).is_err());
+    assert!(
+        prepared
+            .complete(&signature[..signature.len() - 1])
+            .is_err()
+    );
+
+    let exact = DocumentLimits {
+        bytes: NonZeroUsize::new(reference.len()).assured("nonempty compact JWS"),
+        ..limits()
+    };
+    assert!(ExternalSigningInput::prepare(document, root.public_key(), exact).is_ok());
+    let short = DocumentLimits {
+        bytes: NonZeroUsize::new(reference.len() - 1).assured("nonempty shorter bound"),
+        ..limits()
+    };
+    assert!(ExternalSigningInput::prepare(document, root.public_key(), short).is_err());
+}
 
 #[test]
 fn bolero_jws_malformed() {
     let fixture = Fixture::new();
     let compact = fixture.sign(&fixture.decision());
+    let key = serde_json::to_value(fixture.cluster.public_key()).assured("public ML-DSA-65 JWK");
     let creation = fixture.requests().remove(0);
     let request = fixture
         .cluster
@@ -26,14 +138,27 @@ fn bolero_jws_malformed() {
                 assert!(verify::<Decision>(text, fixture.working.public_key(), limits()).is_err());
                 assert!(Request::verify(text, RequestSigner::CarriedClusterKey, limits()).is_err());
             }
-            let selector = usize::from(input.first().copied().unwrap_or(0));
-            let mut framing: jose_jws::Flattened = compact.parse().assured("maintained framing");
-            let mut signature = framing.signature.signature.as_ref().to_vec();
-            let index = selector % signature.len();
-            signature[index] ^= 1;
-            framing.signature.signature = signature.into();
+            let selector = usize::from(u16::from_le_bytes([
+                input.first().copied().unwrap_or(0),
+                input.get(1).copied().unwrap_or(0),
+            ]));
+            let mut wrong_key = key.clone();
+            match selector % 3 {
+                0 => wrong_key["alg"] = serde_json::json!("ML-DSA-44"),
+                1 => wrong_key["pub"] = serde_json::json!("AQ"),
+                _ => wrong_key["priv"] = serde_json::Value::Null,
+            }
+            assert!(serde_json::from_value::<PublicKey>(wrong_key).is_err());
+            let mut framing = CompactFixture::parse(&compact);
+            let index = selector % framing.signature.len();
+            framing.signature[index] ^= 1;
             assert!(
-                verify::<Decision>(&framing.to_string(), fixture.working.public_key(), limits())
+                verify::<Decision>(&framing.encode(), fixture.working.public_key(), limits())
+                    .is_err()
+            );
+            framing.signature.truncate(index);
+            assert!(
+                verify::<Decision>(&framing.encode(), fixture.working.public_key(), limits())
                     .is_err()
             );
             let original: Decision = verify(&compact, fixture.working.public_key(), limits())
@@ -41,32 +166,35 @@ fn bolero_jws_malformed() {
             assert_eq!(original, fixture.decision());
             // A self-signed request is read for its carried key before its signature verifies,
             // so a mutated signature or payload byte must still be refused.
-            let mut framing: jose_jws::Flattened = request.parse().assured("maintained framing");
-            let mut signature = framing.signature.signature.as_ref().to_vec();
-            let index = selector % signature.len();
-            signature[index] ^= 1;
-            framing.signature.signature = signature.into();
+            let mut framing = CompactFixture::parse(&request);
+            let index = selector % framing.signature.len();
+            framing.signature[index] ^= 1;
             assert!(
                 Request::verify(
-                    &framing.to_string(),
+                    &framing.encode(),
                     RequestSigner::CarriedClusterKey,
                     limits()
                 )
                 .is_err()
             );
-            let mut framing: jose_jws::Flattened = request.parse().assured("maintained framing");
-            let mut payload = framing
-                .payload
-                .as_ref()
-                .assured("a compact request carries its payload")
-                .as_ref()
-                .to_vec();
-            let index = selector % payload.len();
-            payload[index] ^= input.get(1).copied().unwrap_or(1).max(1);
-            framing.payload = Some(payload.into());
+            framing.signature.truncate(index);
+            let error = Request::verify(
+                &framing.encode(),
+                RequestSigner::CarriedClusterKey,
+                limits(),
+            )
+            .err()
+            .assured("a request must carry a full-width signature");
+            assert_eq!(
+                error.current_context(),
+                &RequestVerificationError::Signature
+            );
+            let mut framing = CompactFixture::parse(&request);
+            let index = selector % framing.payload.len();
+            framing.payload[index] ^= input.get(2).copied().unwrap_or(1).max(1);
             assert!(
                 Request::verify(
-                    &framing.to_string(),
+                    &framing.encode(),
                     RequestSigner::CarriedClusterKey,
                     limits()
                 )

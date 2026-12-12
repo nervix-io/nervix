@@ -71,7 +71,13 @@ impl SessionServiceImpl {
                 }
             }
         };
-        match nervix_primitives::time::timeout_at(deadline, activation).await {
+        match nervix_primitives::declare_timer!(
+            deadline,
+            "Bounds the wait by the operation's deadline",
+            nervix_primitives::time::timeout_at(deadline, activation)
+        )
+        .await
+        {
             Ok(answer) => answer,
             Err(_) => Err(OwnershipHandoffError::remote_rejection(
                 &OwnershipHandoffError::deadline(format!(

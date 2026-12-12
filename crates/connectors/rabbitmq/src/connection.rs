@@ -329,7 +329,13 @@ impl OpeningBudget {
         operation: &'static str,
         step: impl Future<Output = lapin::Result<T>>,
     ) -> Result<T, OpeningStepFailure> {
-        match timeout(self.deadline.remaining(), step).await {
+        match nervix_primitives::declare_timer!(
+            deadline,
+            "Bounds the wait by the operation's deadline",
+            timeout(self.deadline.remaining(), step)
+        )
+        .await
+        {
             Ok(Ok(value)) => Ok(value),
             Ok(Err(error)) => Err(OpeningStepFailure::Failed(error)),
             Err(_) => Err(OpeningStepFailure::Elapsed(
@@ -656,7 +662,13 @@ impl RabbitMqBroker {
             nervix_primitives::task::consume_budget().await;
             let address = attempt.address;
             let share = attempt.budget;
-            match timeout(share, runtime.tcp_connect_addr(address)).await {
+            match nervix_primitives::declare_timer!(
+                deadline,
+                "Bounds the wait by the operation's deadline",
+                timeout(share, runtime.tcp_connect_addr(address))
+            )
+            .await
+            {
                 Ok(Ok(stream)) => {
                     let socket = OpeningSocket::hold(&stream, self.host())?;
                     return Ok(DialledBroker {
@@ -702,7 +714,13 @@ impl RabbitMqBroker {
             cert_chain: ca_chain.as_deref(),
         };
         let remaining = deadline.remaining();
-        match timeout(remaining, stream.into_tls(self.host(), config)).await {
+        match nervix_primitives::declare_timer!(
+            deadline,
+            "Bounds the wait by the operation's deadline",
+            timeout(remaining, stream.into_tls(self.host(), config))
+        )
+        .await
+        {
             Ok(Ok(secured)) => Ok(secured),
             Ok(Err(error)) => Err(self.tls_failure(error)),
             Err(_) => Err(Report::new(

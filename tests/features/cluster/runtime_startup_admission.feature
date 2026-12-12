@@ -44,8 +44,7 @@ Feature: Runtime startup admission
         TO admission_input
         INHERIT ALL
         UNPARAMETRIZED
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
 
       CREATE JUNCTION admission_forwarder FROM admission_input
         UNPARAMETRIZED
@@ -64,8 +63,7 @@ Feature: Runtime startup admission
         MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s
         ENCODE USING admission_event_codec
         INHERIT ALL
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
 
       START;
       SHOW CLUSTER STATUS;

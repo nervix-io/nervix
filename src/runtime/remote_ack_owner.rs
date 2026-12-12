@@ -1258,7 +1258,7 @@ impl<'a> PendingAckSweeps<'a> {
                 let notified = if let Some(next) = next {
                     nervix_primitives::select! {
                         _ = &mut changed => true,
-                        _ = sleep_until(next) => false,
+                        _ = nervix_primitives::expect_lint!(nervix::undeclared_timer, "Registrar sweep. membership poll and admission bound. https://app.clickup.com/t/86bd5uj3h", sleep_until(next)) => false,
                     }
                 } else {
                     changed.as_mut().await;

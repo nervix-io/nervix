@@ -143,6 +143,14 @@ fn described_counts(world: &mut ScenarioWorld) {
     ] {
         assert!(output.contains(&line), "missing {line:?} in {output}");
     }
+    if let Some(memory) = page.counts.resident_memory {
+        for line in [
+            format!("private state bytes: {}", memory.private_bytes),
+            format!("shared memory held by node: {}", memory.shared_input_bytes),
+        ] {
+            assert!(output.contains(&line), "missing {line:?} in {output}");
+        }
+    }
 }
 
 #[then(expr = "the last window state keeps an empty branch header after sequence {int}")]

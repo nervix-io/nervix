@@ -304,7 +304,7 @@ impl Runtime {
 
     /// Describe the selected owner's exact sealed generation before deciding whether bytes are
     /// needed. Readers that retain contents compare the complete envelope, not only its revision.
-    /// The configured describe timeout covers sealing on the bulk workers.
+    /// The configured describe timeout covers sealing behind the owner's data-path semaphore.
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -327,8 +327,8 @@ impl Runtime {
                 },
             ));
         };
-        // The owner seals its generation on its bulk workers before it answers: a busy owner costs
-        // the description latency, and only its liveness ends the wait.
+        // The owner seals its generation behind its data-path semaphore before it answers: a busy
+        // owner costs the description latency, and only its liveness ends the wait.
         let described = dispatcher
             .request(
                 target_node_id,

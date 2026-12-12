@@ -34,7 +34,7 @@ Feature: Error arms
         FROM intake MODE ACK MAX 32 ACK TIMEOUT 30s
         ON QUIESCE REJECT RETRY AFTER 1s DECODE USING reading_codec
         TO readings INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       """
     When these Plexus statements fail with "error arm 3 (ON DESTINATION LIMIT ERROR) can never run, because error arm 2 (ON LIMIT ERROR) above it covers every error it covers and has no WHERE"
       """
@@ -225,8 +225,7 @@ Feature: Error arms
         PARAMETRIZED BY by_tenant SET tenant = message.tenant
         FLUSH IMMEDIATE
         ON REJECTED ERROR RETHROW
-        ON CODEC ERROR DROP
-        ON GENERAL ERROR LOG;
+        ON CODEC ERROR DROP;
       """
     And these Plexus statements fail with "ingestor 'handling' route 'ratios' in domain '{{domain}}' has an invalid SEND TO 'stored' in error arm 1: SET leaves required field 'reason' of schema 'failure' unset"
       """
@@ -236,8 +235,7 @@ Feature: Error arms
         TO ratios INHERIT tenant, id SET ratio = 10 / input.divisor
         PARAMETRIZED BY by_tenant SET tenant = message.tenant
         FLUSH IMMEDIATE
-        ON ANY ERROR SEND TO stored SET tenant = input.tenant, id = input.id
-        ON GENERAL ERROR LOG;
+        ON ANY ERROR SEND TO stored SET tenant = input.tenant, id = input.id;
       """
     And these Plexus statements are executed
       """
@@ -255,8 +253,7 @@ Feature: Error arms
         ON FAILED ERROR DROP
         ON EVALUATION ERROR WHERE input.handling = 'failing'
           SEND TO stored SET tenant = input.tenant, id = input.id, reason = 'unreachable',
-            ratio = 1 / input.divisor
-        ON GENERAL ERROR LOG;
+            ratio = 1 / input.divisor;
       CREATE SUBSCRIPTION ratios_subscription TO ratios;
       CREATE SUBSCRIPTION stored_subscription TO stored;
       START;
@@ -355,7 +352,7 @@ Feature: Error arms
         FROM intake MODE ACK MAX 32 ACK TIMEOUT 30s
         ON QUIESCE REJECT RETRY AFTER 1s DECODE USING reading_codec
         TO readings INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       """
     And client "app" is connected to the leader node
     When these Plexus statements fail with "error arm 2 (ON UNAVAILABLE ERROR) can never run, because error arm 1 (ON ANY ERROR) above it covers every error it covers and has no WHERE"
@@ -365,18 +362,16 @@ Feature: Error arms
         INHERIT tenant, id SET ratio = 10 / input.divisor
         BATCH MAX MESSAGES 1 MAX SIZE 1MiB FLUSH IMMEDIATE
         ON ANY ERROR RETHROW
-        ON UNAVAILABLE ERROR DROP
-        ON GENERAL ERROR LOG;
+        ON UNAVAILABLE ERROR DROP;
       """
-    And these Plexus statements fail with "emitter 'handling' route 'readings' in domain '{{domain}}' has an invalid SEND TO 'stored' in error arm 2: SET leaves required field 'id' of schema 'failure' unset"
+    And these Plexus statements fail with "emitter 'handling' in domain '{{domain}}' has an invalid SEND TO 'stored' in error arm 2: SET leaves required field 'id' of schema 'failure' unset"
       """
       CREATE CLIENT CONSUMER EMITTER handling FROM readings TO SCHEMA ratio
         MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
         INHERIT tenant, id SET ratio = 10 / input.divisor
         BATCH MAX MESSAGES 1 MAX SIZE 1MiB FLUSH IMMEDIATE
         ON LIMIT ERROR DROP
-        ON ANY ERROR SEND TO stored SET tenant = input.tenant, reason = error.class
-        ON GENERAL ERROR LOG;
+        ON ANY ERROR SEND TO stored SET tenant = input.tenant, reason = error.class;
       """
     And these Plexus statements are executed
       """
@@ -395,8 +390,7 @@ Feature: Error arms
         ON FAILED ERROR DROP
         ON EVALUATION ERROR WHERE input.handling = 'failing'
           SEND TO stored SET tenant = input.tenant, id = input.id, reason = 'unreachable',
-            ratio = 1 / input.divisor
-        ON GENERAL ERROR LOG;
+            ratio = 1 / input.divisor;
       CREATE SUBSCRIPTION stored_subscription TO stored;
       START;
       """
@@ -502,12 +496,12 @@ Feature: Error arms
         FROM left_intake MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING left_codec
         TO left_readings INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE HTTP ENDPOINT INGESTOR right_ingestor
         FROM right_intake MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING right_codec
         TO right_readings INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       """
     When these Plexus statements fail with "error arm 2 (ON TIMEOUT ERROR) can never run, because error arm 1 (ON FAILED ERROR) above it covers every error it covers and has no WHERE"
       """
@@ -681,7 +675,7 @@ Feature: Error arms
         FROM intake MODE ACK MAX 32 ACK TIMEOUT 30s
         ON QUIESCE REJECT RETRY AFTER 1s DECODE USING reading_codec
         TO readings INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       """
     When these Plexus statements fail with "error arm 2 (ON INTERNAL ERROR) can never run, because error arm 1 (ON INTERNAL ERROR) above it covers every error it covers and has no WHERE"
       """
@@ -828,7 +822,7 @@ Feature: Error arms
         FROM intake MODE ACK MAX 32 ACK TIMEOUT 30s
         ON QUIESCE REJECT RETRY AFTER 1s DECODE USING reading_codec
         TO readings INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       """
     And these Plexus statements fail with "error arm 2 (ON REFUSED ERROR) can never run, because error arm 1 (ON REJECTED ERROR) above it covers every error it covers and has no WHERE"
       """
@@ -838,8 +832,7 @@ Feature: Error arms
         PARAMETRIZED BY by_tenant
         TO filtered SET value = value
         ON REJECTED ERROR LOG
-        ON REFUSED ERROR DROP
-        ON GLOBAL ERROR LOG;
+        ON REFUSED ERROR DROP;
       """
     And these Plexus statements fail with "wasm_processor 'handling' route 'filtered' in domain '{{domain}}' has an invalid SEND TO 'stored' in error arm 1: SET leaves required field 'tenant' of schema 'failure' unset"
       """
@@ -848,8 +841,7 @@ Feature: Error arms
         MAX FUEL 1000000000 MAX MEMORY 64MiB MAX TABLE ELEMENTS 4096
         PARAMETRIZED BY by_tenant
         TO filtered SET value = value
-        ON ANY ERROR SEND TO stored SET id = input.id, reason = error.message, value = input.value
-        ON GLOBAL ERROR LOG;
+        ON ANY ERROR SEND TO stored SET id = input.id, reason = error.message, value = input.value;
       """
     And these Plexus statements are executed
       """
@@ -867,8 +859,7 @@ Feature: Error arms
         ON FAILED ERROR DROP
         ON REFUSED ERROR WHERE input.handling = 'failing'
           SEND TO stored SET tenant = input.tenant, id = input.id, reason = 'unreachable',
-            value = input.value / (input.value + 100 AS I32)
-        ON GLOBAL ERROR LOG;
+            value = input.value / (input.value + 100 AS I32);
       CREATE SUBSCRIPTION stored_subscription TO stored;
       START;
       """
@@ -961,7 +952,7 @@ Feature: Error arms
         FROM intake MODE ACK MAX 32 ACK TIMEOUT 30s
         ON QUIESCE REJECT RETRY AFTER 1s DECODE USING reading_codec
         TO readings INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       """
     When these Plexus statements fail with "error arm 2 (ON EVALUATION ERROR) can never run, because error arm 1 (ON EVALUATION ERROR) above it covers every error it covers and has no WHERE"
       """
@@ -1101,12 +1092,12 @@ Feature: Error arms
         FROM acknowledged MODE ACK MAX 8 ACK TIMEOUT 1m
         ON QUIESCE REJECT RETRY AFTER 1s DECODE USING reading_codec
         TO readings INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE HTTP ENDPOINT INGESTOR no_ack_readings
         FROM unacknowledged MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING reading_codec
         TO readings INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE WINDOW PROCESSOR rolling_readings FROM readings
         WIDTH 2 MESSAGES STEP 1 MESSAGES PARAMETRIZED BY by_tenant
         TO ratios SET ratio = 100 / SUM(input.value)
@@ -1193,7 +1184,7 @@ Feature: Error arms
       CREATE HTTP ENDPOINT INGESTOR source
         FROM intake MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING reading_codec
-        TO readings INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO readings INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE WINDOW PROCESSOR ratio_window FROM readings
         WIDTH 2 MESSAGES STEP 1 MESSAGES UNPARAMETRIZED
         TO ratios SET total = SUM(input.value), ratio = 100 / SUM(input.value)
@@ -1257,7 +1248,7 @@ Feature: Error arms
       CREATE HTTP ENDPOINT INGESTOR source
         FROM intake MODE ACK MAX 8 ACK TIMEOUT 1m
         ON QUIESCE REJECT RETRY AFTER 1s DECODE USING reading_codec
-        TO readings INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO readings INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE WINDOW PROCESSOR adjusted_window FROM readings
         WIDTH 2 MESSAGES STEP 2 MESSAGES UNPARAMETRIZED
         TO results SET adjusted_total = SUM(120 / input.value);
@@ -1336,7 +1327,7 @@ Feature: Error arms
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING source_codec
         TIMESTAMP NOW
         TO sources INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       """
     When these Plexus statements fail with "error arm 3 (ON THROTTLED ERROR) can never run, because error arm 2 (ON FAILED ERROR) above it covers every error it covers and has no WHERE"
       """
@@ -1461,7 +1452,7 @@ Feature: Error arms
         FROM intake MODE ACK MAX 32 ACK TIMEOUT 60s
         ON QUIESCE REJECT RETRY AFTER 1s DECODE USING reading_codec
         TO readings INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       """
     When these Plexus statements fail with "junction 'handling' route 'ratios' in domain '{{domain}}' has an invalid SEND TO 'stored' in error arm 1: SET leaves required field 'reason' of schema 'failure' unset"
       """

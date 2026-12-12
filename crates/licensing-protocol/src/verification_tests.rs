@@ -178,7 +178,7 @@ fn a_decision_that_does_not_verify_is_refused_as_a_decision() {
     assert_eq!(
         format!("{header_refusal:#}"),
         "the decision has an invalid signature profile or payload: the protected header must \
-         contain exactly ES256, the expected type and a key id"
+         contain exactly ML-DSA-65, the expected type and a key id"
     );
 
     let documents = TrustDocuments {
@@ -684,9 +684,9 @@ fn embedded_epochs_protocol_and_signed_authorization_shape_are_checked() {
     let SignedTrustDocument::Signatures(set) = &mut tampered.documents[0] else {
         panic!("fixture uses a signature set");
     };
-    let mut framing: jose_jws::Flattened = set.signatures[0].parse().assured("maintained framing");
-    framing.signature.signature = vec![0; 64].into();
-    set.signatures[0] = framing.to_string();
+    let mut framing = CompactFixture::parse(&set.signatures[0]);
+    framing.signature.fill(0);
+    set.signatures[0] = framing.encode();
     assert!(TrustState::build(&fixture.embedded(), &tampered, limits()).is_err());
 }
 
@@ -717,11 +717,9 @@ fn sign_request(signer: &DocumentSigner, request: &Request) -> String {
 }
 
 fn flip_signature_bit(compact: &str) -> String {
-    let mut framing: jose_jws::Flattened = compact.parse().assured("maintained framing");
-    let mut signature = framing.signature.signature.as_ref().to_vec();
-    signature[0] ^= 1;
-    framing.signature.signature = signature.into();
-    framing.to_string()
+    let mut framing = CompactFixture::parse(compact);
+    framing.signature[0] ^= 1;
+    framing.encode()
 }
 
 fn verification_failure(compact: &str, signer: RequestSigner<'_>) -> RequestVerificationError {
@@ -804,10 +802,10 @@ fn bound_requests_verify_only_under_the_bound_key_and_report_payload_failures_ap
         RequestVerificationError::Signature
     ));
     // A valid signature over a payload that is no current request.
-    let private = nervix_crypto::ecdsa::EcdsaP256KeyPair::generate_pkcs8()
+    let private = nervix_crypto::ml_dsa::MlDsa65KeyPair::generate_pkcs8()
         .assured("AWS-LC generates a fixture key");
     let signer = DocumentSigner::from_pkcs8(private.as_ref())
-        .assured("the generated key has the P-256 PKCS#8 profile");
+        .assured("the generated key has the ML-DSA-65 PKCS#8 profile");
     let raw = nervix_crypto::jws::SigningKey::from_pkcs8(private.as_ref())
         .assured("the generated key imports");
     let mut payload = serde_json::to_value(&refresh).assured("current request");
@@ -1198,7 +1196,7 @@ fn a_proof_of_life_verifies_only_under_the_root_and_epoch_it_names() {
     assert_eq!(
         format!("{another_type:#}"),
         "the proof of life has an invalid signature profile or payload: the protected header must \
-         contain exactly ES256, the expected type and a key id"
+         contain exactly ML-DSA-65, the expected type and a key id"
     );
 
     // A proof of life is no trust document: a trust state refuses to build from one, and names it

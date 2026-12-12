@@ -701,7 +701,12 @@ async fn accept_tls(
     stream: TcpStream,
     handshake: ConfiguredDeadline,
 ) -> error_stack::Result<TlsStream<TcpStream>, SyslogConnectionError> {
-    let accepted = timeout(handshake.bound(), acceptor.accept(stream)).await;
+    let accepted = nervix_primitives::declare_timer!(
+        deadline,
+        "Bounds the wait by the operation's deadline",
+        timeout(handshake.bound(), acceptor.accept(stream))
+    )
+    .await;
     match accepted {
         Ok(Ok(stream)) => Ok(stream),
         Ok(Err(source)) => Err(Report::new(SyslogConnectionError::TlsHandshake { source })),
@@ -818,7 +823,13 @@ async fn read_unless_idle(
     let read = match idle {
         None => read.await,
         Some(idle) => {
-            let Ok(read) = timeout(idle.bound(), read).await else {
+            let Ok(read) = nervix_primitives::declare_timer!(
+                deadline,
+                "Bounds the wait by the operation's deadline",
+                timeout(idle.bound(), read)
+            )
+            .await
+            else {
                 let elapsed = idle.elapsed("waiting for the connection's next bytes");
                 return Err(Report::new(elapsed).change_context(SyslogConnectionError::Deadline));
             };

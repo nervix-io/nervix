@@ -145,7 +145,13 @@ public final class Nervix {
         static InspectionUnitKind of(int code) { return decode(values(), code); }
     }
     /** Complete selected-state counts, including rows omitted from this page; longs retain unsigned bits. */
-    public record InspectionCounts(long branches, long rows, long bytes) {}
+    public record InspectionCounts(
+        long branches, long rows, long bytes, Long privateStateBytes, Long sharedStateInputBytes
+    ) {
+        public InspectionCounts(long branches, long rows, long bytes) {
+            this(branches, rows, bytes, null, null);
+        }
+    }
     public enum ClockEventKind implements Coded {
         STATE(1), TICK(2), ENDED(3), INTERRUPTED(4), RESTORATION_FAILED(5);
         private final int code;

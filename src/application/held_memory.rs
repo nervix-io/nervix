@@ -33,7 +33,7 @@ pub(in crate::application) async fn held_memory_of(
 ) -> BTreeMap<ClusterNodeName, NodeHeldMemory> {
     futures_util::future::join_all(nodes.into_iter().map(|node| async move {
         if &node == local {
-            let report = runtime.executor().held_memory().report();
+            let report = runtime.held_memory_report();
             return (node, NodeHeldMemory::Reported(report));
         }
         let held = match interconnect.request(&node, DescribeHeldMemoryRequest).await {
@@ -55,7 +55,7 @@ pub(in crate::application) fn describe_local_held_memory(
     runtime: &crate::runtime::Runtime,
 ) -> DescribeHeldMemoryResponse {
     DescribeHeldMemoryResponse {
-        report: runtime.executor().held_memory().report(),
+        report: runtime.held_memory_report(),
     }
 }
 

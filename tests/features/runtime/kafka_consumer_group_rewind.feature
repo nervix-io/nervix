@@ -32,15 +32,14 @@ Feature: Kafka consumer-group rewinds across a rebalance
           MODE ACK PARALLEL MAX 2 BATCH TIMEOUT 30s ACK TIMEOUT 5s
           RETRY POLICY BACKOFF 100ms MAX 1s
           ON QUIESCE SUSPEND DECODE USING rewind_codec
-        TO rewind_records INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        TO rewind_records INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE KAFKA TOPIC EMITTER rewind_emitter
         FROM rewind_records
         ATTACHED
         TO rewind_kafka TOPIC 'rewind_out_{{test_id}}'
           MODE ACK PARALLEL MAX 2 ACK TIMEOUT 5s
           RETRY POLICY BACKOFF 100ms MAX 1s ENCODE USING rewind_codec
-        INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        INHERIT ALL FLUSH IMMEDIATE;
       START;
       """
     And these Kafka messages are rapidly published to topic "rewind_in_{{test_id}}"
@@ -112,15 +111,14 @@ Feature: Kafka consumer-group rewinds across a rebalance
           OFFSET BY CONSUMER GROUP 'floor_group_{{test_id}}' START AT LATEST
           MODE ACK SEQUENTIAL ACK TIMEOUT 5s RETRY POLICY BACKOFF 100ms MAX 1s
           ON QUIESCE SUSPEND DECODE USING floor_codec
-        TO floor_records INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        TO floor_records INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE KAFKA TOPIC EMITTER floor_emitter
         FROM floor_records
         ATTACHED
         TO floor_kafka TOPIC 'floor_out_{{test_id}}'
           MODE ACK SEQUENTIAL ACK TIMEOUT 5s RETRY POLICY BACKOFF 100ms MAX 1s
           ENCODE USING floor_codec
-        INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        INHERIT ALL FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION floor_subscription TO floor_records;
       START;
       """

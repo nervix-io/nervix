@@ -27,7 +27,10 @@ use super::{
 use crate::{
     application::{
         command_result::CommandRecordOutput,
-        describe_output::{format_route_error_arm_lines, placement_owner, placement_replicas},
+        describe_output::{
+            format_error_arm_lines, format_route_error_arm_lines, placement_owner,
+            placement_replicas,
+        },
     },
     registry::{InferencerStatePlan, inferencer_model_fingerprint},
 };
@@ -286,6 +289,7 @@ impl InferencerDescription {
                 .lines()
                 .map(|line| format!("  {line}")),
         );
+        lines.extend(format_error_arm_lines("", &self.definition.error_arms)?);
         lines.extend(format_route_error_arm_lines(
             &self.definition.output_routes,
         )?);
@@ -317,6 +321,10 @@ impl InferencerUnitDescription {
                 lines.push(format!("{prefix}branches: {}", state.branches));
                 lines.push(format!("{prefix}state bytes: {}", state.state_bytes));
                 lines.push(format!(
+                    "{prefix}private state bytes: {}",
+                    state.state_bytes
+                ));
+                lines.push(format!(
                     "{prefix}published revision: {}",
                     revision(state.published_revision)
                 ));
@@ -337,6 +345,7 @@ impl InferencerUnitDescription {
                 for count in [
                     "branches",
                     "state bytes",
+                    "private state bytes",
                     "published revision",
                     "persisted revision",
                 ] {

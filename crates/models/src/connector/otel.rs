@@ -243,15 +243,18 @@ const METRIC: OptionDeclaration = OptionDeclaration {
     ]),
 };
 
-/// The maximum decoded OTLP/gRPC Export response tonic holds, including after decompression.
+/// The largest Export response an OTEL emitter reads from its receiver, over gRPC or HTTP,
+/// including after decompression. A larger answer fails its export without a resend.
 #[cfg_attr(
     nervix_lint,
     nervix::constant(
         fixed,
-        reason = "OTLP/gRPC requires a client receive-size bound and admits the 4 MiB gRPC default"
+        reason = "the OTLP specification requires a client to limit an Export response, including \
+                  after decompression, recommends 4 MiB for OTLP/HTTP and admits the 4 MiB gRPC \
+                  default"
     )
 )]
-pub const OTEL_GRPC_RESPONSE_BYTES: u64 = 4 * 1024 * 1024;
+pub const OTEL_EXPORT_RESPONSE_BYTES: u64 = 4 * 1024 * 1024;
 
 /// What the connector of a OTEL holds and how long it waits.
 const OTEL_BOUNDS: DeclaredBounds = DeclaredBounds {
@@ -268,13 +271,17 @@ const OTEL_BOUNDS: DeclaredBounds = DeclaredBounds {
         },
         super::bounds::HTTP2_RESPONSE_WINDOW,
         DeclaredBuffer {
-            holds: "the Export response under http/protobuf, read whole after decompression",
-            bound: BufferBound::Unbounded,
+            holds: "an OTLP/HTTP Export response, read as it arrives, including after \
+                    decompression",
+            bound: BufferBound::Bounded {
+                capacity: BufferCapacity::Bytes(OTEL_EXPORT_RESPONSE_BYTES),
+                overflow: BufferOverflow::FailExport,
+            },
         },
         DeclaredBuffer {
             holds: "a decoded OTLP/gRPC Export response, including after decompression",
             bound: BufferBound::Bounded {
-                capacity: BufferCapacity::Bytes(OTEL_GRPC_RESPONSE_BYTES),
+                capacity: BufferCapacity::Bytes(OTEL_EXPORT_RESPONSE_BYTES),
                 overflow: BufferOverflow::FailExport,
             },
         },

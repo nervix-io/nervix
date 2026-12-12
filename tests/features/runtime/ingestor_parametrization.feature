@@ -10,7 +10,7 @@ Feature: Ingestor parametrization
       CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE VHOST edge http-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT http_notifications_endpoint ON edge PATH '/ingest';
-      CREATE HTTP ENDPOINT INGESTOR http_notifications FROM http_notifications_endpoint MODE NO ACK ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec TO notifications INHERIT ALL UNPARAMETRIZED FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON GENERAL ERROR LOG;
+      CREATE HTTP ENDPOINT INGESTOR http_notifications FROM http_notifications_endpoint MODE NO ACK ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec TO notifications INHERIT ALL UNPARAMETRIZED FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       SHOW CREATE INGESTOR http_notifications;
       """
     Then the last command output contains
@@ -21,8 +21,7 @@ Feature: Ingestor parametrization
         TO notifications
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+          FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       """
     And the last command output does not contain
       """
@@ -90,8 +89,7 @@ Feature: Ingestor parametrization
               error_code = error.class,
               operation = error.operation,
               error_message = error.message,
-              captured_amount = partial_output.amount
-        ON GENERAL ERROR LOG;
+              captured_amount = partial_output.amount;
       CREATE SUBSCRIPTION readings_subscription TO readings;
       CREATE SUBSCRIPTION branch_failures_subscription TO branch_failures;
       START;

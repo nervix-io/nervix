@@ -2,10 +2,8 @@
 //!
 //! Layer: engines and infrastructure.
 //!
-//! - **Owns.** Which resolver answers a peer's name: the node's Hickory resolver in production, and
-//!   the simulated host's DNS table in the dedicated simulation build.
-//! - **Depends on.** The node's resolver in `nervix-dns`, and the simulated name lookup the
-//!   primitive boundary offers only in its Turmoil mode.
+//! - **Owns.** Passing peer lookups to the node's resolver.
+//! - **Depends on.** The node's resolver in `nervix-dns`.
 //! - **Must not know.** Sockets, TLS, HTTP/2, peer identity, or transport operations.
 
 #![cfg_attr(
@@ -19,11 +17,7 @@
 use std::{net::SocketAddr, time::Duration};
 
 use error_stack::Report;
-use nervix_dns::DnsLookupError;
-#[cfg(feature = "turmoil")]
-use nervix_dns::DnsLookupFailure;
-#[cfg(not(feature = "turmoil"))]
-use nervix_dns::DnsResolver;
+use nervix_dns::{DnsLookupError, DnsResolver};
 
 /// Resolves the host a peer advertised into the addresses the transport dials.
 ///
@@ -32,11 +26,9 @@ use nervix_dns::DnsResolver;
 /// table and never constructs a production resolver.
 #[derive(Clone)]
 pub struct PeerResolver {
-    #[cfg(not(feature = "turmoil"))]
     dns: DnsResolver,
 }
 
-#[cfg(not(feature = "turmoil"))]
 impl PeerResolver {
     /// Resolve peers through `dns`, the resolver this node loaded at startup.
     pub fn new(dns: DnsResolver) -> Self {
@@ -59,24 +51,6 @@ impl PeerResolver {
 impl PeerResolver {
     /// Resolve peers through the simulated host's DNS table.
     pub fn simulated() -> Self {
-        Self {}
-    }
-
-    /// The one address the simulated DNS table holds for `host`, with `port`. The table answers
-    /// without waiting, so the budget never runs out.
-    pub(crate) async fn resolve(
-        &self,
-        host: &str,
-        port: u16,
-        _budget: Duration,
-    ) -> Result<Vec<SocketAddr>, Report<DnsLookupError>> {
-        let resolved = match nervix_primitives::net::lookup_host((host, port)).await {
-            Ok(resolved) => resolved,
-            Err(error) => {
-                let failure = DnsLookupError::new(host, DnsLookupFailure::NameNotFound);
-                return Err(Report::new(failure).attach_printable(error));
-            }
-        };
-        Ok(resolved.collect())
+        Self::new(DnsResolver::simulated(nervix_dns::DnsSettings::default()))
     }
 }

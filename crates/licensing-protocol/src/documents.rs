@@ -16,7 +16,10 @@ use uuid::Uuid;
 
 use crate::{
     conditions::{ActivationKind, OperatingConditions, Quota, UsageConditions},
-    document::{Document, DocumentError, DocumentLimits, DocumentType, SignatureSet},
+    document::{
+        Document, DocumentError, DocumentLimits, DocumentType, ExternalCustodianDocument,
+        SignatureSet,
+    },
     keys::{KeyId, PublicKey},
 };
 
@@ -75,6 +78,8 @@ impl Document for WorkingKeyAuthorization {
     const TYPE: DocumentType = DocumentType::WorkingKey;
 }
 
+impl ExternalCustodianDocument for WorkingKeyAuthorization {}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WorkingKeyRevocation {
@@ -91,6 +96,8 @@ pub struct WorkingKeyRevocation {
 impl Document for WorkingKeyRevocation {
     const TYPE: DocumentType = DocumentType::Revocation;
 }
+
+impl ExternalCustodianDocument for WorkingKeyRevocation {}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -109,6 +116,8 @@ pub struct RootSuccession {
 impl Document for RootSuccession {
     const TYPE: DocumentType = DocumentType::Succession;
 }
+
+impl ExternalCustodianDocument for RootSuccession {}
 
 /// A root custodian's dated statement that the custodian still holds a root key (licensing
 /// specification §5.5). One root signs it alone, so it never meets a threshold and grants
@@ -130,6 +139,8 @@ pub struct ProofOfLife {
 impl Document for ProofOfLife {
     const TYPE: DocumentType = DocumentType::ProofOfLife;
 }
+
+impl ExternalCustodianDocument for ProofOfLife {}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -334,14 +345,12 @@ pub enum SignedTrustDocument {
 }
 
 impl SignedTrustDocument {
-    pub(crate) fn check_bounds(&self, limits: DocumentLimits) -> Result<(), Report<DocumentError>> {
+    pub(crate) fn check_bounds(
+        &self,
+        limits: DocumentLimits,
+    ) -> Result<usize, Report<DocumentError>> {
         match self {
-            Self::Compact(compact) if compact.len() > limits.bytes.get() => {
-                Err(Report::new(DocumentError::Size {
-                    limit: limits.bytes,
-                }))
-            }
-            Self::Compact(_) => Ok(()),
+            Self::Compact(compact) => crate::document::admit_bytes(0, compact.len(), limits.bytes),
             Self::Signatures(set) => set.check_bounds(limits),
         }
     }

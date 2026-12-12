@@ -191,7 +191,7 @@ mod start_position_tests {
         let text = format!(
             "CREATE PULSAR TOPIC INGESTOR events FROM broker TOPIC 'events' SUBSCRIPTION \
              'readers' {ownership} TYPE SHARED MODE NO ACK ON QUIESCE SUSPEND DECODE USING \
-             event_codec TO output INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG"
+             event_codec TO output INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE"
         );
         let Statement::Create(create) =
             crate::statement::parse_statement(&text).verified("the current Pulsar creation parses")
@@ -323,8 +323,7 @@ mod start_position_tests {
             let statement = format!(
                 "CREATE PULSAR TOPIC INGESTOR events FROM broker TOPIC 'events' SUBSCRIPTION \
                  'readers' {ownership} TYPE SHARED MODE NO ACK ON QUIESCE SUSPEND DECODE USING \
-                 event_codec TO output INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL \
-                 ERROR LOG"
+                 event_codec TO output INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE"
             );
             assert!(refused(&statement), "{statement}");
         }
@@ -366,8 +365,7 @@ mod subscription_type_tests {
         format!(
             "CREATE PULSAR TOPIC INGESTOR events FROM broker TOPIC 'events' SUBSCRIPTION \
              'readers' PROVISIONED {subscription_type} MODE NO ACK ON QUIESCE SUSPEND DECODE \
-             USING event_codec TO output INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL \
-             ERROR LOG"
+             USING event_codec TO output INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE"
         )
     }
 
@@ -447,7 +445,7 @@ mod subscription_type_tests {
             let statement = format!(
                 "CREATE PULSAR TOPIC INGESTOR events FROM broker TOPIC 'events' SUBSCRIPTION \
                  'readers' {clauses} MODE NO ACK ON QUIESCE SUSPEND DECODE USING event_codec TO \
-                 output INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG"
+                 output INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE"
             );
             assert!(refused(&statement), "{statement}");
         }
@@ -533,7 +531,7 @@ mod tests {
         format!(
             "CREATE PULSAR TOPIC INGESTOR intake FROM pulsar_main TOPIC '{topic}' {subscription} \
              INSTANCES 2 MODE {mode} ON QUIESCE SUSPEND DECODE USING event_codec TO events \
-             INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;"
+             INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;"
         )
     }
 

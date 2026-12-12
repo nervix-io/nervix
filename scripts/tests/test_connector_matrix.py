@@ -70,7 +70,7 @@ def declarations():
                 "driver_limits": [],
                 "deadline_keys": ["timeout_ms"],
             },
-            "template": "CREATE EMITTER <name>\n  FROM <relay> TO KAFKA <client> TOPIC orders\n  MODE <mode> ENCODE USING <codec>\n  FLUSH IMMEDIATE ON GENERAL ERROR LOG;",
+            "template": "CREATE EMITTER <name>\n  FROM <relay> TO KAFKA <client> TOPIC orders\n  MODE <mode> ENCODE USING <codec>\n  FLUSH IMMEDIATE;",
         }],
         "clients": [{"kind": "KAFKA", "pool": "unpooled", "config_owner": "driver", "options": [],
                      "keys": [{"name": "sasl.password", "presence": "optional", "type": "string",

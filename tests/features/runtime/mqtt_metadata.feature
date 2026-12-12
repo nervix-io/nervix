@@ -46,8 +46,7 @@ Feature: MQTT publish metadata
           no_properties = is_null(metadata.content_type) AND is_null(metadata.response_topic)
             AND is_null(metadata.correlation_data) AND is_null(metadata.message_expiry)
         UNPARAMETRIZED
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION readings_subscription TO readings;
       START;
       """
@@ -107,8 +106,7 @@ Feature: MQTT publish metadata
         TO kitchen_readings INHERIT ALL
         WHERE metadata.topic = 'routed_{{test_id}}/kitchen'
         UNPARAMETRIZED
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION kitchen_subscription TO kitchen_readings;
       START;
       """
@@ -166,8 +164,7 @@ Feature: MQTT publish metadata
           last_route = last(read_headers('route')),
           routes = count(read_headers('route'))
         UNPARAMETRIZED
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION readings_subscription TO readings;
       START;
       """
@@ -231,13 +228,11 @@ Feature: MQTT publish metadata
         FLUSH IMMEDIATE
         TO forwarded INHERIT ALL
         UNPARAMETRIZED
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE MQTT TOPIC EMITTER mqtt_forward FROM forwarded TO mqtt_out TOPIC 'redelivered_out_{{test_id}}'
         QOS 0 MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING reading_codec
         INHERIT ALL
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION readings_subscription TO readings;
       START;
       """
@@ -295,8 +290,7 @@ Feature: MQTT publish metadata
           content_type = metadata.content_type,
           tenant = read_header('tenant')
         UNPARAMETRIZED
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION readings_subscription TO readings;
       START;
       """

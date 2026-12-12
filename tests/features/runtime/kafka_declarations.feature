@@ -106,7 +106,7 @@ Feature: Kafka topic declarations
         ON QUIESCE SUSPEND DECODE USING event_codec
         TO events INHERIT ALL
         SET tenant = coalesce(read_header('tenant'), 'absent')
-        UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        UNPARAMETRIZED FLUSH IMMEDIATE;
       SHOW CREATE INGESTOR intake;
       """
     Then the last command output contains
@@ -121,7 +121,7 @@ Feature: Kafka topic declarations
         ENCODE USING event_codec INHERIT ALL
         INVOKE write_header('tenant', input.tenant)
         <batch>
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       SHOW CREATE EMITTER publishing;
       """
     Then the last command output contains
@@ -163,8 +163,7 @@ Feature: Kafka topic declarations
         FROM kafka_main TOPIC 'orders' <offsets>
         MODE ACK SEQUENTIAL ACK TIMEOUT 5s RETRY POLICY BACKOFF 1s MAX 30s
         ON QUIESCE <quiesce> DECODE USING event_codec
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       """
     Then the last command error contains
       """
@@ -197,7 +196,7 @@ Feature: Kafka topic declarations
       """
       CREATE KAFKA TOPIC EMITTER refused FROM events TO kafka_main TOPIC 'orders'
         MODE <mode> ENCODE USING event_codec INHERIT ALL
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       """
     Then the last command error contains
       """
@@ -227,8 +226,7 @@ Feature: Kafka topic declarations
       CREATE KAFKA TOPIC INGESTOR refused_intake
         FROM kafka_main TOPIC '<topic>' OFFSET BY CONSUMER GROUP 'readers' START AT LATEST
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING event_codec
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       """
     Then the last command error contains
       """
@@ -240,7 +238,7 @@ Feature: Kafka topic declarations
         TO kafka_main TOPIC '<topic>'
         MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s
         ENCODE USING event_codec INHERIT ALL
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       """
     Then the last command error contains
       """

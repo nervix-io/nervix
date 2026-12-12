@@ -86,6 +86,13 @@ impl PhysicalDeadlineCapability {
         Ok(PhysicalDeadline(postponed))
     }
 
+    #[cfg_attr(
+        nervix_lint,
+        nervix::timer(
+            caller,
+            reason = "The host supplies the physical instant and knows what the wait is for"
+        )
+    )]
     pub async fn wait_until(self, deadline: PhysicalDeadline) {
         sleep_until(deadline.0).await;
     }
@@ -98,7 +105,10 @@ impl PhysicalDeadlineCapability {
 /// Actual UTC enters the data plane only through the physical-time owner and is returned in the
 /// vocabulary timestamp type.
 pub fn actual_utc_now() -> Timestamp {
-    Timestamp::now()
+    use meticulous::ResultExt as _;
+
+    Timestamp::try_from(nervix_primitives::time::system_time())
+        .assured("node wall time fits the signed Unix-nanosecond coordinate")
 }
 
 #[cfg(test)]

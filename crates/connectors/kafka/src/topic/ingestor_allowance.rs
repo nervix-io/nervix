@@ -153,7 +153,13 @@ impl KafkaTopicIngestor {
             {
                 return pending().await;
             }
-            sleep_until(next_service).await;
+            nervix_primitives::declare_timer!(
+                silence,
+                "Keeps a held consumer in its group by polling the driver before the group's poll \
+                 deadline",
+                sleep_until(next_service)
+            )
+            .await;
         }
         if let Some(until) = until
             && Instant::now() >= until

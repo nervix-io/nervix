@@ -27,8 +27,8 @@ use nervix_models::CreateDeduplicator;
 use nervix_models::{
     AckMode, CorrelationTimeoutAction, CorrelationTimeoutPolicy, CorrelatorMatchPolicy,
     CreateCorrelator, CreateJunction, CreateReorderer, CreateSchema, DomainConfig, DomainName,
-    DomainNodeRef, DomainPace, DomainStartPoint, DomainState, DomainStatus, FlushPolicy, Model,
-    ModelKind, ModelName, NodeParametrization, NodeRef, ParseAsType, ProcessorInputs,
+    DomainNodeRef, DomainPace, DomainStartPoint, DomainState, DomainStatus, ErrorArms, FlushPolicy,
+    Model, ModelKind, ModelName, NodeParametrization, NodeRef, ParseAsType, ProcessorInputs,
     ProcessorOutput, ProcessorOutputs, RelayName, SchemaField, SchemaFingerprint, Unit,
 };
 use nervix_primitives::sync::{
@@ -151,6 +151,7 @@ impl FixtureProcessor {
                 parametrized_by: NodeParametrization::unparametrized(),
                 mode: AckMode::Attached,
                 filter_where: None,
+                error_arms: ErrorArms::NONE,
                 materialized_state: Vec::new(),
             }),
             Self::Reorderer { max_time, flush } => Model::Reorderer(CreateReorderer {
@@ -163,6 +164,7 @@ impl FixtureProcessor {
                 max_time: max_time.to_owned(),
                 mode: AckMode::Attached,
                 filter_where: None,
+                error_arms: ErrorArms::NONE,
                 materialized_state: Vec::new(),
             }),
             Self::Correlator => {
@@ -187,6 +189,7 @@ impl FixtureProcessor {
                     },
                     mode: AckMode::Attached,
                     filter_where: None,
+                    error_arms: ErrorArms::NONE,
                     materialized_state: Vec::new(),
                 })
             }
@@ -201,6 +204,7 @@ impl FixtureProcessor {
                 max_time: "1h".to_owned(),
                 mode: AckMode::Attached,
                 filter_where: None,
+                error_arms: ErrorArms::NONE,
                 materialized_state: Vec::new(),
             }),
         }
@@ -208,12 +212,12 @@ impl FixtureProcessor {
 }
 
 /// How a fixture's runtime runs the programs of the processor it plans. By default a program runs
-/// on a data worker only once it reads enough rows.
+/// behind the data-path semaphore only once it reads enough rows; below that it runs inline.
 #[derive(Clone, Default)]
 pub(in crate::runtime) struct FixtureExecution {
     pub(in crate::runtime) executor: nervix_execution::Executor,
-    /// Whether every program runs on a data worker, however few rows it reads.
-    pub(in crate::runtime) on_workers: bool,
+    /// Whether every program runs behind the data-path semaphore, however few rows it reads.
+    pub(in crate::runtime) behind_data_path: bool,
 }
 
 /// One branch of a planned processor run by its production branch task, with the relay owners of
@@ -240,7 +244,7 @@ impl ProcessorBranchFixture {
         execution: FixtureExecution,
     ) -> Self {
         let mut settings = RuntimeSettings::default();
-        if execution.on_workers {
+        if execution.behind_data_path {
             settings.vm = nervix_vm::VmSettings::resolve(nervix_vm::VmSettingOverrides {
                 inline_row_limit: Some(0),
                 ..nervix_vm::VmSettingOverrides::default()
@@ -573,7 +577,7 @@ impl ProcessorBranchBenchmark {
 /// and the batch that pairs them, including the copy the branch task takes as each event begins.
 pub struct ReadyCopyBenchmark {
     batch: RelayRecordBatch,
-    order: Arc<Vec<super::ReordererRowOrder>>,
+    order: Arc<super::ReordererOrdering>,
     route: super::HeldRowsJournal<super::HeldReordererBatch>,
     side: super::HeldRowsJournal<super::HeldCorrelatorRecord>,
     records: Vec<super::RuntimeRow>,
@@ -605,7 +609,7 @@ impl ReadyCopyBenchmark {
             (0..rows).map(|_| AckSet::empty()).collect(),
         )
         .assured("benchmark batches carry one acknowledgement per row");
-        let order = Arc::new(
+        let order = Arc::new(super::ReordererOrdering::new(
             values
                 .iter()
                 .map(|value| super::ReordererRowOrder {
@@ -613,7 +617,8 @@ impl ReadyCopyBenchmark {
                     arrival_sequence: u64::try_from(*value).assured("small values fit u64"),
                 })
                 .collect(),
-        );
+            None,
+        ));
         let records = (0..rows)
             .map(|row| {
                 batch

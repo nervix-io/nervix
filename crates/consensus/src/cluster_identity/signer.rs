@@ -13,7 +13,7 @@
 use std::fmt;
 
 use error_stack::{Report, ResultExt as _};
-use nervix_execution::{CpuClass, Executor, MemoryClass, Reservation};
+use nervix_execution::{CpuForm, CpuSemaphore, Executor, MemoryClass, Reservation};
 use nervix_licensing_protocol::document::{Document, DocumentLimits, DocumentSigner};
 use nervix_primitives::sync::Arc;
 
@@ -91,13 +91,15 @@ impl ClusterSigner {
         reservation: Reservation,
     ) -> Result<String, Report<ClusterIdentityError>> {
         let inner = self.inner.clone();
-        // A document is signed for a licensing exchange the cluster carries on by itself as well
-        // as for an operator's request, so a full queue holds the signature back rather than
+        // An ML-DSA-65 signature takes tens of microseconds and more on a loaded host, longer than
+        // an async worker may run without yielding, so it is heavy control work. A document is
+        // signed for a licensing exchange the cluster carries on by itself as well as for an
+        // operator's request, so a held control permit holds the signature back rather than
         // refusing it.
         self.inner
             .executor
-            .run_cpu(
-                CpuClass::Control,
+            .run(
+                CpuForm::Behind(CpuSemaphore::Control),
                 reservation,
                 move |_reservation, cancellation| -> Result<String, Report<ClusterIdentityError>> {
                     cancellation
@@ -172,8 +174,8 @@ impl Proposer {
             .change_context(ConsensusError::ClusterIdentity)?;
         let signer_executor = executor.clone();
         let signer = executor
-            .run_cpu(
-                CpuClass::Control,
+            .run(
+                CpuForm::Inline,
                 reservation,
                 move |_reservation,
                       cancellation|

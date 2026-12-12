@@ -27,7 +27,7 @@ use arrow_array::{
     ArrayRef, Int64Array, StringArray, UInt32Array, cast::AsArray as _, types::Int64Type,
 };
 use futures_util::FutureExt as _;
-use nervix_execution::ADMISSION_TOKEN_BYTES;
+use nervix_execution::CpuSemaphore;
 use nervix_interconnect::ProcessorStateRunTransfer;
 use nervix_models::{
     ClusterNodeIdentity, ClusterNodeIncarnation, FieldName, ModelKind, ModelName, NodeRef,
@@ -36,7 +36,9 @@ use nervix_models::{
 };
 
 use super::*;
-use crate::runtime::{MaterializedGeneration, PageReply, named};
+use crate::runtime::{
+    FilledCpuPlace, MaterializedGeneration, PageReply, named, single_worker_executor,
+};
 
 fn owner() -> ClusterNodeIdentity {
     ClusterNodeIdentity::new(named("node-1"), ClusterNodeIncarnation::new(1))
@@ -96,6 +98,7 @@ fn pending_page() -> ProcessorStatePageDescriptor {
             branches: 2,
             rows: 5,
             bytes: 50,
+            resident_memory: None,
         },
         offset: 3,
         last_branch: None,
@@ -415,7 +418,7 @@ async fn owner_body(executor: &Executor, rows: RecordBatch) -> (StatePageBody, C
     let job = executor
         .try_reserve(MemoryClass::Bulk, PageReply::DIGEST_JOB_BYTES)
         .assured("an idle pool admits the digest job");
-    let IdentifiedBody { identity, body, .. } = identified_body(executor, body, job)
+    let IdentifiedBody { identity, body, .. } = identified_body(body, job)
         .await
         .assured("a resident body is identified");
     (identity, body)
@@ -1226,113 +1229,19 @@ async fn a_page_without_reply_memory_runs_again_within_a_share_that_holds_its_bo
     assert_eq!(bodies.len(), 2, "each section travels in its body");
 }
 
-/// An executor whose bulk class has one worker.
-fn one_place_bulk_executor() -> Executor {
-    use std::num::NonZeroUsize;
-
-    use nervix_execution::{ExecutionConfig, WorkerCounts};
-
-    let workers = WorkerCounts::default();
-    Executor::new(ExecutionConfig {
-        workers: WorkerCounts {
-            bulk_cpu: NonZeroUsize::MIN,
-            ..workers
-        },
-        ..ExecutionConfig::default()
-    })
-    .assured("the test changes only the bulk class's worker count")
-}
-
-/// The bulk class of a [`one_place_bulk_executor`] held busy: its worker runs a job that waits for
-/// the test, and another job waits behind it, so the next job waits for the worker until the hold
-/// is released.
-struct FullBulkClass {
-    release: nervix_primitives::sync::oneshot::Sender<()>,
-    occupying: nervix_primitives::task::JoinHandle<()>,
-    queued: nervix_primitives::task::JoinHandle<()>,
-}
-
-impl FullBulkClass {
-    async fn fill(executor: &Executor) -> Self {
-        let (started, has_started) = nervix_primitives::sync::oneshot::channel();
-        let (release, released) = nervix_primitives::sync::oneshot::channel::<()>();
-        let charge = executor
-            .try_reserve(MemoryClass::Bulk, ADMISSION_TOKEN_BYTES)
-            .assured("the untouched bulk class has room for one byte");
-        let occupier = executor.clone();
-        let occupying = nervix_primitives::task::spawn(async move {
-            occupier
-                .run_cpu(
-                    nervix_execution::CpuClass::Bulk,
-                    charge,
-                    move |_charge, _cancellation| {
-                        started
-                            .send(())
-                            .assured("the test awaits the occupying job");
-                        released
-                            .blocking_recv()
-                            .assured("the test releases the occupying job before it exits");
-                    },
-                )
-                .await
-                .assured("the occupying job runs");
-        });
-        has_started
-            .await
-            .assured("the occupying job reports once it holds the worker");
-        let charge = executor
-            .try_reserve(MemoryClass::Bulk, ADMISSION_TOKEN_BYTES)
-            .assured("the bulk class has room for one more byte");
-        let queuer = executor.clone();
-        let queued = nervix_primitives::task::spawn(async move {
-            queuer
-                .run_cpu(
-                    nervix_execution::CpuClass::Bulk,
-                    charge,
-                    |_charge, _cancellation| (),
-                )
-                .await
-                .assured("the waiting job runs once the worker frees");
-        });
-        while executor
-            .snapshot()
-            .cpu_class(nervix_execution::CpuClass::Bulk)
-            .waiting
-            == 0
-        {
-            nervix_primitives::task::yield_now().await;
-        }
-        Self {
-            release,
-            occupying,
-            queued,
-        }
-    }
-
-    async fn release(self) {
-        self.release
-            .send(())
-            .assured("the occupying job waits for the test to release it");
-        self.occupying
-            .await
-            .assured("the occupying job's task is joined");
-        self.queued.await.assured("the queued job's task is joined");
-    }
-}
-
-/// A page is the owner's answer to a read it has already served, so an owner whose bulk class is
-/// full holds the encoding of the page's rows, their identity and the reply back instead of
-/// refusing the read, and frames the page once a place frees.
+/// A page is the owner's answer to a read it has already served, so an owner whose control permit
+/// is held holds the encoding of the page's rows back instead of refusing the read, and frames the
+/// page once the permit frees.
 #[nervix_primitives::test]
-async fn an_owner_frames_a_page_once_its_full_bulk_class_frees_instead_of_refusing_it() {
-    let executor = one_place_bulk_executor();
-    let full = FullBulkClass::fill(&executor).await;
+async fn an_owner_frames_a_page_once_the_control_permit_frees_instead_of_refusing_it() {
+    let executor = single_worker_executor();
+    let full = FilledCpuPlace::fill(&executor, CpuSemaphore::Control).await;
     let mut framing = std::pin::pin!(stream_processor_page(
         &executor,
         Ok((
             returning_page(3, declared_fields(), None),
             vec![ProcessorPageSection {
-                batches: vec![held_rows(&declared_fields(), &[1, 2, 3])],
+                batches: vec![wide_rows(&declared_fields(), &[1, 2, 3], 256 * 1024)],
             }],
         )),
         u64::MAX,
@@ -1340,44 +1249,37 @@ async fn an_owner_frames_a_page_once_its_full_bulk_class_frees_instead_of_refusi
     ));
     assert!(
         framing.as_mut().now_or_never().is_none(),
-        "a full bulk class holds the page back"
+        "a held control permit holds the page back"
     );
     full.release().await;
     let framed = framing.await;
     assert!(
         framed.is_ok(),
-        "the page is framed once a place frees: {:?}",
+        "the page is framed once the permit frees: {:?}",
         framed.err()
     );
 }
 
-/// A received page carries rows its owner already read, so a coordinator whose bulk class is full
-/// holds the decoding of its reply, the check of its body and the decoding of its rows back
-/// instead of refusing them, and presents the page once a place frees.
+/// A received page carries rows its owner already read, so a coordinator whose control permit is
+/// held holds the decoding of its rows back instead of refusing them, and presents the page once
+/// the permit frees.
 #[nervix_primitives::test]
-async fn a_coordinator_presents_a_received_page_once_its_full_bulk_class_frees_instead_of_refusing_it()
+async fn a_coordinator_presents_a_received_page_once_the_control_permit_frees_instead_of_refusing_it()
  {
     let owner = Executor::default();
-    let (identity, body) = owner_body(&owner, held_rows(&declared_fields(), &[1, 2, 3])).await;
-    let stream = sent_page(
-        &owner,
-        Ok(returning_page(3, declared_fields(), Some(identity))),
-        &[&body[..]],
-    )
-    .await;
-    let coordinator = one_place_bulk_executor();
-    let full = FullBulkClass::fill(&coordinator).await;
-    let request = read(10);
+    let (stream, request) = wide_page_stream(&owner).await;
+    let coordinator = single_worker_executor();
+    let full = FilledCpuPlace::fill(&coordinator, CpuSemaphore::Control).await;
     let expected = expected_sections();
     let mut decoding = std::pin::pin!(receive_sent(&coordinator, &stream, &request, &expected,));
     assert!(
         decoding.as_mut().now_or_never().is_none(),
-        "a full bulk class holds the received page back"
+        "a held control permit holds the received page back"
     );
     full.release().await;
     let received = decoding
         .await
-        .assured("the page is decoded once a place frees");
+        .assured("the page is decoded once the permit frees");
     let Ok(page) = received else {
         panic!("an owner that returned rows did not refuse the read");
     };
@@ -1385,13 +1287,70 @@ async fn a_coordinator_presents_a_received_page_once_its_full_bulk_class_frees_i
         panic!("a reorderer page carries its one held-row section");
     };
     let [rows] = section.batches.as_slice() else {
-        panic!("a section of three small rows travels in one body");
+        panic!("a section of three rows travels in one body");
     };
     assert_eq!(
         rows.column(1).as_primitive::<Int64Type>().values().to_vec(),
         vec![1, 2, 3],
         "the rows are the body's rows in the order the owner returned them"
     );
+}
+
+/// An inspection answers a statement, so it never waits behind the data work whose state it reads:
+/// with every data-path permit held, an owner frames a page of rows larger than an inline job, and
+/// a coordinator presents a received one.
+#[nervix_primitives::test]
+async fn a_page_is_framed_and_presented_while_every_data_path_permit_is_held() {
+    let owner = single_worker_executor();
+    let owner_full = FilledCpuPlace::fill(&owner, CpuSemaphore::DataPath).await;
+    let framed = nervix_primitives::time::timeout(
+        std::time::Duration::from_secs(30),
+        stream_processor_page(
+            &owner,
+            Ok((
+                returning_page(3, declared_fields(), None),
+                vec![ProcessorPageSection {
+                    batches: vec![wide_rows(&declared_fields(), &[1, 2, 3], 256 * 1024)],
+                }],
+            )),
+            u64::MAX,
+            None,
+        ),
+    )
+    .await
+    .assured("the owner frames its page beside held data-path permits");
+    assert!(
+        framed.is_ok(),
+        "the page is framed while every data-path permit is held: {:?}",
+        framed.err()
+    );
+    let (stream, request) = wide_page_stream(&Executor::default()).await;
+    let coordinator = single_worker_executor();
+    let coordinator_full = FilledCpuPlace::fill(&coordinator, CpuSemaphore::DataPath).await;
+    let expected = expected_sections();
+    let received = nervix_primitives::time::timeout(
+        std::time::Duration::from_secs(30),
+        receive_sent(&coordinator, &stream, &request, &expected),
+    )
+    .await
+    .assured("the coordinator decodes the page beside held data-path permits")
+    .assured("the page is decoded");
+    let Ok(page) = received else {
+        panic!("an owner that returned rows did not refuse the read");
+    };
+    let [section] = page.sections.as_slice() else {
+        panic!("a reorderer page carries its one held-row section");
+    };
+    let [rows] = section.batches.as_slice() else {
+        panic!("a section of three rows travels in one body");
+    };
+    assert_eq!(
+        rows.column(1).as_primitive::<Int64Type>().values().to_vec(),
+        vec![1, 2, 3],
+        "the rows are the body's rows in the order the owner returned them"
+    );
+    owner_full.release().await;
+    coordinator_full.release().await;
 }
 
 /// A page of three rows of 256 KiB text as its owner sends it, with the read that asked for it.
@@ -1589,6 +1548,7 @@ fn tenant_generation(tenants: &[&str], payload: usize) -> MaterializedGeneration
         )])
         .assured("a one-field branch key is well formed");
         records.push(MaterializedGenerationRecord {
+            _identity: None,
             branch: Some(branch),
             row,
         });
@@ -1624,6 +1584,7 @@ fn materialized_descriptor(generation: &MaterializedGeneration) -> MaterializedS
             branches: records,
             rows: records,
             bytes: 64,
+            resident_memory: None,
         },
         offset: records,
         last_branch,
@@ -1679,7 +1640,7 @@ async fn materialized_stream_declaring(
     let job = owner
         .try_reserve(MemoryClass::Bulk, PageReply::DIGEST_JOB_BYTES)
         .assured("an idle pool admits the digest job");
-    let IdentifiedBody { identity, body, .. } = identified_body(owner, container.bytes, job)
+    let IdentifiedBody { identity, body, .. } = identified_body(container.bytes, job)
         .await
         .assured("a resident container is identified");
     let reply: MaterializedStatePageReply = Ok(MaterializedStatePageTransfer {

@@ -48,7 +48,7 @@ Feature: Duration values
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING job_codec
         TO jobs INHERIT ALL PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       CREATE JUNCTION plan_jobs FROM jobs PARAMETRIZED BY by_tenant
         TO job_plans
           SET tenant = input.tenant,
@@ -132,8 +132,7 @@ Feature: Duration values
               window = CASE WHEN input.priority > 5 THEN 5m ELSE 1h END
           PARAMETRIZED BY by_window
           SET window = message.window
-          FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+          FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       CREATE WINDOW PROCESSOR count_windows FROM timed_samples WIDTH 2 MESSAGES STEP 2 MESSAGES
         PARAMETRIZED BY by_window TO window_counts
         SET window = FIRST(input.window),
@@ -193,8 +192,7 @@ Feature: Duration values
               wait = CASE WHEN input.priority > 5 THEN 30s ELSE 2m END
           PARAMETRIZED BY by_tenant
           SET tenant = message.tenant
-          FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+          FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       CREATE DEDUPLICATOR first_per_wait FROM timed_requests
         DEDUPLICATE ON input.wait
         MAX TIME 10m
@@ -270,8 +268,7 @@ Feature: Duration values
               wait = CASE input.priority WHEN 1 THEN 2m WHEN 2 THEN 750ms ELSE 45s END
           PARAMETRIZED BY by_tenant
           SET tenant = message.tenant
-          FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+          FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       CREATE WINDOW PROCESSOR summarize_waits FROM timed_attempts WIDTH 3 MESSAGES STEP 3 MESSAGES
         PARAMETRIZED BY by_tenant TO wait_summaries
         SET tenant = FIRST(input.tenant),
@@ -339,13 +336,12 @@ Feature: Duration values
               timeout = IF input.level > 1 THEN 1m 30s ELSE 10s END
           PARAMETRIZED BY by_tenant
           SET tenant = message.tenant
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE HTTP ENDPOINT INGESTOR call_ingestor FROM call_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING call_codec
         TO calls INHERIT ALL PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE JUNCTION judge_calls FROM calls PARAMETRIZED BY by_tenant
         USING MATERIALIZED STATE policies REQUIRED WAIT
         TO judged_calls
@@ -397,7 +393,7 @@ Feature: Duration values
         MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s <lost_in_flight>
         VALUES { 'id' = input.id, 'wait' = input.wait }
         BATCH MAX MESSAGES 10 MAX SIZE 64KiB
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       """
 
     Examples:

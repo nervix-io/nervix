@@ -28,7 +28,7 @@ pub(super) struct MessageErrorHandling<'a> {
     pub(super) domain: &'a DomainName,
     pub(super) node_kind: ModelKind,
     pub(super) node: &'a ModelName,
-    /// The list of arms the error belongs to, or none for a failure that belongs to no route.
+    /// The list of arms the error belongs to, or none for a failure no list of arms handles.
     pub(super) arms: Option<ErrorArmsSite>,
     pub(super) message: RelayMessage,
     /// The error the failed operation raised, which this handling attributes to the node.
@@ -37,6 +37,38 @@ pub(super) struct MessageErrorHandling<'a> {
     pub(super) materialized_state: HashMap<String, RuntimeValue>,
     pub(super) ingest_metadata: Option<IngestFilterMapMetadata>,
     pub(super) execution_now: Timestamp,
+}
+
+/// What becomes of the work an error no arm finished: no arm handled it, its arm rethrew it, or
+/// its arm failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum UnfinishedErrorEnding {
+    /// The work is refused with the error, as a row is.
+    Refuse,
+    /// The work is consumed all the same, as a payload its codec or its `RATE LIMIT` refused is:
+    /// presenting it again would meet the same refusal, so the arms only keep what they send of
+    /// it.
+    Consume,
+}
+
+/// One failure as its arms read it, and what becomes of the work no arm finishes.
+struct RaisedFailure<'a> {
+    input: MessageErrorProgramInput<'a>,
+    error: RaisedMessageError,
+    remains: MessageErrorRemains<'a>,
+    ending: UnfinishedErrorEnding,
+}
+
+/// A payload that failed before it became rows, and what its arms read of it.
+pub(super) struct FailedPayload<'a> {
+    /// What the payload's acknowledgement waits for: what its arms send of it.
+    pub(super) acks: &'a AckSet,
+    /// When the payload was taken in.
+    pub(super) metadata: &'a RuntimeRecordMetadata,
+    /// The payload's transport facts: its metadata fields and headers.
+    pub(super) ingest_metadata: Option<&'a IngestFilterMapMetadata>,
+    /// The payload's bytes, kept only where the node's arms read `error.payload`.
+    pub(super) bytes: Option<&'a bytes::Bytes>,
 }
 
 /// The disposition after a failure is offered to its route's arms.
@@ -62,6 +94,7 @@ struct FailedMessage<'a> {
     error: StructuredMessageError,
     remains: MessageErrorRemains<'a>,
     execution_now: Timestamp,
+    ending: UnfinishedErrorEnding,
 }
 
 impl FailedMessage<'_> {
@@ -69,9 +102,18 @@ impl FailedMessage<'_> {
         MessageErrorProgramScope::new(self.input, &self.error, self.remains)
     }
 
-    /// Refuses the row with its own error, as its source reads it.
+    /// Ends the part of the work `acks` hold that no arm finished with `reason`: refused with it,
+    /// or consumed where the work is never presented again.
+    fn end_unfinished(&self, acks: &AckSet, reason: String) {
+        match self.ending {
+            UnfinishedErrorEnding::Refuse => acks.no_ack(reason),
+            UnfinishedErrorEnding::Consume => acks.ack_success(),
+        }
+    }
+
+    /// Ends the row with its own error, as its source reads it.
     fn refuse(&self, acks: &AckSet) -> MessageErrorOutcome {
-        acks.no_ack(self.error.message.clone());
+        self.end_unfinished(acks, self.error.message.clone());
         MessageErrorOutcome::Refused
     }
 }
@@ -182,14 +224,58 @@ impl Runtime {
                 execution_now,
             },
             arms,
-            (&message).into(),
-            error,
-            MessageErrorRemains {
-                partial_output: partial_output.as_ref(),
-                materialized_state: &materialized_state,
-                ingest_metadata: ingest_metadata.as_ref(),
+            RaisedFailure {
+                input: (&message).into(),
+                error,
+                remains: MessageErrorRemains {
+                    partial_output: partial_output.as_ref(),
+                    materialized_state: &materialized_state,
+                    ingest_metadata: ingest_metadata.as_ref(),
+                    payload: None,
+                },
+                ending: UnfinishedErrorEnding::Refuse,
             },
             node_drop,
+        )
+        .await
+    }
+
+    /// Offers the error of a payload that failed before it became rows to the node's own arms,
+    /// which read no row of it. What no arm finishes ends as `ending` says.
+    pub(super) async fn handle_payload_message_error(
+        &self,
+        source: MessageErrorSourceContext<'_>,
+        payload: FailedPayload<'_>,
+        error: RaisedMessageError,
+        ending: UnfinishedErrorEnding,
+    ) -> MessageErrorOutcome {
+        let FailedPayload {
+            acks,
+            metadata,
+            ingest_metadata,
+            bytes,
+        } = payload;
+        let no_state = HashMap::default();
+        self.handle_raised_message_error(
+            source,
+            Some(ErrorArmsSite::Node),
+            RaisedFailure {
+                input: MessageErrorProgramInput {
+                    record: None,
+                    key: &None,
+                    metadata,
+                    acks,
+                },
+                error,
+                remains: MessageErrorRemains {
+                    partial_output: None,
+                    materialized_state: &no_state,
+                    ingest_metadata,
+                    payload: bytes,
+                },
+                ending,
+            },
+            NoDrop,
         )
         .await
     }
@@ -209,14 +295,17 @@ impl Runtime {
         self.handle_raised_message_error(
             source,
             Some(ErrorArmsSite::Route(output_index)),
-            MessageErrorProgramInput {
-                record: None,
-                key,
-                metadata,
-                acks: &acks,
+            RaisedFailure {
+                input: MessageErrorProgramInput {
+                    record: None,
+                    key,
+                    metadata,
+                    acks: &acks,
+                },
+                error,
+                remains,
+                ending: UnfinishedErrorEnding::Refuse,
             },
-            error,
-            remains,
             NoDrop,
         )
         .await
@@ -226,11 +315,15 @@ impl Runtime {
         &self,
         source: MessageErrorSourceContext<'_>,
         arms: Option<ErrorArmsSite>,
-        input: MessageErrorProgramInput<'_>,
-        error: RaisedMessageError,
-        remains: MessageErrorRemains<'_>,
+        failure: RaisedFailure<'_>,
         node_drop: D,
     ) -> MessageErrorOutcome {
+        let RaisedFailure {
+            input,
+            error,
+            remains,
+            ending,
+        } = failure;
         let MessageErrorSourceContext {
             routing,
             domain,
@@ -258,6 +351,7 @@ impl Runtime {
             error,
             remains,
             execution_now,
+            ending,
         };
         self.offer_to_arms(failed, offered, node_drop).await
     }
@@ -434,7 +528,7 @@ impl Runtime {
 
     /// Reports an error as a runtime event and a warning: what `LOG` does, and what an
     /// error no arm handled leaves.
-    fn report_message_error(&self, domain: &DomainName, error: &StructuredMessageError) {
+    pub(super) fn report_message_error(&self, domain: &DomainName, error: &StructuredMessageError) {
         self.inner.events.report_node_error(
             format!(
                 "{} '{}' message error in domain '{}': {}",
@@ -486,7 +580,7 @@ impl Runtime {
         );
         let refusal = format!("{attempt}: {failure:#}");
         for share in shares {
-            share.no_ack(refusal.clone());
+            failed.end_unfinished(share, refusal.clone());
         }
         MessageErrorOutcome::ArmFailed
     }

@@ -22,6 +22,9 @@ use std::{
     task::{Context, Poll},
 };
 
+use nervix_execution::HeldBytes;
+use nervix_primitives::{publication::ArcSwapOption, sync::StdArc};
+
 use super::{
     processor_branch_task::{
         ProcessorBranchCommand, ProcessorBranchRunIdentity, ProcessorBranchStopMode,
@@ -265,12 +268,13 @@ fn step_beside_commands<F: Future>(
 macro_rules! beside_commands {
     ($commands:ident, $branch:ident, $events:ident, $now:expr, |$node:ident| $event:expr) => {{
         let mut taken = $commands.take_processor(&mut $branch);
-        let boundary = $commands.begin(taken.as_mut(), &mut $events, $now);
+        let now = $now;
+        let boundary = $commands.begin(taken.as_mut(), &mut $events, now);
         let output = {
             let $node = taken.as_mut();
             $commands.beside(::std::pin::pin!($event), &boundary).await
         };
-        $commands.put_back(&mut $branch, taken);
+        $commands.put_back(&mut $branch, taken, now);
         output
     }};
 }
@@ -288,6 +292,61 @@ pub(super) struct BranchCommands {
     domain: DomainName,
     processor: ModelName,
     incarnation: u64,
+    state_memory: Option<PendingStateMemory>,
+}
+
+/// The current waiting rows, read by a scrape from the end of the last event. The branch owns
+/// the only mutable guard for its pending vectors and publishes through a retained pointer.
+struct PendingStateMemory {
+    view: StdArc<ArcSwapOption<PendingStateView>>,
+    private: HeldBytes,
+    _observation: super::state_memory::ObserveStateMemory,
+}
+
+struct PendingStateView {
+    revision: ProcessorPlanRevision,
+    rows: HeldRowsView,
+}
+
+impl PendingStateMemory {
+    fn new(runtime: &Runtime, node: DomainNodeRef) -> Self {
+        let view = StdArc::new(ArcSwapOption::<PendingStateView>::empty());
+        let read = view.clone();
+        let observation = runtime
+            .inner
+            .state_memory
+            .observe(Some(node), move |memory| {
+                if let Some(view) = read.load_full() {
+                    view.rows.measure_memory(memory);
+                }
+            });
+        Self {
+            view,
+            private: super::state_memory::line(runtime.executor()).hold(0),
+            _observation: observation,
+        }
+    }
+
+    fn record(&mut self, node: &mut RelayProcessorNode, now: Timestamp) {
+        let rows = node.held_rows_view(now);
+        self.private.resize(rows.pending_bytes());
+        if rows.has_rows() || rows.pending_bytes() != 0 {
+            self.view.store(Some(StdArc::new(PendingStateView {
+                revision: node.applied_revision.clone(),
+                rows,
+            })));
+        } else if self.view.load().is_some() {
+            self.view.store(None);
+        }
+    }
+
+    fn cached(&self, revision: &ProcessorPlanRevision, now: Timestamp) -> Option<HeldRowsView> {
+        let view = self.view.load();
+        match view.as_ref() {
+            Some(view) if view.revision.is_same_as(revision) => Some(view.rows.observed_at(now)),
+            _ => None,
+        }
+    }
 }
 
 /// How a branch stops: the mode it ends in, and for a handoff the domain time it finalizes at.
@@ -323,6 +382,20 @@ impl BranchCommands {
             domain: context.domain.clone(),
             processor: identity.processor.clone(),
             incarnation: identity.incarnation,
+            state_memory: matches!(
+                branch.owner.node.kind,
+                ModelKind::Reorderer | ModelKind::Correlator
+            )
+            .then(|| {
+                PendingStateMemory::new(
+                    &context.runtime_handle,
+                    DomainNodeRef::node_in(
+                        context.domain.clone(),
+                        branch.owner.node.kind,
+                        identity.processor.clone(),
+                    ),
+                )
+            }),
         }
     }
 
@@ -417,8 +490,16 @@ impl BranchCommands {
     /// away: an event a drop throws away leaves the processor, with everything it holds, to the
     /// branch.
     #[inline]
-    pub(super) fn put_back(&self, branch: &mut BranchRuntime, node: Option<RelayProcessorNode>) {
-        if let Some(node) = node {
+    pub(super) fn put_back(
+        &mut self,
+        branch: &mut BranchRuntime,
+        node: Option<RelayProcessorNode>,
+        now: Timestamp,
+    ) {
+        if let Some(mut node) = node {
+            if let Some(memory) = &mut self.state_memory {
+                memory.record(&mut node, now);
+            }
             branch.processors.insert(self.processor.clone(), node);
         }
     }
@@ -506,7 +587,7 @@ impl BranchCommands {
             });
             self.beside(checkpoint, &boundary).await
         };
-        self.put_back(branch, node);
+        self.put_back(branch, node, now);
         result
     }
 
@@ -519,7 +600,15 @@ impl BranchCommands {
         now: Timestamp,
     ) -> EventBoundary {
         let held = match node {
-            Some(node) => node.held_rows_view(now),
+            Some(node) => {
+                if let Some(memory) = &self.state_memory
+                    && let Some(held) = memory.cached(&node.applied_revision, now)
+                {
+                    held
+                } else {
+                    node.held_rows_view(now)
+                }
+            }
             None => HeldRowsView::Unsupported,
         };
         EventBoundary {

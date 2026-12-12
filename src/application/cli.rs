@@ -7,7 +7,7 @@
     nervix::layer(edge, reason = "owns node command-line configuration")
 )]
 
-use clap::Subcommand;
+use clap::{CommandFactory as _, FromArgMatches as _, Subcommand};
 
 use super::*;
 
@@ -84,4 +84,27 @@ pub enum Command {
         /// Target shell
         shell: Shell,
     },
+    /// Print the AWS-LC module this executable runs as JSON: its mode, its version and whether it
+    /// runs in approved mode. A FIPS build verifies the module first and fails when a check refuses it
+    CryptoModule,
+}
+
+impl Args {
+    /// Whether a command line asks only for the report of the AWS-LC module this executable runs,
+    /// which reads none of the node's options, so the server answers it before it requires them.
+    /// A command line the parser refuses asks for no report: parsing it as the node's says why.
+    pub fn requests_crypto_module<I, T>(arguments: I) -> bool
+    where
+        I: IntoIterator<Item = T>,
+        T: Into<std::ffi::OsString> + Clone,
+    {
+        let command = Self::command().subcommand_negates_reqs(true);
+        let Ok(matches) = command.try_get_matches_from(arguments) else {
+            return false;
+        };
+        matches!(
+            Command::from_arg_matches(&matches),
+            Ok(Command::CryptoModule)
+        )
+    }
 }

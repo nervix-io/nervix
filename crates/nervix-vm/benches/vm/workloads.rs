@@ -103,7 +103,8 @@ pub(super) fn workload_shape_benches(c: &mut Criterion) {
     let mut group = c.benchmark_group("vm_workload_shape");
 
     // The existing 64–65,536 sweep remains the main throughput curve. These three points expose
-    // fixed per-batch cost and the exact transition from inline execution to the data workers.
+    // fixed per-batch cost and the exact transition from inline execution to the data-path
+    // semaphore.
     for rows in [1, 8, INLINE_ROWS + 1] {
         let batch = arithmetic_batch(rows);
         measure_batch(

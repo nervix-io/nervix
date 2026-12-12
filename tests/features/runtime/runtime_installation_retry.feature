@@ -43,16 +43,14 @@ Feature: Committed runtime installation recovers without another configuration c
         TO retry_events
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE SYSLOG COLLECTOR EMITTER retry_forward
         FROM retry_events
         TO retry_forwarder
           MODE NO ACK RETRY POLICY BACKOFF 50ms MAX 1s
           ENCODE USING retry_codec
         INHERIT ALL
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       SHOW CLUSTER STATUS;
       """

@@ -340,6 +340,66 @@ fn file_document(metadata: &Path, generation: &Path) -> String {
 }
 
 #[nervix_primitives::test]
+async fn a_document_replaced_during_a_check_is_read_by_the_next_check() {
+    let directory = tempfile::tempdir().assured("a temporary directory");
+    let metadata = directory.path().join("metadata");
+    let generation = directory.path().join("v1");
+    let document_path = directory.path().join("keys.json");
+    let replacement_path = directory.path().join("replacement.json");
+    std::fs::write(&metadata, secret_text(1)).assured("write the metadata secret");
+    std::fs::write(&generation, secret_text(3)).assured("write the dictionary secret");
+    std::fs::write(&document_path, file_document(&metadata, &generation))
+        .assured("write the key document");
+    let replacement = serde_json::json!({
+        "scope": "acme-prod",
+        "metadata": {"secret": {"file": &metadata}},
+    });
+    std::fs::write(&replacement_path, replacement.to_string()).assured("stage the replacement");
+
+    let mut loader = Loader::new(KeySource::File(document_path.clone()), LIMITS);
+    let keys = StorageKeys::new(loader.initial_state());
+    assert!(matches!(
+        loader.check(&keys).await,
+        CheckOutcome::Adopted { .. }
+    ));
+
+    std::fs::remove_file(&generation).assured("remove the dictionary secret");
+    assert_eq!(
+        loader.check(&keys).await,
+        CheckOutcome::LossPending { losses: 1 }
+    );
+    assert!(matches!(
+        loader.check(&keys).await,
+        CheckOutcome::Adopted { .. }
+    ));
+
+    std::fs::write(&generation, secret_text(3)).assured("restore the dictionary secret");
+    loader.after_publish = Some(Box::new(move || {
+        std::fs::rename(replacement_path, document_path).assured("replace the key document");
+    }));
+    assert!(matches!(
+        loader.check(&keys).await,
+        CheckOutcome::Adopted { .. }
+    ));
+    let entry = name("billing-default");
+    let selection = KeySelection::Lookup(&entry);
+    assert!(keys.generate_data_key(selection).await.is_ok());
+
+    let outcome = loader.check(&keys).await;
+    let observed = match keys.generate_data_key(selection).await {
+        Ok(_) => Ok(()),
+        Err(report) => Err(class(&report)),
+    };
+    assert_eq!(
+        observed,
+        Err(Some(Unavailability::NotConfigured)),
+        "{outcome:?}"
+    );
+    assert!(matches!(outcome, CheckOutcome::Adopted { .. }));
+    assert_eq!(loader.check(&keys).await, CheckOutcome::Unchanged);
+}
+
+#[nervix_primitives::test]
 async fn file_sources_follow_the_replacement_rules() {
     let directory = tempfile::tempdir().assured("a temporary directory");
     let metadata = directory.path().join("metadata");

@@ -79,7 +79,7 @@ impl TerminalTeardownReport {
             let stays = nervix_primitives::select! {
                 biased;
                 () = self.leaves(&position) => false,
-                () = sleep(due_in) => true,
+                () = nervix_primitives::declare_timer!(deadline, "Names a teardown step that outstays the shutdown timeout", sleep(due_in)) => true,
             };
             if stays {
                 position.report(deadline);

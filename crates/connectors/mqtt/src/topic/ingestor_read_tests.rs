@@ -114,6 +114,9 @@ impl Read {
             IngestorBatch::Oversized { payloads } => {
                 panic!("this ordinary-publish fixture unexpectedly dropped {payloads}")
             }
+            IngestorBatch::OversizedRejection(error) => {
+                panic!("this ordinary-publish fixture unexpectedly rejected a message: {error:#}")
+            }
             IngestorBatch::ResumeRequired | IngestorBatch::Closed => {
                 panic!("a read from a connection neither resumes nor closes")
             }

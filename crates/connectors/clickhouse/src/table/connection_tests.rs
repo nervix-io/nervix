@@ -6,9 +6,11 @@
 //!   share, the listeners that stand in for the server's addresses, and what a client must show:
 //!   the answer it dials, the authority it keeps, a literal address dialled without a lookup, the
 //!   quoted table of its insert, an idle connection reused or retired by `pool_idle_timeout_ms`,
-//!   the typed refusal of a connection interval, the typed failure of a lookup and the description
-//!   of a refused connection, no answer's text in any report, the client an emitter keeps after an
-//!   insert loses its connection, and a client without TLS entries refusing an `https` address.
+//!   the typed refusal of a connection interval, a missing required key or an unusable TLS file,
+//!   each kept beneath the start and describing it, the typed failure of a lookup and the
+//!   description of a refused connection, no answer's or TLS file's text in any report, the client
+//!   an emitter keeps after an insert loses its connection, and a client without TLS entries
+//!   refusing an `https` address.
 //! - **Depends on.** The table module, the node's resolver with the DNS test authority, the fake
 //!   emitter host, the connector contract's mapped rows, Arrow arrays, `tempfile`, Tokio's I/O
 //!   traits, and the primitives boundary's sockets, tasks, `select!` and paused clock.
@@ -26,7 +28,7 @@ use std::{
 
 use arrow_array::{Int64Array, RecordBatch};
 use arrow_schema::{DataType, Field, Schema};
-use nervix_connector::MappedEmitterCarrier;
+use nervix_connector::{ClientConfigError, MappedEmitterCarrier, TlsClientConfigError};
 use nervix_dns::{DnsConfiguration, DnsLookupFailure, NameServers};
 use nervix_primitives::{
     net::{TcpListener, TcpStream},
@@ -298,15 +300,181 @@ async fn connection_intervals_preserve_typed_validation_failures() {
             Ok(_) => panic!("an unrepresentable connection interval must fail before dialing"),
             Err(report) => report,
         };
-        assert!(matches!(
+        assert_eq!(
             report.current_context(),
-            EmitterOpenError::InvalidConfiguration { .. }
-        ));
+            &EmitterOpenError::InvalidConfiguration {
+                connector: ConnectorKind::ClickHouse.keyword(),
+            }
+        );
+        let refusal = report.downcast_ref::<nervix_models::ClientConfigSchemaError>();
         assert!(matches!(
-            report.downcast_ref::<nervix_models::ClientConfigSchemaError>(),
+            refusal,
             Some(nervix_models::ClientConfigSchemaError::InvalidValue { key: invalid, .. }) if invalid == key
         ));
+        assert_eq!(
+            message_of(&report),
+            refusal.map(ToString::to_string).as_deref(),
+            "the start is described by the refusal of {key}"
+        );
     }
+}
+
+/// The entries of a client whose `addr` and `timeout_ms` are usable, followed by `entries`.
+fn usable_client_with(entries: &[(&str, &str)]) -> Vec<ClientConfigEntry> {
+    let mut config = vec![
+        ClientConfigEntry {
+            key: "addr".to_string(),
+            value: "https://127.0.0.1:8124".to_string(),
+        },
+        ClientConfigEntry {
+            key: "timeout_ms".to_string(),
+            value: "5000".to_string(),
+        },
+    ];
+    for (key, value) in entries {
+        config.push(ClientConfigEntry {
+            key: (*key).to_string(),
+            value: (*value).to_string(),
+        });
+    }
+    config
+}
+
+/// The start failure of a client whose `config` cannot be used.
+async fn refused_start(config: &[ClientConfigEntry]) -> Report<EmitterOpenError> {
+    let fixture = Fixture::start().await;
+    match ClickHouseTableEmitter::client_from_config(config, fixture.dns(), &Default::default()) {
+        Ok(_) => panic!("a client with an unusable entry cannot start"),
+        Err(error) => error,
+    }
+}
+
+/// A client that leaves out a key it requires fails the start beneath the emitter's invalid
+/// configuration, with the contract's typed missing key naming the connector by its declared name,
+/// and the start is described by that missing key.
+#[nervix_primitives::test]
+async fn a_client_without_its_address_or_timeout_fails_the_start_naming_the_missing_key() {
+    for (key, config) in [
+        (
+            "addr",
+            vec![ClientConfigEntry {
+                key: "timeout_ms".to_string(),
+                value: "5000".to_string(),
+            }],
+        ),
+        (
+            "timeout_ms",
+            vec![ClientConfigEntry {
+                key: "addr".to_string(),
+                value: "http://127.0.0.1:8123".to_string(),
+            }],
+        ),
+    ] {
+        let error = refused_start(&config).await;
+
+        assert_eq!(
+            error.current_context(),
+            &EmitterOpenError::InvalidConfiguration {
+                connector: ConnectorKind::ClickHouse.keyword(),
+            }
+        );
+        assert!(
+            matches!(
+                error.downcast_ref::<ClientConfigError>(),
+                Some(ClientConfigError::MissingRequired {
+                    connector: ConnectorKind::ClickHouse,
+                    key: missing,
+                }) if missing == key
+            ),
+            "{key}: {error:?}"
+        );
+        let cause = format!("missing CLICKHOUSE client config key '{key}'");
+        assert_eq!(
+            format!("{error:#}"),
+            format!("invalid CLICKHOUSE emitter configuration: {cause}")
+        );
+        assert_eq!(message_of(&error), Some(cause.as_str()));
+    }
+}
+
+/// A TLS file the client cannot read fails the start beneath the emitter's invalid configuration,
+/// with the TLS cause and the unread file beneath it in their order, and the start is described by
+/// the TLS cause.
+#[nervix_primitives::test]
+async fn an_unreadable_tls_file_fails_the_start_with_its_typed_causes_beneath() {
+    let files = tempfile::tempdir().expect("a temporary directory can be created");
+    let missing = files.path().join("missing-ca.pem");
+    let path = missing.to_str().expect("the temporary path is UTF-8");
+
+    let error = refused_start(&usable_client_with(&[("tls_ca_file", path)])).await;
+
+    assert_eq!(
+        error.current_context(),
+        &EmitterOpenError::InvalidConfiguration {
+            connector: ConnectorKind::ClickHouse.keyword(),
+        }
+    );
+    assert!(
+        matches!(
+            error.downcast_ref::<TlsClientConfigError>(),
+            Some(TlsClientConfigError::ReadCaCertificate { path: unread }) if *unread == missing
+        ),
+        "{error:?}"
+    );
+    assert!(
+        matches!(
+            error.downcast_ref::<ClientConfigError>(),
+            Some(ClientConfigError::ReadTlsFile { path: unread, .. }) if *unread == missing
+        ),
+        "{error:?}"
+    );
+    let cause = format!("failed to read TLS CA certificate '{path}'");
+    assert_eq!(
+        format!("{error:#}"),
+        format!("invalid CLICKHOUSE emitter configuration: {cause}: {cause}")
+    );
+    assert_eq!(message_of(&error), Some(cause.as_str()));
+}
+
+/// A TLS file that holds no certificate the client can parse fails the start beneath the emitter's
+/// invalid configuration, with the TLS cause beneath it, and neither the rendered failure, its
+/// description nor any part of the report shows what the file holds.
+#[nervix_primitives::test]
+async fn an_invalid_tls_file_fails_the_start_without_showing_what_it_holds() {
+    let files = tempfile::tempdir().expect("a temporary directory can be created");
+    let invalid = files.path().join("invalid-ca.pem");
+    std::fs::write(
+        &invalid,
+        "-----BEGIN CERTIFICATE-----\nprivate!secret-material\n-----END CERTIFICATE-----\n",
+    )
+    .expect("the invalid certificate file can be written");
+    let path = invalid.to_str().expect("the temporary path is UTF-8");
+
+    let error = refused_start(&usable_client_with(&[("tls_ca_file", path)])).await;
+
+    assert_eq!(
+        error.current_context(),
+        &EmitterOpenError::InvalidConfiguration {
+            connector: ConnectorKind::ClickHouse.keyword(),
+        }
+    );
+    assert!(
+        matches!(
+            error.downcast_ref::<TlsClientConfigError>(),
+            Some(TlsClientConfigError::ParseCaCertificate { path: unparsed }) if *unparsed == invalid
+        ),
+        "{error:?}"
+    );
+    let cause = format!("failed to parse TLS CA certificate '{path}'");
+    assert_eq!(
+        format!("{error:#}"),
+        format!("invalid CLICKHOUSE emitter configuration: {cause}")
+    );
+    assert_eq!(message_of(&error), Some(cause.as_str()));
+    assert!(
+        !format!("{error:?}").contains("secret-material"),
+        "the report never quotes the file: {error:?}"
+    );
 }
 
 #[nervix_primitives::test]
@@ -429,7 +597,7 @@ async fn a_host_that_does_not_resolve_is_the_typed_cause_of_the_insert_failure()
     assert_eq!(
         report.current_context(),
         &EmitterWriteError::Publish {
-            connector: CLICKHOUSE
+            connector: ConnectorKind::ClickHouse.keyword(),
         }
     );
     assert_eq!(
@@ -444,7 +612,7 @@ async fn a_host_that_does_not_resolve_is_the_typed_cause_of_the_insert_failure()
     assert_eq!(
         message.map(String::as_str),
         Some(
-            "ClickHouse insert request failed: resolving 'clickhouse.nervix.test' failed: the \
+            "CLICKHOUSE insert request failed: resolving 'clickhouse.nervix.test' failed: the \
              name does not exist"
         )
     );
@@ -476,7 +644,7 @@ async fn a_refused_connection_is_described_by_its_causes() {
         .find_map(|frame| frame.downcast_ref::<String>())
         .expect("the failure carries its description");
     assert!(
-        message.starts_with("ClickHouse insert request failed: client error (Connect): "),
+        message.starts_with("CLICKHOUSE insert request failed: client error (Connect): "),
         "{message}"
     );
     assert!(message.contains("tcp connect error"), "{message}");
@@ -618,7 +786,8 @@ fn events() -> ClickHouseTableName {
     ClickHouseTableName::parse("events").expect("valid table name")
 }
 
-fn message_of(report: &Report<EmitterWriteError>) -> Option<&str> {
+/// How a failure describes itself to the host: its first text attachment.
+fn message_of<C>(report: &Report<C>) -> Option<&str> {
     report
         .frames()
         .find_map(|frame| frame.downcast_ref::<String>())
@@ -635,13 +804,13 @@ fn only_a_request_that_never_reached_clickhouse_is_described_by_its_causes() {
     assert!(!format!("{rejected:?}").contains("secret-row-value"));
     assert_eq!(
         message_of(&ClickHouseWriteError::into_report(rejected, &events())),
-        Some("ClickHouse insert request failed with CANNOT_PARSE_TEXT")
+        Some("CLICKHOUSE insert request failed with CANNOT_PARSE_TEXT")
     );
 
     let timed_out = ClickHouseWriteError::report(ClickHouseError::TimedOut);
     assert!(timed_out.current_context().transport_failure().is_none());
     assert_eq!(
         message_of(&ClickHouseWriteError::into_report(timed_out, &events())),
-        Some("ClickHouse insert request failed")
+        Some("CLICKHOUSE insert request failed")
     );
 }

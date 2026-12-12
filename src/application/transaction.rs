@@ -35,8 +35,9 @@ use nervix_models::{
     TransactionPreviewIdentity, TransactionStatus, UserName,
 };
 use nervix_plexus::client_statement::ClientStatement;
-use nervix_primitives::sync::{
-    OwnedMutexGuard, Semaphore, StdArc, blocking::Mutex as ParkingMutex,
+use nervix_primitives::{
+    sync::{OwnedMutexGuard, Semaphore, StdArc, blocking::Mutex as ParkingMutex},
+    time::uuid_v7,
 };
 use serde::Serialize;
 use thiserror::Error;
@@ -1437,12 +1438,7 @@ impl SessionServiceImpl {
             .steps()
             .iter()
             .filter(|step| !step.impact.planned().effects.ownership_moves.is_empty())
-            .map(|step| {
-                (
-                    step.impact.operations().first(),
-                    uuid::Uuid::now_v7().to_string(),
-                )
-            })
+            .map(|step| (step.impact.operations().first(), uuid_v7().to_string()))
             .collect::<BTreeMap<_, _>>();
         let commit_plan = captured
             .plan

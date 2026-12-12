@@ -19,7 +19,7 @@ Feature: Placement policies apply to corresponding execution units
       CREATE HTTP ENDPOINT INGESTOR reader FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO incoming INHERIT ALL PARAMETRIZED BY tenants SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE JUNCTION forward FROM incoming PARAMETRIZED BY tenants
         TO outgoing INHERIT ALL FLUSH IMMEDIATE;
       CREATE PLACEMENT partition_corridor FROM incoming TO outgoing
@@ -205,7 +205,7 @@ Feature: Placement policies apply to corresponding execution units
         OFFSET BY CONSUMER GROUP 'readers' START AT LATEST INSTANCES 2
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING event_codec
         TO incoming INHERIT ALL PARAMETRIZED BY tenants SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       """
     When these Plexus commands fail
       """
@@ -322,7 +322,7 @@ Feature: Placement policies apply to corresponding execution units
         OFFSET BY CONSUMER GROUP 'readers' START AT LATEST INSTANCES 1
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING event_codec
         TO incoming INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE PLACEMENT intake_local FROM reader TO incoming REQUIRE COLOCATION;
       """
     When these Plexus commands fail

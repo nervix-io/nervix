@@ -13,7 +13,7 @@ failover, restart and restore.
 
 ## Cluster Identity
 
-The first successful bootstrap commits a permanent `cluster_uid`, an ECDSA P-256 key pair and
+The first successful bootstrap commits a permanent `cluster_uid`, an ML-DSA-65 key pair and
 the initial free licensing record together. Other bootstrap attempts adopt the committed identity.
 The operator's cluster name, membership and licensing identity are separate facts. Every replica
 retains the identity and can sign a licensing request when it leads. The cluster key
@@ -35,7 +35,7 @@ service verifies the caller and the request's binding, and handles retries by re
 The activation credential is used for creation. Durable operation records and operator output
 retain its public identifier only.
 
-The cluster verifies the service's ES256 signed documents using its embedded root bundle and
+The cluster verifies the service's ML-DSA-65 signed documents using its embedded root bundle and
 the root-authorized working keys. Two distinct roots authorize or revoke a working key or
 authorize the next root epoch. Each signing window is checked against the decision's issue
 time. The service publishes the documents a cluster needs to extend its trust from the bundle

@@ -17,9 +17,8 @@ between builtins, Roto UDFs, and WASM processors.
 
 Roto execution is synchronous. Nervix therefore runs every UDF-bearing expression behind the node's
 data-path semaphore, including small Arrow batches and UDFs used while constructing branch keys, so
-native UDF work never occupies an asynchronous runtime worker or the data workers that relay bodies
-are encoded and decoded on. Each execution holds one data-path permit on a blocking thread while it
-runs.
+native UDF work never occupies an asynchronous runtime worker. Each execution holds one data-path
+permit on a blocking thread while it runs, and a UDF that never returns holds only that permit.
 
 The Roto language itself — syntax, types, functions, and `test` blocks — is covered by the
 generated [Roto Language Reference](roto-language-reference.md), downloaded from upstream at the

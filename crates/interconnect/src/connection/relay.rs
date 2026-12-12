@@ -210,7 +210,7 @@ impl TransportState {
                 .min(deadline);
             nervix_primitives::select! {
                 _ = self.admission_closed.cancelled() => return,
-                _ = sleep_until(retry_at) => {}
+                _ = nervix_primitives::expect_lint!(nervix::undeclared_timer, "A dropped delivery asks its receiver to cancel until the answer is terminal. https://app.clickup.com/t/86bd7cnbk", sleep_until(retry_at)) => {}
             }
             let doubled = nervix_primitives::expect_lint!(
                 nervix::hidden_tunable,
@@ -264,7 +264,6 @@ impl TransportState {
         let request = wire::encode_rkyv(
             &self.executor,
             MemoryClass::Management,
-            CpuClass::Control,
             self.executor.limits().management_event_bytes.as_u64(),
             RelayAdmissionRequest {
                 sender_epoch: self.process_epoch,
@@ -292,7 +291,6 @@ impl TransportState {
         // read with the room its decoding takes.
         let response = wire::decode_rkyv_within::<RelayAdmissionResponse>(
             &self.executor,
-            CpuClass::Control,
             response.bytes,
             response.decoding,
         )
@@ -361,7 +359,6 @@ impl TransportState {
         let metadata = wire::encode_rkyv(
             &self.executor,
             MemoryClass::Relay,
-            CpuClass::Data,
             self.executor.limits().relay_encoded_bytes.as_u64(),
             grant,
         )
@@ -457,7 +454,6 @@ impl TransportState {
         // leaving the grant to be reconciled. It was read with the room its decoding takes.
         let grant = wire::decode_rkyv_within::<RelayGrantResponse>(
             &self.executor,
-            CpuClass::Control,
             grant_response.bytes,
             grant_response.decoding,
         )
@@ -704,7 +700,12 @@ impl TransportState {
             let deadline = next;
             let timer = async move {
                 if let Some(deadline) = deadline {
-                    nervix_primitives::time::sleep_until(deadline).await;
+                    nervix_primitives::declare_timer!(
+                        silence,
+                        "Receiver reports unadmitted deliveries alive to their registrars",
+                        nervix_primitives::time::sleep_until(deadline)
+                    )
+                    .await;
                 } else {
                     std::future::pending::<()>().await;
                 }
@@ -786,7 +787,7 @@ impl TransportState {
             nervix_primitives::select! {
                 _ = self.admission_closed.cancelled() => return,
                 _ = changed => {},
-                _ = nervix_primitives::time::sleep(shortest.sweep_interval()) => {},
+                _ = nervix_primitives::declare_timer!(deadline, "Sweep that forgets relay items past their retention", nervix_primitives::time::sleep(shortest.sweep_interval())) => {},
             }
         }
     }
@@ -817,7 +818,6 @@ impl TransportState {
             &mut respond,
             wire::decode_rkyv_within::<RelayAdmissionRequest>(
                 &self.executor,
-                CpuClass::Control,
                 received.bytes,
                 received.decoding,
             ),
@@ -894,7 +894,6 @@ impl TransportState {
         let response = wire::encode_answer(
             &self.executor,
             MemoryClass::Management,
-            CpuClass::Control,
             self.executor.limits().management_event_bytes.as_u64(),
             RelayAdmissionResponse {
                 receiver_epoch: self.process_epoch,
@@ -934,7 +933,6 @@ impl TransportState {
         let response = wire::encode_answer(
             &self.executor,
             MemoryClass::Management,
-            CpuClass::Control,
             self.executor.limits().management_event_bytes.as_u64(),
             RelayGrantResponse {
                 receiver_epoch: self.process_epoch,
@@ -975,14 +973,18 @@ impl TransportState {
             request.headers(),
             self.executor.limits().relay_encoded_bytes.as_u64(),
         )?;
-        let reading = timeout_at(
-            held_until,
-            read_body_to_decode(
-                &self.executor,
-                MemoryClass::Relay,
-                declared,
-                request.into_body(),
-            ),
+        let reading = nervix_primitives::declare_timer!(
+            deadline,
+            "Bounds the wait by the operation's deadline",
+            timeout_at(
+                held_until,
+                read_body_to_decode(
+                    &self.executor,
+                    MemoryClass::Relay,
+                    declared,
+                    request.into_body(),
+                ),
+            )
         );
         let reading = async { Ok::<_, Report<TransportError>>(reading.await) };
         let received = match until_reset(&mut respond, reading).await? {
@@ -995,11 +997,17 @@ impl TransportState {
                     .await;
             }
         };
+        #[cfg_attr(
+            nervix_lint,
+            nervix::timer(
+                deadline,
+                reason = "Decoding a held relay grant request shares its admission deadline"
+            )
+        )]
         let decoding = timeout_at(
             held_until,
             wire::decode_rkyv_within::<RelayGrantRequest>(
                 &self.executor,
-                CpuClass::Data,
                 received.bytes,
                 received.decoding,
             ),
@@ -1160,7 +1168,11 @@ impl TransportState {
             parent: &grant_trace,
             "relay grant memory wait started"
         );
-        let charging = timeout_at(held_until, self.executor.reserve(MemoryClass::Relay, whole));
+        let charging = nervix_primitives::declare_timer!(
+            deadline,
+            "Bounds the wait by the operation's deadline",
+            timeout_at(held_until, self.executor.reserve(MemoryClass::Relay, whole))
+        );
         let charging = async { Ok::<_, Report<TransportError>>(charging.await) };
         let charged = until_reset(&mut respond, charging).await;
         if let Some(started) = started {
@@ -1298,7 +1310,7 @@ impl TransportState {
         self.tasks.spawn(async move {
             nervix_primitives::select! {
                 _ = expiry.cancelled() => {}
-                _ = sleep(grant_lifetime) => {
+                _ = nervix_primitives::declare_timer!(deadline, "One timer task per relay grant ends the grant at the delivery's ceiling", sleep(grant_lifetime)) => {
                     expiring_owner.expire_grant(grant_id, Instant::now());
                 }
             }
@@ -1686,7 +1698,6 @@ mod interrupted_body_tests {
         let encoded = wire::encode_rkyv(
             &state.executor,
             MemoryClass::Relay,
-            CpuClass::Data,
             state.executor.limits().relay_encoded_bytes.as_u64(),
             request,
         )
@@ -1708,7 +1719,6 @@ mod interrupted_body_tests {
             .expect("receiver grants the first position");
         let grant = wire::decode_rkyv_within::<RelayGrantResponse>(
             &state.executor,
-            CpuClass::Control,
             answer.bytes,
             answer.decoding,
         )

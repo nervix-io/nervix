@@ -134,6 +134,10 @@ pub enum StatementVariant {
     AlterIngestor,
     AlterReingestor,
     AlterGenerator,
+    AlterWindowProcessor,
+    AlterCorrelator,
+    AlterInferencer,
+    AlterWasmProcessor,
     AlterPlacement,
     Drop,
     DropNode,
@@ -222,6 +226,10 @@ impl StatementVariant {
             Statement::AlterIngestor(_) => Self::AlterIngestor,
             Statement::AlterReingestor(_) => Self::AlterReingestor,
             Statement::AlterGenerator(_) => Self::AlterGenerator,
+            Statement::AlterWindowProcessor(_) => Self::AlterWindowProcessor,
+            Statement::AlterCorrelator(_) => Self::AlterCorrelator,
+            Statement::AlterInferencer(_) => Self::AlterInferencer,
+            Statement::AlterWasmProcessor(_) => Self::AlterWasmProcessor,
             Statement::AlterClient(_) => Self::AlterClient,
             Statement::AlterPlacement(_) => Self::AlterPlacement,
             Statement::AlterParametrizer(_) => Self::AlterParametrizer,
@@ -298,7 +306,6 @@ enum EmitterOperationForm {
     DropBatch,
     SetFlush,
     ErrorArms,
-    SetGeneralError,
     Envelope,
     SetInstances,
     SetLostInFlight,
@@ -719,6 +726,30 @@ impl Arbitrary<'_> {
                 Statement::AlterGenerator(AlterGenerator {
                     generator: self.name(),
                     operations,
+                })
+            }
+            StatementVariant::AlterWindowProcessor => {
+                Statement::AlterWindowProcessor(nervix_models::AlterWindowProcessor {
+                    window_processor: self.name(),
+                    operations: self.operations(Self::alter_error_arms_operation),
+                })
+            }
+            StatementVariant::AlterCorrelator => {
+                Statement::AlterCorrelator(nervix_models::AlterCorrelator {
+                    correlator: self.name(),
+                    operations: self.operations(Self::alter_error_arms_operation),
+                })
+            }
+            StatementVariant::AlterInferencer => {
+                Statement::AlterInferencer(nervix_models::AlterInferencer {
+                    inferencer: self.name(),
+                    operations: self.operations(Self::alter_error_arms_operation),
+                })
+            }
+            StatementVariant::AlterWasmProcessor => {
+                Statement::AlterWasmProcessor(nervix_models::AlterWasmProcessor {
+                    wasm_processor: self.name(),
+                    operations: self.operations(Self::alter_error_arms_operation),
                 })
             }
             StatementVariant::AlterPlacement => {
@@ -1346,7 +1377,7 @@ impl Arbitrary<'_> {
         } else {
             ParametrizationScope::PerRoute
         };
-        let choices = if parametrization { 17 } else { 16 };
+        let choices = if parametrization { 18 } else { 17 };
         match self.entropy.byte() % choices {
             0 => AlterProcessorOperation::AddFrom {
                 relay: self.name(),
@@ -1395,9 +1426,26 @@ impl Arbitrary<'_> {
                 relay: self.name(),
                 alteration: self.error_arms_alteration(),
             },
+            16 => AlterProcessorOperation::AlterErrorArms {
+                alteration: self.error_arms_alteration(),
+            },
             _ => AlterProcessorOperation::SetParametrization {
                 parametrization: self.node_parametrization(),
             },
+        }
+    }
+
+    /// One operation of an `ALTER` that changes only a processor's error arms.
+    fn alter_error_arms_operation(&mut self) -> nervix_models::AlterErrorArmsOperation {
+        if self.entropy.flag() {
+            nervix_models::AlterErrorArmsOperation::AlterErrorArms {
+                alteration: self.error_arms_alteration(),
+            }
+        } else {
+            nervix_models::AlterErrorArmsOperation::AlterRouteErrorArms {
+                relay: self.name(),
+                alteration: self.error_arms_alteration(),
+            }
         }
     }
 
@@ -1430,7 +1478,6 @@ impl Arbitrary<'_> {
             EmitterOperationForm::SetAttachment,
             EmitterOperationForm::SetFlush,
             EmitterOperationForm::ErrorArms,
-            EmitterOperationForm::SetGeneralError,
         ];
         let capabilities = kind.capabilities();
         if let EmitterReferenceKind::Client(_) | EmitterReferenceKind::StorageClient(_) =
@@ -1530,9 +1577,6 @@ impl Arbitrary<'_> {
             },
             EmitterOperationForm::ErrorArms => AlterEmitterOperation::AlterErrorArms {
                 alteration: self.error_arms_alteration(),
-            },
-            EmitterOperationForm::SetGeneralError => AlterEmitterOperation::SetGeneralError {
-                policy: self.general_error_policy(),
             },
             EmitterOperationForm::Envelope => AlterEmitterOperation::AlterEnvelope {
                 alteration: Box::new(self.envelope_alteration(kind)),
@@ -1766,8 +1810,8 @@ impl Arbitrary<'_> {
                 relay: self.name(),
                 alteration: self.error_arms_alteration(),
             },
-            _ => AlterIngestorOperation::SetGeneralError {
-                policy: self.general_error_policy(),
+            _ => AlterIngestorOperation::AlterErrorArms {
+                alteration: self.error_arms_alteration(),
             },
         }
     }

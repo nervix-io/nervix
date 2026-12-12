@@ -18,7 +18,7 @@
     nervix::layer(data_plane, reason = "owns the data plane boundary declared above")
 )]
 
-use std::{future, pin::pin};
+use std::{future, num::NonZeroUsize, pin::pin};
 
 use nervix_connector::{IngestorReadCancellation, IngestorResult};
 
@@ -65,7 +65,14 @@ impl ReadEnd {
         delay: Duration,
     ) -> bool {
         match self {
-            Self::Returned => wait_for_retry(host, shutdown, delay).await,
+            Self::Returned => {
+                nervix_primitives::declare_timer!(
+                    retry,
+                    "Spaces another attempt after a failed broker read or settlement",
+                    setting = "RETRY POLICY BACKOFF, MAX or runtime-reconnect-initial, runtime-reconnect-max" => wait_for_retry(host, shutdown, delay)
+                )
+                .await
+            }
             Self::Stopping => false,
             Self::Restarting => true,
         }
@@ -119,6 +126,11 @@ impl<M> BrokerRead<M> {
             }
             Ok(IngestorBatch::Oversized { payloads }) => {
                 host.record_oversized_payloads(payloads);
+                ReadOutcome::TakeIn(Vec::new())
+            }
+            Ok(IngestorBatch::OversizedRejection(error)) => {
+                host.record_oversized_payloads(NonZeroUsize::MIN);
+                host.report_oversized_rejection(&error);
                 ReadOutcome::TakeIn(Vec::new())
             }
             Ok(IngestorBatch::ResumeRequired) => ReadOutcome::ResumeRequired,
@@ -249,7 +261,13 @@ pub(super) async fn hold_for_allowance(
                 error = &mut maintenance => HoldInterruption::Failed(error),
             }
         };
-        match timeout_at(until, interrupted).await {
+        match nervix_primitives::declare_timer!(
+            pacing,
+            "Hold the broker loop before a read",
+            timeout_at(until, interrupted)
+        )
+        .await
+        {
             Err(_) => break AllowanceHoldEnd::Returned,
             Ok(HoldInterruption::Restart) => break AllowanceHoldEnd::Restarting,
             Ok(HoldInterruption::Stop) => break AllowanceHoldEnd::Stopping,
@@ -263,7 +281,14 @@ pub(super) async fn hold_for_allowance(
 
 pub(super) async fn wait_for_flush(deadline: Option<Instant>) {
     match deadline {
-        Some(deadline) => sleep_until(deadline).await,
+        Some(deadline) => {
+            nervix_primitives::declare_timer!(
+                cadence,
+                "Idle close of an ingest group",
+                sleep_until(deadline)
+            )
+            .await
+        }
         None => future::pending().await,
     }
 }

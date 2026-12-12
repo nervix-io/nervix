@@ -218,7 +218,7 @@ impl SessionServiceImpl {
                     })?;
                 response.result?
             };
-            match inspection.recorded(pages, *unit, catalog).await? {
+            match inspection.recorded(*unit, catalog).await? {
                 RecordedCensus::Grown(grown) => inspection = grown,
                 RecordedCensus::Short { needed } => return Ok(CensusCapture::Short { needed }),
             }
@@ -236,9 +236,13 @@ impl SessionServiceImpl {
         let deadline = nervix_primitives::time::Instant::now()
             .checked_add(*settings.read_timeout.value())
             .assured("the inspection read deadline is a bounded setting");
-        let result = timeout_at(
+        let result = nervix_primitives::declare_timer!(
             deadline,
-            self.inspect_materialized_state(domain, &show, deadline),
+            "Bounds the wait by the operation's deadline",
+            timeout_at(
+                deadline,
+                self.inspect_materialized_state(domain, &show, deadline),
+            )
         )
         .await;
         let state = StateInspection {
@@ -687,8 +691,8 @@ impl SessionServiceImpl {
                 let executor = self.inner.runtime.inspection_executor();
                 let admission = executor.charge_nothing(nervix_execution::MemoryClass::Bulk);
                 let encoded = executor
-                    .run_cpu(
-                        nervix_execution::CpuClass::Bulk,
+                    .run(
+                        nervix_execution::CpuForm::Behind(nervix_execution::CpuSemaphore::Control),
                         admission,
                         move |_charge, cancellation| {
                             encode_records(
@@ -1139,7 +1143,14 @@ impl SessionServiceImpl {
         // The capture ends when its caller stops waiting for it, and only then: a read with a
         // deadline sends what remains of it, and a count with none waits as long as this node lives.
         let answered = match request.remaining {
-            Some(remaining) => timeout(remaining, capture).await,
+            Some(remaining) => {
+                nervix_primitives::declare_timer!(
+                    deadline,
+                    "Bounds the wait by the operation's deadline",
+                    timeout(remaining, capture)
+                )
+                .await
+            }
             None => Ok(capture.await),
         };
         let refusal = match answered {
@@ -1168,6 +1179,11 @@ fn relay_unit_summary(
             lines.push(format!("{prefix}branches: {}", counts.branches));
             lines.push(format!("{prefix}rows: {}", counts.rows));
             lines.push(format!("{prefix}state bytes: {}", counts.bytes));
+            super::inspection_pages::append_resident_memory(
+                &mut lines,
+                &prefix,
+                counts.resident_memory,
+            );
             DescribeUnitResult::Counts(counts)
         }
         Err(reason) => {

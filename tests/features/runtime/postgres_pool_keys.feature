@@ -23,7 +23,7 @@ Feature: Postgres connection pool keys
         FROM notifications_endpoint MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
         TO notifications INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE POSTGRES CLIENT db POOL SIZE MIN 1 MAX 1 CONFIG {
         'addr' = '{{postgres_addr}}&application_name=nervix_lifetime_{{test_id}}',
         '<key>' = '1000'
@@ -37,7 +37,7 @@ Feature: Postgres connection pool keys
           "postgres_action" = LOWER(input.action)
         }
         BATCH MAX MESSAGES 2 MAX SIZE 1MiB
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     Then Postgres eventually replaces the connection of application "nervix_lifetime_{{test_id}}" at least "1s" after it started
@@ -79,7 +79,7 @@ Feature: Postgres connection pool keys
         FROM notifications_endpoint MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
         TO notifications INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE POSTGRES CLIENT db POOL SIZE MIN 1 MAX 1 CONFIG {
         'addr' = '{{postgres_addr}}&application_name=nervix_tested_{{test_id}}'<tested>
       };
@@ -92,7 +92,7 @@ Feature: Postgres connection pool keys
           "postgres_action" = LOWER(input.action)
         }
         BATCH MAX MESSAGES 2 MAX SIZE 1MiB
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     Then node "node-1" eventually accepts http traffic for host "pool-tested-{{test_id}}.example.com" path "/notifications"
@@ -142,7 +142,7 @@ Feature: Postgres connection pool keys
         FROM notifications_endpoint MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
         TO notifications INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE POSTGRES CLIENT db POOL SIZE MIN 1 MAX 1 CONFIG {
         'addr' = '{{postgres_addr}}&application_name=nervix_untested_{{test_id}}',
         'pool_test_before_acquire' = 'false'
@@ -156,7 +156,7 @@ Feature: Postgres connection pool keys
           "postgres_action" = LOWER(input.action)
         }
         BATCH MAX MESSAGES 2 MAX SIZE 1MiB
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     Then node "node-1" eventually accepts http traffic for host "pool-untested-{{test_id}}.example.com" path "/notifications"
@@ -208,7 +208,7 @@ Feature: Postgres connection pool keys
         FROM notifications_endpoint MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
         TO notifications INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE POSTGRES CLIENT db POOL SIZE MIN 1 MAX 1 CONFIG {
         'addr' = '{{postgres_addr}}',
         'pool_acquire_timeout_ms' = '1000'
@@ -222,7 +222,7 @@ Feature: Postgres connection pool keys
           "postgres_action" = LOWER(input.action)
         }
         BATCH MAX MESSAGES 2 MAX SIZE 1MiB
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE POSTGRES TABLE EMITTER writer_two FROM notifications
         TO db TABLE 'pool_deadline_{{test_id}}'
         MODE ACK RETRY POLICY BACKOFF 250ms MAX 1s GIVE UP AFTER 1s
@@ -232,7 +232,7 @@ Feature: Postgres connection pool keys
           "postgres_action" = LOWER(input.action)
         }
         BATCH MAX MESSAGES 2 MAX SIZE 1MiB
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE PLACEMENT writer_one_local FROM notifications TO writer_one REQUIRE COLOCATION;
       CREATE PLACEMENT writer_two_local FROM notifications TO writer_two REQUIRE COLOCATION;
       CREATE PLACEMENT pool_test_node DOMAIN WIDE REQUIRE NODES WHERE node.name = 'node-1';

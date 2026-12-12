@@ -466,7 +466,12 @@ impl MqttUnsentPublishes {
         let mut failure = None;
         while let Some(flush) = self.flushes.front_mut() {
             nervix_primitives::task::consume_budget().await;
-            let waited = timeout_at(deadline, flush).await;
+            let waited = nervix_primitives::declare_timer!(
+                deadline,
+                "Bounds the wait by the operation's deadline",
+                timeout_at(deadline, flush)
+            )
+            .await;
             let Ok(ended) = waited else {
                 let failed = self.drop_ended();
                 if failure.is_none() {
@@ -615,7 +620,7 @@ impl MqttEventLoopStart {
                                     break;
                                 }
                             }
-                            _ = sleep(wait) => {}
+                            _ = nervix_primitives::declare_timer!(retry, "Emitter event loop sleeps between reconnect attempts to the broker", setting = "RETRY POLICY BACKOFF, MAX" => sleep(wait)) => {}
                         }
                     }
                 }

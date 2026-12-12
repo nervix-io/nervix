@@ -307,7 +307,14 @@ impl RelayDispatchGate {
                     .min()
             };
             if let Some(deadline) = deadline {
-                if timeout_at(deadline, changed.as_mut()).await.is_err() {
+                if nervix_primitives::declare_timer!(
+                    deadline,
+                    "Bounds the wait by the operation's deadline",
+                    timeout_at(deadline, changed.as_mut())
+                )
+                .await
+                .is_err()
+                {
                     self.clear_if_expired();
                 }
             } else {
@@ -345,7 +352,14 @@ impl RelayDispatchGate {
                     .min()
             };
             if let Some(deadline) = deadline {
-                if timeout_at(deadline, changed.as_mut()).await.is_err() {
+                if nervix_primitives::declare_timer!(
+                    deadline,
+                    "Bounds the wait by the operation's deadline",
+                    timeout_at(deadline, changed.as_mut())
+                )
+                .await
+                .is_err()
+                {
                     self.clear_if_expired();
                 }
             } else {
@@ -416,7 +430,14 @@ impl RelayDispatchGate {
                     () = drained.as_mut() => {}
                 }
             };
-            if timeout_at(deadline, woken).await.is_err() {
+            if nervix_primitives::declare_timer!(
+                deadline,
+                "Bounds the wait by the operation's deadline",
+                timeout_at(deadline, woken)
+            )
+            .await
+            .is_err()
+            {
                 self.clear_if_expired();
             }
         }
@@ -479,7 +500,14 @@ impl RelayDispatchGate {
                 return;
             }
             if let Some(deadline) = deadline {
-                if timeout_at(deadline, changed).await.is_err() {
+                if nervix_primitives::declare_timer!(
+                    deadline,
+                    "Bounds the wait by the operation's deadline",
+                    timeout_at(deadline, changed)
+                )
+                .await
+                .is_err()
+                {
                     self.clear_if_expired();
                 }
             } else {

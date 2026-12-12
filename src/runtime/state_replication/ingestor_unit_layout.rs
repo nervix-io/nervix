@@ -2,7 +2,8 @@
 //!
 //! Layer: data plane.
 //! - **Owns.** Disjoint position and metric projections, branch-lifecycle joins and prepared cuts.
-//! - **Depends on.** Typed execution identities, native checkpoint owners and bounded bulk workers.
+//! - **Depends on.** Typed execution identities, native checkpoint owners and the data-path
+//!   semaphore.
 //! - **Must not know.** Models, connector drivers, placement policy or schedule publication.
 
 #![cfg_attr(
@@ -17,7 +18,7 @@
     )
 )]
 
-use nervix_execution::{Cancellation, CpuClass, MemoryClass, Reservation};
+use nervix_execution::{Cancellation, CpuForm, CpuSemaphore, MemoryClass, Reservation};
 use nervix_interconnect::{
     IngestorUnitSelection, OwnershipHandoffCheckpoint, OwnershipHandoffInput, StateCheckpointRead,
 };
@@ -263,16 +264,21 @@ impl Runtime {
         let placement = placement.clone();
         self.inner
             .executor
-            .run_cpu(CpuClass::Bulk, reservation, move |charge, cancellation| {
-                let projected = project_checkpoint(&placement, snapshot, selection, cancellation)?;
-                // The working memory goes back; the projected slice keeps its own charge.
-                let length = u64::try_from(projected.payload.len())
-                    .map_err(|_| refuse(IngestorUnitLayoutError::Bounds))?;
-                let (kept, _working) = charge
-                    .split(length)
-                    .change_context(OwnershipHandoffError::IngestorUnitLayout)?;
-                Ok((projected, kept))
-            })
+            .run(
+                CpuForm::Behind(CpuSemaphore::DataPath),
+                reservation,
+                move |charge, cancellation| {
+                    let projected =
+                        project_checkpoint(&placement, snapshot, selection, cancellation)?;
+                    // The working memory goes back; the projected slice keeps its own charge.
+                    let length = u64::try_from(projected.payload.len())
+                        .map_err(|_| refuse(IngestorUnitLayoutError::Bounds))?;
+                    let (kept, _working) = charge
+                        .split(length)
+                        .change_context(OwnershipHandoffError::IngestorUnitLayout)?;
+                    Ok((projected, kept))
+                },
+            )
             .await
             .change_context(OwnershipHandoffError::IngestorUnitLayout)?
     }
@@ -581,19 +587,23 @@ impl Runtime {
                 let (merged, reservation) = self
                     .inner
                     .executor
-                    .run_cpu(CpuClass::Bulk, reservation, move |charge, cancellation| {
-                        let _inputs = charges;
-                        merge_checkpoints(
-                            merge_domain,
-                            target,
-                            schema_fingerprint,
-                            kafka_offsets,
-                            source_count,
-                            decoded,
-                            cancellation,
-                        )
-                        .map(|merged| (merged, charge))
-                    })
+                    .run(
+                        CpuForm::Behind(CpuSemaphore::DataPath),
+                        reservation,
+                        move |charge, cancellation| {
+                            let _inputs = charges;
+                            merge_checkpoints(
+                                merge_domain,
+                                target,
+                                schema_fingerprint,
+                                kafka_offsets,
+                                source_count,
+                                decoded,
+                                cancellation,
+                            )
+                            .map(|merged| (merged, charge))
+                        },
+                    )
                     .await
                     .change_context(OwnershipHandoffError::IngestorUnitLayout)??;
                 // The merged checkpoints are this node's prepared copies: they go to its store

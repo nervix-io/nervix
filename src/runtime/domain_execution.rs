@@ -23,10 +23,12 @@
 #[cfg(test)]
 use error_stack::ResultExt as _;
 use imbl::{GenericHashMap, shared_ptr::DefaultSharedPtr};
+use nervix_execution::{Executor, HeldBytes};
 
 #[cfg(test)]
 use super::domain_rebuild::ActivatedDomainSurfaces;
 use super::{signaling_protocols::DomainSignalingProtocols, *};
+use crate::runtime_schema::{ArrowBackings, HeldArrowPool};
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub(super) enum DomainRoutingError {
@@ -426,6 +428,32 @@ pub(crate) struct LookupRuntime {
     pub(super) batch: Arc<RuntimeRecordBatch>,
     pub(super) entries: Arc<HashMap<String, usize>>,
     pub(super) metrics: MessageMetricsHandle,
+    _held: HeldBytes,
+}
+
+impl LookupRuntime {
+    pub(super) fn new(
+        executor: &Executor,
+        plan: LookupResourcePlan,
+        schema: Arc<CompiledSchema>,
+        batch: RuntimeRecordBatch,
+        entries: HashMap<String, usize>,
+        metrics: MessageMetricsHandle,
+    ) -> Self {
+        let mut backings = ArrowBackings::default();
+        backings.include_batch(batch.batch());
+        backings.claim(&HeldArrowPool::of(executor));
+        // Arrow owns the total's claims. The lookup's guard owns just its state line.
+        let held = super::state_memory::line(executor).hold_shared(backings.bytes());
+        Self {
+            plan,
+            schema,
+            batch: Arc::new(batch),
+            entries: Arc::new(entries),
+            metrics,
+            _held: held,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1793,6 +1821,7 @@ mod tests {
             mode: AckMode::Attached,
             materialized_state: Vec::new(),
             filter_where: None,
+            error_arms: nervix_models::ErrorArms::NONE,
         })
     }
 

@@ -22,7 +22,7 @@ use std::fmt;
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use serde::{Deserialize, Serialize};
 
-/// A kind of holder of the batches a node's graphs hold. Each has one line in a node's held
+/// A kind of holder of the memory a node's graphs hold. Each has one line in a node's held
 /// memory.
 #[derive(
     Debug,
@@ -56,11 +56,13 @@ pub enum HeldMemoryHolder {
     Emitters,
     /// A generator's output until a relay takes it.
     Generators,
+    /// Processor and materialized relay state, including copies retained for publication.
+    State,
 }
 
 impl HeldMemoryHolder {
     /// Every kind, in the order a report lists them.
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Ingest,
         Self::Buffers,
         Self::Relays,
@@ -68,6 +70,7 @@ impl HeldMemoryHolder {
         Self::Deliveries,
         Self::Emitters,
         Self::Generators,
+        Self::State,
     ];
 
     /// The name a text rendering and a metric label give the kind.
@@ -80,6 +83,7 @@ impl HeldMemoryHolder {
             Self::Deliveries => "deliveries",
             Self::Emitters => "emitters",
             Self::Generators => "generators",
+            Self::State => "state",
         }
     }
 
@@ -93,6 +97,7 @@ impl HeldMemoryHolder {
             Self::Deliveries => 4,
             Self::Emitters => 5,
             Self::Generators => 6,
+            Self::State => 7,
         }
     }
 }
@@ -206,7 +211,7 @@ mod tests {
         assert_eq!(
             report.to_string(),
             "total=40 ingest=1 buffers=2 relays=3 waiting_for_room=4 deliveries=5 emitters=6 \
-             generators=7"
+             generators=7 state=8"
         );
         assert_eq!(report.bytes_of(HeldMemoryHolder::Deliveries), Some(5));
         assert_eq!(

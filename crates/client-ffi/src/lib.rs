@@ -147,7 +147,7 @@ pub use command_reports::*;
 pub use entity_labels::*;
 pub use inspection::{
     nx_inspection_counts, nx_inspection_free, nx_inspection_json, nx_inspection_row_frame,
-    nx_inspection_schema, nx_outcome_inspection,
+    nx_inspection_schema, nx_inspection_state_memory, nx_outcome_inspection,
 };
 pub use nervix_client_host::{
     DiscardedWorkKind, DropReport, EntityLabelViewKind, EntityLabelsInspection, Inspection,

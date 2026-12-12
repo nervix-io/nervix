@@ -30,13 +30,12 @@ Feature: Remote relay delivery continues after a body transfer breaks
           MODE NO ACK
           ON QUIESCE SUSPEND DECODE USING body_recovery_codec
         TO body_recovery_records INHERIT ALL UNPARAMETRIZED
-          FLUSH EACH 1s MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+          FLUSH EACH 1s MAX BATCH SIZE 1MiB;
       CREATE KAFKA TOPIC EMITTER body_recovery_emitter
         FROM body_recovery_records
         TO body_recovery_kafka TOPIC 'body_recovery_out_{{test_id}}'
           MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 1s ENCODE USING body_recovery_codec
-        INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        INHERIT ALL FLUSH IMMEDIATE;
       START;
       """
     And these Plexus statements are executed on the leader node

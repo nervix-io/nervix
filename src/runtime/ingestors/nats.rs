@@ -2,7 +2,8 @@
 //!
 //! Layer: data plane.
 //!
-//! - **Owns.** Converting the decided NATS subject and stream plans to their connectors' plans.
+//! - **Owns.** Converting the decided NATS subject and stream plans to their connectors' plans,
+//!   with the delivery window a stream plan's acknowledgement mode sets.
 //! - **Depends on.** The composition path, the NATS connectors and the decided start plans.
 //! - **Must not know.** The NATS driver, subscription lifecycle, how the host takes in what a
 //!   subscription keeps receiving, Plexus parsing, registry validation, or placement computation.
@@ -73,10 +74,13 @@ impl IngestorComposition for NatsStreamIngestorStartPlan {
         client: ResolvedClientConfig,
         _host: &IngestorHost,
     ) -> error_stack::Result<NatsStreamIngestorPlan, IngestorStartError> {
+        // The connector sizes the inbox its pull requests deliver to for the most one read takes.
+        let window = self.acknowledgement.window();
         Ok(NatsStreamIngestorPlan::new(
             client.entries,
             self.stream,
             self.consumer,
+            window,
         ))
     }
 }

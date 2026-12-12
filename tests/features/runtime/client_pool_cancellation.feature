@@ -25,7 +25,7 @@ Feature: Cancelling a shared database pool open
         MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s
         VALUES { "postgres_user_id" = input.user_id, "postgres_now" = NOW() AS STRING, "postgres_action" = input.action }
         BATCH MAX MESSAGES 2 MAX SIZE 1MiB
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     Then the stallable endpoint "postgres_pool" eventually accepts 1 connections
@@ -45,7 +45,7 @@ Feature: Cancelling a shared database pool open
         MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s
         VALUES { "postgres_user_id" = input.user_id, "postgres_now" = NOW() AS STRING, "postgres_action" = input.action }
         BATCH MAX MESSAGES 2 MAX SIZE 1MiB
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       COMMIT;
       """
     Then Postgres eventually reports at least 1 connections for application "nervix_cancelled_{{test_id}}"

@@ -11,8 +11,8 @@ use nervix_models::{
     CreateClientMqtt, CreateClientMySql, CreateClientNats, CreateClientOtel, CreateClientPostgres,
     CreateClientPulsar, CreateClientRabbitMq, CreateClientRedis, CreateClientS3,
     CreateClientSentry, CreateClientSqs, CreateClientSyslog, CreateClientZeroMq,
-    EmitterBatchLegality, FlushPolicy, GeneralErrorPolicy, OtelLogsEmitter, ProcessorInputs,
-    RouteConstruction, SentryEventEmitter,
+    EmitterBatchLegality, FlushPolicy, OtelLogsEmitter, ProcessorInputs, RouteConstruction,
+    SentryEventEmitter,
 };
 use nonzero_ext::nonzero;
 use rstest::rstest;
@@ -127,7 +127,6 @@ fn emitter(connector: EmitterEntity) -> CreateEmitter {
         batch: None,
         flush_policy: FlushPolicy::Immediate,
         error_arms: nervix_models::ErrorArms::NONE,
-        general_error_policy: GeneralErrorPolicy::Log,
         mode: AckMode::Attached,
         construction: RouteConstruction::default(),
         materialized_state: Vec::new(),

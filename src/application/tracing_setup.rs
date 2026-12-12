@@ -245,6 +245,7 @@ impl super::Application {
     /// The node's own trace export, when the node is provisioned with a collector. Only the
     /// process entry point installs it, and a Shuttle build has no process entry point.
     #[cfg(not(feature = "shuttle"))]
+    #[cfg(not(feature = "turmoil"))]
     pub(in crate::application) fn trace_export(&self) -> Option<NodeTraceExport<'_>> {
         let collector = self.identity.trace_collector.as_ref()?;
         Some(NodeTraceExport {
@@ -348,7 +349,13 @@ impl Service<http::Uri> for NodeTraceConnector {
             connector.enforce_http(false);
             connector.set_nodelay(true);
             connector.set_connect_timeout(Some(connection_timeout));
-            match timeout(connection_timeout, connector.call(uri)).await {
+            match nervix_primitives::declare_timer!(
+                deadline,
+                "Bounds the wait by the operation's deadline",
+                timeout(connection_timeout, connector.call(uri))
+            )
+            .await
+            {
                 Ok(connection) => connection.change_context(TraceConnectError::Connect),
                 Err(_) => Err(Report::new(TraceConnectError::Timeout {
                     timeout: connection_timeout,

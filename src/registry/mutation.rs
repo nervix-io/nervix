@@ -15,11 +15,12 @@
 use ahash::{HashMap, HashSet};
 use meticulous::ResultExt as _;
 use nervix_models::{
-    AlterClient, AlterDeduplicator, AlterEmitter, AlterGenerator, AlterIngestor, AlterJunction,
-    AlterParametrizer, AlterPlacement, AlterReingestor, AlterRelay, AlterReorderer, AlterSchema,
-    AlterWireSchema, AvroType, CborType, DomainName, DomainSchedule, DropModel, JsonType, Model,
-    ModelChangeAspect, ModelIndex, ModelKind, NodeRef, QuiesceLevel, RequestedResourceVersion,
-    ResourceName, StatePurge, Statement,
+    AlterClient, AlterCorrelator, AlterDeduplicator, AlterEmitter, AlterGenerator, AlterInferencer,
+    AlterIngestor, AlterJunction, AlterParametrizer, AlterPlacement, AlterReingestor, AlterRelay,
+    AlterReorderer, AlterSchema, AlterWasmProcessor, AlterWindowProcessor, AlterWireSchema,
+    AvroType, CborType, DomainName, DomainSchedule, DropModel, JsonType, Model, ModelChangeAspect,
+    ModelIndex, ModelKind, NodeRef, QuiesceLevel, RequestedResourceVersion, ResourceName,
+    StatePurge, Statement,
 };
 use nervix_recovery::Discarded;
 use thiserror::Error;
@@ -49,6 +50,10 @@ pub(crate) enum RegistryMutation<Version = u64> {
     AlterJunction(AlterJunction),
     AlterDeduplicator(AlterDeduplicator),
     AlterReorderer(AlterReorderer),
+    AlterWindowProcessor(AlterWindowProcessor),
+    AlterCorrelator(AlterCorrelator),
+    AlterInferencer(AlterInferencer),
+    AlterWasmProcessor(AlterWasmProcessor),
     AlterEmitter(AlterEmitter),
     AlterIngestor(AlterIngestor),
     AlterReingestor(AlterReingestor),
@@ -91,6 +96,10 @@ impl TryFrom<&Statement> for RegistryMutation<RequestedResourceVersion> {
             Statement::AlterJunction(alter) => Self::AlterJunction(alter.clone()),
             Statement::AlterDeduplicator(alter) => Self::AlterDeduplicator(alter.clone()),
             Statement::AlterReorderer(alter) => Self::AlterReorderer(alter.clone()),
+            Statement::AlterWindowProcessor(alter) => Self::AlterWindowProcessor(alter.clone()),
+            Statement::AlterCorrelator(alter) => Self::AlterCorrelator(alter.clone()),
+            Statement::AlterInferencer(alter) => Self::AlterInferencer(alter.clone()),
+            Statement::AlterWasmProcessor(alter) => Self::AlterWasmProcessor(alter.clone()),
             Statement::AlterEmitter(alter) => Self::AlterEmitter(alter.clone()),
             Statement::AlterIngestor(alter) => Self::AlterIngestor(alter.clone()),
             Statement::AlterReingestor(alter) => Self::AlterReingestor(alter.clone()),
@@ -145,6 +154,10 @@ impl RegistryMutation<RequestedResourceVersion> {
             Self::AlterJunction(alter) => RegistryMutation::AlterJunction(alter),
             Self::AlterDeduplicator(alter) => RegistryMutation::AlterDeduplicator(alter),
             Self::AlterReorderer(alter) => RegistryMutation::AlterReorderer(alter),
+            Self::AlterWindowProcessor(alter) => RegistryMutation::AlterWindowProcessor(alter),
+            Self::AlterCorrelator(alter) => RegistryMutation::AlterCorrelator(alter),
+            Self::AlterInferencer(alter) => RegistryMutation::AlterInferencer(alter),
+            Self::AlterWasmProcessor(alter) => RegistryMutation::AlterWasmProcessor(alter),
             Self::AlterEmitter(alter) => RegistryMutation::AlterEmitter(alter),
             Self::AlterIngestor(alter) => RegistryMutation::AlterIngestor(alter),
             Self::AlterReingestor(alter) => RegistryMutation::AlterReingestor(alter),
@@ -180,6 +193,18 @@ impl<Version: Clone> RegistryMutation<Version> {
             }
             Self::AlterReorderer(alter) => {
                 NodeRef::new(ModelKind::Reorderer, alter.reorderer.clone())
+            }
+            Self::AlterWindowProcessor(alter) => {
+                NodeRef::new(ModelKind::WindowProcessor, alter.window_processor.clone())
+            }
+            Self::AlterCorrelator(alter) => {
+                NodeRef::new(ModelKind::Correlator, alter.correlator.clone())
+            }
+            Self::AlterInferencer(alter) => {
+                NodeRef::new(ModelKind::Inferencer, alter.inferencer.clone())
+            }
+            Self::AlterWasmProcessor(alter) => {
+                NodeRef::new(ModelKind::WasmProcessor, alter.wasm_processor.clone())
             }
             Self::AlterEmitter(alter) => NodeRef::new(ModelKind::Emitter, alter.emitter.clone()),
             Self::AlterIngestor(alter) => NodeRef::new(ModelKind::Ingestor, alter.ingestor.clone()),
@@ -274,6 +299,26 @@ impl<Version: Clone> RegistryMutation<Version> {
             }
             (Self::AlterReorderer(alter), Model::Reorderer(reorderer)) => {
                 reorderer
+                    .apply_alter(alter)
+                    .discarded(ALTERATIONS_ARE_VALIDATED_ON_THE_FINAL_MODELS);
+            }
+            (Self::AlterWindowProcessor(alter), Model::WindowProcessor(window_processor)) => {
+                window_processor
+                    .apply_alter(alter)
+                    .discarded(ALTERATIONS_ARE_VALIDATED_ON_THE_FINAL_MODELS);
+            }
+            (Self::AlterCorrelator(alter), Model::Correlator(correlator)) => {
+                correlator
+                    .apply_alter(alter)
+                    .discarded(ALTERATIONS_ARE_VALIDATED_ON_THE_FINAL_MODELS);
+            }
+            (Self::AlterInferencer(alter), Model::Inferencer(inferencer)) => {
+                inferencer
+                    .apply_alter(alter)
+                    .discarded(ALTERATIONS_ARE_VALIDATED_ON_THE_FINAL_MODELS);
+            }
+            (Self::AlterWasmProcessor(alter), Model::WasmProcessor(wasm_processor)) => {
+                wasm_processor
                     .apply_alter(alter)
                     .discarded(ALTERATIONS_ARE_VALIDATED_ON_THE_FINAL_MODELS);
             }

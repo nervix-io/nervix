@@ -33,7 +33,7 @@ def test_inspection_metadata_and_verified_frames_survive_their_parents(
     completed(session, f"CREATE RELAY {relay} SCHEMA suite_row UNPARAMETRIZED WITH MATERIALIZED STATE LAST BY TIMESTAMP;")
     completed(session, f"""CREATE CLIENT PRODUCER INGESTOR {ingestor}
         FROM SCHEMA suite_row MODE ACK SEQUENTIAL ACK TIMEOUT 60s RETRY POLICY BACKOFF 100ms MAX 1s
-        ON QUIESCE SUSPEND TIMESTAMP NOW TO {relay} INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;""")
+        ON QUIESCE SUSPEND TIMESTAMP NOW TO {relay} INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;""")
     with session.open_ingestor(cluster.domain, ingestor, input_fields(), batches=2, bytes=1 << 20, cancel=deadline()) as producer:
         submission = producer.submit(build(producer.schema, [Row(71, secret="private-inspection")]), cancel=deadline())
         assert producer.rejoin(submission, cancel=deadline()).result == nx.SubmissionResult.COMPLETED
@@ -44,6 +44,8 @@ def test_inspection_metadata_and_verified_frames_survive_their_parents(
     assert license_inspection.domain is None and license_inspection.entity_name is None
     assert license_inspection.entity_kind == "LICENSE" and license_inspection.rejection is None
     assert license_inspection.counts is not None and license_inspection.counts.rows == 3
+    assert license_inspection.counts.private_state_bytes is None
+    assert license_inspection.counts.shared_state_input_bytes is None
     summary, _, transitions = license_inspection.units[0].sections
     facts = {field.name: field.type for field in [*summary.schema.fields, *transitions.schema.fields]}
     assert facts["policy"] == nx.FieldType.STRING and facts["licensing_time"] == nx.FieldType.DATETIME
@@ -52,13 +54,24 @@ def test_inspection_metadata_and_verified_frames_survive_their_parents(
     inspection = outcome.state_inspection
     assert isinstance(inspection, nx.Inspection)
     assert inspection.rejection is None
-    assert isinstance(inspection.counts, nx.InspectionCounts)
-    assert (inspection.counts.branches, inspection.counts.rows) == (0, 1)
-    assert inspection.counts.bytes > 0 and inspection.unit_count == 1
+    counts = inspection.counts
+    assert isinstance(counts, nx.InspectionCounts)
+    assert (counts.branches, counts.rows) == (0, 1)
+    assert counts.bytes > 0 and inspection.unit_count == 1
+    assert counts.private_state_bytes is not None and counts.private_state_bytes > 0
+    assert counts.shared_state_input_bytes is not None and counts.shared_state_input_bytes > 0
     assert inspection.domain == cluster.domain and inspection.entity_kind == "RELAY"
     assert inspection.entity_name == relay and inspection.continuation is None
     envelope = json.loads(inspection.json)
-    assert envelope["counts"] == {"branches": 0, "rows": 1, "bytes": inspection.counts.bytes}
+    assert envelope["counts"] == {
+        "branches": 0,
+        "rows": 1,
+        "bytes": counts.bytes,
+        "resident_memory": {
+            "private_bytes": counts.private_state_bytes,
+            "shared_input_bytes": counts.shared_state_input_bytes,
+        },
+    }
     unit = inspection.units[0]
     assert isinstance(unit, nx.InspectionUnit)
     assert unit.kind == nx.InspectionUnitKind.SINGLE and unit.index is None
@@ -67,6 +80,8 @@ def test_inspection_metadata_and_verified_frames_survive_their_parents(
     assert unit.origin_generation >= 0 and unit.origin_revision >= 0
     assert unit.origin_stage == nx.InspectionStage.LIVE
     assert unit.counts.rows == 1
+    assert unit.counts.private_state_bytes == counts.private_state_bytes
+    assert unit.counts.shared_state_input_bytes == counts.shared_state_input_bytes
     section = unit.sections[0]
     assert isinstance(section, nx.InspectionSection)
     assert section.name and section.omitted_rows == 0

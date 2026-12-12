@@ -70,7 +70,7 @@ use nervix_models::{
     CorrelatorMatchPolicy, DomainClockAuthority, DomainConfig, DomainName, DomainNodeRef,
     DomainNodeUnitRef, DomainState, EmitterName, EndpointName, EndpointType, EntityGateTargets,
     ErrorArmPosition, ErrorClassSelector, FieldName, FieldPath, FlushPolicy, GateOperation,
-    GeneralErrorPolicy, GeneratorName, InferencerTensorDeclaration, IngestQuiesceMode,
+    GeneratorName, InferencerTensorDeclaration, IngestQuiesceMode,
     IngestQuiesceOverflow, IngestTimestampSource, IngestorName, Literal as ModelLiteral,
     LookupName, MaterializedStatePolicy, MessageErrorClass, MessageErrorOperation, ModelKind,
     ModelName, MoveId, MovePhase, MoveStep, NodeRef, NodeUnitRef, OwnershipStateComponent,
@@ -404,6 +404,7 @@ mod shared_clients;
 mod signaling_protocols;
 mod state_assignment;
 mod state_checkpoint_transfer;
+pub(crate) mod state_memory;
 mod state_replication;
 mod state_snapshot_exchange;
 mod state_snapshot_transfer;
@@ -565,7 +566,7 @@ use ingest_decoding::{
 use ingest_group::{
     BoundIngestor, BoundIngestorInput, ClientBatchDispatch, ClientBatchMetadata, EntrypointInput,
     IngestGroupDispatch, IngestRouteCollector, IngestRun, IngestorDependencies,
-    IngestorRouteRuntimes, PayloadRoot, prepare_parametrized_entrypoint_input,
+    IngestorRouteRuntimes, PayloadRoot, RefusedPayloadBytes, prepare_parametrized_entrypoint_input,
 };
 use ingest_metadata::{
     BRANCH_NAMESPACE, INGEST_METADATA_NAMESPACE, INGEST_PAYLOAD_NAMESPACE,
@@ -665,15 +666,16 @@ use processor_template::{
 use processors::{
     BranchTemplate, CompiledCorrelatorOutputProgram, CompiledCorrelatorWhereProgram,
     CompiledInferencerInputProgram, CompiledReordererProgram, CompiledWindowAggregateProgram,
-    FilterMapPlan, IngestorRouteTemplate, JunctionFlushContext, PlannedGeneralError,
+    FilterMapPlan, IngestorRouteTemplate, JunctionFlushContext, NewRowRoots, PlannedGeneralError,
     PlannedGeneralFailure, PlannedGeneralResult, PlannedMessageError, PlannedSidecar,
     ProcessorCompileError, ProcessorLiveStateError, ProcessorMaterializedError,
     ProcessorPlanRevision, ProcessorUnitRevision, ProgramName, PublishedProcessorPlan,
     RelayProcessorNode, RelayProcessorOperationNode, RelayProcessorOperationTemplate,
     RelayProcessorOutputNode, RelayProcessorOutputTemplate, RelayProcessorOutputsNode,
     RelayProcessorOutputsTemplate, RelayProcessorRelayTemplate, RelayProcessorTemplate,
-    ReorderKeyPart, ReordererOutputBuffer, ReordererRowOrder, WasmAckContext, WasmAckMap,
-    WasmCompiledBranchProcessor, WasmFlushContext, WindowBounds, WindowFlushContext,
+    ReorderKeyPart, ReordererOrdering, ReordererOutputBuffer, ReordererRowOrder, WasmAckContext,
+    WasmAckMap, WasmCompiledBranchProcessor, WasmFlushContext, WasmHeldInputs, WindowBounds,
+    WindowFlushContext,
 };
 pub(in crate::runtime) use reconnect_backoff::{AcknowledgementKeepalive, RuntimeReconnectBackoff};
 use record_metadata::RecordMetadataColumns;
@@ -821,8 +823,8 @@ pub(crate) use window_archive::{
 };
 use window_processor::{
     WindowAdmission, WindowProcessorError, WindowProcessorState, WindowPublication,
-    WindowRecoveries, WindowResultRoots, evaluate_window_arguments, flush_ready_window_processor,
-    message_timestamp, publish_window_processor_live_state, window_next_deadline,
+    WindowRecoveries, evaluate_window_arguments, flush_ready_window_processor, message_timestamp,
+    publish_window_processor_live_state, window_next_deadline,
 };
 pub(crate) use window_state::WindowCopy;
 use window_state::{
@@ -1103,8 +1105,8 @@ pub(crate) use ingestors::{
     IngestorStartError,
     mqtt::{MqttSessionRetirementPayment, MqttSessionRetirementPaymentError},
 };
-use message_error_decode::DecodeRejections;
 pub(crate) use message_error_decode::{DecodeRefuser, DecodeRejection, TransportPosition};
+use message_error_decode::{DecodeRejections, RefusedPayload};
 pub use nervix_models::{
     StateInspectionMaxRows, StateInspectionMaxSections, StateInspectionReadTimeout,
     StateInspectionSettings, StateInspectionSettingsError,

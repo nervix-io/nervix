@@ -19,9 +19,9 @@ use ahash::{HashMap, HashSet};
 use error_stack::{Report, ResultExt as _};
 use nervix_models::{
     Assignment, CreateSchema, DomainName, ErrorArmAction, ErrorArmPosition, ErrorArms, Expression,
-    FieldName, Model, ModelIndex, ModelKind, ModelName, NodeParametrization, NodeRef,
-    ParametrizerName, ProcessorOutputs, RelayName, RouteConstruction, SchemaName,
-    StructuredMessageError,
+    FieldName, FieldScope, IngestorMetadataDeclaration, MessageErrorClass, Model, ModelIndex,
+    ModelKind, ModelName, NodeParametrization, NodeRef, ParametrizerName, ProcessorOutputs,
+    RelayName, RouteConstruction, SchemaName, StructuredMessageError,
 };
 use nervix_primitives::sync::StdArc;
 use nervix_vm::{
@@ -33,7 +33,7 @@ use petgraph::{graph::DiGraph, prelude::NodeIndex};
 use thiserror::Error;
 
 use crate::registry::{
-    error::{ErrorArmPart, RegistryError},
+    error::{ErrorArmList, ErrorArmPart, RegistryError},
     graph::{ActiveNode, EdgeKind, expect_kind},
     message_error_plan::lower_error_condition,
     validation::{
@@ -50,7 +50,7 @@ use crate::registry::{
     },
 };
 
-/// Adds the edges of every relay the arms of one route or emitter send to.
+/// Adds the edges of every relay the arms of one route or node send to.
 pub(in crate::registry) fn add_error_arm_edges(
     domain: &DomainName,
     identifier: &ModelName,
@@ -76,6 +76,12 @@ struct MessageErrorSchemas<'a> {
     right: Option<&'a CreateSchema>,
     partial_output: Option<&'a CreateSchema>,
     allow_header_reads: bool,
+    /// Whether `left` and `right` are read with every field optional, as a correlator's own arms
+    /// read them.
+    sides_optional: bool,
+    /// The metadata an ingestor's transport declares, which the ingestor's arms read as
+    /// `metadata`.
+    ingest_metadata: Option<IngestorMetadataDeclaration>,
 }
 
 #[derive(Clone, Copy)]
@@ -85,11 +91,27 @@ struct MessageErrorValidationSite<'a> {
     node_kind: ModelKind,
 }
 
+/// Which list of a node a list of arms is: one route's, or the node's own.
+#[derive(Clone, Copy)]
+enum ArmsOwner<'a> {
+    Route(&'a RelayName),
+    Node,
+}
+
+impl ArmsOwner<'_> {
+    fn list(self) -> ErrorArmList {
+        match self {
+            Self::Route(relay) => ErrorArmList::Route(relay.clone()),
+            Self::Node => ErrorArmList::Node,
+        }
+    }
+}
+
 /// One arm of a node's list, as a diagnostic names it.
 #[derive(Clone, Copy)]
 struct ErrorArmSite<'a> {
     node: MessageErrorValidationSite<'a>,
-    route: &'a RelayName,
+    owner: ArmsOwner<'a>,
     arm: ErrorArmPosition,
 }
 
@@ -100,7 +122,7 @@ impl ErrorArmSite<'_> {
             domain: self.node.domain.clone(),
             node_kind: self.node.node_kind,
             node: self.node.identifier.clone(),
-            route: self.route.clone(),
+            list: self.owner.list(),
             arm: self.arm,
             part,
         }
@@ -176,179 +198,259 @@ pub(in crate::registry) fn validate_model_error_arms(
         identifier,
         node_kind: model.kind(),
     };
-    let validate_outputs =
-        |outputs: &ProcessorOutputs,
-         schemas: MessageErrorSchemas<'_>,
-         expected_parametrizer: Option<&ParametrizerName>| {
-            for output in outputs.outputs() {
-                let partial_output =
-                    schema_for_ack_model(domain, identifier, models, &output.relay)?;
-                validate_error_arms(
-                    site,
-                    &output.relay,
-                    models,
-                    &output.error_arms,
-                    MessageErrorSchemas {
-                        partial_output: Some(partial_output),
-                        ..schemas
-                    },
-                    expected_parametrizer,
-                )?;
-            }
-            Ok::<(), Report<RegistryError>>(())
-        };
-
+    let arms = ModelArmsValidation { site, models };
     match model {
         Model::Ingestor(node) => {
             let input = ingestor_input_schema(domain, identifier, models, &node.input)?;
-            validate_outputs(
-                &node.output_routes,
-                MessageErrorSchemas {
-                    input: Some(input),
-                    allow_header_reads: node.input.reads_headers(),
-                    ..MessageErrorSchemas::default()
-                },
-                None,
-            )
+            let schemas = MessageErrorSchemas {
+                input: Some(input),
+                allow_header_reads: node.input.reads_headers(),
+                ingest_metadata: Some(node.input.entity_kind().capabilities().metadata),
+                ..MessageErrorSchemas::default()
+            };
+            let rowless = ingestor_rowless_classes(&node.input);
+            arms.node(&node.error_arms, &rowless, schemas, None)?;
+            arms.outputs(&node.output_routes, schemas, None)
         }
         Model::Reingestor(node) => {
-            let relay = processor_first_input_relay(
-                domain,
-                identifier,
-                &node.from,
-                "reingestor error input",
-            )?;
-            let input = schema_for_ack_model(domain, identifier, models, relay)?;
-            let parametrizer = relay_parametrizer(domain, identifier, models, relay)?;
-            validate_outputs(
-                &node.output_routes,
-                MessageErrorSchemas {
-                    input: Some(input),
-                    ..MessageErrorSchemas::default()
-                },
-                parametrizer,
-            )
+            let (input, parametrizer) = arms.first_input(&node.from, "reingestor error input")?;
+            let schemas = MessageErrorSchemas {
+                input: Some(input),
+                ..MessageErrorSchemas::default()
+            };
+            arms.node(&node.error_arms, &[], schemas, parametrizer)?;
+            arms.outputs(&node.output_routes, schemas, parametrizer)
         }
-        Model::Generator(node) => validate_outputs(
+        Model::Generator(node) => arms.outputs(
             &node.output_routes,
             MessageErrorSchemas::default(),
             node.parametrized_by.parametrizer(),
         ),
         Model::Inferencer(node) => {
-            let relay = processor_first_input_relay(
-                domain,
-                identifier,
-                &node.from,
-                "inferencer error input",
-            )?;
-            let input = schema_for_ack_model(domain, identifier, models, relay)?;
-            validate_outputs(
-                &node.output_routes,
-                MessageErrorSchemas {
-                    input: Some(input),
-                    ..MessageErrorSchemas::default()
-                },
-                node.parametrized_by.parametrizer(),
-            )
+            let (input, _) = arms.first_input(&node.from, "inferencer error input")?;
+            let schemas = MessageErrorSchemas {
+                input: Some(input),
+                ..MessageErrorSchemas::default()
+            };
+            let parametrizer = node.parametrized_by.parametrizer();
+            arms.node(&node.error_arms, &[], schemas, parametrizer)?;
+            arms.outputs(&node.output_routes, schemas, parametrizer)
         }
         Model::WasmProcessor(node) => {
-            let relay = processor_first_input_relay(
-                domain,
-                identifier,
-                &node.from,
-                "WASM processor error input",
-            )?;
-            let input = schema_for_ack_model(domain, identifier, models, relay)?;
-            validate_outputs(
-                &node.output_routes,
-                MessageErrorSchemas {
-                    input: Some(input),
-                    ..MessageErrorSchemas::default()
-                },
-                node.parametrized_by.parametrizer(),
-            )
+            let (input, _) = arms.first_input(&node.from, "WASM processor error input")?;
+            let schemas = MessageErrorSchemas {
+                input: Some(input),
+                ..MessageErrorSchemas::default()
+            };
+            let parametrizer = node.parametrized_by.parametrizer();
+            arms.node(&node.error_arms, &[], schemas, parametrizer)?;
+            arms.outputs(&node.output_routes, schemas, parametrizer)
         }
         Model::Junction(node) => validate_transforming_processor_message_errors(
             site,
             models,
-            &node.from,
-            &node.output_routes,
-            &node.parametrized_by,
+            TransformingProcessorArms {
+                inputs: &node.from,
+                outputs: &node.output_routes,
+                own: &node.error_arms,
+                parametrization: &node.parametrized_by,
+            },
             "junction error input",
         ),
         Model::Deduplicator(node) => validate_transforming_processor_message_errors(
             site,
             models,
-            &node.from,
-            &node.output_routes,
-            &node.parametrized_by,
+            TransformingProcessorArms {
+                inputs: &node.from,
+                outputs: &node.output_routes,
+                own: &node.error_arms,
+                parametrization: &node.parametrized_by,
+            },
             "deduplicator error input",
         ),
         Model::Reorderer(node) => validate_transforming_processor_message_errors(
             site,
             models,
-            &node.from,
-            &node.output_routes,
-            &node.parametrized_by,
+            TransformingProcessorArms {
+                inputs: &node.from,
+                outputs: &node.output_routes,
+                own: &node.error_arms,
+                parametrization: &node.parametrized_by,
+            },
             "reorderer error input",
         ),
-        Model::WindowProcessor(node) => validate_outputs(
-            &node.output_routes,
-            MessageErrorSchemas::default(),
-            node.parametrized_by.parametrizer(),
-        ),
-        Model::Correlator(node) => {
-            let left_relay = processor_first_input_relay(
-                domain,
-                identifier,
-                &node.left,
-                "correlator left error input",
-            )?;
-            let right_relay = processor_first_input_relay(
-                domain,
-                identifier,
-                &node.right,
-                "correlator right error input",
-            )?;
-            validate_outputs(
-                &node.output_routes,
-                MessageErrorSchemas {
-                    left: Some(schema_for_ack_model(
-                        domain, identifier, models, left_relay,
-                    )?),
-                    right: Some(schema_for_ack_model(
-                        domain,
-                        identifier,
-                        models,
-                        right_relay,
-                    )?),
-                    ..MessageErrorSchemas::default()
-                },
-                node.parametrized_by.parametrizer(),
-            )
-        }
-        Model::Emitter(node) => {
-            let partial_output = emitter_partial_output_schema(domain, identifier, models, node)?;
-            for input_relay in node.from.relays() {
-                let input = schema_for_ack_model(domain, identifier, models, input_relay)?;
-                let parametrizer = relay_parametrizer(domain, identifier, models, input_relay)?;
-                validate_error_arms(
-                    site,
-                    input_relay,
-                    models,
-                    &node.error_arms,
-                    MessageErrorSchemas {
-                        input: Some(input),
-                        partial_output,
-                        ..MessageErrorSchemas::default()
-                    },
-                    parametrizer,
-                )?;
-            }
-            Ok(())
-        }
+        Model::WindowProcessor(node) => arms.window_processor(node),
+        Model::Correlator(node) => arms.correlator(node),
+        Model::Emitter(node) => arms.emitter(node),
         _ => Ok(()),
     }
+}
+
+/// The node whose error arms are validated, and the Models its arms' scopes are resolved from.
+#[derive(Clone, Copy)]
+struct ModelArmsValidation<'a> {
+    site: MessageErrorValidationSite<'a>,
+    models: &'a ModelIndex,
+}
+
+impl<'a> ModelArmsValidation<'a> {
+    /// Validates the arms of each route, which also read the route's partial output.
+    fn outputs(
+        self,
+        outputs: &ProcessorOutputs,
+        schemas: MessageErrorSchemas<'_>,
+        expected_parametrizer: Option<&ParametrizerName>,
+    ) -> Result<(), Report<RegistryError>> {
+        let MessageErrorValidationSite {
+            domain, identifier, ..
+        } = self.site;
+        for output in outputs.outputs() {
+            let partial_output =
+                schema_for_ack_model(domain, identifier, self.models, &output.relay)?;
+            validate_error_arms(
+                ArmsUnderValidation {
+                    site: self.site,
+                    owner: ArmsOwner::Route(&output.relay),
+                    arms: &output.error_arms,
+                    rowless: &[],
+                },
+                self.models,
+                MessageErrorSchemas {
+                    partial_output: Some(partial_output),
+                    ..schemas
+                },
+                expected_parametrizer,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Validates the node's own arms, which `rowless` classes of error reach without a row.
+    fn node(
+        self,
+        arms: &ErrorArms,
+        rowless: &[MessageErrorClass],
+        schemas: MessageErrorSchemas<'_>,
+        expected_parametrizer: Option<&ParametrizerName>,
+    ) -> Result<(), Report<RegistryError>> {
+        validate_error_arms(
+            ArmsUnderValidation {
+                site: self.site,
+                owner: ArmsOwner::Node,
+                arms,
+                rowless,
+            },
+            self.models,
+            schemas,
+            expected_parametrizer,
+        )
+    }
+
+    /// The schema and parametrizer of the first relay of `inputs`.
+    fn first_input(
+        self,
+        inputs: &nervix_models::ProcessorInputs,
+        label: &str,
+    ) -> Result<(&'a CreateSchema, Option<&'a ParametrizerName>), Report<RegistryError>> {
+        let MessageErrorValidationSite {
+            domain, identifier, ..
+        } = self.site;
+        let relay = processor_first_input_relay(domain, identifier, inputs, label)?;
+        let schema = schema_for_ack_model(domain, identifier, self.models, relay)?;
+        let parametrizer = relay_parametrizer(domain, identifier, self.models, relay)?;
+        Ok((schema, parametrizer))
+    }
+
+    fn window_processor(
+        self,
+        node: &nervix_models::CreateWindowProcessor,
+    ) -> Result<(), Report<RegistryError>> {
+        let parametrizer = node.parametrized_by.parametrizer();
+        // A window's routes build results from the rows it holds and read no input; a row the
+        // window refused before admitting it is its own arms' input.
+        let (input, _) = self.first_input(&node.from, "window processor error input")?;
+        self.node(
+            &node.error_arms,
+            &[],
+            MessageErrorSchemas {
+                input: Some(input),
+                ..MessageErrorSchemas::default()
+            },
+            parametrizer,
+        )?;
+        self.outputs(
+            &node.output_routes,
+            MessageErrorSchemas::default(),
+            parametrizer,
+        )
+    }
+
+    fn correlator(
+        self,
+        node: &nervix_models::CreateCorrelator,
+    ) -> Result<(), Report<RegistryError>> {
+        let (left, _) = self.first_input(&node.left, "correlator left error input")?;
+        let (right, _) = self.first_input(&node.right, "correlator right error input")?;
+        let schemas = MessageErrorSchemas {
+            left: Some(left),
+            right: Some(right),
+            ..MessageErrorSchemas::default()
+        };
+        let parametrizer = node.parametrized_by.parametrizer();
+        // A record fails before it is paired, on the one side it arrived on.
+        self.node(
+            &node.error_arms,
+            &[],
+            MessageErrorSchemas {
+                sides_optional: true,
+                ..schemas
+            },
+            parametrizer,
+        )?;
+        self.outputs(&node.output_routes, schemas, parametrizer)
+    }
+
+    /// Validates an emitter's one list once for each relay it reads, each with that relay's schema
+    /// and parametrizer.
+    fn emitter(self, node: &nervix_models::CreateEmitter) -> Result<(), Report<RegistryError>> {
+        let MessageErrorValidationSite {
+            domain, identifier, ..
+        } = self.site;
+        let partial_output = emitter_partial_output_schema(domain, identifier, self.models, node)?;
+        for input_relay in node.from.relays() {
+            let input = schema_for_ack_model(domain, identifier, self.models, input_relay)?;
+            let parametrizer = relay_parametrizer(domain, identifier, self.models, input_relay)?;
+            self.node(
+                &node.error_arms,
+                &[],
+                MessageErrorSchemas {
+                    input: Some(input),
+                    partial_output,
+                    ..MessageErrorSchemas::default()
+                },
+                parametrizer,
+            )?;
+        }
+        Ok(())
+    }
+}
+
+/// The classes of error an ingestor's own arms can receive with no row: a payload its codec
+/// refuses, a payload over the burst of a `RATE LIMIT` clause it writes, and one the measure of
+/// such a clause fails on. Every other error of the ingestor names the row it failed on.
+fn ingestor_rowless_classes(input: &nervix_models::IngestorInput) -> Vec<MessageErrorClass> {
+    let mut classes = vec![MessageErrorClass::CODEC];
+    let clauses = input.rate_limits().clauses();
+    // A payload costing more than a clause's burst is refused before it becomes rows.
+    if !clauses.is_empty() {
+        classes.push(MessageErrorClass::LIMIT);
+    }
+    // So is a payload whose measure fails.
+    let measured = clauses.iter().any(|clause| clause.measure.is_some());
+    if measured {
+        classes.push(MessageErrorClass::EVALUATION);
+    }
+    classes
 }
 
 /// The schema an emitter's error arms read as `partial_output`: the record its route builds,
@@ -371,25 +473,54 @@ fn emitter_partial_output_schema<'a>(
     expect_schema_model(domain, identifier, models, &consumer.schema).map(Some)
 }
 
+/// The lists of arms a transforming processor writes: one per route, and its own.
+struct TransformingProcessorArms<'a> {
+    inputs: &'a nervix_models::ProcessorInputs,
+    outputs: &'a ProcessorOutputs,
+    own: &'a ErrorArms,
+    parametrization: &'a NodeParametrization,
+}
+
 fn validate_transforming_processor_message_errors(
     site: MessageErrorValidationSite<'_>,
     models: &ModelIndex,
-    inputs: &nervix_models::ProcessorInputs,
-    outputs: &ProcessorOutputs,
-    parametrization: &NodeParametrization,
+    processor: TransformingProcessorArms<'_>,
     input_label: &str,
 ) -> Result<(), Report<RegistryError>> {
     let MessageErrorValidationSite {
         domain, identifier, ..
     } = site;
+    let TransformingProcessorArms {
+        inputs,
+        outputs,
+        own,
+        parametrization,
+    } = processor;
     let relay = processor_first_input_relay(domain, identifier, inputs, input_label)?;
     let input = schema_for_ack_model(domain, identifier, models, relay)?;
+    validate_error_arms(
+        ArmsUnderValidation {
+            site,
+            owner: ArmsOwner::Node,
+            arms: own,
+            rowless: &[],
+        },
+        models,
+        MessageErrorSchemas {
+            input: Some(input),
+            ..MessageErrorSchemas::default()
+        },
+        parametrization.parametrizer(),
+    )?;
     for output in outputs.outputs() {
         validate_error_arms(
-            site,
-            &output.relay,
+            ArmsUnderValidation {
+                site,
+                owner: ArmsOwner::Route(&output.relay),
+                arms: &output.error_arms,
+                rowless: &[],
+            },
             models,
-            &output.error_arms,
             MessageErrorSchemas {
                 input: Some(input),
                 partial_output: Some(schema_for_ack_model(
@@ -406,30 +537,57 @@ fn validate_transforming_processor_message_errors(
     Ok(())
 }
 
-/// Refuses a list of arms that holds one no error reaches, or an arm whose condition or records the
-/// graph cannot evaluate.
+/// One list of arms a node writes, and the classes of error that reach it without a row.
+#[derive(Clone, Copy)]
+struct ArmsUnderValidation<'a> {
+    site: MessageErrorValidationSite<'a>,
+    owner: ArmsOwner<'a>,
+    arms: &'a ErrorArms,
+    rowless: &'a [MessageErrorClass],
+}
+
+/// Refuses a list of arms that holds one no error reaches, an arm that reads a row that an error
+/// it covers reaches it without, or an arm whose condition or records the graph cannot evaluate.
 fn validate_error_arms(
-    site: MessageErrorValidationSite<'_>,
-    route: &RelayName,
+    list: ArmsUnderValidation<'_>,
     models: &ModelIndex,
-    arms: &ErrorArms,
     schemas: MessageErrorSchemas<'_>,
     expected_parametrizer: Option<&ParametrizerName>,
 ) -> Result<(), Report<RegistryError>> {
+    let ArmsUnderValidation {
+        site,
+        owner,
+        arms,
+        rowless,
+    } = list;
     if let Some(unreachable) = arms.unreachable_arm() {
         return Err(
             Report::new(unreachable).change_context(RegistryError::UnreachableErrorArm {
                 domain: site.domain.clone(),
                 node_kind: site.node_kind,
                 node: site.identifier.clone(),
-                route: route.clone(),
+                list: owner.list(),
             }),
         );
     }
     for (position, arm) in arms.numbered() {
+        if arm.reads_scope(&FieldScope::Input) {
+            for class in rowless {
+                if arm.class.covers(*class) {
+                    return Err(Report::new(RegistryError::ErrorArmReadsAbsentScope {
+                        domain: site.domain.clone(),
+                        node_kind: site.node_kind,
+                        node: site.identifier.clone(),
+                        arm: position,
+                        scope: "input",
+                        class: *class,
+                    }));
+                }
+            }
+        }
         let arm_site = ErrorArmSite {
             node: site,
-            route,
+            owner,
             arm: position,
         };
         if let Some(condition) = &arm.where_clause {
@@ -501,7 +659,7 @@ fn validate_error_record(
                 domain: domain.clone(),
                 node_kind,
                 node: identifier.clone(),
-                route: site.route.clone(),
+                list: site.owner.list(),
                 error_relay: relay.clone(),
                 actual_parametrization,
                 expected_parametrization,
@@ -578,11 +736,23 @@ fn compile_error_program(
     if let Some(input) = schemas.input {
         bindings.push(readonly_binding_for_internal_schema("input", input));
     }
-    if let Some(left) = schemas.left {
-        bindings.push(readonly_binding_for_internal_schema("left", left));
+    for (side, schema) in [("left", schemas.left), ("right", schemas.right)] {
+        let Some(schema) = schema else {
+            continue;
+        };
+        if schemas.sides_optional {
+            bindings.push(all_optional_binding_for_internal_schema(side, schema));
+        } else {
+            bindings.push(readonly_binding_for_internal_schema(side, schema));
+        }
     }
-    if let Some(right) = schemas.right {
-        bindings.push(readonly_binding_for_internal_schema("right", right));
+    if let Some(metadata) = schemas.ingest_metadata
+        && let Some(metadata_schema) = metadata.arrow_schema()
+    {
+        bindings.push(CompileBinding::readonly(
+            "metadata",
+            StdArc::new(metadata_schema),
+        ));
     }
     if let Some(partial_output) = schemas.partial_output {
         bindings.push(all_optional_binding_for_internal_schema(
@@ -590,10 +760,12 @@ fn compile_error_program(
             partial_output,
         ));
     }
-    bindings.push(CompileBinding::readonly(
-        "error",
-        StructuredMessageError::scope_arrow_schema(),
-    ));
+    bindings.push(
+        CompileBinding::readonly("error", StructuredMessageError::scope_arrow_schema())
+            .with_sensitivity(SchemaSensitivity::from_sensitive_fields(
+                StructuredMessageError::SCOPE_SENSITIVE_FIELDS,
+            )),
+    );
     let local_namespaces = HashSet::from_iter([
         "error_output".to_string(),
         "input".to_string(),
@@ -601,6 +773,7 @@ fn compile_error_program(
         "right".to_string(),
         "partial_output".to_string(),
         "error".to_string(),
+        "metadata".to_string(),
     ]);
     let materialized = referenced_materialized_stream_bindings(
         domain,
@@ -783,7 +956,7 @@ mod tests {
                      MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s \
                      INHERIT id SET cents = input.amount * 100 BATCH MAX MESSAGES 16 MAX SIZE \
                      1MiB FLUSH IMMEDIATE ON ANY ERROR SEND TO failed_orders SET id = input.id, \
-                     amount = input.amount, cents = {cents} ON GENERAL ERROR LOG;"
+                     amount = input.amount, cents = {cents};"
                 )),
             ]
         };
@@ -842,7 +1015,7 @@ mod tests {
             domain,
             node_kind,
             node,
-            route,
+            list,
             error_relay,
             actual_parametrization,
             expected_parametrization,
@@ -853,7 +1026,7 @@ mod tests {
         assert_eq!(domain.as_str(), "default");
         assert_eq!(*node_kind, ModelKind::Correlator);
         assert_eq!(node.as_str(), "match_events");
-        assert_eq!(route.as_str(), "matched_events");
+        assert_eq!(list, &ErrorArmList::Route(named("matched_events")));
         assert_eq!(error_relay.as_str(), "correlator_errors");
         assert_eq!(
             actual_parametrization,
@@ -920,7 +1093,7 @@ mod tests {
             let RegistryError::UnreachableErrorArm {
                 node_kind,
                 node,
-                route,
+                list,
                 ..
             } = error.current_context()
             else {
@@ -928,7 +1101,7 @@ mod tests {
             };
             assert_eq!(*node_kind, ModelKind::Junction);
             assert_eq!(node.as_str(), "handling");
-            assert_eq!(route.as_str(), "totals");
+            assert_eq!(list, &ErrorArmList::Route(named("totals")));
             let beneath = error
                 .downcast_ref::<nervix_models::UnreachableErrorArm>()
                 .expect("the arms are named beneath the refusal");
@@ -962,12 +1135,12 @@ mod tests {
                 "ON CODEC ERROR DROP ON ANY ERROR WHERE {condition} DROP"
             ));
             let RegistryError::InvalidErrorArm {
-                route, arm, part, ..
+                list, arm, part, ..
             } = error.current_context()
             else {
                 panic!("expected a typed arm refusal for {condition}: {error:?}");
             };
-            assert_eq!(route.as_str(), "totals");
+            assert_eq!(list, &ErrorArmList::Route(named("totals")));
             assert_eq!(*arm, ErrorArmPosition::of_index(1), "{condition}");
             assert_eq!(part.to_string(), "WHERE", "{condition}");
         }
@@ -1000,61 +1173,137 @@ mod tests {
         }
     }
 
-    /// A node that writes error arms: the route its list stands on, which for an emitter is the
-    /// relay whose rows its arms read, and the statement that writes `{arms}` there.
+    /// A node that writes error arms: the route its list stands on, or none for the node's own
+    /// list, and the statement that writes `{arms}` there.
     struct ArmOwner {
         kind: ModelKind,
-        route: &'static str,
+        route: Option<&'static str>,
         statement: &'static str,
+    }
+
+    impl ArmOwner {
+        /// The list a refusal names.
+        fn list(&self) -> ErrorArmList {
+            match self.route {
+                Some(route) => ErrorArmList::Route(named(route)),
+                None => ErrorArmList::Node,
+            }
+        }
     }
 
     const JUNCTION: ArmOwner = ArmOwner {
         kind: ModelKind::Junction,
-        route: "totals",
+        route: Some("totals"),
         statement: "CREATE JUNCTION handling FROM readings UNPARAMETRIZED TO totals INHERIT id, \
                     amount FLUSH IMMEDIATE {arms};",
     };
 
-    /// One node of every kind whose arms are validated.
-    const ARM_OWNERS: [ArmOwner; 11] = [
+    /// One list of every kind whose arms are validated: a route's of every kind with routes, and
+    /// the node's own of every kind that writes one.
+    const ARM_OWNERS: [ArmOwner; 20] = [
         ArmOwner {
             kind: ModelKind::Ingestor,
-            route: "totals",
+            route: None,
             statement: "CREATE CLIENT PRODUCER INGESTOR handling FROM SCHEMA reading MODE ACK \
                         PARALLEL MAX 8 ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 2s ON \
-                        QUIESCE SUSPEND TIMESTAMP NOW TO totals INHERIT id, amount UNPARAMETRIZED \
-                        FLUSH IMMEDIATE {arms} ON GENERAL ERROR LOG;",
+                        QUIESCE SUSPEND TIMESTAMP NOW {arms} TO totals INHERIT id, amount \
+                        UNPARAMETRIZED FLUSH IMMEDIATE;",
         },
         ArmOwner {
             kind: ModelKind::Reingestor,
-            route: "totals",
+            route: None,
+            statement: "CREATE REINGESTOR handling FROM readings {arms} TO totals INHERIT id, \
+                        amount UNPARAMETRIZED FLUSH IMMEDIATE;",
+        },
+        ArmOwner {
+            kind: ModelKind::Junction,
+            route: None,
+            statement: "CREATE JUNCTION handling FROM readings UNPARAMETRIZED {arms} TO totals \
+                        INHERIT id, amount FLUSH IMMEDIATE;",
+        },
+        ArmOwner {
+            kind: ModelKind::Deduplicator,
+            route: None,
+            statement: "CREATE DEDUPLICATOR handling FROM readings DEDUPLICATE ON input.id MAX \
+                        TIME 10m UNPARAMETRIZED {arms} TO totals INHERIT id, amount FLUSH \
+                        IMMEDIATE;",
+        },
+        ArmOwner {
+            kind: ModelKind::Reorderer,
+            route: None,
+            statement: "CREATE REORDERER handling FROM readings BY input.id MAX TIME 10s \
+                        UNPARAMETRIZED {arms} TO totals INHERIT id, amount FLUSH IMMEDIATE;",
+        },
+        ArmOwner {
+            kind: ModelKind::WindowProcessor,
+            route: None,
+            statement: "CREATE WINDOW PROCESSOR handling FROM readings WIDTH 1 MESSAGES STEP 1 \
+                        MESSAGES UNPARAMETRIZED {arms} TO totals SET id = FIRST(input.id), amount \
+                        = FIRST(input.amount);",
+        },
+        ArmOwner {
+            kind: ModelKind::Correlator,
+            route: None,
+            statement: "CREATE CORRELATOR handling LEFT FROM readings RIGHT FROM references \
+                        CORRELATE WHERE left.id = right.id MATCH EARLIEST MAX TIME 5s ON \
+                        CORRELATION TIMEOUT DROP, DROP UNPARAMETRIZED {arms} TO totals SET id = \
+                        left.id, amount = right.amount FLUSH IMMEDIATE;",
+        },
+        ArmOwner {
+            kind: ModelKind::Inferencer,
+            route: None,
+            statement: "CREATE INFERENCER handling FROM readings USING RESOURCE model VERSION 1 \
+                        FILE 'model.onnx' WORKING MEMORY RELEASED INPUTS { 'features' DENSE \
+                        TENSOR<F32>[2] = input.vector } OUTPUT SCHEMA { 'score' DENSE \
+                        TENSOR<F32>[1] } UNPARAMETRIZED {arms} TO totals SET id = 'scored', \
+                        amount = 1 FLUSH IMMEDIATE;",
+        },
+        ArmOwner {
+            kind: ModelKind::WasmProcessor,
+            route: None,
+            statement: "CREATE WASM PROCESSOR handling FROM readings USING RESOURCE guest VERSION \
+                        1 FILE 'guest.wasm' MAX FUEL 1000000000 MAX MEMORY 64MiB MAX TABLE \
+                        ELEMENTS 4096 UNPARAMETRIZED {arms} TO totals SET id = id, amount = \
+                        amount;",
+        },
+        ArmOwner {
+            kind: ModelKind::Ingestor,
+            route: Some("totals"),
+            statement: "CREATE CLIENT PRODUCER INGESTOR handling FROM SCHEMA reading MODE ACK \
+                        PARALLEL MAX 8 ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 2s ON \
+                        QUIESCE SUSPEND TIMESTAMP NOW TO totals INHERIT id, amount UNPARAMETRIZED \
+                        FLUSH IMMEDIATE {arms};",
+        },
+        ArmOwner {
+            kind: ModelKind::Reingestor,
+            route: Some("totals"),
             statement: "CREATE REINGESTOR handling FROM readings TO totals INHERIT id, amount \
                         UNPARAMETRIZED FLUSH IMMEDIATE {arms};",
         },
         JUNCTION,
         ArmOwner {
             kind: ModelKind::Deduplicator,
-            route: "totals",
+            route: Some("totals"),
             statement: "CREATE DEDUPLICATOR handling FROM readings DEDUPLICATE ON input.id MAX \
                         TIME 10m UNPARAMETRIZED TO totals INHERIT id, amount FLUSH IMMEDIATE \
                         {arms};",
         },
         ArmOwner {
             kind: ModelKind::Reorderer,
-            route: "totals",
+            route: Some("totals"),
             statement: "CREATE REORDERER handling FROM readings BY input.id MAX TIME 10s \
                         UNPARAMETRIZED TO totals INHERIT id, amount FLUSH IMMEDIATE {arms};",
         },
         ArmOwner {
             kind: ModelKind::WindowProcessor,
-            route: "totals",
+            route: Some("totals"),
             statement: "CREATE WINDOW PROCESSOR handling FROM readings WIDTH 1 MESSAGES STEP 1 \
                         MESSAGES UNPARAMETRIZED TO totals SET id = FIRST(input.id), amount = \
                         FIRST(input.amount) {arms};",
         },
         ArmOwner {
             kind: ModelKind::Correlator,
-            route: "totals",
+            route: Some("totals"),
             statement: "CREATE CORRELATOR handling LEFT FROM readings RIGHT FROM references \
                         CORRELATE WHERE left.id = right.id MATCH EARLIEST MAX TIME 5s ON \
                         CORRELATION TIMEOUT DROP, DROP UNPARAMETRIZED TO totals SET id = left.id, \
@@ -1062,7 +1311,7 @@ mod tests {
         },
         ArmOwner {
             kind: ModelKind::Inferencer,
-            route: "totals",
+            route: Some("totals"),
             statement: "CREATE INFERENCER handling FROM readings USING RESOURCE model VERSION 1 \
                         FILE 'model.onnx' WORKING MEMORY RELEASED INPUTS { 'features' DENSE \
                         TENSOR<F32>[2] = input.vector } OUTPUT SCHEMA { 'score' DENSE \
@@ -1071,26 +1320,26 @@ mod tests {
         },
         ArmOwner {
             kind: ModelKind::WasmProcessor,
-            route: "totals",
+            route: Some("totals"),
             statement: "CREATE WASM PROCESSOR handling FROM readings USING RESOURCE guest VERSION \
                         1 FILE 'guest.wasm' MAX FUEL 1000000000 MAX MEMORY 64MiB MAX TABLE \
                         ELEMENTS 4096 UNPARAMETRIZED TO totals SET id = id, amount = amount \
-                        {arms} ON GLOBAL ERROR LOG;",
+                        {arms};",
         },
         ArmOwner {
             kind: ModelKind::Generator,
-            route: "totals",
+            route: Some("totals"),
             statement: "CREATE GENERATOR handling USING MATERIALIZED STATE readings EACH 100ms \
                         UNPARAMETRIZED TO totals SET id = relay_state.readings.id, amount = \
                         relay_state.readings.amount FLUSH IMMEDIATE {arms};",
         },
         ArmOwner {
             kind: ModelKind::Emitter,
-            route: "readings",
+            route: None,
             statement: "CREATE CLIENT CONSUMER EMITTER handling FROM readings TO SCHEMA total \
                         MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s \
                         INHERIT id, amount BATCH MAX MESSAGES 16 MAX SIZE 1MiB FLUSH IMMEDIATE \
-                        {arms} ON GENERAL ERROR LOG;",
+                        {arms};",
         },
     ];
 
@@ -1119,6 +1368,96 @@ mod tests {
         ]
     }
 
+    /// A graph of one client producer ingestor that writes `rate_limit` and `arms` of its own,
+    /// with an error relay `raw` whose `body` field is sensitive as `sensitive` says.
+    fn ingestor_with(rate_limit: &str, arms: &str, sensitive: bool) -> Vec<Model> {
+        let body = if sensitive {
+            "BYTES OPTIONAL SENSITIVE"
+        } else {
+            "BYTES OPTIONAL"
+        };
+        vec![
+            parsed("CREATE SCHEMA reading (id STRING, amount I64);"),
+            parsed(&format!(
+                "CREATE SCHEMA raw_failure (id STRING OPTIONAL, class STRING, body {body});"
+            )),
+            parsed("CREATE RELAY totals SCHEMA reading UNPARAMETRIZED;"),
+            parsed("CREATE RELAY raw SCHEMA raw_failure UNPARAMETRIZED;"),
+            parsed(&format!(
+                "CREATE CLIENT PRODUCER INGESTOR handling FROM SCHEMA reading MODE ACK PARALLEL \
+                 MAX 8 ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 2s {rate_limit} ON QUIESCE \
+                 SUSPEND TIMESTAMP NOW {arms} TO totals INHERIT ALL UNPARAMETRIZED FLUSH \
+                 IMMEDIATE;"
+            )),
+        ]
+    }
+
+    #[test]
+    fn an_ingestor_arm_reads_input_only_where_every_error_it_covers_has_a_row() {
+        applied(ingestor_with(
+            "",
+            "ON VALIDATION ERROR SEND TO raw SET id = input.id, class = error.class",
+            false,
+        ))
+        .expect("a validation error of an ingestor names the row it failed on");
+        applied(ingestor_with(
+            "",
+            "ON LIMIT ERROR SEND TO raw SET id = input.id, class = error.class",
+            false,
+        ))
+        .expect("without a RATE LIMIT every limit error of an ingestor names its row");
+
+        let error = applied(ingestor_with(
+            "RATE LIMIT 2 OF payload.rows PER 1s BURST 4",
+            "ON LIMIT ERROR SEND TO raw SET id = input.id, class = error.class",
+            false,
+        ))
+        .expect_err("a payload over the burst has no row");
+        let RegistryError::ErrorArmReadsAbsentScope {
+            node_kind,
+            node,
+            arm,
+            scope,
+            class,
+            ..
+        } = error.current_context()
+        else {
+            panic!("expected a typed absent scope: {error:?}");
+        };
+        assert_eq!(*node_kind, ModelKind::Ingestor);
+        assert_eq!(node.as_str(), "handling");
+        assert_eq!(*arm, ErrorArmPosition::of_index(0));
+        assert_eq!(*scope, "input");
+        assert_eq!(*class, MessageErrorClass::LIMIT);
+    }
+
+    #[test]
+    fn the_undecodable_payload_is_sensitive_and_stays_so() {
+        applied(ingestor_with(
+            "",
+            "ON CODEC ERROR SEND TO raw SET class = error.class, body = error.payload",
+            true,
+        ))
+        .expect("a sensitive field keeps the payload's bytes");
+
+        let error = applied(ingestor_with(
+            "",
+            "ON CODEC ERROR SEND TO raw SET class = error.class, body = error.payload",
+            false,
+        ))
+        .expect_err("the payload's bytes are never downgraded to a field that is not sensitive");
+        let RegistryError::InvalidErrorArm { list, part, .. } = error.current_context() else {
+            panic!("expected a typed arm refusal: {error:?}");
+        };
+        assert_eq!(list, &ErrorArmList::Node);
+        assert_eq!(
+            part,
+            &ErrorArmPart::SendTo {
+                relay: named("raw")
+            }
+        );
+    }
+
     #[test]
     fn every_list_of_arms_names_each_required_field_a_record_leaves_unset() {
         for owner in &ARM_OWNERS {
@@ -1140,7 +1479,7 @@ mod tests {
                 domain,
                 node_kind,
                 node,
-                route,
+                list,
                 arm,
                 part,
             } = error.current_context()
@@ -1150,7 +1489,7 @@ mod tests {
             assert_eq!(domain.as_str(), "default", "{kind}");
             assert_eq!(*node_kind, owner.kind, "{kind}");
             assert_eq!(node.as_str(), "handling", "{kind}");
-            assert_eq!(route.as_str(), owner.route, "{kind}");
+            assert_eq!(list, &owner.list(), "{kind}");
             assert_eq!(*arm, ErrorArmPosition::of_index(1), "{kind}");
             assert_eq!(
                 part,
@@ -1167,9 +1506,9 @@ mod tests {
             assert_eq!(
                 format!("{error:#}"),
                 format!(
-                    "{kind} 'handling' route '{route}' in domain 'default' has an invalid SEND TO \
-                     'stored' in error arm 2: SET leaves required fields 'id', 'attempts' of \
-                     schema 'failure' unset"
+                    "{kind} 'handling'{list} in domain 'default' has an invalid SEND TO 'stored' \
+                     in error arm 2: SET leaves required fields 'id', 'attempts' of schema \
+                     'failure' unset"
                 ),
                 "{kind}"
             );
@@ -1290,11 +1629,11 @@ mod tests {
             let error = registry
                 .apply_mutation_batch(&domain, vec![change])
                 .expect_err("the arm would leave a required field unset");
-            let RegistryError::InvalidErrorArm { node, route, .. } = error.current_context() else {
+            let RegistryError::InvalidErrorArm { node, list, .. } = error.current_context() else {
                 panic!("expected a typed arm refusal: {error:?}");
             };
             assert_eq!(node.as_str(), "handling");
-            assert_eq!(route.as_str(), "totals");
+            assert_eq!(list, &ErrorArmList::Route(named("totals")));
             let unset = error
                 .downcast_ref::<UnsetErrorRecordFields>()
                 .expect("the unset field is named beneath the refusal");

@@ -5,8 +5,7 @@ use nonzero_ext::nonzero;
 use crate::{
     AckMode, BranchKeyFingerprint, ClusterNodeIncarnation, ClusterNodeName, ClusterSchedule,
     CommandExecutionReference, CreateIngestor, CreateJunction, CreateRelay, CreateSchema,
-    DomainName, DomainSchedule, DomainWrites, EndpointIngestMode, FlushPolicy, GeneralErrorPolicy,
-    HttpEndpointIngestor, HttpIngestor, IngestQuiesceMode, IngestorEntity, Model, ModelKind,
+    DomainName, DomainSchedule, DomainWrites, EndpointIngestMode, FlushPolicy, HttpEndpointIngestor, HttpIngestor, IngestQuiesceMode, IngestorEntity, Model, ModelKind,
     MoveId, MoveKind, MovePhase, MoveRecord, NodeParametrization, NodeRef, NodeRun, NodeSchedule,
     NodeUnitRef, OwnershipStateComponent, PlacementGroup, ProcessorInputs, ProcessorOutput,
     ProcessorOutputs, RelayParametrization, ResolvedParametrization, ScheduledDomain,
@@ -438,6 +437,7 @@ fn scheduled_node_execution_uses_primary_except_for_server_listener_ingestors() 
             mode: AckMode::Attached,
             filter_where: None,
             materialized_state: Vec::new(),
+            error_arms: crate::ErrorArms::NONE,
         }),
         SchemaFingerprint::from_digest([1; 32]),
     )
@@ -471,7 +471,7 @@ fn scheduled_node_execution_uses_primary_except_for_server_listener_ingestors() 
                 codec: named("codec"),
             }),
             timestamp_source: None,
-            general_error_policy: GeneralErrorPolicy::Log,
+            error_arms: crate::ErrorArms::NONE,
 
             filter_where: None,
         }),
@@ -505,7 +505,7 @@ fn scheduled_node_execution_uses_primary_except_for_server_listener_ingestors() 
                 codec: named("codec"),
             }),
             timestamp_source: None,
-            general_error_policy: GeneralErrorPolicy::Log,
+            error_arms: crate::ErrorArms::NONE,
             filter_where: None,
         }),
         SchemaFingerprint::from_digest([1; 32]),

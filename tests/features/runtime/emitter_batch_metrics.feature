@@ -41,7 +41,7 @@ Feature: Emitter payload measurements
           ENCODE USING proto_codec
         INHERIT ALL
         BATCH MAX MESSAGES 3 MAX SIZE 1KiB
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       """
     Then DESCRIBE EMITTER "measured" from every node contains
       """
@@ -69,11 +69,11 @@ Feature: Emitter payload measurements
       CREATE CLIENT PRODUCER INGESTOR events_in
         FROM SCHEMA event MODE ACK PARALLEL MAX 4 ACK TIMEOUT 30s
           RETRY POLICY BACKOFF 100ms MAX 1s ON QUIESCE SUSPEND
-        TIMESTAMP NOW TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TIMESTAMP NOW TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE ZEROMQ CLIENT destination CONFIG { 'addr' = '{{zeromq_emit_addr}}', 'bind' = false, 'max_message_size' = '16777216' };
       CREATE ZEROMQ PUSH EMITTER measured FROM events TO destination
         MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 1s ENCODE USING event_codec
-        INHERIT ALL <batch_clause> FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        INHERIT ALL <batch_clause> FLUSH IMMEDIATE;
       START;
       """
     Then within "30s" DESCRIBE EMITTER "measured" on the leader node contains
@@ -178,14 +178,13 @@ Feature: Emitter payload measurements
       CREATE CLIENT PRODUCER INGESTOR events_in
         FROM SCHEMA event MODE ACK PARALLEL MAX 4 ACK TIMEOUT 30s
           RETRY POLICY BACKOFF 100ms MAX 1s ON QUIESCE SUSPEND
-        TIMESTAMP NOW TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TIMESTAMP NOW TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE ZEROMQ CLIENT destination CONFIG { 'addr' = '{{zeromq_emit_addr}}', 'bind' = false, 'max_message_size' = '16777216' };
       CREATE ZEROMQ PUSH EMITTER measured FROM events TO destination
         MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 1s ENCODE USING event_codec
         INHERIT ALL BATCH MAX MESSAGES 3 MAX SIZE 1B FLUSH IMMEDIATE
         ON ANY ERROR SEND TO rejected_events
-          SET seq = input.seq, error_code = error.class, operation = error.operation
-        ON GENERAL ERROR LOG;
+          SET seq = input.seq, error_code = error.class, operation = error.operation;
       CREATE SUBSCRIPTION rejected_subscription TO rejected_events;
       START;
       """

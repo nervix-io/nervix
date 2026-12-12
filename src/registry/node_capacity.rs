@@ -148,6 +148,11 @@ mod tests {
                             nervix_arbitrary::Domain::Vocabulary,
                         )
                         .node_membership_capabilities(),
+                        cpu_permits: nervix_models::CpuPermitCapabilities {
+                            data_path: std::num::NonZeroU64::MIN,
+                            password: std::num::NonZeroU64::MIN,
+                            control: std::num::NonZeroU64::MIN,
+                        },
                         listeners: crate::application::ListenerSettings::default().bounds(),
                         cpu_count: NonZeroU64::new(cpu),
                         memory_bytes: NonZeroU64::new(memory),
@@ -216,6 +221,11 @@ mod tests {
                         nervix_arbitrary::Domain::Vocabulary,
                     )
                     .node_membership_capabilities(),
+                    cpu_permits: nervix_models::CpuPermitCapabilities {
+                        data_path: std::num::NonZeroU64::MIN,
+                        password: std::num::NonZeroU64::MIN,
+                        control: std::num::NonZeroU64::MIN,
+                    },
                     listeners: crate::application::ListenerSettings::default().bounds(),
                     cpu_count: NonZeroU64::new(1),
                     memory_bytes: NonZeroU64::new(1),
@@ -272,6 +282,11 @@ mod tests {
                         nervix_arbitrary::Domain::Vocabulary,
                     )
                     .node_membership_capabilities(),
+                    cpu_permits: nervix_models::CpuPermitCapabilities {
+                        data_path: std::num::NonZeroU64::MIN,
+                        password: std::num::NonZeroU64::MIN,
+                        control: std::num::NonZeroU64::MIN,
+                    },
                     listeners: crate::application::ListenerSettings::default().bounds(),
                     cpu_count: NonZeroU64::new(u64::MAX),
                     memory_bytes: NonZeroU64::new(u64::MAX - 1),
@@ -339,6 +354,11 @@ mod tests {
                         nervix_arbitrary::Domain::Vocabulary,
                     )
                     .node_membership_capabilities(),
+                    cpu_permits: nervix_models::CpuPermitCapabilities {
+                        data_path: std::num::NonZeroU64::MIN,
+                        password: std::num::NonZeroU64::MIN,
+                        control: std::num::NonZeroU64::MIN,
+                    },
                     listeners: crate::application::ListenerSettings::default().bounds(),
                     cpu_count: NonZeroU64::new(2),
                     memory_bytes: None,
@@ -395,6 +415,11 @@ mod tests {
                         nervix_arbitrary::Domain::Vocabulary,
                     )
                     .node_membership_capabilities(),
+                    cpu_permits: nervix_models::CpuPermitCapabilities {
+                        data_path: std::num::NonZeroU64::MIN,
+                        password: std::num::NonZeroU64::MIN,
+                        control: std::num::NonZeroU64::MIN,
+                    },
                     listeners: crate::application::ListenerSettings::default().bounds(),
                     cpu_count: NonZeroU64::new(4),
                     memory_bytes: NonZeroU64::new(16),

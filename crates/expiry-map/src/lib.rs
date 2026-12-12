@@ -277,6 +277,11 @@ where
         self.entries.len()
     }
 
+    /// The number of entries the lookup table can keep without allocating.
+    pub fn index_capacity(&self) -> usize {
+        self.entries.capacity()
+    }
+
     /// Reports whether the map has no entries.
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
@@ -307,7 +312,7 @@ impl<K, V> ExpiryMap<K, V> {
             reason = "triomphe's Arc allocates a usize reference count beside the entry it shares"
         )
     )]
-    const ENTRY_ALLOCATION_BYTES: usize =
+    pub const ENTRY_ALLOCATION_BYTES: usize =
         std::mem::size_of::<usize>() + std::mem::size_of::<Entry<K, V>>();
 
     /// The key's shared allocation: its reference count and the inline key.
@@ -476,6 +481,18 @@ mod tests {
         assert_eq!(Map::KEY_ALLOCATION_BYTES, 16);
         assert_eq!(Map::INDEX_SLOT_BYTES, 17);
         assert_eq!(Map::ENTRY_BYTES, 74 + link);
+    }
+
+    #[test]
+    fn clearing_entries_keeps_the_index_allocation() {
+        let mut map = ExpiryMap::new();
+        assert_eq!(map.index_capacity(), 0);
+        assert!(map.insert("key", 10));
+        let allocated = map.index_capacity();
+        assert!(allocated >= map.len());
+
+        map.clear();
+        assert_eq!(map.index_capacity(), allocated);
     }
 
     #[test]

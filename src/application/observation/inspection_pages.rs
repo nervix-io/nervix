@@ -401,7 +401,33 @@ pub(super) fn add_counts(
         .bytes
         .checked_add(unit.bytes)
         .ok_or(StateInspectionRejection::ReplyTooLarge)?;
+    if let Some(memory) = unit.resident_memory {
+        total.resident_memory = Some(
+            total
+                .resident_memory
+                .unwrap_or_default()
+                .checked_add(memory)
+                .ok_or(StateInspectionRejection::ReplyTooLarge)?,
+        );
+    }
     Ok(())
+}
+
+pub(super) fn append_resident_memory(
+    lines: &mut Vec<String>,
+    prefix: &str,
+    memory: Option<nervix_models::ResidentStateMemory>,
+) {
+    if let Some(memory) = memory {
+        lines.push(format!(
+            "{prefix}private state bytes: {}",
+            memory.private_bytes
+        ));
+        lines.push(format!(
+            "{prefix}shared memory held by node: {}",
+            memory.shared_input_bytes
+        ));
+    }
 }
 
 /// A column a section appends after its payload, named `base` unless a field already holds that

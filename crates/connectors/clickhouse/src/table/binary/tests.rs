@@ -8,7 +8,7 @@ use arrow_array::{
 };
 use clickhouse_rowbinary::{RowBinaryValueReader, Value};
 use nervix_connector::MappedEmitterCarrier;
-use nervix_models::{MessageErrorOperation, RejectedErrorClass, Timestamp};
+use nervix_models::{FieldPath, MessageErrorOperation, RejectedErrorClass, Timestamp};
 use nervix_primitives::sync::StdArc;
 
 use super::*;
@@ -238,15 +238,16 @@ fn text_and_inexact_timestamps_refuse_the_row_and_name_its_column() {
     };
     assert_eq!(refusal.error.class, RejectedErrorClass::Validation);
     assert_eq!(refusal.error.operation, MessageErrorOperation::Values);
+    // The field keeps the lowercase connector namespace the host's mapped-value diagnostics use,
+    // and the message names the column by the emitter's declared name.
     assert_eq!(
         refusal.error.fields.as_slice(),
         &[FieldPath::new("clickhouse.sample")]
     );
-    assert!(
-        refusal
-            .error
-            .message
-            .contains("requires an explicit conversion")
+    assert_eq!(
+        refusal.error.message,
+        "CLICKHOUSE TABLE VALUES column 'sample': requires an explicit conversion from Utf8 to \
+         UInt32"
     );
     assert!(!refusal.error.message.contains("41"));
 

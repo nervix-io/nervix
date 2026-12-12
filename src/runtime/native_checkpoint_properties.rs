@@ -20,7 +20,7 @@ use nervix_backup::{
     ArchiveRecord as _, BranchLifecycleEntry, BranchLifecycleRecord, KafkaOffsetsRecord,
     KafkaPartitionOffset, StateField, StateValue, StreamedBranchLifecycle, StreamedKafkaOffsets,
 };
-use nervix_execution::{Cancellation, CpuClass, ExecutionConfig, Executor, MemoryClass};
+use nervix_execution::{Cancellation, ExecutionConfig, Executor, MemoryClass};
 use nervix_models::{DomainName, ModelKind, ModelName, SchemaFingerprint, Timestamp};
 
 use super::{
@@ -33,7 +33,7 @@ use super::{
     write_restored_branch_lifecycle, write_restored_kafka_offsets,
 };
 
-/// Runs `work` as one admitted bulk CPU job under a bounded preparation grant.
+/// Runs `work` as one admitted inline job under a bounded preparation grant.
 pub(super) fn in_admitted_job<T: Send + 'static>(
     work: impl FnOnce(&Cancellation) -> T + Send + 'static,
 ) -> T {
@@ -48,9 +48,11 @@ pub(super) fn in_admitted_job<T: Send + 'static>(
             .await
             .assured("the bounded property fits its preparation grant");
         executor
-            .run_cpu(CpuClass::Bulk, charge, move |_charge, cancellation| {
-                work(cancellation)
-            })
+            .run(
+                nervix_execution::CpuForm::Inline,
+                charge,
+                move |_charge, cancellation| work(cancellation),
+            )
             .await
             .assured("the bounded job finishes")
     })
@@ -126,17 +128,21 @@ fn bolero_streamed_lifecycle_preserves_complete_current_values() {
                     .await
                     .assured("the bounded property fits its preparation grant");
                 executor
-                    .run_cpu(CpuClass::Bulk, charge, move |_charge, cancellation| {
-                        let mut bytes = Vec::new();
-                        write_restored_branch_lifecycle(
-                            entries.iter().cloned(),
-                            &entity,
-                            &mut bytes,
-                            cancellation,
-                        )
-                        .assured("the complete current lifecycle streams");
-                        bytes
-                    })
+                    .run(
+                        nervix_execution::CpuForm::Inline,
+                        charge,
+                        move |_charge, cancellation| {
+                            let mut bytes = Vec::new();
+                            write_restored_branch_lifecycle(
+                                entries.iter().cloned(),
+                                &entity,
+                                &mut bytes,
+                                cancellation,
+                            )
+                            .assured("the complete current lifecycle streams");
+                            bytes
+                        },
+                    )
                     .await
                     .assured("the encoder job finishes")
             });
@@ -258,28 +264,33 @@ fn bolero_streamed_kafka_preserves_every_partition_and_offset() {
                     .await
                     .assured("the bounded case is admitted");
                 executor
-                    .run_cpu(CpuClass::Bulk, charge, move |_charge, cancellation| {
-                        let mut encoded = Vec::new();
-                        write_restored_kafka_offsets(
-                            applied_start_generation,
-                            input.iter().cloned(),
-                            &mut encoded,
-                            cancellation,
-                        )
-                        .assured("the bounded current offset set streams");
-                        let entity = ModelName::parse("source").assured("literal name is valid");
-                        let checkpoint = NativeKafkaCheckpoint::validate(
-                            aligned(0, &encoded),
-                            &entity,
-                            cancellation,
-                        )
-                        .assured("the complete restored checkpoint validates");
-                        assert_eq!(
-                            checkpoint.applied_start_generation(),
-                            applied_start_generation
-                        );
-                        encoded
-                    })
+                    .run(
+                        nervix_execution::CpuForm::Inline,
+                        charge,
+                        move |_charge, cancellation| {
+                            let mut encoded = Vec::new();
+                            write_restored_kafka_offsets(
+                                applied_start_generation,
+                                input.iter().cloned(),
+                                &mut encoded,
+                                cancellation,
+                            )
+                            .assured("the bounded current offset set streams");
+                            let entity =
+                                ModelName::parse("source").assured("literal name is valid");
+                            let checkpoint = NativeKafkaCheckpoint::validate(
+                                aligned(0, &encoded),
+                                &entity,
+                                cancellation,
+                            )
+                            .assured("the complete restored checkpoint validates");
+                            assert_eq!(
+                                checkpoint.applied_start_generation(),
+                                applied_start_generation
+                            );
+                            encoded
+                        },
+                    )
                     .await
                     .assured("the encoder job finishes")
             });

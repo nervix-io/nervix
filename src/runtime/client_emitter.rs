@@ -33,7 +33,7 @@ use nervix_primitives::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc, oneshot,
     },
-    time::{Instant, sleep_until},
+    time::{Instant, sleep_until, uuid_v7},
 };
 use nervix_recovery::NoReceiver as _;
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
@@ -353,7 +353,7 @@ impl ClientEmitterEndpoint {
             domain = domain.as_str(),
             emitter = emitter.as_str()
         );
-        Self::new_with_references(description, budget, series, Uuid::now_v7, true, span, clock)
+        Self::new_with_references(description, budget, series, uuid_v7, true, span, clock)
     }
 
     #[cfg(test)]
@@ -382,7 +382,7 @@ impl ClientEmitterEndpoint {
             description,
             budget,
             series,
-            Uuid::now_v7,
+            uuid_v7,
             true,
             tracing::Span::none(),
             clock,
@@ -712,7 +712,7 @@ impl<R: FnMut() -> Uuid + Send + 'static> Owner<R> {
             let command = match wake {
                 Some(wake) => nervix_primitives::select! {
                     command = self.commands.recv() => command,
-                    _ = sleep_until(wake) => continue,
+                    _ = nervix_primitives::declare_timer!(deadline, "Delivery owner. earliest deadline of its deliveries", sleep_until(wake)) => continue,
                 },
                 None => self.commands.recv().await,
             };

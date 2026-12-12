@@ -70,6 +70,7 @@ pub(crate) fn inspection(value: u64) -> StateInspection {
         branches: 2,
         rows: 2,
         bytes: 80,
+        resident_memory: None,
     };
     StateInspection {
         entity: DomainNodeRef::node_in(
@@ -160,6 +161,7 @@ pub(crate) fn wasm_inspection() -> StateInspection {
         branches: 3,
         rows: 0,
         bytes: 0,
+        resident_memory: None,
     };
     StateInspection {
         entity: DomainNodeRef::node_in(
@@ -451,6 +453,7 @@ fn license_page(section: StateInspectionSection, rows: usize) -> StateInspection
         branches: 0,
         rows: u64::try_from(rows).assured("a fixture row count fits u64"),
         bytes: 1,
+        resident_memory: None,
     };
     StateInspection {
         entity: StateInspectionEntity::ClusterLicense,
@@ -749,7 +752,9 @@ fn bolero_state_inspection_envelope_round_trips() {
                     .entropy()
                     .flag()
                     .then(|| arbitrary.non_empty_string());
+                page.counts.resident_memory = arbitrary.resident_state_memory();
                 let unit = &mut page.units[0];
+                unit.counts.resident_memory = page.counts.resident_memory;
                 unit.owner = arbitrary.name();
                 unit.origin.node = ClusterNodeIdentity::new(
                     unit.owner.clone(),

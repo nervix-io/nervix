@@ -132,7 +132,7 @@ pub(super) async fn run(service: SessionServiceImpl, hints: watch::Sender<Option
         backoff = backoff.min(maximum);
         let nanos = u64::try_from(backoff.as_nanos())
             .assured("validated u32-seconds duration fits u64 nanoseconds");
-        sleep(Duration::from_nanos(nervix_crypto::random::u64() % nanos)).await;
+        nervix_primitives::declare_timer!(retry, "Reconnect backoff of the licensing notification stream", setting = "LICENSING_REQUEST_TIMEOUT, LICENSING_RETRY_BACKOFF_MAX" => sleep(Duration::from_nanos(nervix_crypto::random::u64() % nanos))).await;
         let doubled = nervix_primitives::expect_lint!(
             nervix::hidden_tunable,
             "the licensing stream's reconnect backoff keeps doubling until its repair task decides \
@@ -195,10 +195,7 @@ async fn connect(
     };
     let executor = service.inner.runtime.executor();
     let _reservation = executor
-        .reserve(
-            MemoryClass::Management,
-            executor.limits().management_event_bytes.as_u64(),
-        )
+        .reserve(MemoryClass::Management, client.environment.document_bytes())
         .await
         .change_context(StreamError::Read)?;
     let _connected = Connected::new(service.inner.licensing.clone());
@@ -209,13 +206,16 @@ async fn connect(
         move |(mut response, remaining)| async move {
             nervix_primitives::task::consume_budget().await;
             let idle = service.cluster_parameters().licensing_stream_idle_timeout();
-            let chunk = timeout(idle, response.chunk())
-                .await
-                .change_context(LicensingRequestError::Timeout)?
-                .map_err(|error| {
-                    Report::new(error.without_url())
-                        .change_context(LicensingRequestError::Transport)
-                })?;
+            let chunk = nervix_primitives::declare_timer!(
+                silence,
+                "Idle bound on each chunk of the notification stream",
+                timeout(idle, response.chunk())
+            )
+            .await
+            .change_context(LicensingRequestError::Timeout)?
+            .map_err(|error| {
+                Report::new(error.without_url()).change_context(LicensingRequestError::Transport)
+            })?;
             let Some(chunk) = chunk else {
                 return Ok::<_, Report<LicensingRequestError>>(None);
             };

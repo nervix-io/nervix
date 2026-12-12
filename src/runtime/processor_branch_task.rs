@@ -445,7 +445,7 @@ pub(super) async fn run_processor_node_runtime(
     // The task restores its branches before it takes any input. Until one attempt installs every
     // branch, its input stays queued in its relays, so no record starts a new lifetime for a branch
     // the restore would resume. An attempt that makes progress keeps every command waiting behind
-    // it; one that waits for a place in a full worker class, or for room in a memory class, keeps
+    // it; one that waits for a CPU permit, or for room in a memory class, keeps
     // its place in line while the task answers its commands as unrestored.
     let restore_context = ProcessorRuntimeContext::new(runtime_handle.clone(), domain.clone());
     let mut pending_restore = Some(PendingProcessorBranchRestore::new(
@@ -744,7 +744,11 @@ pub(super) async fn run_processor_node_runtime(
                 })
         };
         let wake = match maintenance_timeout {
-            Some(timeout) => match RuntimeWake::after(timeout) {
+            Some(timeout) => match nervix_primitives::expect_lint!(
+                nervix::undeclared_timer,
+                "Rechecks a failed branch restore or partition claim alongside branch maintenance. https://app.clickup.com/t/86bd9guq8",
+                RuntimeWake::after(timeout)
+            ) {
                 Ok(wake) => wake,
                 Err(error) => {
                     runtime_handle.events().report_error(format!(
@@ -930,7 +934,6 @@ pub(super) async fn run_processor_node_runtime(
                     &domain,
                     template.owner.node.kind,
                     &processor,
-                    &template.general_error_policy,
                     [&failure.acks],
                     &failure.error,
                 );
@@ -968,7 +971,6 @@ pub(super) async fn run_processor_node_runtime(
                         &domain,
                         template.owner.node.kind,
                         &processor,
-                        &template.general_error_policy,
                         batch.acks.iter(),
                         &Report::new(ProcessorBranchTaskError::RestorePending),
                     );
@@ -1802,7 +1804,6 @@ pub(super) async fn dispatch_processor_node_input_beside_builds(
                 domain,
                 template.owner.node.kind,
                 &template.owner.node.identifier,
-                &template.general_error_policy,
                 batch.acks.iter(),
                 &error.change_context(ProcessorBranchTaskError::AcceptedInputClock {
                     branch: BranchScope::from(&key),
@@ -2015,7 +2016,6 @@ impl FirstBatch {
                     domain,
                     template.owner.node.kind,
                     &template.owner.node.identifier,
-                    &template.general_error_policy,
                     batch.acks.iter(),
                     &error,
                 );
@@ -2106,7 +2106,6 @@ async fn deliver_processor_node_input(
             domain,
             template.owner.node.kind,
             &template.owner.node.identifier,
-            &template.general_error_policy,
             input.batch.acks.iter(),
             &Report::new(ProcessorBranchTaskError::Unavailable {
                 branch: BranchScope::from(&key),
@@ -2553,7 +2552,7 @@ async fn run_processor_branch_task(
             _ = async {
                 nervix_primitives::select! {
                     () = materialized_wait.changed() => {}
-                    _ = sleep(runtime_handle.inner.state_replication_poll_interval) => {}
+                    _ = nervix_primitives::expect_lint!(nervix::undeclared_timer, "REQUIRED WAIT recheck in a branch task (hybrid). https://app.clickup.com/t/86bd9guq8", sleep(runtime_handle.inner.state_replication_poll_interval)) => {}
                 }
             }, if has_pending_materialized && !ownership_frozen => {
                 materialized_wait.register_again();

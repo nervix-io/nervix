@@ -18,7 +18,7 @@ Feature: MongoDB collection declarations
       CREATE MONGODB COLLECTION EMITTER output FROM events
         TO mongo_client COLLECTION 'events' MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
         VALUES { 'bad{{nul}}key' = input.value } BATCH MAX MESSAGES 2 MAX SIZE 1MiB
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       """
 
     Examples:
@@ -39,7 +39,7 @@ Feature: MongoDB collection declarations
       CREATE MONGODB COLLECTION EMITTER output FROM events
         TO mongo_client COLLECTION 'events' MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
         VALUES { 'good.key' = input.value } BATCH MAX MESSAGES 2 MAX SIZE 1MiB
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       """
     And a NUL character placeholder "nul" is prepared
     When these Plexus commands fail with "NUL"
@@ -78,7 +78,7 @@ Feature: MongoDB collection declarations
       CREATE MONGODB COLLECTION EMITTER output FROM events
         TO mongo_client COLLECTION 'Orders café 2026' MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
         VALUES { 'value' = input.value } BATCH MAX MESSAGES 2 MAX SIZE 1MiB
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       SHOW CREATE EMITTER output;
       """
     Then the last command output contains
@@ -127,7 +127,7 @@ Feature: MongoDB collection declarations
       CREATE MONGODB COLLECTION EMITTER output FROM events
         TO mongo_client COLLECTION '<collection>' MODE <mode>
         VALUES { 'value' = input.value <extra_value> } <construction>
-        BATCH MAX MESSAGES 2 MAX SIZE 1MiB FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        BATCH MAX MESSAGES 2 MAX SIZE 1MiB FLUSH IMMEDIATE;
       """
 
     Examples:

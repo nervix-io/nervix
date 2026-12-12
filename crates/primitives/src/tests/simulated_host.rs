@@ -11,14 +11,14 @@ use std::{
     time::Duration,
 };
 
-use meticulous::ResultExt as _;
+use meticulous::{OptionExt as _, ResultExt as _};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
 use crate::{
     net::{TcpListener, TcpStream, lookup_host},
-    task::spawn_cpu,
+    task::{spawn_blocking, spawn_cpu},
     thread,
-    time::{Instant, sleep},
+    time::{Instant, sleep, system_time, uuid_v7},
 };
 
 const PORT: u16 = 7443;
@@ -28,6 +28,7 @@ const WAIT: Duration = Duration::from_secs(30);
 #[test]
 fn sockets_names_timers_and_cpu_jobs_belong_to_the_simulated_host() {
     let mut simulation = turmoil::Builder::new()
+        .epoch(std::time::UNIX_EPOCH)
         .simulation_duration(Duration::from_secs(40))
         .build();
     simulation.host("server", || async {
@@ -53,8 +54,29 @@ fn sockets_names_timers_and_cpu_jobs_belong_to_the_simulated_host() {
         assert_eq!(&echoed, b"ping");
 
         let started = Instant::now();
+        let wall_started = system_time();
         sleep(WAIT).await;
         assert!(started.elapsed() >= WAIT);
+        assert_eq!(
+            system_time().duration_since(wall_started)?,
+            started.elapsed()
+        );
+        assert_eq!(
+            system_time().duration_since(std::time::UNIX_EPOCH)?,
+            turmoil::sim_elapsed().assured("the client is running in the simulation")
+        );
+        let first_id = uuid_v7();
+        let next_id = uuid_v7();
+        let timestamp = first_id
+            .get_timestamp()
+            .assured("version seven UUIDs carry a timestamp");
+        let (seconds, nanoseconds) = timestamp.to_unix();
+        let elapsed = system_time().duration_since(std::time::UNIX_EPOCH)?;
+        assert_eq!(
+            Duration::new(seconds, nanoseconds).as_millis(),
+            elapsed.as_millis()
+        );
+        assert!(first_id < next_id, "IDs issued in one tick remain ordered");
 
         let scheduler = thread::current().id();
         let (result, observed) = crate::sync::oneshot::channel();
@@ -73,6 +95,10 @@ fn sockets_names_timers_and_cpu_jobs_belong_to_the_simulated_host() {
             observed.await.assured("the worker reports its thread"),
             scheduler
         );
+        let blocking_thread = spawn_blocking(|| thread::current().id())
+            .await
+            .assured("the simulated blocking job returns its thread");
+        assert_eq!(blocking_thread, scheduler);
         Ok(())
     });
     simulation

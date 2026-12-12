@@ -170,7 +170,7 @@ render_description() {
              else (($spec.running_values // {})[$name] // $spec.parameters) | to_entries[]
                   | "node=\($name) \(.key) running=\(.value) revision=\($running)" end),
           "local execution capacity:",
-          "  execution workers: class=control-cpu workers=1",
+          "  blocking execution: threads=512 connector_permits=256 data_path_permits=8 password_permits=1 control_permits=1",
           "  execution memory: class=relay bytes=1073741824"
     '
 }

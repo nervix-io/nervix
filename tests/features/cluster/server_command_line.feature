@@ -12,6 +12,10 @@ Feature: Server command-line values
       | --raft-heartbeat-interval | 18446744073709551615.5s500000000ns | it is longer than a duration can be |
       | --shutdown-timeout        | oops                               | expected number at 0                |
 
+  Scenario: A server reports the AWS-LC module it runs without any node option
+    When the nervix-server crypto-module command runs without any node option
+    Then the command reports the AWS-LC module this build links and exits with status 0
+
   Scenario: A node started without a shutdown timeout reports a ten-minute shutdown timeout
     Given a nervix-server process is started
     When these Plexus commands are executed on the server process

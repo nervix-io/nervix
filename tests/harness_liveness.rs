@@ -7048,6 +7048,7 @@ mod http_receiver_tests {
             "respond 200; stall body",
             "respond 200; part {\"a\":1}\\n; pause 100ms; hold body; part {\"a\":2}\\n; stall body",
             "respond 200; body bytes 67108864",
+            "respond 200; gzip body bytes 67108864",
             "respond 429; retry after date in 3s",
             "lose response",
             "hold response",
@@ -7067,9 +7068,11 @@ mod http_receiver_tests {
             ("respond 503; retry after date in 2days", "RetryAfterDelay"),
             ("respond 200; extra headers many", "Count"),
             ("respond 200; body bytes 67108865", "BodySize"),
+            ("respond 200; gzip body bytes 67108865", "BodySize"),
             ("respond 200; teapot", "UnknownClause"),
             ("respond 200; body whole; part more", "MixedBody"),
             ("respond 200; body bytes 3; hold body", "MixedBody"),
+            ("respond 200; gzip body bytes 3; part more", "MixedBody"),
             ("respond 200; pause soon", "Duration"),
             ("respond 200; part bad\\q", "Escape"),
             ("raw trailing\\", "Escape"),
@@ -7083,6 +7086,41 @@ mod http_receiver_tests {
                 "{line}: {error:?}"
             );
         }
+    }
+
+    #[nervix_primitives::test]
+    async fn a_gzip_body_is_one_gzip_stream_of_the_generated_bytes_its_head_declares() {
+        use std::io::Read as _;
+
+        let receiver = start(ReceiverTransport::Plain).await;
+        receiver.script(script("respond 200; gzip body bytes 100000"));
+
+        let response = exchange(
+            &receiver,
+            b"GET /gzip HTTP/1.1\r\nHost: receiver\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+
+        let head_end = response
+            .windows(4)
+            .position(|window| window == b"\r\n\r\n")
+            .assured("the receiver writes a whole head")
+            + 4;
+        let head =
+            String::from_utf8(response[..head_end].to_vec()).assured("the response head is ASCII");
+        let body = &response[head_end..];
+        assert!(head.contains("content-encoding: gzip\r\n"), "{head}");
+        assert!(
+            head.contains(&format!("content-length: {}\r\n", body.len())),
+            "the head declares the compressed length: {head}"
+        );
+        let mut decoded = Vec::new();
+        flate2::read::GzDecoder::new(body)
+            .read_to_end(&mut decoded)
+            .assured("the body is one gzip stream");
+        assert_eq!(decoded.len(), 100_000);
+        assert!(decoded.iter().all(|byte| *byte == b'x'));
+        assert!(!receiver.stop().await.was_forced());
     }
 }
 

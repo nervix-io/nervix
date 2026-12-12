@@ -223,6 +223,29 @@ pub struct ConsensusCapabilities {
     pub replication_lag_threshold: u64,
 }
 
+/// How many jobs of each kind of CPU work that cannot yield one node runs at once: the permits of its
+/// data-path, password and control semaphores.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    Archive,
+    RkyvSerialize,
+    RkyvDeserialize,
+)]
+pub struct CpuPermitCapabilities {
+    /// Data-plane and interconnect work, operator code included.
+    pub data_path: NonZeroU64,
+    /// Password hashing and verification.
+    pub password: NonZeroU64,
+    /// Heavy control-plane work, such as compiling for a statement.
+    pub control: NonZeroU64,
+}
+
 /// What one node can carry. Unknown host measurements stay explicit.
 ///
 /// This is also the sealed class of node-local capacity settings. Further sizing derivations
@@ -245,6 +268,7 @@ pub struct NodeCapabilities {
     pub engines: EngineCapabilities,
     pub connector_host: ConnectorHostCapabilities,
     pub membership: MembershipCapabilities,
+    pub cpu_permits: CpuPermitCapabilities,
     pub cpu_count: Option<NonZeroU64>,
     pub memory_bytes: Option<NonZeroU64>,
     /// The total size of the volume that holds the node's database directory, measured when this

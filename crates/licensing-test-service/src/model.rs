@@ -12,7 +12,7 @@ use base64::Engine as _;
 use chrono::{DateTime, TimeDelta, Utc};
 use error_stack::ResultExt as _;
 use meticulous::{OptionExt as _, ResultExt as _};
-use nervix_crypto::{ecdsa::EcdsaP256KeyPair, random};
+use nervix_crypto::{ml_dsa::MlDsa65KeyPair, random};
 use nervix_licensing_protocol::{
     conditions::*, document::*, documents::*, problems::*, requests::*,
 };
@@ -188,7 +188,7 @@ pub(crate) fn id() -> Uuid {
 }
 
 fn signer() -> error_stack::Result<DocumentSigner, ServiceError> {
-    let key = EcdsaP256KeyPair::generate_pkcs8().change_context(ServiceError::Model)?;
+    let key = MlDsa65KeyPair::generate_pkcs8().change_context(ServiceError::Model)?;
     DocumentSigner::from_pkcs8(key.as_ref()).change_context(ServiceError::Model)
 }
 

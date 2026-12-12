@@ -1,6 +1,6 @@
 [workspace]
 exclude = ["fixtures", "fixture-macros"]
-members = ["driver", "report", "ratchet"]
+members = ["driver", "report", "ratchet", "kani-evidence"]
 resolver = "3"
 
 [workspace.package]

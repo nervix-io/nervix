@@ -11,7 +11,8 @@ workspace = true
 [features]
 # AWS-LC's FIPS module beneath the boundary, for a service whose FIPS configuration embeds it:
 # aws-lc-rs on aws-lc-fips-sys, the rustls FIPS provider, and the boundary's own native SHA-256
-# context on the same module, so the build links that one module. No Nervix build enables it.
+# context and module status on the same module, so the build links that one module. The `fips`
+# features of nervix-server and nervix-cli enable it.
 fips = ["aws-lc-rs/fips", "rustls/fips", "dep:aws-lc-fips-sys"]
 
 [dependencies]

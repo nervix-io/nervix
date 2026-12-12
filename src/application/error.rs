@@ -177,6 +177,8 @@ pub enum AppError {
     StartDeadlockDiagnostics,
     #[error("failed to start termination signal supervision")]
     SuperviseTerminationSignals,
+    #[error("the AWS-LC module this executable runs failed its verification")]
+    CryptoModule,
     #[error("the task running the public listeners failed")]
     JoinPublicListeners,
     #[error(

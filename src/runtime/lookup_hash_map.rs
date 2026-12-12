@@ -640,25 +640,28 @@ mod tests {
                 ),
             ]])
             .expect("lookup fixture should build as Arrow");
-        let lookup = Arc::new(LookupRuntime {
-            plan: LookupResourcePlan {
-                name: named("titles_by_normalized"),
-                key_field: named("normalized_title"),
-                resource: ResourceId::new(domain("default"), named("titles_data"), 1),
-                path: "lookup.jsonl".to_string(),
-                codec: named("title_lookup_codec"),
-            },
-            schema: lookup_schema,
-            batch: Arc::new(lookup_batch),
-            entries: Arc::new(HashMap::from_iter([("mr".to_string(), 0)])),
-            metrics: RuntimeMetrics::default().resolve_global_node_message_metrics(
-                &domain("default"),
-                ModelKind::Lookup,
-                &named("titles_by_normalized"),
-                None,
-                "received",
-            ),
-        });
+        let plan = LookupResourcePlan {
+            name: named("titles_by_normalized"),
+            key_field: named("normalized_title"),
+            resource: ResourceId::new(domain("default"), named("titles_data"), 1),
+            path: "lookup.jsonl".to_string(),
+            codec: named("title_lookup_codec"),
+        };
+        let metrics = RuntimeMetrics::default().resolve_global_node_message_metrics(
+            &domain("default"),
+            ModelKind::Lookup,
+            &named("titles_by_normalized"),
+            None,
+            "received",
+        );
+        let lookup = Arc::new(LookupRuntime::new(
+            &nervix_execution::Executor::default(),
+            plan,
+            lookup_schema,
+            lookup_batch,
+            HashMap::from_iter([("mr".to_string(), 0)]),
+            metrics,
+        ));
         let lookups = HashMap::from_iter([(named("titles_by_normalized"), lookup)]);
         let output_schema = Arc::new(compile_schema(&CreateSchema {
             labels: Default::default(),

@@ -163,6 +163,9 @@ fn a_cancelled_read_hands_over_every_publish_the_broker_delivered(
             IngestorBatch::Oversized { payloads } => {
                 panic!("this ordinary-publish fixture unexpectedly dropped {payloads}")
             }
+            IngestorBatch::OversizedRejection(error) => {
+                panic!("this ordinary-publish fixture unexpectedly rejected a message: {error:#}")
+            }
             IngestorBatch::ResumeRequired | IngestorBatch::Closed => {
                 panic!("a read from a connection neither resumes nor closes")
             }

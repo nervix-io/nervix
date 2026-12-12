@@ -275,6 +275,42 @@ fn every_otel_protocol_declares_a_required_export_deadline() {
     }
 }
 
+/// The OTLP specification makes a client limit the Export response it reads, including after
+/// decompression, and treat a larger one as a non-retryable error. Every OTEL emitter declares
+/// that bound for both transports, and nothing it holds is unbounded.
+#[test]
+fn every_otel_emitter_reads_an_export_response_of_either_protocol_within_4_mib() {
+    assert_eq!(OTEL_EXPORT_RESPONSE_BYTES, 4 * 1024 * 1024);
+    let response_bound = BufferBound::Bounded {
+        capacity: BufferCapacity::Bytes(OTEL_EXPORT_RESPONSE_BYTES),
+        overflow: BufferOverflow::FailExport,
+    };
+    for capabilities in [
+        OtelLogsEmitter::CAPABILITIES,
+        OtelTracesEmitter::CAPABILITIES,
+        OtelMetricsEmitter::CAPABILITIES,
+    ] {
+        let buffers = capabilities.bounds.buffers;
+        assert!(
+            buffers
+                .iter()
+                .all(|buffer| buffer.bound != BufferBound::Unbounded),
+            "an OTEL emitter declares no unbounded buffer: {buffers:?}"
+        );
+        let [_request, _window, http_response, grpc_response] = buffers else {
+            panic!("an OTEL emitter declares its request, window and two responses: {buffers:?}");
+        };
+        for (protocol, response) in [("OTLP/HTTP", http_response), ("OTLP/gRPC", grpc_response)] {
+            assert!(response.holds.contains(protocol), "{response:?}");
+            assert!(response.holds.contains("decompression"), "{response:?}");
+            assert_eq!(
+                response.bound, response_bound,
+                "the {protocol} response bound"
+            );
+        }
+    }
+}
+
 #[test]
 fn every_otel_emitter_declares_one_outcome_for_each_named_otlp_status() {
     use std::collections::BTreeSet;

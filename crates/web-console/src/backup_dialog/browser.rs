@@ -113,6 +113,13 @@ pub(crate) trait Browser {
     fn open(&self, url: &str) -> Option<Self::Socket>;
 
     /// Waits for `duration` as the browser's timers measure it.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::timer(
+            caller,
+            reason = "The archive or restore caller supplies and classifies its browser delay"
+        )
+    )]
     fn wait(&self, duration: Duration) -> impl Future<Output = ()>;
 
     /// The browser's UTC, which a download compares with the instant its archive stops being
@@ -159,6 +166,13 @@ impl Browser for PageBrowser {
         }
     }
 
+    #[cfg_attr(
+        nervix_lint,
+        nervix::timer(
+            caller,
+            reason = "The archive or restore caller supplies and classifies its browser delay"
+        )
+    )]
     fn wait(&self, duration: Duration) -> impl Future<Output = ()> {
         wait_for_browser_delay(duration)
     }
@@ -243,7 +257,12 @@ impl DownloadedArchive for BlobArchive {
         // later uses; the address is released once the save has long begun, which bounds how long
         // the archive's memory stays held.
         wasm_bindgen_futures::spawn_local(async move {
-            wait_for_browser_delay(SAVED_ARCHIVE_LIFETIME).await;
+            nervix_primitives::declare_timer!(
+                pacing,
+                "Releases the saved archive URL at the end of its lifetime",
+                wait_for_browser_delay(SAVED_ARCHIVE_LIFETIME)
+            )
+            .await;
             web_sys::Url::revoke_object_url(&address).discarded(
                 "an address the browser no longer resolves needs no release; the archive goes \
                  with the page",
@@ -352,7 +371,11 @@ pub(crate) async fn read_opening<B: Browser>(
     timeout: Duration,
 ) -> Result<SessionOpened, error_stack::Report<CallOpeningError>> {
     let received = std::pin::pin!(socket.receive());
-    let timeout = std::pin::pin!(browser.wait(timeout));
+    let timeout = std::pin::pin!(nervix_primitives::declare_timer!(
+        deadline,
+        "The browser connection must open within its budget",
+        browser.wait(timeout)
+    ));
     let received = match futures_util::future::select(received, timeout).await {
         futures_util::future::Either::Left((received, _)) => received,
         futures_util::future::Either::Right(((), _)) => {

@@ -151,18 +151,19 @@ impl BlockingRuntime {
                       callback selects and runs one admitted job."
         )
     )]
-    pub(crate) fn dispatch(
-        &self,
-        owner: crate::workers::QueueOwner,
-        mut next: impl FnMut() -> bool + Send + 'static,
-    ) -> JoinHandle<()> {
-        #[cfg(not(any(feature = "shuttle", feature = "loom", feature = "turmoil")))]
-        if let Some(protected) = &self.protected {
-            return task::spawn_blocking_on(&protected.handle, move || while next() {});
+    pub(crate) fn dispatch(&self, next: impl FnMut() -> bool + Send + 'static) -> JoinHandle<()> {
+        #[cfg(feature = "turmoil")]
+        {
+            task::spawn_cpu(next)
         }
-        match owner {
-            crate::workers::QueueOwner::Cpu(_) => task::spawn_cpu(next),
-            crate::workers::QueueOwner::Consensus => task::spawn_blocking(move || while next() {}),
+        #[cfg(not(feature = "turmoil"))]
+        {
+            let mut next = next;
+            #[cfg(not(any(feature = "shuttle", feature = "loom")))]
+            if let Some(protected) = &self.protected {
+                return task::spawn_blocking_on(&protected.handle, move || while next() {});
+            }
+            task::spawn_blocking(move || while next() {})
         }
     }
 

@@ -1,24 +1,24 @@
-//! Maintained ES256 JWS cryptography through the one AWS-LC provider.
+//! Maintained ML-DSA-65 JWS cryptography through the one AWS-LC provider.
 //!
 //! Layer: engines and infrastructure.
 //! - **Owns.** The maintained JWS library's provider, signing, verification and JWK thumbprints.
-//! - **Depends on.** jsonwebtoken on AWS-LC, P-256 keys and process initialization.
+//! - **Depends on.** jsonwebtoken on AWS-LC, ML-DSA-65 keys and process initialization.
 //! - **Must not know.** Licensing documents, trust policy, Models, graphs or runtime decisions.
 
 use error_stack::{Report, ResultExt as _};
-use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Header, Validation};
+use jsonwebtoken::{
+    Algorithm, DecodingKey, EncodingKey, Header, Validation,
+    jwk::{Jwk, ThumbprintHash},
+};
 pub use jsonwebtoken::{
     errors::{Error as LibraryError, ErrorKind as LibraryErrorKind},
-    jwk::{
-        AlgorithmParameters, CommonParameters, EllipticCurve, EllipticCurveKeyParameters,
-        EllipticCurveKeyType, Jwk,
-    },
+    jws::CompactJws,
 };
 use nervix_primitives::unmodeled::sync::OnceLock;
 use serde::{Serialize, de::DeserializeOwned};
 use thiserror::Error;
 
-use crate::ecdsa::{EcdsaP256KeyPair, P256PublicCoordinates};
+use crate::ml_dsa::{MlDsa65KeyPair, PUBLIC_KEY_BYTES};
 
 #[derive(Debug, Error)]
 pub enum JwsError {
@@ -30,8 +30,6 @@ pub enum JwsError {
     Sign,
     #[error("JWS signature verification failed")]
     Verify,
-    #[error("failed to prepare the JWS verification key")]
-    VerificationKey,
     #[error("failed to compute the JWK thumbprint")]
     Thumbprint,
 }
@@ -56,7 +54,7 @@ fn ensure_provider() -> Result<(), Report<JwsError>> {
 /// A reusable maintained signing-key owner; its private DER zeroizes on drop.
 pub struct SigningKey {
     key: EncodingKey,
-    coordinates: P256PublicCoordinates,
+    public_key: Box<[u8; PUBLIC_KEY_BYTES]>,
 }
 
 impl std::fmt::Debug for SigningKey {
@@ -68,15 +66,15 @@ impl std::fmt::Debug for SigningKey {
 impl SigningKey {
     pub fn from_pkcs8(bytes: &[u8]) -> Result<Self, Report<JwsError>> {
         ensure_provider()?;
-        let validated = EcdsaP256KeyPair::from_pkcs8(bytes).change_context(JwsError::ImportKey)?;
+        let validated = MlDsa65KeyPair::from_pkcs8(bytes).change_context(JwsError::ImportKey)?;
         Ok(Self {
-            key: EncodingKey::from_ec_der(bytes),
-            coordinates: validated.public_coordinates(),
+            key: EncodingKey::from_mldsa_der(bytes),
+            public_key: Box::new(*validated.public_key()),
         })
     }
 
-    pub const fn public_coordinates(&self) -> P256PublicCoordinates {
-        self.coordinates
+    pub fn public_key(&self) -> &[u8; PUBLIC_KEY_BYTES] {
+        &self.public_key
     }
 
     pub fn sign<T: Serialize>(
@@ -86,7 +84,7 @@ impl SigningKey {
         payload: &T,
     ) -> Result<String, Report<JwsError>> {
         ensure_provider()?;
-        let mut header = Header::new(Algorithm::ES256);
+        let mut header = Header::new(Algorithm::MLDSA65);
         header.typ = Some(typ.to_owned());
         header.kid = Some(kid.to_owned());
         jsonwebtoken::encode(&header, payload, &self.key).change_context(JwsError::Sign)
@@ -95,10 +93,13 @@ impl SigningKey {
 
 /// Verify the original signing input before deserializing the payload. All time, audience and
 /// binding policy belongs to the caller; neither expiry nor not-before enables a physical read.
-pub fn verify<T: DeserializeOwned>(compact: &str, public_jwk: &Jwk) -> Result<T, Report<JwsError>> {
+pub fn verify<T: DeserializeOwned>(
+    compact: &str,
+    public_key: &[u8; PUBLIC_KEY_BYTES],
+) -> Result<T, Report<JwsError>> {
     ensure_provider()?;
-    let key = DecodingKey::from_jwk(public_jwk).change_context(JwsError::VerificationKey)?;
-    let mut validation = Validation::new(Algorithm::ES256);
+    let key = DecodingKey::from_mldsa_raw(public_key);
+    let mut validation = Validation::new(Algorithm::MLDSA65);
     validation.required_spec_claims.clear();
     validation.validate_exp = false;
     validation.validate_nbf = false;
@@ -108,9 +109,12 @@ pub fn verify<T: DeserializeOwned>(compact: &str, public_jwk: &Jwk) -> Result<T,
     Ok(verified.claims)
 }
 
-pub fn thumbprint(public_jwk: &Jwk) -> Result<String, Report<JwsError>> {
+pub fn thumbprint(public_key: &[u8; PUBLIC_KEY_BYTES]) -> Result<String, Report<JwsError>> {
     ensure_provider()?;
-    public_jwk
-        .thumbprint(jsonwebtoken::jwk::ThumbprintHash::SHA256)
-        .change_context(JwsError::Thumbprint)
+    Jwk::from_decoding_key(
+        &DecodingKey::from_mldsa_raw(public_key),
+        Some(Algorithm::MLDSA65),
+    )
+    .and_then(|jwk| jwk.thumbprint(ThumbprintHash::SHA256))
+    .change_context(JwsError::Thumbprint)
 }

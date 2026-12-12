@@ -1,6 +1,6 @@
 Feature: Inferencer resources
   @inferencer_inspection_admission @deloxide_stress
-  Scenario Outline: Inferencer model inspection waits for a full bulk queue and completes once it frees
+  Scenario Outline: Inferencer model inspection waits for a control permit and completes once one frees
     Given a <cluster_size> node nervix cluster is started
     And node "node-1" has ONNX fixture resource directory "onnx_model"
     And the leader node is configured with these Plexus commands
@@ -14,7 +14,7 @@ Feature: Inferencer resources
       CREATE RELAY scored SCHEMA scored UNPARAMETRIZED;
       """
     Then the current leader node is saved as placeholder "inspection_leader"
-    When bulk execution on node "{{inspection_leader}}" is saturated
+    When control execution on node "{{inspection_leader}}" is saturated
     And this Plexus command request begins executing in the background on the leader node
       """
       CREATE INFERENCER score_model FROM features
@@ -28,7 +28,7 @@ Feature: Inferencer resources
         FLUSH IMMEDIATE;
       """
     Then the background command request has not completed within "2s"
-    When bulk execution on node "{{inspection_leader}}" is released
+    When control execution is released on every node
     Then the background command request succeeds
     Then the last command output contains
       """
@@ -85,8 +85,7 @@ Feature: Inferencer resources
         INHERIT ALL
         PARAMETRIZED BY by_feature_source
         SET tenant = message.tenant
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE INFERENCER score_model FROM features
         USING RESOURCE fraud_model VERSION 1
         FILE 'models/simple_score.onnx' WORKING MEMORY RELEASED
@@ -185,8 +184,7 @@ Feature: Inferencer resources
         INHERIT ALL
         PARAMETRIZED BY by_feature_source
         SET tenant = message.tenant
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE INFERENCER score_model FROM features
         USING RESOURCE fraud_model VERSION 1
         FILE 'models/<model_file>' WORKING MEMORY RELEASED
@@ -380,8 +378,7 @@ Feature: Inferencer resources
         TO inference_values
         INHERIT ALL
         UNPARAMETRIZED
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE INFERENCER observe_execution_time FROM inference_values
         USING RESOURCE inference VERSION 1
         FILE 'models/scalar_identity.onnx' WORKING MEMORY RELEASED
@@ -439,8 +436,7 @@ Feature: Inferencer resources
         TO matrices
         INHERIT ALL
         UNPARAMETRIZED
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE INFERENCER transform_matrix FROM matrices
         USING RESOURCE inference VERSION 1
         FILE 'models/matrix_identity.onnx' WORKING MEMORY RELEASED
@@ -496,8 +492,7 @@ Feature: Inferencer resources
         TO sequences
         INHERIT ALL
         UNPARAMETRIZED
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE INFERENCER score_sequence FROM sequences
         USING RESOURCE inference VERSION 1
         FILE 'models/batch_score.onnx' WORKING MEMORY RELEASED
@@ -556,8 +551,7 @@ Feature: Inferencer resources
         TO sequences
         INHERIT ALL
         UNPARAMETRIZED
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE INFERENCER score_sequence_batch FROM sequences
         COLLECT FOR 1h MAX BATCH SIZE 88B
         USING RESOURCE inference VERSION 1
@@ -642,8 +636,7 @@ Feature: Inferencer resources
         TO features
         INHERIT ALL
         UNPARAMETRIZED
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE INFERENCER score_messages FROM features
         USING RESOURCE inference VERSION 1
         FILE 'models/simple_score.onnx' WORKING MEMORY RELEASED
@@ -724,8 +717,7 @@ Feature: Inferencer resources
         TO features
         INHERIT ALL
         UNPARAMETRIZED
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE INFERENCER batch_score_messages FROM features
         COLLECT FOR 1h MAX BATCH SIZE 48B
         USING RESOURCE inference VERSION 1
@@ -825,8 +817,7 @@ Feature: Inferencer resources
         INHERIT ALL
         PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE INFERENCER branch_batch_score FROM features
         COLLECT FOR 1h MAX BATCH SIZE 512B
         USING RESOURCE inference VERSION 1
@@ -909,8 +900,7 @@ Feature: Inferencer resources
         TO features
         INHERIT ALL
         UNPARAMETRIZED
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE INFERENCER score_defaults FROM features
         USING RESOURCE inference VERSION 1
         FILE 'models/simple_score.onnx' WORKING MEMORY RELEASED

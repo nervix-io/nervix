@@ -1917,6 +1917,9 @@ mod tests {
         let revision = state.generations.publish(Some(
             super::super::window_state::WindowPublishedSnapshot::Live(
                 super::super::WindowProcessorStateSnapshot {
+                    live_private_bytes: 0,
+                    retained: None,
+                    private: None,
                     entries: Vec::new(),
                     next_sequence: 0,
                     incarnation: Some(3),
