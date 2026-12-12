@@ -904,10 +904,10 @@ client's `connect_timeout_ms`. A failed restoration is retried as soon as it end
 with the pool's last handle.
 
 An ingestor opens a dedicated stream on every initial subscribe and resume. It uses Redis's command
-encoder and asynchronous RESP parser for authentication, database selection, protocol negotiation and
-the subscription on that stream: `SUBSCRIBE` for a `CHANNEL` and `PSUBSCRIBE` for a `PATTERN`, each
-confirmed by Redis before the reader starts. The dedicated subscription never occupies a pooled
-command connection.
+encoder and the driver's bounded reply reader for authentication, database selection, protocol
+negotiation and the subscription on that stream: `SUBSCRIBE` for a `CHANNEL` and `PSUBSCRIBE` for a
+`PATTERN`, each confirmed by Redis before the ingestor reads its first message. The dedicated
+subscription never occupies a pooled command connection.
 
 For a secure address, the configured hostname remains the TLS server name after an address is chosen.
 Every connection negotiates under the node's committed outward TLS policy as it is when the connection
@@ -949,16 +949,17 @@ separate from the host's byte-bounded quiesce buffer and from kernel byte buffer
 `DROP` retain their host-owned retention and drop counters. Redis Pub/Sub supplies no replay after a
 disconnect.
 
-The ingestor client's required `idle_timeout_ms` bounds a silent active read. After half the
-interval the reader sends `PING` on the subscription connection; activity must arrive within the
-remaining half. Activity means a complete Redis message or probe reply. Both RESP2 and RESP3 are
-supported: a delivery is a `message` for a `CHANNEL` and a `pmessage` for a `PATTERN`, as a RESP2
-array or a RESP3 push, and the reader moves its channel, pattern and payload bytes out of the
-parsed reply without copying them. Any other reply ends the read as an unexpected response.
-Waiting for handoff room precedes the read and does not spend its idle interval. A failed probe
-closes the connection and fails the read, and the host tries again on the ingestor's
-[retry cadence](#retry-cadence). Ingestor suspend and close abort and join the exact reader before a
-replacement can open; queued messages are otherwise delivered before a terminal read failure.
+The ingestor client's required `idle_timeout_ms` bounds a silent read. After half the interval
+the subscription sends `PING` on its own connection; activity must arrive within the remaining
+half. Activity means a complete Redis message or probe reply, and each one starts the interval
+again. Both RESP2 and RESP3 are supported: a delivery is a `message` for a `CHANNEL` and a
+`pmessage` for a `PATTERN`, as a RESP2 array or a RESP3 push, and the subscription moves its
+channel, pattern and payload bytes out of the parsed reply without copying them. Any other reply
+ends the read as an unexpected response. The interval runs only while the host reads: between
+reads nothing is read and no probe is sent, and a probe a cancelled read began writing is finished
+before the next read writes anything else. A failed probe fails the read and closes the
+connection, and the host tries again on the ingestor's [retry cadence](#retry-cadence). Suspend and
+close drop the subscription with its connection; no task of the subscription outlives a read.
 
 ### DNS for MQTT
 
@@ -1239,9 +1240,8 @@ render these bounds from the declaration, so a reader sees the same facts a revi
 
 The node's held-memory report includes storage the connector itself keeps. A Syslog listener
 counts frame assembly and completed frames waiting for intake. `HTTP REQUEST` and `PROMETHEUS
-QUERY` ingestors count whole response bodies as their storage grows. Redis Pub/Sub and MQTT
-ingestors count the messages waiting in their read-ahead queues. OTLP emitters count the request
-storage they hold while preparing and sending an export.
+QUERY` ingestors count whole response bodies as their storage grows. OTLP emitters count the
+request storage they hold while preparing and sending an export.
 
 The host supplies the accounting handle when the connector opens. Ingestors report under
 `ingest` and emitters under `emitters`. The current owner's count follows its allocation until
@@ -4986,7 +4986,7 @@ scheduled, so a capped hint reads shorter there.
   connection established.
 
   The ingestor implements `BrokerIngestorConnector`. `open` reads the client: its address, its
-  deadlines, its read-ahead capacity and, for a secure address, the files and trust its connections
+  deadlines, its `max_message_size` and, for a secure address, the files and trust its connections
   use, which it reads on the node's bounded executor. It makes no lookup and no connection. A client
   it cannot read fails the ingestor's start, and a later resume reads no file. `resume` opens the
   instance's one dedicated connection and returns ready once Redis confirmed the subscription; a

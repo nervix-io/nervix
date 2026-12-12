@@ -1176,9 +1176,9 @@ cannot be cancelled; their caller's budget limits waiting while an already-runni
 worker.
 
 Redis Pub/Sub requires `idle_timeout_ms` in its ingestor client's `CONFIG`. It bounds silence on an
-established subscription, including its same-connection liveness probe; time waiting for room in
-the bounded read-ahead handoff is outside that active read. A failed probe reports the key and its
-bound as a transient status and the host reconnects on the ingestor's
+established subscription while the ingestor reads, including its same-connection liveness probe;
+while the ingestor does not read, nothing is read and no probe is sent. A failed probe reports the
+key and its bound as a transient status and the host reconnects on the ingestor's
 [retry cadence](#retry-cadence).
 
 ## Client Ingestors
@@ -2664,8 +2664,8 @@ suspending the ingestor, and suspending a Redis ingestor closes its subscription
 from then until an instance subscribes again reaches no Nervix subscriber and is lost: after a
 handoff, until the destination subscribes once the new schedule revision activates, and after a
 failed fence or drain, until the former owner subscribes again. A payload intake had already taken
-continues through its routes, while messages still waiting in the subscription's read-ahead are
-discarded with it.
+continues through its routes, while messages Redis had already sent that the ingestor had not read
+are lost with the closed connection.
 
 A `REDIS CLIENT` declares connection-pool bounds even when only ingestors reference it; see
 [Database Client Connection Pools](database-client-pools.md). Each subscription owns a separate

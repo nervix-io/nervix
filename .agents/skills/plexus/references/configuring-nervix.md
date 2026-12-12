@@ -579,9 +579,9 @@ current connection, retry and deadline limits.
   MQTT wildcards only in an ingestor's `TOPIC`, as whole levels with `#` last and never a leading
   `$share` level, which Nervix forms itself; an emitter's `TOPIC` is one literal topic. Check both
   against the MQTT sections of `Ingestors` and `Emitters`.
-- Redis Pub/Sub separates message read-ahead from the byte-bound quiesce buffer. Check the client
-  required capacity and idle-probe keys against `Ingestors` → `Redis Pub/Sub`; retain the ingestor's explicit
-  `BUFFER` or `DROP` policy in generated Plexus.
+- A Redis Pub/Sub ingestor reads one message at a time, only while the host reads, and its client
+  requires `max_message_size` and `idle_timeout_ms`. Check both keys against `Ingestors` →
+  `Redis Pub/Sub`; retain the ingestor's explicit `BUFFER` or `DROP` policy in generated Plexus.
 - Redis Pub/Sub uses `NO ACK` in both directions. Treat `CHANNEL` as a literal, case-preserving
   name. An ingestor writes exactly one of `CHANNEL` and `PATTERN`; use `PATTERN` only for a Redis
   glob over channel names, and read `metadata.channel` and `metadata.pattern` to tell deliveries
