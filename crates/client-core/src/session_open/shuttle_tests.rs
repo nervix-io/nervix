@@ -38,7 +38,8 @@ impl Stream for ObservedSource {
     }
 }
 
-type ObservedBody = OpeningBody<ClientFrame, ObservedSource>;
+/// The opening body, pinned as tonic pins it: its encoder holds a pinned cancellation future.
+type ObservedBody = Pin<Box<OpeningBody<ClientFrame, ObservedSource>>>;
 
 fn waiting_body() -> (
     ObservedBody,
@@ -63,7 +64,7 @@ fn waiting_body() -> (
         .assured("one frame fits the private empty channel");
     drop(sender);
     let (publication, limits) = oneshot::channel();
-    let body = OpeningBody {
+    let body = Box::pin(OpeningBody {
         state: BodyState::Waiting {
             limits,
             source: FrameSource {
@@ -73,7 +74,7 @@ fn waiting_body() -> (
                 },
             },
         },
-    };
+    });
     (body, publication, polls)
 }
 

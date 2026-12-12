@@ -17,7 +17,7 @@ use meticulous::{OptionExt as _, ResultExt as _};
 pub use nervix_interconnect::AcceptRetryDelay;
 use nervix_interconnect::{HTTP2_INITIAL_CONNECTION_WINDOW_BYTES, MAX_HTTP2_WINDOW_BYTES};
 use nervix_models::{
-    ListenerBounds, NodeCapabilities, SessionFrameBytes, Setting, SettingDefinition,
+    ListenerBounds, NodeCapabilities, Permille, SessionFrameBytes, Setting, SettingDefinition,
 };
 use nervix_primitives::{sync::Semaphore, time::Instant};
 use thiserror::Error;
@@ -34,6 +34,16 @@ pub enum ListenerSettingsError {
     AcceptRetryDelay,
     #[error("HTTP body and read scratch exceed the intake memory budget of {capacity} bytes")]
     InputExceedsMemory { capacity: u64 },
+    #[error(
+        "{permille} ({data_frame_budget_permille}) of the {window} ({connection_window} bytes) \
+         does not fit this platform's address space",
+        permille = GrpcDataFrameBudgetPermille::NAME,
+        window = GrpcConnectionWindowBytes::NAME
+    )]
+    DataFrameBudget {
+        data_frame_budget_permille: u32,
+        connection_window: u64,
+    },
     #[error("{name} must be from {minimum} through {maximum} bytes")]
     Http2Window {
         name: &'static str,
@@ -387,6 +397,52 @@ definition!(
     |v: &u32| *v > 0 && usize::try_from(*v).is_ok()
 );
 
+// Streams the listener reset that it remembers at once, so that frames a client sent before it
+// learned of the reset are ignored rather than counted as protocol errors, and how long it
+// remembers each: 50 streams and one second, h2's values before they were declared.
+definition!(
+    GrpcRememberedResetStreams,
+    "grpc-remembered-reset-streams",
+    u32,
+    50,
+    |v: &u32| *v > 0 && usize::try_from(*v).is_ok()
+);
+
+definition!(
+    GrpcResetStreamDuration,
+    "grpc-reset-stream-duration",
+    Duration,
+    Duration::from_secs(1),
+    |v: &Duration| !v.is_zero() && Instant::now().checked_add(*v).is_some()
+);
+
+// The DATA framing overhead a connection may hold unread, in thousandths of its connection window.
+// HTTP/2 flow control counts DATA payload bytes, not the frames that carry them, so h2 charges
+// every buffered nonempty DATA frame shorter than 256 bytes its shortfall from 256, until the
+// frame is read, and ends a connection that exceeds the budget with ENHANCE_YOUR_CALM. A client
+// may therefore fill the window with frames that average 256 / (1 + permille / 1000) bytes, about
+// 171 at the default of 500, whatever the window is. The budget is half the window, h2's value
+// before it was declared.
+definition!(
+    GrpcDataFrameBudgetPermille,
+    "grpc-data-frame-budget-permille",
+    u32,
+    500,
+    |v: &u32| *v > 0
+);
+
+// Empty DATA frames without END_STREAM a client may send over the life of a connection beyond the
+// one each stream may send when it opens and again after each nonempty DATA frame; one more ends
+// the connection with ENHANCE_YOUR_CALM, the HTTP/2 empty-frame flood protection. 100, h2's value
+// before it was declared.
+definition!(
+    GrpcMaxEmptyDataFrames,
+    "grpc-max-empty-data-frames",
+    u32,
+    100,
+    |v: &u32| *v > 0 && usize::try_from(*v).is_ok()
+);
+
 definition!(
     GrpcKeepaliveInterval,
     "grpc-keepalive-interval",
@@ -456,6 +512,10 @@ pub struct GrpcListenerSettings {
     pub send_buffer_bytes: Setting<GrpcSendBufferBytes>,
     pub max_pending_reset_streams: Setting<GrpcMaxPendingResetStreams>,
     pub max_error_reset_streams: Setting<GrpcMaxErrorResetStreams>,
+    pub remembered_reset_streams: Setting<GrpcRememberedResetStreams>,
+    pub reset_stream_duration: Setting<GrpcResetStreamDuration>,
+    pub data_frame_budget_permille: Setting<GrpcDataFrameBudgetPermille>,
+    pub max_empty_data_frames: Setting<GrpcMaxEmptyDataFrames>,
     pub keepalive_interval: Setting<GrpcKeepaliveInterval>,
     pub keepalive_timeout: Setting<GrpcKeepaliveTimeout>,
 }
@@ -487,6 +547,22 @@ impl GrpcListenerSettings {
             )?,
             max_error_reset_streams: Setting::<GrpcMaxErrorResetStreams>::resolve(
                 inputs.grpc_max_error_reset_streams,
+                &(),
+            )?,
+            remembered_reset_streams: Setting::<GrpcRememberedResetStreams>::resolve(
+                inputs.grpc_remembered_reset_streams,
+                &(),
+            )?,
+            reset_stream_duration: Setting::<GrpcResetStreamDuration>::resolve(
+                inputs.grpc_reset_stream_duration,
+                &(),
+            )?,
+            data_frame_budget_permille: Setting::<GrpcDataFrameBudgetPermille>::resolve(
+                inputs.grpc_data_frame_budget_permille,
+                &(),
+            )?,
+            max_empty_data_frames: Setting::<GrpcMaxEmptyDataFrames>::resolve(
+                inputs.grpc_max_empty_data_frames,
                 &(),
             )?,
             keepalive_interval: Setting::<GrpcKeepaliveInterval>::resolve(
@@ -554,6 +630,10 @@ pub struct ListenerOverrides {
     pub grpc_send_buffer_bytes: Option<ByteUnit>,
     pub grpc_max_pending_reset_streams: Option<u32>,
     pub grpc_max_error_reset_streams: Option<u32>,
+    pub grpc_remembered_reset_streams: Option<u32>,
+    pub grpc_reset_stream_duration: Option<Duration>,
+    pub grpc_data_frame_budget_permille: Option<u32>,
+    pub grpc_max_empty_data_frames: Option<u32>,
     pub grpc_keepalive_interval: Option<Duration>,
     pub grpc_keepalive_timeout: Option<Duration>,
     pub tcp_keepalive_time: Option<Duration>,
@@ -639,6 +719,12 @@ impl ListenerSettings {
                 &(),
             )?,
         };
+        if result.checked_grpc_data_frame_budget_bytes().is_none() {
+            return Err(Report::new(ListenerSettingsError::DataFrameBudget {
+                data_frame_budget_permille: result.grpc_data_frame_budget_permille(),
+                connection_window: result.grpc_connection_window_bytes().as_u64(),
+            }));
+        }
         if result.buffer_bytes().as_u64() < 8192 {
             return Err(Report::new(ListenerSettingsError::BufferTooSmall));
         }
@@ -752,6 +838,29 @@ impl ListenerSettings {
     pub fn grpc_max_error_reset_streams(&self) -> u32 {
         *self.grpc.max_error_reset_streams.value()
     }
+    pub fn grpc_remembered_reset_streams(&self) -> u32 {
+        *self.grpc.remembered_reset_streams.value()
+    }
+    pub fn grpc_reset_stream_duration(&self) -> Duration {
+        *self.grpc.reset_stream_duration.value()
+    }
+    pub fn grpc_data_frame_budget_permille(&self) -> u32 {
+        *self.grpc.data_frame_budget_permille.value()
+    }
+    /// The DATA framing overhead one gRPC connection may hold unread: its permille of the
+    /// connection window, rounded down, or none when that does not fit `usize`.
+    fn checked_grpc_data_frame_budget_bytes(&self) -> Option<usize> {
+        let budget = Permille(self.grpc_data_frame_budget_permille())
+            .of(self.grpc_connection_window_bytes().as_u64())?;
+        usize::try_from(budget).ok()
+    }
+    pub fn grpc_data_frame_budget_bytes(&self) -> usize {
+        self.checked_grpc_data_frame_budget_bytes()
+            .assured("resolution refuses a data frame budget that does not fit usize")
+    }
+    pub fn grpc_max_empty_data_frames(&self) -> u32 {
+        *self.grpc.max_empty_data_frames.value()
+    }
     pub fn grpc_keepalive_interval(&self) -> Duration {
         *self.grpc.keepalive_interval.value()
     }
@@ -823,6 +932,19 @@ impl ListenerSettings {
             .assured("the typed listener setting rejects zero"),
             grpc_max_error_reset_streams: std::num::NonZeroU32::new(
                 self.grpc_max_error_reset_streams(),
+            )
+            .assured("the typed listener setting rejects zero"),
+            grpc_remembered_reset_streams: std::num::NonZeroU32::new(
+                self.grpc_remembered_reset_streams(),
+            )
+            .assured("the typed listener setting rejects zero"),
+            grpc_reset_stream_duration: self.grpc_reset_stream_duration(),
+            grpc_data_frame_budget_permille: std::num::NonZeroU32::new(
+                self.grpc_data_frame_budget_permille(),
+            )
+            .assured("the typed listener setting rejects zero"),
+            grpc_max_empty_data_frames: std::num::NonZeroU32::new(
+                self.grpc_max_empty_data_frames(),
             )
             .assured("the typed listener setting rejects zero"),
             grpc_keepalive_interval: self.grpc_keepalive_interval(),
@@ -933,6 +1055,26 @@ mod tests {
                 grpc_header_bytes: Some(ByteUnit::Byte(u64::MAX)),
                 ..Default::default()
             },
+            ListenerOverrides {
+                grpc_remembered_reset_streams: Some(0),
+                ..Default::default()
+            },
+            ListenerOverrides {
+                grpc_reset_stream_duration: Some(Duration::ZERO),
+                ..Default::default()
+            },
+            ListenerOverrides {
+                grpc_reset_stream_duration: Some(Duration::MAX),
+                ..Default::default()
+            },
+            ListenerOverrides {
+                grpc_data_frame_budget_permille: Some(0),
+                ..Default::default()
+            },
+            ListenerOverrides {
+                grpc_max_empty_data_frames: Some(0),
+                ..Default::default()
+            },
         ] {
             assert!(ListenerSettings::resolve(inputs).is_err(), "{inputs:?}");
         }
@@ -955,6 +1097,14 @@ mod tests {
         assert_eq!(settings.grpc_send_buffer_bytes(), ByteUnit::Kibibyte(400));
         assert_eq!(settings.grpc_max_pending_reset_streams(), 20);
         assert_eq!(settings.grpc_max_error_reset_streams(), 1024);
+        assert_eq!(settings.grpc_remembered_reset_streams(), 50);
+        assert_eq!(
+            settings.grpc_reset_stream_duration(),
+            Duration::from_secs(1)
+        );
+        assert_eq!(settings.grpc_data_frame_budget_permille(), 500);
+        assert_eq!(settings.grpc_data_frame_budget_bytes(), 512 * 1024);
+        assert_eq!(settings.grpc_max_empty_data_frames(), 100);
         assert_eq!(
             settings.websocket_write_buffer_bytes(),
             ByteUnit::Kibibyte(128)

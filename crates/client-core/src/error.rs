@@ -149,6 +149,14 @@ pub enum ClientError {
         crate::capabilities::LONGEST_CONNECTION_ATTEMPT_DELAY
     )]
     InvalidConnectionAttemptDelay { delay: std::time::Duration },
+    #[error(
+        "data-frame-budget-permille {data_frame_budget_permille} of connection-window-bytes \
+         {connection_window_bytes} does not fit this platform's address space"
+    )]
+    InvalidDataFrameBudget {
+        data_frame_budget_permille: u32,
+        connection_window_bytes: u32,
+    },
     #[error("retry-backoff must not exceed retry-max-backoff")]
     InvalidRetryBackoff,
     #[error("restoration-backoff must not exceed restoration-max-backoff")]

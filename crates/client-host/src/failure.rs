@@ -128,6 +128,7 @@ impl Failure {
             | ClientError::InvalidFrameCapacity { .. }
             | ClientError::InvalidReceiveWindow { .. }
             | ClientError::InvalidConnectionAttemptDelay { .. }
+            | ClientError::InvalidDataFrameBudget { .. }
             | ClientError::InvalidRetryBackoff
             | ClientError::InvalidRestorationBackoff
             | ClientError::InvalidSubscriptionRetention
@@ -305,6 +306,10 @@ mod endpoint_recovery_tests {
             },
             ClientError::InvalidConnectionAttemptDelay {
                 delay: std::time::Duration::from_millis(5),
+            },
+            ClientError::InvalidDataFrameBudget {
+                data_frame_budget_permille: u32::MAX,
+                connection_window_bytes: u32::MAX,
             },
         ] {
             assert_eq!(Failure::from(error).kind(), FailureKind::InvalidArgument);

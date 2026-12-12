@@ -404,6 +404,8 @@ class Session:
         max_error_reset_streams: int | None = None,
         remembered_reset_streams: int | None = None,
         reset_stream_duration: float | None = None,
+        data_frame_budget_permille: int | None = None,
+        max_empty_data_frames: int | None = None,
         connection_attempt_delay: float | None = None,
         cancel: Cancel | None = None,
     ) -> None: ...

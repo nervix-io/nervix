@@ -59,6 +59,8 @@ fn options_copy_host_buffers_and_validate_their_choices() {
         succeeded(nx_connect_options_limit(options, 3, 65_536));
         succeeded(nx_connect_options_limit(options, 4, 7));
         succeeded(nx_connect_options_limit(options, 5, 9));
+        succeeded(nx_connect_options_limit(options, 6, 250));
+        succeeded(nx_connect_options_limit(options, 7, 11));
         username.fill(0);
         password.fill(0);
         pem.fill(0);
@@ -86,6 +88,8 @@ fn options_copy_host_buffers_and_validate_their_choices() {
         assert_eq!(owned.send_buffer_bytes.get(), 65_536);
         assert_eq!(owned.max_error_reset_streams.get(), 7);
         assert_eq!(owned.remembered_reset_streams.get(), 9);
+        assert_eq!(owned.data_frame_budget_permille.get(), 250);
+        assert_eq!(owned.max_empty_data_frames.get(), 11);
         let extra = b"https://example.com";
         for _ in 1..nervix_client_core::ConnectOptions::MAX_SEED_SERVERS {
             succeeded(nx_connect_options_add_seed(
@@ -111,7 +115,7 @@ fn options_copy_host_buffers_and_validate_their_choices() {
             FailureKind::InvalidArgument,
         );
         assert_eq!(
-            failure_kind(nx_connect_options_limit(options, 6, 1)),
+            failure_kind(nx_connect_options_limit(options, 8, 1)),
             FailureKind::InvalidArgument,
         );
         for (kind, value) in [
@@ -124,6 +128,10 @@ fn options_copy_host_buffers_and_validate_their_choices() {
             (4, u64::from(u32::MAX) + 1),
             (5, 0),
             (5, u64::from(u32::MAX) + 1),
+            (6, 0),
+            (6, u64::from(u32::MAX) + 1),
+            (7, 0),
+            (7, u64::from(u32::MAX) + 1),
         ] {
             assert_eq!(
                 failure_kind(nx_connect_options_limit(options, kind, value)),

@@ -21,7 +21,12 @@ use nervix_connector::{
 };
 use nervix_models::OTEL_EXPORT_RESPONSE_BYTES;
 use otel_prost::bytes::{BufMut as _, Bytes};
-use otel_tonic::{
+use reqwest::{
+    Client as HttpClient, Response as HttpResponse,
+    header::{CONTENT_ENCODING, CONTENT_TYPE, HeaderMap},
+};
+use thiserror::Error;
+use tonic::{
     Code as GrpcCode, Request as GrpcRequest, Status as GrpcStatus,
     client::Grpc as GrpcClient,
     codec::{Codec, CompressionEncoding, DecodeBuf, Decoder, EncodeBuf, Encoder},
@@ -29,12 +34,7 @@ use otel_tonic::{
     metadata::MetadataMap,
     transport::Channel,
 };
-use otel_tonic_types::StatusExt;
-use reqwest::{
-    Client as HttpClient, Response as HttpResponse,
-    header::{CONTENT_ENCODING, CONTENT_TYPE, HeaderMap},
-};
-use thiserror::Error;
+use tonic_types::StatusExt;
 
 use super::{
     OTEL, OtelClient, OtelCompression, OtelExportService, OtelPartialSuccess, OtelProtocol,

@@ -46,6 +46,7 @@ nervix-models = { workspace = true }
 nervix-plexus = { workspace = true, features = ["client"] }
 nervix-primitives = { workspace = true, features = ["native"] }
 nervix-recovery = { workspace = true }
+pin-project-lite = { workspace = true }
 shuttle = { workspace = true, optional = true }
 strum = { workspace = true, features = ["derive"] }
 tempfile = { workspace = true }

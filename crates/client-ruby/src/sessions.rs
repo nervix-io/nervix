@@ -52,6 +52,16 @@ fn stream_count(argument: &'static str, streams: i64) -> Result<NonZeroU32, Erro
     host::Session::stream_count(argument, streams).map_err(errors::raise)
 }
 
+/// A count of HTTP/2 frames a host passed.
+fn frame_count(argument: &'static str, frames: i64) -> Result<NonZeroU32, Error> {
+    host::Session::frame_count(argument, frames).map_err(errors::raise)
+}
+
+/// A share in thousandths a host passed.
+fn permille(argument: &'static str, thousandths: i64) -> Result<NonZeroU32, Error> {
+    host::Session::permille(argument, thousandths).map_err(errors::raise)
+}
+
 /// A queue capacity a host passed.
 fn queue_capacity(argument: &'static str, capacity: i64) -> Result<NonZeroUsize, Error> {
     host::Session::queue_capacity(argument, capacity).map_err(errors::raise)
@@ -206,7 +216,8 @@ impl ConnectLimits {
 }
 
 /// The keywords naming the connection's HTTP/2 and connector limits: the call queue, the header
-/// list and send buffer in bytes, the reset-stream counts and duration and the connection attempt
+/// list and send buffer in bytes, the reset-stream counts and duration, the data frame budget in
+/// thousandths of the connection window, the empty DATA frame count and the connection attempt
 /// delay in seconds.
 struct ConnectTransport {
     call_queue_capacity: Option<i64>,
@@ -215,6 +226,8 @@ struct ConnectTransport {
     max_error_reset_streams: Option<i64>,
     remembered_reset_streams: Option<i64>,
     reset_stream_duration: Option<f64>,
+    data_frame_budget_permille: Option<i64>,
+    max_empty_data_frames: Option<i64>,
     connection_attempt_delay: Option<f64>,
 }
 
@@ -237,6 +250,13 @@ impl ConnectTransport {
         }
         if let Some(duration) = self.reset_stream_duration {
             options.reset_stream_duration = seconds("reset_stream_duration", duration)?;
+        }
+        if let Some(thousandths) = self.data_frame_budget_permille {
+            options.data_frame_budget_permille =
+                permille("data_frame_budget_permille", thousandths)?;
+        }
+        if let Some(frames) = self.max_empty_data_frames {
+            options.max_empty_data_frames = frame_count("max_empty_data_frames", frames)?;
         }
         if let Some(delay) = self.connection_attempt_delay {
             options.connection_attempt_delay = seconds("connection_attempt_delay", delay)?;
@@ -334,6 +354,8 @@ impl Connection {
                 Option<Option<i64>>,
                 Option<Option<i64>>,
                 Option<Option<f64>>,
+                Option<Option<i64>>,
+                Option<Option<i64>>,
                 Option<Option<f64>>,
             ),
             (),
@@ -347,6 +369,8 @@ impl Connection {
                 "max_error_reset_streams",
                 "remembered_reset_streams",
                 "reset_stream_duration",
+                "data_frame_budget_permille",
+                "max_empty_data_frames",
                 "connection_attempt_delay",
             ],
         )?;
@@ -357,6 +381,8 @@ impl Connection {
             max_error_reset_streams,
             remembered_reset_streams,
             reset_stream_duration,
+            data_frame_budget_permille,
+            max_empty_data_frames,
             connection_attempt_delay,
         ) = transport.optional;
         let access = ConnectAccess {
@@ -383,6 +409,8 @@ impl Connection {
             max_error_reset_streams: max_error_reset_streams.flatten(),
             remembered_reset_streams: remembered_reset_streams.flatten(),
             reset_stream_duration: reset_stream_duration.flatten(),
+            data_frame_budget_permille: data_frame_budget_permille.flatten(),
+            max_empty_data_frames: max_empty_data_frames.flatten(),
             connection_attempt_delay: connection_attempt_delay.flatten(),
         };
         let options = access.apply(ConnectOptions::default())?;

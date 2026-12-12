@@ -7134,7 +7134,7 @@ mod grpc_receiver_tests {
     use meticulous::{OptionExt as _, ResultExt as _};
     use nervix_primitives::net::TcpStream;
     use nervix_recovery::Discarded as _;
-    use otel_tonic_types::StatusExt as _;
+    use tonic_types::StatusExt as _;
 
     use crate::{
         grpc_receiver::{GrpcAnswer, GrpcReceiver, MAX_REQUEST_MESSAGE_BYTES},
@@ -7349,9 +7349,9 @@ mod grpc_receiver_tests {
 
         let headers = answered_headers(&mut connection, message(0, b"slow down")).await;
 
-        let status = otel_tonic::Status::from_header_map(&headers)
+        let status = tonic::Status::from_header_map(&headers)
             .assured("a trailers-only answer carries its status in its headers");
-        assert_eq!(status.code(), otel_tonic::Code::Unavailable);
+        assert_eq!(status.code(), tonic::Code::Unavailable);
         assert_eq!(
             status
                 .get_details_retry_info()

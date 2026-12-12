@@ -57,6 +57,11 @@ pub struct ListenerBounds {
     pub grpc_send_buffer_bytes: NonZeroU64,
     pub grpc_max_pending_reset_streams: NonZeroU32,
     pub grpc_max_error_reset_streams: NonZeroU32,
+    pub grpc_remembered_reset_streams: NonZeroU32,
+    pub grpc_reset_stream_duration: Duration,
+    /// Thousandths of the connection window.
+    pub grpc_data_frame_budget_permille: NonZeroU32,
+    pub grpc_max_empty_data_frames: NonZeroU32,
     pub grpc_keepalive_interval: Duration,
     pub grpc_keepalive_timeout: Duration,
     pub tcp_keepalive_time: Duration,

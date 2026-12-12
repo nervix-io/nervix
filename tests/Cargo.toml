@@ -146,12 +146,11 @@ ort = { workspace = true, features = [
 otel-prost = { workspace = true }
 # The scripted gRPC receiver writes a status with a RetryInfo detail through the crates the OTEL
 # connector reads one with.
-otel-tonic = { workspace = true }
-otel-tonic-types = { workspace = true }
 playwright-rs = { workspace = true }
 prost = { workspace = true }
 pulsar = { workspace = true }
 rcgen = { workspace = true }
+tonic-types = { workspace = true }
 # The harness creates scenario-scoped users through the driver's typed ACL rules.
 redis = { workspace = true, features = ["acl"] }
 reqwest = { workspace = true, features = [

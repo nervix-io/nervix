@@ -341,6 +341,18 @@ pub(super) fn http_builder(settings: ListenerSettings) -> hyper::server::conn::h
 )]
 const GRPC_MAX_FRAME_BYTES: u32 = 16 * 1024;
 
+/// The header compression table a client may use for what it sends the gRPC listener.
+#[cfg_attr(
+    nervix_lint,
+    nervix::constant(
+        fixed,
+        reason = "RFC 7541 section 4.2 and RFC 9113 section 6.5.2 start \
+                  SETTINGS_HEADER_TABLE_SIZE at 4,096 octets, the table every HTTP/2 peer must \
+                  allow; the header list bound, not the table, bounds what a request carries"
+    )
+)]
+const GRPC_HEADER_TABLE_BYTES: u32 = 4096;
+
 /// Every HTTP/2 option the gRPC listener sets, from its declared settings and fixed values, so
 /// that none is left to a library default.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -352,12 +364,17 @@ struct GrpcHttp2Limits {
     stream_window_bytes: u32,
     connection_window_bytes: u32,
     max_frame_bytes: u32,
+    header_table_bytes: u32,
     /// Whether flow control resizes the windows from measured bandwidth-delay. It never does: that
     /// grows them past the declared windows, which bound a connection's buffered input.
     adaptive_window: bool,
     send_buffer_bytes: usize,
     max_pending_reset_streams: usize,
     max_error_reset_streams: usize,
+    remembered_reset_streams: usize,
+    reset_stream_duration: Duration,
+    data_frame_budget_bytes: usize,
+    max_empty_data_frames: usize,
 }
 impl GrpcHttp2Limits {
     fn of(settings: &ListenerSettings) -> Self {
@@ -374,6 +391,7 @@ impl GrpcHttp2Limits {
             )
             .assured("the connection window setting checks HTTP/2's 2^31-1 window bound"),
             max_frame_bytes: GRPC_MAX_FRAME_BYTES,
+            header_table_bytes: GRPC_HEADER_TABLE_BYTES,
             adaptive_window: false,
             send_buffer_bytes: usize::try_from(settings.grpc_send_buffer_bytes().as_u64())
                 .assured("the send buffer setting checks u32 and usize representation"),
@@ -381,6 +399,12 @@ impl GrpcHttp2Limits {
                 .assured("the reset stream setting checks usize representation"),
             max_error_reset_streams: usize::try_from(settings.grpc_max_error_reset_streams())
                 .assured("the reset stream setting checks usize representation"),
+            remembered_reset_streams: usize::try_from(settings.grpc_remembered_reset_streams())
+                .assured("the reset stream setting checks usize representation"),
+            reset_stream_duration: settings.grpc_reset_stream_duration(),
+            data_frame_budget_bytes: settings.grpc_data_frame_budget_bytes(),
+            max_empty_data_frames: usize::try_from(settings.grpc_max_empty_data_frames())
+                .assured("the empty DATA frame setting checks usize representation"),
         }
     }
 
@@ -393,10 +417,15 @@ impl GrpcHttp2Limits {
             .initial_stream_window_size(self.stream_window_bytes)
             .initial_connection_window_size(self.connection_window_bytes)
             .max_frame_size(self.max_frame_bytes)
+            .http2_header_table_size(self.header_table_bytes)
             .http2_adaptive_window(Some(self.adaptive_window))
             .http2_max_send_buf_size(self.send_buffer_bytes)
             .http2_max_pending_accept_reset_streams(Some(self.max_pending_reset_streams))
             .http2_max_local_error_reset_streams(Some(self.max_error_reset_streams))
+            .http2_max_concurrent_reset_streams(self.remembered_reset_streams)
+            .http2_reset_stream_duration(self.reset_stream_duration)
+            .http2_data_frame_budget(self.data_frame_budget_bytes)
+            .http2_max_empty_data_frames(self.max_empty_data_frames)
     }
 }
 
@@ -416,6 +445,13 @@ pub(super) fn grpc_builder(settings: ListenerSettings) -> tonic::transport::Serv
     test,
     not(any(feature = "shuttle", feature = "loom", feature = "deloxide"))
 ))]
+#[path = "listener_io/grpc_http2_tests.rs"]
+mod grpc_http2_tests;
+
+#[cfg(all(
+    test,
+    not(any(feature = "shuttle", feature = "loom", feature = "deloxide"))
+))]
 mod tests {
     use nervix_primitives::sync::{Semaphore, StdArc};
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -424,9 +460,9 @@ mod tests {
     use super::*;
     use crate::application::listener_settings::ListenerOverrides;
 
-    /// The defaults are the values hyper 1 and h2 0.4 applied while the listener left them to the
-    /// libraries; declared settings reach the listener, and the fixed frame size and window
-    /// policy never change with them.
+    /// The defaults are the values hyper 1.12 and h2 0.4.20 applied while the listener left them to
+    /// the libraries; declared settings reach the listener, and the fixed frame size, header table
+    /// and window policy never change with them.
     #[test]
     fn the_grpc_listener_sets_every_http2_option_to_its_declared_or_fixed_value() {
         assert_eq!(
@@ -439,10 +475,15 @@ mod tests {
                 stream_window_bytes: 1024 * 1024,
                 connection_window_bytes: 1024 * 1024,
                 max_frame_bytes: 16 * 1024,
+                header_table_bytes: 4096,
                 adaptive_window: false,
                 send_buffer_bytes: 400 * 1024,
                 max_pending_reset_streams: 20,
                 max_error_reset_streams: 1024,
+                remembered_reset_streams: 50,
+                reset_stream_duration: Duration::from_secs(1),
+                data_frame_budget_bytes: 512 * 1024,
+                max_empty_data_frames: 100,
             }
         );
         let declared = ListenerSettings::resolve(ListenerOverrides {
@@ -455,6 +496,10 @@ mod tests {
             grpc_send_buffer_bytes: Some(ByteUnit::Kibibyte(64)),
             grpc_max_pending_reset_streams: Some(7),
             grpc_max_error_reset_streams: Some(11),
+            grpc_remembered_reset_streams: Some(13),
+            grpc_reset_stream_duration: Some(Duration::from_millis(1500)),
+            grpc_data_frame_budget_permille: Some(250),
+            grpc_max_empty_data_frames: Some(17),
             ..Default::default()
         })
         .assured("the declared gRPC limits are valid");
@@ -468,10 +513,15 @@ mod tests {
                 stream_window_bytes: 96 * 1024,
                 connection_window_bytes: 80 * 1024,
                 max_frame_bytes: 16 * 1024,
+                header_table_bytes: 4096,
                 adaptive_window: false,
                 send_buffer_bytes: 64 * 1024,
                 max_pending_reset_streams: 7,
                 max_error_reset_streams: 11,
+                remembered_reset_streams: 13,
+                reset_stream_duration: Duration::from_millis(1500),
+                data_frame_budget_bytes: 20 * 1024,
+                max_empty_data_frames: 17,
             }
         );
     }

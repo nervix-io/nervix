@@ -60,9 +60,12 @@ by default). The other connection limits are integers too: `call_queue_capacity`
 queue while a connection is opened (1,024); `header_list_bytes`, the largest header list the session
 accepts from the node on one call (16 KiB); `send_buffer_bytes`, the request bytes one call queues
 before it waits for the node to read (1 MiB); `max_error_reset_streams`, the calls reset for the
-node's protocol errors before the session ends the connection (1,024); and
+node's protocol errors before the session ends the connection (1,024);
 `remembered_reset_streams`, the cancelled calls remembered at once so that frames the node had
-already sent for them are ignored (50). `reset_stream_duration` is how long each is remembered and
+already sent for them are ignored (50); `data_frame_budget_permille`, the framing overhead of small
+unread DATA frames a connection may hold, in thousandths of its connection window (500); and
+`max_empty_data_frames`, the empty DATA frames beyond each call's allowance the node may send over a
+connection's life (100). `reset_stream_duration` is how long each is remembered and
 `connection_attempt_delay` how long an attempt to one address family of a node's host name runs
 before the other family is tried too, in seconds (1 and 0.3 by default; the delay takes 0.01 through
 2, as RFC 8305 bounds it). Optional connection keywords accept `nil`.

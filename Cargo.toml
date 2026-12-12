@@ -229,7 +229,6 @@ ort = { workspace = true, features = [
   "tracing",
   "webgpu",
 ] }
-otel-tonic = { workspace = true }
 petgraph = { workspace = true }
 prometheus = { workspace = true }
 prost = { workspace = true }
@@ -578,7 +577,7 @@ futures-util = "0.3"
 globwalk = "0.9.1"
 gloo-net = "0.7"
 governor = "0.10.4"
-h2 = "0.4"
+h2 = "0.4.21"
 hdrhistogram = "7.5.4"
 headers = "0.4.1"
 # Hickory's Tokio runtime only. DNS over TLS, HTTPS and QUIC stay disabled, so name resolution adds
@@ -598,9 +597,9 @@ http-body-util = "0.1"
 httparse = "1"
 httpdate = "1"
 humantime = "2"
-hyper = "1"
+hyper = "1.13.1"
 hyper-rustls = "0.27"
-hyper-util = "0.1"
+hyper-util = "0.1.22"
 iceberg = "0.11"
 iceberg-catalog-rest = "0.11"
 iceberg-storage-opendal = { version = "0.11", features = [
@@ -746,14 +745,9 @@ opentelemetry_sdk = "0.31"
 ordered-float = "4"
 ort = { version = "2.0.0-rc.15", default-features = false }
 otel-prost = { package = "prost", version = "0.14" }
-otel-tonic = { package = "tonic", version = "0.14", features = [
-  "gzip",
-  "tls-aws-lc",
-  "tls-webpki-roots",
-] }
-otel-tonic-types = { package = "tonic-types", version = "0.14" }
 parking_lot = "0.12"
 percent-encoding = "2"
+pin-project-lite = "0.2"
 # Match Iceberg's Arrow 58 major so RecordBatch and writer types are identical.
 parquet = { version = "58", features = ["async"] }
 petgraph = "0.8"
@@ -905,7 +899,12 @@ cc = "1"
 nkeys-codec = { package = "nkeys", git = "https://github.com/nervix-io/nkeys.git", rev = "248dc49a1a8d4ebc47504358cc011f5c26583dfe", default-features = false }
 rb-sys = { version = "0.9.124", default-features = false }
 rb-sys-env = "0.2.3"
-tonic = { version = "0.13", features = ["tls-aws-lc", "tls-webpki-roots"] }
+tonic = { version = "0.14.10", features = [
+  "gzip",
+  "tls-aws-lc",
+  "tls-webpki-roots",
+] }
+tonic-types = "0.14"
 tracing = "0.1"
 tracing-opentelemetry = "0.32"
 tracing-subscriber = "0.3"
@@ -955,8 +954,19 @@ opendal-service-s3 = { git = "https://github.com/nervix-io/opendal.git", rev = "
 rumqttc-core-next = { git = "https://github.com/nervix-io/rumqtt.git", rev = "1c9db508917d69c502e87f445a116b937bea1959" }
 rumqttc-next = { git = "https://github.com/nervix-io/rumqtt.git", rev = "1c9db508917d69c502e87f445a116b937bea1959" }
 rumqttc-v5-next = { git = "https://github.com/nervix-io/rumqtt.git", rev = "1c9db508917d69c502e87f445a116b937bea1959" }
-# Keep native gRPC accept/channel machinery while supplying explicit TLS configuration.
-tonic = { git = "https://github.com/nervix-io/grpc-rust.git", rev = "dba49c9fc39bfbecf6ed42e9a42e797527150b68" }
+# Keep native gRPC accept/channel machinery while supplying explicit TLS configuration, and set
+# every HTTP/2 limit hyper leaves to h2 on the endpoint and the server: the header table, reset
+# stream memory, the small DATA frame budget and the empty DATA frame limit.
+tonic = { git = "https://github.com/nervix-io/grpc-rust.git", rev = "7a64787a71bb42e495a28c5153c4cfd1c660f219" }
+# h2 0.4.21 fixes its limit on empty DATA frames without END_STREAM at 100 per connection; take it
+# as a builder setting.
+h2 = { git = "https://github.com/nervix-io/h2.git", rev = "4c8ed4cc9bf514554fac95831c2e1f7683628c81" }
+# hyper 1.13.1 exposes neither h2's small DATA frame budget nor its empty DATA frame limit, nor the
+# server's reset stream memory; take them as client and server builder settings.
+hyper = { git = "https://github.com/nervix-io/hyper.git", rev = "961ed5ac5157371b00cc9925791b0a5cf4f833c3" }
+# The auto server builder tonic serves through forwards hyper's new HTTP/2 settings and the header
+# table size.
+hyper-util = { git = "https://github.com/nervix-io/hyper-util.git", rev = "f9360849ca6519acd2592caabf7711d46eab210c" }
 # Capture a live immutable algorithm policy once per connection, including SDK reconnects.
 rustls = { git = "https://github.com/nervix-io/rustls.git", rev = "3a454c70e431a25b88cd117e8f7458fb74f7e0b3" }
 # curl-sys 0.4.91 defines the obsolete HAVE_POLL_FINE for bundled libcurl 8.22.

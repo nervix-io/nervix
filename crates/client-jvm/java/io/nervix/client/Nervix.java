@@ -733,6 +733,10 @@ public final class Nervix {
         public ConnectOptions rememberedResetStreams(long streams) { write(p -> Native.optionsLimit(p, 5, streams)); return this; }
         /** Seconds each cancelled call is remembered; 1 by default. */
         public ConnectOptions resetStreamDuration(double seconds) { write(p -> Native.optionsTimeout(p, 7, seconds)); return this; }
+        /** DATA framing overhead one connection may hold unread before it is ended, in thousandths of the connection window: every nonempty DATA frame shorter than 256 bytes counts its shortfall from 256 until it is read; 500, half the window, by default. */
+        public ConnectOptions dataFrameBudgetPermille(long thousandths) { write(p -> Native.optionsLimit(p, 6, thousandths)); return this; }
+        /** Empty DATA frames that end no call the node may send over the life of one connection, beyond the one each call may receive when it opens and after each nonempty DATA frame, before the connection is ended; 100 by default. */
+        public ConnectOptions maxEmptyDataFrames(long frames) { write(p -> Native.optionsLimit(p, 7, frames)); return this; }
         /** Seconds a connection attempt to an address of one family runs before an address of the other family is tried too; 0.3 by default, 0.01 through 2 (RFC 8305). */
         public ConnectOptions connectionAttemptDelay(double seconds) { write(p -> Native.optionsTimeout(p, 8, seconds)); return this; }
     }

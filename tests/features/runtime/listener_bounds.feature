@@ -409,6 +409,10 @@ Feature: Declared public listener bounds
     And node-1 starts with grpc-send-buffer-bytes = 256KiB
     And node-1 starts with grpc-max-pending-reset-streams = 30
     And node-1 starts with grpc-max-error-reset-streams = 512
+    And node-1 starts with grpc-remembered-reset-streams = 64
+    And node-1 starts with grpc-reset-stream-duration = 2s
+    And node-1 starts with grpc-data-frame-budget-permille = 250
+    And node-1 starts with grpc-max-empty-data-frames = 7
     And a <cluster_size> node nervix cluster is started
     Then node "node-<cluster_size>" eventually describes committed capabilities for node "node-1"
     When these Plexus commands are executed through the client on node "node-<cluster_size>"
@@ -474,6 +478,22 @@ Feature: Declared public listener bounds
     And the last command output contains
       """
       grpc_max_error_reset_streams: 512
+      """
+    And the last command output contains
+      """
+      grpc_remembered_reset_streams: 64
+      """
+    And the last command output contains
+      """
+      grpc_reset_stream_duration: 2s
+      """
+    And the last command output contains
+      """
+      grpc_data_frame_budget_permille: 250
+      """
+    And the last command output contains
+      """
+      grpc_max_empty_data_frames: 7
       """
 
     Examples:

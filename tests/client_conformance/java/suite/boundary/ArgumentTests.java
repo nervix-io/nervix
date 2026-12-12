@@ -68,12 +68,14 @@ public final class ArgumentTests {
                 assertThrows(Nervix.InvalidArgumentException.class, () -> options.sendBufferBytes(value));
                 assertThrows(Nervix.InvalidArgumentException.class, () -> options.maxErrorResetStreams(value));
                 assertThrows(Nervix.InvalidArgumentException.class, () -> options.rememberedResetStreams(value));
+                assertThrows(Nervix.InvalidArgumentException.class, () -> options.dataFrameBudgetPermille(value));
+                assertThrows(Nervix.InvalidArgumentException.class, () -> options.maxEmptyDataFrames(value));
             }
             // A connection attempt delay outside RFC 8305's bounds is kept by the setter and refused
             // before connecting.
             options.callQueueCapacity(3).headerListBytes(8_192).sendBufferBytes(65_536)
                 .maxErrorResetStreams(7).rememberedResetStreams(9).resetStreamDuration(0.5)
-                .connectionAttemptDelay(0.005);
+                .dataFrameBudgetPermille(250).maxEmptyDataFrames(11).connectionAttemptDelay(0.005);
             assertThrows(Nervix.InvalidArgumentException.class,
                 () -> Nervix.Session.connect("http://127.0.0.1:1", null, options, null));
         }

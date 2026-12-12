@@ -198,6 +198,14 @@ pub struct ConnectOptions {
     pub remembered_reset_streams: NonZeroU32,
     /// How long the client remembers each call it cancelled.
     pub reset_stream_duration: Duration,
+    /// How much DATA framing overhead one connection may hold unread before it ends, in
+    /// thousandths of its connection window: every nonempty DATA frame shorter than 256 bytes
+    /// counts its shortfall from 256 until it is read.
+    pub data_frame_budget_permille: NonZeroU32,
+    /// How many empty DATA frames that end no call the server may send over the life of one
+    /// connection, beyond the one each call may receive when it opens and after each nonempty
+    /// DATA frame, before the connection ends.
+    pub max_empty_data_frames: NonZeroU32,
     /// How long a connection attempt to an address of one family runs before an address of the
     /// other family is tried too, when a server's host name has both.
     pub connection_attempt_delay: Duration,
@@ -239,6 +247,8 @@ impl Default for ConnectOptions {
             max_error_reset_streams: capabilities.max_error_reset_streams(),
             remembered_reset_streams: capabilities.remembered_reset_streams(),
             reset_stream_duration: capabilities.reset_stream_duration(),
+            data_frame_budget_permille: capabilities.data_frame_budget_permille(),
+            max_empty_data_frames: capabilities.max_empty_data_frames(),
             connection_attempt_delay: capabilities.connection_attempt_delay(),
         }
     }
@@ -363,6 +373,8 @@ impl GrpcConnector {
             .remembered_reset_streams()
             .get()
             .arch_into();
+        let max_empty_data_frames: usize =
+            self.capabilities.max_empty_data_frames().get().arch_into();
         endpoint = endpoint
             .connect_timeout(self.capabilities.connect_timeout())
             .buffer_size(self.capabilities.call_queue_capacity().get())
@@ -383,6 +395,8 @@ impl GrpcConnector {
             .http2_max_local_error_reset_streams(max_error_reset_streams)
             .http2_max_concurrent_reset_streams(remembered_reset_streams)
             .http2_reset_stream_duration(self.capabilities.reset_stream_duration())
+            .http2_data_frame_budget(self.capabilities.data_frame_budget_bytes())
+            .http2_max_empty_data_frames(max_empty_data_frames)
             .http2_max_pending_accept_reset_streams(Some(PENDING_ACCEPT_RESET_STREAMS));
         if is_https {
             nervix_crypto::tls::install_default_provider();

@@ -115,7 +115,7 @@ public final class ClusterTests {
                     .streamWindowBytes(1024 * 1024).connectionWindowBytes(4 * 1024 * 1024)
                     .callQueueCapacity(512).headerListBytes(32 * 1024).sendBufferBytes(512 * 1024)
                     .maxErrorResetStreams(512).rememberedResetStreams(100).resetStreamDuration(2)
-                    .connectionAttemptDelay(0.25);
+                    .dataFrameBudgetPermille(250).maxEmptyDataFrames(50).connectionAttemptDelay(0.25);
                 var cancel = deadline();
                 var seeded = Nervix.Session.connect(unreachable, cluster.domain, options, cancel)) {
             completed(seeded, "LIST DOMAINS;");

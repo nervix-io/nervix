@@ -38,8 +38,8 @@ use opentelemetry_proto::tonic::{
     metrics::v1::metric,
 };
 use otel_prost::Message as _;
-use otel_tonic::Code as GrpcCode;
 use reqwest::StatusCode;
+use tonic::Code as GrpcCode;
 use tracing::debug;
 
 use super::{
