@@ -82,7 +82,11 @@ where
                 return Ok(IngestorBatch::Interrupted { gathered });
             }
             let next = cancellation
-                .unless_cancelled(timeout_at(deadline, self.stream.next()))
+                .unless_cancelled(nervix_primitives::declare_timer!(
+                    cadence,
+                    "Batch gather window",
+                    timeout_at(deadline, self.stream.next())
+                ))
                 .await;
             let Some(received) = next else {
                 return Ok(IngestorBatch::Interrupted { gathered });

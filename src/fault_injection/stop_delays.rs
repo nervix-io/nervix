@@ -114,6 +114,11 @@ impl FaultInjection {
         let Some(delay) = armed.map(|delay| *delay.value()) else {
             return;
         };
-        nervix_primitives::time::sleep(delay).await;
+        nervix_primitives::declare_timer!(
+            pacing,
+            "Makes the injected delay last for the duration supplied by the test",
+            nervix_primitives::time::sleep(delay)
+        )
+        .await;
     }
 }

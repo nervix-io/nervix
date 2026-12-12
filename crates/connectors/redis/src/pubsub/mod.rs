@@ -200,7 +200,13 @@ impl RedisCommandManager {
             .change_context(RedisCommandPoolError::Connection)?;
         let settings = self.server.settings();
         let setup = CommandSetup::new(&mut stream, settings).run();
-        let Ok(set_up) = timeout(budget.remaining(), setup).await else {
+        let Ok(set_up) = nervix_primitives::declare_timer!(
+            deadline,
+            "Bounds the wait by the operation's deadline",
+            timeout(budget.remaining(), setup)
+        )
+        .await
+        else {
             return Err(self
                 .server
                 .not_established("Redis's setup of the command connection")

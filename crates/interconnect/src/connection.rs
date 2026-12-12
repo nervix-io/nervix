@@ -1379,7 +1379,13 @@ impl TransportState {
             self.ensure_preconnected_slots(&outbound);
             Ok::<_, Report<TransportError>>(node_id)
         };
-        let bootstrapped = match timeout(self.options.connection_setup_timeout, setup).await {
+        let bootstrapped = match nervix_primitives::declare_timer!(
+            deadline,
+            "Bounds the wait by the operation's deadline",
+            timeout(self.options.connection_setup_timeout, setup)
+        )
+        .await
+        {
             Ok(result) => result,
             Err(_) => Err(Report::new(TransportError::ConnectionSetupTimeout {
                 peer: NodeEndpoint::from(peer_addr),
@@ -1540,7 +1546,7 @@ impl TransportState {
             nervix_primitives::select! {
                 _ = slot_cancel.cancelled() => break,
                 _ = self.admission_closed.cancelled() => break,
-                _ = sleep(self.options.retry_delay(backoff)) => {}
+                _ = nervix_primitives::expect_lint!(nervix::undeclared_timer, "Waits before a pool slot dials again. The return of a kept member ends the wait early. https://app.clickup.com/t/86bd9guby", sleep(self.options.retry_delay(backoff))) => {}
                 _ = slot.redial.notified() => {}
             }
             let doubled = nervix_primitives::expect_lint!(
@@ -1566,7 +1572,7 @@ impl TransportState {
             nervix_primitives::task::consume_budget().await;
             let interval = policy.borrow_and_update().ping_interval();
             nervix_primitives::select! {
-                _ = sleep(interval) => {},
+                _ = nervix_primitives::declare_timer!(silence, "HTTP/2 ping of every connection, both ends", sleep(interval)) => {},
                 changed = policy.changed() => {
                     if changed.is_err() { return; }
                     continue;
@@ -1588,7 +1594,7 @@ impl TransportState {
                     }
                 };
                 nervix_primitives::select! {
-                    result = timeout(remaining, &mut ping) => {
+                    result = nervix_primitives::declare_timer!(silence, "HTTP/2 ping of every connection, both ends", timeout(remaining, &mut ping)) => {
                         match result {
                             Ok(Ok(_)) => break,
                             Ok(Err(error)) => { debug!(?error, "interconnect HTTP/2 ping failed"); return; }
@@ -1738,7 +1744,7 @@ impl TransportState {
                     () = Self::monitor_http2_connection(ping_pong, liveness) => {}
                     _ = driver_cancel.cancelled() => {}
                     _ = force_close.cancelled() => {}
-                    _ = sleep_until(certificate_expires_at) => {}
+                    _ = nervix_primitives::declare_timer!(deadline, "A connection ends or drains when either certificate expires", sleep_until(certificate_expires_at)) => {}
                 }
                 driver_closed.cancel();
             });
@@ -1836,7 +1842,13 @@ impl TransportState {
             driver_setup_guard.disarm();
             Ok::<_, Report<TransportError>>(connection)
         };
-        match timeout(self.options.connection_setup_timeout, setup).await {
+        match nervix_primitives::declare_timer!(
+            deadline,
+            "Bounds the wait by the operation's deadline",
+            timeout(self.options.connection_setup_timeout, setup)
+        )
+        .await
+        {
             Ok(result) => result,
             Err(_) => Err(Report::new(TransportError::ConnectionSetupTimeout {
                 peer: key.endpoint.clone(),
@@ -2157,7 +2169,7 @@ impl TransportState {
                     if !crate::is_connection_accept_failure(&error) {
                         nervix_primitives::select! {
                             _ = self.admission_closed.cancelled() => break,
-                            () = sleep(*self.options.accept_retry_delay.value()) => (),
+                            () = nervix_primitives::declare_timer!(retry, "Pause after a node-local accept failure", setting = "listener-accept-retry-delay" => sleep(*self.options.accept_retry_delay.value())) => (),
                         }
                     }
                     continue;
@@ -2226,9 +2238,13 @@ impl TransportState {
         let certificate_expires_at = session.expires_at;
         let mut builder = server::Builder::new();
         configure_server_builder(&mut builder, &self.options)?;
-        let mut connection = timeout(
-            self.options.connection_setup_timeout,
-            builder.handshake(stream),
+        let mut connection = nervix_primitives::declare_timer!(
+            deadline,
+            "Bounds the wait by the operation's deadline",
+            timeout(
+                self.options.connection_setup_timeout,
+                builder.handshake(stream),
+            )
         )
         .await
         .map_err(|_| TransportError::ConnectionSetupTimeout {
@@ -2236,18 +2252,22 @@ impl TransportState {
             timeout: self.options.connection_setup_timeout,
         })?
         .map_err(TransportError::from)?;
-        let first = timeout(self.options.connection_setup_timeout, connection.accept())
-            .await
-            .map_err(|_| TransportError::ConnectionSetupTimeout {
-                peer: NodeEndpoint::from(peer_addr),
-                timeout: self.options.connection_setup_timeout,
-            })?
-            .ok_or_else(|| {
-                TransportError::InvalidHandshake(
-                    "connection closed before its class binding".to_string(),
-                )
-            })?
-            .map_err(TransportError::from)?;
+        let first = nervix_primitives::declare_timer!(
+            deadline,
+            "Bounds the wait by the operation's deadline",
+            timeout(self.options.connection_setup_timeout, connection.accept())
+        )
+        .await
+        .map_err(|_| TransportError::ConnectionSetupTimeout {
+            peer: NodeEndpoint::from(peer_addr),
+            timeout: self.options.connection_setup_timeout,
+        })?
+        .ok_or_else(|| {
+            TransportError::InvalidHandshake(
+                "connection closed before its class binding".to_string(),
+            )
+        })?
+        .map_err(TransportError::from)?;
         let (request, respond) = first;
         let bound = self
             .complete_inbound_binding(
@@ -2443,7 +2463,7 @@ impl TransportState {
                     _ = peer.relay_owner.closed.cancelled() => break,
                     _ = self.force_close.cancelled() => break,
                     () = &mut health_probe => break,
-                    _ = sleep_until(certificate_expires_at) => {
+                    _ = nervix_primitives::declare_timer!(deadline, "A connection ends or drains when either certificate expires", sleep_until(certificate_expires_at)) => {
                         connection.graceful_shutdown();
                         draining = true;
                         continue;

@@ -247,16 +247,19 @@ impl SubscriptionReader {
         nervix_primitives::select! {
             biased;
             response = &mut incoming => response.change_context(RedisPubSubIngestorError::SubscriptionRead),
-            _ = sleep(quiet) => {
+            _ = nervix_primitives::declare_timer!(silence, "Sends PING after half the idle bound of silence, fails at the whole bound", sleep(quiet)) => {
                 let elapsed = || Report::new(idle.elapsed("waiting for subscription activity"))
                     .change_context(RedisPubSubIngestorError::IdleProbe);
                 if budget.remaining().is_zero() {
                     return Err(elapsed());
                 }
-                timeout(budget.remaining(), self.output.write_all(&redis::cmd("PING").get_packed_command()))
-                    .await.map_err(|_| elapsed())?
+                nervix_primitives::declare_timer!(
+                    deadline,
+                    "Sends the Redis idle probe within the remaining read budget",
+                    timeout(budget.remaining(), self.output.write_all(&redis::cmd("PING").get_packed_command())).await
+                ).map_err(|_| elapsed())?
                     .change_context(RedisPubSubIngestorError::IdleProbe)?;
-                timeout(budget.remaining(), &mut incoming).await.map_err(|_| elapsed())?
+                nervix_primitives::declare_timer!(deadline, "Bounds the wait by the operation's deadline", timeout(budget.remaining(), &mut incoming)).await.map_err(|_| elapsed())?
                     .change_context(RedisPubSubIngestorError::SubscriptionRead)
             }
         }

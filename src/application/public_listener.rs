@@ -212,7 +212,12 @@ impl PublicListener {
                     Ok::<_, Infallible>(response)
                 }),
             );
-            match nervix_primitives::time::timeout(settings.header_timeout(), &mut connection).await
+            match nervix_primitives::declare_timer!(
+                deadline,
+                "Bounds the wait by the operation's deadline",
+                nervix_primitives::time::timeout(settings.header_timeout(), &mut connection)
+            )
+            .await
             {
                 Ok(Ok(())) => {
                     let parts = connection.into_parts();
@@ -253,7 +258,9 @@ impl PublicListener {
             debug!(listener, %error, "a connection ended before its listener accepted it");
             return;
         }
-        self.retry = Some(Box::pin(sleep(self.settings.accept_retry_delay())));
+        self.retry = Some(Box::pin(
+            nervix_primitives::declare_timer!(retry, "Pause after a node-local accept failure", setting = "listener-accept-retry-delay" => sleep(self.settings.accept_retry_delay())),
+        ));
         self.failed_accepts = self.failed_accepts.checked_add(1).assured(
             "a listener retries an accept at most once per poll, so its failures in one run take \
              centuries to reach u64::MAX",

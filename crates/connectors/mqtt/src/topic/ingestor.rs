@@ -822,7 +822,13 @@ impl MqttTopicIngestorPlan {
                 .options
                 .set_session_mode(SessionMode::Clean);
             let budget = connection.eventloop.options.connect_timeout();
-            match timeout(budget, self.retire_connection(&mut connection)).await {
+            match nervix_primitives::declare_timer!(
+                deadline,
+                "Bounds the wait by the operation's deadline",
+                timeout(budget, self.retire_connection(&mut connection))
+            )
+            .await
+            {
                 Ok(result) => result,
                 Err(_) => Err(Report::new(MqttTopicIngestorError::RetirementDeadline {
                     budget,
@@ -1188,7 +1194,12 @@ impl MqttTopicIngestor {
             return Err(Report::new(MqttTopicIngestorError::BatchDeadline));
         };
         let gathering = Self::gather(publishes, &mut messages, request.max_messages, cancellation);
-        let gathered = timeout_at(deadline, gathering).await;
+        let gathered = nervix_primitives::declare_timer!(
+            cadence,
+            "Batch gather window",
+            timeout_at(deadline, gathering)
+        )
+        .await;
         match gathered {
             Ok(Ok(Gathered::Ready)) => Ok(IngestorBatch::Messages(messages)),
             Ok(Ok(Gathered::Cancelled)) => Ok(IngestorBatch::Interrupted { gathered: messages }),

@@ -666,7 +666,7 @@ impl Drop for ForcedRecoveryPreparations<'_> {
                                 "forced recovery preparation discard remains pending"
                             ),
                         }
-                        sleep(retry_interval).await;
+                        nervix_primitives::expect_lint!(nervix::undeclared_timer, "Resends the discard of a forced-recovery preparation, with no end but node stop. https://app.clickup.com/t/86bd9gtwp", sleep(retry_interval)).await;
                     }
                 });
             }
@@ -797,7 +797,13 @@ impl ForcedOwnershipRecoveryCoordinator<'_> {
                             };
                             response.map_err(OwnershipHandoffError::of_remote_rejection)
                         };
-                        match nervix_primitives::time::timeout_at(deadline, preparation).await {
+                        match nervix_primitives::declare_timer!(
+                            deadline,
+                            "Bounds the wait by the operation's deadline",
+                            nervix_primitives::time::timeout_at(deadline, preparation)
+                        )
+                        .await
+                        {
                             Ok(result) => result,
                             Err(_) => Err(Report::new(OwnershipHandoffError::BudgetPassed)),
                         }
@@ -1635,19 +1641,23 @@ impl SessionServiceImpl {
                     .to_string(),
             })
         })?;
-        let gate = nervix_primitives::time::timeout_at(
-            preparation_deadline,
-            self.engage_cluster_entity_gates(
-                ClusterEntityGateScope {
-                    domain,
-                    relays,
-                    targets,
-                    purpose: EntityGatePurpose::OwnershipHandoff,
-                    participants: EntityGateParticipants::AvailableAmong(&participants),
-                },
+        let gate = nervix_primitives::declare_timer!(
+            deadline,
+            "Bounds the wait by the operation's deadline",
+            nervix_primitives::time::timeout_at(
                 preparation_deadline,
-                impact.clone(),
-            ),
+                self.engage_cluster_entity_gates(
+                    ClusterEntityGateScope {
+                        domain,
+                        relays,
+                        targets,
+                        purpose: EntityGatePurpose::OwnershipHandoff,
+                        participants: EntityGateParticipants::AvailableAmong(&participants),
+                    },
+                    preparation_deadline,
+                    impact.clone(),
+                ),
+            )
         )
         .await
         .map_err(|_| {
@@ -2036,18 +2046,24 @@ impl SessionServiceImpl {
                             error = %format_args!("{error:#}"),
                             "ownership handoff participant confirmation is waiting for interconnect"
                         );
-                        sleep(
+                        nervix_primitives::expect_lint!(nervix::undeclared_timer, "Resends a handoff confirmation after a transport failure, within the preparation deadline. https://app.clickup.com/t/86bd9gtwp", sleep(
                             self.inner
                                 .operational
                                 .control_plane
                                 .entity_gate_release_retry_interval(),
-                        )
+                        ))
                         .await;
                     }
                 }
             }
         };
-        match nervix_primitives::time::timeout_at(deadline, confirmation).await {
+        match nervix_primitives::declare_timer!(
+            deadline,
+            "Bounds the wait by the operation's deadline",
+            nervix_primitives::time::timeout_at(deadline, confirmation)
+        )
+        .await
+        {
             Ok(result) => result,
             Err(_) => Err(OwnershipHandoffError::deadline(format!(
                 "timed out confirming ownership handoff participant node '{node}'"
@@ -2367,7 +2383,7 @@ impl SessionServiceImpl {
             }
             nervix_primitives::select! {
                 _ = self.inner.drain_support_shutdown.cancelled() => return,
-                _ = sleep(self.inner.operational.control_plane.entity_gate_release_retry_interval()) => {}
+                _ = nervix_primitives::expect_lint!(nervix::undeclared_timer, "Resends the discard of handoff preparations, with no end but node stop. https://app.clickup.com/t/86bd9gtwp", sleep(self.inner.operational.control_plane.entity_gate_release_retry_interval())) => {}
             }
         }
     }
@@ -2596,7 +2612,7 @@ impl SessionServiceImpl {
         if self
             .inner
             .drain_support_shutdown
-            .run_until_cancelled(sleep(self.inner.gossip_interval))
+            .run_until_cancelled(nervix_primitives::expect_lint!(nervix::undeclared_timer, "One-off start delay before the first reconciliation pass. https://app.clickup.com/t/86bd9gubh", sleep(self.inner.gossip_interval)))
             .await
             .is_none()
         {
@@ -2656,7 +2672,7 @@ impl SessionServiceImpl {
             }
             nervix_primitives::select! {
                 _ = self.inner.drain_support_shutdown.cancelled() => return,
-                _ = sleep(self.cluster_parameters().ownership_handoff_poll_interval()) => {}
+                _ = nervix_primitives::expect_lint!(nervix::undeclared_timer, "Rechecks leader tenure and member runs before reconciling ownership. https://app.clickup.com/t/86bd9gubh", sleep(self.cluster_parameters().ownership_handoff_poll_interval())) => {}
             }
         }
     }

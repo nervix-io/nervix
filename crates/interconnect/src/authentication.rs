@@ -191,7 +191,13 @@ impl TlsConfigBundle {
             .ensure_current(&self.certificate)
             .map_err(|error| TransportError::with_cause(error, TransportError::InvalidHandshake))?;
         let handshake = TlsAcceptor::from(StdArc::clone(&self.server_config)).accept(io);
-        let Ok(accepted) = timeout(setup_timeout, handshake).await else {
+        let Ok(accepted) = nervix_primitives::declare_timer!(
+            deadline,
+            "Bounds the wait by the operation's deadline",
+            timeout(setup_timeout, handshake)
+        )
+        .await
+        else {
             return Err(Report::new(TransportError::ConnectionSetupTimeout {
                 peer: NodeEndpoint::from(peer_addr),
                 timeout: setup_timeout,

@@ -206,18 +206,23 @@ impl<'a> LicensingClient<'a> {
             .json(&ChallengeRequest {
                 cluster_uid: cluster.identity.cluster_uid,
             });
-        timeout(self.budget, async {
-            let response = request.send().await.map_err(|error| {
-                Report::new(error.without_url()).change_context(LicensingRequestError::Transport)
-            })?;
-            if !response.status().is_success() {
-                let problem: ProblemDetails = self.body(response).await?;
-                return Err(Report::new(LicensingRequestError::Refused {
-                    kind: problem.kind,
-                }));
-            }
-            self.body(response).await
-        })
+        nervix_primitives::declare_timer!(
+            deadline,
+            "Bounds the wait by the operation's deadline",
+            timeout(self.budget, async {
+                let response = request.send().await.map_err(|error| {
+                    Report::new(error.without_url())
+                        .change_context(LicensingRequestError::Transport)
+                })?;
+                if !response.status().is_success() {
+                    let problem: ProblemDetails = self.body(response).await?;
+                    return Err(Report::new(LicensingRequestError::Refused {
+                        kind: problem.kind,
+                    }));
+                }
+                self.body(response).await
+            })
+        )
         .await
         .change_context(LicensingRequestError::Timeout)?
     }
@@ -360,38 +365,42 @@ impl<'a> LicensingClient<'a> {
                         format!("/v1/activations/{activation_id}/release")
                     }
                 };
-                timeout(self.budget, async {
-                    let response = self
-                        .client
-                        .post(
-                            self.environment
-                                .service()
-                                .join(&route)
-                                .assured("absolute protocol path"),
-                        )
-                        .header(reqwest::header::CONTENT_TYPE, "application/jose")
-                        .body(
-                            signed
-                                .as_ref()
-                                .verified("request was signed")
-                                .body
-                                .as_bytes()
-                                .to_vec(),
-                        )
-                        .send()
-                        .await
-                        .map_err(|error| {
-                            Report::new(error.without_url())
-                                .change_context(LicensingRequestError::Transport)
-                        })?;
-                    if !response.status().is_success() {
-                        let problem: ProblemDetails = self.body(response).await?;
-                        return Err(Report::new(LicensingRequestError::Refused {
-                            kind: problem.kind,
-                        }));
-                    }
-                    self.body(response).await
-                })
+                nervix_primitives::declare_timer!(
+                    deadline,
+                    "Bounds the wait by the operation's deadline",
+                    timeout(self.budget, async {
+                        let response = self
+                            .client
+                            .post(
+                                self.environment
+                                    .service()
+                                    .join(&route)
+                                    .assured("absolute protocol path"),
+                            )
+                            .header(reqwest::header::CONTENT_TYPE, "application/jose")
+                            .body(
+                                signed
+                                    .as_ref()
+                                    .verified("request was signed")
+                                    .body
+                                    .as_bytes()
+                                    .to_vec(),
+                            )
+                            .send()
+                            .await
+                            .map_err(|error| {
+                                Report::new(error.without_url())
+                                    .change_context(LicensingRequestError::Transport)
+                            })?;
+                        if !response.status().is_success() {
+                            let problem: ProblemDetails = self.body(response).await?;
+                            return Err(Report::new(LicensingRequestError::Refused {
+                                kind: problem.kind,
+                            }));
+                        }
+                        self.body(response).await
+                    })
+                )
                 .await
                 .change_context(LicensingRequestError::Timeout)?
             }
@@ -424,7 +433,7 @@ impl<'a> LicensingClient<'a> {
                         .assured("validated u32-seconds backoff fits u64 nanoseconds");
                     let jitter = Duration::from_nanos(nervix_crypto::random::u64() % nanos);
                     nervix_primitives::select! {
-                        _ = sleep(jitter) => {},
+                        _ = nervix_primitives::declare_timer!(retry, "Request retry backoff toward the licensing service", setting = "LICENSING_REQUEST_TIMEOUT, LICENSING_RETRY_BACKOFF_MAX" => sleep(jitter)) => {},
                         _ = self.service.inner.licensing_requests.refresh_requested(), if matches!(&operation, Operation::Refresh { .. }) => {},
                     }
                     let doubled = nervix_primitives::expect_lint!(
@@ -555,65 +564,71 @@ impl<'a> LicensingClient<'a> {
             .reserve(MemoryClass::Management, self.environment.document_bytes())
             .await
             .change_context(LicensingRequestError::Admission)?;
-        timeout(self.budget, async {
-            let challenge = self.challenge(cluster).await?;
-            let now = clock::observe(self.service.inner.runtime.fault_injection());
-            let request_id = clock::request_id(self.service.inner.runtime.fault_injection());
-            let ticket = StreamTicket {
-                common: self.common(cluster, &cluster.identity, request_id, challenge, now),
-                activation_id: activation.binding.activation_id,
-                state: CommittedState {
-                    applied_decision_revision: activation.decision.revision,
-                    applied_conditions_revision: activation.decision.conditions_revision,
-                    licensing_time: cluster.record.licensing_time.into_datetime(),
-                },
-            };
-            let ticket = Zeroizing::new(
-                signer
-                    .sign(ticket, self.environment.limits(), reservation)
-                    .await
-                    .change_context(LicensingRequestError::Signing)?,
-            );
-            let route = format!(
-                "/v1/activations/{}/events",
-                activation.binding.activation_id
-            );
-            let mut request = self
-                .client
-                .get(
-                    self.environment
-                        .service()
-                        .join(&route)
-                        .assured("the typed activation forms an absolute protocol path"),
-                )
-                .header(reqwest::header::ACCEPT, "text/event-stream")
-                .bearer_auth(&*ticket);
-            if let Some(revision) = last_event {
-                request = request.header("last-event-id", revision.to_string());
-            }
-            let response = request.send().await.map_err(|error| {
-                Report::new(error.without_url()).change_context(LicensingRequestError::Transport)
-            })?;
-            if !response.status().is_success() {
-                let problem: ProblemDetails = self.body(response).await?;
-                return Err(Report::new(LicensingRequestError::Refused {
-                    kind: problem.kind,
-                }));
-            }
-            let Some(content_type) = response.headers().get(reqwest::header::CONTENT_TYPE) else {
-                return Err(Report::new(LicensingRequestError::ContentType));
-            };
-            let content_type = content_type
-                .to_str()
-                .change_context(LicensingRequestError::ContentType)?;
-            let content_type = content_type
-                .parse::<mime::Mime>()
-                .change_context(LicensingRequestError::ContentType)?;
-            if content_type.essence_str() != "text/event-stream" {
-                return Err(Report::new(LicensingRequestError::ContentType));
-            }
-            Ok(response)
-        })
+        nervix_primitives::declare_timer!(
+            deadline,
+            "Bounds the wait by the operation's deadline",
+            timeout(self.budget, async {
+                let challenge = self.challenge(cluster).await?;
+                let now = clock::observe(self.service.inner.runtime.fault_injection());
+                let request_id = clock::request_id(self.service.inner.runtime.fault_injection());
+                let ticket = StreamTicket {
+                    common: self.common(cluster, &cluster.identity, request_id, challenge, now),
+                    activation_id: activation.binding.activation_id,
+                    state: CommittedState {
+                        applied_decision_revision: activation.decision.revision,
+                        applied_conditions_revision: activation.decision.conditions_revision,
+                        licensing_time: cluster.record.licensing_time.into_datetime(),
+                    },
+                };
+                let ticket = Zeroizing::new(
+                    signer
+                        .sign(ticket, self.environment.limits(), reservation)
+                        .await
+                        .change_context(LicensingRequestError::Signing)?,
+                );
+                let route = format!(
+                    "/v1/activations/{}/events",
+                    activation.binding.activation_id
+                );
+                let mut request = self
+                    .client
+                    .get(
+                        self.environment
+                            .service()
+                            .join(&route)
+                            .assured("the typed activation forms an absolute protocol path"),
+                    )
+                    .header(reqwest::header::ACCEPT, "text/event-stream")
+                    .bearer_auth(&*ticket);
+                if let Some(revision) = last_event {
+                    request = request.header("last-event-id", revision.to_string());
+                }
+                let response = request.send().await.map_err(|error| {
+                    Report::new(error.without_url())
+                        .change_context(LicensingRequestError::Transport)
+                })?;
+                if !response.status().is_success() {
+                    let problem: ProblemDetails = self.body(response).await?;
+                    return Err(Report::new(LicensingRequestError::Refused {
+                        kind: problem.kind,
+                    }));
+                }
+                let Some(content_type) = response.headers().get(reqwest::header::CONTENT_TYPE)
+                else {
+                    return Err(Report::new(LicensingRequestError::ContentType));
+                };
+                let content_type = content_type
+                    .to_str()
+                    .change_context(LicensingRequestError::ContentType)?;
+                let content_type = content_type
+                    .parse::<mime::Mime>()
+                    .change_context(LicensingRequestError::ContentType)?;
+                if content_type.essence_str() != "text/event-stream" {
+                    return Err(Report::new(LicensingRequestError::ContentType));
+                }
+                Ok(response)
+            })
+        )
         .await
         .change_context(LicensingRequestError::Timeout)?
     }

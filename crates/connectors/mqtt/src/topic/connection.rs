@@ -188,7 +188,13 @@ impl MqttDialer {
             let address = attempt.address;
             let share = attempt.budget;
             let connecting = rumqttc_core::connect_socket_addr(address, network.clone());
-            match timeout(share, connecting).await {
+            match nervix_primitives::declare_timer!(
+                deadline,
+                "Bounds the wait by the operation's deadline",
+                timeout(share, connecting)
+            )
+            .await
+            {
                 Ok(Ok(stream)) => return Ok(stream),
                 Ok(Err(error)) => {
                     failure = io::Error::new(error.kind(), format!("{address}: {error}"));

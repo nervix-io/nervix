@@ -358,9 +358,12 @@ impl HttpRequestIngestor {
             let sent = match self.reading {
                 ResponseReading::Whole { .. } => request.timeout(deadline.remaining()).send().await,
                 ResponseReading::Arriving { head, .. } => {
-                    let sent =
+                    let sent = nervix_primitives::declare_timer!(
+                        deadline,
+                        "Bounds the wait by the operation's deadline",
                         nervix_primitives::time::timeout(deadline.remaining(), request.send())
-                            .await;
+                    )
+                    .await;
                     let Ok(sent) = sent else {
                         return Err(Report::new(head.elapsed(FINAL_HEAD))
                             .change_context(HttpRequestIngestorError::Request));
@@ -471,7 +474,12 @@ impl IngestorPollBody for ArrivingResponseBody {
             idle.bound().saturating_sub(*silent_for)
         );
         let mut silence = SilenceWait::start(silent_for);
-        let read = nervix_primitives::time::timeout(left, response.chunk()).await;
+        let read = nervix_primitives::declare_timer!(
+            deadline,
+            "Bounds the wait by the operation's deadline",
+            nervix_primitives::time::timeout(left, response.chunk())
+        )
+        .await;
         let Ok(read) = read else {
             return Err(Report::new(idle.elapsed(NEXT_BODY_BYTES))
                 .change_context(HttpRequestIngestorError::ResponseBody)

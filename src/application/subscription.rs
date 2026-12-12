@@ -1202,9 +1202,9 @@ impl SessionServiceImpl {
                         node: target_node_id.clone(),
                     }));
                 }
-                () = nervix_primitives::time::sleep(
+                () = nervix_primitives::expect_lint!(nervix::undeclared_timer, "Re-asks a live peer after a transient transport failure. https://app.clickup.com/t/86bd9guby", nervix_primitives::time::sleep(
                     self.inner.operational.control_plane.membership_interval(),
-                ) => {}
+                )) => {}
             }
         }
     }

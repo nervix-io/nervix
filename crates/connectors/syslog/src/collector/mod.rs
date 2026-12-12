@@ -309,11 +309,15 @@ impl SyslogCollectorEmitter {
                         },
                         0,
                     );
-                    let connected = timeout(attempt.budget, async {
-                        let socket = UdpSocket::bind(local).await?;
-                        socket.connect(attempt.address).await?;
-                        Ok::<UdpSocket, std::io::Error>(socket)
-                    })
+                    let connected = nervix_primitives::declare_timer!(
+                        deadline,
+                        "Bounds the wait by the operation's deadline",
+                        timeout(attempt.budget, async {
+                            let socket = UdpSocket::bind(local).await?;
+                            socket.connect(attempt.address).await?;
+                            Ok::<UdpSocket, std::io::Error>(socket)
+                        })
+                    )
                     .await;
                     match connected {
                         Ok(Ok(socket)) => return Ok(SyslogSender::Udp(socket)),
@@ -335,7 +339,12 @@ impl SyslogCollectorEmitter {
                 let mut failures = Vec::new();
                 for attempt in budget.attempts(&addresses) {
                     nervix_primitives::task::consume_budget().await;
-                    let stream = timeout(attempt.budget, TcpStream::connect(attempt.address)).await;
+                    let stream = nervix_primitives::declare_timer!(
+                        deadline,
+                        "Bounds the wait by the operation's deadline",
+                        timeout(attempt.budget, TcpStream::connect(attempt.address))
+                    )
+                    .await;
                     match stream {
                         Ok(Ok(stream)) => {
                             stream.set_nodelay(true).map_err(Self::start_error)?;
@@ -362,11 +371,15 @@ impl SyslogCollectorEmitter {
                 let mut failures = Vec::new();
                 for attempt in budget.attempts(&addresses) {
                     nervix_primitives::task::consume_budget().await;
-                    let connected = timeout(attempt.budget, async {
-                        let stream = TcpStream::connect(attempt.address).await?;
-                        stream.set_nodelay(true)?;
-                        connector.connect(verified_name.clone(), stream).await
-                    })
+                    let connected = nervix_primitives::declare_timer!(
+                        deadline,
+                        "Bounds the wait by the operation's deadline",
+                        timeout(attempt.budget, async {
+                            let stream = TcpStream::connect(attempt.address).await?;
+                            stream.set_nodelay(true)?;
+                            connector.connect(verified_name.clone(), stream).await
+                        })
+                    )
                     .await;
                     match connected {
                         Ok(Ok(stream)) => return Ok(SyslogSender::Tls(Box::new(stream))),
@@ -501,7 +514,13 @@ impl SyslogCollectorEmitter {
         let Some(deadline) = self.write_timeout else {
             return write.await;
         };
-        match timeout(deadline.bound(), write).await {
+        match nervix_primitives::declare_timer!(
+            deadline,
+            "Bounds the wait by the operation's deadline",
+            timeout(deadline.bound(), write)
+        )
+        .await
+        {
             Ok(written) => written,
             Err(_) => Err(Self::write_elapsed(deadline)),
         }

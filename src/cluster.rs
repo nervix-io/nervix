@@ -1300,7 +1300,12 @@ impl InterconnectGossipTransport {
             }
         };
         if let Some(delay) = self.inner.fault_injection.gossip_send_delay(&node_id) {
-            nervix_primitives::unmodeled::time::sleep(delay).await;
+            nervix_primitives::declare_timer!(
+                pacing,
+                "Delays gossip delivery by the time supplied by the test",
+                nervix_primitives::unmodeled::time::sleep(delay)
+            )
+            .await;
         }
         let response = self
             .inner
@@ -1874,7 +1879,7 @@ impl ClusterHandle {
             remaining = ?remaining,
             "keeping gossip running until peers hear that this node is terminating"
         );
-        nervix_primitives::time::sleep(remaining).await;
+        nervix_primitives::expect_lint!(nervix::undeclared_timer, "Stopping node keeps gossiping two rounds so peers hear terminating. https://app.clickup.com/t/86bd72dnh", nervix_primitives::time::sleep(remaining)).await;
     }
 
     /// Whether gossip lists a live node besides this one.

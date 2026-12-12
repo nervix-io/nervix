@@ -90,7 +90,7 @@ impl RuntimeReconciliation {
                         return;
                     }
                 }
-                _ = nervix_primitives::time::sleep(self.retry_interval), if failed => {}
+                _ = nervix_primitives::expect_lint!(nervix::undeclared_timer, "Retry after a failed installation of the committed runtime state. https://app.clickup.com/t/86bd9gp8d", nervix_primitives::time::sleep(self.retry_interval)), if failed => {}
             }
         }
     }

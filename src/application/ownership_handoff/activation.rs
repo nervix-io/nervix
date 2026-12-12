@@ -114,16 +114,20 @@ impl SessionServiceImpl {
                 .await
         };
 
-        nervix_primitives::time::timeout_at(deadline, activation)
-            .await
-            .map_err(|_| {
-                OwnershipHandoffError::deadline(format!(
-                    "timed out waiting for {} '{}' to activate on node '{}'",
-                    request.entity.kind.as_str(),
-                    request.entity.identifier.as_str(),
-                    request.destination
-                ))
-            })?
+        nervix_primitives::declare_timer!(
+            deadline,
+            "Bounds the wait by the operation's deadline",
+            nervix_primitives::time::timeout_at(deadline, activation)
+        )
+        .await
+        .map_err(|_| {
+            OwnershipHandoffError::deadline(format!(
+                "timed out waiting for {} '{}' to activate on node '{}'",
+                request.entity.kind.as_str(),
+                request.entity.identifier.as_str(),
+                request.destination
+            ))
+        })?
     }
 
     async fn activate_planned_ownership_handoff(
@@ -461,7 +465,7 @@ impl SessionServiceImpl {
             nervix_primitives::select! {
                 biased;
                 _ = self.inner.drain_support_shutdown.cancelled() => return,
-                _ = nervix_primitives::time::sleep_until(round_end) => {}
+                _ = nervix_primitives::expect_lint!(nervix::undeclared_timer, "Completes a committed handoff whose activation failed. https://app.clickup.com/t/86bd9gubh", nervix_primitives::time::sleep_until(round_end)) => {}
                 () = observer.changed() => {}
             }
         }

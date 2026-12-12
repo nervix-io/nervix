@@ -2059,6 +2059,8 @@ The value is cluster policy, because every node must honor the same creation pro
 Existing users and admitted CREATE USER command executions retain their exact credential.
 Verification uses a persisted common work count that never falls below any cost the cluster has
 admitted, preserving equal work for known and unknown names across changes, restart and restore.
+Each node draws the salts used for the extra verification work when it starts. The stored salt
+and cost in each user's credential continue to determine the actual password check.
 [Cryptography](cryptography.md#password-credentials) owns the credential and workload contract.
 
 ## State Inspection Capabilities

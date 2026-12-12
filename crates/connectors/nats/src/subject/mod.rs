@@ -261,7 +261,12 @@ impl CoreWrites {
         let write = self.write(client, subject, records, &mut handed_over, &mut outcome);
         let written = match timeout {
             Some(timeout) => {
-                let bounded = nervix_primitives::time::timeout(timeout.bound(), write).await;
+                let bounded = nervix_primitives::declare_timer!(
+                    deadline,
+                    "Bounds the wait by the operation's deadline",
+                    nervix_primitives::time::timeout(timeout.bound(), write)
+                )
+                .await;
                 match bounded {
                     Ok(written) => written,
                     Err(_elapsed) => Err(Self::elapsed(timeout)),
@@ -421,7 +426,12 @@ impl CoreWrites {
         if let CoreBuffer::Empty = self.pending {
             return Ok(EmitterFinish::NothingHeld);
         }
-        let flushed = nervix_primitives::time::timeout_at(deadline, self.flush(client)).await;
+        let flushed = nervix_primitives::declare_timer!(
+            deadline,
+            "Bounds the wait by the operation's deadline",
+            nervix_primitives::time::timeout_at(deadline, self.flush(client))
+        )
+        .await;
         match flushed {
             Ok(Ok(())) => Ok(EmitterFinish::Flushed),
             Ok(Err(error)) => {

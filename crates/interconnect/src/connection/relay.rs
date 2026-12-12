@@ -210,7 +210,7 @@ impl TransportState {
                 .min(deadline);
             nervix_primitives::select! {
                 _ = self.admission_closed.cancelled() => return,
-                _ = sleep_until(retry_at) => {}
+                _ = nervix_primitives::expect_lint!(nervix::undeclared_timer, "A dropped delivery asks its receiver to cancel until the answer is terminal. https://app.clickup.com/t/86bd7cnbk", sleep_until(retry_at)) => {}
             }
             let doubled = nervix_primitives::expect_lint!(
                 nervix::hidden_tunable,
@@ -700,7 +700,12 @@ impl TransportState {
             let deadline = next;
             let timer = async move {
                 if let Some(deadline) = deadline {
-                    nervix_primitives::time::sleep_until(deadline).await;
+                    nervix_primitives::declare_timer!(
+                        silence,
+                        "Receiver reports unadmitted deliveries alive to their registrars",
+                        nervix_primitives::time::sleep_until(deadline)
+                    )
+                    .await;
                 } else {
                     std::future::pending::<()>().await;
                 }
@@ -782,7 +787,7 @@ impl TransportState {
             nervix_primitives::select! {
                 _ = self.admission_closed.cancelled() => return,
                 _ = changed => {},
-                _ = nervix_primitives::time::sleep(shortest.sweep_interval()) => {},
+                _ = nervix_primitives::declare_timer!(deadline, "Sweep that forgets relay items past their retention", nervix_primitives::time::sleep(shortest.sweep_interval())) => {},
             }
         }
     }
@@ -968,14 +973,18 @@ impl TransportState {
             request.headers(),
             self.executor.limits().relay_encoded_bytes.as_u64(),
         )?;
-        let reading = timeout_at(
-            held_until,
-            read_body_to_decode(
-                &self.executor,
-                MemoryClass::Relay,
-                declared,
-                request.into_body(),
-            ),
+        let reading = nervix_primitives::declare_timer!(
+            deadline,
+            "Bounds the wait by the operation's deadline",
+            timeout_at(
+                held_until,
+                read_body_to_decode(
+                    &self.executor,
+                    MemoryClass::Relay,
+                    declared,
+                    request.into_body(),
+                ),
+            )
         );
         let reading = async { Ok::<_, Report<TransportError>>(reading.await) };
         let received = match until_reset(&mut respond, reading).await? {
@@ -988,6 +997,13 @@ impl TransportState {
                     .await;
             }
         };
+        #[cfg_attr(
+            nervix_lint,
+            nervix::timer(
+                deadline,
+                reason = "Decoding a held relay grant request shares its admission deadline"
+            )
+        )]
         let decoding = timeout_at(
             held_until,
             wire::decode_rkyv_within::<RelayGrantRequest>(
@@ -1152,7 +1168,11 @@ impl TransportState {
             parent: &grant_trace,
             "relay grant memory wait started"
         );
-        let charging = timeout_at(held_until, self.executor.reserve(MemoryClass::Relay, whole));
+        let charging = nervix_primitives::declare_timer!(
+            deadline,
+            "Bounds the wait by the operation's deadline",
+            timeout_at(held_until, self.executor.reserve(MemoryClass::Relay, whole))
+        );
         let charging = async { Ok::<_, Report<TransportError>>(charging.await) };
         let charged = until_reset(&mut respond, charging).await;
         if let Some(started) = started {
@@ -1290,7 +1310,7 @@ impl TransportState {
         self.tasks.spawn(async move {
             nervix_primitives::select! {
                 _ = expiry.cancelled() => {}
-                _ = sleep(grant_lifetime) => {
+                _ = nervix_primitives::declare_timer!(deadline, "One timer task per relay grant ends the grant at the delivery's ceiling", sleep(grant_lifetime)) => {
                     expiring_owner.expire_grant(grant_id, Instant::now());
                 }
             }
