@@ -130,6 +130,7 @@ class InventoryTests(unittest.TestCase):
                 "loom": "loom",
                 "shuttle": "shuttle",
                 "turmoil": "turmoil",
+                "kani": "kani",
                 "deloxide": "deloxide",
                 "client-conformance": "client-conformance",
                 "licensing-smoke": "licensing-smoke",

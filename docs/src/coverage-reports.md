@@ -299,7 +299,10 @@ server owner. The `shuttle`, `loom` and `turmoil` jobs first build their produce
 coverage-native-extras-build` and publish their kache cache, so a check that fails or reaches the
 job's time limit keeps what its build stored. The jobs upload `lcov.info`, `completion.json`,
 `executions.jsonl`, `export.log` and model evidence as `coverage-native-extras`, `coverage-shuttle`,
-`coverage-loom` and `coverage-turmoil`, whatever the verdict. The [ordinary workspace
+`coverage-loom` and `coverage-turmoil`, whatever the verdict. The `kani` job, which runs only for a
+pull request labeled `kani`, is no producer: a proof establishes its claim for every input within
+its bounds rather than executing lines, so neither the ordinary report nor the full union reads its
+results, which stay in its own `kani-results` artifact. The [ordinary workspace
 report](#the-ordinary-workspace-report) merges ordinary collections only; mode reports describe
 modeled or diagnostic execution and retain separate attribution, which the [full workspace
 union](#the-full-workspace-union) keeps when it combines them. `just coverage-shuttle <output>
@@ -613,14 +616,15 @@ across runner, producer and artifact changes.
 
 Producer jobs retain sampled CPU utilization, steal time, used memory and swap with their build
 and execution evidence. Tests, scenarios and fuzz shards record their load directly; native
-extras, Shuttle, Loom, Turmoil, diagnostic evidence and workload lanes, client conformance and the
-independent Loom weakening shards use `.github/actions/runner-load` around their workloads. Its
-finish phase runs after failure too, waits at most ten seconds for the recorder, and requires its
-summary before uploading `runner-load-<job>`; diagnostic selections and weakening shards append
-their matrix identity so their artifacts cannot overwrite one another. The workflow contract tests
-of `just test-coverage-full` hold every producer job of the ordinary report and of the union, and
-both qualification jobs, to that recording. These are measurements of the runner, including build
-and service memory, rather than individual-process peak RSS. Workflow step times and collection
+extras, Shuttle, Loom, Turmoil, diagnostic evidence and workload lanes, client conformance, the
+independent Loom weakening shards and the Kani proofs use `.github/actions/runner-load` around
+their workloads. Its finish phase runs after failure too, waits at most ten seconds for the
+recorder, and requires its summary before uploading `runner-load-<job>`; diagnostic selections and
+weakening shards append their matrix identity so their artifacts cannot overwrite one another. The
+workflow contract tests of `just test-coverage-full` hold every producer job of the ordinary report
+and of the union, and the Loom weakening shards, client conformance and the Kani proofs, whose
+budgets the same measurements size, to that recording. These are measurements of the runner,
+including build and service memory, rather than individual-process peak RSS. Workflow step times and collection
 records delimit producer work. Instrumented timings measure collection cost; runtime performance
 claims still require ordinary builds on the same host. Recording the load of a weakening or replay
 does not make that altered-source execution coverage evidence.

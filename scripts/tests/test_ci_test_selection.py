@@ -487,7 +487,7 @@ class CheckWorkflowSelectionTests(unittest.TestCase):
     def test_mode_labels_remain_independent_of_ordinary_prose_exclusion(self) -> None:
         for job, label in (("client-conformance", "client-conformance"),
                            ("shuttle", "shuttle"), ("loom", "loom"),
-                           ("loom-qualification", "loom"), ("turmoil", "turmoil")):
+                           ("loom-qualification", "loom"), ("turmoil", "turmoil"), ("kani", "kani")):
             with self.subTest(job=job):
                 self.assertIn(f"if: contains(github.event.pull_request.labels.*.name, '{label}')", self.job(job))
 

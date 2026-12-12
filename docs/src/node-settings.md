@@ -413,12 +413,16 @@ whole-transfer deadlines and the explicit maintained OpenRaft configuration.
 Each incarnation's claim also records its resolved control-plane, session, client-link, trace export
 and web console capabilities. `DESCRIBE CLUSTER` reports those values for live and departed nodes.
 Reconcile cadences are exported locally as `nervix_control_plane_cadence_seconds{operation="..."}`;
-`membership` and `scheduling` identify their respective passes. A cadence changes when that node
-restarts. It changes neither the cluster's accepted Models nor an existing operation's deadline.
+`membership` and `scheduling` identify their respective passes. Resource replication instead wakes
+when the committed catalog, node availability or leadership changes. Only a copy whose fetch or
+local installation failed waits for `--control-plane-resource-replication-retry-interval`, which
+defaults to one second. A node capability changes when that node restarts. It changes neither the
+cluster's accepted Models nor an existing operation's deadline.
 
 | Capability | Default |
 | --- | --- |
-| Membership, scheduling, resource replication and application-health rounds | 1s |
+| Membership, scheduling and application-health rounds | 1s |
+| Retry after a resource fetch or local installation failed | 1s |
 | Transaction/archive sweep and leadership-sync retry | 250ms |
 | Runtime-state admission, installation and capability-announcement retry | 500ms |
 | Restore-staging sweep and interconnect TLS reload | 1s |
