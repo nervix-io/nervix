@@ -151,7 +151,7 @@ async fn a_carrying_cpu_job_tells_its_owner_while_it_waits() {
     let reporting = executor.reporting_waits_to(&waits);
     let charge = executor
         .try_reserve(DataKind::Completion, 1)
-        .expect("the relay class has room");
+        .expect("the node's total has room");
     let carrying = nervix_primitives::task::spawn(async move {
         let mut home = None;
         reporting

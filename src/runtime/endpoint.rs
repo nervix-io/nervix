@@ -726,12 +726,15 @@ impl Runtime {
         .held_in(self.executor());
         let (root, completion) = binding.handles.tracked_root();
         let mut root = PayloadRoot::new(root);
+        // The listener reserved the body as new work from a source before it read it, and holds
+        // that room until the request ends: its decoding is accepted work.
         let mut decoding = BatchDecoding::new(
             &binding.codec,
             [BatchPayload::Lent(payload)],
             self.ingest_group_row_bound(),
             binding.decode_rejections.refused_bytes(&binding.ingestor),
-        );
+        )
+        .reserving_as(nervix_execution::DataKind::Completion);
         let mut runs = Vec::new();
         let mut refused = None;
         let mut dispatched = Ok(());
@@ -847,12 +850,12 @@ impl Runtime {
     /// Decodes and dispatches the body of one unacknowledged request, its messages in groups of
     /// the normal size while the rest of it is decoded.
     ///
-    /// A message whose decoding finds every data-path permit held, or the relay class without room
-    /// for its next piece, waits, whatever its transport. A later quiesce decision does not take
-    /// back a message its quiesce let dispatch; the message ends unprocessed only when its
-    /// ingestor's intake ends, which a graceful stop does only after the message. A body its codec
-    /// refused, at its start or after the messages before the failure, is consumed as a decode
-    /// rejection.
+    /// A message whose decoding finds every data-path permit held, or Data and the Completion
+    /// Extra without room for its next piece, waits, whatever its transport. A later quiesce
+    /// decision does not take back a message its quiesce let dispatch; the message ends
+    /// unprocessed only when its ingestor's intake ends, which a graceful stop does only after the
+    /// message. A body its codec refused, at its start or after the messages before the failure,
+    /// is consumed as a decode rejection.
     async fn dispatch_endpoint_binding(
         &self,
         lifetime: &endpoint_route_table::EndpointBinding<EndpointIngestBinding>,
@@ -871,12 +874,15 @@ impl Runtime {
         )
         .held_in(self.executor());
         let metadata = payload.first_metadata_row();
+        // The listener reserved the message as new work from a source before it read it, and
+        // holds that room until the message is answered: its decoding is accepted work.
         let mut decoding = BatchDecoding::new(
             &binding.codec,
             [BatchPayload::Lent(payload.payload())],
             self.ingest_group_row_bound(),
             binding.decode_rejections.refused_bytes(&binding.ingestor),
-        );
+        )
+        .reserving_as(nervix_execution::DataKind::Completion);
         let mut runs = Vec::new();
         let mut rejected = false;
         loop {

@@ -551,9 +551,9 @@ one total, and extras that let some kinds of request go past Data.
 
 | Kind | What it reserves for | How far it may take the total | When it is served |
 | --- | --- | --- | --- |
-| Source | What a source brings in: an ingestor's read and its decoding, an endpoint's request input, a client producer's batch, a generator's output, a lookup's file | Data | Last |
+| Source | What a source brings in: the decoding of an ingestor's read, an endpoint's request input, a client producer's credit, a generator's output, a lookup's file | Data | Last |
 | Arriving | A batch arriving from another node: a receiver's relay grant and the read of its grant request | Data | After accepted work |
-| Completion | Finishing work the node accepted: programs, models, guests, windows, ingest groups, the decoding of a received body | Data and the Data Completion Extra | First |
+| Completion | Finishing work the node accepted: programs, models, guests, windows, ingest groups, the decoding of a received body, of an endpoint request's body and of a client producer's batch | Data and the Data Completion Extra | First |
 | Transfer | Transfers between nodes on either node: encoding a batch to send, the interconnect's relay frames, acknowledgement watches and record storage, a cancellation's fence | Data and the Transfer Extra | First |
 | Emitting | Sends to external systems: an emitter's encoding | Data and the Emitting Extra | First |
 | Quiesce | Work a quiesce does itself | Data and the Quiesce Extra | First |
@@ -564,6 +564,12 @@ to accepted work first, then to arriving batches, then to sources, and each kind
 served in the order they asked. A request of one accepted kind whose extra has no room does not hold
 back another accepted kind, and while any accepted work waits, nothing without an extra is served.
 `try_reserve` and `Reservation::try_grow_to` never overtake a waiting request.
+
+Input is admitted once, as new work from a source, at the point where it waits holding nothing:
+before an endpoint reads a request's body, before a client producer's credit is granted, and, for
+an ingestor, when it decodes what it read, which holds the ingestor back from reading more. Work
+that then follows on input whose room is already held, the decoding of a request's body or of a
+credited batch, is accepted work, so it never waits behind sources while that room is held.
 
 A reservation keeps how many of its bytes its extra let it take past Data, and gives exactly those
 back to that extra when it ends or narrows. Whenever memory frees and the extras' use adds up to more

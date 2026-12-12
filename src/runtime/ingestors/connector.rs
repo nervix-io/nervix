@@ -970,7 +970,7 @@ impl RuntimeIngestorHost {
     /// Decodes an acknowledged batch into ingest groups of its own and dispatches them, returning
     /// the acknowledgement the batch's ingestor waits on.
     ///
-    /// When every data-path permit is held, or the relay class has no room for a payload's next
+    /// When every data-path permit is held, or the node's total has no room for a payload's next
     /// piece, the batch waits and is never refused: its ingestor takes nothing further from its
     /// transport, `maintenance` keeps the transport serviced, and the waiting batch counts as work
     /// its unit admitted. Its `ACK TIMEOUT` starts only once it is dispatched. Until its first run
@@ -1191,7 +1191,7 @@ impl RuntimeIngestorHost {
     /// open ingest group, and accepts it there.
     ///
     /// Its ingestor cannot present the batch again, so when every data-path permit is held, or the
-    /// relay class has no room for a payload's next piece, the batch waits and is never refused:
+    /// node's total has no room for a payload's next piece, the batch waits and is never refused:
     /// its ingestor takes nothing further from its transport, `maintenance` keeps the transport
     /// serviced, and the waiting batch counts as work its unit admitted. Until its first run of
     /// messages is decoded, the wait ends when the ingestor stops, which leaves the batch's
@@ -1440,7 +1440,7 @@ impl RuntimeIngestorHost {
     /// Delivers an unacknowledged payload the quiesce control let dispatch under `decided`, and
     /// answers whether its messages entered the ingest group.
     ///
-    /// When every data-path permit is held, or the relay class has no room for a piece of it, the
+    /// When every data-path permit is held, or the node's total has no room for a piece of it, the
     /// payload waits and is never refused: its ingestor takes nothing further from its transport,
     /// `maintenance` keeps the transport serviced, and the waiting payload counts as work its unit
     /// admitted. Until its first run of messages is decoded, the wait ends when the ingestor stops,
@@ -1915,7 +1915,7 @@ impl RuntimeIngestorHost {
     /// delivered one.
     ///
     /// Its sender gave the buffer ownership of a retained payload. Its decoding waits for a permit
-    /// of the node's data-path semaphore, and for room in the relay class, rather than being
+    /// of the node's data-path semaphore, and for room in the node's total, rather than being
     /// refused, and the payload stays retained, counted with its bytes, until its first run of
     /// messages is decoded. A shutdown or a new quiesce before then ends that wait and leaves the
     /// payload at the front of the buffer, so it is delivered first when the buffer drains again.

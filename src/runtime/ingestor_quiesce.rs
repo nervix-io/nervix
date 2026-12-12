@@ -2582,7 +2582,7 @@ mod tests {
                 let waiter = executor.clone();
                 let queued_charge = executor
                     .try_reserve(nervix_execution::DataKind::Completion, 1)
-                    .assured("the relay class has room for one more byte");
+                    .assured("the node's total has room for one more byte");
                 let queued = nervix_primitives::task::spawn(async move {
                     announce_once_pending(
                         waiter.run_behind(
@@ -2681,7 +2681,7 @@ mod tests {
 
                 let charge = executor
                     .try_reserve(nervix_execution::DataKind::Completion, 1)
-                    .assured("the relay class has room for one more byte");
+                    .assured("the node's total has room for one more byte");
                 let unfolding = executor.run_behind(
                     CpuSemaphore::DataPath,
                     charge,
@@ -2798,7 +2798,7 @@ mod tests {
 
                 let charge = executor
                     .try_reserve(nervix_execution::DataKind::Completion, 1)
-                    .assured("the relay class has room for one more byte");
+                    .assured("the node's total has room for one more byte");
                 let unfolding = executor.run_behind(
                     CpuSemaphore::DataPath,
                     charge,

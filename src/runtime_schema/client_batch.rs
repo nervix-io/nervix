@@ -258,9 +258,11 @@ impl CompiledSchema {
     /// batch of this schema within `limits`; anything else is refused with the defect it has,
     /// checked before the columns it describes are allocated wherever the framing allows.
     ///
-    /// The decode runs behind the data-path semaphore under a relay charge. A full relay class
-    /// holds the batch back until it has room: the producer's link takes nothing further meanwhile,
-    /// which is the backpressure its client sees.
+    /// The decode runs behind the data-path semaphore under a reservation of accepted work: the
+    /// producer's credit already holds the batch's bytes in Data as new work from a source, so the
+    /// decode never waits behind sources while the credit holds that room. A node whose Data and
+    /// Completion Extra are full holds the batch back until room frees: the producer's link takes
+    /// nothing further meanwhile, which is the backpressure its client sees.
     pub async fn decode_client_batch(
         &self,
         executor: &Executor,
@@ -282,7 +284,7 @@ impl CompiledSchema {
             .assured("a batch within its producer's byte grant is far below half of u64::MAX")
             .min(decoded_limit);
         let reservation = executor
-            .reserve(DataKind::Source, charge)
+            .reserve(DataKind::Completion, charge)
             .await
             .change_context(ClientBatchError::Busy)?;
         let expected = StdArc::clone(&self.arrow_schema);

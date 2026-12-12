@@ -958,9 +958,9 @@ impl TransportState {
         request: Request<RecvStream>,
         mut respond: server::SendResponse<Bytes>,
     ) -> Result<(), Report<TransportError>> {
-        // A full relay class holds the grant back, as it holds back every charge: the request is
+        // A full Data holds the grant back, as it holds back every arriving batch: the request is
         // read and decoded under one charge, and once it is known the operation's whole charge is
-        // waited for while the grant holds nothing of the class. The sender declares how long the
+        // waited for while the grant holds nothing of the total. The sender declares how long the
         // grant may be held, the longest it waits between asks. A grant still without room by then
         // is answered with the capacity refusal the sender holds its delivery back on and asks
         // again with, so the hold never outlasts the wait its sender declared. The sender's reset

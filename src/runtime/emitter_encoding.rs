@@ -207,8 +207,8 @@ impl EmitterConnector for EncodedRecordEmitter {
 }
 
 impl EmitterConnectorContext {
-    /// Run one encoding behind the node's data-path semaphore, under a relay charge of `bytes` of
-    /// input.
+    /// Run one encoding behind the node's data-path semaphore, under an emitting charge of `bytes`
+    /// of input.
     ///
     /// A codec whose transformations run a JAQ program can take any time per row, so its encoding
     /// never runs on the emitter's own task; it runs behind the data-path semaphore beside other

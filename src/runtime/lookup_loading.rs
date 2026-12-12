@@ -430,13 +430,13 @@ fn without_carriage_return(line: &[u8]) -> &[u8] {
     }
 }
 
-/// A line longer than the read buffer, read whole and counted in the relay class.
+/// A line longer than the read buffer, read whole and counted in the node's total.
 struct LongLine {
     /// The line, without its line end.
     bytes: Vec<u8>,
     /// The file's bytes the line takes, its line end included.
     consumed: u64,
-    /// The relay class's charge for the line's bytes.
+    /// The charge in the node's total for the line's bytes.
     charge: Reservation,
 }
 
@@ -708,9 +708,9 @@ impl LookupFileReading<'_> {
     }
 
     /// Reads line `number`, which starts `start` bytes into the file and is longer than the read
-    /// buffer, counting it in the relay class as it grows. A growth the class has no room for now
+    /// buffer, counting it in the node's total as it grows. A growth Data has no room for now
     /// gives the line and its charge back, waits for room for what the line has reached, and reads
-    /// it again; only a line larger than the whole class is refused.
+    /// it again; only a line larger than all of Data is refused.
     async fn read_long_line(&self, start: u64, number: usize) -> LookupRuntimeResult<LongLine> {
         match self.read_long_line_counted(start).await {
             Ok(long) => Ok(long),

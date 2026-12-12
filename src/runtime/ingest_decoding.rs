@@ -126,6 +126,9 @@ pub(in crate::runtime) struct BatchDecoding<'p> {
     /// The most bytes one value of a payload read value by value may take, when the statement
     /// that reads the payloads bounds it.
     value_limit: Option<ValueLimit>,
+    /// The kind of work the decoding reserves in the node's total: new work from a source, unless
+    /// its caller already holds the payloads' room.
+    kind: DataKind,
 }
 
 impl<'p> BatchDecoding<'p> {
@@ -160,7 +163,17 @@ impl<'p> BatchDecoding<'p> {
             history: PieceHistory::default(),
             refused_bytes,
             value_limit: None,
+            kind: DataKind::Source,
         }
+    }
+
+    /// Reserves the decoding of every payload as `kind`. A source's read decodes as new work from
+    /// a source, which holds the source back while Data has no room. A payload the node already
+    /// admitted, whose room its caller holds, such as an endpoint request's body, decodes as
+    /// accepted work, so it never waits behind sources while it holds that room.
+    pub(in crate::runtime) fn reserving_as(mut self, kind: DataKind) -> Self {
+        self.kind = kind;
+        self
     }
 
     /// Bounds every value of each payload a codec reads value by value by `limit`: a larger value
@@ -223,16 +236,12 @@ impl<'p> BatchDecoding<'p> {
                 self.start(collector, payload, next);
                 continue;
             }
-            // A schemaful payload is decoded at once, as the one message it holds, and its decoding
-            // is new work from a source: it first reserves the payload's bytes in Data, holding
-            // nothing while it waits, so a node whose Data has no room holds its source back here,
-            // as an unfolding does for each piece it reads.
+            // A schemaful payload is decoded at once, as the one message it holds. Its decoding
+            // first reserves the payload's bytes in the node's total, holding nothing while it
+            // waits, as an unfolding does for each piece it reads: a source's read waits here while
+            // Data has no room, which holds the source back.
             let payload_bytes: u64 = next.bytes().len().arch_into();
-            let charge = match runtime
-                .executor()
-                .reserve(DataKind::Source, payload_bytes)
-                .await
-            {
+            let charge = match runtime.executor().reserve(self.kind, payload_bytes).await {
                 Ok(charge) => charge,
                 Err(report) => {
                     let AdmissionError::ExceedsBudget { .. } = report.current_context() else {
@@ -293,7 +302,11 @@ impl<'p> BatchDecoding<'p> {
                 self.current = Some(PayloadInProgress {
                     payload,
                     bytes,
-                    decoding: Some(decoding.with_value_limit(self.value_limit)),
+                    decoding: Some(
+                        decoding
+                            .with_value_limit(self.value_limit)
+                            .reserving_as(self.kind),
+                    ),
                     ran: false,
                 });
             }

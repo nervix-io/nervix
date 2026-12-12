@@ -118,6 +118,9 @@ pub(crate) struct PayloadDecoding {
     codec: Arc<CompiledCodec>,
     program: Arc<CompiledJaqProgram>,
     input: DecodingInput,
+    /// The kind of work its charges are in the node's total: new work from a source, unless its
+    /// caller already holds the payload's room, as an endpoint holds an admitted request's body.
+    kind: DataKind,
 }
 
 enum DecodingInput {
@@ -526,6 +529,7 @@ impl PayloadDecoding {
             codec: codec.clone(),
             program,
             input,
+            kind: DataKind::Source,
         })
     }
 
@@ -552,6 +556,14 @@ impl PayloadDecoding {
         if let DecodingInput::Streaming(input) = &mut self.input {
             input.value_limit = limit;
         }
+        self
+    }
+
+    /// Charges the decoding's work in the node's total as `kind`. A payload whose room its caller
+    /// already holds decodes as accepted work, so it never waits behind sources for room while it
+    /// holds its own.
+    pub(crate) fn reserving_as(mut self, kind: DataKind) -> Self {
+        self.kind = kind;
         self
     }
 
@@ -798,7 +810,7 @@ impl PayloadDecoding {
         let value = self.next_value();
         self.input = DecodingInput::Ended;
         let cause = Report::new(AdmissionError::ExceedsBudget {
-            class: Charge::from(DataKind::Source).as_str(),
+            class: Charge::from(self.kind).as_str(),
             requested,
             capacity,
         })
@@ -1344,7 +1356,7 @@ impl PayloadDecoding {
     /// Runs the next job of the payload in `decoding` behind the node's data-path semaphore, and
     /// hands back the messages it produced with the charge that holds them.
     ///
-    /// Each attempt charges the relay class for the piece it reads, waiting for room while it
+    /// Each attempt reserves the piece it reads in the node's total, waiting for room while it
     /// holds nothing, takes that piece from `source`, the payload the decoding was started for, and
     /// grows the charge as the job holds values and messages, never waiting for room. An attempt
     /// that keeps nothing gives everything back and runs again: under a larger charge, which this
@@ -1372,20 +1384,18 @@ impl PayloadDecoding {
             let state = decoding
                 .as_mut()
                 .verified("a caller asks for a set only of a payload it decodes");
+            let kind = state.kind;
             let span = match state.choose_piece(executor, limit.messages, ceiling) {
                 PieceChoice::Read(span) => span,
                 PieceChoice::Done(set) => {
                     return Ok(ChargedSet {
                         set,
-                        charge: executor.charge_nothing(DataKind::Source),
+                        charge: executor.charge_nothing(kind),
                     });
                 }
             };
             let piece_bytes: u64 = span.bytes.arch_into();
-            let reservation = match executor
-                .reserve(DataKind::Source, share.max(piece_bytes))
-                .await
-            {
+            let reservation = match executor.reserve(kind, share.max(piece_bytes)).await {
                 Ok(reservation) => reservation,
                 Err(report) => {
                     let AdmissionError::ExceedsBudget {
@@ -1405,7 +1415,7 @@ impl PayloadDecoding {
                     let set = state.refused(requested, capacity);
                     return Ok(ChargedSet {
                         set,
-                        charge: executor.charge_nothing(DataKind::Source),
+                        charge: executor.charge_nothing(kind),
                     });
                 }
             };
@@ -1444,7 +1454,7 @@ impl PayloadDecoding {
                 }
                 UnfoldStep::Again => {}
                 UnfoldStep::Short { needed } => {
-                    share = executor.next_share(DataKind::Source, reservation.bytes(), needed);
+                    share = executor.next_share(kind, reservation.bytes(), needed);
                 }
                 UnfoldStep::Cancelled => {
                     return Err(SourcedStop::Decoding(DecodingStopped::Cancelled));
@@ -1472,7 +1482,7 @@ impl PayloadDecoding {
                 PieceChoice::Read(span) => {
                     let piece =
                         Bytes::copy_from_slice(&payload[span.start..span.start + span.bytes]);
-                    let mut charge = executor.charge_nothing(DataKind::Source);
+                    let mut charge = executor.charge_nothing(decoding.kind);
                     let limit = SetLimit {
                         messages: usize::MAX,
                         before_position: None,
@@ -1480,9 +1490,9 @@ impl PayloadDecoding {
                     match decoding.unfold_piece(&piece, limit, &mut charge, None) {
                         UnfoldStep::Unfolded(set) => set,
                         UnfoldStep::Again => continue,
-                        step => panic!(
-                            "the test executor's relay class holds every test payload: {step:?}"
-                        ),
+                        step => {
+                            panic!("the test executor's Data holds every test payload: {step:?}")
+                        }
                     }
                 }
                 PieceChoice::Done(set) => set,

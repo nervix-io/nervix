@@ -615,12 +615,12 @@ async fn columns_that_break_their_type_are_invalid_data() {
     );
 }
 
-/// A node whose Data is full holds a batch back until room frees and then decodes it: a full Data
-/// is no reason to answer the producer `Busy`.
+/// A node whose Data and Completion Extra are full holds a batch back until room frees and then
+/// decodes it: a full node is no reason to answer the producer `Busy`.
 #[nervix_primitives::test]
 async fn a_node_whose_data_is_full_holds_the_batch_until_room_frees() {
     let executor = Executor::default();
-    let held = crate::runtime::fill_room_for(&executor, DataKind::Source);
+    let held = crate::runtime::fill_room_for(&executor, DataKind::Completion);
     let body = stream(&arrow_schema(), &[batch_of(arrow_schema(), &[1])]);
     let schema = schema();
     let mut decoding =
@@ -629,10 +629,10 @@ async fn a_node_whose_data_is_full_holds_the_batch_until_room_frees() {
         nervix_primitives::time::timeout(std::time::Duration::from_millis(200), decoding.as_mut())
             .await
             .is_err(),
-        "a full Data holds the batch back instead of answering it busy"
+        "a full node holds the batch back instead of answering it busy"
     );
     drop(held);
     decoding
         .await
-        .assured("the batch decodes once Data has room");
+        .assured("the batch decodes once the node has room");
 }

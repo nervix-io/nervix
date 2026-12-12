@@ -709,7 +709,7 @@ fn bolero_relay_messages_reach_the_receiver_whole() {
             let snapshot = executor.snapshot();
             assert_eq!(
                 snapshot.data.total_bytes, 0,
-                "no relay charge outlives its message"
+                "no transfer charge outlives its message"
             );
             assert_eq!(
                 snapshot.management_memory.reserved_bytes, 0,
@@ -1199,7 +1199,7 @@ fn bolero_damaged_relay_messages_fail_typed_or_decode_to_a_message() {
             let snapshot = executor.snapshot();
             assert_eq!(
                 snapshot.data.total_bytes, 0,
-                "no relay charge outlives its bytes"
+                "no transfer charge outlives its bytes"
             );
         });
 }

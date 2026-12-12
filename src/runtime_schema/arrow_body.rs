@@ -931,7 +931,7 @@ async fn decode_body(
         }
         _ => decode_scratch(encoded, decoded_limit),
     };
-    // A relay body waits for its scratch while it holds nothing else of the relay class. A
+    // A relay body waits for its scratch while it holds nothing else of the node's total. A
     // snapshot section draws its scratch from the bulk share its operation holds, so a section
     // its share cannot cover reports the shortfall its operation waits for while holding nothing.
     let reservation = match contract.carriage {

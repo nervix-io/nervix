@@ -810,6 +810,49 @@ async fn a_schemaful_payload_waits_for_room_in_data_before_it_is_decoded() {
     );
 }
 
+/// A payload the node already admitted, whose room its caller holds, such as an endpoint
+/// request's body, decodes as accepted work: on a node whose Data is full it takes the Completion
+/// Extra instead of waiting behind sources for room while it holds its own.
+#[nervix_primitives::test]
+async fn an_admitted_payload_decodes_within_the_completion_extra_when_data_is_full() {
+    let runtime = Runtime::default();
+    let held =
+        crate::runtime::fill_room_for(runtime.executor(), nervix_execution::DataKind::Source);
+    let codec = grouped_event_codec();
+    let payload: &[u8] = br#"{"user_id":1}"#;
+    let mut collector = decoding_collector();
+    let mut decoding = BatchDecoding::new(
+        &codec,
+        [BatchPayload::Lent(payload)],
+        1_024,
+        RefusedPayloadBytes::Discard,
+    )
+    .reserving_as(nervix_execution::DataKind::Completion);
+
+    let event = decoding
+        .next(&runtime, &mut collector)
+        .await
+        .expect("the test executor admits every job");
+
+    assert!(
+        matches!(
+            event,
+            DecodeEvent::Run {
+                payload: 0,
+                messages: 1
+            }
+        ),
+        "{event:?}"
+    );
+    let memory = runtime.executor().data_memory();
+    assert_eq!(
+        memory.extra_grants_of(nervix_execution::DataExtra::Completion),
+        1
+    );
+    assert_eq!(memory.waits_of(nervix_execution::DataKind::Completion), 0);
+    drop(held);
+}
+
 /// A schemaful payload larger than all of Data could never be decoded, so it is refused at once as
 /// a value its codec cannot hold, as an unfolding refuses one.
 #[nervix_primitives::test]
