@@ -15,7 +15,7 @@
 use std::{num::NonZeroU64, time::Duration};
 
 use bytes::Bytes;
-use meticulous::{OptionExt as _, ResultExt as _};
+use meticulous::OptionExt as _;
 use nervix_execution::{Executor, MemoryClass};
 use nervix_model_harness::shuttle::check_interleavings;
 use nervix_models::{
