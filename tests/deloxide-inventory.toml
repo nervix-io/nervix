@@ -4467,6 +4467,10 @@ workloads = [
 ]
 
 [[owner]]
+gap = "The total's admission lock is taken by a request that finds the total at Data or other requests waiting, by a release or a quiesce engagement while something waits, by the release of a grant that went past Data, and by every snapshot of the total for metrics and DESCRIBE CLUSTER. A waiting request's grant and its withdrawal take the admission lock and then the request's own lock, the one nested order in this file, never the reverse. No registered workload holds a node at Data, so the lane reaches no waiting request and not that nested order; the Shuttle checks in data::shuttle_checks race a release, a hold's end, an engagement and a withdrawal against waiting requests over this owner. The lane makes no lock-order claim about this file."
+path = "crates/execution/src/data.rs"
+
+[[owner]]
 gap = "Interruption of the consensus lane's worker between simulated callbacks belongs to the mutually exclusive Turmoil mode. Native blocking-task teardown before its first callback is not deterministically reached by these public scenarios. Native workloads reach the lane's normal FIFO admission, cancellation and draining; the ordinary interrupted-worker regression covers selected and waiting destructor cleanup without claiming tracked-lock interleavings."
 path = "crates/execution/src/workers.rs"
 workloads = [
