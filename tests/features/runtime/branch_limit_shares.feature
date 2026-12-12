@@ -35,7 +35,7 @@ Feature: MAX BRANCHES is a parametrizer's total, and each partition holds its sh
         FROM ingress MODE ACK MAX 1 ACK TIMEOUT 30s
         ON QUIESCE REJECT RETRY AFTER 1s DECODE USING notification_codec
         TO notifications INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE DEDUPLICATOR first_seen FROM notifications
         DEDUPLICATE ON input.seq MAX TIME 10m PARAMETRIZED BY by_tenant
         TO first_notifications INHERIT ALL FLUSH IMMEDIATE;
@@ -135,7 +135,7 @@ Feature: MAX BRANCHES is a parametrizer's total, and each partition holds its sh
         FROM ingress MODE ACK MAX 1 ACK TIMEOUT 30s
         ON QUIESCE REJECT RETRY AFTER 1s DECODE USING notification_codec
         TO notifications INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     Then within "30s" DESCRIBE PARAMETRIZER "by_tenant" on node "<reader>" contains
@@ -279,7 +279,7 @@ Feature: MAX BRANCHES is a parametrizer's total, and each partition holds its sh
         FROM ingress MODE ACK MAX 1 ACK TIMEOUT 30s
         ON QUIESCE REJECT RETRY AFTER 1s DECODE USING notification_codec
         TO notifications INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     Then within "30s" DESCRIBE PARAMETRIZER "by_tenant" on node "<reader>" contains
@@ -374,7 +374,7 @@ Feature: MAX BRANCHES is a parametrizer's total, and each partition holds its sh
         MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 5s
         ON QUIESCE SUSPEND DECODE USING event_codec
         TO events INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     Then within "60s" every instance of ingestor "inherited_reader" reports running and ready on its scheduled owner
