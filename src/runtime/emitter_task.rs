@@ -2211,9 +2211,11 @@ impl EmitterBatchContext<'_> {
         }
     }
 
-    /// Sends every row of `batch` an earlier attempt left unresolved to the emitter's message-error
-    /// policy, each with the class and operation of `failure`, `reason` as its message and
-    /// `external_code` as the outside system's code.
+    /// Sends every row of `batch` an earlier attempt left unresolved to the emitter's error arms,
+    /// each with the class and operation of `failure`, `reason` as its message and `external_code`
+    /// as the outside system's code. A batch that can no longer name those rows fails as a whole,
+    /// refusing only the acknowledgements it still owes: a row an earlier attempt resolved keeps
+    /// its answer.
     async fn fail_unresolved_rows(
         &self,
         batch: EmitterPublishBatch,
@@ -2233,7 +2235,7 @@ impl EmitterBatchContext<'_> {
             Ok(inputs) => inputs,
             Err(error) => {
                 self.report_batch_failure(
-                    batch.relay_batch().acks.iter(),
+                    batch.owed_acks(),
                     MessageErrorClass::INTERNAL,
                     &error.change_context(EmitterRuntimeError::SplitFailedBatch {
                         publish_failure: reason,
@@ -2242,12 +2244,11 @@ impl EmitterBatchContext<'_> {
                 return;
             }
         };
-        let messages = match batch.into_relay_batch().try_into_messages() {
+        let messages = match batch.into_failed_messages() {
             Ok(messages) => messages,
-            Err(error) => {
-                let failure = *error;
+            Err(failure) => {
                 self.report_batch_failure(
-                    failure.preserved.acks.iter(),
+                    failure.owed.iter(),
                     MessageErrorClass::INTERNAL,
                     &failure
                         .error
