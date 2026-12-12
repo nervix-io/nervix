@@ -711,7 +711,7 @@ impl Runtime {
                     changed.is_ok() && !*shutdown_rx.borrow()
                 }
                 _ = replication.next_announcement() => true,
-                _ = sleep(poll_interval) => true,
+                _ = nervix_primitives::expect_lint!(nervix::undeclared_timer, "Replica sync trigger (hybrid). https://app.clickup.com/t/86bd9gucu", sleep(poll_interval)) => true,
             }
         }
     }
@@ -2450,7 +2450,8 @@ impl Runtime {
         };
         let catalog = self.branch_checkpoint_catalog(&placement);
         let state = Arc::new(
-            ReplicatedDeduplicatorState::new(placement.clone(), initial)?.cataloged(&catalog),
+            ReplicatedDeduplicatorState::counted(placement.clone(), initial, self)?
+                .cataloged(&catalog),
         );
         self.inner
             .replicated_deduplicator_states
@@ -2491,7 +2492,7 @@ impl Runtime {
             );
             state
         };
-        let parallelism = self.executor().snapshot().data_cpu.workers;
+        let parallelism = self.executor().snapshot().data_path.permits;
         let assignment = match self.running_offset_originator(&placement) {
             Some(unit) => ReplicatedKafkaOffsetState::bind_running(
                 &state,
@@ -2601,11 +2602,12 @@ impl Runtime {
                 return Err(error.change_context(failure));
             }
         };
-        let state = ReplicatedMaterializedRelayState::restored(
+        let state = ReplicatedMaterializedRelayState::restored_counted(
             self.next_materialized_inspection_instance(),
             placement.clone(),
             schema.clone(),
             restored,
+            self,
         );
         self.inner
             .restored_materialized_stream_states
@@ -2644,10 +2646,11 @@ impl Runtime {
         } else {
             let state = match prepared {
                 Some((_, prepared)) => prepared,
-                None => Arc::new(ReplicatedMaterializedRelayState::new(
+                None => Arc::new(ReplicatedMaterializedRelayState::counted(
                     self.next_materialized_inspection_instance(),
                     placement.clone(),
                     schema,
+                    self,
                 )),
             };
             self.inner
@@ -2663,7 +2666,7 @@ impl Runtime {
             &state,
             roles,
             local_node,
-            self.executor().snapshot().data_cpu.workers,
+            self.executor().snapshot().data_path.permits,
         )
     }
 
@@ -2729,6 +2732,11 @@ impl Runtime {
         let state = Arc::new(
             ReplicatedInferencerState::new(placement.clone(), initial, plan, executor)
                 .await?
+                .account(self, |generation, memory| {
+                    if let Some(generation) = &generation.value {
+                        memory.add_private(generation.generation.held_bytes());
+                    }
+                })
                 .cataloged(&catalog),
         );
         self.publish_state_replication_route(
@@ -2787,7 +2795,8 @@ impl Runtime {
         };
         let catalog = self.branch_checkpoint_catalog(&placement);
         let state = Arc::new(
-            ReplicatedWindowProcessorState::new(placement.clone(), initial).cataloged(&catalog),
+            ReplicatedWindowProcessorState::counted(placement.clone(), initial, self)
+                .cataloged(&catalog),
         );
         self.inner
             .replicated_window_processor_states

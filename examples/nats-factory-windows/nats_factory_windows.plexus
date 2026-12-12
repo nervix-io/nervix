@@ -136,8 +136,7 @@ CREATE NATS SUBJECT INGESTOR nats_machine_signals
         sensor = lower(trim(message.sensor)),
         unit = lower(trim(message.unit))
     PARAMETRIZED BY by_site SET site = message.site
-    FLUSH EACH 250ms MAX BATCH SIZE 32kb
-  ON GENERAL ERROR LOG;
+    FLUSH EACH 250ms MAX BATCH SIZE 32kb;
 
 CREATE DEDUPLICATOR intake_quality_gate
   FROM signals_by_site
@@ -232,8 +231,7 @@ CREATE NATS SUBJECT EMITTER nats_signal_windows
     MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ON LOST IN FLIGHT RESEND
     ENCODE USING signal_window_codec
   INHERIT ALL
-  FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-  ON GENERAL ERROR LOG;
+  FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
 
 CREATE NATS SUBJECT EMITTER nats_site_critical_signals
   FROM site_critical_signals
@@ -242,8 +240,7 @@ CREATE NATS SUBJECT EMITTER nats_site_critical_signals
     MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ON LOST IN FLIGHT RESEND
     ENCODE USING machine_signal_codec
   INHERIT ALL
-  FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-  ON GENERAL ERROR LOG;
+  FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
 
 CREATE NATS SUBJECT EMITTER nats_battery_alerts
   FROM battery_alerts
@@ -252,8 +249,7 @@ CREATE NATS SUBJECT EMITTER nats_battery_alerts
     MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ON LOST IN FLIGHT RESEND
     ENCODE USING machine_signal_codec
   INHERIT ALL
-  FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-  ON GENERAL ERROR LOG;
+  FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
 
 COMMIT;
 

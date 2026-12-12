@@ -77,7 +77,7 @@ use nervix_client_wire::{
     SubscriptionRefusal, SubscriptionType, SuggestRequest, UnsubscribeDisposition,
     UnsubscribeOutcome, UnsubscribeRequest, VerifiedFrame, WireDecodeError, WireEncodeError,
 };
-use nervix_execution::{CpuClass, ExecutionError, MemoryClass};
+use nervix_execution::{CpuForm, CpuSemaphore, ExecutionError, MemoryClass};
 use nervix_models::{
     CommandExecutionReference, CreateSubscription, DeleteSubscription, DomainName,
     TransactionInspectionRequest, UserName,
@@ -294,7 +294,7 @@ enum QueuedReply {
 enum ReplyEncodingFailure {
     /// The reply does not fit the session limits.
     Encoding(Report<WireEncodeError>),
-    /// The bulk workers did not run the job: the node is stopping, or the job failed.
+    /// The executor did not run the job: the node is stopping, or the job failed.
     Workers(Report<ExecutionError>),
 }
 
@@ -407,7 +407,7 @@ impl SessionShared {
         }
         nervix_primitives::select! {
             biased;
-            _ = sleep_until(deadline) => Err(StateInspectionRejection::Deadline),
+            _ = nervix_primitives::declare_timer!(deadline, "Bounds the wait by the operation's deadline", sleep_until(deadline)) => Err(StateInspectionRejection::Deadline),
             sent = self.send_frame(frame) => sent.map_err(|_| StateInspectionRejection::OwnerUnavailable),
         }
     }
@@ -494,8 +494,9 @@ impl SessionShared {
         queued
     }
 
-    /// Encodes a reply. Potentially large reports use the bulk workers and memory class. Small
-    /// replies are encoded in place.
+    /// Encodes a reply. A reply carrying an impact report can be large, so it is encoded behind the
+    /// control semaphore under the bulk memory class; every other reply is small and encoded in
+    /// place.
     async fn encode_reply(
         &self,
         reply: Reply,
@@ -533,8 +534,8 @@ impl SessionShared {
         let reservation = executor.charge_nothing(MemoryClass::Bulk);
         let limits = *self.limits();
         let encoded = executor
-            .run_cpu(
-                CpuClass::Bulk,
+            .run(
+                CpuForm::Behind(CpuSemaphore::Control),
                 reservation,
                 move |_charge, _cancellation| {
                     encode_presented_state_reply(reply, &limits, state_format)

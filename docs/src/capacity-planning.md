@@ -40,6 +40,13 @@ One live branch can hold the following at each graph node that belongs to the br
 depth depends on arrivals during the system-owned 100 µs window. See the
 [authoritative flush rule and tuning guidance](plexus-overview.md).
 
+For deduplicators, reorderers, correlators, windows, materialized relays and inferencer state
+tensors, the node's `state` holder includes resident state and its in-memory publications.
+Keep the total and the per-step figures in view together. If a window and a correlator both
+retain a row from one 8 MiB input buffer, each shows 8 MiB shared and the total includes 8 MiB
+once. The buffer stays in the total while an older publication still holds it. State stored in
+the embedded database sits outside the held-memory total.
+
 WASM code compilation is shared while mutable guest state is not. See
 [Module Sharing And Branch Memory](wasm-processor-guests.md#module-sharing-and-branch-memory).
 
@@ -48,35 +55,33 @@ state run behind the node's data-path semaphore, which has one permit for each C
 graph of such work can keep every CPU of the node busy. Heavy UDF, JAQ or model use then shares the
 CPUs with everything else the node runs, the control plane included, so size the node's CPUs for it.
 A native UDF that never returns permanently holds the one data-path permit it took, and never a
-worker or a permit other work needs. See the
+permit other work needs. See the
 [UDF watchdog consequences](udfs.md#nulls-errors-and-volatility).
 
 ## Bounded Execution And Transient Memory
 
 Every variable-size encode, decode, validation, hash, compilation and program execution a node
-runs off its asynchronous runtime is admitted into one of three CPU classes or behind one of two
-CPU semaphores, and is charged against a reserved byte budget before it allocates. Each class and
-each semaphore has its own admission, so work saturating one cannot take the places another is
-entitled to.
-
-| Class | Concurrent jobs | Work |
-| --- | --- | --- |
-| Control | 1 | Control-plane and consensus work: heartbeats, votes, acknowledgements, administrative replies |
-| Data | Share of remaining CPUs | Per-message relay body encoding, decoding and validation, expressions over batches above 1,024 messages, and ingest branch preparation |
-| Bulk | Share of remaining CPUs | Whole-transfer work: resource archives, large read results, and compiling UDFs, WASM modules, protobuf descriptors and ONNX models |
+runs is charged against a reserved byte budget before it allocates, and runs in the form chosen
+for its operation. Small, bounded work runs inline on the asynchronous runtime, and loops over
+records, rows, keys or chunks run there cooperatively, in units of at most 64 KiB or 1,024 items
+with a yield between them. CPU work that cannot yield runs behind one of three CPU semaphores. Each
+semaphore has its own permits, so work saturating one cannot take the permits of another.
 
 | Semaphore | Concurrent jobs | Work |
 | --- | --- | --- |
-| Data path | One for each CPU | Operator-supplied code the node cannot bound: UDF-bearing expressions, JAQ transformations, inferencer model runs and the render of a WASM guest's state |
+| Data path | One for each CPU | Data-plane and interconnect work above 64 KiB that cannot yield, such as relay body and interconnect message encoding and decoding, client batch decoding, expressions over batches above 1,024 messages and ingest branch preparation; and operator-supplied code the node cannot bound: UDF-bearing expressions, JAQ transformations, inferencer model runs and the render of a WASM guest's state |
+| Control | 1 | Heavy control-plane work that cannot yield: compiling UDFs, WASM modules and protobuf descriptors, inspecting ONNX models, licensing verification, restore parsing, planning and conversion, backup section captures and state-inspection captures |
 | Password | 1 | Password hashing and verification for users being created or authenticated |
 
-Control reserves its own admission first. Data and bulk divide the remaining CPU claim, with one
-place each on small nodes; the classes' total is at most the larger of CPU count and three. A job
-behind a semaphore waits for a permit holding no thread and runs on a protected blocking thread once
-granted one. The data-path permits come on top of the classes, so under full load operator code
-shares the node's CPUs with the classes' work, the control plane included.
-[Execution Capabilities](node-settings.md#execution-capabilities) lists the per-class CPU worker
-settings, the permit settings and their validation.
+A job behind a semaphore waits for a permit holding no thread and runs on a protected blocking
+thread once granted one. Nothing has CPU priority, so under full load control work shares the
+node's CPUs with operator code and every other job. Consensus traffic and every interconnect
+exchange other than a state inspection's page never take a control permit, so they never queue
+behind a compile. A page answers a statement, so its frames and bodies wait for the control permit,
+never behind the data work whose state it reads.
+[Execution Capabilities](node-settings.md#execution-capabilities) lists the permit settings and
+their validation, and [Where CPU Work Runs](execution-primitives.md#where-cpu-work-runs) which
+operation runs in which form.
 
 Ordinary file and database jobs use the shared blocking threads directly. The number of
 outstanding calls follows the number of submitting owners. Each branch state writer awaits
@@ -85,7 +90,7 @@ their existing byte reservations. An Iceberg emitter awaits a staging or read-ba
 issuing its next one. These call sites keep their own deadlines or cancellation lifetimes.
 
 The consensus store keeps a single ordered lane. The node's blocking ceiling includes
-protected capacity for it, for every admitted CPU job and for every semaphore permit. Blocking driver calls first take a
+protected capacity for it and for every semaphore permit. Blocking driver calls first take a
 permit on one node-wide semaphore. The connector limit and the thread ceiling are resolved
 together so there is room for two ordinary file or database calls with all connector permits
 occupied. See [Execution Capabilities](node-settings.md#execution-capabilities) for the sizing rule.
@@ -97,17 +102,16 @@ installation charges are detailed in [Backup And Restore Architecture](backup-an
 
 An ONNX binding inspection reserves one bulk chunk (`--execution-bulk-chunk-bytes`, at most
 64 KiB by default) from the bulk budget for sequential native-image preparation. That buffer is
-read and released on the admitted worker, with cancellation checked between reads. Its
-thirty-second deadline includes waiting for that memory, the worker
-queue, image preparation and the native session's build, metadata extraction and release. ONNX
+read and released behind the control semaphore, with cancellation checked between reads. Its
+thirty-second deadline includes waiting for that memory, for a control permit, image preparation and the native session's build, metadata extraction and release. ONNX
 Runtime's own heap remains outside this buffer charge; the inspection's session keeps no working
 memory, since it never runs the model. Only an absolute `ORT_DYLIB_PATH` naming a
 regular file receives the read hint; other library discovery and load failures remain the external
 loader's responsibility. Kernel I/O and native calls cannot be preempted by dropping their awaiter;
 a running job retains its charge until it returns and checks cancellation between bounded reads.
 
-What an inferencer's charges cover: loading a branch's session is charged only an admission token
-on the bulk workers, and each model run is charged its working set from the relay pool, the mapped
+What an inferencer's charges cover: loading a branch's session behind the data-path semaphore is
+charged only an admission token of the bulk memory class, and each model run is charged its working set from the relay pool, the mapped
 input, the native copy the model reads, its public outputs and any carried state. The model each
 session holds stays outside every executor budget for as long as its branch lives, once for each
 branch, and so do the intermediate tensors a run computes. `WORKING MEMORY RELEASED` frees
@@ -115,11 +119,10 @@ those when the run ends; `WORKING MEMORY RETAINED` keeps up to the largest run's
 next run. Size node memory for the models and retained working memory of the branches a node runs,
 beyond the executor ceilings below.
 
-Each CPU class and each semaphore has its own admission count. A job that finds every worker busy,
-or every permit held, waits for one, in the order it asked, and nothing bounds how many jobs wait.
-Busy workers, held permits and a full memory class are backpressure on the machine's resources,
-never a reason to refuse work: every job waits for a worker or a permit and every charge waits for
-room, requests included. An HTTP endpoint body, a statement or an inspection waits within its own limit
+Each semaphore has its own admission count. A job that finds every permit held waits for one, in
+the order it asked, and nothing bounds how many jobs wait. Held permits and a full memory class are
+backpressure on the machine's resources, never a reason to refuse work: every job waits for a permit
+and every charge waits for room, requests included. An HTTP endpoint body, a statement or an inspection waits within its own limit
 (the request's lifetime or the statement's deadline) exactly as the unfolding of a payload an
 ingestor handed over, relay and subscription deliveries, the answer of an interconnect request
 whose handler already ran, checkpoints, consensus storage and lifecycle steps do. Only an operation
@@ -352,6 +355,10 @@ defaults.
   storage.
   `DESCRIBE CLUSTER` and `SHOW NODES` show the same figures for every live node, each read when the
   command asks that node. See [Bounds and deadlines](connector-contract.md#bounds-and-deadlines).
+- `nervix_graph_node_private_state_bytes` and `nervix_graph_node_shared_state_input_bytes`
+  show which graph steps retain state on each server. Use these when the `state` line grows.
+  Private bytes identify the state structures and allocations each step owns. Shared bytes
+  identify how much input the step keeps alive.
 - `nervix_jemalloc_allocated_bytes`, `nervix_jemalloc_active_bytes`, and
   `nervix_jemalloc_resident_bytes` show process-memory pressure from every workload on the node
   except ONNX Runtime, which allocates its sessions' models and working memory through the C
@@ -374,7 +381,7 @@ For runtime ownership and snapshot boundaries, see [Data Plane](data-plane.md). 
 metric families and cardinality policy, see
 [Metrics And Observability](metrics-and-observability.md).
 
-An inferencer with `STATE` retains one immutable native F32 generation per branch. Snapshot publication shares that generation by pointer; sealing copies values only at a checkpoint boundary on a charged bulk CPU worker. The declared state, shape vectors and derived rkyv framing must fit one configured snapshot section. `CREATE` refuses a larger declaration before storage; runtime preparation repeats the bound check. Encoding and restoration charge their bounded temporary buffers separately from the branch's native state.
+An inferencer with `STATE` retains one immutable native F32 generation per branch. Snapshot publication shares that generation by pointer; sealing copies values only at a checkpoint boundary, as a charged job behind the data-path semaphore. The declared state, shape vectors and derived rkyv framing must fit one configured snapshot section. `CREATE` refuses a larger declaration before storage; runtime preparation repeats the bound check. Encoding and restoration charge their bounded temporary buffers separately from the branch's native state.
 
 Transport, DNS and consensus local capacities are described in
 [Node Settings](node-settings.md#transport-resolver-and-database-capacities). The startup memory

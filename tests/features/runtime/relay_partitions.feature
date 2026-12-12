@@ -140,15 +140,13 @@ Feature: Relay partitions
         INHERIT ALL
         PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
 
       CREATE ZEROMQ PUSH EMITTER partitioned_notifications_out
         FROM notifications TO partitioned_out MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s
         ENCODE USING notification_codec
         INHERIT ALL
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
 
       START;
       """
@@ -343,8 +341,7 @@ Feature: Relay partitions
         INHERIT ALL
         PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
 
       CREATE GENERATOR synth_notifications
         USING MATERIALIZED STATE notifications
@@ -472,8 +469,7 @@ Feature: Relay partitions
         INHERIT ALL
         PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
 
       START;
       """
@@ -576,8 +572,7 @@ Feature: Relay partitions
         INHERIT ALL
         PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
 
       CREATE HTTP ENDPOINT INGESTOR http_short_lived
         FROM short_ingress MODE NO ACK
@@ -586,8 +581,7 @@ Feature: Relay partitions
         INHERIT ALL
         PARAMETRIZED BY by_tenant_short
         SET tenant = message.tenant
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
 
       START;
       """
@@ -728,8 +722,7 @@ Feature: Relay partitions
         INHERIT ALL
         PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
 
       CREATE HTTP ENDPOINT INGESTOR http_flowing
         FROM flowing_ingress MODE NO ACK
@@ -738,8 +731,7 @@ Feature: Relay partitions
         INHERIT ALL
         PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
 
       START;
       """
@@ -840,8 +832,7 @@ Feature: Relay partitions
         INHERIT ALL
         PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
 
       START;
       """
@@ -942,8 +933,7 @@ Feature: Relay partitions
         INHERIT ALL
         PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
 
       START;
       """

@@ -65,11 +65,11 @@ impl NodeLossJudge {
                 ),
                 _ = async {
                     match next_transition {
-                        Some(transition) => sleep_until(transition).await,
+                        Some(transition) => nervix_primitives::declare_timer!(silence, "Wake at the instant a run's standing changes by silence", sleep_until(transition)).await,
                         None => std::future::pending::<()>().await,
                     }
                 } => {}
-                _ = sleep(self.cadence) => {}
+                _ = nervix_primitives::expect_lint!(nervix::undeclared_timer, "Safety-net cadence that \"notices a change of leadership or of the recorded members\". https://app.clickup.com/t/86bd9gp8d", sleep(self.cadence)) => {}
             }
         }
     }

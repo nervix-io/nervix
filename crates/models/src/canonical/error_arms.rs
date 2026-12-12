@@ -57,7 +57,8 @@ impl ErrorArms {
         Ok(texts)
     }
 
-    /// One clause per arm, which a route or an emitter writes after its flush.
+    /// One clause per arm, which a route writes after its flush and a node before its first route
+    /// (an emitter, after its flush).
     pub(super) fn clauses(&self) -> error_stack::Result<Vec<Clause>, CanonicalPlexusError> {
         let texts = self.arm_texts()?;
         Ok(texts.into_iter().map(Clause::line).collect())
@@ -76,7 +77,7 @@ impl ErrorArms {
 }
 
 impl ErrorArmsAlteration {
-    /// The change as an `ALTER ROUTE TO` of a route, or an `ALTER` of an emitter, writes it.
+    /// The change as an `ALTER ROUTE TO` of a route, or an `ALTER` of a node, writes it.
     pub fn to_canonical_plexus(&self) -> error_stack::Result<String, CanonicalPlexusError> {
         match self {
             Self::Add { arm, position } => {

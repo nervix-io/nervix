@@ -4,6 +4,103 @@
 
 use crate::Acquisition;
 
+/// Clock operations by defining module or inherent receiver. The same operation has the
+/// same family across ordinary and model backends.
+pub fn timer_family(owner: &str, operation: &str) -> Option<&'static str> {
+    match operation {
+        "sleep" | "sleep_until" | "interval" | "interval_at" | "timeout" | "timeout_at"
+            if owner.starts_with("tokio::time::") || owner == "shuttle_tokio_impl_inner::time" =>
+        {
+            Some("async")
+        }
+        "sleep" | "park_timeout" | "park_timeout_ms"
+            if owner == "std::thread"
+                || owner.starts_with("std::thread::")
+                || owner == "shuttle_std::thread"
+                || owner == "shuttle::thread" =>
+        {
+            Some("thread")
+        }
+        "recv_timeout" | "recv_deadline"
+            if matches!(
+                owner,
+                "std::sync::mpsc::Receiver"
+                    | "std::sync::mpmc::Receiver"
+                    | "crossbeam_channel::channel::Receiver"
+                    | "shuttle_std::sync::mpsc::Receiver"
+                    | "shuttle::sync::mpsc::Receiver"
+            ) =>
+        {
+            Some("receive")
+        }
+        "wait_timeout" | "wait_timeout_ms" | "wait_timeout_while" | "wait_for"
+        | "wait_while_for" | "wait_until" | "wait_while_until"
+            if matches!(
+                owner,
+                "std::sync::poison::condvar::Condvar"
+                    | "loom::sync::condvar::Condvar"
+                    | "parking_lot::condvar::Condvar"
+                    | "nervix_primitives::sync::blocking::tracked::Condvar"
+                    | "shuttle_std::sync::condvar::Condvar"
+                    | "shuttle::sync::condvar::Condvar"
+            ) =>
+        {
+            Some("condition")
+        }
+        operation
+            if owner == "web_sys::features::gen_Window::Window" && window_timer(operation) =>
+        {
+            Some("browser")
+        }
+        "set_interval_with_handle" if owner.starts_with("leptos_dom::helpers") => Some("browser"),
+        "wait_time_seconds" | "set_wait_time_seconds"
+            if owner == "aws_sdk_sqs::operation::receive_message::builders::ReceiveMessageFluentBuilder" =>
+        {
+            Some("driver")
+        }
+        "request_batch" if owner == "async_nats::jetstream::consumer::Consumer" => Some("driver"),
+        "after" if owner == "nervix_server::runtime::branch_buffering::RuntimeWake" => {
+            Some("runtime_wake")
+        }
+        "poll"
+            if matches!(
+                owner,
+                "rdkafka::consumer::base_consumer::BaseConsumer"
+                    | "rdkafka::consumer::stream_consumer::StreamConsumer"
+                    | "rdkafka::consumer::base_consumer::PartitionQueue"
+                    | "rdkafka::producer::base_producer::BaseProducer"
+                    | "crossterm::event"
+            ) =>
+        {
+            Some("driver")
+        }
+        _ => None,
+    }
+}
+
+/// The Window binding generates one method for each supported handler and arity.
+fn window_timer(operation: &str) -> bool {
+    let Some(handler) = operation
+        .strip_prefix("set_timeout_")
+        .or_else(|| operation.strip_prefix("set_interval_"))
+    else {
+        return false;
+    };
+    if matches!(
+        handler,
+        "with_callback"
+            | "with_str"
+            | "with_callback_and_timeout_and_arguments"
+            | "with_str_and_timeout_and_unused"
+    ) {
+        return true;
+    }
+    let arity = handler
+        .strip_prefix("with_callback_and_timeout_and_arguments_")
+        .or_else(|| handler.strip_prefix("with_str_and_timeout_and_unused_"));
+    matches!(arity, Some("0" | "1" | "2" | "3" | "4" | "5" | "6" | "7"))
+}
+
 pub fn acquisition(receiver: &str, defining_crate: &str, operation: &str) -> Option<Acquisition> {
     // The resolved lock_api operation acquires the selected raw mutex, including parking_lot and Shuttle backends. Access through get_mut or a held guard adds no acquisition.
     if matches!(
@@ -240,11 +337,11 @@ pub fn may_acquire(operation: &str) -> bool {
 pub fn host_service(name: &str) -> bool {
     matches!(
         name,
-        "cancellation"
+        "batch_failures"
+            | "cancellation"
             | "dns"
             | "domain_offsets"
             | "executor"
-            | "general_errors"
             | "listener"
             | "metrics"
             | "pool"

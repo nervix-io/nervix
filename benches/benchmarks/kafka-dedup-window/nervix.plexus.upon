@@ -45,8 +45,7 @@ CREATE KAFKA TOPIC INGESTOR kafka_in_{{ lane }}
   TO benchmark_ingested_{{ lane }}
     INHERIT ALL
     UNPARAMETRIZED
-    FLUSH EACH {{ parameters.ingestor_flush_each }} MAX BATCH SIZE {{ parameters.ingestor_max_batch_size }}
-  ON GENERAL ERROR LOG;
+    FLUSH EACH {{ parameters.ingestor_flush_each }} MAX BATCH SIZE {{ parameters.ingestor_max_batch_size }};
 CREATE DEDUPLICATOR benchmark_dedup_{{ lane }}
   FROM benchmark_ingested_{{ lane }}
   FILTER WHERE contains(input.value, "x")
@@ -72,7 +71,6 @@ CREATE KAFKA TOPIC EMITTER kafka_out_{{ lane }}
     MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s
     ENCODE USING benchmark_summary_codec
   INHERIT ALL
-  FLUSH EACH {{ parameters.emitter_flush_each }} MAX BATCH SIZE {{ parameters.emitter_max_batch_size }}
-  ON GENERAL ERROR LOG;
+  FLUSH EACH {{ parameters.emitter_flush_each }} MAX BATCH SIZE {{ parameters.emitter_max_batch_size }};
 {% endfor %}
 COMMIT;

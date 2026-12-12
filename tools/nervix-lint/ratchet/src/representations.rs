@@ -7,7 +7,8 @@ use std::{collections::BTreeMap, fmt::Debug, path::PathBuf};
 
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_lint_report::{
-    Acquisition, CompilerReport, Context, Expansion, Finding, SiteId, SourceSpan, aggregate,
+    Acquisition, CompilerReport, Context, Expansion, Finding, SiteId, SourceSpan, TimerDisposition,
+    TimerSite, aggregate,
 };
 use serde::{Serialize, de::DeserializeOwned};
 
@@ -179,6 +180,18 @@ impl Case {
                 None
             },
         };
+        let span = SourceSpan {
+            site: SiteId {
+                path: format!("src/{}.rs", self.text),
+                start: self.seed,
+            },
+            end: self.seed,
+            line: self.seed,
+            column: self.seed,
+            end_line: self.seed,
+            end_column: self.seed,
+            source: self.text.clone(),
+        };
         let report = CompilerReport {
             compiler: self.text.clone(),
             identity: self.text.clone(),
@@ -187,6 +200,18 @@ impl Case {
             crate_source: "src/lib.rs".into(),
             arguments: vec![self.text.clone()],
             branch_inversions: Vec::new(),
+            timer_sites: if self.optional {
+                vec![TimerSite {
+                    owner: self.text.clone(),
+                    operation: "async::sleep".into(),
+                    span: span.clone(),
+                    disposition: TimerDisposition::Expected {
+                        reason: self.text.clone(),
+                    },
+                }]
+            } else {
+                Vec::new()
+            },
             findings: vec![Finding {
                 rule: "nervix::sync_acquisition".into(),
                 receiver: self.text.clone(),
@@ -205,18 +230,7 @@ impl Case {
                 } else {
                     None
                 },
-                span: SourceSpan {
-                    site: SiteId {
-                        path: format!("src/{}.rs", self.text),
-                        start: self.seed,
-                    },
-                    end: self.seed,
-                    line: self.seed,
-                    column: self.seed,
-                    end_line: self.seed,
-                    end_column: self.seed,
-                    source: self.text.clone(),
-                },
+                span,
                 expansion: vec![Expansion {
                     macro_name: self.text.clone(),
                     call_site: self.text.clone(),

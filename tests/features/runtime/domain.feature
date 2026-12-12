@@ -140,8 +140,7 @@ Feature: Domain lifecycle
         INHERIT ALL
         PARAMETRIZED BY by_http_notifications
         SET user_id = message.user_id
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE SUBSCRIPTION notifications_subscription TO notifications;
       """
     Then node "node-1" eventually reports status containing "{{domain}} status=Stopped pace=UNPACED"
@@ -206,8 +205,7 @@ Feature: Domain lifecycle
         INHERIT ALL
         PARAMETRIZED BY by_kafka_notifications
         SET user_id = message.user_id
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE SUBSCRIPTION notifications_subscription TO notifications;
       """
     Then node "node-1" eventually reports status containing "{{domain}} status=Stopped pace=UNPACED"
@@ -257,8 +255,7 @@ Feature: Domain lifecycle
         INHERIT ALL
         PARAMETRIZED BY by_ws_notifications
         SET user_id = message.user_id
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE SUBSCRIPTION notifications_subscription TO notifications;
       """
     Then node "node-1" eventually reports status containing "{{domain}} status=Stopped pace=UNPACED"

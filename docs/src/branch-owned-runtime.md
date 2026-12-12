@@ -1,14 +1,13 @@
 # Branch-Owned Runtime
 
-A Nervix graph can give each account its own branch of the same processing path. A named
-parametrization defines which fields identify a branch, such as the account identifier. Each
-branch holds its relay parts, buffers, tasks, timers and state. The parametrizer partition owns
-branch membership and tells the parts when a branch starts or ends.
+In a [parametrized graph](parametrization.md), each branch holds its relay parts, buffers, tasks,
+timers and state. The ownership rule assigns branch membership to the parametrizer partition,
+which tells the parts when a branch starts or ends.
 
 A record stays in the same parametrization and partition between its entry point and the
 reingestor or emitter that ends the branch. A reingestor can enter a different parametrization by
 computing its destination key, or send the record onward unparametrized. The registry compares the
-destination parametrization's name with every input relay's. The scheduler can place the units that
+destination parametrizer with every input relay's parametrizer. The scheduler can place the units that
 serve a partition on different cluster nodes.
 
 The

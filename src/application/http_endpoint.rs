@@ -902,7 +902,7 @@ pub(in crate::application) async fn serve_https(
             let acceptor = TlsAcceptor::from(tls_config);
             let accepted = nervix_primitives::select! {
                 () = request_shutdown.cancelled() => return,
-                accepted = nervix_primitives::time::timeout(settings.tls_timeout(), acceptor.accept(stream)) => accepted,
+                accepted = nervix_primitives::declare_timer!(deadline, "Bounds the wait by the operation's deadline", nervix_primitives::time::timeout(settings.tls_timeout(), acceptor.accept(stream))) => accepted,
             };
             match accepted {
                 Ok(Ok(tls_stream)) => {

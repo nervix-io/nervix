@@ -74,7 +74,12 @@ impl AuthenticationPacing {
                     None => return CredentialPacing::Paced(key.clone()),
                 }
             };
-            sleep(wait).await;
+            nervix_primitives::declare_timer!(
+                pacing,
+                "Failure pacing before a credential check",
+                sleep(wait)
+            )
+            .await;
         }
     }
 
@@ -123,7 +128,12 @@ impl AuthenticationPacing {
             let Some(wait) = wait else {
                 return;
             };
-            sleep(wait).await;
+            nervix_primitives::declare_timer!(
+                pacing,
+                "Failure pacing after a judged refusal",
+                sleep(wait)
+            )
+            .await;
         }
     }
 

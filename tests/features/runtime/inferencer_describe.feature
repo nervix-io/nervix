@@ -117,8 +117,7 @@ Feature: Inferencer configuration and state summaries
         TO matrices
         INHERIT ALL
         UNPARAMETRIZED
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE INFERENCER transform_matrix FROM matrices
         USING RESOURCE inference VERSION 1
         FILE 'models/matrix_identity.onnx'
@@ -229,7 +228,7 @@ Feature: Inferencer configuration and state summaries
       CREATE HTTP ENDPOINT INGESTOR feature_ingestor
         FROM ingress MODE NO ACK ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING features_codec
         TO features INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE INFERENCER scoring FROM features
         USING RESOURCE inference VERSION 1 FILE 'models/running_sum.onnx' WORKING MEMORY RELEASED
         INPUTS { 'features' <tensor_type>[2] = input.vector }
@@ -368,7 +367,7 @@ Feature: Inferencer configuration and state summaries
       CREATE HTTP ENDPOINT INGESTOR feature_ingestor
         FROM ingress MODE NO ACK ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING features_codec
         TO features INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE INFERENCER scoring FROM features
         USING RESOURCE inference VERSION 1 FILE 'models/running_sum.onnx' WORKING MEMORY RELEASED
         INPUTS { 'features' <tensor_type>[2] = input.vector }
@@ -462,7 +461,7 @@ Feature: Inferencer configuration and state summaries
       CREATE HTTP ENDPOINT INGESTOR feature_ingestor
         FROM ingress MODE NO ACK ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING features_codec
         TO features INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE INFERENCER scoring FROM features
         USING RESOURCE inference VERSION 1 FILE 'models/running_sum.onnx' WORKING MEMORY RELEASED
         INPUTS { 'features' DENSE TENSOR<F32>[2] = input.vector }
@@ -513,6 +512,7 @@ Feature: Inferencer configuration and state summaries
       """
       partition {{stopped_partition}} branches: unavailable (owner_unavailable)
       partition {{stopped_partition}} state bytes: unavailable (owner_unavailable)
+      partition {{stopped_partition}} private state bytes: unavailable (owner_unavailable)
       partition {{stopped_partition}} published revision: unavailable (owner_unavailable)
       partition {{stopped_partition}} persisted revision: unavailable (owner_unavailable)
       """
@@ -524,6 +524,7 @@ Feature: Inferencer configuration and state summaries
       """
       partition {{answering_partition}} branches: 1
       partition {{answering_partition}} state bytes: 8
+      partition {{answering_partition}} private state bytes: 8
       """
 
   @inferencer_describe
@@ -574,6 +575,7 @@ Feature: Inferencer configuration and state summaries
       replicas: -
       branches: unavailable (owner_unavailable)
       state bytes: unavailable (owner_unavailable)
+      private state bytes: unavailable (owner_unavailable)
       published revision: unavailable (owner_unavailable)
       persisted revision: unavailable (owner_unavailable)
       """

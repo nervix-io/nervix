@@ -523,7 +523,6 @@ impl RelayProcessorTemplate {
                     )
                 })
                 .collect(),
-            general_error_policy: self.general_error_policy.clone(),
             from_where: self.from_where.clone(),
             compiled_from_where: self.compiled_from_where.clone(),
             filter_where: self.filter_where.clone(),
@@ -637,12 +636,10 @@ impl RelayProcessorTemplate {
                         aggregate: aggregate.clone(),
                         plan: plan.clone(),
                         compiled_aggregates: compiled_aggregates.clone(),
-                        state: restored.state,
+                        state: restored.state.account(replicated_state.held_state.as_ref()),
                         replicated_state,
                         // The branch resolves where its results start their roots once, here.
-                        result_roots: WindowResultRoots::new(
-                            runtime.domain_ack_root_tracker(domain),
-                        ),
+                        result_roots: NewRowRoots::new(runtime.domain_ack_root_tracker(domain)),
                         continued_from: restored.continued_from,
                     }
                 }
@@ -653,8 +650,9 @@ impl RelayProcessorTemplate {
                     compiled_program,
                 } => {
                     let output_routes = Self::instantiate_outputs(output_routes, &held_outputs);
+                    let line = super::state_memory::line(runtime.executor());
                     let output_buffers = (0..output_routes.routes.len())
-                        .map(|_| ReordererOutputBuffer::default())
+                        .map(|_| ReordererOutputBuffer::counted(&line))
                         .collect();
                     RelayProcessorOperationNode::Reorderer {
                         output_routes,
@@ -691,7 +689,9 @@ impl RelayProcessorTemplate {
                             .cloned()
                             .map(|program| program.map(Box::new))
                             .collect(),
-                        state: CorrelatorBranchState::default(),
+                        state: CorrelatorBranchState::counted(&super::state_memory::line(
+                            runtime.executor(),
+                        )),
                     }
                 }
                 RelayProcessorOperationTemplate::Junction { output_routes } => {
@@ -810,9 +810,15 @@ impl RelayProcessorTemplate {
                         compiled: compiled.clone(),
                         instance: None,
                         replicated_state,
-                        ack_map: HashMap::default(),
+                        ack_map: WasmHeldInputs::new(
+                            self.processor.clone(),
+                            BranchScope::from(key),
+                        ),
                         next_ack_token: 1,
                         pending: Vec::new(),
+                        // The branch resolves where its guest's rows without input start their
+                        // roots once, here.
+                        result_roots: NewRowRoots::new(runtime.domain_ack_root_tracker(domain)),
                         state_reset: WasmGuestStateResetFence::Open,
                     }
                 }
@@ -1064,7 +1070,6 @@ impl BranchTemplate {
             materialized_states,
             relay_state_epoch: None,
             processors,
-            general_error_policy: self.general_error_policy.clone(),
             metrics: BranchRuntimeMetrics {
                 source_dirty: runtime.unit_branch_metrics_mark(domain, &self.owner),
                 processor_dirty,
@@ -1095,9 +1100,10 @@ mod tests {
 
     use ahash::HashMap;
     use nervix_models::{
-        GeneralErrorPolicy, ModelKind, ModelName, RelayName, ResourceName, WasmProcessorLimits,
-        WasmRejectedStatePolicy,
+        ModelKind, ModelName, NodeRef, NodeUnitRef, ParseAsType, RelayName, ResourceName,
+        WasmProcessorLimits, WasmRejectedStatePolicy,
     };
+    use nervix_primitives::time::timeout;
     use nonzero_ext::nonzero;
 
     use super::*;
@@ -1124,7 +1130,6 @@ mod tests {
             processor: processor.clone(),
             input_relays: vec![input.clone()],
             input_collect_policies: [(input.clone(), collect_policy)].into_iter().collect(),
-            general_error_policy: GeneralErrorPolicy::Log,
             from_where: HashMap::default(),
             compiled_from_where: HashMap::default(),
             filter_where: None,
@@ -1210,24 +1215,16 @@ mod tests {
         );
     }
 
-    #[nervix_primitives::test]
-    async fn wasm_template_refresh_keeps_the_guest_and_updates_its_routes() {
-        let runtime = Runtime::default();
-        let domain = domain("default");
+    /// The WASM processor every branch test below runs, whose state identity `runtime` publishes
+    /// for `domain`. Its branches hold no guest until work arrives, which is all these tests need.
+    fn wasm_test_template(runtime: &Runtime, domain: &DomainName) -> RelayProcessorTemplate {
         let processor = named::<ModelName>("transform_events");
-        publish_state_identity(
-            &runtime,
-            &domain,
-            ModelKind::WasmProcessor,
-            processor.clone(),
-        );
-        let input = named::<RelayName>("events");
-        let template = RelayProcessorTemplate {
+        publish_state_identity(runtime, domain, ModelKind::WasmProcessor, processor.clone());
+        RelayProcessorTemplate {
             kind: ModelKind::WasmProcessor,
             processor,
-            input_relays: vec![input.clone()],
+            input_relays: vec![named::<RelayName>("events")],
             input_collect_policies: HashMap::default(),
-            general_error_policy: GeneralErrorPolicy::Log,
             from_where: HashMap::default(),
             compiled_from_where: HashMap::default(),
             filter_where: None,
@@ -1256,22 +1253,177 @@ mod tests {
                 rejected_state_policy: WasmRejectedStatePolicy::Preserve,
                 compiled: None,
             },
-        };
-        let revision = ProcessorPlanRevision::new();
-        let mut node = template
+        }
+    }
+
+    async fn instantiate_wasm_test_node(
+        runtime: &Runtime,
+        domain: &DomainName,
+        template: &RelayProcessorTemplate,
+    ) -> RelayProcessorNode {
+        template
             .instantiate(
-                &runtime,
-                &domain,
+                runtime,
+                domain,
                 ProcessorNodeBranch {
                     unit: Unit::SINGLE,
                     key: &None,
                     incarnation: 1,
                 },
-                &revision,
+                &ProcessorPlanRevision::new(),
                 &RetainedStateOpening::OnNodeExecutor,
             )
             .await
-            .assured("the test publishes the WASM processor state identity before instantiation");
+            .assured("the test publishes the WASM processor state identity before instantiation")
+    }
+
+    /// What every held input of the test processor's unparametrized branch is answered with when the
+    /// branch ends.
+    const HELD_INPUT_ENDED: &str = "wasm processor 'transform_events' unparametrized ended while \
+                                    its guest still held the input";
+
+    /// Hands the branch's guest two inputs it keeps undecided, acknowledged by `acks` in order.
+    async fn hold_wasm_inputs(node: &mut RelayProcessorNode, acks: [AckSet; 2]) {
+        let schema = test_schema(&[("value", ParseAsType::I32)]);
+        let (_, mut inputs) = wasm_input_for_values(&schema, &[1, 2]).await;
+        for (token, acks) in (1..).zip(acks) {
+            inputs
+                .get_mut(&token)
+                .assured("the envelope issues one token per value, from 1")
+                .acks = acks;
+        }
+        let RelayProcessorOperationNode::WasmProcessor { ack_map, .. } = &mut node.operation else {
+            panic!("the test template instantiates a WASM processor");
+        };
+        ack_map.extend(inputs);
+    }
+
+    /// Only a WASM branch's live guest instance can decide an input its guest holds, so the end of
+    /// the branch answers every such input as not processed, at once and with the reason, even
+    /// while another holder still keeps a share of the input's acknowledgement.
+    #[nervix_primitives::test]
+    async fn an_ending_wasm_branch_answers_each_input_its_guest_still_holds_at_once() {
+        let runtime = Runtime::default();
+        let domain = domain("default");
+        let template = wasm_test_template(&runtime, &domain);
+        let mut node = instantiate_wasm_test_node(&runtime, &domain, &template).await;
+        let (first, first_outcome) = AckSet::root();
+        let other_holder = first.attached();
+        let (second, second_outcome) = AckSet::root();
+        hold_wasm_inputs(&mut node, [first, second]).await;
+
+        drop(node);
+
+        let ended = AckOutcome::NoAck(HELD_INPUT_ENDED.to_string());
+        assert_eq!(
+            timeout(Duration::from_secs(5), first_outcome.wait())
+                .await
+                .expect(
+                    "the branch's end answers a held input without waiting for its other holder"
+                ),
+            ended
+        );
+        assert_eq!(
+            timeout(Duration::from_secs(5), second_outcome.wait())
+                .await
+                .expect("the branch's end answers every input its guest held"),
+            ended
+        );
+        other_holder.ack_success();
+    }
+
+    /// A branch that keeps running keeps the inputs its guest holds undecided, here across a
+    /// revision that keeps its guest: only the end of the branch answers them.
+    #[nervix_primitives::test]
+    async fn a_wasm_branch_that_keeps_its_guest_keeps_the_inputs_the_guest_holds() {
+        let runtime = Runtime::default();
+        let domain = domain("default");
+        let template = wasm_test_template(&runtime, &domain);
+        let mut node = instantiate_wasm_test_node(&runtime, &domain, &template).await;
+        let (first, mut first_outcome) = AckSet::root();
+        let (second, mut second_outcome) = AckSet::root();
+        hold_wasm_inputs(&mut node, [first, second]).await;
+
+        node.apply_node_template(template)
+            .assured("a revision that keeps the binding refreshes the branch in place");
+        for outcome in [&mut first_outcome, &mut second_outcome] {
+            assert!(
+                timeout(Duration::from_millis(100), outcome.wait_for_progress())
+                    .await
+                    .is_err(),
+                "a branch that keeps running keeps its guest's input undecided"
+            );
+        }
+
+        drop(node);
+        let ended = AckOutcome::NoAck(HELD_INPUT_ENDED.to_string());
+        assert_eq!(first_outcome.wait().await, ended);
+        assert_eq!(second_outcome.wait().await, ended);
+    }
+
+    /// Eviction ends a WASM branch with its guest, so it answers every input the guest still held
+    /// as not processed, as every other end of the branch does.
+    #[nervix_primitives::test]
+    async fn an_evicted_wasm_branch_answers_the_inputs_its_guest_still_held() {
+        let runtime = Runtime::default();
+        let domain = domain("default");
+        install_unpaced_test_domain(&runtime, &domain);
+        let template = wasm_test_template(&runtime, &domain);
+        let processor = template.processor.clone();
+        let input = template.input_relays[0].clone();
+        let mut branch = BranchTemplate {
+            revision: ProcessorPlanRevision::new(),
+            owner: NodeUnitRef::new(
+                NodeRef::new(
+                    ModelKind::WasmProcessor,
+                    RelayName::from(&processor.clone()),
+                ),
+                Unit::SINGLE,
+            ),
+            root_relay: input,
+            parametrizer: None,
+            branch_ttl: None,
+            branch_max_branches: None,
+            relays: HashMap::default(),
+            processors: [(processor.clone(), template)].into_iter().collect(),
+            wasm_state_reset: None,
+            partition_transition: None,
+        }
+        .instantiate(
+            &runtime,
+            &domain,
+            None,
+            1,
+            &RetainedStateOpening::OnNodeExecutor,
+        )
+        .await
+        .assured("the test publishes the WASM processor state identity before instantiation")
+        .into_inner();
+        let (first, first_outcome) = AckSet::root();
+        let (second, second_outcome) = AckSet::root();
+        hold_wasm_inputs(
+            branch
+                .processors
+                .get_mut(&processor)
+                .assured("the branch instantiates the template's one processor"),
+            [first, second],
+        )
+        .await;
+
+        branch.evict().await;
+        drop(branch);
+
+        let ended = AckOutcome::NoAck(HELD_INPUT_ENDED.to_string());
+        assert_eq!(first_outcome.wait().await, ended);
+        assert_eq!(second_outcome.wait().await, ended);
+    }
+
+    #[nervix_primitives::test]
+    async fn wasm_template_refresh_keeps_the_guest_and_updates_its_routes() {
+        let runtime = Runtime::default();
+        let domain = domain("default");
+        let template = wasm_test_template(&runtime, &domain);
+        let mut node = instantiate_wasm_test_node(&runtime, &domain, &template).await;
 
         let mut desired = template;
         assert!(matches!(
@@ -1342,7 +1494,6 @@ mod tests {
             )]
             .into_iter()
             .collect(),
-            general_error_policy: GeneralErrorPolicy::Log,
             from_where: HashMap::default(),
             compiled_from_where: HashMap::default(),
             filter_where: None,

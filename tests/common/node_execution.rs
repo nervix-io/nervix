@@ -1,7 +1,7 @@
-//! What each node's control-class executor and reactor did across one timed probe.
+//! What each node's control semaphore and reactor did across one timed probe.
 //!
 //! Layer: test harness.
-//! - **Owns.** Reading a node's cumulative control-class queue, work and completed-job counters and
+//! - **Owns.** Reading a node's cumulative control-semaphore wait, work and completed-job counters and
 //!   its reactor scheduler delay from its metrics endpoint, and describing what changed between a
 //!   reading taken as a probe's window opens and one taken after it ends.
 //! - **Depends on.** Node names, each node's metrics URL, an HTTP client, primitive tasks and
@@ -13,9 +13,10 @@ use std::{fmt, io, time::Duration};
 use futures_util::future::join_all;
 use nervix_primitives::{task::AbortOnDropHandle, time::timeout};
 
-const CONTROL_QUEUED: &str = "nervix_execution_job_queue_seconds_total{class=\"control_cpu\"}";
-const CONTROL_WORKED: &str = "nervix_execution_job_work_seconds_total{class=\"control_cpu\"}";
-const CONTROL_COMPLETED: &str = "nervix_execution_jobs_completed_total{class=\"control_cpu\"}";
+const CONTROL_QUEUED: &str = "nervix_execution_permit_wait_seconds_total{semaphore=\"control\"}";
+const CONTROL_WORKED: &str = "nervix_execution_permit_work_seconds_total{semaphore=\"control\"}";
+const CONTROL_COMPLETED: &str =
+    "nervix_execution_permit_jobs_completed_total{semaphore=\"control\"}";
 const SCHEDULER_DELAY: &str = "nervix_node_scheduler_delay_seconds_total";
 /// How long one reading may take. A node too busy to answer within it is reported as such rather
 /// than holding the probe's report.
@@ -58,7 +59,7 @@ impl NodeExecutionEndpoint {
     }
 }
 
-/// One node's cumulative control-class and reactor counters at one instant.
+/// One node's cumulative control-semaphore and reactor counters at one instant.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct NodeExecutionReading {
     control_queued: Duration,
@@ -92,7 +93,7 @@ impl NodeExecutionReading {
     }
 }
 
-/// What one node's control class and reactor did between two readings.
+/// What one node's control semaphore and reactor did between two readings.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct NodeExecutionWindow {
     control_queued: Duration,
@@ -108,7 +109,7 @@ impl fmt::Display for NodeExecutionWindow {
             "control_jobs={} control_queued={:?} control_worked={:?}",
             self.control_completed, self.control_queued, self.control_worked
         )?;
-        // The queue counter adds each job's wait when it takes its worker, so dividing by the jobs
+        // The wait counter adds each job's wait when it takes its permit, so dividing by the jobs
         // that finished in the same window is the mean wait those jobs paid.
         if let Ok(completed) = u32::try_from(self.control_completed)
             && let Some(per_job) = self.control_queued.checked_div(completed)

@@ -411,6 +411,8 @@ struct FaultInjectionState {
     remote_relay_dispatch_pauses: DashMap<String, Arc<TestPause>, RandomState>,
     relay_before_grant_pauses:
         DashMap<String, Arc<relay_slicing::RelayCapabilityProbe>, RandomState>,
+    /// One exact sender and domain whose next relay body stream is reset after its grant.
+    interrupted_relay_bodies: DashMap<(ClusterNodeName, String), (), RandomState>,
     /// One-shot losses of the terminal record acknowledgement a node returns to the node that
     /// registered it. Each keeps whether it fired, so a scenario waits for the loss instead of
     /// assuming it.
@@ -712,6 +714,7 @@ impl Default for FaultInjection {
                 remote_relay_admission_pauses: DashMap::default(),
                 remote_relay_dispatch_pauses: DashMap::default(),
                 relay_before_grant_pauses: DashMap::default(),
+                interrupted_relay_bodies: DashMap::default(),
                 lost_remote_acknowledgements: DashMap::default(),
                 live_view_gaps: DashMap::default(),
                 published_live_targets,
@@ -2668,7 +2671,12 @@ impl FaultInjection {
             .get(&key)
             .map(|delay| *delay.value());
         if let Some(delay) = delay {
-            nervix_primitives::time::sleep(delay).await;
+            nervix_primitives::declare_timer!(
+                pacing,
+                "Makes the injected delay last for the duration supplied by the test",
+                nervix_primitives::time::sleep(delay)
+            )
+            .await;
         }
         let Some(pause) = self
             .inner

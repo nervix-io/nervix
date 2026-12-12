@@ -144,11 +144,11 @@ both use the same schedule-to-revision planning boundary.
 
 | Revision part | Decision made before installation | Node-local binding or execution |
 | --- | --- | --- |
-| Domain activation | Compiled schemas; wire formats and codecs; relay schema, parametrized branch retention with both its TTL and per-partition maximum, capacity, and materialized-state presence; signaling protocols with their parsed time limits; VHOST, endpoint, and signaling references | Load pinned descriptors, compile codecs and signaling protocols, install relay services and endpoint routes |
+| Domain activation | Compiled schemas; wire formats and codecs; relay schema, parametrized branch retention with its TTL, its parametrizer's `MAX BRANCHES` total and the partition layout each unit takes its share by, capacity, and materialized-state presence; signaling protocols with their parsed time limits; VHOST, endpoint, and signaling references | Load pinned descriptors, compile codecs and signaling protocols, install relay services and endpoint routes |
 | Entrypoints | Ingestor connector, client, signaling protocol, codec, ACK and quiesce contracts; ordered routes, filters, parametrization, and reingestor input edges | Bind VM programs and connector resources; open ingestors and attach relay consumers only after preparation succeeds |
 | Processor specifications | Node topology, exact parametrization, ordered outputs, materialized dependencies, and schedule residue that affects a revision | Bind prepared VM, window, inferencer, and WASM artifacts into a published processor plan; instantiate one task per branch |
 | Resources | Pinned lookup file and codec, UDF program, generator source and ordered routes, WASM module file and scheduled assignment | Load the named local version, build lookup indexes, prepare modules, and start branch-local generator or processor work |
-| Emitters | Typed emitter and optional connector client or codec, ordered source relays and predicates, construction, request, ordering and envelope expressions, flush, batching, ACK, whether its error arms read rows, and general error policy | Resolve local mounts and schemas, bind programs, register local or remote consumers, and open the emitter |
+| Emitters | Typed emitter and optional connector client or codec, ordered source relays and predicates, construction, request, ordering and envelope expressions, flush, batching, ACK, and whether its error arms read rows | Resolve local mounts and schemas, bind programs, register local or remote consumers, and open the emitter |
 | Message errors | Every list of error arms in order, with the source and optional partial-output schemas its programs read, each arm's class and lowered `WHERE`, and each `SEND TO`'s target relay and branch, route flush contract and ordered `SET` program | Bind once for the installed revision; offer each failed record to its list, using the record's captured state |
 
 Inherited entrypoint routes carry a typed projection of the source's committed external set,
@@ -656,24 +656,31 @@ external transport's header, retry, ACK, and commit behavior. [Client Session Pr
 owns native consumer delivery and settlement.
 
 A list of error arms is found by its node and the place of its route there, or by the node alone for
-an emitter, and a list that writes no arm has no plan. Each `SEND TO` is keyed by its domain, owning
-node, that place, the position of its arm, the position of the action in the arm, and its
-destination relay, so two routes to one relay never share one. The planner resolves the eligible
-original input, the optional all-nullable partial output, captured materialized-state shape, each
-condition, and each record's destination schema and exact parametrization, flush policy, and ordered
-assignments. Installation binds the programs against local capabilities once and keeps each node's
-bound lists beside its error counters, so one lookup of a failed record's node finds both. The
-record is offered to its bound list with a structured, non-sensitive error reference, class,
-operation, fields, and timestamp. An arm that fails is reported and does not acknowledge the source
-record, and no arm is offered that failure. A change of arms replaces the bound lists with the
-installed revision. Buffered plans retain their prepared delivery queue and exact worker handle.
-Binding starts no worker and retires no active route. Successful running publication activates each
-prepared worker once, retires unselected/replaced workers and publishes the complete routing
-snapshot. Failed and passive builds cannot replace running delivery. Subsequent failed records send
-through the bound handle and wait for room in its bounded queue. Accepted deliveries drain through
-the worker that already owns them, and a record whose worker retired before it had room is published
-at once by the row that raised it. [Errors And Diagnostics](./errors-and-diagnostics.md) owns the
-error taxonomy and public reporting contract.
+the node's own list, which is an emitter's only one, and a list that writes no arm has no plan. A
+node's own list has no flush policy: what it sends is delivered at once. Each `SEND TO` is keyed by
+its domain, owning node, that place, the position of its arm, the position of the action in the arm,
+and its destination relay, so two routes to one relay never share one. The planner resolves the
+eligible original input, the optional all-nullable partial output, captured materialized-state
+shape, each condition, and each record's destination schema and exact parametrization, flush policy,
+and ordered assignments, and whether each arm reads `input`. An arm that reads none is bound without
+the `input` scope, so it also handles an error that arrives without a row, such as a payload an
+ingestor refused before it became rows; the registry refuses an arm that reads `input` where its
+class can arrive without one. Installation binds the programs against local capabilities once and
+keeps each node's bound lists beside its error counters, so one lookup of a failed record's node
+finds both. An ingestor takes the routing publication of the domain execution it is bound to, not
+the domain's published routing, which an execution's first revision publishes only once its
+ingestors have started, so a payload refused before it became rows reaches the ingestor's own list
+from the first payload on. The record is offered to its bound list with a structured, non-sensitive
+error reference, class, operation, fields, and timestamp. An arm that fails is reported and does not
+acknowledge the source record, and no arm is offered that failure. A change of arms replaces the
+bound lists with the installed revision. Buffered plans retain their prepared delivery queue and
+exact worker handle. Binding starts no worker and retires no active route. Successful running
+publication activates each prepared worker once, retires unselected/replaced workers and publishes
+the complete routing snapshot. Failed and passive builds cannot replace running delivery. Subsequent
+failed records send through the bound handle and wait for room in its bounded queue. Accepted
+deliveries drain through the worker that already owns them, and a record whose worker retired before
+it had room is published at once by the row that raised it. [Errors And
+Diagnostics](./errors-and-diagnostics.md) owns the error taxonomy and public reporting contract.
 
 ## Placement, Resources, And Recovery
 

@@ -27,10 +27,10 @@ use arrow_schema::Schema as ArrowSchema;
 use nervix_models::{
     Assignment, AssignmentTarget, AssignmentTargetScope, ClusterNodeIncarnation, ClusterNodeName,
     CreateParametrizer, CreateSchema, DomainConfig, DomainName, DomainPace, DomainState,
-    DomainStatus, ErrorArms, Expression, FieldName, FieldReference, FieldScope, GeneralErrorPolicy,
-    IngestQuiesceMode, IngestorName, ModelKind, ModelName, NodeParametrization, ParametrizerName,
-    ParseAsType, ProcessorOutput, ProcessorOutputs, RelayName, ResolvedParametrization,
-    RouteParametrization, SchemaField, SchemaFingerprint, SchemaName, Timestamp,
+    DomainStatus, ErrorArms, Expression, FieldName, FieldReference, FieldScope, IngestQuiesceMode,
+    IngestorName, ModelKind, ModelName, NodeParametrization, ParametrizerName, ParseAsType,
+    ProcessorOutput, ProcessorOutputs, RelayName, ResolvedParametrization, RouteParametrization,
+    SchemaField, SchemaFingerprint, SchemaName, Timestamp,
 };
 use nervix_primitives::{
     sync::{Arc, watch},
@@ -1398,7 +1398,6 @@ pub(super) fn junction_branch_template(
         parametrizer: None,
         branch_ttl: None,
         branch_max_branches: None,
-        general_error_policy: GeneralErrorPolicy::Log,
         relays: HashMap::default(),
         processors: [(
             processor.clone(),
@@ -1407,7 +1406,6 @@ pub(super) fn junction_branch_template(
                 processor,
                 input_relays: vec![input_relay],
                 input_collect_policies: HashMap::default(),
-                general_error_policy: GeneralErrorPolicy::Log,
                 from_where: HashMap::default(),
                 compiled_from_where: HashMap::default(),
                 filter_where: None,
@@ -1537,7 +1535,6 @@ pub(super) fn emitter_context() -> EmitterConnectorContext {
         domain,
         emitter,
         unit: Unit::SINGLE,
-        general_error_policy: GeneralErrorPolicy::Log,
         udfs: None,
     }
 }
@@ -1553,19 +1550,15 @@ pub(crate) async fn assert_no_runtime_events(events: &mut broadcast::Receiver<Ru
     );
 }
 
-/// An executor with one worker in every class and one permit in every CPU semaphore, so a test can
-/// keep a class's only worker, or a semaphore's only permit, busy.
+/// An executor with one permit in every CPU semaphore, so a test can keep a semaphore's only permit
+/// busy.
 pub(crate) fn single_worker_executor() -> Executor {
     let one = NonZeroUsize::MIN;
     Executor::new(nervix_execution::ExecutionConfig {
-        workers: nervix_execution::WorkerCounts {
-            control_cpu: one,
-            data_cpu: one,
-            bulk_cpu: one,
-        },
         permits: nervix_execution::CpuPermitCounts {
             data_path: one,
             password: one,
+            control: one,
         },
         connector_blocking_permits: Some(one),
         ..nervix_execution::ExecutionConfig::default()
@@ -1573,43 +1566,23 @@ pub(crate) fn single_worker_executor() -> Executor {
     .expect("the default budgets hold the default operation limits")
 }
 
-/// Where a CPU job a test holds runs: a worker class, or behind a CPU semaphore.
+/// The CPU semaphore a job a test holds runs behind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum CpuPlace {
-    Class(nervix_execution::CpuClass),
-    Semaphore(nervix_execution::CpuSemaphore),
-}
-
-impl From<nervix_execution::CpuClass> for CpuPlace {
-    fn from(class: nervix_execution::CpuClass) -> Self {
-        Self::Class(class)
-    }
-}
+pub(crate) struct CpuPlace(nervix_execution::CpuSemaphore);
 
 impl From<nervix_execution::CpuSemaphore> for CpuPlace {
     fn from(semaphore: nervix_execution::CpuSemaphore) -> Self {
-        Self::Semaphore(semaphore)
+        Self(semaphore)
     }
 }
 
 impl CpuPlace {
-    /// Jobs running in this place, as `snapshot` reports them.
-    pub(crate) fn running(self, snapshot: &nervix_execution::ExecutorSnapshot) -> usize {
-        match self {
-            Self::Class(class) => snapshot.cpu_class(class).running,
-            Self::Semaphore(semaphore) => snapshot.semaphore(semaphore).running,
-        }
-    }
-
-    /// Jobs waiting for a place, as `snapshot` reports them.
+    /// Jobs waiting for a permit, as `snapshot` reports them.
     pub(crate) fn waiting(self, snapshot: &nervix_execution::ExecutorSnapshot) -> usize {
-        match self {
-            Self::Class(class) => snapshot.cpu_class(class).waiting,
-            Self::Semaphore(semaphore) => snapshot.semaphore(semaphore).waiting,
-        }
+        snapshot.semaphore(self.0).waiting
     }
 
-    /// Run `job` in this place on `executor`.
+    /// Run `job` behind this semaphore on `executor`.
     async fn run<T: Send + 'static>(
         self,
         executor: &Executor,
@@ -1618,10 +1591,7 @@ impl CpuPlace {
         + Send
         + 'static,
     ) -> Result<T, error_stack::Report<nervix_execution::ExecutionError>> {
-        match self {
-            Self::Class(class) => executor.run_cpu(class, reservation, job).await,
-            Self::Semaphore(semaphore) => executor.run_behind(semaphore, reservation, job).await,
-        }
+        executor.run_behind(self.0, reservation, job).await
     }
 }
 
@@ -1679,6 +1649,30 @@ pub(crate) fn accepted_large_value_batch(acks: AckSet) -> RelayRecordBatch {
         .assured("each accepted row has its metadata and ACK share")
 }
 
+/// [`accepted_large_value_batch`]'s rows, each with 128 bytes of text beside its value, so the batch
+/// is larger than a job that runs inline.
+pub(crate) fn accepted_wide_value_batch(acks: AckSet) -> RelayRecordBatch {
+    let schema = test_schema(&[
+        ("value", nervix_models::ParseAsType::I64),
+        ("padding", nervix_models::ParseAsType::String),
+    ]);
+    let batch = schema
+        .batch_from_test_rows((1..=1025).map(|value| {
+            [
+                ("value".to_owned(), RuntimeValue::I64(value)),
+                ("padding".to_owned(), RuntimeValue::String("p".repeat(128))),
+            ]
+        }))
+        .assured("the wide input matches its schema");
+    let metadata = RecordMetadataColumns::from_rows(
+        (0..1025).map(|_| crate::runtime_schema::RuntimeRecordMetadata::test()),
+    );
+    let mut shares = Vec::with_capacity(1025);
+    acks.split_into(1025, &mut shares);
+    RelayRecordBatch::from_runtime_batch(schema, None, batch, metadata, shares)
+        .assured("each accepted row has its metadata and ACK share")
+}
+
 /// Drive a production owner to charged admission with its CPU place full, then free it and finish.
 /// Refusal is a completed failure; waiting retains the charge and its unchanged input.
 pub(crate) async fn accepted_work_after_cpu_room<F: std::future::Future>(
@@ -1707,10 +1701,8 @@ async fn accepted_work_with_full_cpu_place<F: std::future::Future>(
     expect_zero_charge: bool,
 ) -> F::Output {
     let filled = FilledCpuPlace::fill(executor, place).await;
-    let reserved = |snapshot: nervix_execution::ExecutorSnapshot| match place {
-        CpuPlace::Class(nervix_execution::CpuClass::Bulk) => snapshot.bulk_memory.reserved_bytes,
-        CpuPlace::Class(_) | CpuPlace::Semaphore(_) => snapshot.relay_memory.reserved_bytes,
-    };
+    let reserved =
+        |snapshot: nervix_execution::ExecutorSnapshot| snapshot.relay_memory.reserved_bytes;
     let baseline = reserved(executor.snapshot());
     let mut future = std::pin::pin!(future);
     let mut first = None;
@@ -1742,20 +1734,17 @@ async fn accepted_work_with_full_cpu_place<F: std::future::Future>(
     }
 }
 
-/// The only worker of one CPU class, or the only permit of one CPU semaphore, of a
-/// [`single_worker_executor`], held with one job waiting behind it, so the next job submitted to
-/// that place waits too.
+/// The only permit of one CPU semaphore of a [`single_worker_executor`], held with one job waiting
+/// behind it, so the next job submitted behind that semaphore waits too.
 pub(crate) struct FilledCpuPlace {
-    executor: Executor,
-    place: CpuPlace,
     release: nervix_primitives::sync::blocking::mpsc::Sender<()>,
     /// The fixture's own jobs: the one holding the place and the one waiting behind it.
     jobs: [nervix_primitives::task::JoinHandle<()>; 2],
 }
 
 impl FilledCpuPlace {
-    /// Fill `place` of `executor`: one job holds its worker or permit until the fill is released,
-    /// and a second waits behind it.
+    /// Fill `place` of `executor`: one job holds its permit until the fill is released, and a
+    /// second waits behind it.
     pub(crate) async fn fill(executor: &Executor, place: impl Into<CpuPlace>) -> Self {
         Self::fill_with_charge(
             executor,
@@ -1832,15 +1821,12 @@ impl FilledCpuPlace {
             .assured("a fixture job waits behind the held place");
         assert_eq!(place.waiting(&executor.snapshot()), 1);
         Self {
-            executor: executor.clone(),
-            place,
             release,
             jobs: [holding, waiting],
         }
     }
 
     /// Let the held jobs finish, and return once both of the fixture's own jobs have ended. A
-    /// freed worker takes the next waiting job itself, so a worker class is idle again too; a
     /// freed permit is granted to the next waiting job, which runs once its own task does, after
     /// this returns.
     pub(crate) async fn release(self) {
@@ -1848,16 +1834,6 @@ impl FilledCpuPlace {
         for job in self.jobs {
             job.await
                 .assured("the fixture's jobs end once the fill is released");
-        }
-        if let CpuPlace::Class(_) = self.place {
-            loop {
-                nervix_primitives::task::consume_budget().await;
-                let snapshot = self.executor.snapshot();
-                if self.place.running(&snapshot) == 0 && self.place.waiting(&snapshot) == 0 {
-                    return;
-                }
-                nervix_primitives::task::yield_now().await;
-            }
         }
     }
 }

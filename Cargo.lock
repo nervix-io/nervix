@@ -678,7 +678,7 @@ dependencies = [
 [[package]]
 name = "async-nats"
 version = "0.49.1"
-source = "git+https://github.com/nervix-io/nats.rs.git?rev=572ef042d3afaeb2eff67896843599cd7ee5c6f7#572ef042d3afaeb2eff67896843599cd7ee5c6f7"
+source = "git+https://github.com/nervix-io/nats.rs.git?rev=3d010776b60461cd523444226ce91e5c32d1799e#3d010776b60461cd523444226ce91e5c32d1799e"
 dependencies = [
  "aws-lc-rs",
  "base64 0.22.1",
@@ -1495,6 +1495,15 @@ dependencies = [
  "rustc-hash",
  "shlex 2.0.1",
  "syn 3.0.10",
+]
+
+[[package]]
+name = "bit-vec"
+version = "0.9.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b71798fca2c1fe1086445a7258a4bc81e6e49dcd24c8d0dd9a1e57395b603f51"
+dependencies = [
+ "serde",
 ]
 
 [[package]]
@@ -3688,7 +3697,7 @@ version = "2.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "115531babc129696a58c64a4fef0a8bf9e9698629fb97e9e40767d235cfbcd53"
 dependencies = [
- "signature",
+ "signature 2.2.0",
 ]
 
 [[package]]
@@ -3700,7 +3709,7 @@ dependencies = [
  "curve25519-dalek",
  "ed25519",
  "sha2 0.10.9",
- "signature",
+ "signature 2.2.0",
  "subtle",
 ]
 
@@ -5688,54 +5697,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "jose-b64"
-version = "0.1.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bec69375368709666b21c76965ce67549f2d2db7605f1f8707d17c9656801b56"
-dependencies = [
- "base64ct",
- "serde",
- "serde_json",
- "subtle",
- "zeroize",
-]
-
-[[package]]
-name = "jose-jwa"
-version = "0.1.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9ab78e053fe886a351d67cf0d194c000f9d0dcb92906eb34d853d7e758a4b3a7"
-dependencies = [
- "serde",
-]
-
-[[package]]
-name = "jose-jwk"
-version = "0.1.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "280fa263807fe0782ecb6f2baadc28dffc04e00558a58e33bfdb801d11fd58e7"
-dependencies = [
- "jose-b64",
- "jose-jwa",
- "serde",
- "zeroize",
-]
-
-[[package]]
-name = "jose-jws"
-version = "0.1.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1b5d49df4f553a811aa2e378155ade5c7aac0f410086d3010faca127417c1c26"
-dependencies = [
- "jose-b64",
- "jose-jwa",
- "jose-jwk",
- "rand_core 0.6.4",
- "serde",
- "serde_json",
-]
-
-[[package]]
 name = "js-sys"
 version = "0.3.107"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5748,17 +5709,16 @@ dependencies = [
 
 [[package]]
 name = "jsonwebtoken"
-version = "11.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e75fe14a82d81e5f5af639997db37d8b96045938a7ac6ab18cdbe1c7467e05e1"
+version = "12.0.0"
+source = "git+https://github.com/nervix-io/jsonwebtoken.git?rev=2529d56b4769837a11e29e9375827db1cb60f6f3#2529d56b4769837a11e29e9375827db1cb60f6f3"
 dependencies = [
  "aws-lc-rs",
- "base64 0.22.1",
- "getrandom 0.2.17",
+ "base64 0.23.1",
+ "getrandom 0.4.3",
  "js-sys",
  "serde",
  "serde_json",
- "signature",
+ "signature 3.0.0",
  "zeroize",
 ]
 
@@ -6878,7 +6838,7 @@ dependencies = [
  "nervix-recovery",
  "nervix-test-environment",
  "ordered-float 4.6.0",
- "rcgen",
+ "rcgen 0.13.2",
  "rdkafka",
  "reqwest 0.13.5",
  "serde",
@@ -6945,6 +6905,7 @@ dependencies = [
  "nervix-arbitrary",
  "nervix-backup",
  "nervix-client-core",
+ "nervix-crypto",
  "nervix-dns",
  "nervix-models",
  "nervix-plexus",
@@ -7185,7 +7146,7 @@ dependencies = [
  "nervix-recovery",
  "nervix-tls",
  "percent-encoding",
- "rcgen",
+ "rcgen 0.13.2",
  "reqwest 0.13.5",
  "rustls",
  "rustls-native-certs",
@@ -7274,7 +7235,7 @@ dependencies = [
  "nervix-models",
  "nervix-primitives",
  "nervix-recovery",
- "rcgen",
+ "rcgen 0.13.2",
  "reqwest 0.13.5",
  "rustls",
  "rustls-pki-types",
@@ -7374,7 +7335,7 @@ dependencies = [
  "nervix-execution",
  "nervix-models",
  "nervix-primitives",
- "rcgen",
+ "rcgen 0.13.2",
  "strum 0.26.3",
  "tempfile",
  "thiserror 2.0.21",
@@ -7591,7 +7552,7 @@ dependencies = [
  "nervix-primitives",
  "nervix-recovery",
  "nervix-test-environment",
- "rcgen",
+ "rcgen 0.13.2",
  "rustls",
  "shuttle",
  "socket2 0.6.5",
@@ -7625,7 +7586,7 @@ dependencies = [
  "nervix-primitives",
  "nervix-recovery",
  "nervix-test-environment",
- "rcgen",
+ "rcgen 0.13.2",
  "redis",
  "rustls",
  "rustls-pki-types",
@@ -7682,7 +7643,7 @@ dependencies = [
  "nervix-recovery",
  "nervix-simd-kernels",
  "nervix-test-environment",
- "rcgen",
+ "rcgen 0.13.2",
  "rustls",
  "rustls-pki-types",
  "shuttle",
@@ -7712,7 +7673,7 @@ dependencies = [
  "nervix-primitives",
  "nervix-test-environment",
  "nonzero_ext",
- "rcgen",
+ "rcgen 0.13.2",
  "rustls",
  "rustls-pki-types",
  "shuttle",
@@ -7746,7 +7707,7 @@ dependencies = [
  "nervix-test-environment",
  "prost 0.13.5",
  "prost-reflect",
- "rcgen",
+ "rcgen 0.13.2",
  "rustls",
  "rustls-pki-types",
  "serde_json",
@@ -7803,7 +7764,7 @@ dependencies = [
  "nervix-primitives",
  "nervix-recovery",
  "openraft",
- "rcgen",
+ "rcgen 0.13.2",
  "rkyv",
  "serde",
  "serde_json",
@@ -7988,7 +7949,7 @@ dependencies = [
  "nervix-primitives",
  "nervix-recovery",
  "percent-encoding",
- "rcgen",
+ "rcgen 0.13.2",
  "rkyv",
  "rustls",
  "rustls-pki-types",
@@ -8038,8 +7999,6 @@ dependencies = [
  "bolero",
  "chrono",
  "error-stack",
- "jose-b64",
- "jose-jws",
  "meticulous",
  "nervix-bounded-write",
  "nervix-crypto",
@@ -8070,7 +8029,7 @@ dependencies = [
  "nervix-licensing-protocol",
  "nervix-primitives",
  "nervix-recovery",
- "rcgen",
+ "rcgen 0.13.2",
  "reqwest 0.13.5",
  "rustls",
  "rustls-pki-types",
@@ -8395,7 +8354,8 @@ dependencies = [
  "prost 0.13.5",
  "prost 0.14.6",
  "pulsar",
- "rcgen",
+ "rcgen 0.13.2",
+ "rcgen 0.14.12",
  "redis",
  "reqwest 0.13.5",
  "rstest",
@@ -8551,7 +8511,7 @@ dependencies = [
  "prost-reflect",
  "prost-types 0.13.5",
  "protox",
- "rcgen",
+ "rcgen 0.13.2",
  "reqwest 0.13.5",
  "rkyv",
  "rstest",
@@ -10878,13 +10838,27 @@ dependencies = [
  "pem 3.0.6",
  "rustls-pki-types",
  "time",
- "yasna",
+ "yasna 0.5.2",
+]
+
+[[package]]
+name = "rcgen"
+version = "0.14.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "583c44c2a24fa99b42f798a62fb22a13ec819d1d381d58a424453ebfda8e724e"
+dependencies = [
+ "aws-lc-rs",
+ "pem 4.0.0",
+ "rustls-pki-types",
+ "time",
+ "x509-parser",
+ "yasna 0.6.0",
 ]
 
 [[package]]
 name = "rdkafka"
 version = "0.39.0"
-source = "git+https://github.com/nervix-io/rust-rdkafka.git?branch=nervix-aws-lc-fetch-stop-error-names#ca8e624da7249c1058d8f3cdcde3aa68c4039e35"
+source = "git+https://github.com/nervix-io/rust-rdkafka.git?branch=nervix-aws-lc-fetch-stop-error-names#a19e96de968d71283e2f8411cae36ed153d172ac"
 dependencies = [
  "futures-channel",
  "futures-util",
@@ -10901,8 +10875,9 @@ dependencies = [
 [[package]]
 name = "rdkafka-sys"
 version = "4.10.0+2.12.1"
-source = "git+https://github.com/nervix-io/rust-rdkafka.git?branch=nervix-aws-lc-fetch-stop-error-names#ca8e624da7249c1058d8f3cdcde3aa68c4039e35"
+source = "git+https://github.com/nervix-io/rust-rdkafka.git?branch=nervix-aws-lc-fetch-stop-error-names#a19e96de968d71283e2f8411cae36ed153d172ac"
 dependencies = [
+ "aws-lc-fips-sys",
  "aws-lc-sys",
  "cmake",
  "curl-sys",
@@ -10910,6 +10885,7 @@ dependencies = [
  "libz-sys",
  "num_enum",
  "pkg-config",
+ "rustls-ffi",
 ]
 
 [[package]]
@@ -11490,7 +11466,7 @@ dependencies = [
  "pkcs8",
  "rand_core 0.6.4",
  "sha2 0.10.9",
- "signature",
+ "signature 2.2.0",
  "spki",
  "subtle",
  "zeroize",
@@ -12601,7 +12577,7 @@ checksum = "c1e303f8205714074f6068773f0e29527e0453937fe837c9717d066635b65f31"
 dependencies = [
  "pkcs8",
  "rand_core 0.6.4",
- "signature",
+ "signature 2.2.0",
  "zeroize",
 ]
 
@@ -12613,6 +12589,15 @@ checksum = "77549399552de45a898a580c1b41d445bf730df867cc44e6c0233bbc4b8329de"
 dependencies = [
  "digest 0.10.7",
  "rand_core 0.6.4",
+]
+
+[[package]]
+name = "signature"
+version = "3.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "28d567dcbaf0049cb8ac2608a76cd95ff9e4412e1899d389ee400918ca7537f5"
+dependencies = [
+ "rand_core 0.10.1",
 ]
 
 [[package]]
@@ -15489,6 +15474,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d43b0f71ce057da06bc0851b23ee24f3f86190b07203dd8f567d0b706a185202"
 dependencies = [
  "asn1-rs",
+ "aws-lc-rs",
  "data-encoding",
  "der-parser",
  "lazy_static",
@@ -15533,6 +15519,16 @@ version = "0.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e17bb3549cc1321ae1296b9cdc2698e2b6cb1992adfa19a8c72e5b7a738f44cd"
 dependencies = [
+ "time",
+]
+
+[[package]]
+name = "yasna"
+version = "0.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b5f6765e852b9b4dc8e2a76843e4d64d1cea8e79bcde0b6901aea8e7c7f08282"
+dependencies = [
+ "bit-vec",
  "time",
 ]
 
@@ -15615,7 +15611,6 @@ version = "1.9.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e13084392c5e4bc371903e2935a5eaeed24905a7511356b883835e18a78f6879"
 dependencies = [
- "serde",
  "zeroize_derive",
 ]
 

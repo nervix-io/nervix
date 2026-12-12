@@ -74,22 +74,6 @@ const MANAGEMENT_EVENT_BYTES: ByteUnit = ByteUnit::Kibibyte(68);
 )]
 const CREDENTIAL_WORKING_BYTES: ByteUnit = ByteUnit::Byte(64);
 
-/// A bounded share of CPU admission onto the blocking pool in production, or onto the simulated
-/// scheduler in the Turmoil test build.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum CpuClass {
-    /// Control-plane and consensus work. Its share of admission is its own, so saturated data or
-    /// bulk work cannot take the slot a heartbeat, a vote, an acknowledgement or an administrative
-    /// reply needs. The slot is not a reserved thread; see the crate documentation.
-    Control,
-    /// Per-message data-plane work the node bounds itself: relay body encoding and decoding,
-    /// validation and hashing, expression programs over large batches and branch preparation.
-    Data,
-    /// Whole-transfer work: resource archives, snapshots and other large read results, and the
-    /// whole-file compilations and hashes that are not per message.
-    Bulk,
-}
-
 /// A reserved transient-memory budget. A class cannot borrow beyond its own ceiling, so a
 /// saturated relay or bulk transfer leaves management and command capacity untouched.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -141,43 +125,6 @@ impl MemoryClass {
     }
 }
 
-impl CpuClass {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Control => "control_cpu",
-            Self::Data => "data_cpu",
-            Self::Bulk => "bulk_cpu",
-        }
-    }
-}
-
-/// CPU admission counts of the worker classes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct WorkerCounts {
-    pub control_cpu: NonZeroUsize,
-    pub data_cpu: NonZeroUsize,
-    pub bulk_cpu: NonZeroUsize,
-}
-
-impl WorkerCounts {
-    pub(crate) fn cpu_total(self) -> Option<usize> {
-        let Self {
-            control_cpu,
-            data_cpu,
-            bulk_cpu,
-        } = self;
-        [control_cpu, data_cpu, bulk_cpu]
-            .into_iter()
-            .try_fold(0_usize, |total, count| total.checked_add(count.get()))
-    }
-}
-
-impl Default for WorkerCounts {
-    fn default() -> Self {
-        crate::settings::default_config().workers
-    }
-}
-
 /// How many jobs each CPU semaphore lets run at once.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CpuPermitCounts {
@@ -186,6 +133,8 @@ pub struct CpuPermitCounts {
     pub data_path: NonZeroUsize,
     /// Password hashing and verification.
     pub password: NonZeroUsize,
+    /// Heavy control-plane work that consumes CPU and cannot yield, such as compiling a statement.
+    pub control: NonZeroUsize,
 }
 
 impl CpuPermitCounts {
@@ -194,8 +143,12 @@ impl CpuPermitCounts {
         let Self {
             data_path,
             password,
+            control,
         } = self;
-        data_path.get().checked_add(password.get())
+        data_path
+            .get()
+            .checked_add(password.get())?
+            .checked_add(control.get())
     }
 }
 
@@ -364,7 +317,6 @@ impl OperationLimits {
 /// The settings a node's executor is built from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ExecutionConfig {
-    pub workers: WorkerCounts,
     pub permits: CpuPermitCounts,
     pub connector_blocking_permits: Option<NonZeroUsize>,
     pub budgets: MemoryBudgets,
@@ -380,7 +332,6 @@ impl Default for ExecutionConfig {
 /// The same settings after they have been checked against each other, with every byte budget
 /// narrowed to the width a permit count is expressed in.
 pub(crate) struct ValidatedConfig {
-    pub(crate) workers: WorkerCounts,
     pub(crate) permits: CpuPermitCounts,
     pub(crate) blocking: BlockingCapacity,
     pub(crate) budgets: ValidatedBudgets,
@@ -419,19 +370,6 @@ pub enum ExecutionConfigError {
     MemoryBudgetExceeded { budgets: ByteUnit, memory: ByteUnit },
     #[error("CPU count {cpus} cannot be represented on this host")]
     CpuCountTooLarge { cpus: u64 },
-    #[error("the execution worker counts do not add up to an addressable total")]
-    UnaddressableWorkers,
-    #[error(
-        "the {workers} CPU admission places exceed CPU count {cpus}; each of the three \
-         independent classes needs at least one place"
-    )]
-    CpuBudgetExceeded { workers: usize, cpus: u64 },
-    #[error("the {class} worker count {workers} exceeds the primitive's {maximum} permits")]
-    WorkerCountTooLarge {
-        class: &'static str,
-        workers: usize,
-        maximum: usize,
-    },
     #[error("{setting} ({permits}) exceeds the primitive's {maximum} permits")]
     PermitCountTooLarge {
         setting: &'static str,
@@ -570,13 +508,8 @@ impl ExecutionConfig {
             ));
         };
         Ok(ValidatedConfig {
-            workers: self.workers,
             permits: self.permits,
-            blocking: BlockingCapacity::resolve(
-                self.workers,
-                self.permits,
-                self.connector_blocking_permits,
-            )?,
+            blocking: BlockingCapacity::resolve(self.permits, self.connector_blocking_permits)?,
             budgets: ValidatedBudgets {
                 intake: permits(
                     MemoryClass::Intake.as_str(),

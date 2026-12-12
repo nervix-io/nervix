@@ -27,7 +27,7 @@ Feature: Ingestor quiesce engagement during dispatch
           MODE NO ACK
         ON QUIESCE SUSPEND DECODE USING quiesce_event_codec
         TO quiesce_output INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       SHOW CLUSTER STATUS;
       """

@@ -43,8 +43,7 @@ Feature: ClickHouse name resolution
         TO notifications
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE CLICKHOUSE CLIENT clickhouse_client MOUNT dev_tls VERSION 1 CONFIG {
         <client_config>,
         'user' = 'default',
@@ -58,8 +57,7 @@ Feature: ClickHouse name resolution
           "clickhouse_now" = NOW() AS STRING,
           "clickhouse_action" = LOWER(input.action)
         } BATCH MAX MESSAGES 10 MAX SIZE 1MiB
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       START;
       """
     And Kafka message is published to topic "clickhouse_dns_in_{{test_id}}"
@@ -117,8 +115,7 @@ Feature: ClickHouse name resolution
         TO notifications
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE CLICKHOUSE CLIENT clickhouse_client MOUNT dev_tls VERSION 1 CONFIG {
         'addr' = '{{clickhouse_tls_dns_addr}}',
         'tls_ca_file' = '{{dev_tls}}/ca.pem',
@@ -133,8 +130,7 @@ Feature: ClickHouse name resolution
           "clickhouse_now" = NOW() AS STRING,
           "clickhouse_action" = LOWER(input.action)
         } BATCH MAX MESSAGES 10 MAX SIZE 1MiB
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       START;
       """
     And Kafka message is published to topic "clickhouse_dns_in_{{test_id}}"
@@ -183,8 +179,7 @@ Feature: ClickHouse name resolution
         TO notifications
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE CLICKHOUSE CLIENT clickhouse_client CONFIG {
         'addr' = '{{clickhouse_forwarded_addr}}',
         'user' = 'default',
@@ -198,8 +193,7 @@ Feature: ClickHouse name resolution
           "clickhouse_now" = NOW() AS STRING,
           "clickhouse_action" = LOWER(input.action)
         } BATCH MAX MESSAGES 10 MAX SIZE 1MiB
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       START;
       """
     And Kafka message is published to topic "clickhouse_dns_in_{{test_id}}"
@@ -220,7 +214,7 @@ Feature: ClickHouse name resolution
       """
     Then within "30s" DESCRIBE EMITTER "to_clickhouse" on the leader node contains
       """
-      ClickHouse insert request failed: resolving 'clickhouse.nervix.test' failed
+      CLICKHOUSE insert request failed: resolving 'clickhouse.nervix.test' failed
       """
     And within "2s" Kafka consumer group "clickhouse_dns_group_{{test_id}}" next offset for topic "clickhouse_dns_in_{{test_id}}" partition 0 is "below 2"
     When the cluster is restarted

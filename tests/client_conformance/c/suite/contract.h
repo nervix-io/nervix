@@ -1356,7 +1356,7 @@ static nx_producer *suite_rows_held_by_a_reorderer(nx_session *session, const ch
         "CREATE CLIENT PRODUCER INGESTOR c_readings_in FROM SCHEMA c_reading "
         "MODE ACK SEQUENTIAL ACK TIMEOUT 60s RETRY POLICY BACKOFF 100ms MAX 1s ON QUIESCE SUSPEND "
         "TIMESTAMP NOW TO c_readings INHERIT ALL UNPARAMETRIZED "
-        "FLUSH IMMEDIATE ON GENERAL ERROR LOG;");
+        "FLUSH IMMEDIATE;");
     suite_completed(session,
         "CREATE REORDERER c_held FROM c_readings BY input.id MAX TIME 1h UNPARAMETRIZED "
         "TO c_ordered INHERIT ALL FLUSH EACH 1h MAX BATCH SIZE 1MiB;");
@@ -1498,7 +1498,7 @@ static void test_inspection_retains_typed_state_after_its_outcome_is_released(vo
         "CREATE CLIENT PRODUCER INGESTOR c_state_in FROM SCHEMA suite_row "
         "MODE ACK SEQUENTIAL ACK TIMEOUT 60s RETRY POLICY BACKOFF 100ms MAX 1s ON QUIESCE SUSPEND "
         "TIMESTAMP NOW TO c_state INHERIT ALL UNPARAMETRIZED "
-        "FLUSH IMMEDIATE ON GENERAL ERROR LOG;");
+        "FLUSH IMMEDIATE;");
     nx_producer *producer = suite_producer(session, "c_state_in");
     uint64_t submission = suite_submit(producer, suite_build(producer, 1901));
     REQUIRE(nx_submission_outcome_result(suite_rejoin(producer, submission)) == NX_SUBMISSION_COMPLETED);
@@ -1515,6 +1515,8 @@ static void test_inspection_retains_typed_state_after_its_outcome_is_released(vo
         uint64_t license_branches = 0, license_rows = 0, license_bytes = 0;
         REQUIRE(nx_inspection_counts(license_inspection, &license_branches, &license_rows, &license_bytes));
         REQUIRE(license_branches == 0 && license_rows == 3 && license_bytes > 0);
+        uint64_t license_private_bytes = 0, license_shared_bytes = 0;
+        REQUIRE(!nx_inspection_state_memory(license_inspection, &license_private_bytes, &license_shared_bytes));
         nx_schema *license_facts = NULL; /* the `summary` section's columns, one per fact */
         suite_check(nx_inspection_schema(license_inspection, 0, 0, &license_facts));
         HOLD(nx_schema, license_facts);
@@ -1548,6 +1550,9 @@ static void test_inspection_retains_typed_state_after_its_outcome_is_released(vo
     uint64_t branches = 0, rows = 0, bytes = 0;
     REQUIRE(nx_inspection_counts(inspection, &branches, &rows, &bytes)); /* false when refused */
     REQUIRE(branches == 0 && rows == 1 && bytes > 0); /* one row: the last of an unparametrized relay */
+    uint64_t private_bytes = 0, shared_input_bytes = 0;
+    REQUIRE(nx_inspection_state_memory(inspection, &private_bytes, &shared_input_bytes));
+    REQUIRE(private_bytes > 0 && shared_input_bytes > 0);
     const uint8_t *json = NULL;
     size_t json_len = 0;
     nx_inspection_json(inspection, &json, &json_len);
@@ -1573,6 +1578,7 @@ static void test_inspection_retains_typed_state_after_its_outcome_is_released(vo
     suite_check(nx_outcome_inspection(refused, &rejection));
     HOLD(nx_inspection, rejection);
     REQUIRE(!nx_inspection_counts(rejection, &branches, &rows, &bytes));
+    REQUIRE(!nx_inspection_state_memory(rejection, &private_bytes, &shared_input_bytes));
     nx_schema *absent = NULL;
     suite_kind(nx_inspection_schema(rejection, 0, 0, &absent), NX_ERROR_INVALID_ARGUMENT);
     REQUIRE(absent == NULL);
@@ -2008,7 +2014,7 @@ static void suite_failing_junction(nx_session *session, const char *prefix) {
         "CREATE CLIENT PRODUCER INGESTOR %s_in FROM SCHEMA suite_row "
         "MODE ACK SEQUENTIAL ACK TIMEOUT 60s RETRY POLICY BACKOFF 100ms MAX 1s ON QUIESCE SUSPEND "
         "TIMESTAMP NOW TO %s_readings INHERIT ALL UNPARAMETRIZED "
-        "FLUSH IMMEDIATE ON GENERAL ERROR LOG;", prefix, prefix);
+        "FLUSH IMMEDIATE;", prefix, prefix);
     REQUIRE(length > 0 && (size_t)length < sizeof query);
     suite_completed(session, query);
     length = snprintf(query, sizeof query,
@@ -2361,7 +2367,7 @@ static void test_b16_consumer_gaps_and_contract_changes_require_checked_reopens(
         "CREATE CLIENT PRODUCER INGESTOR c_changing FROM SCHEMA suite_row "
         "MODE ACK PARALLEL MAX 4 ACK TIMEOUT 60s RETRY POLICY BACKOFF 100ms MAX 1s ON QUIESCE SUSPEND "
         "TIMESTAMP NOW TO watched_rows INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant "
-        "FLUSH IMMEDIATE ON GENERAL ERROR LOG;");
+        "FLUSH IMMEDIATE;");
     nx_producer *changing = suite_producer(publishing, "c_changing");
     suite_completed(publishing,
         "ALTER CLIENT PRODUCER INGESTOR c_changing SET FROM SCHEMA suite_row "
@@ -2439,7 +2445,7 @@ static void test_b1_cancel_an_admitted_commit_and_recover_its_recorded_outcome(v
         "CREATE CLIENT PRODUCER INGESTOR c_commit_input FROM SCHEMA suite_row "
         "MODE ACK PARALLEL MAX 4 ACK TIMEOUT 60s RETRY POLICY BACKOFF 100ms MAX 1s ON QUIESCE SUSPEND "
         "TIMESTAMP NOW TO typed_rows INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant "
-        "FLUSH IMMEDIATE ON GENERAL ERROR LOG;");
+        "FLUSH IMMEDIATE;");
     nx_producer *producer = suite_producer(session, "c_commit_input");
     nx_consumer *consumer = suite_consumer(session);
     uint64_t submission = suite_submit(producer, suite_build(producer, 1801));

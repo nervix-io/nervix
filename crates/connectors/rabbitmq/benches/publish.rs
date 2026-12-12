@@ -34,8 +34,8 @@ use lapin::{
 };
 use meticulous::OptionExt as _;
 use nervix_connector::{
-    BrokerPublishingMode, EmitterBoundedExecution, EmitterConnector as _, EmitterEventReporter,
-    EmitterFinish, EmitterGeneralErrorHandler, EmitterHost, EmitterLifecycle,
+    BrokerPublishingMode, EmitterBatchFailureHandler, EmitterBoundedExecution,
+    EmitterConnector as _, EmitterEventReporter, EmitterFinish, EmitterHost, EmitterLifecycle,
     EmitterNameResolution, EmitterOutwardTls, EmitterPayloadMeasurement, EmitterPayloadObserver,
     EmitterReadiness, EmitterRecord, EmitterRecordAcknowledgements, EmitterRecordId, EmitterResume,
     EmitterStagingDirectory, EmitterTaskEnd, EmitterTransientErrorStatus, OutwardTlsPolicy,
@@ -117,15 +117,15 @@ impl EmitterStagingDirectory for BenchmarkHost {
     }
 }
 
-impl EmitterGeneralErrorHandler for BenchmarkHost {
-    fn handle_general_error(
+impl EmitterBatchFailureHandler for BenchmarkHost {
+    fn handle_batch_failure(
         &self,
         _acks: &EmitterRecordAcknowledgements,
         class: nervix_models::MessageErrorClass,
         reason: String,
     ) {
         panic!(
-            "RabbitMQ benchmark general error of class {}: {reason}",
+            "RabbitMQ benchmark batch failure of class {}: {reason}",
             class.as_str()
         );
     }

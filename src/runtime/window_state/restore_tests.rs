@@ -95,6 +95,9 @@ impl StoredWindow {
             });
         }
         let snapshot = WindowProcessorStateSnapshot {
+            live_private_bytes: 0,
+            retained: None,
+            private: None,
             entries,
             next_sequence: u64::try_from(rows).assured("a fixture row count fits u64"),
             incarnation: Some(INCARNATION),

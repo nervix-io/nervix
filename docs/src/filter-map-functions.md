@@ -50,7 +50,7 @@ Use the smallest extension tier that fits the operation:
 | --- | --- | --- | --- | --- | --- |
 | Builtins | None beyond Nervix itself | Stateless | One expression call | Async-safe runtime execution | Per-row error channel |
 | Roto UDFs | Operator-trusted native code | Stateless | Vectorized column function with 1–8 arguments | Behind the node's data-path semaphore | Per-row errors, whole-batch errors, and a post-return watchdog |
-| WASM processors | Isolation suitable for third-party code | Branch-local guest state | Batch-and-route processor with guest-owned emission | One guest instance per branch | Message errors, global errors, and guest traps |
+| WASM processors | Isolation suitable for third-party code | Branch-local guest state | Batch-and-route processor with guest-owned emission | One guest instance per branch | Message errors, and guest failures and traps handled by the processor's own error arms |
 
 Tenant-supplied or potentially non-terminating logic belongs on the WASM processor path. Roto UDF
 creation is operator-trusted administration. See [User-Defined Functions](udfs.md) for the native
@@ -205,23 +205,25 @@ A function that cannot compute its result for a message reports an error of one 
 The sections below name the kind and message of every failure. A failed message yields null for
 the failed operation, and the message then takes its context's error handling:
 
-- A failure in route construction (`INHERIT`, `SET`, route `WHERE`, and `INVOKE`), in an ingestor's
-  `FILTER WHERE`, in a generator route, and in an emitter's `FROM ... WHERE`, route, or `VALUES`
-  offers the message to the route's error arms. An ingestor `FILTER WHERE` failure is offered to
-  the arms of every route. `SET` runs before route `WHERE`, so a `SET` failure is reported even for
-  a message that `WHERE` would drop.
+- A failure in route construction (`INHERIT`, `SET`, route `WHERE`, and `INVOKE`) and in a
+  generator route offers the message to the route's error arms, and a failure in an emitter's
+  `FROM ... WHERE`, route, or `VALUES` to the emitter's arms. An ingestor's `FILTER WHERE` failure
+  is offered once, to the ingestor's own arms, those it writes before its first `TO`. `SET` runs
+  before route `WHERE`, so a `SET` failure is reported even for a message that `WHERE` would drop.
 - When an ingestor or reingestor cannot evaluate `PARAMETRIZED BY ... SET` for a row, the route's
   error arms receive that row with `error.operation = 'parametrization'`. The message starts with
   `parametrization failed with` and gives the failure kind, reason and operation range. The arm
   reads the route's finalized output as `partial_output`. The other rows continue.
 - A failure in a processor's `FROM ... WHERE` or `FILTER WHERE`, in a deduplicator's `DEDUPLICATE
-  ON` or a reorderer's `BY` key, or in the argument of a window aggregate, is logged, and the
-  message is not acknowledged. The null a failed key part yields is never the key's value: the
+  ON` or a reorderer's `BY` key, in a correlator's `CORRELATE WHERE`, or in the argument of a window
+  aggregate, comes before any route and is offered to the processor's own error arms, those it
+  writes before its first `TO`; one they do not handle is reported, and the message is not
+  acknowledged. The null a failed key part yields is never the key's value: the
   deduplicator remembers no key for that message and compares it with none, and the reorderer
   never holds it.
 - A failure in a session subscription's `WHERE` skips the record, and the session is told how many
   records the filter skipped.
-- `CORRELATE WHERE` conditions and inferencer `INPUTS` mappings fail before a route is selected.
+- Inferencer `INPUTS` mappings fail before a route is selected and are offered to no error arm.
   Keep expressions that can fail out of them, or guard them with a conditional, `TRY_CAST`, or
   `TRY_JSON_VALUE`.
 
@@ -245,12 +247,13 @@ message, the record reports the first. The scope is the one error record every e
 | `error.operation_index` | optional `U32` | The zero-based position of the failed assignment, counting `INHERIT` fields first, or of the failed `DEDUPLICATE ON` or `BY` key part, or null for a `WHERE` |
 | `error.fields` | `VEC<STRING>` | The assigned field, if any, and every field the failed expression reads |
 | `error.occurred_at` | `DATETIME` | The execution's domain time |
+| `error.payload` | optional `BYTES`, `SENSITIVE` | The bytes a transport payload's codec refused (the value that failed, for a payload read value by value) or of a payload its `RATE LIMIT` refused, offered to its ingestor's own arms; null for every expression failure |
 
 Some failures belong to a batch rather than to a message: a UDF trap, an invalid UDF result, or a
 UDF that exceeds its watchdog, a failed key expression of `LOOKUP_HASH_MAP`, and a limit of a
 column that a whole batch exceeds, such as the one [`format_datetime`](#writing-values) checks. Such
 a failure fails every message of the batch: a processor reports an internal error and leaves the
-batch unacknowledged, and an emitter applies its `ON GENERAL ERROR` policy.
+batch unacknowledged, and an emitter reports a batch failure and refuses the batch's rows.
 
 A statement whose expression does not type-check is rejected when it is applied, with a message
 such as `function 'trim' requires Utf8 input, found Int64`. These messages name types by their Arrow
@@ -2382,7 +2385,7 @@ Two measured facts, from the [VM batch-size sweep](plexus-overview.md) and from 
 workloads below, shape what an expression costs:
 
 - Per-message cost falls steeply up to about a thousand messages per batch and then flattens.
-  With the default inline limit, batches above 1,024 messages execute on the node's data workers, whose admission and hand-off
+  With the default inline limit, batches above 1,024 messages execute behind the node's data-path semaphore, whose admission and hand-off
   cost more than a small batch does to execute.
 - An expression costs what its functions do for the messages that evaluate them. Inside a
   conditional arm, some operations run only for the messages that select the arm, so their cost
@@ -2407,7 +2410,7 @@ not guarantees; the ratios between rows are what carries over.
 | Checked integer arithmetic, dense failures | 51.07 µs | 20 million |
 | Arithmetic, 1 message | 3.44 µs | 0.29 million |
 | Arithmetic, 8 messages | 3.38 µs | 2.4 million |
-| Arithmetic, 1,025 messages, on the data workers | 14.40 µs | 71 million |
+| Arithmetic, 1,025 messages, behind the data-path semaphore | 14.40 µs | 71 million |
 | Arithmetic over a sliced batch | 10.39 µs | 99 million |
 | List function over ragged `VEC` values | 384.74 µs | 2.7 million |
 | `contains_any` with a per-message set, 32-byte ASCII text | 117.76 µs | 8.7 million |
@@ -2597,8 +2600,7 @@ CREATE HTTP ENDPOINT INGESTOR access_intake
   TO access_events
     INHERIT ALL
     UNPARAMETRIZED
-    FLUSH IMMEDIATE
-  ON GENERAL ERROR LOG;
+    FLUSH IMMEDIATE;
 
 CREATE JUNCTION describe_access
   FROM access_events

@@ -608,7 +608,7 @@ impl SessionServiceImpl {
                 let interval = service.inner.runtime.state_snapshot_interval();
                 nervix_primitives::select! {
                     _ = shutdown.cancelled() => break,
-                    _ = nervix_primitives::time::sleep(interval) => {}
+                    _ = nervix_primitives::expect_lint!(nervix::undeclared_timer, "The leader asks whether any key still lies outside its partition. https://app.clickup.com/t/86bd9gpjy", nervix_primitives::time::sleep(interval)) => {}
                 }
                 service.retire_partition_transitions().await;
             }

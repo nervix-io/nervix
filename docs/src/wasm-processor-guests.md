@@ -97,8 +97,8 @@ that run at once.
 
 A growth that the memory's or the table's own declared maximum refuses takes no charge and never
 waits. A guest whose linear memory and table together would exceed the whole pool could never be
-charged, so it fails at once instead of waiting: `ON GLOBAL ERROR` handles it like an exhausted limit,
-and Nervix discards that branch's instance.
+charged, so it fails at once instead of waiting, as a [guest failure](#guest-failures) the processor's
+own error arms handle, and Nervix discards that branch's instance.
 
 The scratch guests Nervix creates only to discard them are charged too, each from a share of
 state-read memory it takes before anything else, so none waits for state-read room while it holds
@@ -112,9 +112,10 @@ other memory:
 
 A scratch guest that grows past its share runs again within a larger one.
 
-Fuel, memory or table exhaustion is handled by the processor's node-wide `ON GLOBAL ERROR` policy.
-Nervix discards that branch's trapped guest instance; later work instantiates a replacement
-from the branch's committed [checkpoint](#checkpoints-and-acknowledgements). Other branches
+Fuel, memory or table exhaustion is a `LIMIT` [guest failure](#guest-failures), which the
+processor's own error arms handle. Nervix discards that branch's trapped guest instance; later work
+instantiates a replacement from the branch's committed
+[checkpoint](#checkpoints-and-acknowledgements). Other branches
 are independent and continue running. There is no separate WASM wall-clock timeout clause.
 
 Every guest call runs on a stack of its own: the node's `--wasm-stack-bytes` for the guest's frames,
@@ -129,6 +130,27 @@ each receive the snapshot of their owning execution. Every call to
 context-free guest invocation and the module cannot choose or read host wall time. Wasmtime epoch
 yielding and fuel enforcement remain physical execution safeguards and do not change guest-visible
 domain time.
+
+## Guest Failures
+
+A guest failure is offered to the processor's own error arms, the ordered `ON <class> ERROR` arms it
+writes before its first `TO`, with operation `wasm`:
+
+| Failure | Class |
+| --- | --- |
+| A trap, including a Wasmtime call failure, or a callback that leaves the guest in its error state through the [global-error channel](#batch-envelope) | `INTERNAL` |
+| `MAX FUEL`, `MAX MEMORY` or `MAX TABLE ELEMENTS` exhausted | `LIMIT` |
+| Output the host refuses when it [validates a callback's output](#checkpoints-and-acknowledgements) | `INTERNAL` |
+| A guest instance that cannot be created, such as an initialization or restore the guest refuses | `INTERNAL` |
+
+The failure is offered once for each input the guest held, with that input readable as `input`;
+when the guest instance cannot be created, it is offered once for each message of the batch that
+was to be handed to it. The arms run as a route's arms do: what they send goes to a relay with the
+processor's exact parametrizer, and an input whose arm ends normally is acknowledged once the
+checkpoint that completes the callback has completed. An input whose arm rethrows, or that no arm
+handles, is reported and not acknowledged. A guest's declared message error for one input is not a
+guest failure: it goes to the error arms of the route the guest names. A failure to save, persist or
+replicate guest state is a [checkpoint failure](#when-a-checkpoint-fails), which no arm handles.
 
 ## WebAssembly Features
 
@@ -216,7 +238,7 @@ nervix_describe_state() -> i32
 
 A guest can also expose the three functions of the [optional global-error channel](#batch-envelope).
 
-Return `0` from fallible functions on success. Return a negative code on guest rejection. Nervix treats negative codes as runtime errors and applies the processor error policy. `nervix_dump_state` returns the size of the snapshot it wrote, or a negative code when it cannot serialize its state; Nervix then keeps the state saved last. `nervix_describe_state` returns the size of the [state description](#state-description) it wrote, `0` when it describes no state, or a negative code when it cannot describe its state; Nervix calls it only to answer a state inspection, on a scratch instance it discards afterwards.
+Return `0` from fallible functions on success. Return a negative code on guest rejection. Nervix treats negative codes as runtime errors: a failed callback is a [guest failure](#guest-failures), which the processor's own error arms handle. `nervix_dump_state` returns the size of the snapshot it wrote, or a negative code when it cannot serialize its state; Nervix then keeps the state saved last. `nervix_describe_state` returns the size of the [state description](#state-description) it wrote, `0` when it describes no state, or a negative code when it cannot describe its state; Nervix calls it only to answer a state inspection, on a scratch instance it discards afterwards.
 
 Nervix resolves `nervix_reset_state` when it instantiates a branch but never calls it: every new
 state lifetime starts in a newly instantiated guest that is initialized without a restore. A guest
@@ -475,9 +497,14 @@ nervix_global_error_len() -> i32
 nervix_clear_global_error() -> i32
 ```
 
-If any of these exports exists, all three must exist. After host calls into the guest (`nervix_init`, `nervix_process_batch`, `nervix_on_timeout`, `nervix_flush`, and emit reads), and after a negative result from `nervix_dump_state`, `nervix_load_state`, `nervix_describe_state`, or an emit read, it checks `nervix_global_error_len()`. A positive length means `nervix_global_error_ptr()` points at UTF-8 error bytes. The host reads the bytes, calls `nervix_clear_global_error()`, and reports them as the reason for the failure. Failures of initialization, restore, input processing, timeout callbacks, quiesce flush, and output validation apply `ON GLOBAL ERROR`; a failure to save, persist, or replicate guest state is always reported. Wasmtime call failures and traps are also handled as global processor errors.
+If any of these exports exists, all three must exist. After host calls into the guest (`nervix_init`, `nervix_process_batch`, `nervix_on_timeout`, `nervix_flush`, and emit reads), and after a negative result from `nervix_dump_state`, `nervix_load_state`, `nervix_describe_state`, or an emit read, it checks `nervix_global_error_len()`. A positive length means `nervix_global_error_ptr()` points at UTF-8 error bytes. The host reads the bytes, calls `nervix_clear_global_error()`, and reports them as the reason for the failure. Failures of initialization, restore, input processing, timeout callbacks, quiesce flush, and output validation are [guest failures](#guest-failures), which the processor's own error arms handle; a failure to save, persist, or replicate guest state is always reported. Wasmtime call failures and traps are guest failures too.
 
 The guest decides lineage; the host performs the actual ACK/NACK operation. Tokens are host-local hot-path capabilities. They are valid only while the current host instance is alive, and they are never persisted.
+
+A row whose `tokens` are empty carries no input, as a summary a guest emits on a timeout after
+confirming its inputs itself does. Nervix starts a new acknowledgement for it, as it does for a
+window's result: nothing upstream waits for its outcome, and a domain drain counts it only while it
+is in motion.
 
 Each routed output retains its own sidecar because routes may carry different
 row lineage or terminal decisions. The host counts carried token uses across
@@ -598,7 +625,7 @@ same committed schedule again, after a restart or a rebuild, publishes nothing n
 A generation also belongs to the module binding it was published for. A model change that binds
 another resource, version, or module file, such as a `REBIND RESOURCE`, starts a new generation for
 every branch in the schedule publication that commits it, so the new module starts every branch
-without guest state. Changing only the execution limits, the global error policy, or the
+without guest state. Changing only the execution limits, the error arms, or the
 rejected-state policy leaves the binding alone and keeps every branch in the generation it has. The
 node compiles the candidate module before the batch is published, so a module it cannot compile
 rejects the whole change while the previous binding and its saved state are still the current ones.
@@ -682,8 +709,7 @@ saves, and needs none of this.
 ### Recovering A Rejected Snapshot
 
 `ON REJECTED STATE` is the processor's answer to a guest that refuses the snapshot it is handed. It
-is written between the last `TO` clause and `ON GLOBAL ERROR`, it is optional, and it has two
-values:
+is written after the last `TO` clause, it is optional, and it has two values:
 
 - `PRESERVE`, the default. The refused snapshot stays exactly where it is. Every later instance of
   the branch is handed the same bytes and reports the same
@@ -729,12 +755,12 @@ callback at a time, in this order:
 1. Nervix runs the callback with its execution snapshot and reads every output group the guest
    emits.
 2. It validates the callback's output as a whole. Output that fails validation dispatches nothing,
-   and every input the branch holds goes through `ON GLOBAL ERROR` instead.
+   and every input the branch holds is offered to the processor's own error arms instead.
 3. It dispatches the output rows to their relays, negatively acknowledges the `nacked` inputs, and
    offers `message_errors` to the route's error arms. It holds back the success
    of every other input the callback decided: inputs carried into output rows, `acked` inputs,
-   handled message errors, and inputs that `ON GLOBAL ERROR IGNORE` accepts after a failed
-   callback. Output reaches downstream nodes, and can reach emitters, while its checkpoint is still on
+   handled message errors, and inputs the processor's own arms handle after a failed callback.
+   Output reaches downstream nodes, and can reach emitters, while its checkpoint is still on
    its way; only the acknowledgement waits. Until the checkpoint ends, Nervix reports the inputs it
    holds back alive to their ingestor, so an ingestor's `ACK TIMEOUT` shorter than the checkpoint does
    not deliver them again.
@@ -777,7 +803,7 @@ synchronize it (`local state persistence`), when an assigned replica does not ho
 deadline or the schedule assigns fewer replicas than it was captured for (`state replication`), and
 when the branch's state generation or ownership has moved on (`state authority check`). Each
 failure is reported as a runtime error at its [stage](#failure-diagnostics), whatever the
-processor's `ON GLOBAL ERROR` policy, and then:
+processor's error arms, and then:
 
 - Every input the callback decided, and every input the guest still buffers, is negatively
   acknowledged. An ingestor with acknowledgements redelivers them.
@@ -834,7 +860,11 @@ checkpoint was confirmed by. What that means differs for guest state, for the in
   node resets the branch.
 - **Ingestor replay.** An input whose acknowledgement is withheld — its checkpoint failed, its node
   stopped first, or the guest still buffers it — is redelivered by an ingestor with acknowledgements
-  and lost by one without. The state the branch continues from can already reflect a redelivered
+  and lost by one without. Only the branch's live instance can decide an input its guest holds, so
+  when the branch ends — it is evicted, stopped, handed to another node, rebuilt or replaced — every
+  input its guest still holds is answered as not processed at once, naming the processor and the
+  branch, and such an ingestor sends it again without waiting for anything else to let go of it. The
+  state the branch continues from can already reflect a redelivered
   input: a guest counts buffered input as it accepts it, a checkpoint that failed at its replicas
   stays on the owner's storage, and a replica can hold a checkpoint whose acknowledgement it sent too
   late. A guest therefore applies a redelivered input again unless it recognizes the input itself.
@@ -894,10 +924,10 @@ value. A separate permission to read guest-state values will come later.
 
 A render that fails reports the `state description` stage, or the stage of the operation that failed
 before it, in the branch's entry of the inspection, in the [diagnostic shape](#failure-diagnostics).
-It never latches the live instance, fails a checkpoint, applies `ON GLOBAL ERROR` or reaches a
-session as a runtime error. A failure before the guest's initialization, such as the node's
-data-path semaphore or state-read memory refusing the render, is the `instantiation` stage. These
-are `state description` failures:
+It never latches the live instance, fails a checkpoint, reaches the processor's error arms or
+reaches a session as a runtime error. A failure before the guest's initialization, such as the
+node's data-path semaphore or state-read memory refusing the render, is the `instantiation` stage.
+These are `state description` failures:
 
 - a payload that is not a valid `StateDescription`;
 - a section or field name outside the name rules, two sections of one name, two fields of one name
@@ -946,9 +976,10 @@ Emit every buffered output group during this call; the host drains them with `ne
 exactly as it does after a timeout, and a flush that emitted output is completed by a
 [checkpoint](#checkpoints-and-acknowledgements) like any other callback. A flush that emits nothing
 decides no input, so no checkpoint follows it. A guest that keeps input past `nervix_flush` leaves
-it unacknowledged until the branch resumes, so a guest that buffers between calls must release that
-buffer here instead of waiting for more input or for its next timeout. A guest that never buffers
-can return success without emitting.
+it unacknowledged until the branch resumes; a branch that ends instead answers that input as not
+processed, and an ingestor with acknowledgements sends it again. A guest that buffers between calls
+must therefore release that buffer here instead of waiting for more input or for its next timeout. A
+guest that never buffers can return success without emitting.
 
 This is what lets a WASM processor participate in `ENTITY_PAUSE` like every other stateful node:
 the host pauses intake at the relay gate, asks the guest to flush, checkpoints it, and restores that

@@ -1,22 +1,41 @@
 //! Bounded signed documents under the exact licensing JWS profile.
 //!
 //! Layer: engines and infrastructure.
-//! - **Owns.** Profile checks, original signed bytes, signature sets and bounded JSON writes.
+//! - **Owns.** Profile checks, original signed bytes, external custodian RFC 7515 compact
+//!   serialization, signature sets and bounded JSON writes.
 //! - **Depends on.** Maintained compact JWS/JSON encodings and the cryptography boundary.
 //! - **Must not know.** Trust decisions, networking, clocks, Models or persistence.
 
-use std::num::NonZeroUsize;
+use std::{marker::PhantomData, num::NonZeroUsize};
 
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use error_stack::{Report, ResultExt as _};
 use nervix_bounded_write::{BoundedWrite, BoundedWriter};
-use nervix_crypto::jws;
+use nervix_crypto::{jws, ml_dsa::SIGNATURE_BYTES};
 use serde::{
     Deserialize, Serialize,
     de::{DeserializeOwned, IgnoredAny},
 };
+use serde_json::value::RawValue;
 use thiserror::Error;
+use zeroize::Zeroizing;
 
 use crate::keys::{KeyId, PublicKey};
+
+/// A licensing HTTP envelope or retained collection of signed trust documents.
+///
+/// A three-root succession, working-key authorization and revocation use more than 64 KiB
+/// when published with their public root sets. The licensing envelope reserves 96 KiB for
+/// these documents and their surrounding fields.
+#[cfg_attr(
+    nervix_lint,
+    nervix::constant(
+        fixed,
+        reason = "the licensing protocol admits a full ML-DSA-65 trust publication and reserves \
+                  room for its envelope and signed decision"
+    )
+)]
+pub const LICENSING_ENVELOPE_BYTES: usize = 96 * 1024;
 
 /// Allocation and work bounds supplied by the transport or stored-record owner.
 #[derive(Clone, Copy, Debug)]
@@ -50,13 +69,16 @@ pub trait Document: Serialize + DeserializeOwned {
     const TYPE: DocumentType;
 }
 
+/// A root-custodian payload eligible for the externally held key ceremony.
+pub trait ExternalCustodianDocument: Document {}
+
 #[derive(Debug, Error)]
 pub enum DocumentError {
     #[error("the document exceeds its {limit}-byte bound")]
     Size { limit: NonZeroUsize },
     #[error("the compact JWS is malformed")]
     Compact,
-    #[error("the protected header must contain exactly ES256, the expected type and a key id")]
+    #[error("the protected header must contain exactly ML-DSA-65, the expected type and a key id")]
     Header,
     #[error("the signing key identity does not match the protected header")]
     KeyIdentity,
@@ -76,39 +98,31 @@ pub enum DocumentError {
     RepeatedSigner,
 }
 
-/// jose-b64 exposes typed refusals without implementing the standard Error trait. Project that
-/// exact closed outcome once, retaining its JSON error as the report's original source.
-#[derive(Debug, Error)]
-enum CompactDecodeError {
-    #[error("invalid compact JWS segment length")]
-    Length,
-    #[error("invalid compact JWS segment encoding")]
-    Value,
-}
-
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 enum Algorithm {
-    ES256,
+    #[serde(rename = "ML-DSA-65")]
+    MlDsa65,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ProtectedHeader {
-    alg: Algorithm,
     typ: DocumentType,
+    #[serde(rename = "alg")]
+    _algorithm: Algorithm,
     kid: KeyId,
 }
 
 /// Parsed framing only. No JSON payload is interpreted before signature verification.
-pub(crate) struct UnverifiedDocument {
-    compact: String,
+pub(crate) struct UnverifiedDocument<'a> {
+    compact: &'a str,
     header: ProtectedHeader,
-    payload: Vec<u8>,
+    payload: Zeroizing<Vec<u8>>,
 }
 
-impl UnverifiedDocument {
+impl<'a> UnverifiedDocument<'a> {
     pub(crate) fn parse(
-        compact: &str,
+        compact: &'a str,
         expected: DocumentType,
         limits: DocumentLimits,
     ) -> Result<Self, Report<DocumentError>> {
@@ -119,37 +133,37 @@ impl UnverifiedDocument {
         Ok(parsed)
     }
 
-    fn parse_kind(compact: &str, limits: DocumentLimits) -> Result<Self, Report<DocumentError>> {
+    fn parse_kind(compact: &'a str, limits: DocumentLimits) -> Result<Self, Report<DocumentError>> {
         if compact.len() > limits.bytes.get() {
             return Err(Report::new(DocumentError::Size {
                 limit: limits.bytes,
             }));
         }
-        let decoded =
-            compact
-                .parse::<jose_jws::Flattened>()
-                .map_err(|error| match error {
-                    jose_b64::stream::Error::Inner(error) => {
-                        Report::new(error).change_context(DocumentError::Compact)
-                    }
-                    jose_b64::stream::Error::Length => Report::new(CompactDecodeError::Length)
-                        .change_context(DocumentError::Compact),
-                    jose_b64::stream::Error::Value => Report::new(CompactDecodeError::Value)
-                        .change_context(DocumentError::Compact),
-                })?;
-        let Some(protected) = decoded.signature.protected else {
-            return Err(Report::new(DocumentError::Header));
-        };
+        let parts =
+            jws::CompactJws::parse(compact.as_bytes()).change_context(DocumentError::Compact)?;
+        let protected = parts
+            .decode_protected()
+            .change_context(DocumentError::Compact)?;
         let header: ProtectedHeader =
-            serde_json::from_slice(protected.as_ref()).change_context(DocumentError::Header)?;
-        let Algorithm::ES256 = header.alg;
-        let Some(payload) = decoded.payload else {
+            serde_json::from_slice(&protected).change_context(DocumentError::Header)?;
+        let signature = parts
+            .decode_signature()
+            .change_context(DocumentError::Compact)?;
+        if signature.len() != SIGNATURE_BYTES {
+            return Err(Report::new(DocumentError::Verification));
+        }
+        let payload = Zeroizing::new(
+            parts
+                .decode_payload()
+                .change_context(DocumentError::Compact)?,
+        );
+        if payload.is_empty() {
             return Err(Report::new(DocumentError::Compact));
-        };
+        }
         Ok(Self {
-            compact: compact.to_owned(),
+            compact,
             header,
-            payload: payload.as_ref().to_vec(),
+            payload,
         })
     }
 
@@ -164,9 +178,9 @@ impl UnverifiedDocument {
     }
 
     pub(crate) fn same_payload(&self, other: &Self) -> bool {
-        // jose-b64 requires canonical unpadded base64url, so equal decoded bytes have exactly
+        // The compact decoder requires unpadded base64url, so equal decoded bytes have exactly
         // equal payload segments. It retains the protected JSON separately, without rewriting it.
-        self.payload == other.payload
+        self.payload.as_slice() == other.payload.as_slice()
     }
 
     /// Verifies the signature over the received signing input, then decodes the payload as `T`.
@@ -178,7 +192,7 @@ impl UnverifiedDocument {
         // it decodes anything. Decoding it as IgnoredAny there keeps that step free of the
         // document's own shape, so a payload that is not a `T` is reported apart from a signature
         // that does not verify.
-        if let Err(report) = jws::verify::<IgnoredAny>(&self.compact, &key.jwk()) {
+        if let Err(report) = jws::verify::<IgnoredAny>(self.compact, key.as_bytes()) {
             let failure = Self::verification_failure(&report);
             return Err(report.change_context(failure));
         }
@@ -209,20 +223,18 @@ pub struct SignatureSet {
 }
 
 impl SignatureSet {
-    pub(crate) fn check_bounds(&self, limits: DocumentLimits) -> Result<(), Report<DocumentError>> {
+    pub(crate) fn check_bounds(
+        &self,
+        limits: DocumentLimits,
+    ) -> Result<usize, Report<DocumentError>> {
         if self.signatures.is_empty() || self.signatures.len() > limits.signatures.get() {
             return Err(Report::new(DocumentError::SignatureCount {
                 limit: limits.signatures,
             }));
         }
-        for compact in &self.signatures {
-            if compact.len() > limits.bytes.get() {
-                return Err(Report::new(DocumentError::Size {
-                    limit: limits.bytes,
-                }));
-            }
-        }
-        Ok(())
+        self.signatures.iter().try_fold(0, |total, compact| {
+            admit_bytes(total, compact.len(), limits.bytes)
+        })
     }
 
     pub(crate) fn document_type(
@@ -242,9 +254,9 @@ impl SignatureSet {
         &self,
         expected: DocumentType,
         limits: DocumentLimits,
-    ) -> Result<Vec<UnverifiedDocument>, Report<DocumentError>> {
+    ) -> Result<Vec<UnverifiedDocument<'_>>, Report<DocumentError>> {
         self.check_bounds(limits)?;
-        let mut documents: Vec<UnverifiedDocument> = Vec::with_capacity(self.signatures.len());
+        let mut documents: Vec<UnverifiedDocument<'_>> = Vec::with_capacity(self.signatures.len());
         let mut signers = std::collections::BTreeSet::new();
         for compact in &self.signatures {
             let parsed = UnverifiedDocument::parse(compact, expected, limits)?;
@@ -262,6 +274,17 @@ impl SignatureSet {
     }
 }
 
+pub(crate) fn admit_bytes(
+    used: usize,
+    more: usize,
+    limit: NonZeroUsize,
+) -> Result<usize, Report<DocumentError>> {
+    match used.checked_add(more) {
+        Some(total) if total <= limit.get() => Ok(total),
+        _ => Err(Report::new(DocumentError::Size { limit })),
+    }
+}
+
 /// A signer whose public identity is always derived from its actual private key.
 #[derive(Debug)]
 pub struct DocumentSigner {
@@ -273,7 +296,7 @@ pub struct DocumentSigner {
 impl DocumentSigner {
     pub fn from_pkcs8(bytes: &[u8]) -> Result<Self, Report<DocumentError>> {
         let key = jws::SigningKey::from_pkcs8(bytes).change_context(DocumentError::SigningKey)?;
-        let public = PublicKey::from_coordinates(key.public_coordinates());
+        let public = PublicKey::from_bytes(*key.public_key());
         let kid = public.key_id().change_context(DocumentError::SigningKey)?;
         Ok(Self { key, public, kid })
     }
@@ -291,10 +314,10 @@ impl DocumentSigner {
         document: &T,
         limits: DocumentLimits,
     ) -> Result<String, Report<DocumentError>> {
-        // The first serialization bounds every payload allocation made by the maintained signer.
-        // Re-reading this trusted JSON before signing is not verification of a received document.
-        let encoded = encode_json(document, limits.bytes)?;
-        let value: serde_json::Value =
+        // Bound the typed JSON once and pass those bytes to the maintained signer without
+        // allocating a second copy of the payload's strings.
+        let encoded = Zeroizing::new(encode_json(document, limits.bytes)?);
+        let value: &RawValue =
             serde_json::from_slice(&encoded).change_context(DocumentError::Encoding)?;
         let compact = self
             .key
@@ -305,6 +328,64 @@ impl DocumentSigner {
                 limit: limits.bytes,
             }));
         }
+        Ok(compact)
+    }
+}
+
+/// A bounded ML-DSA-65 compact JWS prepared for one external custodian. This owns the RFC 7515
+/// compact serialization for the trust-document handoff. The caller receives the exact signing
+/// bytes, while the private root remains in the custodian's account. The document type and public
+/// root stay bound to completion, so a returned signature cannot be attached elsewhere.
+pub struct ExternalSigningInput<T: ExternalCustodianDocument> {
+    bytes: String,
+    public: PublicKey,
+    limits: DocumentLimits,
+    document: PhantomData<T>,
+}
+
+impl<T: ExternalCustodianDocument> ExternalSigningInput<T> {
+    pub fn prepare(
+        document: &T,
+        public: &PublicKey,
+        limits: DocumentLimits,
+    ) -> Result<Self, Report<DocumentError>> {
+        let header = ProtectedHeader {
+            typ: T::TYPE,
+            _algorithm: Algorithm::MlDsa65,
+            kid: public.key_id().change_context(DocumentError::KeyIdentity)?,
+        };
+        let header = encode_json(&header, limits.bytes)?;
+        let payload = Zeroizing::new(encode_json(document, limits.bytes)?);
+        let bytes = format!(
+            "{}.{}",
+            URL_SAFE_NO_PAD.encode(header),
+            URL_SAFE_NO_PAD.encode(payload.as_slice())
+        );
+        let signature_chars = base64::encoded_len(SIGNATURE_BYTES, false)
+            .ok_or_else(|| Report::new(DocumentError::Encoding))?;
+        admit_bytes(bytes.len(), signature_chars + 1, limits.bytes)?;
+        Ok(Self {
+            bytes,
+            public: public.clone(),
+            limits,
+            document: PhantomData,
+        })
+    }
+
+    /// Bytes to give the external signer unchanged. It signs them with pure ML-DSA-65 and an
+    /// empty context, without any additional hashing, JSON encoding or newline.
+    pub fn as_bytes(&self) -> &[u8] {
+        self.bytes.as_bytes()
+    }
+
+    /// Attach a raw 3,309-byte signature, then verify the complete document exactly as a cluster
+    /// does before allowing the compact member into a trust-document signature set.
+    pub fn complete(&self, signature: &[u8]) -> Result<String, Report<DocumentError>> {
+        if signature.len() != SIGNATURE_BYTES {
+            return Err(Report::new(DocumentError::Verification));
+        }
+        let compact = format!("{}.{}", self.bytes, URL_SAFE_NO_PAD.encode(signature));
+        verify::<T>(&compact, &self.public, self.limits)?;
         Ok(compact)
     }
 }

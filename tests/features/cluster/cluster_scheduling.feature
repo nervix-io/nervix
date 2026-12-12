@@ -68,7 +68,7 @@ Feature: Cluster scheduling
       CREATE RELAY stage_12 SCHEMA event PARAMETRIZED BY by_event;
       CREATE VHOST edge random-scheduler-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT event_endpoint ON edge PATH '/events';
-      CREATE HTTP ENDPOINT INGESTOR event_ingestor FROM event_endpoint MODE NO ACK ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec TO stage_0 INHERIT ALL PARAMETRIZED BY by_event SET id = message.id FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+      CREATE HTTP ENDPOINT INGESTOR event_ingestor FROM event_endpoint MODE NO ACK ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec TO stage_0 INHERIT ALL PARAMETRIZED BY by_event SET id = message.id FLUSH IMMEDIATE;
       CREATE DEDUPLICATOR hop_1 FROM stage_0 DEDUPLICATE ON input.id MAX TIME 10m PARAMETRIZED BY by_event TO stage_1 INHERIT ALL FLUSH IMMEDIATE;
       CREATE DEDUPLICATOR hop_2 FROM stage_1 DEDUPLICATE ON input.id MAX TIME 10m PARAMETRIZED BY by_event TO stage_2 INHERIT ALL FLUSH IMMEDIATE;
       CREATE DEDUPLICATOR hop_3 FROM stage_2 DEDUPLICATE ON input.id MAX TIME 10m PARAMETRIZED BY by_event TO stage_3 INHERIT ALL FLUSH IMMEDIATE;
@@ -209,8 +209,7 @@ Feature: Cluster scheduling
         INHERIT ALL
         PARAMETRIZED BY by_kafka_notifications
         SET user_id = message.user_id
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
 
       CREATE DEDUPLICATOR passthrough FROM notifications
         DEDUPLICATE ON input.user_id
@@ -269,8 +268,7 @@ Feature: Cluster scheduling
         INHERIT ALL
         PARAMETRIZED BY by_http_notifications
         SET user_id = message.user_id
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       """
     Then within "15s" node "node-2" eventually reports describe relay as "not exists"
       """
@@ -340,8 +338,7 @@ Feature: Cluster scheduling
         INHERIT ALL
         PARAMETRIZED BY by_source_logs
         SET id = message.id
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
 
       CREATE DEDUPLICATOR remote_deduplicator FROM incoming_logs
         DEDUPLICATE ON input.id
@@ -439,8 +436,7 @@ Feature: Cluster scheduling
         INHERIT ALL
         PARAMETRIZED BY by_source_logs
         SET id = message.id
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       """
     When these Plexus commands are executed through the client on node "node-1"
       """
@@ -558,8 +554,7 @@ Feature: Cluster scheduling
         INHERIT ALL
         PARAMETRIZED BY by_http_notifications
         SET user_id = message.user_id
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       """
     Then within "15s" node "node-1" eventually reports describe relay as "not exists"
       """
@@ -630,12 +625,10 @@ Feature: Cluster scheduling
         INHERIT ALL
         PARAMETRIZED BY by_kafka_notifications
         SET user_id = message.user_id
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE KAFKA TOPIC EMITTER kafka_forward FROM notifications TO kafka_main TOPIC 'notifications_out_{{test_id}}' MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING notification_codec
         INHERIT ALL
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         START;
       """
     And emitter "kafka_forward" enters fault mode
@@ -694,8 +687,7 @@ Feature: Cluster scheduling
         INHERIT ALL
         PARAMETRIZED BY by_kafka_notifications
         SET user_id = message.user_id
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       """
     And these Plexus commands are executed through the client on node "node-1"
       """
@@ -724,8 +716,7 @@ Feature: Cluster scheduling
       """
       CREATE KAFKA TOPIC EMITTER kafka_forward FROM notifications TO kafka_main TOPIC 'notifications_out_{{test_id}}' MODE ACK PARALLEL MAX 2 ACK TIMEOUT 5s RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING notification_codec
         INHERIT ALL
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       """
     And these Plexus commands are executed through the client on node "node-1"
       """
@@ -859,8 +850,7 @@ Feature: Cluster scheduling
         INHERIT ALL
         PARAMETRIZED BY by_source_logs
         SET id = message.id
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       """
     When these Plexus commands are executed through the client on node "node-1"
       """

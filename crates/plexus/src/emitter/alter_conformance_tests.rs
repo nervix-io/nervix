@@ -4,7 +4,7 @@
 //!
 //! - **Owns.** The operations each emitter entity's declaration says an `ALTER` accepts, refuses
 //!   and completes: its locator, options, publishing modes, envelope clauses and properties, its
-//!   client, its construction and its general error policy, each checked by applying the parsed
+//!   client, its construction and its own error arms, each checked by applying the parsed
 //!   alteration to an emitter a generated `CREATE` declares and by reading the alteration's
 //!   canonical Plexus back as the same alteration.
 //! - **Depends on.** The generated `CREATE` statements of the enclosing conformance tests, the
@@ -23,8 +23,8 @@ use meticulous::OptionExt as _;
 use nervix_models::{
     AlterEmitter, AlterEmitterError, AlterEmitterOperation, CreateEmitter, DeclaredPublishing,
     EmitterBodyForm, EmitterEntityKind, EmitterInstances, EmitterPublishingModeKind,
-    EmitterReferenceKind, EnvelopeClauseKind, EnvelopeDeclarationError, GeneralErrorPolicy, Model,
-    OptionDeclaration, OptionForm, OptionPresence, Statement,
+    EmitterReferenceKind, EnvelopeClauseKind, EnvelopeDeclarationError, Model, OptionDeclaration,
+    OptionForm, OptionPresence, Statement,
 };
 use strum::IntoEnumIterator as _;
 
@@ -420,15 +420,11 @@ fn construction_changes_where_the_body_form_lets_the_emitter_construct() {
 }
 
 #[test]
-fn set_general_error_replaces_the_general_error_policy() {
+fn add_on_error_appends_to_the_emitters_own_error_arms() {
     for kind in EmitterEntityKind::all() {
-        let emitter = altered(&Generated::of(kind), "SET GENERAL ERROR IGNORE");
+        let emitter = altered(&Generated::of(kind), "ADD ON ANY ERROR DROP");
 
-        assert_eq!(
-            emitter.general_error_policy,
-            GeneralErrorPolicy::Ignore,
-            "{kind}"
-        );
+        assert_eq!(emitter.error_arms.len(), 1, "{kind}");
     }
 }
 
@@ -474,16 +470,14 @@ fn every_alteration_reads_the_operations_its_head_names() {
     for kind in EmitterEntityKind::all() {
         let alter = parsed_alter(
             kind,
-            "SET GENERAL ERROR LOG, SET FLUSH EACH 1s MAX BATCH SIZE 1MiB",
+            "ADD ON ANY ERROR DROP, SET FLUSH EACH 1s MAX BATCH SIZE 1MiB",
         );
 
         assert_eq!(alter.kind, kind);
         assert!(matches!(
             alter.operations.as_slice(),
             [
-                AlterEmitterOperation::SetGeneralError {
-                    policy: GeneralErrorPolicy::Log
-                },
+                AlterEmitterOperation::AlterErrorArms { .. },
                 AlterEmitterOperation::SetFlush { .. }
             ]
         ));

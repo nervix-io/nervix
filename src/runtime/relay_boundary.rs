@@ -2796,7 +2796,7 @@ impl Runtime {
                     }
                     _ = async {
                         if branch_ttl.is_some() {
-                            sleep_until(next_expiration_scan).await;
+                            nervix_primitives::declare_timer!(deadline, "The relay owner checks the branches whose time to live can now have expired", sleep_until(next_expiration_scan)).await;
                         } else {
                             std::future::pending::<()>().await;
                         }

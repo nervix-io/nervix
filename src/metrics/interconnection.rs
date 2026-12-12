@@ -32,7 +32,7 @@ use std::{collections::BTreeMap, time::Duration};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_approx_into::ApproxInto as _;
 use nervix_consensus::{CommandExecutionHistory, Observer};
-use nervix_execution::{Executor, MemoryBudgetSnapshot, WorkerClassSnapshot};
+use nervix_execution::{Executor, MemoryBudgetSnapshot};
 use nervix_interconnect::{
     ConnectionDirection, ConnectionFailureReason, PoolClass, RelayAdmissionOutcome,
     RelayGrantRefusal, RequestOutcome, RequestSubquota, StreamResetReason, TransferDirection,
@@ -54,7 +54,7 @@ use prometheus::{
 };
 use strum::IntoEnumIterator as _;
 
-use crate::cluster::PrerequisitesView;
+use crate::{cluster::PrerequisitesView, runtime::state_memory::StateMemoryObservations};
 
 /// How often the reactor delay probe asks to be woken. Short enough that one blocked poll is
 /// visible in a scrape interval, long enough that the probe itself is not the load.
@@ -86,6 +86,7 @@ pub struct NodeObservations {
 
 struct NodeObservationsInner {
     executor: Executor,
+    state_memory: StateMemoryObservations,
     transport: Transport,
     consensus: Observer,
     prerequisites: PrerequisitesView,
@@ -93,8 +94,9 @@ struct NodeObservationsInner {
 }
 
 impl NodeObservations {
-    pub fn new(
+    pub(crate) fn new(
         executor: Executor,
+        state_memory: StateMemoryObservations,
         transport: Transport,
         consensus: Observer,
         prerequisites: PrerequisitesView,
@@ -102,6 +104,7 @@ impl NodeObservations {
         Self {
             inner: Arc::new(NodeObservationsInner {
                 executor,
+                state_memory,
                 transport,
                 consensus,
                 prerequisites,
@@ -125,7 +128,11 @@ impl NodeObservations {
     /// therefore the delay every other task on that worker paid, which is what an operator reads
     /// when a control answer arrives late while a bulk transfer is running.
     pub async fn sample_scheduler_delay(self, shutdown: CancellationToken) {
-        let mut ticks = interval(SCHEDULER_SAMPLE_INTERVAL);
+        let mut ticks = nervix_primitives::declare_timer!(
+            measurement,
+            "Measures how late the reactor wakes a timer",
+            interval(SCHEDULER_SAMPLE_INTERVAL)
+        );
         ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
         ticks.tick().await;
         let mut expected_at = Instant::now();
@@ -243,6 +250,7 @@ const OPERATION_OUTCOME: &[&str] = &["operation", "outcome"];
 const OUTCOME: &[&str] = &["outcome"];
 const SEMAPHORE: &[&str] = &["semaphore"];
 const HOLDER: &[&str] = &["holder"];
+const GRAPH_NODE: &[&str] = &["domain", "kind", "node"];
 const NO_LABELS: &[&str] = &[];
 
 /// Every series this collector exposes, in the order it produces them.
@@ -388,49 +396,6 @@ const SERIES: &[SeriesSpec] = &[
         labels: CLASS,
     },
     SeriesSpec {
-        name: "nervix_execution_workers",
-        help: "Jobs one execution class may have on the blocking pool at once.",
-        kind: SeriesKind::Gauge,
-        labels: CLASS,
-    },
-    SeriesSpec {
-        name: "nervix_execution_jobs_running",
-        help: "Jobs one execution class currently holds a worker for.",
-        kind: SeriesKind::Gauge,
-        labels: CLASS,
-    },
-    SeriesSpec {
-        name: "nervix_execution_jobs_waiting",
-        help: "Jobs waiting for a worker of one execution class whose workers are all busy, \
-               rather than being refused.",
-        kind: SeriesKind::Gauge,
-        labels: CLASS,
-    },
-    SeriesSpec {
-        name: "nervix_execution_jobs_total",
-        help: "Jobs one execution class has admitted.",
-        kind: SeriesKind::Counter,
-        labels: CLASS,
-    },
-    SeriesSpec {
-        name: "nervix_execution_jobs_completed_total",
-        help: "Jobs that have left a worker of one execution class.",
-        kind: SeriesKind::Counter,
-        labels: CLASS,
-    },
-    SeriesSpec {
-        name: "nervix_execution_job_queue_seconds_total",
-        help: "Time admitted jobs spent waiting for a worker of one execution class.",
-        kind: SeriesKind::Counter,
-        labels: CLASS,
-    },
-    SeriesSpec {
-        name: "nervix_execution_job_work_seconds_total",
-        help: "Time completed jobs spent holding a worker of one execution class.",
-        kind: SeriesKind::Counter,
-        labels: CLASS,
-    },
-    SeriesSpec {
         name: "nervix_execution_permits",
         help: "Jobs one CPU semaphore lets run on the blocking pool at once.",
         kind: SeriesKind::Gauge,
@@ -487,6 +452,19 @@ const SERIES: &[SeriesSpec] = &[
                counts in both, so the series need not add up to nervix_held_memory_bytes.",
         kind: SeriesKind::Gauge,
         labels: HOLDER,
+    },
+    SeriesSpec {
+        name: "nervix_graph_node_private_state_bytes",
+        help: "Private resident state of a graph node on this server.",
+        kind: SeriesKind::Gauge,
+        labels: GRAPH_NODE,
+    },
+    SeriesSpec {
+        name: "nervix_graph_node_shared_state_input_bytes",
+        help: "Full backing bytes of the distinct Arrow input allocations held as state by a \
+               graph node on this server.",
+        kind: SeriesKind::Gauge,
+        labels: GRAPH_NODE,
     },
     SeriesSpec {
         name: "nervix_node_scheduler_delay_seconds_total",
@@ -608,11 +586,15 @@ impl InterconnectionCollector {
         let scheduler = sources.inner.scheduler.read();
         let drifting_nodes = sources.drifting_nodes();
 
-        let held = sources.inner.executor.held_memory().report();
+        let (held, graphs) = sources
+            .inner
+            .state_memory
+            .sample(sources.inner.executor.held_memory());
         let mut families = Families::new();
         transport_families(&mut families, &transport);
         execution_families(&mut families, &executor);
         held_memory_families(&mut families, &held);
+        graph_state_families(&mut families, &graphs);
         scheduler_families(&mut families, &scheduler);
         consensus_families(&mut families, &log, &snapshots);
         command_execution_families(&mut families, &history);
@@ -869,12 +851,6 @@ struct MemoryClassSample {
     budget: MemoryBudgetSnapshot,
 }
 
-/// One worker class and the snapshot the executor reports for it.
-struct WorkerClassSample {
-    class: &'static str,
-    workers: WorkerClassSnapshot,
-}
-
 /// The node's held memory: the total, and one series for each kind of holder.
 fn held_memory_families(families: &mut Families, held: &nervix_models::HeldMemoryReport) {
     let mut total = families.open("nervix_held_memory_bytes");
@@ -886,6 +862,37 @@ fn held_memory_families(families: &mut Families, held: &nervix_models::HeldMemor
             line.bytes.approx_into(),
         );
     }
+}
+
+fn graph_state_families(
+    families: &mut Families,
+    graphs: &std::collections::BTreeMap<
+        nervix_models::DomainNodeRef,
+        nervix_models::ResidentStateMemory,
+    >,
+) {
+    let mut private = families.open("nervix_graph_node_private_state_bytes");
+    for (node, memory) in graphs {
+        private.sample(
+            &graph_state_labels(node),
+            memory.private_bytes.approx_into(),
+        );
+    }
+    let mut shared = families.open("nervix_graph_node_shared_state_input_bytes");
+    for (node, memory) in graphs {
+        shared.sample(
+            &graph_state_labels(node),
+            memory.shared_input_bytes.approx_into(),
+        );
+    }
+}
+
+fn graph_state_labels(node: &nervix_models::DomainNodeRef) -> [(&'static str, &str); 3] {
+    [
+        ("domain", node.domain.as_str()),
+        ("kind", node.kind().as_str()),
+        ("node", node.identifier().as_str()),
+    ]
 }
 
 fn execution_families(families: &mut Families, executor: &nervix_execution::ExecutorSnapshot) {
@@ -931,13 +938,6 @@ fn execution_families(families: &mut Families, executor: &nervix_execution::Exec
             budget: executor.credentials_memory,
         },
     ];
-    let workers = executor
-        .worker_classes()
-        .map(|(class, workers)| WorkerClassSample {
-            class: class.as_str(),
-            workers,
-        });
-
     let mut limits = families.open("nervix_execution_operation_limit_bytes");
     for (operation, bytes) in [
         ("relay_encoded", executor.limits.relay_encoded_bytes),
@@ -978,56 +978,6 @@ fn execution_families(families: &mut Families, executor: &nervix_execution::Exec
         rejections.sample(
             &[("class", entry.class)],
             entry.budget.refused.approx_into(),
-        );
-    }
-
-    let mut worker_count = families.open("nervix_execution_workers");
-    for entry in &workers {
-        worker_count.sample(
-            &[("class", entry.class)],
-            entry.workers.workers.approx_into(),
-        );
-    }
-    let mut running = families.open("nervix_execution_jobs_running");
-    for entry in &workers {
-        running.sample(
-            &[("class", entry.class)],
-            entry.workers.running.approx_into(),
-        );
-    }
-    let mut waiting = families.open("nervix_execution_jobs_waiting");
-    for entry in &workers {
-        waiting.sample(
-            &[("class", entry.class)],
-            entry.workers.waiting.approx_into(),
-        );
-    }
-    let mut admitted = families.open("nervix_execution_jobs_total");
-    for entry in &workers {
-        admitted.sample(
-            &[("class", entry.class)],
-            entry.workers.admitted.approx_into(),
-        );
-    }
-    let mut completed = families.open("nervix_execution_jobs_completed_total");
-    for entry in &workers {
-        completed.sample(
-            &[("class", entry.class)],
-            entry.workers.completed.approx_into(),
-        );
-    }
-    let mut waited = families.open("nervix_execution_job_queue_seconds_total");
-    for entry in &workers {
-        waited.sample(
-            &[("class", entry.class)],
-            entry.workers.waited.as_secs_f64(),
-        );
-    }
-    let mut worked = families.open("nervix_execution_job_work_seconds_total");
-    for entry in &workers {
-        worked.sample(
-            &[("class", entry.class)],
-            entry.workers.worked.as_secs_f64(),
         );
     }
 
@@ -1246,6 +1196,7 @@ mod tests {
         transport_families(&mut families, &idle_transport());
         execution_families(&mut families, &executor);
         held_memory_families(&mut families, &held);
+        graph_state_families(&mut families, &Default::default());
         scheduler_families(&mut families, &scheduler);
         consensus_families(&mut families, &log, &snapshots);
         command_execution_families(&mut families, &CommandExecutionHistory::default());

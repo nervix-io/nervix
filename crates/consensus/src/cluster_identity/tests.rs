@@ -23,15 +23,18 @@ use super::*;
 use crate::durable_batch::DurableBatch;
 
 const KEY_MATERIAL: [&[u8]; 3] = [
-    include_bytes!("../../../crypto/src/test_data/p256_test_key.pk8"),
+    include_bytes!("test_data/current-test-key.pk8"),
     include_bytes!("test_data/retired-test-key.pk8"),
     include_bytes!("test_data/pending-test-key.pk8"),
 ];
 
+/// Three raw public keys and the held 15 KiB compact rotation request fit in this fixture record.
+const IDENTITY_RECORD_BYTES: u64 = 24 * 1024;
+
 pub(super) fn key(index: usize) -> ClusterKey {
     let private = KEY_MATERIAL[index];
-    let signer =
-        DocumentSigner::from_pkcs8(private).assured("the public test key has the P-256 profile");
+    let signer = DocumentSigner::from_pkcs8(private)
+        .assured("the public test key has the ML-DSA-65 profile");
     ClusterKey {
         kid: signer.key_id().clone(),
         public_jwk: signer.public_key().clone(),
@@ -292,8 +295,8 @@ fn invalid_cluster_uid_is_refused_by_both_record_decoders() {
             panic!("the cluster UID must be UUIDv4");
         };
         assert_eq!(error.current_context(), &ClusterIdentityError::Uid);
-        let encoded =
-            DurableBatch::encode(&record, 16 * 1024).assured("the bounded current record fits");
+        let encoded = DurableBatch::encode(&record, IDENTITY_RECORD_BYTES)
+            .assured("the bounded current record fits");
         assert!(crate::storage_decode::<ClusterIdentityRecord>(&encoded).is_err());
         let json = serde_json::to_vec(&record).assured("the current record serializes");
         assert!(serde_json::from_slice::<ClusterIdentityRecord>(&json).is_err());
@@ -345,8 +348,8 @@ fn private_public_and_key_id_validation_covers_every_key_slot() {
                 panic!("a damaged current key slot cannot validate");
             };
             assert_eq!(error.current_context(), &expected);
-            let encoded =
-                DurableBatch::encode(&record, 16 * 1024).assured("the bounded fixture fits");
+            let encoded = DurableBatch::encode(&record, IDENTITY_RECORD_BYTES)
+                .assured("the bounded fixture fits");
             let Err(error) = crate::storage_decode::<ClusterIdentityRecord>(&encoded) else {
                 panic!("the production decoder validates every key slot");
             };
@@ -376,7 +379,8 @@ async fn signing_only_handle_uses_the_committed_public_key_and_redacts_debug()
         new_kid: candidate(0x22).current_key.kid,
     };
     let limits = DocumentLimits {
-        bytes: NonZeroUsize::new(4096).assured("the document bound is positive"),
+        bytes: NonZeroUsize::new(8 * 1024)
+            .assured("the proof includes a 4,412-byte signature segment"),
         signatures: NonZeroUsize::MIN,
         trust_documents: NonZeroUsize::MIN,
     };
@@ -403,8 +407,8 @@ fn bolero_cluster_identity_record_preserves_all_keys_and_metadata() {
             record
                 .validate()
                 .assured("the generator constructs valid current records");
-            let encoded = DurableBatch::encode(&record, 16 * 1024)
-                .assured("three fixed P-256 keys fit the record budget");
+            let encoded = DurableBatch::encode(&record, IDENTITY_RECORD_BYTES)
+                .assured("all fixture keys and a prepared rotation fit the record budget");
             let restored: ClusterIdentityRecord = crate::storage_decode(&encoded)
                 .assured("a valid record restores through the production decoder");
             assert_eq!(restored, record);

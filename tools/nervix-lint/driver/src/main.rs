@@ -31,7 +31,8 @@ use std::{
 use anyhow::{Context as _, bail};
 use meticulous::ResultExt as _;
 use nervix_lint_report::{
-    BranchInversion, CompilerReport, Expansion, Finding, SiteId, SourceSpan,
+    BranchInversion, CompilerReport, Expansion, Finding, SiteId, SourceSpan, TimerDisposition,
+    TimerSite,
     audit::{AuditCandidate, AuditPattern, KeyedOperation},
     rules,
 };
@@ -49,6 +50,7 @@ mod audit;
 mod branches;
 mod contracts;
 mod errors;
+mod timers;
 mod tunables;
 
 /// Actual definition ownership, without rustc's diagnostic re-export path shortening.
@@ -116,12 +118,13 @@ struct AcquisitionPass {
     audit: audit::Audit,
     branches: branches::BranchRules,
     tunables: tunables::TunableRules,
+    check_timers: bool,
     authored_files: BTreeMap<String, bool>,
     root: PathBuf,
     report: Arc<Mutex<CompilerReport>>,
 }
 
-impl_lint_pass!(AcquisitionPass => [SYNC_ACQUISITION, LIFECYCLE_CALL, UNKNOWN_EFFECT, INVALID_CONTRACT, errors::BARE_ERROR_SIGNATURE, errors::DISCARDED_OUTCOME, errors::BARE_PANIC, errors::REPLACED_ERROR, errors::PARTIAL_REPORT_FIELD, architecture::MODEL_IN_DATA_PLANE, architecture::PARSER_DEPENDENCY, architecture::CONNECTOR_DEPENDENCY, architecture::CLUSTER_AWAIT, architecture::NODE_IDENTITY, architecture::INSTALLED_STATE, architecture::STATE_CONTRACT, architecture::UNDECLARED_HOST_SERVICE, api::CLAMPED_ARITHMETIC, api::COMBINATOR_CONTROL_FLOW, branches::BRANCH_INVERSION, tunables::HIDDEN_TUNABLE]);
+impl_lint_pass!(AcquisitionPass => [SYNC_ACQUISITION, LIFECYCLE_CALL, UNKNOWN_EFFECT, INVALID_CONTRACT, errors::BARE_ERROR_SIGNATURE, errors::DISCARDED_OUTCOME, errors::BARE_PANIC, errors::REPLACED_ERROR, errors::PARTIAL_REPORT_FIELD, architecture::MODEL_IN_DATA_PLANE, architecture::PARSER_DEPENDENCY, architecture::CONNECTOR_DEPENDENCY, architecture::CLUSTER_AWAIT, architecture::NODE_IDENTITY, architecture::INSTALLED_STATE, architecture::STATE_CONTRACT, architecture::UNDECLARED_HOST_SERVICE, api::CLAMPED_ARITHMETIC, api::COMBINATOR_CONTROL_FLOW, branches::BRANCH_INVERSION, tunables::HIDDEN_TUNABLE, timers::UNDECLARED_TIMER]);
 
 /// Why a span has no authored source location.
 enum Exclusion {
@@ -175,6 +178,43 @@ impl AcquisitionPass {
                 expectation_reason,
             });
         }
+    }
+
+    fn record_timer(&mut self, cx: &LateContext<'_>, expression: &Expr<'_>) {
+        if !self.check_timers || cx.tcx.sess.opts.test {
+            return;
+        }
+        let Some((operation, span)) = self.flow.timers.operation(cx, expression) else {
+            return;
+        };
+        let operation = operation.to_owned();
+        let Ok(source) = self.locate(cx, span) else {
+            return;
+        };
+        let node = expression.hir_id;
+        let disposition = self.flow.timers.disposition(cx, node, span);
+        if matches!(
+            disposition,
+            TimerDisposition::Undeclared | TimerDisposition::Expected { .. }
+        ) {
+            self.flow.diagnostic(
+                cx,
+                node,
+                span,
+                timers::UNDECLARED_TIMER,
+                format!(
+                    "timer {operation} requires one kind and a reason. Declare nervix::timer at \
+                     this operation"
+                ),
+            );
+        }
+        let owner = definition_path(cx.tcx, node.owner.def_id.to_def_id());
+        self.report.lock().timer_sites.push(TimerSite {
+            owner,
+            operation,
+            span: source,
+            disposition,
+        });
     }
 
     fn authored(&mut self, cx: &LateContext<'_>, span: Span) -> bool {
@@ -472,6 +512,9 @@ impl<'tcx> LateLintPass<'tcx> for AcquisitionPass {
     }
     fn check_crate_post(&mut self, cx: &LateContext<'tcx>) {
         self.architecture.finish(cx, &mut self.flow);
+        if self.check_timers && !cx.tcx.sess.opts.test {
+            self.flow.timers.finish(cx);
+        }
         let candidates = self.audit_candidates(cx);
         let mut report = self.report.lock();
         self.flow.finish(cx, &mut report.findings);
@@ -672,6 +715,7 @@ impl<'tcx> LateLintPass<'tcx> for AcquisitionPass {
             self.errors.expression(cx, expression, &mut self.flow);
             api::expression(cx, expression, &mut self.flow);
             tunables::expression(cx, expression, &mut self.flow);
+            self.record_timer(cx, expression);
             if let Some(span) = self
                 .branches
                 .numeric_identity_use(cx, expression, &mut self.flow)
@@ -879,6 +923,7 @@ impl Callbacks for Analysis {
                 api::COMBINATOR_CONTROL_FLOW,
                 branches::BRANCH_INVERSION,
                 tunables::HIDDEN_TUNABLE,
+                timers::UNDECLARED_TIMER,
             ]);
             let inputs = IntoDynSyncSend(PassInputs {
                 root: root.clone(),
@@ -893,6 +938,11 @@ impl Callbacks for Analysis {
                     audit: audit::Audit::default(),
                     branches: branches::BranchRules::default(),
                     tunables: tunables::TunableRules::default(),
+                    check_timers: !tunables::excluded()
+                        && !matches!(
+                            env::var("CARGO_PKG_NAME").as_deref(),
+                            Ok("nervix-licensing-test-service" | "nervix-connector-fake")
+                        ),
                     authored_files: BTreeMap::new(),
                     root: inputs.root.clone(),
                     report: inputs.report.clone(),
@@ -1031,6 +1081,7 @@ fn main() -> anyhow::Result<()> {
                 "-Wnervix::combinator_control_flow",
                 "-Wnervix::branch_inversion",
                 "-Wnervix::hidden_tunable",
+                "-Wnervix::undeclared_timer",
             ]
             .map(String::from),
         );
@@ -1044,6 +1095,7 @@ fn main() -> anyhow::Result<()> {
         arguments: arguments.clone(),
         findings: Vec::new(),
         branch_inversions: Vec::new(),
+        timer_sites: Vec::new(),
         audit: Vec::new(),
         excluded_generated: 0,
         excluded_external: 0,

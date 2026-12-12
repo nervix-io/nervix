@@ -6,7 +6,7 @@
 //!   data-path semaphore, and the delivery, quiesce decisions, stop, transport service and work
 //!   accounting of a payload that waits.
 //! - **Depends on.** The production ingestor host and composition path, the endpoint ingestor
-//!   fixture that installs the domain, the scripted connector of each entity, and a single-worker
+//!   fixture that installs the domain, the scripted connector of each entity, and a single-permit
 //!   executor.
 //! - **Must not know.** Broker drivers or the ingestor loops that call the host.
 
@@ -59,7 +59,7 @@ const HELD_TRANSPORT_POLICY: ParsedRetryPolicy = ParsedRetryPolicy {
 };
 
 /// A running domain whose endpoint ingestor `event_source` unfolds every payload behind the
-/// data-path semaphore of a single-worker executor, and a subscriber to the relay `events` it
+/// data-path semaphore of a single-permit executor, and a subscriber to the relay `events` it
 /// feeds.
 pub(super) struct UnfoldingDomain {
     pub(super) runtime: Runtime,
@@ -183,6 +183,7 @@ impl UnfoldingDomain {
             panic!("the fixture's ingestor reads a transport");
         };
         let IngestorDependencies {
+            routing,
             handles,
             output_routes,
             filter_where,
@@ -198,6 +199,7 @@ impl UnfoldingDomain {
         self.entrypoints.extend(entrypoints.runtimes);
         RuntimeIngestorHost::new(RuntimeIngestorHostSpec {
             kind: plan.ingestor.declared_input.entity_kind(),
+            routing,
             handles,
             runtime: self.runtime.clone(),
             domain: self.domain.clone(),
@@ -218,7 +220,6 @@ impl UnfoldingDomain {
             ),
             intake,
             retry: super::tests::cadence_of(HELD_TRANSPORT_POLICY),
-            general_error_policy: plan.ingestor.general_error_policy.clone(),
             rate_limit,
             connector_host,
         })

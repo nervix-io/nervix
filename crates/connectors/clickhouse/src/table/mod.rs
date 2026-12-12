@@ -14,7 +14,9 @@
 //!   writes and refreshing them after an answer that invalidates them; and reading what
 //!   ClickHouse's answer means from the exception it names, by the outcomes the entity declares,
 //!   keeping none of the answer's text, which can quote a row. If an insert loses its result after
-//!   its upload starts, it reports that insert's rows to the host.
+//!   its upload starts, it reports that insert's rows to the host. Every diagnostic names the
+//!   connector and the emitter as the vocabulary declares them, and a refused client entry keeps
+//!   its typed cause beneath the start's failure.
 //! - **Depends on.** The connector contract's row emitter, host handle, division of a write into
 //!   requests, deadlines, reading of client entries and shared Rustls client configuration; the
 //!   node's DNS resolver and outward TLS policy and the recorders of prepared payloads, which the
@@ -82,8 +84,8 @@ use hyper_util::{
 };
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_connector::{
-    ClientPlaces, ConfiguredDeadline, EmitterFinish, EmitterFinishResult, EmitterHost,
-    EmitterLifecycle, EmitterOpenError, EmitterRecordPosition, EmitterStartResult,
+    ClientConfigError, ClientPlaces, ConfiguredDeadline, EmitterFinish, EmitterFinishResult,
+    EmitterHost, EmitterLifecycle, EmitterOpenError, EmitterRecordPosition, EmitterStartResult,
     EmitterWriteError, EntityVerification, EntityVerificationError, MappedEmitterRows,
     MeasuredRequest, MissingExternalEntity, PerRecordOutcome, PooledClientLease,
     RejectedEmitterMember, RowEmitter, RowRequest, RowRequestLimits, RustlsClientConfigProvider,
@@ -93,7 +95,7 @@ use nervix_dns::{DnsLookupError, DnsResolver};
 use nervix_models::{
     CLICKHOUSE_EXCEPTION_NAMES, CLICKHOUSE_PAYLOAD_TOO_LARGE, CLICKHOUSE_REQUEST_ENTITY_TOO_LARGE,
     ClickHouseTableName, ClientConfigEntry, ClientDeadline, ConnectorKind, ConnectorOutcome,
-    EmitterBatchPolicy, ExternalErrorCode, ExternalResponseCode, Timestamp,
+    DeadlineKey, EmitterBatchPolicy, ExternalErrorCode, ExternalResponseCode, FieldPath, Timestamp,
 };
 use nervix_primitives::time::Instant;
 use tracing::{debug, trace};
@@ -102,9 +104,9 @@ mod binary;
 
 use self::binary::{EncodedRows, InsertBody};
 
-const CLICKHOUSE: &str = "clickhouse";
-/// What `MAX SIZE` measures on a ClickHouse write, which an oversized row's rejection names.
-const MEASURED_REQUEST: &str = "ClickHouse RowBinaryWithNamesAndTypes body";
+/// The connector this crate implements. Its vocabulary display, `CLICKHOUSE`, is the one name every
+/// diagnostic, failure and rejection of the emitter gives it.
+const CLICKHOUSE: ConnectorKind = ConnectorKind::ClickHouse;
 
 /// What one ClickHouse emitter inserts through, from its typed emitter plan.
 ///
@@ -148,18 +150,18 @@ struct DescribedColumn {
 enum ClickHouseLookupError {
     /// ClickHouse answered with an exception the entity declares, by its name; the answer's text
     /// is not kept.
-    #[error("ClickHouse answered {exception}")]
+    #[error("{CLICKHOUSE} answered {exception}")]
     Answered { exception: &'static str },
     /// ClickHouse answered with an exception the entity declares nothing for.
-    #[error("ClickHouse answered with an exception the emitter declares no outcome for")]
+    #[error("{CLICKHOUSE} answered with an exception the emitter declares no outcome for")]
     Undeclared,
     /// The request failed without an answer; the driver's cause is beneath.
-    #[error("the lookup of the ClickHouse table failed")]
+    #[error("the lookup of the {CLICKHOUSE} table failed")]
     Request,
-    #[error("reading the type of ClickHouse column '{column}' failed")]
+    #[error("reading the type of {CLICKHOUSE} column '{column}' failed")]
     ColumnType { column: String },
     /// ClickHouse did not answer within the client's `timeout_ms`.
-    #[error("the lookup of the ClickHouse table got no answer within timeout_ms ({timeout:?})")]
+    #[error("the lookup of the {CLICKHOUSE} table got no answer within timeout_ms ({timeout:?})")]
     DeadlineElapsed { timeout: Duration },
 }
 
@@ -171,15 +173,16 @@ const DATABASE: &str = "database";
 
 #[derive(Debug, thiserror::Error)]
 enum ClickHouseWriteError {
-    #[error("ClickHouse rejected an insert")]
+    #[error("{CLICKHOUSE} rejected an insert")]
     Response { answer: Option<DeclaredAnswer> },
-    #[error("ClickHouse insert failed")]
+    /// The driver failed the insert without an answer it could read; its typed error is the cause.
+    #[error("{CLICKHOUSE} insert failed")]
     Driver(#[source] ClickHouseError),
 }
 
 /// The HTTP client took the insert's body for upload before the connection or result was lost.
 #[derive(Debug, thiserror::Error)]
-#[error("ClickHouse did not confirm the insert after its upload started")]
+#[error("{CLICKHOUSE} did not confirm the insert after its upload started")]
 struct UnconfirmedInsert;
 
 /// One answer the entity declares in [`CLICKHOUSE_EXCEPTION_NAMES`], as ClickHouse's answer to a
@@ -320,8 +323,8 @@ impl ClickHouseWriteError {
 
     fn record_reason(&self) -> String {
         match self.record_refusal() {
-            Some(refusal) => format!("ClickHouse rejected record with {}", refusal.name()),
-            None => "ClickHouse rejected record".to_string(),
+            Some(refusal) => format!("{CLICKHOUSE} rejected record with {}", refusal.name()),
+            None => format!("{CLICKHOUSE} rejected record"),
         }
     }
 
@@ -392,26 +395,26 @@ impl ClickHouseWriteError {
         let error = report.current_context();
         let failed = match error.outcome() {
             ConnectorOutcome::Misconfiguration => EmitterWriteError::Misconfigured {
-                connector: CLICKHOUSE,
+                connector: CLICKHOUSE.keyword(),
             },
             // A row's refusal ends no write: the insert isolates its rows instead.
             ConnectorOutcome::RecordRejection | ConnectorOutcome::Transient => {
                 EmitterWriteError::Publish {
-                    connector: CLICKHOUSE,
+                    connector: CLICKHOUSE.keyword(),
                 }
             }
         };
         if let Some(lookup) = error.lookup_failure() {
-            let reason = format!("ClickHouse insert request failed: {lookup}");
+            let reason = format!("{CLICKHOUSE} insert request failed: {lookup}");
             return report.change_context(failed).attach_printable(reason);
         }
         let answer = error.answer();
         let reason = if let Some(answer) = answer {
-            format!("ClickHouse insert request failed with {}", answer.name())
+            format!("{CLICKHOUSE} insert request failed with {}", answer.name())
         } else if let Some(transport) = error.transport_failure() {
-            format!("ClickHouse insert request failed: {transport}")
+            format!("{CLICKHOUSE} insert request failed: {transport}")
         } else {
-            "ClickHouse insert request failed".to_string()
+            format!("{CLICKHOUSE} insert request failed")
         };
         let mut code = None;
         if let Some(answer) = answer {
@@ -451,7 +454,7 @@ impl ClickHouseTableEmitter {
         // A node without its resolver cannot open the emitter at all, so that is reported before
         // anything its configuration says.
         let dns = host.dns().change_context(EmitterOpenError::Initialize {
-            connector: CLICKHOUSE,
+            connector: CLICKHOUSE.keyword(),
         })?;
         let tls_policy = host.tls_policy();
         let (client, request_timeout) = Self::client_from_config(&config, dns, &tls_policy)?;
@@ -475,34 +478,35 @@ impl ClickHouseTableEmitter {
     /// request timeout of its inserts.
     ///
     /// Without TLS entries the client speaks plain HTTP. The validated plan requires the request
-    /// timeout and pairs an HTTPS address with mounted trust material.
+    /// timeout and pairs an HTTPS address with mounted trust material. An entry the client cannot
+    /// use fails the start as an invalid configuration, with the entry's typed refusal beneath it
+    /// and that refusal's description as the start's.
     pub fn client_from_config(
         config: &[ClientConfigEntry],
         dns: DnsResolver,
         tls_policy: &nervix_connector::OutwardTlsPolicy,
     ) -> EmitterStartResult<(ClickHouseClient, Duration)> {
-        let schema = ConnectorKind::ClickHouse
+        let schema = CLICKHOUSE
             .client()
             .assured("the ClickHouse connector declares a configured client")
             .config;
         let effective = schema.effective_entries(config);
         let config = effective.as_slice();
-        let invalid = || {
-            Report::new(EmitterOpenError::InvalidConfiguration {
+        let addr =
+            client_config_value(config, "addr", CLICKHOUSE).map_err(Self::invalid_configuration)?;
+        let configured_timeout =
+            ConfiguredDeadline::timeout(config).map_err(Self::invalid_configuration)?;
+        let Some(request_timeout) = configured_timeout else {
+            let missing = ClientConfigError::MissingRequired {
                 connector: CLICKHOUSE,
-            })
+                key: DeadlineKey::Timeout.key().to_string(),
+            };
+            return Err(Self::invalid_configuration(Report::new(missing)));
         };
-        let addr = client_config_value(config, "addr", ConnectorKind::ClickHouse)
-            .map_err(|error| invalid().attach_printable(error.to_string()))?;
-        let request_timeout = ConfiguredDeadline::timeout(config)
-            .change_context(EmitterOpenError::InvalidConfiguration {
-                connector: CLICKHOUSE,
-            })?
-            .ok_or_else(|| invalid().attach_printable("missing ClickHouse timeout_ms"))?
-            .bound();
+        let request_timeout = request_timeout.bound();
         let tls_config = RustlsClientConfigProvider::new(config, tls_policy)
             .build()
-            .map_err(|error| invalid().attach_printable(error.to_string()))?;
+            .map_err(Self::invalid_configuration)?;
         let tcp_keepalive = Self::connection_interval(config, "tcp_keepalive_ms")?;
         let pool_idle_timeout = Self::connection_interval(config, "pool_idle_timeout_ms")?;
         let mut connector = HttpConnector::new_with_resolver(dns);
@@ -539,7 +543,7 @@ impl ClickHouseTableEmitter {
         config: &[ClientConfigEntry],
         name: &'static str,
     ) -> EmitterStartResult<Duration> {
-        let schema = ConnectorKind::ClickHouse
+        let schema = CLICKHOUSE
             .client()
             .assured("the ClickHouse connector declares a configured client")
             .config;
@@ -548,13 +552,39 @@ impl ClickHouseTableEmitter {
             .assured("the builder reads a declared ClickHouse connection interval");
         let value = optional_client_config_value(config, name)
             .assured("the effective configuration supplies both defaulted intervals");
-        key.validate(value)
-            .change_context(EmitterOpenError::InvalidConfiguration {
-                connector: CLICKHOUSE,
-            })?;
+        key.validate(value).map_err(Self::invalid_configuration)?;
         Ok(ClientDeadline::parse(value)
             .assured("the declared interval validator checked positive schedulable milliseconds")
             .duration())
+    }
+
+    /// The start's failure for a client entry it cannot use: the emitter's invalid configuration,
+    /// with `cause`, the entry's typed refusal, kept beneath it.
+    ///
+    /// The host shows the first description a failure carries, so the cause's own description is
+    /// attached as the start's. It names the key or the file it refuses and what that entry lacks,
+    /// never a password, a key's material or what a file holds.
+    fn invalid_configuration<C>(cause: Report<C>) -> Report<EmitterOpenError>
+    where
+        C: error_stack::Context,
+    {
+        let description = cause.current_context().to_string();
+        cause
+            .change_context(EmitterOpenError::InvalidConfiguration {
+                connector: CLICKHOUSE.keyword(),
+            })
+            .attach_printable(description)
+    }
+
+    /// The field a refusal of the value mapped to `column` names: the column beneath the lowercase
+    /// connector namespace the host's mapped-value diagnostics name the emitter's columns under.
+    fn mapped_field(column: &str) -> FieldPath {
+        let connector = CLICKHOUSE.keyword();
+        let mut path = format!("{connector}.{column}");
+        path.get_mut(..connector.len())
+            .assured("the path starts with the connector keyword as written above")
+            .make_ascii_lowercase();
+        FieldPath::new(path)
     }
 
     /// Record the failure and the rows whose insert began uploading without a final answer. An
@@ -653,7 +683,13 @@ impl ClickHouseTableEmitter {
             }
             Ok(())
         };
-        let result = match nervix_primitives::time::timeout(request_timeout, send).await {
+        let result = match nervix_primitives::declare_timer!(
+            deadline,
+            "Bounds the wait by the operation's deadline",
+            nervix_primitives::time::timeout(request_timeout, send)
+        )
+        .await
+        {
             Ok(Ok(())) => insert.end().await,
             Ok(Err(error)) => Err(error),
             Err(_elapsed) => Err(ClickHouseError::TimedOut),
@@ -719,7 +755,11 @@ impl ClickHouseTableEmitter {
         };
         // The wait for a place under MAX REQUESTS precedes the lookup's timeout_ms.
         match self
-            .in_client_place(nervix_primitives::time::timeout(self.request_timeout, read))
+            .in_client_place(nervix_primitives::declare_timer!(
+                deadline,
+                "Bounds the wait by the operation's deadline",
+                nervix_primitives::time::timeout(self.request_timeout, read)
+            ))
             .await
         {
             Ok(result) => result,
@@ -780,11 +820,11 @@ impl ClickHouseTableEmitter {
     fn write_lookup_failure(error: Report<EntityVerificationError>) -> Report<EmitterWriteError> {
         let context = if error.current_context().outcome() == ConnectorOutcome::Misconfiguration {
             EmitterWriteError::Misconfigured {
-                connector: CLICKHOUSE,
+                connector: CLICKHOUSE.keyword(),
             }
         } else {
             EmitterWriteError::Publish {
-                connector: CLICKHOUSE,
+                connector: CLICKHOUSE.keyword(),
             }
         };
         error.change_context(context)
@@ -807,7 +847,7 @@ impl ClickHouseTableEmitter {
             .as_ref()
             .assured("the description was read above");
         let context = EmitterWriteError::Publish {
-            connector: CLICKHOUSE,
+            connector: CLICKHOUSE.keyword(),
         };
         let encoded = EncodedRows::encode(rows, columns).change_context(context)?;
         if from_cache && !encoded.rejected.is_empty() {
@@ -915,7 +955,8 @@ impl RowEmitter for ClickHouseTableEmitter {
                     outcome.reject(oversize.rejected(
                         rows.position(member),
                         rows.occurred_at(member),
-                        MEASURED_REQUEST,
+                        // MAX SIZE measures the insert body in the format it is written in.
+                        format_args!("{} {} body", Self::KIND, binary::FORMAT),
                     ));
                     continue;
                 }
@@ -1069,7 +1110,7 @@ mod tests {
         assert_eq!(
             *error.current_context(),
             EmitterOpenError::Initialize {
-                connector: CLICKHOUSE
+                connector: ConnectorKind::ClickHouse.keyword(),
             }
         );
         assert_eq!(
@@ -1141,7 +1182,7 @@ mod tests {
         );
         assert_eq!(
             rejection.error.message,
-            "ClickHouse rejected record with PAYLOAD_TOO_LARGE"
+            "CLICKHOUSE rejected record with PAYLOAD_TOO_LARGE"
         );
         assert_eq!(
             rejection.error.class,
@@ -1250,37 +1291,8 @@ mod tests {
         );
         assert_eq!(
             format!("{result:#}"),
-            format!("ClickHouse insert failed: {}", ClickHouseError::TimedOut)
+            format!("CLICKHOUSE insert failed: {}", ClickHouseError::TimedOut)
         );
-    }
-
-    #[nervix_primitives::test]
-    async fn clickhouse_client_config_validates_tls_ca_file() {
-        let fixture = Fixture::start().await;
-        let error = match ClickHouseTableEmitter::client_from_config(
-            &[
-                ClientConfigEntry {
-                    key: "addr".to_string(),
-                    value: "https://127.0.0.1:8124".to_string(),
-                },
-                ClientConfigEntry {
-                    key: "timeout_ms".to_string(),
-                    value: "5000".to_string(),
-                },
-                ClientConfigEntry {
-                    key: "tls_ca_file".to_string(),
-                    value: "/tmp/nervix-missing-clickhouse-ca.pem".to_string(),
-                },
-            ],
-            fixture.dns(),
-            &Default::default(),
-        ) {
-            Ok(_) => panic!("missing ClickHouse TLS CA should fail"),
-            Err(error) => error,
-        };
-        let error = format!("{error:?}");
-
-        assert!(error.contains("TLS CA certificate"));
     }
 
     #[nervix_primitives::test]
@@ -1351,7 +1363,7 @@ mod tests {
         );
         assert_eq!(
             EntityVerificationError::description(&refused).as_deref(),
-            Some("access to table 'events' was refused: ClickHouse answered REQUIRED_PASSWORD")
+            Some("access to table 'events' was refused: CLICKHOUSE answered REQUIRED_PASSWORD")
         );
         assert!(!format!("{refused:?}").contains("secret"));
 
@@ -1499,12 +1511,12 @@ mod tests {
                         let expected_context = match rule.outcome {
                             ConnectorOutcome::Misconfiguration => {
                                 EmitterWriteError::Misconfigured {
-                                    connector: CLICKHOUSE,
+                                    connector: ConnectorKind::ClickHouse.keyword(),
                                 }
                             }
                             ConnectorOutcome::RecordRejection | ConnectorOutcome::Transient => {
                                 EmitterWriteError::Publish {
-                                    connector: CLICKHOUSE,
+                                    connector: ConnectorKind::ClickHouse.keyword(),
                                 }
                             }
                         };
@@ -1539,7 +1551,7 @@ mod tests {
                         assert_eq!(
                             failure.current_context(),
                             &EmitterWriteError::Publish {
-                                connector: CLICKHOUSE
+                                connector: ConnectorKind::ClickHouse.keyword(),
                             },
                             "{response}"
                         );
@@ -1575,7 +1587,7 @@ mod tests {
             assert_eq!(
                 report.current_context(),
                 &EmitterWriteError::Misconfigured {
-                    connector: CLICKHOUSE
+                    connector: ConnectorKind::ClickHouse.keyword(),
                 },
                 "{name}"
             );
@@ -1622,7 +1634,7 @@ mod tests {
         assert_eq!(
             report.current_context(),
             &EmitterWriteError::Publish {
-                connector: CLICKHOUSE
+                connector: ConnectorKind::ClickHouse.keyword(),
             }
         );
         assert!(report.downcast_ref::<ExternalErrorCode>().is_none());

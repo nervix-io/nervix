@@ -140,7 +140,11 @@ mod enabled {
             if boundary == StorageBoundary::AfterSync {
                 let delay = *self.inner.after_sync_delay.read();
                 if !delay.is_zero() {
-                    thread::sleep(delay);
+                    nervix_primitives::declare_timer!(
+                        pacing,
+                        "Makes the injected delay last for the duration supplied by the test",
+                        thread::sleep(delay)
+                    );
                 }
             }
             let fault = {

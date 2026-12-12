@@ -20,7 +20,7 @@
 )]
 
 use error_stack::ResultExt as _;
-use nervix_execution::{CpuClass, MemoryClass};
+use nervix_execution::{CpuForm, CpuSemaphore, MemoryClass};
 use nervix_interconnect::{
     IngestorUnitSelection, KafkaStartAction, KafkaStartRequest, KafkaStartResponse,
     StateCheckpointRead, StateSnapshotEnvelope,
@@ -521,33 +521,37 @@ impl Runtime {
             .await
             .change_context_lazy(failure)?;
         executor
-            .run_cpu(CpuClass::Bulk, reservation, move |charge, cancellation| {
-                cancellation
-                    .check()
-                    .change_context(RuntimePersistenceError::Cancelled)?;
-                let checkpoint = match seed {
-                    Some((generation, selection)) => {
-                        captured.start_seed(generation, selection, || {
+            .run(
+                CpuForm::BySize(CpuSemaphore::DataPath),
+                reservation,
+                move |charge, cancellation| {
+                    cancellation
+                        .check()
+                        .change_context(RuntimePersistenceError::Cancelled)?;
+                    let checkpoint = match seed {
+                        Some((generation, selection)) => {
+                            captured.start_seed(generation, selection, || {
+                                cancellation
+                                    .check()
+                                    .change_context(RuntimePersistenceError::Cancelled)
+                            })?
+                        }
+                        None => captured.snapshot(|| {
                             cancellation
                                 .check()
                                 .change_context(RuntimePersistenceError::Cancelled)
-                        })?
-                    }
-                    None => captured.snapshot(|| {
-                        cancellation
-                            .check()
-                            .change_context(RuntimePersistenceError::Cancelled)
-                    })?,
-                };
-                // The working memory goes back; the payload keeps its own charge.
-                let (payload_charge, _working) = charge
-                    .split(
-                        u64::try_from(checkpoint.payload.len())
-                            .assured("a payload length fits u64"),
-                    )
-                    .change_context(RuntimePersistenceError::StorageAdmission)?;
-                Ok::<_, Report<RuntimePersistenceError>>((checkpoint, payload_charge))
-            })
+                        })?,
+                    };
+                    // The working memory goes back; the payload keeps its own charge.
+                    let (payload_charge, _working) = charge
+                        .split(
+                            u64::try_from(checkpoint.payload.len())
+                                .assured("a payload length fits u64"),
+                        )
+                        .change_context(RuntimePersistenceError::StorageAdmission)?;
+                    Ok::<_, Report<RuntimePersistenceError>>((checkpoint, payload_charge))
+                },
+            )
             .await
             .change_context_lazy(failure)?
             .change_context_lazy(failure)
@@ -573,9 +577,13 @@ impl Runtime {
             .await
             .change_context_lazy(failure)?;
         executor
-            .run_cpu(CpuClass::Bulk, reservation, move |_charge, cancellation| {
-                decode_start_positions(&snapshot.payload, generation, cancellation)
-            })
+            .run(
+                CpuForm::BySize(CpuSemaphore::DataPath),
+                reservation,
+                move |_charge, cancellation| {
+                    decode_start_positions(&snapshot.payload, generation, cancellation)
+                },
+            )
             .await
             .change_context_lazy(failure)?
             .change_context_lazy(failure)
@@ -806,17 +814,21 @@ impl Runtime {
         let (payload, charge) = self
             .inner
             .executor
-            .run_cpu(CpuClass::Bulk, reservation, move |charge, cancellation| {
-                cancellation
-                    .check()
-                    .change_context(RuntimePersistenceError::Cancelled)?;
-                let payload = encode_start_candidate(generation, positions)?;
-                // The working memory goes back; the payload keeps its own charge.
-                let (payload_charge, _working) = charge
-                    .split(u64::try_from(payload.len()).assured("a payload length fits u64"))
-                    .change_context(RuntimePersistenceError::StorageAdmission)?;
-                Ok::<_, Report<RuntimePersistenceError>>((payload, payload_charge))
-            })
+            .run(
+                CpuForm::BySize(CpuSemaphore::DataPath),
+                reservation,
+                move |charge, cancellation| {
+                    cancellation
+                        .check()
+                        .change_context(RuntimePersistenceError::Cancelled)?;
+                    let payload = encode_start_candidate(generation, positions)?;
+                    // The working memory goes back; the payload keeps its own charge.
+                    let (payload_charge, _working) = charge
+                        .split(u64::try_from(payload.len()).assured("a payload length fits u64"))
+                        .change_context(RuntimePersistenceError::StorageAdmission)?;
+                    Ok::<_, Report<RuntimePersistenceError>>((payload, payload_charge))
+                },
+            )
             .await
             .change_context_lazy(failure)?
             .change_context_lazy(failure)?;

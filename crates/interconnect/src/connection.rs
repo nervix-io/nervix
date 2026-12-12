@@ -40,9 +40,7 @@ use http::{Method, Request, StatusCode, Version};
 use imbl::{GenericHashMap, shared_ptr::DefaultSharedPtr};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_dns::{LookupShare, OperationBudget};
-use nervix_execution::{
-    BudgetedBuffer, ChargedBytes, CpuClass, Executor, MemoryClass, Reservation,
-};
+use nervix_execution::{BudgetedBuffer, ChargedBytes, Executor, MemoryClass, Reservation};
 use nervix_models::{
     ClusterNodeName, CoordinationIdentity, NodeEndpoint, RemoteAckOutcome, RemoteAckRegistration,
 };
@@ -676,13 +674,18 @@ struct RelayAdmissionProtocol {
     next_progress_at: Instant,
     progress_reporting: bool,
     phase: RelayBodyPhase,
-    rejection: Option<String>,
+    rejection: Option<RelayAdmissionRejection>,
     capacity: Option<RelayAdmissionCapacity>,
     /// The relay memory charge of the channel watermark this attempt's outcome records, reserved
     /// with its grant. Recording the outcome hands it to the channel's watermarks, and ending the
     /// attempt any other way returns it.
     note: Option<Reservation>,
     last_progress: Instant,
+}
+
+enum RelayAdmissionRejection {
+    Refused(String),
+    BodyInterrupted,
 }
 
 struct RelayAdmissionCapacity {
@@ -700,6 +703,7 @@ struct RelayAdmissionCapacity {
 struct RelayBodyCompletionGuard {
     admission: StdArc<RelayAdmissionRecord>,
     complete: bool,
+    reading: bool,
 }
 
 impl RelayBodyCompletionGuard {
@@ -707,7 +711,27 @@ impl RelayBodyCompletionGuard {
         Self {
             admission,
             complete: false,
+            reading: false,
         }
+    }
+
+    fn start_read(&mut self) {
+        self.reading = true;
+    }
+
+    fn finish_read(&mut self, result: &Result<(), Report<TransportError>>) {
+        self.reading = matches!(
+            result,
+            Err(error)
+                if matches!(
+                    error.current_context(),
+                    TransportError::Http2(_) | TransportError::Io(_) | TransportError::Closed(_)
+                )
+        );
+    }
+
+    fn mark_interrupted(&mut self) {
+        self.reading = true;
     }
 
     fn complete(&mut self) {
@@ -718,8 +742,12 @@ impl RelayBodyCompletionGuard {
 impl Drop for RelayBodyCompletionGuard {
     fn drop(&mut self) {
         if !self.complete {
-            self.admission
-                .reject("relay body transfer did not complete".to_string());
+            if self.reading {
+                self.admission.reject_body_interrupted();
+            } else {
+                self.admission
+                    .reject("relay body transfer did not complete".to_string());
+            }
         }
     }
 }
@@ -905,7 +933,12 @@ impl RelayAdmissionRecord {
             },
             ChosenAdmission::Admitted => RelayAdmissionStatus::Admitted,
             ChosenAdmission::Cancelled => match &state.rejection {
-                Some(reason) => RelayAdmissionStatus::Rejected(reason.clone()),
+                Some(RelayAdmissionRejection::Refused(reason)) => {
+                    RelayAdmissionStatus::Rejected(reason.clone())
+                }
+                Some(RelayAdmissionRejection::BodyInterrupted) => {
+                    RelayAdmissionStatus::BodyInterrupted
+                }
                 None => RelayAdmissionStatus::Cancelled,
             },
         }
@@ -927,6 +960,7 @@ impl RelayAdmissionRecord {
             RelayAdmissionStatus::BodyReceived => RelayGrantDisposition::BodyReceived,
             RelayAdmissionStatus::Admitted => RelayGrantDisposition::Admitted,
             RelayAdmissionStatus::Rejected(reason) => RelayGrantDisposition::Rejected(reason),
+            RelayAdmissionStatus::BodyInterrupted => RelayGrantDisposition::BodyInterrupted,
             RelayAdmissionStatus::Cancelled => RelayGrantDisposition::Cancelled,
             RelayAdmissionStatus::Retired
             | RelayAdmissionStatus::Unknown
@@ -953,9 +987,17 @@ impl RelayAdmissionRecord {
     }
 
     fn reject(&self, reason: String) {
+        self.reject_with(RelayAdmissionRejection::Refused(reason));
+    }
+
+    fn reject_body_interrupted(&self) {
+        self.reject_with(RelayAdmissionRejection::BodyInterrupted);
+    }
+
+    fn reject_with(&self, rejection: RelayAdmissionRejection) {
         let mut state = self.state.lock();
         if self.choice.cancel() {
-            state.rejection = Some(reason);
+            state.rejection = Some(rejection);
             self.observe(RelayAdmissionOutcome::Rejected);
             self.cancellation.cancel();
         }
@@ -980,6 +1022,32 @@ impl RelayAdmissionRecord {
 pub(crate) struct TransportState {
     inner: Arc<TransportStateInner>,
 }
+
+#[cfg(feature = "testing")]
+pub(crate) struct RelayBodyFaults {
+    pub(crate) interrupt_domain:
+        nervix_primitives::sync::blocking::Mutex<Option<nervix_models::DomainName>>,
+    pub(crate) interruptions: AtomicUsize,
+    pub(crate) cancel_domain:
+        nervix_primitives::sync::blocking::Mutex<Option<nervix_models::DomainName>>,
+    pub(crate) cancellations: AtomicUsize,
+}
+
+#[cfg(feature = "testing")]
+impl Default for RelayBodyFaults {
+    fn default() -> Self {
+        Self {
+            interrupt_domain: nervix_primitives::sync::blocking::Mutex::new(None),
+            interruptions: AtomicUsize::new(0),
+            cancel_domain: nervix_primitives::sync::blocking::Mutex::new(None),
+            cancellations: AtomicUsize::new(0),
+        }
+    }
+}
+
+#[cfg(not(feature = "testing"))]
+#[derive(Default)]
+pub(crate) struct RelayBodyFaults {}
 
 pub(crate) struct TransportStateInner {
     peer_receive: crate::PeerReceiveSettings,
@@ -1021,6 +1089,7 @@ pub(crate) struct TransportStateInner {
     /// lock, and the wait for one to end.
     peer_runs: PeerRuns,
     relay_progress_changed: Notify,
+    pub(crate) _relay_body_faults: RelayBodyFaults,
     /// The relay channel retention the installed committed parameters give a delivery that starts
     /// now: an owner still awaiting membership ends after it, and the sweep passes at least once a
     /// tenth of it.
@@ -1120,6 +1189,7 @@ impl TransportState {
                 relay_owners: ArcSwap::from_pointee(RelayOwnersPublication::default()),
                 peer_runs: PeerRuns::default(),
                 relay_progress_changed: Notify::new(),
+                _relay_body_faults: RelayBodyFaults::default(),
                 relay_retention: watch::channel(RelayChannelRetention::default()).0,
                 relay_retention_changed: Notify::new(),
                 relay_items: StdArc::new(Semaphore::new(options.incoming_queue_capacity)),
@@ -1309,7 +1379,13 @@ impl TransportState {
             self.ensure_preconnected_slots(&outbound);
             Ok::<_, Report<TransportError>>(node_id)
         };
-        let bootstrapped = match timeout(self.options.connection_setup_timeout, setup).await {
+        let bootstrapped = match nervix_primitives::declare_timer!(
+            deadline,
+            "Bounds the wait by the operation's deadline",
+            timeout(self.options.connection_setup_timeout, setup)
+        )
+        .await
+        {
             Ok(result) => result,
             Err(_) => Err(Report::new(TransportError::ConnectionSetupTimeout {
                 peer: NodeEndpoint::from(peer_addr),
@@ -1470,7 +1546,7 @@ impl TransportState {
             nervix_primitives::select! {
                 _ = slot_cancel.cancelled() => break,
                 _ = self.admission_closed.cancelled() => break,
-                _ = sleep(self.options.retry_delay(backoff)) => {}
+                _ = nervix_primitives::expect_lint!(nervix::undeclared_timer, "Waits before a pool slot dials again. The return of a kept member ends the wait early. https://app.clickup.com/t/86bd9guby", sleep(self.options.retry_delay(backoff))) => {}
                 _ = slot.redial.notified() => {}
             }
             let doubled = nervix_primitives::expect_lint!(
@@ -1496,7 +1572,7 @@ impl TransportState {
             nervix_primitives::task::consume_budget().await;
             let interval = policy.borrow_and_update().ping_interval();
             nervix_primitives::select! {
-                _ = sleep(interval) => {},
+                _ = nervix_primitives::declare_timer!(silence, "HTTP/2 ping of every connection, both ends", sleep(interval)) => {},
                 changed = policy.changed() => {
                     if changed.is_err() { return; }
                     continue;
@@ -1518,7 +1594,7 @@ impl TransportState {
                     }
                 };
                 nervix_primitives::select! {
-                    result = timeout(remaining, &mut ping) => {
+                    result = nervix_primitives::declare_timer!(silence, "HTTP/2 ping of every connection, both ends", timeout(remaining, &mut ping)) => {
                         match result {
                             Ok(Ok(_)) => break,
                             Ok(Err(error)) => { debug!(?error, "interconnect HTTP/2 ping failed"); return; }
@@ -1668,7 +1744,7 @@ impl TransportState {
                     () = Self::monitor_http2_connection(ping_pong, liveness) => {}
                     _ = driver_cancel.cancelled() => {}
                     _ = force_close.cancelled() => {}
-                    _ = sleep_until(certificate_expires_at) => {}
+                    _ = nervix_primitives::declare_timer!(deadline, "A connection ends or drains when either certificate expires", sleep_until(certificate_expires_at)) => {}
                 }
                 driver_closed.cancel();
             });
@@ -1699,7 +1775,6 @@ impl TransportState {
             let body = wire::encode_rkyv(
                 &self.executor,
                 MemoryClass::Management,
-                CpuClass::Control,
                 self.executor.limits().management_event_bytes.as_u64(),
                 hello,
             )
@@ -1731,7 +1806,6 @@ impl TransportState {
             // exchange bounds the wait.
             let answer = wire::decode_rkyv_within::<ConnectionAnswer>(
                 &self.executor,
-                CpuClass::Control,
                 accepted.bytes,
                 accepted.decoding,
             )
@@ -1768,7 +1842,13 @@ impl TransportState {
             driver_setup_guard.disarm();
             Ok::<_, Report<TransportError>>(connection)
         };
-        match timeout(self.options.connection_setup_timeout, setup).await {
+        match nervix_primitives::declare_timer!(
+            deadline,
+            "Bounds the wait by the operation's deadline",
+            timeout(self.options.connection_setup_timeout, setup)
+        )
+        .await
+        {
             Ok(result) => result,
             Err(_) => Err(Report::new(TransportError::ConnectionSetupTimeout {
                 peer: key.endpoint.clone(),
@@ -1984,7 +2064,6 @@ impl TransportState {
                     let bytes = wire::encode_rkyv(
                         &self.executor,
                         class.memory_class(),
-                        CpuClass::Data,
                         class.control_body_limit(&self.executor),
                         ack,
                     )
@@ -2013,7 +2092,6 @@ impl TransportState {
                     let bytes = wire::encode_rkyv(
                         &self.executor,
                         class.memory_class(),
-                        class.cpu_class(),
                         class.control_body_limit(&self.executor),
                         control,
                     )
@@ -2091,7 +2169,7 @@ impl TransportState {
                     if !crate::is_connection_accept_failure(&error) {
                         nervix_primitives::select! {
                             _ = self.admission_closed.cancelled() => break,
-                            () = sleep(*self.options.accept_retry_delay.value()) => (),
+                            () = nervix_primitives::declare_timer!(retry, "Pause after a node-local accept failure", setting = "listener-accept-retry-delay" => sleep(*self.options.accept_retry_delay.value())) => (),
                         }
                     }
                     continue;
@@ -2160,9 +2238,13 @@ impl TransportState {
         let certificate_expires_at = session.expires_at;
         let mut builder = server::Builder::new();
         configure_server_builder(&mut builder, &self.options)?;
-        let mut connection = timeout(
-            self.options.connection_setup_timeout,
-            builder.handshake(stream),
+        let mut connection = nervix_primitives::declare_timer!(
+            deadline,
+            "Bounds the wait by the operation's deadline",
+            timeout(
+                self.options.connection_setup_timeout,
+                builder.handshake(stream),
+            )
         )
         .await
         .map_err(|_| TransportError::ConnectionSetupTimeout {
@@ -2170,18 +2252,22 @@ impl TransportState {
             timeout: self.options.connection_setup_timeout,
         })?
         .map_err(TransportError::from)?;
-        let first = timeout(self.options.connection_setup_timeout, connection.accept())
-            .await
-            .map_err(|_| TransportError::ConnectionSetupTimeout {
-                peer: NodeEndpoint::from(peer_addr),
-                timeout: self.options.connection_setup_timeout,
-            })?
-            .ok_or_else(|| {
-                TransportError::InvalidHandshake(
-                    "connection closed before its class binding".to_string(),
-                )
-            })?
-            .map_err(TransportError::from)?;
+        let first = nervix_primitives::declare_timer!(
+            deadline,
+            "Bounds the wait by the operation's deadline",
+            timeout(self.options.connection_setup_timeout, connection.accept())
+        )
+        .await
+        .map_err(|_| TransportError::ConnectionSetupTimeout {
+            peer: NodeEndpoint::from(peer_addr),
+            timeout: self.options.connection_setup_timeout,
+        })?
+        .ok_or_else(|| {
+            TransportError::InvalidHandshake(
+                "connection closed before its class binding".to_string(),
+            )
+        })?
+        .map_err(TransportError::from)?;
         let (request, respond) = first;
         let bound = self
             .complete_inbound_binding(
@@ -2242,7 +2328,6 @@ impl TransportState {
             .await?;
             let hello = wire::decode_rkyv_within::<ConnectionHello>(
                 &self.executor,
-                CpuClass::Control,
                 hello.bytes,
                 hello.decoding,
             )
@@ -2275,7 +2360,6 @@ impl TransportState {
             let accepted = wire::encode_answer(
                 &self.executor,
                 MemoryClass::Management,
-                CpuClass::Control,
                 self.executor.limits().management_event_bytes.as_u64(),
                 accepted,
                 exchange_reset(&mut respond),
@@ -2379,7 +2463,7 @@ impl TransportState {
                     _ = peer.relay_owner.closed.cancelled() => break,
                     _ = self.force_close.cancelled() => break,
                     () = &mut health_probe => break,
-                    _ = sleep_until(certificate_expires_at) => {
+                    _ = nervix_primitives::declare_timer!(deadline, "A connection ends or drains when either certificate expires", sleep_until(certificate_expires_at)) => {
                         connection.graceful_shutdown();
                         draining = true;
                         continue;
@@ -2494,7 +2578,6 @@ impl TransportState {
                 &mut respond,
                 wire::decode_rkyv_within::<nervix_models::RemoteAckResolution>(
                     &self.executor,
-                    CpuClass::Control,
                     received.bytes,
                     received.decoding,
                 ),

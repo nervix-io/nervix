@@ -50,13 +50,12 @@ impl TransportState {
         let Some(received) = until_reset(&mut respond, reading).await? else {
             return Ok(());
         };
-        // The decoding waits for a place on the class while it holds the body's charge, so the
+        // The decoding waits for a permit while it holds the body's charge, so the
         // peer's reset ends that wait too and gives the charge back.
         let Some(decoded) = until_reset(
             &mut respond,
             wire::decode_rkyv_within::<ControlEnvelope>(
                 &self.executor,
-                peer.class.cpu_class(),
                 received.bytes,
                 received.decoding,
             ),
@@ -99,7 +98,6 @@ impl TransportState {
             let encoding = wire::encode_answer(
                 &self.executor,
                 peer.class.memory_class(),
-                peer.class.cpu_class(),
                 peer.class.control_body_limit(&self.executor),
                 ControlEnvelope::Response(response),
                 exchange_reset(&mut respond),

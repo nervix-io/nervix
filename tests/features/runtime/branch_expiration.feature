@@ -37,8 +37,7 @@ Feature: Parametrized branch expiration
         INHERIT ALL
         PARAMETRIZED BY by_http_notifications
         SET user_id = message.user_id
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE REINGESTOR reproject_notifications FROM notifications
         TO reingested_notifications
         INHERIT ALL
@@ -132,8 +131,7 @@ Feature: Parametrized branch expiration
         INHERIT ALL
         PARAMETRIZED BY by_http_notifications
         SET user_id = message.user_id
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
 
       CREATE DEDUPLICATOR passthrough FROM notifications
         DEDUPLICATE ON input.user_id
@@ -212,8 +210,7 @@ Feature: Parametrized branch expiration
         INHERIT ALL
         PARAMETRIZED BY by_correlated_users
         SET user_id = message.user_id
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
 
       CREATE HTTP ENDPOINT INGESTOR right_ingestor
         FROM right_endpoint MODE NO ACK
@@ -222,8 +219,7 @@ Feature: Parametrized branch expiration
         INHERIT ALL
         PARAMETRIZED BY by_correlated_users
         SET user_id = message.user_id
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
 
       CREATE CORRELATOR match_users
         LEFT FROM left_events
@@ -337,8 +333,7 @@ Feature: Parametrized branch expiration
         INHERIT ALL
         PARAMETRIZED BY by_suppressed_users
         SET user_id = message.user_id
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
 
       CREATE DEDUPLICATOR suppress_users FROM notifications
         DEDUPLICATE ON input.user_id
@@ -429,8 +424,7 @@ Feature: Parametrized branch expiration
         INHERIT ALL
         PARAMETRIZED BY by_limited_users
         SET user_id = message.user_id
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
 
       CREATE REORDERER order_users
         FROM notifications

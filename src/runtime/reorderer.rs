@@ -319,7 +319,6 @@ pub(super) struct ReordererFlushContext<'a> {
     pub(super) branch: &'a mut BranchRuntime,
     pub(super) node_kind: ModelKind,
     pub(super) processor: &'a ModelName,
-    pub(super) general_error_policy: &'a GeneralErrorPolicy,
     pub(super) output_routes: &'a mut RelayProcessorOutputsNode,
     pub(super) materialized_state: &'a [nervix_models::MaterializedStateDependency],
     pub(super) execution_now: Timestamp,
@@ -332,7 +331,6 @@ pub(super) async fn flush_branch_reorderer_output(
 ) {
     let node_kind = context.node_kind;
     let processor = context.processor;
-    let general_error_policy = context.general_error_policy;
     let output_routes = context.output_routes;
     let materialized_state = context.materialized_state;
     let execution_now = context.execution_now;
@@ -350,7 +348,6 @@ pub(super) async fn flush_branch_reorderer_output(
                 &branch.domain,
                 node_kind,
                 processor,
-                general_error_policy,
                 failure.batches.iter().flat_map(|batch| batch.acks.iter()),
                 &failure.error,
             );
@@ -364,7 +361,6 @@ pub(super) async fn flush_branch_reorderer_output(
             node_kind,
             entity_kind: ModelKind::Reorderer,
             processor,
-            general_error_policy,
             materialized_state: ProcessorMaterializedState::ResolvedAtDispatch(materialized_state),
             execution_now,
         },
@@ -596,16 +592,19 @@ mod tests {
                     acks: first_ordered_acks,
                 },
             ]),
-            Arc::new(vec![
-                ReordererRowOrder {
-                    key: vec![ReorderKeyPart::UInt64(3)],
-                    arrival_sequence: 0,
-                },
-                ReordererRowOrder {
-                    key: vec![ReorderKeyPart::UInt64(1)],
-                    arrival_sequence: 1,
-                },
-            ]),
+            Arc::new(super::super::ReordererOrdering::new(
+                vec![
+                    ReordererRowOrder {
+                        key: vec![ReorderKeyPart::UInt64(3)],
+                        arrival_sequence: 0,
+                    },
+                    ReordererRowOrder {
+                        key: vec![ReorderKeyPart::UInt64(1)],
+                        arrival_sequence: 1,
+                    },
+                ],
+                None,
+            )),
             Timestamp::from_unix_nanos(10),
         );
         buffer.push(
@@ -621,16 +620,19 @@ mod tests {
                     acks: AckSet::empty(),
                 },
             ]),
-            Arc::new(vec![
-                ReordererRowOrder {
-                    key: vec![ReorderKeyPart::UInt64(2)],
-                    arrival_sequence: 2,
-                },
-                ReordererRowOrder {
-                    key: vec![ReorderKeyPart::UInt64(1)],
-                    arrival_sequence: 3,
-                },
-            ]),
+            Arc::new(super::super::ReordererOrdering::new(
+                vec![
+                    ReordererRowOrder {
+                        key: vec![ReorderKeyPart::UInt64(2)],
+                        arrival_sequence: 2,
+                    },
+                    ReordererRowOrder {
+                        key: vec![ReorderKeyPart::UInt64(1)],
+                        arrival_sequence: 3,
+                    },
+                ],
+                None,
+            )),
             Timestamp::from_unix_nanos(20),
         );
 
@@ -705,14 +707,15 @@ mod tests {
             .expect("test relay batch should build")
         };
         let ordering_keys = |count: u64| {
-            Arc::new(
+            Arc::new(super::super::ReordererOrdering::new(
                 (0..count)
                     .map(|sequence| ReordererRowOrder {
                         key: vec![ReorderKeyPart::UInt64(sequence)],
                         arrival_sequence: sequence,
                     })
                     .collect::<Vec<_>>(),
-            )
+                None,
+            ))
         };
         let (first_acks, first_completion) = AckSet::root();
         let (second_acks, second_completion) = AckSet::root();
@@ -780,10 +783,13 @@ mod tests {
             .expect("each fixture row must match its own schema")
         };
         let order = || {
-            Arc::new(vec![ReordererRowOrder {
-                key: vec![ReorderKeyPart::UInt64(1)],
-                arrival_sequence: 0,
-            }])
+            Arc::new(super::super::ReordererOrdering::new(
+                vec![ReordererRowOrder {
+                    key: vec![ReorderKeyPart::UInt64(1)],
+                    arrival_sequence: 0,
+                }],
+                None,
+            ))
         };
         let mut buffer = ReordererOutputBuffer::default();
         buffer.push(
@@ -954,7 +960,7 @@ mod tests {
         let executor = single_worker_executor();
         let output = accepted_work_after_cpu_room(
             &executor,
-            nervix_execution::CpuClass::Data,
+            nervix_execution::CpuSemaphore::DataPath,
             execute_program_with_selection_in_context(
                 &executor,
                 &program.program,

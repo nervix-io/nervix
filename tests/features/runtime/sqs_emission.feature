@@ -35,8 +35,7 @@ Feature: SQS emission
         INHERIT ALL
         PARAMETRIZED BY by_mqtt_notifications
         SET user_id = message.user_id
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE SQS CLIENT sqs_main
         CONFIG {
           'endpoint' = '{{sqs_endpoint}}',
@@ -46,8 +45,7 @@ Feature: SQS emission
         };
         CREATE SQS QUEUE EMITTER sqs_notifications FROM notifications TO sqs_main QUEUE 'notifications_out_{{test_id}}' SEND <publishing_mode> MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING notification_codec
         INHERIT ALL
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         START;
       """
     And emitter "sqs_notifications" enters stall mode
@@ -115,8 +113,7 @@ Feature: SQS emission
       TO notifications
       INHERIT ALL
       UNPARAMETRIZED
-      FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-      ON GENERAL ERROR LOG;
+      FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       CREATE SQS CLIENT sqs_main
       CONFIG {
         'endpoint' = '{{sqs_endpoint}}',
@@ -134,8 +131,7 @@ Feature: SQS emission
       FLUSH EACH 2s MAX BATCH SIZE 1MiB
       ON ANY ERROR SEND TO emitter_errors
       SET error_code = error.class,
-          source_user_id = input.user_id
-      ON GENERAL ERROR LOG;
+          source_user_id = input.user_id;
       CREATE SUBSCRIPTION emitter_errors_subscription TO emitter_errors;
       START;
       """
@@ -201,8 +197,7 @@ Feature: SQS emission
       TO notes
       INHERIT ALL
       UNPARAMETRIZED
-      FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-      ON GENERAL ERROR LOG;
+      FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       CREATE SQS CLIENT sqs_main
       CONFIG {
         'endpoint' = '{{sqs_endpoint}}',
@@ -219,8 +214,7 @@ Feature: SQS emission
       FLUSH EACH 2s MAX BATCH SIZE 1MiB
       ON ANY ERROR SEND TO emitter_errors
       SET error_code = error.class,
-          source_user_id = input.user_id
-      ON GENERAL ERROR LOG;
+          source_user_id = input.user_id;
       CREATE SUBSCRIPTION emitter_errors_subscription TO emitter_errors;
       START;
       """
@@ -286,8 +280,7 @@ Feature: SQS emission
       INHERIT ALL
       PARAMETRIZED BY by_tenant
       SET tenant = message.tenant
-      FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-      ON GENERAL ERROR LOG;
+      FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       CREATE SQS CLIENT sqs_main
       CONFIG {
         'endpoint' = '{{sqs_endpoint}}',
@@ -305,8 +298,7 @@ Feature: SQS emission
       SEND BATCH MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
       ENCODE USING order_codec
       INHERIT ALL
-      FLUSH EACH 1s MAX BATCH SIZE 1MiB
-      ON GENERAL ERROR LOG;
+      FLUSH EACH 1s MAX BATCH SIZE 1MiB;
       START AT '2000-01-01T00:00:00Z' TIME RATE 1.0;
       """
     When these MQTT messages are rapidly published to topic "sqs_fifo_in_{{test_id}}"
@@ -373,8 +365,7 @@ Feature: SQS emission
       INHERIT ALL
       PARAMETRIZED BY by_tenant
       SET tenant = message.tenant
-      FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-      ON GENERAL ERROR LOG;
+      FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       CREATE SQS CLIENT sqs_main
       CONFIG {
         'endpoint' = '{{sqs_endpoint}}',
@@ -390,8 +381,7 @@ Feature: SQS emission
       ENCODE USING order_codec
       INHERIT ALL
       WHERE input.sequence != (2 AS I64)
-      FLUSH EACH 1s MAX BATCH SIZE 1MiB
-      ON GENERAL ERROR LOG;
+      FLUSH EACH 1s MAX BATCH SIZE 1MiB;
       START;
       """
     When these MQTT messages are rapidly published to topic "sqs_fifo_kept_in_{{test_id}}"
@@ -461,8 +451,7 @@ Feature: SQS emission
       TO orders
       INHERIT ALL
       UNPARAMETRIZED
-      FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-      ON GENERAL ERROR LOG;
+      FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       CREATE SQS CLIENT sqs_main
       CONFIG {
         'endpoint' = '{{sqs_endpoint}}',
@@ -487,8 +476,7 @@ Feature: SQS emission
             sequence = input.sequence,
             error_code = error.class,
             error_message = error.message,
-            operation = error.operation
-      ON GENERAL ERROR LOG;
+            operation = error.operation;
       CREATE SUBSCRIPTION rejected_orders_subscription TO rejected_orders;
       START;
       """
@@ -558,8 +546,7 @@ Feature: SQS emission
       TO readings
       INHERIT ALL
       UNPARAMETRIZED
-      FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-      ON GENERAL ERROR LOG;
+      FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       CREATE SQS CLIENT sqs_main
       CONFIG {
         'endpoint' = '{{sqs_endpoint}}',
@@ -577,8 +564,7 @@ Feature: SQS emission
       INVOKE write_header('tenant', input.tenant),
         write_header('user', input.user_id),
         write_header('digest', hex_decode('00ff10'))
-      FLUSH EACH 100ms MAX BATCH SIZE 2MiB
-      ON GENERAL ERROR LOG;
+      FLUSH EACH 100ms MAX BATCH SIZE 2MiB;
       START;
       """
     # The note makes the message 600 KiB, above the 256 KiB SQS once allowed and within its 1 MiB.
@@ -638,8 +624,7 @@ Feature: SQS emission
       TO orders
       INHERIT ALL
       UNPARAMETRIZED
-      FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-      ON GENERAL ERROR LOG;
+      FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       CREATE SQS CLIENT sqs_main
       CONFIG {
         'endpoint' = '{{sqs_endpoint}}',
@@ -655,8 +640,7 @@ Feature: SQS emission
       ENCODE USING order_codec
       DEDUPLICATION ID input.order_id
       INHERIT ALL
-      FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-      ON GENERAL ERROR LOG;
+      FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       START;
       """
     # The queue does no content-based deduplication, so it accepts each message only because the
@@ -711,8 +695,7 @@ Feature: SQS emission
       TO notifications
       INHERIT ALL
       UNPARAMETRIZED
-      FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-      ON GENERAL ERROR LOG;
+      FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       CREATE SQS CLIENT sqs_main
       CONFIG {
         'endpoint' = '{{sqs_endpoint}}',
@@ -727,8 +710,7 @@ Feature: SQS emission
       ENCODE USING notification_codec
       DELAY 5s
       INHERIT ALL
-      FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-      ON GENERAL ERROR LOG;
+      FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       START;
       """
     And MQTT message is published to topic "sqs_delay_in_{{test_id}}"
@@ -778,8 +760,7 @@ Feature: SQS emission
         TO events
         INHERIT ALL
         UNPARAMETRIZED
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE SQS CLIENT sqs_main CONFIG {
         'endpoint' = '{{sqs_endpoint}}', 'region' = 'us-east-1',
         'access_key_id' = 'scenario-key', 'secret_access_key' = 'scenario-secret'
@@ -794,8 +775,7 @@ Feature: SQS emission
           SET seq = input.seq,
               error_code = error.class,
               operation = error.operation,
-              external_code = error.external_code
-        ON GENERAL ERROR LOG;
+              external_code = error.external_code;
       CREATE SUBSCRIPTION failed_events_subscription TO failed_events;
       START;
       """
@@ -858,8 +838,7 @@ Feature: SQS emission
         TO events
         INHERIT ALL
         UNPARAMETRIZED
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE SQS CLIENT sqs_main CONFIG {
         'endpoint' = '{{sqs_scripted_endpoint}}', 'region' = 'us-east-1',
         'access_key_id' = 'scenario-key', 'secret_access_key' = 'scenario-secret'
@@ -869,8 +848,7 @@ Feature: SQS emission
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
           ENCODE USING event_codec
         INHERIT ALL
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     And http payload is posted to host "sqs-denied-{{test_id}}.example.com" path "/events"
@@ -951,8 +929,7 @@ Feature: SQS emission
         TO events
         INHERIT ALL
         UNPARAMETRIZED
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE SQS CLIENT sqs_main CONFIG {
         'endpoint' = '{{sqs_scripted_endpoint}}', 'region' = 'us-east-1',
         'access_key_id' = 'scenario-key', 'secret_access_key' = 'scenario-secret'
@@ -967,8 +944,7 @@ Feature: SQS emission
           SET seq = input.seq,
               error_code = error.class,
               operation = error.operation,
-              external_code = error.external_code
-        ON GENERAL ERROR LOG;
+              external_code = error.external_code;
       CREATE SUBSCRIPTION failed_events_subscription TO failed_events;
       START;
       """
@@ -1016,8 +992,7 @@ Feature: SQS emission
         FROM events_endpoint MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO events INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE SQS CLIENT sqs_main CONFIG {
         'endpoint' = '{{sqs_scripted_endpoint}}', 'region' = 'us-east-1',
         'access_key_id' = 'scenario-key', 'secret_access_key' = 'scenario-secret'
@@ -1027,8 +1002,7 @@ Feature: SQS emission
         MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
         ENCODE USING event_codec
         INHERIT ALL
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     And http payload is posted to host "sqs-batch-retry-{{test_id}}.example.com" path "/events"
@@ -1077,8 +1051,7 @@ Feature: SQS emission
         TO events
         INHERIT ALL
         UNPARAMETRIZED
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE SQS CLIENT sqs_main CONFIG {
         'endpoint' = '{{sqs_endpoint}}', 'region' = 'us-east-1',
         'access_key_id' = 'scenario-key', 'secret_access_key' = 'scenario-secret'
@@ -1088,8 +1061,7 @@ Feature: SQS emission
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
           ENCODE USING event_codec
         INHERIT ALL
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     And http payload is posted to host "sqs-missing-{{test_id}}.example.com" path "/events"

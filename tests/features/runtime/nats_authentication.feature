@@ -36,16 +36,14 @@ Feature: NATS client authentication and permissions
       CREATE NATS SUBJECT INGESTOR intake
         FROM authenticated SUBJECT 'auth_in_{{test_id}}' QUEUE GROUP 'input' INSTANCES 1
         MODE NO ACK ON QUIESCE DROP DECODE USING notification_codec
-        TO notifications INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        TO notifications INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE NATS SUBJECT EMITTER forward FROM notifications
         TO authenticated SUBJECT 'auth_out_{{test_id}}' MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 1s
-        ON LOST IN FLIGHT RESEND ENCODE USING notification_codec INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        ON LOST IN FLIGHT RESEND ENCODE USING notification_codec INHERIT ALL FLUSH IMMEDIATE;
       CREATE NATS SUBJECT INGESTOR returning
         FROM authenticated SUBJECT 'auth_out_{{test_id}}' QUEUE GROUP 'output' INSTANCES 1
         MODE NO ACK ON QUIESCE DROP DECODE USING notification_codec
-        TO delivered INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        TO delivered INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION received TO delivered;
       START;
       """
@@ -87,25 +85,24 @@ Feature: NATS client authentication and permissions
       CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
       CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE NATS CLIENT unauthenticated CONFIG { 'addr' = '{{nats_<method>_addr}}' };
+      CREATE NATS CLIENT unauthenticated_stream CONFIG { 'addr' = '{{nats_<method>_addr}}' } INGESTOR { 'max_pull_bytes' = 1048576 };
       CREATE NATS SUBJECT INGESTOR refused
         FROM unauthenticated SUBJECT 'auth_{{test_id}}' QUEUE GROUP 'refused' INSTANCES 1
         MODE NO ACK ON QUIESCE DROP DECODE USING notification_codec
-        TO notifications INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        TO notifications INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE NATS STREAM INGESTOR refused_stream
-        FROM unauthenticated STREAM 'auth_{{test_id}}' CONSUMER 'refused'
+        FROM unauthenticated_stream STREAM 'auth_{{test_id}}' CONSUMER 'refused'
           MODE ACK SEQUENTIAL ACK TIMEOUT 10s RETRY POLICY BACKOFF 100ms MAX 1s
         ON QUIESCE SUSPEND DECODE USING notification_codec
-        TO notifications INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        TO notifications INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE NATS SUBJECT EMITTER refused_out FROM notifications
         TO unauthenticated SUBJECT 'auth_out_{{test_id}}' MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 1s
-        ON LOST IN FLIGHT RESEND ENCODE USING notification_codec INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        ON LOST IN FLIGHT RESEND ENCODE USING notification_codec INHERIT ALL FLUSH IMMEDIATE;
       CREATE NATS STREAM EMITTER refused_stream_out FROM notifications
         TO unauthenticated STREAM 'auth_out_{{test_id}}' SUBJECT 'auth_stream_out_{{test_id}}'
           MODE ACK SEQUENTIAL ACK TIMEOUT 5s RETRY POLICY BACKOFF 100ms MAX 1s
           ENCODE USING notification_codec
-        INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        INHERIT ALL FLUSH IMMEDIATE;
       """
     When these Plexus commands are executed
       """
@@ -165,18 +162,17 @@ Feature: NATS client authentication and permissions
       CREATE HTTP ENDPOINT INGESTOR http_notifications
         FROM posted_endpoint MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING ingest_codec
-        TO posted INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO posted INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE NATS CLIENT restricted CONFIG {
         'addr' = '{{nats_permissions_addr}}', 'nkey_seed' = '{{nats_subjects_seed}}'
       };
       CREATE NATS SUBJECT INGESTOR refused_in
         FROM restricted SUBJECT 'refused.in_{{test_id}}' QUEUE GROUP 'refused' INSTANCES 1
         MODE NO ACK ON QUIESCE DROP DECODE USING notification_codec
-        TO notifications INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        TO notifications INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE NATS SUBJECT EMITTER refused_out FROM posted
         TO restricted SUBJECT 'refused.out_{{test_id}}' MODE NO ACK RETRY POLICY BACKOFF 1s MAX 1s
-        ON LOST IN FLIGHT RESEND ENCODE USING notification_codec INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        ON LOST IN FLIGHT RESEND ENCODE USING notification_codec INHERIT ALL FLUSH IMMEDIATE;
       START;
       """
     Then within "30s" DESCRIBE INGESTOR "refused_in" on the leader node contains
@@ -223,18 +219,17 @@ Feature: NATS client authentication and permissions
       CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE NATS CLIENT restricted CONFIG {
         'addr' = '{{nats_permissions_addr}}', 'nkey_seed' = '{{nats_lookups_seed}}'
-      };
+      } INGESTOR { 'max_pull_bytes' = 1048576 };
       CREATE NATS STREAM INGESTOR unlooked_in
         FROM restricted STREAM 'unlooked_{{test_id}}' CONSUMER 'nervix_{{test_id}}'
           MODE ACK SEQUENTIAL ACK TIMEOUT 10s RETRY POLICY BACKOFF 100ms MAX 1s
         ON QUIESCE SUSPEND DECODE USING notification_codec
-        TO notifications INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        TO notifications INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE NATS STREAM EMITTER unlooked_out FROM notifications
         TO restricted STREAM 'unlooked_{{test_id}}' SUBJECT 'unlooked_out_{{test_id}}'
           MODE ACK SEQUENTIAL ACK TIMEOUT 5s RETRY POLICY BACKOFF 100ms MAX 1s
           ENCODE USING notification_codec
-        INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        INHERIT ALL FLUSH IMMEDIATE;
       START;
       """
     Then within "30s" DESCRIBE INGESTOR "unlooked_in" on the leader node contains
@@ -277,7 +272,7 @@ Feature: NATS client authentication and permissions
       CREATE HTTP ENDPOINT INGESTOR http_notifications
         FROM posted_endpoint MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING ingest_codec
-        TO posted INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO posted INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE NATS CLIENT restricted CONFIG {
         'addr' = '{{nats_permissions_addr}}', 'nkey_seed' = '{{nats_subjects_seed}}'
       };
@@ -285,7 +280,7 @@ Feature: NATS client authentication and permissions
         TO restricted STREAM 'refused_{{test_id}}' SUBJECT 'refused.stream_{{test_id}}'
           MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
           ENCODE USING notification_codec
-        INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        INHERIT ALL FLUSH IMMEDIATE;
       START;
       """
     And http payload is posted to host "refused-stream-{{test_id}}.example.com" path "/notifications"

@@ -48,8 +48,7 @@ Feature: Numeric classification, math and bit functions
         TO readings
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+          FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       CREATE JUNCTION derive_readings
         FROM readings
         UNPARAMETRIZED
@@ -138,8 +137,7 @@ Feature: Numeric classification, math and bit functions
         TO register_samples
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+          FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       CREATE JUNCTION decode_registers
         FROM register_samples
         UNPARAMETRIZED
