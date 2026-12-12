@@ -465,6 +465,7 @@ async fn ownership_handoff_flushes_the_route_before_freezing_its_state() {
                 partition_transition: None,
             },
             ack_boundary: BranchAckBoundary::Preserve,
+            branch_limit: None,
             flush_policy: RuntimeFlushPolicy::Each {
                 interval: Duration::from_secs(3600),
                 max_batch_size: u64::from(u32::MAX),
@@ -618,6 +619,7 @@ async fn force_flush_releases_held_ingestor_route_buffers() {
                 partition_transition: None,
             },
             ack_boundary: BranchAckBoundary::Preserve,
+            branch_limit: None,
             flush_policy: RuntimeFlushPolicy::Each {
                 interval: Duration::from_secs(3600),
                 max_batch_size: u64::from(u32::MAX),

@@ -2331,8 +2331,9 @@ in the window when it emits. A window with duration `WIDTH` `w` and pane length 
 `window processor '<name>' ... requires <bytes> bytes for <panes> sketch panes, above MAX STATE SIZE
 <limit> bytes`. At run time each branch charges the reservation of every sketch in every active pane,
 and of the merged sketch it builds at emission, beside the retained rows and their argument columns,
-and a row that would exceed `MAX STATE SIZE` is refused. The configured worst case per partition
-is `MAX STATE SIZE * MAX BRANCHES`. An unparametrized window has one state.
+and a row that would exceed `MAX STATE SIZE` is refused. The configured worst case across all
+partitions is `MAX STATE SIZE * MAX BRANCHES`, since the partitions share `MAX BRANCHES`. An
+unparametrized window has one state.
 
 **Expiry.** Panes are merged only from rows still in the active window and rebuilt after stepping,
 so a row that left the window never contributes to a later result. Mergeability does not make a
@@ -2371,7 +2372,7 @@ local execution admission and caches follow the node's
 | Fixed list width | 1 through 2,147,483,647 elements per fixed level | Declared list types and the fixed widths computed by list expressions and `COLLECT_ARRAY` |
 | Collected list offsets | At most 2,147,483,647 retained rows, cumulative bytes per text level or children per variable-list level | `COLLECT_VEC` and `COLLECT_ARRAY` at emission |
 | Window sketches | Precision 4–16; capacity 32–4096; `k` at most the capacity | Rejected when the processor is applied |
-| Window sketch state | `MAX STATE SIZE` per branch, and at most `MAX BRANCHES` branches | Rows refused at admission; see [Approximate Sketches](#approximate-sketches) |
+| Window sketch state | `MAX STATE SIZE` per branch, and at most `MAX BRANCHES` branches across all partitions | Rows refused at admission; see [Approximate Sketches](#approximate-sketches) |
 
 The one bound on how long a builtin runs is the size of its input: every builtin finishes the batch
 it is evaluating, bounded by the limits above, so stopping a node or a processor takes effect

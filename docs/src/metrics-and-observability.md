@@ -1091,8 +1091,8 @@ Prometheus exposes branch lifecycle state without a branch-key label:
   runtime state for it.
 - `nervix_branch_evictions_total{domain,parametrizer,physical_node_id,reason}` counts each concrete key
   once when branch eviction begins on that physical node, even if multiple local graph nodes hold
-  the key. `reason="lru"` is a `MAX BRANCHES ... EVICT LRU` capacity eviction; `reason="ttl"` is
-  idle expiration.
+  the key. `reason="lru"` is a `MAX BRANCHES ... EVICT LRU` capacity eviction, of a branch whose
+  partition held more than its share of `MAX BRANCHES`; `reason="ttl"` is idle expiration.
 - `nervix_parametrizer_partition_epoch{domain,parametrizer,physical_node_id}` is the partition epoch
   the parametrizer executes in on that physical node: `1` until its first partition count change,
   then one more for each committed change.

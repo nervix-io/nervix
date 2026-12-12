@@ -150,7 +150,8 @@ Core alter statements:
   REQUIRE COLOCATION|PREFER COLOCATION|NEUTRAL|SUGGEST SEPARATION;
 
 ALTER PARAMETRIZER <name>
-  SET PARTITIONS <n>;
+  SET PARTITIONS <n> |
+  SET MAX BRANCHES <n>;
 
 ALTER RELAY <name>
   SET CAPACITY <n> |
@@ -1290,5 +1291,6 @@ General notes:
 - materialized state adds scheduler-selected state replicas to the relay rather than a separate
   runtime-node kind; ordinary relays report no replicas
 - ingestors and reingestors construct branch keys, and a relay owner applies branch TTL and
-  `MAX BRANCHES` across all producers for that relay, each partition owner on its own keys
+  `MAX BRANCHES` across all producers for that relay, each partition owner on its own keys within
+  its partition's share
 - `DESCRIBE INGESTOR` exposes runtime-facing ingestor state, including memory-backpressure state and committed Kafka `OFFSET BY DOMAIN` partition assignment

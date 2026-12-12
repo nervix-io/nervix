@@ -24,7 +24,10 @@
 
 use error_stack::ResultExt as _;
 
-use super::*;
+use super::{
+    route_branch_shares::{PartitionExcess, RouteBranchLimit, RouteBranchShares},
+    *,
+};
 
 #[cfg_attr(
     nervix_lint,
@@ -1582,6 +1585,7 @@ impl IngestorRouteRuntime {
             domain.clone(),
             ingestor.clone(),
             template.branch.clone(),
+            template.branch_limit,
             expiration_scan_interval,
         );
         let (sender, input) = mpsc::channel(BRANCH_HANDOFF_CAPACITY);
@@ -1656,6 +1660,7 @@ impl BranchExecutionRuntime {
     async fn enqueue_prepared_inputs(
         context: BranchExecutionDispatchContext<'_>,
         instances: &mut EntrypointBranches,
+        shares: &mut RouteBranchShares,
         inputs: Vec<AdmittedBranchDispatch>,
         lanes: &mut BranchDispatchLanes,
     ) {
@@ -1694,6 +1699,10 @@ impl BranchExecutionRuntime {
         for message in inputs {
             nervix_primitives::task::consume_budget().await;
             let key = message.batch.key.clone();
+            // How far the partition this key adds a branch to now holds beyond its share. Only a
+            // new branch, or a key admitted from another origin, adds to a partition, so a batch of
+            // a branch the route already held leaves it empty.
+            let mut excess = None;
             if (key
                 .as_ref()
                 .is_some_and(|key| key.external_partition().is_some())
@@ -1705,6 +1714,10 @@ impl BranchExecutionRuntime {
                     .stored_key(&key)
                     .is_some_and(|stored| !BranchKey::same_origin(stored, &key))
             {
+                // The same key admitted from another origin may lie in another partition.
+                if let Some(previous) = instances.stored_key(&key).cloned() {
+                    excess = shares.rekey(&previous, &key);
+                }
                 instances.replace_key(key.clone());
             }
             let instance = if let Some(state) = instances.touch(&key, accepted_at) {
@@ -1745,6 +1758,7 @@ impl BranchExecutionRuntime {
                     }
                 };
                 let state = instances.insert_changed(key.clone(), accepted_at, state);
+                excess = shares.hold(&key);
                 GetOrCreateBranch {
                     state,
                     created: true,
@@ -1767,13 +1781,16 @@ impl BranchExecutionRuntime {
                     "created branch runtime"
                 );
             }
-            if let Some(max_branches) = template.branch_max_branches {
+            // The key's partition keeps its share of the parametrizer's maximum: a full partition
+            // evicts its own least recently used branches, never a branch of another partition.
+            if let Some(excess) = excess {
                 let evicted = evict_branches_to_capacity(
                     runtime_handle,
                     domain,
                     ingestor,
                     template,
-                    max_branches,
+                    shares,
+                    excess,
                     instances,
                 )
                 .await;
@@ -1819,6 +1836,7 @@ impl BranchExecutionRuntime {
     async fn finish_dispatch(
         context: BranchExecutionDispatchContext<'_>,
         instances: &mut EntrypointBranches,
+        shares: &mut RouteBranchShares,
         lanes: &mut BranchDispatchLanes,
         next_deadline: &mut Option<Timestamp>,
         completion: BranchDispatchCompletion,
@@ -1855,6 +1873,7 @@ impl BranchExecutionRuntime {
                 domain_clock,
             },
             instances,
+            shares,
             vec![next],
             lanes,
         )
@@ -1873,6 +1892,7 @@ impl BranchExecutionRuntime {
         stop: RouteStop,
         input: &mut mpsc::Receiver<EntrypointInput>,
         instances: &mut EntrypointBranches,
+        shares: &mut RouteBranchShares,
         lanes: &mut BranchDispatchLanes,
         next_deadline: &mut Option<Timestamp>,
     ) {
@@ -1882,7 +1902,14 @@ impl BranchExecutionRuntime {
                 while let Some(message) = input.recv().await {
                     nervix_primitives::task::consume_budget().await;
                     let admitted = lanes.admit(message);
-                    Self::enqueue_prepared_inputs(context, instances, vec![admitted], lanes).await;
+                    Self::enqueue_prepared_inputs(
+                        context,
+                        instances,
+                        shares,
+                        vec![admitted],
+                        lanes,
+                    )
+                    .await;
                 }
             }
             RouteStop::Now => {
@@ -1902,7 +1929,8 @@ impl BranchExecutionRuntime {
         // enforced stop nothing is queued, and every dispatch in hand ends with its delivery.
         while let Some(completion) = lanes.pending.next().await {
             nervix_primitives::task::consume_budget().await;
-            Self::finish_dispatch(context, instances, lanes, next_deadline, completion).await;
+            Self::finish_dispatch(context, instances, shares, lanes, next_deadline, completion)
+                .await;
         }
     }
 
@@ -1984,6 +2012,7 @@ impl BranchExecutionRuntime {
                 .line(nervix_models::HeldMemoryHolder::WaitingForRoom),
         );
         let admitted = inputs.into_iter().map(|batch| lanes.admit(batch)).collect();
+        let mut shares = RouteBranchShares::new(None);
         Self::enqueue_prepared_inputs(
             BranchExecutionDispatchContext {
                 runtime_handle,
@@ -1993,6 +2022,7 @@ impl BranchExecutionRuntime {
                 domain_clock,
             },
             instances,
+            &mut shares,
             admitted,
             &mut lanes,
         )
@@ -2009,6 +2039,7 @@ impl BranchExecutionRuntime {
                     domain_clock,
                 },
                 instances,
+                &mut shares,
                 &mut lanes,
                 &mut next_deadline,
                 completion,
@@ -2030,6 +2061,7 @@ impl BranchExecutionRuntime {
         domain: DomainName,
         ingestor: IngestorName,
         template: BranchTemplate,
+        branch_limit: Option<RouteBranchLimit>,
         expiration_scan_interval: Duration,
     ) -> Arc<Self> {
         // input from ingestor/re-ingestor
@@ -2080,10 +2112,17 @@ impl BranchExecutionRuntime {
                 )
             )]
             let mut instances = EntrypointBranches::new();
+            let mut shares = RouteBranchShares::new(branch_limit);
             let mut last_persisted_lru_lsm = match nervix_primitives::expect_lint!(
                 nervix::lifecycle_call,
                 "task startup restores one branch lifecycle generation before accepting batches",
-                restore_branch_lru_snapshot(&runtime_handle, &domain, &template, &mut instances,)
+                restore_branch_lru_snapshot(
+                    &runtime_handle,
+                    &domain,
+                    &template,
+                    &mut instances,
+                    &mut shares,
+                )
             )
             .await
             {
@@ -2098,14 +2137,17 @@ impl BranchExecutionRuntime {
                     0
                 }
             };
-            if let Some(max_branches) = template.branch_max_branches {
+            // A restore keeps what each partition held; a partition whose share fell since then
+            // evicts down to it.
+            for excess in shares.excesses() {
                 drop(
                     evict_branches_to_capacity(
                         &runtime_handle,
                         &domain,
                         &ingestor,
                         &template,
-                        max_branches,
+                        &mut shares,
+                        excess,
                         &mut instances,
                     )
                     .await,
@@ -2198,6 +2240,8 @@ impl BranchExecutionRuntime {
                         )
                         .await;
                         for expired_key in expired {
+                            // An expired branch no longer counts toward its partition's share.
+                            shares.release(&expired_key);
                             lanes.reject_queued(
                                 &expired_key,
                                 "branch generation expired before queued dispatch",
@@ -2293,6 +2337,7 @@ impl BranchExecutionRuntime {
                                 domain_clock: &domain_clock,
                             },
                             &mut instances,
+                            &mut shares,
                             &mut lanes,
                             &mut next_branch_deadline,
                             completion,
@@ -2312,6 +2357,7 @@ impl BranchExecutionRuntime {
                                         domain_clock: &domain_clock,
                                     },
                                     &mut instances,
+                                    &mut shares,
                                     &mut lanes,
                                     &mut next_branch_deadline,
                                     completion,
@@ -2330,6 +2376,7 @@ impl BranchExecutionRuntime {
                                 domain_clock: &domain_clock,
                             },
                             &mut instances,
+                            &mut shares,
                             vec![admitted],
                             &mut lanes,
                         )
@@ -2356,6 +2403,7 @@ impl BranchExecutionRuntime {
                             stop,
                             &mut input,
                             &mut instances,
+                            &mut shares,
                             &mut lanes,
                             &mut next_branch_deadline,
                         )
@@ -2409,6 +2457,7 @@ impl BranchExecutionRuntime {
                     &ingestor,
                     template.parametrizer.as_ref(),
                     &mut instances,
+                    &mut shares,
                 )
             )
             .await;
@@ -2602,7 +2651,8 @@ pub(super) async fn evict_branches_to_capacity(
     domain: &DomainName,
     ingestor: &IngestorName,
     template: &BranchTemplate,
-    max_branches: NonZeroUsize,
+    shares: &mut RouteBranchShares,
+    excess: PartitionExcess,
     instances: &mut EntrypointBranches,
 ) -> Vec<Option<BranchKey>> {
     #[cfg_attr(
@@ -2613,7 +2663,11 @@ pub(super) async fn evict_branches_to_capacity(
         )
     )]
     let mut evicted_keys = Vec::new();
-    for (key, state) in instances.evict_lru_to_capacity(max_branches) {
+    // The partition's least recently used branches leave, and only that partition's.
+    let members = shares.members_of(excess.partition);
+    let selected = instances.evict_lru_matching(excess.excess.get(), |key| members.contains(key));
+    for (key, state) in selected {
+        shares.release(&key);
         nervix_primitives::expect_lint!(
             nervix::lifecycle_call,
             "the branch ending or detach transition withdraws its exact metric identity",
@@ -2631,7 +2685,7 @@ pub(super) async fn evict_branches_to_capacity(
             domain = domain.as_str(),
             ingestor = ingestor.as_str(),
             scope = %BranchScope::from(&key),
-            max_branches,
+            partition = ?excess.partition,
             "evicted branch runtime by lru"
         );
         evicted_keys.push(key);
@@ -2653,7 +2707,9 @@ pub(super) async fn shutdown_all_entrypoint_branches(
     ingestor: &IngestorName,
     parametrizer: Option<&ParametrizerName>,
     instances: &mut EntrypointBranches,
+    shares: &mut RouteBranchShares,
 ) {
+    shares.release_all();
     for (key, state) in instances.drain() {
         runtime.observe_branch_removed(domain, parametrizer, &key, None);
         drop(state);
@@ -2694,6 +2750,7 @@ pub(super) async fn restore_branch_lru_snapshot(
     domain: &DomainName,
     template: &BranchTemplate,
     instances: &mut EntrypointBranches,
+    shares: &mut RouteBranchShares,
 ) -> error_stack::Result<u64, BranchLruSnapshotError> {
     /// One branch the lifecycle names, built and not installed yet.
     struct RestoredBranch {
@@ -2730,6 +2787,7 @@ pub(super) async fn restore_branch_lru_snapshot(
     for branch in restored {
         let lifetime = branch.lifetime;
         runtime.observe_branch_created(domain, template.parametrizer.as_ref(), &lifetime.key);
+        shares.hold(&lifetime.key);
         instances.insert_restored(
             lifetime.key,
             lifetime.last_ingestion,

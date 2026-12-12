@@ -22,10 +22,11 @@ declaration, the key and how a branch spans the graph.
 
 The web console's **Create** menu also has a parametrizer form. Its schema picker searches internal
 schemas in the captured domain, including schemas staged earlier in the attached transaction; the
-form requires a TTL and a positive branch limit, and starts its partition count at 1. Registry
-validation checks whether the selected schema can serve as a branch key. `SHOW CREATE PARAMETRIZER
-<name>` returns the canonical declaration and `DESCRIBE PARAMETRIZER <name>` reports its
-configured maximum. The [branch lifecycle metrics](metrics-and-observability.md#branch-lifecycle-signals)
+form requires a TTL and a positive branch maximum for the whole parametrizer, at least its
+partition count, and starts its partition count at 1. Registry validation checks whether the
+selected schema can serve as a branch key. `SHOW CREATE PARAMETRIZER <name>` returns the canonical
+declaration and `DESCRIBE PARAMETRIZER <name>` reports its configured maximum and each partition's
+share of it. The [branch lifecycle metrics](metrics-and-observability.md#branch-lifecycle-signals)
 report how many branches are live.
 
 The same menu has a relay form. It selects the relay's schema and parametrizer from server-backed lists
@@ -75,7 +76,8 @@ them. See [Placement](placement.md).
 Each partition owner holds:
 
 - its own buffer of `CAPACITY` batches and its own dispatch gate
-- the presence of the keys of its partition, their TTL and their `MAX BRANCHES ... EVICT LRU` limit
+- the presence of the keys of its partition, their TTL and its partition's share of
+  `MAX BRANCHES ... EVICT LRU`
 - the materialized rows of its keys, when the relay is materialized
 - its own relay metrics, labelled with the partition
 
@@ -95,6 +97,66 @@ partition after the relay, such as
 `- domain=payments kind=relay name=tenant_events unit=partition:2 owner=node-3 replicas=-`.
 
 An unparametrized relay and a relay of a parametrizer with one partition have one owner.
+
+### The Branch Maximum
+
+`MAX BRANCHES <n>` is the most live branches a parametrizer holds across all its partitions. It
+does not change with the partition count: the partitions divide it. With `P` partitions, partition
+`i`, numbered from 0, holds `n / P` branches rounded down, plus one when `i` is less than the
+remainder of `n / P`, so the shares add up to exactly `n`:
+
+| Declaration | Partition shares | Total |
+| --- | --- | --- |
+| `MAX BRANCHES 100` | 100 | 100 |
+| `PARTITIONS 2 MAX BRANCHES 100` | 50, 50 | 100 |
+| `PARTITIONS 4 MAX BRANCHES 10` | 3, 3, 2, 2 | 10 |
+
+A full partition evicts its own least recently used branch, and nothing evicts a branch of another
+partition to make room. The ingestor or reingestor route that computes the keys, the relay's
+partition owners, an emitter's sources and the partitions of every processor that uses the
+parametrizer apply the same shares: a new key of partition 0 never pushes out a branch of partition
+1, or the batches queued for it, at any of them.
+
+Every partition needs room for at least one branch. A declaration whose `MAX BRANCHES` is smaller
+than its partition count is refused before it is stored, by `CREATE PARAMETRIZER`,
+`ALTER PARAMETRIZER ... SET PARTITIONS` and `ALTER PARAMETRIZER ... SET MAX BRANCHES` alike, and the
+refusal names both numbers. `PARTITIONS n INHERITED` declares its group count, so the same rule
+applies to it. `PARTITIONS INHERITED` takes its count from the transport after the commit: when the
+transport has more partitions than `MAX BRANCHES`, every partition still holds one branch, so the
+parametrizer can hold one branch per partition, more than its `MAX BRANCHES`. `DESCRIBE PARAMETRIZER`
+then reports that effective maximum (see
+[Inherited Partitions](partitioning.md#the-branch-maximum-of-an-observed-count)).
+
+`DESCRIBE PARAMETRIZER` shows the maximum and each partition's share, grouping the partitions that
+hold the same share:
+
+```text
+parametrizer: by_tenant
+schema: tenant_branch
+ttl: 5m
+max branches: 10
+partitions: 4
+partition shares: 3 in partitions 0-1, 2 in partitions 2-3
+partition epoch: 1
+labels: {}
+```
+
+`ALTER PARAMETRIZER <parametrizer> SET MAX BRANCHES <n>` changes the maximum of a running, paused or
+stopped domain:
+
+```plexus
+ALTER PARAMETRIZER by_tenant SET MAX BRANCHES 200;
+```
+
+A running domain pauses while its execution is rebuilt around the new maximum, as for a changed
+`TTL`. Every partition then applies its new share, and a partition that holds more branches than its
+new share evicts its least recently used ones. A change of the partition count recomputes every
+partition's share in the same revision. While keys move to the partitions of a new count, each
+partition applies the share of the count that schedules it: a partition of the new count its share
+under the new count, and a partition kept only for the keys the previous count placed there its
+share under the previous count. A key that still lies outside its partition counts toward the
+partition that holds it until it moves. A partition that neither count schedules holds only keys
+waiting to move or expire; it takes no new key, so no share applies to it.
 
 ### Changing the partition count
 
@@ -148,9 +210,12 @@ The complete reply puts totals before the unit lines and lists units in entity a
 parametrizer: by_tenant
 schema: tenant_key
 ttl: 5m
+max branches: 1024
 partitions: 8
+partition shares: 128 in partitions 0-7
 partition epoch: 2
 previous partitions: 4
+previous partition shares: 256 in partitions 0-3
 keys pending: 3
 keys claimed: 12
 deduplicator seen_orders partition 0: owner=node-1 held=0 claiming=0 waiting=0 claimed=2
@@ -161,7 +226,9 @@ labels: {}
 ```
 
 The last line of the complete reply holds the parametrizer's [labels](entity-labels.md). Every unit
-of every entity that moves keys has a line, including units omitted from the example.
+of every entity that moves keys has a line, including units omitted from the example. A unit kept
+for the keys the previous count placed there holds its share under the previous count, which
+`previous partition shares` shows; see [The Branch Maximum](#the-branch-maximum).
 
 `keys pending` counts the keys partitions still hold outside the partition the current count places
 them in, together with the claims in flight; `keys claimed` counts the keys the partitions' current
@@ -366,7 +433,7 @@ Expiration semantics:
   [Emitters](emitters.md))
 - relay TTL and `MAX BRANCHES ... EVICT LRU` are enforced once by the relay owner across all
   producers in the cluster. A partitioned relay enforces them in each partition owner on the keys
-  of that partition, so `MAX BRANCHES` caps each partition
+  of that partition, each owner within its partition's share of `MAX BRANCHES`
 
 TTL is the expiration boundary; releasing the expired branch is a separate maintenance scan that
 runs on the physical clock. A branch is never released before its TTL has elapsed in the domain's

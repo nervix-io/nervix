@@ -44,18 +44,23 @@ CREATE RELAY orders_by_tenant SCHEMA order_record PARAMETRIZED BY by_tenant;
   supplies the coordinate. The parametrizer can follow the observed count or group the external
   partitions into a declared count. [Inherited Partitions](partitioning.md) describes discovery,
   the eligible sources and the grouping rules.
-- `MAX BRANCHES n EVICT LRU` is required and `n` must be positive. Each partition starts with
-  zero branches and applies the configured limit independently. A count of 100 with four
-  partitions allows up to 100 live branches per partition. When a unit enforcing the limit needs
-  room for another key, it evicts the least recently used branch in that unit. The [relay](relay.md#ttl),
-  [processor](processors.md#partitioned-processing) and [emitter](emitters.md#branch-semantics)
-  contracts describe their handling of held work.
+- `MAX BRANCHES n EVICT LRU` is required, and `n` must be at least the declared partition count.
+  It is the parametrizer's total across all its partitions, and each partition holds its share of
+  it: partition `i` of `P` holds `floor(n / P)` branches, plus one when `i < n mod P`. A count of
+  100 with four partitions allows up to 100 live branches in all, 25 in each partition. Each
+  partition starts with zero branches. When a partition needs room for another key, it evicts its
+  own least recently used branch, never a branch of another partition.
+  [The Branch Maximum](relay.md#the-branch-maximum) covers an inherited count that outgrows `n`.
+  The [relay](relay.md#ttl), [processor](processors.md#partitioned-processing) and
+  [emitter](emitters.md#branch-semantics) contracts describe their handling of held work.
 
 `SHOW CREATE PARAMETRIZER` prints the declaration. `DESCRIBE PARAMETRIZER` reports the configured
-limit and the partition layout. `ALTER PARAMETRIZER … SET PARTITIONS` changes that layout. During
-the change, Nervix tracks the prior placement of keys and their retained state until they can be
-claimed under the new placement. [Changing the partition count](relay.md#changing-the-partition-count)
-describes the transition and how to inspect it.
+limit, each partition's share of it and the partition layout.
+`ALTER PARAMETRIZER … SET MAX BRANCHES` changes the limit, and
+`ALTER PARAMETRIZER … SET PARTITIONS` changes the layout. During the change, Nervix tracks the
+prior placement of keys and their retained state until they can be claimed under the new
+placement. [Changing the partition count](relay.md#changing-the-partition-count) describes the
+transition and how to inspect it.
 
 ## Following a record through the graph
 

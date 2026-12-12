@@ -35,8 +35,8 @@ use nervix_interconnect::{
     UnitPartitionHoldings,
 };
 use nervix_models::{
-    ClusterNodeName, CreateParametrizer, DescribeParametrizer, DomainName, DomainNodeRef,
-    ModelKind, NodeRef, NodeUnitRef, ParametrizerName, PartitionEpochNumber,
+    BranchShares, ClusterNodeName, CreateParametrizer, DescribeParametrizer, DomainName,
+    DomainNodeRef, ModelKind, NodeRef, NodeUnitRef, ParametrizerName, PartitionEpochNumber,
     PartitionTransitionTotals, ScheduledDomain, StateInspectionRejection, Unit,
     UnitPartitionCounts,
 };
@@ -413,6 +413,22 @@ impl SessionServiceImpl {
     }
 }
 
+/// The lines `DESCRIBE PARAMETRIZER` shows for how a layout divides the parametrizer's maximum: each
+/// partition's share and, when an observed inherited count exceeds the maximum, the effective
+/// maximum one branch per partition makes it.
+fn push_branch_shares(lines: &mut Vec<String>, shares: BranchShares) {
+    lines.push(format!("partition shares: {shares}"));
+    if shares.exceeds_total() {
+        lines.push(format!(
+            "effective max branches: {} (the transport's {} partitions exceed max branches {}; \
+             each holds one branch)",
+            shares.effective_total(),
+            shares.partitions().count(),
+            shares.total()
+        ));
+    }
+}
+
 impl SessionServiceImpl {
     /// `DESCRIBE PARAMETRIZER`: the parametrizer's declaration, the partition epoch it executes in
     /// and, while keys placed under its previous count may lie outside their partition, that count
@@ -474,11 +490,22 @@ impl SessionServiceImpl {
                     idle.join(", ")
                 };
                 lines.push(format!("idle partitions: {idle}"));
+                push_branch_shares(
+                    &mut lines,
+                    BranchShares::new(declaration.max_branches, layout.partitions()),
+                );
             } else {
                 lines.push("partitions: awaiting topology".to_owned());
+                lines.push("partition shares: awaiting topology".to_owned());
             }
         } else {
             lines.push(format!("partitions: {}", declaration.partitions));
+            if let Some(layout) = declaration.partitions.direct_layout() {
+                push_branch_shares(
+                    &mut lines,
+                    BranchShares::new(declaration.max_branches, layout),
+                );
+            }
         }
         match scheduled {
             None => {
@@ -494,6 +521,10 @@ impl SessionServiceImpl {
                     lines.push(format!(
                         "previous partitions: {}",
                         transition.previous.count()
+                    ));
+                    lines.push(format!(
+                        "previous partition shares: {}",
+                        BranchShares::new(declaration.max_branches, transition.previous)
                     ));
                     let mut header = lines.clone();
                     super::describe_output::append_entity_label_lines(

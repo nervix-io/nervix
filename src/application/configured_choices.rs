@@ -928,7 +928,7 @@ impl ModelCandidate {
 
     fn parametrizer(parametrizer: &CreateParametrizer) -> Result<Self, ChoiceStatus> {
         let detail = format!(
-            "key schema {} · TTL {} · at most {} branches per partition",
+            "key schema {} · TTL {} · at most {} branches",
             parametrizer.schema, parametrizer.ttl, parametrizer.max_branches
         );
         let node = NodeRef::new(ModelKind::Parametrizer, &parametrizer.name);
@@ -1655,7 +1655,7 @@ mod tests {
             .assured("parametrizers resolve");
         assert_eq!(
             parametrizers.choices[0].presentation.detail.as_deref(),
-            Some("key schema tenant_key · TTL 5m · at most 3 branches per partition")
+            Some("key schema tenant_key · TTL 5m · at most 3 branches")
         );
         let schemas = configuration()
             .resolve(&ConfiguredQuestion::Schemas, "")

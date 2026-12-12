@@ -2720,7 +2720,19 @@ impl Runtime {
         let domain = domain.clone();
         let relay = relay.clone();
         let branch_ttl = retention.map(|policy| policy.ttl);
-        let branch_capacity = retention.map(|policy| policy.max_branches);
+        // The owner of one partition keeps its partition's share of the parametrizer's total.
+        let branch_capacity = match retention {
+            None => None,
+            Some(policy) => {
+                let total = policy.max_branches;
+                let Some(share) = services.partitioning.branch_share(total, unit) else {
+                    let relay = relay.clone();
+                    let refusal = ExecutionBuildError::RelayUnitNotScheduled { relay, unit };
+                    return Err(Report::new(refusal));
+                };
+                Some(share)
+            }
+        };
         let expiration_scan_interval = self.inner.branch_expiration_scan_interval;
         // Claiming before the task starts makes this owner the presence's only publisher from here
         // on: a predecessor that is still ending can no longer change what observers read.

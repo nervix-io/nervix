@@ -1590,6 +1590,7 @@ async fn branch_entrypoint_dispatches_an_ingestor_prepared_batch_immediately() {
             wasm_state_reset: None,
             partition_transition: None,
         },
+        None,
         Duration::from_secs(30),
     );
 
@@ -1757,6 +1758,7 @@ impl UnreadEntrypoint {
             domain,
             named("notifications_ingestor"),
             template,
+            None,
             Duration::from_secs(30),
         );
         Self {
@@ -1956,6 +1958,7 @@ async fn an_enforced_route_stop_refuses_what_the_routes_flush_still_holds() {
             ack_boundary: BranchAckBoundary::Preserve,
             // The route's flush never comes due within the test, so a row it took stays in its
             // buffer until the stop.
+            branch_limit: None,
             flush_policy: RuntimeFlushPolicy::Each {
                 interval: Duration::from_secs(3600),
                 max_batch_size: u64::MAX,
@@ -2079,6 +2082,7 @@ async fn ingestor_and_reingestor_routes_apply_size_boundaries_independently_per_
                     partition_transition: None,
                 },
                 ack_boundary,
+                branch_limit: None,
                 flush_policy: RuntimeFlushPolicy::Each {
                     interval: Duration::from_secs(10),
                     max_batch_size,
