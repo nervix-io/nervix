@@ -458,7 +458,7 @@ take.
 | `--max-backlog N`, `--min-throughput-pct N` | `degraded-links` | 1 to 1,000, default 200; 1 to 100, default 50 |
 | `--max-recovery-backlog N`, `--max-memory-bytes N`, `--max-pending N` | `degraded-links`, `mixed-instability` | 0 to `--max-backlog`, default 20; at least 1 MiB, default 1 GiB; at least 1, default 128 |
 | `--seed N`, `--duration D`, `--policy POLICY`, `--coverage LIST`, `--plan FILE` | `mixed-instability` | See [Mixed Instability](#mixed-instability) |
-| `--expect-failure SYMPTOM[,SYMPTOM...]` | A scenario whose verdict names symptoms: `graceful-stop`, `alteration-handover`, `key-failures`, `correlator-comparison`, `window-result` and `window-terminal` | Repeatable. Records a run of an image that still has the defect as its expected failure; see [Expected Failures](#expected-failures) |
+| `--expect-failure SYMPTOM[,SYMPTOM...]` | A scenario whose verdict names symptoms: `graceful-stop`, `alteration-handover`, `key-failures`, `correlator-comparison`, `inferencer-errors`, `window-result` and `window-terminal` | Repeatable. Records a run of an image that still has the defect as its expected failure; see [Expected Failures](#expected-failures) |
 
 The focused checks run parts of the runner on their own:
 
@@ -3298,6 +3298,21 @@ and sent again looks like; and every source they judge is Kafka, which sends a d
 so it never shows as missing. The pieces below give a reproduction what it needs instead. They
 belong to the one harness under `scripts/chaos`: the first reproduction to need a piece adds it,
 and every later one reuses and extends it. [Graceful Stop](#graceful-stop) is the first.
+
+### Inferencer Input Failures
+
+`just chaos run inferencer-errors --nodes 3 --image IMAGE` sends good and invalid model inputs
+from two Kafka sources. One waits for acknowledgements and the other does not. A stateless
+inferencer calculates a score for each good record and sends it to both score destinations. Its
+own error rule sends a record that fails input preparation to the review topic once. Both output
+routes also have review rules, so the review ledger shows exactly which rule handled each record.
+
+The verdict compares both score ledgers and the review ledger to the inputs accepted by Kafka.
+It requires the exact record IDs, scores, error class, operation and handler, and checks source
+completion and negative-outcome counters. The broken image reports
+`inferencer-error-duplicates` when the two route rules review the same failed input. The
+`inferencer-errors/` directory keeps the ledgers, counters, model identity and verdict. The
+scenario runs in the soak suite.
 
 ### Window Result Failures
 
