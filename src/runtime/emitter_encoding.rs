@@ -232,6 +232,12 @@ impl EmitterConnectorContext {
         T: Send + 'static,
     {
         let executor = &self.executor;
+        #[cfg(feature = "testing")]
+        self.runtime
+            .inner
+            .fault_injection
+            .pause_emitter_encoding_if_armed(&self.emitter)
+            .await;
         let charge = bytes.min(executor.limits().relay_encoded_bytes.as_u64());
         let reservation = match executor.reserve(DataKind::Emitting, charge).await {
             Ok(reservation) => reservation,

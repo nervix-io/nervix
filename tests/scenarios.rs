@@ -19171,6 +19171,37 @@ async fn when_emitter_leaves_fault_mode(world: &mut ScenarioWorld, emitter: Stri
     world.cluster().clear_emitter_fault_on_all_nodes(&emitter);
 }
 
+/// Holds an emitter once, just before it reserves room for its next encoding behind the data
+/// path, so the scenario can change its node's memory while that batch is the next work there.
+#[given(expr = "emitter {string} pauses before its next encoding")]
+async fn given_emitter_pauses_before_its_next_encoding(world: &mut ScenarioWorld, emitter: String) {
+    let emitter = expand_placeholders(world, &emitter);
+    world.fault_injection.pause_emitter_encoding(&emitter);
+}
+
+#[then(expr = "emitter {string} reaches its encoding pause")]
+async fn then_emitter_reaches_its_encoding_pause(world: &mut ScenarioWorld, emitter: String) {
+    let emitter = expand_placeholders(world, &emitter);
+    nervix_primitives::time::timeout(
+        Duration::from_secs(60),
+        world
+            .fault_injection
+            .wait_for_emitter_encoding_pause(&emitter),
+    )
+    .await
+    .unwrap_or_else(|error| {
+        panic!("emitter '{emitter}' did not reach its encoding pause: {error}")
+    });
+}
+
+#[when(expr = "emitter {string} leaves its encoding pause")]
+async fn when_emitter_leaves_its_encoding_pause(world: &mut ScenarioWorld, emitter: String) {
+    let emitter = expand_placeholders(world, &emitter);
+    world
+        .fault_injection
+        .release_emitter_encoding_pause(&emitter);
+}
+
 #[when(expr = "emitter client for emitter {string} enters unavailable fault mode")]
 async fn when_emitter_client_enters_unavailable_fault_mode(
     world: &mut ScenarioWorld,

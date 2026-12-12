@@ -127,23 +127,27 @@ Feature: Data limits the work a node holds in motion
       RELOCATE EMITTER extras_emitter ONTO NODE <consumer_node> IGNORE PREFERENCES;
       """
     And ingestor "extras_ingestor" pauses inside dispatch
-    When these Kafka messages are rapidly published to topic "extras_in_{{test_id}}"
+    And emitter "extras_emitter" pauses before its next encoding
+    When Kafka message is published to topic "extras_in_{{test_id}}"
       """
       {"tenant":"a","event_id":"a-1"}
-      {"tenant":"b","event_id":"b-1"}
       """
     Then ingestor "extras_ingestor" reaches the dispatch pause
-    # The records are decoded and accepted. Filling Data now leaves the work that carries them on
-    # nothing but its own extra: preparing the group's batches on the Completion Extra, and then
-    # encoding them for an emitter on this node on the Emitting Extra, or sending them to the
-    # relay's owner on another node on the Transfer Extra. The emitter's codec runs a JAQ program,
-    # so its encoding runs behind the data path under a reservation of its own.
+    # The record is decoded and accepted. Filling Data now leaves the work that carries it on
+    # nothing but its own extra: preparing the group's batch on the Completion Extra, and then
+    # encoding it for an emitter on this node on the Emitting Extra, or sending it to the relay's
+    # owner on another node on the Transfer Extra.
     When node "node-1" fills its Data
     And ingestor "extras_ingestor" leaves the dispatch pause
+    # The emitter's codec runs a JAQ program, so its encoding reserves room of its own. Before it
+    # does, node-1's fill also takes the room the work before the emitter gave back, so an emitter
+    # on node-1 encodes on the Emitting Extra.
+    Then emitter "extras_emitter" reaches its encoding pause
+    When node "node-1" fills its Data
+    And emitter "extras_emitter" leaves its encoding pause
     Then within "60s" the observed broker receives exactly these payloads
       """
-      {"tenant":"a","event_id":"a-1"}
-      {"tenant":"b","event_id":"b-1"}
+      {"tenant": "a", "event_id": "a-1"}
       """
     And node "node-1" observability metric "nervix_data_extra_grants_total" with labels eventually reaches at least 1
       """
@@ -170,10 +174,11 @@ Feature: Data limits the work a node holds in motion
       | 3            | node-2        | Transfer     | transfer           |
 
   Scenario Outline: A pause on a node whose Data is full completes on the Quiesce Extra on a cluster of <cluster_size>
-    # The Completion Extra holds a single byte, so the junction's work stalls once Data is full,
-    # until the alteration's pause lets the work it waits for into the Quiesce Extra.
+    # The Emitting Extra holds a single byte, so the emitter's encoding stalls once Data is full,
+    # until the alteration's pause lets the work it waits for into the Quiesce Extra. The emitter's
+    # codec runs a JAQ program, so its encoding reserves its bytes, however few rows it holds.
     Given Kafka is running
-    And node-1 starts with execution-completion-extra-bytes = 1B
+    And node-1 starts with execution-emitting-extra-bytes = 1B
     And a <cluster_size> node nervix cluster is started
     And Kafka topic "pause_in_{{test_id}}" exists with 1 partitions
     And Kafka topic "pause_out_{{test_id}}" is observed
@@ -183,6 +188,8 @@ Feature: Data limits the work a node holds in motion
       CREATE SCHEMA pause_event ( event_id STRING );
       CREATE WIRE JSON SCHEMA pause_wire MODE STRICT ( event_id string );
       CREATE WIRE JSON CODEC pause_codec FROM WIRE SCHEMA pause_wire TO SCHEMA pause_event;
+      CREATE JAQ JSON CODEC pause_emitting_codec TO SCHEMA pause_event
+        WITH JAQ TRANSFORMATIONS ON EMITTING '.';
       CREATE RELAY pause_in SCHEMA pause_event UNPARAMETRIZED;
       CREATE RELAY pause_out SCHEMA pause_event UNPARAMETRIZED;
       CREATE KAFKA CLIENT pause_kafka CONFIG {
@@ -201,7 +208,7 @@ Feature: Data limits the work a node holds in motion
       CREATE KAFKA TOPIC EMITTER pause_emitter FROM pause_out
         TO pause_kafka TOPIC 'pause_out_{{test_id}}'
           MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
-          ENCODE USING pause_codec
+          ENCODE USING pause_emitting_codec
         INHERIT ALL FLUSH IMMEDIATE;
       START;
       """
@@ -213,19 +220,19 @@ Feature: Data limits the work a node holds in motion
       RELOCATE RELAY pause_out ONTO NODE node-1 IGNORE PREFERENCES;
       RELOCATE EMITTER pause_emitter ONTO NODE node-1 IGNORE PREFERENCES;
       """
-    And relay owner fan-out for domain "{{domain}}" is paused before dispatch
+    And emitter "pause_emitter" pauses before its next encoding
     When Kafka message is published to topic "pause_in_{{test_id}}"
       """
       {"event_id":"held-1"}
       """
-    Then the relay owner fan-out pause for domain "{{domain}}" is reached
+    Then emitter "pause_emitter" reaches its encoding pause
     When node "node-1" fills its Data
-    And the relay owner fan-out pause for domain "{{domain}}" is released
-    # The junction has accepted the batch, but neither Data nor its one-byte extra has room for the
-    # program that filters it.
+    And emitter "pause_emitter" leaves its encoding pause
+    # The batch reached the emitter, but neither Data nor its one-byte extra has room for its
+    # encoding.
     Then within "60s" node "node-1" observability metric "nervix_data_requests_waiting" with labels eventually reaches at least 1
       """
-      kind="completion"
+      kind="emitting"
       """
     When these Plexus statements are executed on the leader node
       """
@@ -233,7 +240,7 @@ Feature: Data limits the work a node holds in motion
       """
     Then within "60s" the observed broker receives exactly these payloads
       """
-      {"event_id":"held-1"}
+      {"event_id": "held-1"}
       """
     And node "node-1" observability metric "nervix_data_extra_grants_total" with labels eventually reaches at least 1
       """

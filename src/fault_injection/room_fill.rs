@@ -128,13 +128,21 @@ impl FaultInjection {
             .verified("a node registers its executor as it joins the cluster the scenario started")
             .value()
             .clone();
-        let memory = take_free_room(
+        let mut memory = take_free_room(
             &executor,
             FillRoom {
                 left_in_data: 0,
                 transfer_extra: false,
             },
         );
+        // A fill on a node that already holds one tops it up: it also takes the room work in
+        // motion freed since then, and the room taken before stays taken.
+        if let Some(mut fill) = self.inner.room_fills.get_mut(node_id)
+            && let RoomFill::Holding { _memory: held } = &mut *fill
+        {
+            held.append(&mut memory);
+            return;
+        }
         self.inner
             .room_fills
             .insert(node_id.clone(), RoomFill::Holding { _memory: memory });
