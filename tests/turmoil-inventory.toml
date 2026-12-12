@@ -114,6 +114,10 @@ tests = [
 [[invocation]]
 name = "whole-nodes"
 tests = [
+  "whole_nodes_complete_a_move_whose_source_is_cut_off_from_the_leader_while_it_prepares",
+  "whole_nodes_end_a_move_whose_leader_is_lost_before_its_switch",
+  "whole_nodes_finish_a_move_whose_leader_is_lost_after_its_switch",
+  "whole_nodes_keep_the_copy_of_a_destination_restarted_before_the_switch",
   "whole_nodes_replay_partition_restart_and_leader_loss_during_relocation",
   "whole_nodes_run_the_graph_through_client_sessions",
 ]
