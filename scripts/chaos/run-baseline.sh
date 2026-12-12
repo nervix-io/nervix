@@ -855,6 +855,9 @@ teardown_reserve_seconds=900
 # file; a node keeps at most this many files and the run at most this many bytes of evidence, and a
 # run that recorded more fails instead of growing its artifacts.
 diagnostic_selection=""
+interconnect_key_algorithm="rsa:2048"
+interconnect_digest_args=(-sha256)
+interconnect_leaf_key_usage="digitalSignature,keyEncipherment"
 deadlock_evidence_files_per_node=64
 deadlock_evidence_bytes_limit=67108864
 # Qualifying the evidence takes a second or two a file; within the teardown reserve it gets this
@@ -1349,21 +1352,30 @@ capture_diagnostics() {
     set -e
 }
 
-# Reads the labels of the resolved image and records its revision. An image that declares a Deloxide
+# Reads the labels of the resolved image and records its revision. A FIPS image uses an ML-DSA-65
+# authority and node keys. An image that declares a Deloxide
 # diagnostic selection runs every node as a diagnostic node: the compose overlay mounts a directory
 # of this run into each node, which records its deadlock evidence there, and the run judges that
 # evidence with the image's own report tool before it removes anything.
-prepare_diagnostic_evidence() {
+prepare_image_evidence() {
     local labels
     labels="$(run_bounded 30 docker image inspect --format '{{json .Config.Labels}}' "${image_id}")" \
         || setup_error "image '${image_ref}' cannot be inspected for its labels"
     diagnostic_selection="$(jq -r '(. // {})["io.nervix.diagnostic.selection"] // ""' <<<"${labels}")"
+    local crypto_module
+    crypto_module="$(jq -r '(. // {})["io.nervix.crypto.module"] // ""' <<<"${labels}")"
+    if [[ "${crypto_module}" == aws-lc-fips-sys\ * ]]; then
+        interconnect_key_algorithm="ML-DSA-65"
+        interconnect_digest_args=()
+        interconnect_leaf_key_usage="digitalSignature"
+    fi
     local revision
     revision="$(jq -r '(. // {})["org.opencontainers.image.revision"] // ""' <<<"${labels}")"
     # The dollars in this jq filter are jq variables, not shell expansion.
     # shellcheck disable=SC2016
     update_manifest '.image_revision = (if $revision == "" then null else $revision end)
-        | .diagnostic = null' --arg revision "${revision}"
+        | .interconnect_key_algorithm = $key_algorithm | .diagnostic = null' \
+        --arg revision "${revision}" --arg key_algorithm "${interconnect_key_algorithm}"
     case "${diagnostic_selection}" in
         "") return 0 ;;
         deloxide | deloxide-order | deloxide-stress) ;;
@@ -2165,13 +2177,36 @@ select_run_network() {
         --arg three "${CHAOS_NODE_3_ADDRESS}"
 }
 
+issue_interconnect_certificate() {
+    local cluster="$1" node_id="$2" hostname="$3" diagnostics="$4"
+    local tls_dir="${artifact_dir}/tls"
+    local extension="${tls_dir}/${node_id}.ext"
+    cat >"${extension}" <<EOF
+basicConstraints=critical,CA:FALSE
+keyUsage=critical,${interconnect_leaf_key_usage}
+extendedKeyUsage=serverAuth,clientAuth
+subjectAltName=DNS:${hostname},URI:nervix://cluster/${cluster}/node/${node_id}
+EOF
+    run_bounded 30 openssl req -newkey "${interconnect_key_algorithm}" "${interconnect_digest_args[@]}" -nodes \
+        -subj "/CN=${hostname}" \
+        -keyout "${tls_dir}/${node_id}-key.pem" \
+        -out "${tls_dir}/${node_id}.csr" >>"${diagnostics}" 2>&1
+    run_bounded 30 openssl x509 -req "${interconnect_digest_args[@]}" -days 2 \
+        -in "${tls_dir}/${node_id}.csr" \
+        -CA "${tls_dir}/ca.pem" \
+        -CAkey "${tls_dir}/ca-key.pem" \
+        -CAcreateserial \
+        -extfile "${extension}" \
+        -out "${tls_dir}/${node_id}.pem" >>"${diagnostics}" 2>&1
+}
+
 generate_tls() {
     local tls_dir="${artifact_dir}/tls"
     # A subject attribute holds at most 64 characters and a run ID up to 96, so the CA names its run
     # by a digest of the run ID.
     local run_digest
     run_digest="$(printf '%s' "${run_id}" | openssl dgst -sha256 -r | cut -c1-16)"
-    run_bounded 30 openssl req -x509 -newkey rsa:2048 -sha256 -nodes -days 2 \
+    run_bounded 30 openssl req -x509 -newkey "${interconnect_key_algorithm}" "${interconnect_digest_args[@]}" -nodes -days 2 \
         -subj "/CN=Nervix Chaos CA ${run_digest}" \
         -keyout "${tls_dir}/ca-key.pem" \
         -out "${tls_dir}/ca.pem" \
@@ -2179,28 +2214,8 @@ generate_tls() {
 
     local number
     for number in 1 2 3; do
-        local hostname="nervix-${number}"
-        local node_id="node-${number}"
-        local extension="${tls_dir}/${node_id}.ext"
-        cat >"${extension}" <<EOF
-basicConstraints=critical,CA:FALSE
-keyUsage=critical,digitalSignature,keyEncipherment
-extendedKeyUsage=serverAuth,clientAuth
-subjectAltName=DNS:${hostname},URI:nervix://cluster/${cluster_id}/node/${node_id}
-EOF
-        run_bounded 30 openssl req -newkey rsa:2048 -sha256 -nodes \
-            -subj "/CN=${hostname}" \
-            -keyout "${tls_dir}/${node_id}-key.pem" \
-            -out "${tls_dir}/${node_id}.csr" \
-            >>"${artifact_dir}/diagnostics/openssl-nodes.txt" 2>&1
-        run_bounded 30 openssl x509 -req -sha256 -days 2 \
-            -in "${tls_dir}/${node_id}.csr" \
-            -CA "${tls_dir}/ca.pem" \
-            -CAkey "${tls_dir}/ca-key.pem" \
-            -CAcreateserial \
-            -extfile "${extension}" \
-            -out "${tls_dir}/${node_id}.pem" \
-            >>"${artifact_dir}/diagnostics/openssl-nodes.txt" 2>&1
+        issue_interconnect_certificate "${cluster_id}" "node-${number}" "nervix-${number}" \
+            "${artifact_dir}/diagnostics/openssl-nodes.txt"
     done
     chmod 0644 "${tls_dir}/"*.pem
 }
@@ -2473,7 +2488,7 @@ verify_image_package || image_package_status=$?
 if ((image_package_status != 0)); then
     setup_error "image-package probe for '${image_ref}' failed with status ${image_package_status}; see diagnostics/image-package"
 fi
-prepare_diagnostic_evidence
+prepare_image_evidence
 if [[ -n "${binding_image_ref}" ]]; then
     binding_revision="$(jq -r '.image_revision // ""' "${artifact_dir}/manifest.json")"
     binding_labels="$(run_bounded 30 docker image inspect --format '{{json .Config.Labels}}' "${CHAOS_BINDING_IMAGE}")"

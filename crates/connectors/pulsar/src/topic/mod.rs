@@ -655,7 +655,13 @@ where
         self.collect_ready();
         while !self.receipts.is_empty() {
             nervix_primitives::task::consume_budget().await;
-            match timeout_at(deadline, self.receipts.next()).await {
+            match nervix_primitives::declare_timer!(
+                deadline,
+                "Bounds the wait by the operation's deadline",
+                timeout_at(deadline, self.receipts.next())
+            )
+            .await
+            {
                 Ok(Some(answer)) => self.record_answer(answer),
                 Ok(None) => break,
                 Err(_) => {

@@ -42,7 +42,11 @@ pub(super) struct WebsocketPings {
 
 impl WebsocketPings {
     pub(super) fn new(period: Duration) -> Self {
-        let mut cadence = interval(period);
+        let mut cadence = nervix_primitives::declare_timer!(
+            silence,
+            "Client ping cadence and the idle read deadline",
+            interval(period)
+        );
         cadence.set_missed_tick_behavior(MissedTickBehavior::Delay);
         cadence.reset();
         Self {

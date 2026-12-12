@@ -436,9 +436,13 @@ impl HttpRequestEmitter {
         let exchanged = match &self.proxy {
             None => {
                 let connection = self.connect(url, &budget).await?;
-                nervix_primitives::time::timeout(
-                    budget.remaining(),
-                    self.exchange_directly(connection, url, request),
+                nervix_primitives::declare_timer!(
+                    deadline,
+                    "Bounds the wait by the operation's deadline",
+                    nervix_primitives::time::timeout(
+                        budget.remaining(),
+                        self.exchange_directly(connection, url, request),
+                    )
                 )
                 .await
             }
@@ -447,9 +451,13 @@ impl HttpRequestEmitter {
                     .connect(proxy.address(), &budget)
                     .await
                     .change_context(HttpAttemptError::Proxy)?;
-                nervix_primitives::time::timeout(
-                    budget.remaining(),
-                    self.exchange_through(proxy, connection, url, request),
+                nervix_primitives::declare_timer!(
+                    deadline,
+                    "Bounds the wait by the operation's deadline",
+                    nervix_primitives::time::timeout(
+                        budget.remaining(),
+                        self.exchange_through(proxy, connection, url, request),
+                    )
                 )
                 .await
             }
@@ -692,9 +700,12 @@ impl HttpRequestEmitter {
 
     /// Connects to one resolved address within its share of the attempt's timeout.
     async fn connect_address(attempt: AddressAttempt) -> HttpAttemptResult<TcpStream> {
-        let connected =
+        let connected = nervix_primitives::declare_timer!(
+            deadline,
+            "Bounds the wait by the operation's deadline",
             nervix_primitives::time::timeout(attempt.budget, TcpStream::connect(attempt.address))
-                .await;
+        )
+        .await;
         match connected {
             Ok(Ok(connection)) => Ok(connection),
             Ok(Err(error)) => Err(Report::new(error).change_context(HttpAttemptError::Connection)),

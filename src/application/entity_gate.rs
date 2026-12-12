@@ -575,7 +575,13 @@ impl SessionServiceImpl {
             } else if lost_request {
                 // A link that loses the request delivers nothing, so the engagement waits for
                 // its answer until the gate's own deadline.
-                sleep_until(deadline).await;
+                nervix_primitives::declare_timer!(
+                    deadline,
+                    "A test that loses the request waits until the gate's deadline to return its \
+                     refusal",
+                    sleep_until(deadline)
+                )
+                .await;
                 Err(Report::new(nervix_interconnect::RequestError::DeadlinePassed {
                     node: node_id.clone(),
                     request:
@@ -626,14 +632,14 @@ impl SessionServiceImpl {
                     );
                     let remaining =
                         deadline.saturating_duration_since(nervix_primitives::time::Instant::now());
-                    sleep(
+                    nervix_primitives::expect_lint!(nervix::undeclared_timer, "Resends a handoff gate engagement after a broken stream. https://app.clickup.com/t/86bd9gtwp", sleep(
                         remaining.min(
                             self.inner
                                 .operational
                                 .control_plane
                                 .entity_gate_engagement_retry_interval(),
                         ),
-                    )
+                    ))
                     .await;
                 }
                 Err(error) => return EntityGateEngagementOutcome::Uncertain(error.to_string()),
@@ -835,7 +841,7 @@ impl SessionServiceImpl {
             }
             nervix_primitives::select! {
                 _ = self.inner.drain_support_shutdown.cancelled() => return,
-                _ = sleep(self.inner.operational.control_plane.entity_gate_release_retry_interval()) => {}
+                _ = nervix_primitives::expect_lint!(nervix::undeclared_timer, "Background resend of gate releases a node did not confirm. https://app.clickup.com/t/86bd9gtwp", sleep(self.inner.operational.control_plane.entity_gate_release_retry_interval())) => {}
             }
         }
     }
@@ -880,7 +886,7 @@ impl SessionServiceImpl {
                     "the consensus observer retains its applied-revision sender for the server \
                      lifetime",
                 ),
-                _ = sleep(self.inner.operational.control_plane.entity_gate_release_retry_interval()) => {}
+                _ = nervix_primitives::expect_lint!(nervix::undeclared_timer, "Retries the barrier write while the proposed move's schedule settles. https://app.clickup.com/t/86bd9gtwp", sleep(self.inner.operational.control_plane.entity_gate_release_retry_interval())) => {}
             }
         }
     }
@@ -1160,7 +1166,7 @@ impl SessionServiceImpl {
         deadline: nervix_primitives::time::Instant,
     ) -> Result<(), Report<DomainAlterError>> {
         let domain = &gate.domain;
-        let mut polling = interval(self.cluster_parameters().entity_gate_poll_interval());
+        let mut polling = nervix_primitives::expect_lint!(nervix::undeclared_timer, "The leader asks every gated node for its drain counts until all are zero. https://app.clickup.com/t/86bd9gmuc", interval(self.cluster_parameters().entity_gate_poll_interval()));
         polling.set_missed_tick_behavior(nervix_primitives::time::MissedTickBehavior::Skip);
         let mut last_status = None::<(ClusterNodeName, EntityDrainStatusEnvelope)>;
         // Gated nodes that left the cluster while the gate drained. A gate's participants are the
@@ -1420,7 +1426,7 @@ impl SessionServiceImpl {
                         domain: gate.domain.clone(),
                     }));
                 }
-                _ = sleep(self.inner.operational.control_plane.entity_gate_release_retry_interval()) => {}
+                _ = nervix_primitives::expect_lint!(nervix::undeclared_timer, "The caller's wait for every gate release. https://app.clickup.com/t/86bd9gtwp", sleep(self.inner.operational.control_plane.entity_gate_release_retry_interval())) => {}
             }
         }
         gate.finish_releases();

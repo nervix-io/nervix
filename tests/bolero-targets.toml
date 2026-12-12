@@ -252,7 +252,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "tools/nervix-lint/ratchet/src/__fuzz__/representations__bolero_completion_round_trip/corpus"
-domain_version = 1
+domain_version = 2
 features = []
 id = "typed-runner-completion"
 invariant = "Every field of the bounded current completion representation survives its production JSON encoding and decoding unchanged, including nullable values, Unicode, ordering and complete evidence."
@@ -282,7 +282,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "tools/nervix-lint/ratchet/src/__fuzz__/representations__bolero_matrix_round_trip/corpus"
-domain_version = 1
+domain_version = 2
 features = []
 id = "typed-runner-matrix"
 invariant = "Every field of the bounded current matrix representation survives its production JSON encoding and decoding unchanged, including nullable values, Unicode, ordering and complete evidence."
@@ -297,10 +297,10 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "tools/nervix-lint/ratchet/src/__fuzz__/gate__tests__bolero_baseline_file_round_trip_preserves_every_declared_count/corpus"
-domain_version = 1
+domain_version = 2
 features = []
 id = "typed-gate-baseline"
-invariant = "Every declared structural count survives a downward-gate baseline file JSON round trip exactly."
+invariant = "Every declared structural count and identity pinned in a downward-gate baseline file survives a JSON round trip exactly."
 manifest = "tools/nervix-lint/Cargo.toml"
 max_input_bytes = 32
 package = "nervix-ratchet"
@@ -2173,10 +2173,10 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "tools/nervix-lint/report/src/__fuzz__/tests__bolero_compiler_reports_round_trip/corpus"
-domain_version = 3
+domain_version = 4
 features = []
 id = "typed-report"
-invariant = "Current compiler reports round trip without losing spans, provenance, receiver identity, audit candidates or completion evidence."
+invariant = "Current compiler reports round trip without losing spans, provenance, receiver identity, timer sites, audit candidates or completion evidence."
 manifest = "tools/nervix-lint/Cargo.toml"
 max_input_bytes = 32
 package = "nervix-lint-report"
@@ -6400,6 +6400,21 @@ package = "nervix-licensing-protocol"
 random_iterations = 128
 source = "crates/licensing-protocol/src/policy_properties.rs"
 test = "policy_properties::bolero_conditions_resolution"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
+corpus = "crates/licensing-protocol/src/__fuzz__/trust_properties__bolero_external_custodian_jws_handoff/corpus"
+domain_version = 1
+features = []
+id = "licensing-external-custodian-jws-handoff"
+invariant = "Every bounded authorization, revocation, succession and proof of life has the exact RFC 7515 signing input of the maintained ML-DSA-65 signer; a valid external signature completes to the same compact JWS, each signature mutation or truncation is refused, and the exact document-size bound is admitted while one byte less is refused."
+manifest = "Cargo.toml"
+max_input_bytes = 256
+package = "nervix-licensing-protocol"
+random_iterations = 128
+source = "crates/licensing-protocol/src/trust_properties.rs"
+test = "trust_properties::bolero_external_custodian_jws_handoff"
 test_target = "lib"
 
 [[target]]

@@ -178,7 +178,12 @@ impl IngestorBatchAcknowledgementServices for RuntimeBatchAcknowledgement {
             }
         }
         if let Some(delay) = self.confirmation_delay {
-            sleep(delay).await;
+            nervix_primitives::declare_timer!(
+                pacing,
+                "Holds the final confirmation for the delay supplied by the test",
+                sleep(delay)
+            )
+            .await;
         }
         IngestorAcknowledgementOutcome::Acknowledged
     }

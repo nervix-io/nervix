@@ -449,7 +449,11 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
                 })
         };
         let wake = match maintenance_timeout {
-            Some(timeout) => match RuntimeWake::after(timeout) {
+            Some(timeout) => match nervix_primitives::expect_lint!(
+                nervix::undeclared_timer,
+                "Rechecks a failed branch restore or partition claim alongside branch maintenance. https://app.clickup.com/t/86bd9guq8",
+                RuntimeWake::after(timeout)
+            ) {
                 Ok(wake) => wake,
                 Err(error) => {
                     runtime_handle.events().report_error(format!(

@@ -159,6 +159,7 @@ class InventoryTests(unittest.TestCase):
             "licensing-record-rkyv",
             "licensing-protocol-json-roundtrip",
             "licensing-conditions-resolution",
+            "licensing-external-custodian-jws-handoff",
             "licensing-jws-malformed",
             "licensing-trust-chain",
             "licensing-impact-assessment",

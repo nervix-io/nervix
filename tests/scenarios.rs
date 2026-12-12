@@ -14295,6 +14295,50 @@ async fn when_interconnect_certificates_are_rotated(world: &mut ScenarioWorld) {
 }
 
 #[when(
+    expr = "a {int} node Nervix cluster attempts to start with classical interconnect credentials"
+)]
+async fn when_cluster_starts_with_classical_interconnect_credentials(
+    world: &mut ScenarioWorld,
+    node_count: usize,
+) {
+    initialize_scenario_identity(world);
+    let mut config = world.cluster_config.clone();
+    config.interconnect_certificate_profile =
+        crate::common::cluster::InterconnectCertificateProfile::Classical;
+    let attempt = Cluster::start_with_config(
+        node_count,
+        world.fault_injection.clone(),
+        config,
+        world.scenario_identity(),
+    )
+    .await;
+    match attempt {
+        Ok(cluster) => world.cluster = Some(cluster),
+        Err(error) => world.last_interconnect_attempt_error = Some(error.to_string()),
+    }
+}
+
+#[then("the classical interconnect credentials are allowed only by the ordinary build")]
+fn then_classical_interconnect_credentials_follow_the_build_policy(world: &mut ScenarioWorld) {
+    if nervix_crypto::provider::module_mode() == nervix_crypto::provider::ModuleMode::Fips {
+        assert!(
+            world
+                .last_interconnect_attempt_error
+                .as_deref()
+                .is_some_and(|error| error.contains("ML-DSA-65")),
+            "the FIPS build must require ML-DSA-65 credentials: {:?}",
+            world.last_interconnect_attempt_error
+        );
+    } else {
+        assert!(
+            world.cluster.is_some(),
+            "the ordinary build must accept the classical credentials: {:?}",
+            world.last_interconnect_attempt_error
+        );
+    }
+}
+
+#[when(
     expr = "an interconnect peer with {string} credentials attempts to connect to node {string}"
 )]
 async fn when_interconnect_peer_with_invalid_credentials_attempts_to_connect(

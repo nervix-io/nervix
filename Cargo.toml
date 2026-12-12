@@ -788,6 +788,8 @@ rcgen = { version = "0.13", default-features = false, features = [
   "aws_lc_rs",
   "pem",
 ] }
+# The cluster test fixture uses the newer maintained generator for ML-DSA-65 certificates.
+rcgen-pq = { package = "rcgen", version = "0.14.10", default-features = false }
 # Keep the AWS-LC support from PR #850 and the librdkafka 2.12.1 backport of duplicate FETCH_STOP fix #5574.
 # The fork builds librdkafka's TLS on the aws-lc-sys that aws-lc-rs links, so an aws-lc-rs upgrade
 # that moves to another aws-lc-sys or aws-lc-fips-sys moves the fork too; `just ratchet` refuses a

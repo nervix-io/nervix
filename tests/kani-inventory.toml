@@ -7,6 +7,90 @@ target = "x86_64-unknown-linux-gnu"
 version = 1
 
 [[proof]]
+assumptions = "any valid buffer after at most two earlier writes, without a refusal; the new chunk fits"
+bound = "an arbitrary prefix of 0 to 8 bytes, an arbitrary chunk of 0 to 4 bytes, and a limit of 1 to 12 bytes"
+harness = "kani_proofs::a_fitting_write_appends_the_whole_chunk"
+id = "bounded-write-accept"
+invariant = "the production write returns the whole count, appends the exact bytes, and preserves the writer's limit and capacity bounds"
+package = "nervix-bounded-write"
+solver = "cadical"
+source = "crates/bounded-write/src/kani_proofs.rs"
+timeout_seconds = 90
+witnesses = 3
+
+[[proof]]
+assumptions = "any valid buffer after at most two earlier writes; the limit has already been crossed or the new chunk crosses it"
+bound = "an arbitrary prefix of 0 to 8 bytes, an arbitrary chunk of 0 to 4 bytes, and a limit of 1 to 12 bytes"
+harness = "kani_proofs::a_crossing_or_later_write_preserves_the_prefix"
+id = "bounded-write-refuse"
+invariant = "the production write reports refusal and remembers it while preserving the exact prefix, limit, and capacity bounds"
+package = "nervix-bounded-write"
+solver = "cadical"
+source = "crates/bounded-write/src/kani_proofs.rs"
+timeout_seconds = 90
+witnesses = 3
+
+[[proof]]
+assumptions = "compose with the accepted and refused write proofs; the encoder can finish in any valid state after zero to three writes"
+bound = "a positive limit of 1 to 12 bytes, arbitrary retained bytes up to that limit, both refusal states, and success or any u8 encoder error"
+harness = "kani_proofs::write_with_starts_empty_and_classifies_the_encoder_result"
+id = "bounded-write-outcome"
+invariant = "write_with starts empty with the requested limit and returns exact completed bytes or the encoder's original error; a refusal takes precedence over both"
+package = "nervix-bounded-write"
+solver = "cadical"
+source = "crates/bounded-write/src/kani_proofs.rs"
+timeout_seconds = 45
+witnesses = 6
+
+[[proof]]
+assumptions = "an encoder continues after a refusal and returns success"
+bound = "three writes of 2, 2, and 1 arbitrary bytes with a limit of 3 bytes"
+harness = "kani_proofs::the_third_write_is_refused_after_a_crossing"
+id = "bounded-write-sticky-example"
+invariant = "a refused second write preserves the first chunk and prevents the otherwise fitting third write"
+package = "nervix-bounded-write"
+solver = "cadical"
+source = "crates/bounded-write/src/kani_proofs.rs"
+timeout_seconds = 45
+witnesses = 1
+
+[[proof]]
+assumptions = "three distinct replica identities; the map contract gives each identity its own optional revision slot"
+bound = "zero to four reports for arbitrary identities and full-width u64 revisions, checked after each report"
+harness = "progress::kani_proofs::a_report_preserves_the_per_replica_maxima"
+id = "replica-progress-report"
+invariant = "record reports a change exactly when the maximum rises or first appears, and held observes each exact maximum"
+package = "nervix-checkpoint-replication"
+solver = "cadical"
+source = "crates/checkpoint-replication/src/progress/kani_proofs.rs"
+timeout_seconds = 45
+witnesses = 5
+
+[[proof]]
+assumptions = "three distinct replica identities; the map has one optional revision per identity, and the selected set yields each member once"
+bound = "every membership subset and arbitrary u64 requested revision, for every set of optional u64 maxima reachable in up to four reports"
+harness = "progress::kani_proofs::holding_counts_each_selected_replica_with_the_requested_revision"
+id = "replica-progress-holding"
+invariant = "holding counts each selected replica with a report at or above the requested revision exactly once"
+package = "nervix-checkpoint-replication"
+solver = "cadical"
+source = "crates/checkpoint-replication/src/progress/kani_proofs.rs"
+timeout_seconds = 45
+witnesses = 5
+
+[[proof]]
+assumptions = "three distinct replica identities; the map has one optional revision per identity, the selected set yields each member once, and insertion marks result membership"
+bound = "every membership subset and arbitrary u64 requested revision, for every set of optional u64 maxima reachable in up to four reports"
+harness = "progress::kani_proofs::awaiting_is_exactly_the_selected_replicas_without_the_revision"
+id = "replica-progress-awaiting"
+invariant = "holds tests the reported maximum, and awaiting contains exactly the selected replicas that lack the requested revision"
+package = "nervix-checkpoint-replication"
+solver = "cadical"
+source = "crates/checkpoint-replication/src/progress/kani_proofs.rs"
+timeout_seconds = 45
+witnesses = 4
+
+[[proof]]
 assumptions = "live relay, readers present, no queued writers, nonzero weight equal to the remaining room"
 bound = "all positive u64 limits and all used counts below the limit"
 harness = "budget::kani_proofs::a_live_relay_grants_every_exact_fit"
@@ -17,3 +101,159 @@ solver = "cadical"
 source = "crates/relay-channel/src/budget/kani_proofs.rs"
 timeout_seconds = 45
 witnesses = 3
+
+[[proof]]
+assumptions = "nanoseconds as whole units and each write rounding policy"
+bound = "all i64 nanosecond inputs and the reachable ranges of signed quotient and remainder"
+harness = "count::kani_proofs::write_nanoseconds"
+id = "duration-write-nanoseconds"
+invariant = "writes select the prescribed whole count or refuse a fraction without a rounding rule"
+package = "nervix-duration-interchange"
+solver = "cadical"
+source = "crates/duration-interchange/src/count/kani_proofs.rs"
+timeout_seconds = 45
+witnesses = 4
+
+[[proof]]
+assumptions = "microseconds as whole units and each write rounding policy"
+bound = "all i64 nanosecond inputs and the reachable ranges of signed quotient and remainder"
+harness = "count::kani_proofs::write_microseconds"
+id = "duration-write-microseconds"
+invariant = "writes select the prescribed whole count or refuse a fraction without a rounding rule"
+package = "nervix-duration-interchange"
+solver = "cadical"
+source = "crates/duration-interchange/src/count/kani_proofs.rs"
+timeout_seconds = 45
+witnesses = 8
+
+[[proof]]
+assumptions = "milliseconds as whole units and each write rounding policy"
+bound = "all i64 nanosecond inputs and the reachable ranges of signed quotient and remainder"
+harness = "count::kani_proofs::write_milliseconds"
+id = "duration-write-milliseconds"
+invariant = "writes select the prescribed whole count or refuse a fraction without a rounding rule"
+package = "nervix-duration-interchange"
+solver = "cadical"
+source = "crates/duration-interchange/src/count/kani_proofs.rs"
+timeout_seconds = 45
+witnesses = 8
+
+[[proof]]
+assumptions = "seconds as whole units and each write rounding policy"
+bound = "all i64 nanosecond inputs and the reachable ranges of signed quotient and remainder"
+harness = "count::kani_proofs::write_seconds"
+id = "duration-write-seconds"
+invariant = "writes select the prescribed whole count or refuse a fraction without a rounding rule"
+package = "nervix-duration-interchange"
+solver = "cadical"
+source = "crates/duration-interchange/src/count/kani_proofs.rs"
+timeout_seconds = 45
+witnesses = 8
+
+[[proof]]
+assumptions = "nanoseconds as whole units"
+bound = "all i128 whole counts"
+harness = "count::kani_proofs::read_nanoseconds"
+id = "duration-read-nanoseconds"
+invariant = "reads return exact representable nanoseconds or refuse the count with its unit"
+package = "nervix-duration-interchange"
+solver = "cadical"
+source = "crates/duration-interchange/src/count/kani_proofs.rs"
+timeout_seconds = 45
+witnesses = 6
+
+[[proof]]
+assumptions = "microseconds as whole units"
+bound = "all i128 whole counts"
+harness = "count::kani_proofs::read_microseconds"
+id = "duration-read-microseconds"
+invariant = "reads return exact representable nanoseconds or refuse the count with its unit"
+package = "nervix-duration-interchange"
+solver = "cadical"
+source = "crates/duration-interchange/src/count/kani_proofs.rs"
+timeout_seconds = 45
+witnesses = 6
+
+[[proof]]
+assumptions = "milliseconds as whole units"
+bound = "all i128 whole counts"
+harness = "count::kani_proofs::read_milliseconds"
+id = "duration-read-milliseconds"
+invariant = "reads return exact representable nanoseconds or refuse the count with its unit"
+package = "nervix-duration-interchange"
+solver = "cadical"
+source = "crates/duration-interchange/src/count/kani_proofs.rs"
+timeout_seconds = 45
+witnesses = 6
+
+[[proof]]
+assumptions = "seconds as whole units"
+bound = "all i128 whole counts"
+harness = "count::kani_proofs::read_seconds"
+id = "duration-read-seconds"
+invariant = "reads return exact representable nanoseconds or refuse the count with its unit"
+package = "nervix-duration-interchange"
+solver = "cadical"
+source = "crates/duration-interchange/src/count/kani_proofs.rs"
+timeout_seconds = 45
+witnesses = 6
+
+[[proof]]
+assumptions = "any budget state, ending flags and waiter counts included, and any positive weight"
+bound = "all positive u64 limits, all u64 charges, all usize waiter counts, both ending flags and all positive u64 weights"
+harness = "budget::kani_proofs::every_charge_follows_the_admission_precedence"
+id = "relay-admission-precedence"
+invariant = "the real charge refuses a closed relay, then one without readers, then a request above the limit, makes a request wait when the charge and its weight exceed the limit (after a shrink included), and otherwise grants by adding exactly the weight to the charge and changing no other field"
+package = "nervix-relay-channel"
+solver = "cadical"
+source = "crates/relay-channel/src/budget/kani_proofs.rs"
+timeout_seconds = 45
+witnesses = 8
+
+[[proof]]
+assumptions = "any budget state, ending flags and waiter counts included"
+bound = "all positive u64 limits, all u64 charges, all usize waiter counts and both ending flags"
+harness = "budget::kani_proofs::the_budget_word_holds_exactly_the_inline_states"
+id = "relay-budget-word-encoding"
+invariant = "the real inline encoding takes exactly the live states whose limit and charge fit 27 bits and whose waiter count fits 9 bits, writes each field at its documented position under the inline tag, and decodes back to the same state"
+package = "nervix-relay-channel"
+solver = "cadical"
+source = "crates/relay-channel/src/budget/kani_proofs.rs"
+timeout_seconds = 45
+witnesses = 8
+
+[[proof]]
+assumptions = "a word with the inline tag and a positive limit field, the only words the inline encoding writes"
+bound = "all u64 words with the top bit set and a positive limit field"
+harness = "budget::kani_proofs::every_inline_word_decodes_to_the_state_it_encodes"
+id = "relay-budget-word-decoding"
+invariant = "the real decoding yields a live state holding exactly the word's fields, and encoding that state returns the same word"
+package = "nervix-relay-channel"
+solver = "cadical"
+source = "crates/relay-channel/src/budget/kani_proofs.rs"
+timeout_seconds = 45
+witnesses = 3
+
+[[proof]]
+assumptions = "a slot key whose generation has not passed the last one a slot reaches"
+bound = "all u32 slot indices and every generation from 0 to 2^31 - 1"
+harness = "budget::slots::kani_proofs::every_key_round_trips_and_retires_at_its_last_generation"
+id = "relay-slot-key-encoding"
+invariant = "the real key bits hold the index in the low half and the generation in the high half with the inline tag clear and decode to the same key; a successor keeps the index, adds one generation and stays untagged, and only the last generation has none"
+package = "nervix-relay-channel"
+solver = "cadical"
+source = "crates/relay-channel/src/budget/slots/kani_proofs.rs"
+timeout_seconds = 45
+witnesses = 3
+
+[[proof]]
+assumptions = "a word without the inline tag"
+bound = "all u64 words with the top bit clear"
+harness = "budget::slots::kani_proofs::every_untagged_word_names_exactly_one_key"
+id = "relay-slot-key-decoding"
+invariant = "the real decoding of every untagged word yields a key whose generation a slot can reach, holding the word's low and high halves, whose bits are the same word"
+package = "nervix-relay-channel"
+solver = "cadical"
+source = "crates/relay-channel/src/budget/slots/kani_proofs.rs"
+timeout_seconds = 45
+witnesses = 2

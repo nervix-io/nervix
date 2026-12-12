@@ -1,12 +1,14 @@
 //! Bounded signed documents under the exact licensing JWS profile.
 //!
 //! Layer: engines and infrastructure.
-//! - **Owns.** Profile checks, original signed bytes, signature sets and bounded JSON writes.
+//! - **Owns.** Profile checks, original signed bytes, external custodian RFC 7515 compact
+//!   serialization, signature sets and bounded JSON writes.
 //! - **Depends on.** Maintained compact JWS/JSON encodings and the cryptography boundary.
 //! - **Must not know.** Trust decisions, networking, clocks, Models or persistence.
 
-use std::num::NonZeroUsize;
+use std::{marker::PhantomData, num::NonZeroUsize};
 
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use error_stack::{Report, ResultExt as _};
 use nervix_bounded_write::{BoundedWrite, BoundedWriter};
 use nervix_crypto::{jws, ml_dsa::SIGNATURE_BYTES};
@@ -67,6 +69,9 @@ pub trait Document: Serialize + DeserializeOwned {
     const TYPE: DocumentType;
 }
 
+/// A root-custodian payload eligible for the externally held key ceremony.
+pub trait ExternalCustodianDocument: Document {}
+
 #[derive(Debug, Error)]
 pub enum DocumentError {
     #[error("the document exceeds its {limit}-byte bound")]
@@ -93,18 +98,18 @@ pub enum DocumentError {
     RepeatedSigner,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 enum Algorithm {
     #[serde(rename = "ML-DSA-65")]
     MlDsa65,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ProtectedHeader {
+    typ: DocumentType,
     #[serde(rename = "alg")]
     _algorithm: Algorithm,
-    typ: DocumentType,
     kid: KeyId,
 }
 
@@ -323,6 +328,64 @@ impl DocumentSigner {
                 limit: limits.bytes,
             }));
         }
+        Ok(compact)
+    }
+}
+
+/// A bounded ML-DSA-65 compact JWS prepared for one external custodian. This owns the RFC 7515
+/// compact serialization for the trust-document handoff. The caller receives the exact signing
+/// bytes, while the private root remains in the custodian's account. The document type and public
+/// root stay bound to completion, so a returned signature cannot be attached elsewhere.
+pub struct ExternalSigningInput<T: ExternalCustodianDocument> {
+    bytes: String,
+    public: PublicKey,
+    limits: DocumentLimits,
+    document: PhantomData<T>,
+}
+
+impl<T: ExternalCustodianDocument> ExternalSigningInput<T> {
+    pub fn prepare(
+        document: &T,
+        public: &PublicKey,
+        limits: DocumentLimits,
+    ) -> Result<Self, Report<DocumentError>> {
+        let header = ProtectedHeader {
+            typ: T::TYPE,
+            _algorithm: Algorithm::MlDsa65,
+            kid: public.key_id().change_context(DocumentError::KeyIdentity)?,
+        };
+        let header = encode_json(&header, limits.bytes)?;
+        let payload = Zeroizing::new(encode_json(document, limits.bytes)?);
+        let bytes = format!(
+            "{}.{}",
+            URL_SAFE_NO_PAD.encode(header),
+            URL_SAFE_NO_PAD.encode(payload.as_slice())
+        );
+        let signature_chars = base64::encoded_len(SIGNATURE_BYTES, false)
+            .ok_or_else(|| Report::new(DocumentError::Encoding))?;
+        admit_bytes(bytes.len(), signature_chars + 1, limits.bytes)?;
+        Ok(Self {
+            bytes,
+            public: public.clone(),
+            limits,
+            document: PhantomData,
+        })
+    }
+
+    /// Bytes to give the external signer unchanged. It signs them with pure ML-DSA-65 and an
+    /// empty context, without any additional hashing, JSON encoding or newline.
+    pub fn as_bytes(&self) -> &[u8] {
+        self.bytes.as_bytes()
+    }
+
+    /// Attach a raw 3,309-byte signature, then verify the complete document exactly as a cluster
+    /// does before allowing the compact member into a trust-document signature set.
+    pub fn complete(&self, signature: &[u8]) -> Result<String, Report<DocumentError>> {
+        if signature.len() != SIGNATURE_BYTES {
+            return Err(Report::new(DocumentError::Verification));
+        }
+        let compact = format!("{}.{}", self.bytes, URL_SAFE_NO_PAD.encode(signature));
+        verify::<T>(&compact, &self.public, self.limits)?;
         Ok(compact)
     }
 }

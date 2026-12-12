@@ -482,7 +482,11 @@ impl UploadProgress {
         let drawn = Arc::clone(&state);
         let identifier = identifier.to_string();
         let drawing = nervix_primitives::task::spawn(async move {
-            let mut interval = nervix_primitives::time::interval(Self::FRAME_INTERVAL);
+            let mut interval = nervix_primitives::declare_timer!(
+                measurement,
+                "Upload spinner, samples a local byte counter",
+                nervix_primitives::time::interval(Self::FRAME_INTERVAL)
+            );
             let frames = ["|", "/", "-", "\\"];
             let mut frame_index = 0_usize;
             loop {

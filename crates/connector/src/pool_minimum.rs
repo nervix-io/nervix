@@ -81,7 +81,7 @@ impl<P: KeptPool> PoolMinimum<P> {
     pub async fn run(self) {
         loop {
             consume_budget().await;
-            sleep(self.interval).await;
+            nervix_primitives::expect_lint!(nervix::undeclared_timer, "Re-reads the driver pool's connection count on a timer and tops it up to POOL SIZE MIN. https://app.clickup.com/t/86bd9gmn5", sleep(self.interval)).await;
             self.restore()
                 .await
                 .reported("maintain shared connection pool");
