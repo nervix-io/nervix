@@ -8,7 +8,10 @@
 //!   connector declarations' bounds.
 //! - **Must not know.** Production ownership beyond the module under test.
 
-use std::{collections::BTreeSet, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    time::Duration,
+};
 
 use nervix_consensus::RaftTimingError;
 use ubyte::ByteUnit;
@@ -204,17 +207,17 @@ const SETTING_NAMES: [&str; 251] = [
     "websocket-message-bytes",
     "websocket-frame-bytes",
     "websocket-write-buffer-bytes",
-    "grpc-header-bytes",
-    "grpc-concurrency",
-    "grpc-request-timeout",
-    "grpc-max-streams",
-    "grpc-stream-window-bytes",
-    "grpc-connection-window-bytes",
-    "grpc-send-buffer-bytes",
-    "grpc-max-pending-reset-streams",
-    "grpc-max-error-reset-streams",
-    "grpc-keepalive-interval",
-    "grpc-keepalive-timeout",
+    "client-session-grpc-server-max-header-list-bytes",
+    "client-session-grpc-server-max-handlers-per-connection",
+    "client-session-grpc-server-request-handler-timeout",
+    "client-session-grpc-server-max-streams-per-connection",
+    "client-session-grpc-server-stream-receive-window-bytes",
+    "client-session-grpc-server-connection-receive-window-bytes",
+    "client-session-grpc-server-stream-send-buffer-bytes",
+    "client-session-grpc-server-max-pending-reset-streams",
+    "client-session-grpc-server-max-error-reset-streams",
+    "client-session-grpc-server-keepalive-ping-interval",
+    "client-session-grpc-server-keepalive-ping-timeout",
     "listener-tcp-keepalive-time",
     "listener-tcp-keepalive-interval",
     "listener-tcp-keepalive-retries",
@@ -550,6 +553,55 @@ fn every_settings_option_is_named_by_its_definition_and_read_from_its_environmen
     }
 
     assert_eq!(names, SETTING_NAMES.into_iter().collect::<BTreeSet<_>>());
+}
+
+#[test]
+fn native_session_server_options_have_named_environment_twins_and_help() {
+    let mut command = Args::command();
+    let help = command.render_long_help().to_string();
+    assert!(
+        help.contains(
+            "Nervix node serving native client sessions, HTTP endpoints, and cluster peers"
+        )
+    );
+    assert!(help.contains("Transport used by the native client-session gRPC server"));
+    let options = command
+        .get_arguments()
+        .filter_map(|argument| {
+            Some((
+                argument.get_long()?,
+                argument.get_env().and_then(|value| value.to_str()),
+            ))
+        })
+        .collect::<BTreeMap<_, _>>();
+
+    for name in [
+        "client-session-grpc-server-http-listen-addr",
+        "client-session-grpc-server-http-advertise-addr",
+        "client-session-grpc-server-transport-mode",
+        "client-session-grpc-server-https-listen-addr",
+        "client-session-grpc-server-https-advertise-addr",
+        "client-session-grpc-server-tls-cert",
+        "client-session-grpc-server-tls-key",
+        "client-session-grpc-server-max-handlers-per-connection",
+        "client-session-grpc-server-max-header-list-bytes",
+        "client-session-grpc-server-request-handler-timeout",
+        "client-session-grpc-server-max-streams-per-connection",
+        "client-session-grpc-server-stream-receive-window-bytes",
+        "client-session-grpc-server-connection-receive-window-bytes",
+        "client-session-grpc-server-stream-send-buffer-bytes",
+        "client-session-grpc-server-max-pending-reset-streams",
+        "client-session-grpc-server-max-error-reset-streams",
+        "client-session-grpc-server-keepalive-ping-interval",
+        "client-session-grpc-server-keepalive-ping-timeout",
+    ] {
+        let environment = format!("NERVIX_{}", name.to_uppercase().replace('-', "_"));
+        assert_eq!(
+            options.get(name),
+            Some(&Some(environment.as_str())),
+            "{name}"
+        );
+    }
 }
 
 #[test]

@@ -62,7 +62,7 @@ pub use self::{
 
 #[derive(Parser, Debug, Clone)]
 #[command(name = "nervix-server")]
-#[command(about = "Nervix gRPC server")]
+#[command(about = "Nervix node serving native client sessions, HTTP endpoints, and cluster peers")]
 pub struct Args {
     /// Who the node is, where it listens and is reached, and the files and directories it uses.
     #[command(flatten)]

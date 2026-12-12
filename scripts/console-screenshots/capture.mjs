@@ -116,7 +116,7 @@ async function startServer(serverBinary, ports, dbPath) {
     env: {
       ...process.env,
       NERVIX_NODE_ID: NODE_ID,
-      NERVIX_ADDR: `127.0.0.1:${ports.grpc}`,
+      NERVIX_CLIENT_SESSION_GRPC_SERVER_HTTP_LISTEN_ADDR: `127.0.0.1:${ports.grpc}`,
       NERVIX_HTTP_LISTEN_ADDR: `127.0.0.1:${ports.http}`,
       NERVIX_HTTPS_LISTEN_ADDR: `127.0.0.1:${ports.https}`,
       NERVIX_OBSERVABILITY_LISTEN_ADDR: `127.0.0.1:${ports.observability}`,

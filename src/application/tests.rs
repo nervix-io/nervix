@@ -147,15 +147,15 @@ fn args_parse_web_console_listen_addr() {
 #[test]
 fn args_parse_operator_grpc_tls_files() -> Result<(), Report<AppError>> {
     let args = test_args(&[
-        "--grpc-mode",
+        "--client-session-grpc-server-transport-mode",
         "https",
-        "--grpc-https-listen-addr",
+        "--client-session-grpc-server-https-listen-addr",
         "127.0.0.1:17443",
-        "--grpc-https-advertise-addr",
+        "--client-session-grpc-server-https-advertise-addr",
         "session.example.com:17443",
-        "--grpc-tls-cert",
+        "--client-session-grpc-server-tls-cert",
         "/operator/session.pem",
-        "--grpc-tls-key",
+        "--client-session-grpc-server-tls-key",
         "/operator/session-key.pem",
     ]);
     let app = Application::try_from(args)?;
@@ -174,15 +174,58 @@ fn args_parse_operator_grpc_tls_files() -> Result<(), Report<AppError>> {
 }
 
 #[test]
+fn https_session_keeps_the_plaintext_address_as_the_peer_fallback() -> Result<(), Report<AppError>>
+{
+    let args = test_args(&[
+        "--client-session-grpc-server-http-listen-addr",
+        "127.0.0.1:19000",
+        "--client-session-grpc-server-http-advertise-addr",
+        "peer.example.com:19000",
+        "--client-session-grpc-server-transport-mode",
+        "https",
+        "--client-session-grpc-server-https-listen-addr",
+        "127.0.0.1:19090",
+        "--client-session-grpc-server-https-advertise-addr",
+        "client.example.com:19090",
+        "--client-session-grpc-server-tls-cert",
+        "session.pem",
+        "--client-session-grpc-server-tls-key",
+        "session-key.pem",
+    ]);
+    let app = Application::try_from(args)?;
+
+    assert_eq!(app.identity.addr, test_addr(19000));
+    assert_eq!(app.identity.interconnect_listen_addr, test_addr(19001));
+    assert_eq!(
+        app.identity.interconnect_advertise_addr,
+        "peer.example.com:19001"
+            .parse::<nervix_models::NodeEndpoint>()
+            .assured("the peer endpoint is valid"),
+    );
+    assert_eq!(
+        app.identity.grpc_transport,
+        GrpcTransport::Https {
+            listen_addr: test_addr(19090),
+            advertise_addr: "client.example.com:19090"
+                .parse()
+                .assured("the client endpoint is valid"),
+            certificate: PathBuf::from("session.pem"),
+            private_key: PathBuf::from("session-key.pem"),
+        }
+    );
+    Ok(())
+}
+
+#[test]
 fn args_grpc_tls_requires_certificate() {
     let args = test_args(&[
-        "--grpc-mode",
+        "--client-session-grpc-server-transport-mode",
         "https",
-        "--grpc-https-listen-addr",
+        "--client-session-grpc-server-https-listen-addr",
         "127.0.0.1:17443",
-        "--grpc-https-advertise-addr",
+        "--client-session-grpc-server-https-advertise-addr",
         "session.example.com:17443",
-        "--grpc-tls-key",
+        "--client-session-grpc-server-tls-key",
         "/operator/session-key.pem",
     ]);
     let Err(error) = Application::try_from(args) else {
@@ -197,13 +240,13 @@ fn args_grpc_tls_requires_certificate() {
 #[test]
 fn args_grpc_tls_requires_private_key() {
     let args = test_args(&[
-        "--grpc-mode",
+        "--client-session-grpc-server-transport-mode",
         "https",
-        "--grpc-https-listen-addr",
+        "--client-session-grpc-server-https-listen-addr",
         "127.0.0.1:17443",
-        "--grpc-https-advertise-addr",
+        "--client-session-grpc-server-https-advertise-addr",
         "session.example.com:17443",
-        "--grpc-tls-cert",
+        "--client-session-grpc-server-tls-cert",
         "/operator/session.pem",
     ]);
     let Err(error) = Application::try_from(args) else {
@@ -217,7 +260,10 @@ fn args_grpc_tls_requires_private_key() {
 
 #[test]
 fn args_grpc_tls_refuses_material_in_http_mode() {
-    for option in ["--grpc-tls-cert", "--grpc-tls-key"] {
+    for option in [
+        "--client-session-grpc-server-tls-cert",
+        "--client-session-grpc-server-tls-key",
+    ] {
         let args = test_args(&[option, "/operator/session.pem"]);
         let Err(error) = Application::try_from(args) else {
             panic!("HTTP mode must refuse {option}");
@@ -239,11 +285,11 @@ fn args_grpc_tls_plaintext_default() -> Result<(), Report<AppError>> {
 #[test]
 fn args_grpc_tls_requires_https_addresses() {
     let args = test_args(&[
-        "--grpc-mode",
+        "--client-session-grpc-server-transport-mode",
         "https",
-        "--grpc-tls-cert",
+        "--client-session-grpc-server-tls-cert",
         "/operator/session.pem",
-        "--grpc-tls-key",
+        "--client-session-grpc-server-tls-key",
         "/operator/session-key.pem",
     ]);
     let Err(error) = Application::try_from(args) else {
@@ -255,13 +301,13 @@ fn args_grpc_tls_requires_https_addresses() {
     ));
 
     let args = test_args(&[
-        "--grpc-mode",
+        "--client-session-grpc-server-transport-mode",
         "https",
-        "--grpc-https-listen-addr",
+        "--client-session-grpc-server-https-listen-addr",
         "127.0.0.1:17443",
-        "--grpc-tls-cert",
+        "--client-session-grpc-server-tls-cert",
         "/operator/session.pem",
-        "--grpc-tls-key",
+        "--client-session-grpc-server-tls-key",
         "/operator/session-key.pem",
     ]);
     let Err(error) = Application::try_from(args) else {

@@ -64,6 +64,19 @@ class ObservationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "digest"):
             deployment.server_identity([image], REVISION, "amd64", SERVER_TAG, pull_output)
 
+    def test_paired_operator_image_must_match_its_checked_out_source(self) -> None:
+        tag = "ghcr.io/nervix-io/nervix-k8s-operator:cu-example-amd64"
+        image = {
+            "RepoDigests": [OPERATOR_IMAGE],
+            "Config": {"Labels": {"org.opencontainers.image.revision": REVISION}},
+        }
+        pull_output = "Digest: " + OPERATOR_IMAGE.partition("@")[2] + "\n"
+        self.assertEqual(deployment.operator_identity([image], REVISION, tag, pull_output, True), OPERATOR_IMAGE)
+        with self.assertRaisesRegex(ValueError, "checked-out source revision"):
+            deployment.operator_identity([image], "b" * 40, tag, pull_output, True)
+        image["Config"]["Labels"] = {}
+        self.assertEqual(deployment.operator_identity([image], REVISION, tag, pull_output, False), OPERATOR_IMAGE)
+
     def test_the_pull_selects_its_registry_digest_among_cached_references(self) -> None:
         metadata = {"RepoDigests": ["ghcr.io/nervix-io/nervix@sha256:" + "c" * 64, IMAGE]}
         pull_output = "Digest: " + IMAGE.partition("@")[2] + "\n"
@@ -206,7 +219,10 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn("needs: [meta, build-arch]", check)
         self.assertIn("ghcr.io/nervix-io/nervix:${{ needs.meta.outputs.build_id }}-al2023-${{ matrix.arch }}", check)
         self.assertIn("nervix-io/nervix-k8s-operator", check)
-        self.assertIn("ref: main", check)
+        self.assertIn("ref: ${{ steps.operator-source.outputs.ref }}", check)
+        self.assertIn("ref=main", check)
+        self.assertIn("git ls-remote --exit-code --heads", check)
+        self.assertIn("NERVIX_OPERATOR_IMAGE", check)
         self.assertIn("just operator-deployment-check", check)
         version = re.search(r"^\s+minikube-version: (\S+)$", check, re.M)
         self.assertIsNotNone(version)
