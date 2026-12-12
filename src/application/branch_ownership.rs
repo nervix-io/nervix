@@ -14,7 +14,9 @@
 )]
 
 use error_stack::ResultExt as _;
-use nervix_interconnect::{BranchOwnershipRequest, BranchOwnershipResponse};
+use nervix_interconnect::{
+    BranchOwnershipRequest, BranchOwnershipResponse, BranchTablePageRequest,
+};
 
 use super::{AppError, session_service::SessionServiceImpl};
 
@@ -35,6 +37,14 @@ impl SessionServiceImpl {
                             .await,
                     }
                 }
+            })
+            .change_context(AppError::RegisterInterconnectRequestHandler)?;
+        let service = self.clone();
+        self.inner
+            .interconnect
+            .register_handler::<BranchTablePageRequest, _, _>(move |_context, request| {
+                let service = service.clone();
+                async move { service.inner.runtime.answer_branch_table_page(request) }
             })
             .change_context(AppError::RegisterInterconnectRequestHandler)
     }

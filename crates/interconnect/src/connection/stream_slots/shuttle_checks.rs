@@ -23,10 +23,10 @@ use shuttle::rand::{Rng as _, thread_rng};
 
 use super::{
     BULK_RESOURCE_STREAMS, BULK_SHARED_STREAMS, BULK_SNAPSHOT_STREAMS,
-    MANAGEMENT_ADMISSION_STREAMS, MANAGEMENT_CANCELLATION_STREAMS, MANAGEMENT_DISCOVERY_STREAMS,
-    MANAGEMENT_LIVENESS_STREAMS, MANAGEMENT_PROGRESS_STREAMS, MANAGEMENT_SHARED_STREAMS,
-    MANAGEMENT_TERMINAL_STREAMS, REPLICATION_APPEND_STREAMS, REPLICATION_SHARED_STREAMS,
-    StreamSlotQuotas,
+    COMMANDS_BRANCH_TABLE_STREAMS, COMMANDS_SHARED_STREAMS, MANAGEMENT_ADMISSION_STREAMS,
+    MANAGEMENT_CANCELLATION_STREAMS, MANAGEMENT_DISCOVERY_STREAMS, MANAGEMENT_LIVENESS_STREAMS,
+    MANAGEMENT_PROGRESS_STREAMS, MANAGEMENT_SHARED_STREAMS, MANAGEMENT_TERMINAL_STREAMS,
+    REPLICATION_APPEND_STREAMS, REPLICATION_SHARED_STREAMS, StreamSlotQuotas,
 };
 use crate::{PoolClass, RequestSubquota};
 
@@ -67,7 +67,11 @@ fn reservations(class: PoolClass) -> Vec<Reservation> {
             Reservation::new(RequestSubquota::Resource, BULK_RESOURCE_STREAMS),
             Reservation::new(RequestSubquota::Snapshot, BULK_SNAPSHOT_STREAMS),
         ],
-        PoolClass::Commands | PoolClass::Relay => vec![Reservation::new(
+        PoolClass::Commands => vec![
+            Reservation::new(RequestSubquota::Shared, COMMANDS_SHARED_STREAMS),
+            Reservation::new(RequestSubquota::BranchTable, COMMANDS_BRANCH_TABLE_STREAMS),
+        ],
+        PoolClass::Relay => vec![Reservation::new(
             RequestSubquota::Shared,
             class.stream_slots_per_connection(),
         )],
@@ -332,6 +336,13 @@ fn drain_stops_leasing_and_waits_for_every_leased_slot(class: PoolClass) {
 fn management_drain_stops_leasing_and_waits_for_every_leased_slot() {
     check_random_and_pct(|| {
         drain_stops_leasing_and_waits_for_every_leased_slot(PoolClass::Management);
+    });
+}
+
+#[test]
+fn commands_drain_stops_leasing_and_waits_for_every_leased_slot() {
+    check_random_and_pct(|| {
+        drain_stops_leasing_and_waits_for_every_leased_slot(PoolClass::Commands);
     });
 }
 

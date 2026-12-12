@@ -25,9 +25,9 @@ use meticulous::OptionExt as _;
 use nervix_interconnect::{
     BranchActivitySource, BranchDecisionChange, BranchDecisionKind, BranchOwnershipAnswer,
     BranchOwnershipRequest, BranchOwnershipResponse, BranchPartitionSubject, BranchPlaceMode,
-    BranchTableEntryWire, BranchTablePublication, PartitionClaimOutcome, PartitionClaimStep,
-    PartitionClaimSubject, PoolClass, ReleasedBranch, ReleasedKey, RemoteOperationFailure,
-    RemoteOperationSubject, RuntimeStateKind,
+    BranchTableEntryWire, BranchTablePageRequest, BranchTablePublication, PartitionClaimOutcome,
+    PartitionClaimStep, PartitionClaimSubject, PoolClass, ReleasedBranch, ReleasedKey,
+    RemoteOperationFailure, RemoteOperationSubject, RuntimeStateKind,
 };
 use nervix_models::{
     ClusterNodeName, DomainName, DomainNodeRef, DomainNodeUnitRef, ModelKind, ModelName, NodeRef,
@@ -1188,16 +1188,27 @@ impl Runtime {
         loop {
             let offset = u64::try_from(entries.len())
                 .map_err(|_| Report::new(BranchOwnershipError::UnexpectedAnswer))?;
-            let answer = self
-                .send_branch_ownership_request(
-                    subject,
-                    BranchOwnershipRequest::Query {
-                        subject: subject.clone(),
-                        version,
-                        offset,
-                    },
-                )
-                .await?;
+            let request = BranchTablePageRequest {
+                subject: subject.clone(),
+                version,
+                offset,
+            };
+            let dispatcher = self
+                .inner
+                .remote_dispatcher
+                .load_full()
+                .ok_or_else(|| Report::new(BranchOwnershipError::Unavailable))?;
+            let result = if dispatcher.local_node_id() == &owner {
+                self.answer_branch_table_page(request).result
+            } else {
+                dispatcher
+                    .request(&owner, request)
+                    .await
+                    .change_context(BranchOwnershipError::Request)?
+                    .result
+            };
+            let answer =
+                result.map_err(|failure| Report::new(BranchOwnershipError::Refused(failure)))?;
             if self.branch_partition_owner(subject)? != owner {
                 return Err(Report::new(BranchOwnershipError::Unavailable));
             }

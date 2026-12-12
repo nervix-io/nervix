@@ -701,7 +701,7 @@ class InventoryTests(unittest.TestCase):
             "interconnect-processor-state-inspection": 30,
             "interconnect-state-inspection": 31,
             "partition-transition-wire": 3,
-            "branch-ownership-wire": 1,
+            "branch-ownership-wire": 2,
             "relay-wire-messages": 43,
             "relay-wire-messages-malformed": 43,
             "remote-relay-rows": 37,

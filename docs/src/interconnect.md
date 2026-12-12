@@ -160,7 +160,7 @@ The standard pool layout is:
 | Pool | Primary traffic | Outbound connections per peer | Streams per connection | Readiness |
 | --- | --- | ---: | ---: | --- |
 | Management | Membership, health, consensus control, clock progress, relay progress and outcomes | 1 | 64 | Preconnected |
-| Commands | Control-plane and runtime requests | 1 | 32 | Preconnected |
+| Commands | Control-plane and runtime requests | 1 | 33 | Preconnected |
 | Replication | Consensus log entries, runtime-state descriptions and acknowledgements, ownership handoff control | 1 | 8 | Preconnected |
 | Relay | Arrow record batches | 2 | 64 each | Preconnected |
 | Bulk | Resources, runtime checkpoints and snapshots, consensus snapshots | 1 | 4 | On demand |
@@ -804,11 +804,17 @@ The management connection reserves its 64 outbound stream slots as follows:
 | Relay cancellation | 4 |
 | Relay terminal outcomes | 4 |
 
+The Commands connection keeps its 32 shared slots and reserves one more for branch-table pages.
+When many entry routes place branches at once, all shared slots may hold placements waiting for
+a complete table. A follower can still fetch a page through the reserved slot, letting those
+placements finish. The page keeps the Commands payload bound, so large tables retain the same
+page size.
+
 The replication pool reserves two of its eight slots for the active ordered consensus-append
 stream and a replacement while the previous generation closes. The other six are shared
 replication slots. The bulk pool reserves two slots for resources, one for snapshots, and one for
-other bulk work, which backup section fetches use. Commands and relay bodies use the shared capacity
-of their dedicated pools.
+other bulk work, which backup section fetches use. Relay bodies use the shared capacity of their
+dedicated pool.
 
 A typed request has no node-wide count that could refuse it, whatever its subquota. It waits for a
 stream slot of its class and subquota on its peer's connection, within its own deadline. A request
@@ -3286,7 +3292,8 @@ Typed-request observations are labeled by the subquota a request uses: operation
 application health together with the other requests of that subquota, the drain-status polls of
 backups, domains and entities among them, and operation `progress` counts replaceable domain-clock
 delivery and HTTPS listener installation probes, so their request counts, outcomes and latency can
-be evaluated independently. Only unary requests are counted there; a streamed
+be evaluated independently. Operation `branch_table` counts the reserved Commands page reads
+separately from shared placement requests. Only unary requests are counted there; a streamed
 response, such as a backup section fetch, appears in the bulk-transfer byte series. A client
 producer link's opening, failure, silence, and the producers it ends or detaches are logged at
 `debug` on both ends; the owning node's client-ingestor metrics count forwarded producers apart

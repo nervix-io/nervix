@@ -40,7 +40,7 @@ mod branch_ownership;
 pub use branch_ownership::{
     BranchActivitySource, BranchDecisionChange, BranchDecisionKind, BranchOwnershipAnswer,
     BranchOwnershipRequest, BranchOwnershipResponse, BranchPartitionSubject, BranchPlaceMode,
-    BranchTableEntryWire, BranchTablePublication,
+    BranchTableEntryWire, BranchTablePageRequest, BranchTablePublication,
 };
 pub mod backup;
 mod capability_publication;

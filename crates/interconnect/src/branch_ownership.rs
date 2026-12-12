@@ -16,7 +16,7 @@ use nervix_models::{
 };
 use rkyv::{Archive, Deserialize, Serialize};
 
-use crate::{InterconnectRequest, RemoteOperationFailure, RequestSubquota};
+use crate::{InterconnectRequest, PoolClass, RemoteOperationFailure, RequestSubquota};
 
 /// The one scheduled unit whose registry decides a branch's lifetime.
 #[derive(Debug, Clone, PartialEq, Eq, Archive, Serialize, Deserialize)]
@@ -118,13 +118,16 @@ pub enum BranchOwnershipRequest {
         subject: BranchPartitionSubject,
         version: u64,
     },
-    /// A new follower or a view that missed a version reads one bounded page. Subsequent pages
-    /// name the first page's version, so a concurrent change cannot mix two table revisions.
-    Query {
-        subject: BranchPartitionSubject,
-        version: Option<u64>,
-        offset: u64,
-    },
+}
+
+/// A follower reads one bounded page while it may hold a branch placement request open. Page
+/// reads use a reserved Commands stream, so a full shared command quota cannot keep the owner
+/// waiting for a page that the follower has no stream to request.
+#[derive(Debug, Clone, PartialEq, Archive, Serialize, Deserialize)]
+pub struct BranchTablePageRequest {
+    pub subject: BranchPartitionSubject,
+    pub version: Option<u64>,
+    pub offset: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Archive, Serialize, Deserialize)]
@@ -155,6 +158,14 @@ impl InterconnectRequest for BranchOwnershipRequest {
 
     const NAME: &'static str = "branch_ownership";
     const SUBQUOTA: RequestSubquota = RequestSubquota::Shared;
+}
+
+impl InterconnectRequest for BranchTablePageRequest {
+    type Response = BranchOwnershipResponse;
+
+    const NAME: &'static str = "branch_table_page";
+    const CLASS: PoolClass = PoolClass::Commands;
+    const SUBQUOTA: RequestSubquota = RequestSubquota::BranchTable;
 }
 
 #[cfg(test)]
@@ -288,11 +299,6 @@ mod properties {
                 subject: self.subject(),
                 version: self.revision,
             });
-            requests.push(BranchOwnershipRequest::Query {
-                subject: self.subject(),
-                version: Some(self.revision),
-                offset: 0,
-            });
             requests
         }
 
@@ -341,11 +347,10 @@ mod properties {
         }
     }
 
-    async fn assert_round_trip<M>(executor: &Executor, message: M)
+    async fn assert_round_trip<M>(executor: &Executor, class: PoolClass, message: M)
     where
         M: RkyvMessage + Clone + std::fmt::Debug + PartialEq,
     {
-        let class = <BranchOwnershipRequest as InterconnectRequest>::CLASS;
         let limit = class.payload_limit(executor);
         let (bytes, charge) = message
             .clone()
@@ -375,11 +380,21 @@ mod properties {
                     let executor = Executor::default();
                     for request in case.requests() {
                         nervix_primitives::task::consume_budget().await;
-                        assert_round_trip(&executor, request).await;
+                        assert_round_trip(&executor, PoolClass::Commands, request).await;
                     }
+                    assert_round_trip(
+                        &executor,
+                        PoolClass::Commands,
+                        BranchTablePageRequest {
+                            subject: case.subject(),
+                            version: Some(case.revision),
+                            offset: 0,
+                        },
+                    )
+                    .await;
                     for answer in case.answers() {
                         nervix_primitives::task::consume_budget().await;
-                        assert_round_trip(&executor, answer).await;
+                        assert_round_trip(&executor, PoolClass::Commands, answer).await;
                     }
                     let snapshot = executor.snapshot();
                     assert_eq!(snapshot.management_memory.reserved_bytes, 0);

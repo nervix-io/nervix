@@ -326,11 +326,21 @@ impl Runtime {
                 service.replace_view_after_handoff(view);
                 Ok(BranchOwnershipAnswer::Published { version })
             }
-            BranchOwnershipRequest::Query {
-                subject,
-                version,
-                offset,
-            } => self.answer_branch_table_query(&subject, version, offset),
+        }
+    }
+
+    /// Page queries have their own reserved Commands stream. A follower can ask for a page while
+    /// every shared command stream is holding a branch placement request open.
+    pub(crate) fn answer_branch_table_page(
+        &self,
+        request: BranchTablePageRequest,
+    ) -> BranchOwnershipResponse {
+        BranchOwnershipResponse {
+            result: self.answer_branch_table_query(
+                &request.subject,
+                request.version,
+                request.offset,
+            ),
         }
     }
 
