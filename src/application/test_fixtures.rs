@@ -878,7 +878,7 @@ async fn build_test_service_configured(
         .seed_cluster_parameters(
             nervix_models::ClusterParameterValues::resolve(
                 nervix_models::ClusterParameterSeedValues {
-                    password_iterations: Some(1),
+                    password_iterations: Some(nervix_models::PasswordIterations::MINIMUM),
                     ..Default::default()
                 },
             )

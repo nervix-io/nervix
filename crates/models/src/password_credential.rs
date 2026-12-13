@@ -1,7 +1,8 @@
-//! Bounded, secret-bearing password credentials.
+//! Bounded, secret-bearing password credentials and the password profile.
 //!
 //! Layer: vocabulary.
-//! - **Owns.** The current password profile and validated stored derivation cost.
+//! - **Owns.** The current password profile, the passwords it admits and the validated stored
+//!   derivation cost.
 //! - **Depends on.** Setting validation, fixed byte arrays and serialization.
 //! - **Must not know.** Cryptographic operations, authentication, executors or storage engines.
 
@@ -17,11 +18,103 @@ use meticulous::{OptionExt as _, ResultExt as _};
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use serde::{Deserialize, Serialize};
 use serde_big_array::BigArray;
+use thiserror::Error;
 
 use crate::{
     ClusterParameterError, PasswordIterations, Setting,
     settings::archive::{self, ValidatedSetting},
 };
+
+/// Why a password is outside the password profile. Neither variant carries the password or its
+/// length.
+#[derive(Debug, Error, Clone, Copy, PartialEq, Eq)]
+pub enum PasswordProfileError {
+    #[error("a password needs at least {minimum} characters")]
+    TooShort { minimum: usize },
+    #[error("a password may have at most {maximum} bytes")]
+    TooLong { maximum: usize },
+}
+
+/// A password inside the password profile: at least [`UserPassword::MINIMUM_CHARACTERS`]
+/// characters, each Unicode code point counted once, and at most [`UserPassword::MAXIMUM_BYTES`]
+/// bytes of UTF-8. Its debug form never shows the password.
+///
+/// The bounds keep every password Nervix accepts inside both NIST SP 800-63B-4's rule for a
+/// password used alone and the PBKDF2 passwords AWS-LC's FIPS module approves, in every build.
+///
+/// ```
+/// use nervix_models::UserPassword;
+/// let password = UserPassword::try_from("correct-horse-battery".to_string())?;
+/// assert_eq!(password.as_bytes(), b"correct-horse-battery");
+/// assert!(UserPassword::try_from("fourteen-chars".to_string()).is_err());
+/// # Ok::<(), error_stack::Report<nervix_models::PasswordProfileError>>(())
+/// ```
+///
+/// A caller cannot hold a password that skipped the profile:
+///
+/// ```compile_fail,E0423
+/// use nervix_models::UserPassword;
+/// let password = UserPassword(String::from("x"));
+/// ```
+#[derive(Clone, PartialEq, Eq)]
+pub struct UserPassword(String);
+
+impl UserPassword {
+    /// The fewest characters a password has.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::constant(
+            fixed,
+            reason = "NIST SP 800-63B-4 section 3.1.1.2 requires passwords used alone to have at \
+                      least 15 characters, which also covers the 14 bytes from which AWS-LC's \
+                      FIPS module approves a PBKDF2 password"
+        )
+    )]
+    pub const MINIMUM_CHARACTERS: usize = 15;
+    /// The most bytes a password has.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::constant(
+            fixed,
+            reason = "AWS-LC's FIPS security policy (certificate #5596, table 9.4) documents \
+                      PBKDF2 passwords of 112 to 1,024 bits"
+        )
+    )]
+    pub const MAXIMUM_BYTES: usize = 128;
+
+    /// The password's UTF-8 bytes, the input of its derivation.
+    #[must_use]
+    pub fn as_bytes(&self) -> &[u8] {
+        self.0.as_bytes()
+    }
+}
+
+impl TryFrom<String> for UserPassword {
+    type Error = Report<PasswordProfileError>;
+
+    /// The length in bytes is checked first, so an oversized input costs no character count.
+    fn try_from(password: String) -> Result<Self, Self::Error> {
+        if password.len() > Self::MAXIMUM_BYTES {
+            return Err(Report::new(PasswordProfileError::TooLong {
+                maximum: Self::MAXIMUM_BYTES,
+            }));
+        }
+        if password.chars().count() < Self::MINIMUM_CHARACTERS {
+            return Err(Report::new(PasswordProfileError::TooShort {
+                minimum: Self::MINIMUM_CHARACTERS,
+            }));
+        }
+        Ok(Self(password))
+    }
+}
+
+impl fmt::Debug for UserPassword {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("UserPassword")
+            .finish_non_exhaustive()
+    }
+}
 
 /// A positive iteration count within the cluster's declared verification bound.
 ///

@@ -44,7 +44,7 @@ async fn password_work_and_complete_credentials_survive_recovery() -> TestResult
     let mut harness = Harness::new().await?;
     let parameters = nervix_models::ClusterParameterValues::resolve(
         nervix_models::ClusterParameterSeedValues {
-            password_iterations: Some(1),
+            password_iterations: Some(nervix_models::PasswordIterations::MINIMUM),
             ..Default::default()
         },
     )?;
@@ -57,7 +57,7 @@ async fn password_work_and_complete_credentials_survive_recovery() -> TestResult
         )
         .await?;
     let mut expected = BTreeMap::new();
-    for (index, name, iterations, seed) in [(2, "first", 10, 1), (3, "second", 20, 2)] {
+    for (index, name, iterations, seed) in [(2, "first", 10_000, 1), (3, "second", 20_000, 2)] {
         let user = crate::UserRecord {
             labels: nervix_models::EntityLabels::default(),
             name: nervix_models::UserName::parse(name)?,
@@ -78,7 +78,9 @@ async fn password_work_and_complete_credentials_survive_recovery() -> TestResult
     let unchanged = crate::UserRecord {
         labels: nervix_models::EntityLabels::default(),
         name: nervix_models::UserName::parse("first")?,
-        password_credential: nervix_models::PasswordCredential::from_parts(30, [3; 16], [3; 64])?,
+        password_credential: nervix_models::PasswordCredential::from_parts(
+            30_000, [3; 16], [3; 64],
+        )?,
     };
     harness
         .apply(
@@ -90,7 +92,10 @@ async fn password_work_and_complete_credentials_survive_recovery() -> TestResult
         .await?;
     let harness = harness.reopen().await?;
     let state = harness.store.inner.state();
-    assert_eq!(state.password_work.map(|cost| cost.get().get()), Some(20));
+    assert_eq!(
+        state.password_work.map(|cost| cost.get().get()),
+        Some(20_000)
+    );
     assert_eq!(BTreeMap::from(&state.users), expected);
     assert_eq!(
         state.parameters.map(|record| record.values),

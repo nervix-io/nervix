@@ -77,7 +77,9 @@ mod password_credential;
 mod placement;
 mod prerequisites;
 pub use node_operations::*;
-pub use password_credential::{PasswordCost, PasswordCredential};
+pub use password_credential::{
+    PasswordCost, PasswordCredential, PasswordProfileError, UserPassword,
+};
 mod mqtt_session_retirement;
 mod processor;
 mod quiesce;

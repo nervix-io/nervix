@@ -19,6 +19,8 @@ pub enum AppError {
     InvalidListenerSettings,
     #[error("invalid cluster parameters")]
     InvalidClusterParameters,
+    #[error("invalid --initial-user-password")]
+    InvalidInitialUserPassword,
     #[error("{parameter} is a first-bootstrap seed; use ALTER CLUSTER SET")]
     ClusterParameterSeedOnExistingCluster {
         parameter: nervix_models::ClusterParameterKey,

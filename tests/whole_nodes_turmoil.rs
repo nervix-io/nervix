@@ -62,7 +62,7 @@ const NODES: [&str; 3] = ["node-1", "node-2", "node-3"];
 const DOMAIN: &str = "replay_domain";
 const SESSION_PORT: u16 = 7441;
 const INTERCONNECT_PORT: u16 = 7442;
-const PASSWORD: &str = "turmoil-test";
+const PASSWORD: &str = "turmoil-test-password";
 const EVENT_KEY: i64 = 1;
 const TICK: Duration = Duration::from_millis(10);
 const POLL: Duration = Duration::from_millis(100);
@@ -310,7 +310,10 @@ impl Fixture {
             .interconnect_tls_ca(self.ca.clone())
             .interconnect_tls_cert(certificate)
             .interconnect_tls_key(key)
-            .init_default_user_password(bootstrap.then(|| PASSWORD.to_string()))
+            .init_default_user_password(bootstrap.then(|| {
+                nervix_models::UserPassword::try_from(PASSWORD.to_string())
+                    .assured("the test password is inside the password profile")
+            }))
             .db_path(directory.join("data"))
             .temp_dir(directory.join("tmp"))
             .build())
@@ -328,7 +331,8 @@ impl Fixture {
             ..NodeSettings::default()
         };
         if identity.allow_bootstrap && first_start {
-            settings.parameter_seeds.password_iterations = Some(1);
+            settings.parameter_seeds.password_iterations =
+                Some(nervix_models::PasswordIterations::MINIMUM);
         }
         if check == Check::Resources {
             settings.operational.control_plane = nervix_models::ControlPlaneCapabilities::resolve(

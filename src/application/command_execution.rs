@@ -37,7 +37,7 @@ use nervix_models::{
     ClusterNodeIdentity, CommandExecutionReference, CreateDomain, CreateStatement, DomainName,
     DomainStartPoint, DomainState, DomainStatus, EntityLabelTarget, MutateEntityLabels, Restore,
     RestoreArchive, Setting, Statement, Timestamp, TransactionPosition, TransactionStatus,
-    UserName,
+    UserName, UserPassword,
 };
 pub use nervix_models::{CommandExecutionCapacity, CommandRetryValidity};
 use nervix_plexus::client_statement::ClientStatement;
@@ -663,10 +663,18 @@ impl SessionServiceImpl {
             },
         ) = (existing.password_credential(), &request.body)
         {
+            // The admitted command's password was inside the password profile, so a retried
+            // password outside it cannot be the same and costs no password work.
+            let Ok(password) = UserPassword::try_from(create.body.password.clone()) else {
+                return Err(Box::new(conflicting_reference(
+                    reference,
+                    CommandExecutionRequestConflict::Content,
+                )));
+            };
             let verified = verify_password_credential(
                 self.inner.runtime.executor(),
                 password_credential.clone(),
-                create.body.password.clone(),
+                password,
             )
             .await;
             let matched = match verified {
@@ -773,10 +781,17 @@ impl SessionServiceImpl {
                 source: _,
                 statement: Statement::CreateUser(create),
             } => {
+                let password =
+                    UserPassword::try_from(create.body.password.clone()).map_err(|error| {
+                        Box::new(command_error(format!(
+                            "failed to create user '{}': {error:#}",
+                            create.body.name.as_str()
+                        )))
+                    })?;
                 let user = prepare_user_record(
                     self.inner.runtime.executor(),
                     create.body.name.clone(),
-                    create.body.password.clone(),
+                    password,
                     create.labels.clone(),
                     self.password_creation_cost(),
                 )

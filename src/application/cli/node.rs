@@ -379,6 +379,11 @@ impl TryFrom<NodeArgs> for NodeIdentity {
             .change_context(AppError::InvalidNodeTags)?;
         nervix_interconnect::validate_cluster_id(&args.cluster_id)
             .change_context(AppError::InvalidClusterId)?;
+        let init_default_user_password = args
+            .init_default_user_password
+            .map(nervix_models::UserPassword::try_from)
+            .transpose()
+            .change_context(AppError::InvalidInitialUserPassword)?;
         Ok(Self::builder()
             .addr(addr)
             .grpc_transport(grpc_transport)
@@ -402,7 +407,7 @@ impl TryFrom<NodeArgs> for NodeIdentity {
             .interconnect_tls_key(args.interconnect_tls_key)
             .allow_bootstrap(args.allow_bootstrap)
             .default_user(args.default_user)
-            .init_default_user_password(args.init_default_user_password)
+            .init_default_user_password(init_default_user_password)
             .cluster_bootstrap_host(args.cluster_bootstrap_host)
             .dns(dns)
             .db_path(PathBuf::from(args.db_path))
