@@ -2861,7 +2861,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | External code (`error.external_code`) | Not offered: Core NATS answers no publish with a code: the server's notice that it refused a publish carries text only, and a record the client refuses itself carries no code. |
 | ON LOST IN FLIGHT | Required in `MODE NO ACK`, refused elsewhere; the transfer unit is the records one Core NATS write handed to its client before its connection changed or its timeout_ms expired, with no completed flush; actions `RESEND`, `ASSUME DELIVERED`, `FAIL`. |
 | External outcomes | `Authorization Violation`: misconfigured<br>`text containing Permissions Violation for Publish to`: misconfigured<br>`max_payload exceeded`: record rejection |
-| Buffers | one incoming NATS protocol frame, including its line, headers and terminators: set by max_message_size; when exceeded, closes only that peer's session<br>commands queued for the connection: driver default, 2048 commands; when full, holds back what fills it |
+| Buffers | one incoming NATS protocol frame, including its line, headers and terminators: set by max_message_size; when exceeded, stops the instance using the client with a client error<br>commands queued for the connection: driver default, 2048 commands; when full, holds back what fills it |
 | Network waits | name resolution: unbounded<br>connection: driver default, 5 s per address<br>a core publish and its flush to the client's socket, not a server round trip: `timeout_ms`; unbounded when omitted |
 | Driver limits | Messages above the server's max_payload are rejected. |
 | Stalled-peer checks | `STALLED PEER timeout_ms` |
@@ -2953,7 +2953,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | External code (`error.external_code`) | JetStream API error code: a decimal number, the err_code of the server's JetStream error; for example `10060` |
 | ON LOST IN FLIGHT | Not taken: its statements write no `ON LOST IN FLIGHT`. |
 | External outcomes | `Authorization Violation`: misconfigured<br>`text containing Permissions Violation for Publish to`: misconfigured<br>`text containing Permissions Violation for Subscription to`: misconfigured<br>`10059`: misconfigured<br>`no responders`: misconfigured<br>`10060`: misconfigured<br>`10054`: record rejection<br>`max_payload exceeded`: record rejection |
-| Buffers | one incoming NATS protocol frame, including its line, headers and terminators: set by max_message_size; when exceeded, closes only that peer's session<br>commands queued for the connection: driver default, 2048 commands; when full, holds back what fills it<br>PubAck answers awaiting settlement: set by ACK PARALLEL MAX, 1 under ACK SEQUENTIAL; when full, holds back what fills it |
+| Buffers | one incoming NATS protocol frame, including its line, headers and terminators: set by max_message_size; when exceeded, stops the instance using the client with a client error<br>commands queued for the connection: driver default, 2048 commands; when full, holds back what fills it<br>PubAck answers awaiting settlement: set by ACK PARALLEL MAX, 1 under ACK SEQUENTIAL; when full, holds back what fills it |
 | Network waits | name resolution: unbounded<br>connection: driver default, 5 s per address<br>the stream lookup: `ACK TIMEOUT`<br>a JetStream acknowledgement: `ACK TIMEOUT` |
 | Driver limits | Messages above the server's max_payload are rejected. |
 | Stalled-peer checks | None: no client deadline key bounds a wait. |
