@@ -316,8 +316,8 @@ spec:
                 --client-session-grpc-server-http-listen-addr 0.0.0.0:47391 \
                 --client-session-grpc-server-transport-mode http \
                 --client-session-grpc-server-http-advertise-addr "${HOST_IP}:${grpc_node_port}" \
-                --http-listen-addr 0.0.0.0:8080 \
-                --https-listen-addr 0.0.0.0:8443 \
+                --endpoint-http-listen-addr 0.0.0.0:8080 \
+                --endpoint-https-listen-addr 0.0.0.0:8443 \
                 --observability-listen-addr 0.0.0.0:9090 \
                 --cluster-id nervix-kube \
                 --node-id "${node_id}" \
