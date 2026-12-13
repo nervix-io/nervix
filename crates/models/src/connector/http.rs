@@ -456,21 +456,21 @@ const HTTP_ENDPOINT_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
         DeclaredBuffer {
             holds: "a request head",
             bound: BufferBound::Bounded {
-                capacity: BufferCapacity::NodeSetting("listener-header-bytes"),
+                capacity: BufferCapacity::NodeSetting("public-listener-http1-max-header-bytes"),
                 overflow: BufferOverflow::RefuseOversized,
             },
         },
         DeclaredBuffer {
             holds: "the header lines of a request head",
             bound: BufferBound::Bounded {
-                capacity: BufferCapacity::NodeSetting("listener-max-headers"),
+                capacity: BufferCapacity::NodeSetting("public-listener-http1-max-headers"),
                 overflow: BufferOverflow::RefuseOversized,
             },
         },
         DeclaredBuffer {
             holds: "a request body",
             bound: BufferBound::Bounded {
-                capacity: BufferCapacity::NodeSetting("http-body-bytes"),
+                capacity: BufferCapacity::NodeSetting("endpoint-http-max-request-body-bytes"),
                 overflow: BufferOverflow::RefuseOversized,
             },
         },
@@ -502,14 +502,14 @@ const HTTP_ENDPOINT_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
         DeclaredWait {
             wait: "a client's request head",
             bound: WaitBound::NodeSetting {
-                setting: "listener-header-timeout",
+                setting: "public-listener-http1-request-head-timeout",
                 expiry: "closes the connection without an answer",
             },
         },
         DeclaredWait {
             wait: "a client's request body",
             bound: WaitBound::NodeSetting {
-                setting: "http-body-timeout",
+                setting: "endpoint-http-request-body-timeout",
                 expiry: "refuses the request as timed out",
             },
         },
@@ -1305,21 +1305,21 @@ mod tests {
         assert_eq!(
             head.bound,
             BufferBound::Bounded {
-                capacity: BufferCapacity::NodeSetting("listener-header-bytes"),
+                capacity: BufferCapacity::NodeSetting("public-listener-http1-max-header-bytes"),
                 overflow: BufferOverflow::RefuseOversized,
             }
         );
         assert_eq!(
             header_lines.bound,
             BufferBound::Bounded {
-                capacity: BufferCapacity::NodeSetting("listener-max-headers"),
+                capacity: BufferCapacity::NodeSetting("public-listener-http1-max-headers"),
                 overflow: BufferOverflow::RefuseOversized,
             }
         );
         assert_eq!(
             body.bound,
             BufferBound::Bounded {
-                capacity: BufferCapacity::NodeSetting("http-body-bytes"),
+                capacity: BufferCapacity::NodeSetting("endpoint-http-max-request-body-bytes"),
                 overflow: BufferOverflow::RefuseOversized,
             }
         );
@@ -1350,14 +1350,14 @@ mod tests {
         assert_eq!(
             head.bound,
             WaitBound::NodeSetting {
-                setting: "listener-header-timeout",
+                setting: "public-listener-http1-request-head-timeout",
                 expiry: "closes the connection without an answer",
             }
         );
         assert_eq!(
             request_body.bound,
             WaitBound::NodeSetting {
-                setting: "http-body-timeout",
+                setting: "endpoint-http-request-body-timeout",
                 expiry: "refuses the request as timed out",
             }
         );

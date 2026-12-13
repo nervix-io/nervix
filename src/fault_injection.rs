@@ -99,6 +99,7 @@ mod pause;
 mod payload_decoding_hold;
 mod processor_branch_restore;
 mod processor_flush;
+mod processor_forward;
 mod relay_partition_fanout;
 mod relay_slicing;
 mod room_fill;
@@ -165,6 +166,7 @@ pub use ownership_handoff_commit::ObservedOwnershipHandoffReconciliations;
 pub use ownership_handoff_release::OwnershipHandoffReleaseEvent;
 use pause::TestPause;
 use payload_decoding_hold::PayloadDecodingHold;
+use processor_forward::{ProcessorForwardFaultKey, ProcessorForwardFaultState};
 use relocation_commit::RelocationCommitRefusal;
 use resource_publication::ResourcePublicationRefusal;
 use resource_upload_reply::ResourceUploadReplyLoss;
@@ -259,6 +261,8 @@ struct FaultInjectionState {
     /// An emitter waits once, just before it reserves room for its next encoding behind the data
     /// path, so a test can change its node's memory while that batch is the next work there.
     emitter_encoding_pauses: DashMap<String, Arc<TestPause>, RandomState>,
+    processor_forward_faults:
+        DashMap<ProcessorForwardFaultKey, ProcessorForwardFaultState, RandomState>,
     fake_emitter_topics: DashMap<EmitterName, nervix_connector_fake::ProvisionedTopic, RandomState>,
     /// Construction counts only for emitters explicitly observed by a scenario.
     observed_emitter_opens: DashMap<EmitterName, usize, RandomState>,
@@ -670,6 +674,7 @@ impl Default for FaultInjection {
                 command_reply_scripts: DashMap::default(),
                 emitter_faults: DashMap::default(),
                 emitter_encoding_pauses: DashMap::default(),
+                processor_forward_faults: DashMap::default(),
                 fake_emitter_topics: DashMap::default(),
                 observed_emitter_opens: DashMap::default(),
                 failed_ingestors: DashMap::default(),

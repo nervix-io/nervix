@@ -1047,6 +1047,14 @@ impl BranchRuntime {
             .get(source)
             .verified("the branch binds a mark for each processor")
             .mark();
+        #[cfg(feature = "testing")]
+        if self
+            .runtime
+            .fault_injection()
+            .take_processor_forward_refusal(&self.domain, source, &output.relay)
+        {
+            return Err(Box::new(batch.clone()));
+        }
         self.dispatch_stream(&output.relay, batch).await
     }
 

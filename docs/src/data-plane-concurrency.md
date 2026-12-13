@@ -1932,14 +1932,13 @@ see [Message errors](processors.md#message-errors). A `DETACHED` consumer receiv
 share, because relay fan-out answers the upstream share as it hands the batch over, so in either role
 it passes nothing on and answers nothing. A change that adds a node kind adds its row to this table.
 
-Every holder answers each share it keeps exactly once. A share dropped unanswered leaves its root
-pending until the root's last handle is gone, and the root then resolves as not processed, so its
-source sends the message again or loses it. Some paths still break this section's rules, and each is
-a defect recorded on the task that repairs it:
+Every holder answers each share it keeps exactly once. When one output route fails, its owner
+reports only rows that route could not hand on; rows already accepted by another relay remain
+answered as accepted, and rows held by another branch or callback keep their shares. A share
+dropped unanswered leaves its root pending until the root's last handle is gone, and the root then
+resolves as not processed, so its source sends the message again or loses it. Some paths still
+break this section's rules, and each is a defect recorded on the task that repairs it:
 
-- a node whose output fails to reach one of its relays, which fails or drops shares of rows other
-  routes, callbacks or branches already handed on
-  ([shares on a partial dispatch failure](https://app.clickup.com/t/86bd9e81n));
 - an emitter whose buffer ends or whose failed batch cannot be split, which answers rows it already
   delivered ([an emitter's resolved rows](https://app.clickup.com/t/86bd9e82v));
 - the rows a reorderer holds and the records a correlator holds when a branch is evicted, stopped,

@@ -32,6 +32,51 @@ Feature: Server command-line values
       node-1
       """
 
+  Scenario: The endpoint and public listeners start with their named bounds
+    Given a nervix-server process is started with these command-line options
+      | option                                 | value  |
+      | --endpoint-http-max-request-body-bytes | 320KiB |
+      | --public-listener-http1-max-headers    | 64     |
+    When these Plexus commands are executed on the server process
+      """
+      DESCRIBE CLUSTER;
+      """
+    Then the last command output contains
+      """
+      http_body_bytes: 327680
+      """
+    And the last command output contains
+      """
+      max_headers: 64
+      """
+
+  Scenario: An endpoint listener reads its named environment value
+    Given a nervix-server process is started with these launch inputs
+      | source      | name                                        | value  |
+      | environment | NERVIX_ENDPOINT_HTTP_MAX_REQUEST_BODY_BYTES | 320KiB |
+    When these Plexus commands are executed on the server process
+      """
+      DESCRIBE CLUSTER;
+      """
+    Then the last command output contains
+      """
+      http_body_bytes: 327680
+      """
+
+  Scenario: A public listener command-line value wins over its environment value
+    Given a nervix-server process is started with these launch inputs
+      | source      | name                                     | value |
+      | environment | NERVIX_PUBLIC_LISTENER_HTTP1_MAX_HEADERS | 0     |
+      | option      | --public-listener-http1-max-headers      | 64    |
+    When these Plexus commands are executed on the server process
+      """
+      DESCRIBE CLUSTER;
+      """
+    Then the last command output contains
+      """
+      max_headers: 64
+      """
+
   Scenario: A node reads the options named for the service they configure and reports each value under that name
     Given a nervix-server process is started with these command-line options
       | option                                       | value                    |

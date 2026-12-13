@@ -233,6 +233,15 @@ class WorkflowTests(unittest.TestCase):
 
 
 class ControllerTests(unittest.TestCase):
+    def test_endpoint_check_refuses_the_response_from_another_service(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            check = deployment.DeploymentCheck(SERVER_TAG, REVISION, "amd64", root, root / "report")
+            response = subprocess.CompletedProcess([], 0, "200", "")
+            with mock.patch.object(check, "kubectl", return_value=response):
+                with self.assertRaisesRegex(ValueError, "pod/nervix-0 returned unexpected HTTP endpoint status"):
+                    check.check_endpoint_listeners()
+
     def test_public_tag_observation_uses_show_nodes_and_keeps_the_result(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             check = deployment.DeploymentCheck(IMAGE, REVISION, "amd64", Path(directory), Path(directory))
@@ -340,6 +349,8 @@ class ControllerTests(unittest.TestCase):
                     replaced = True
                 elif args[-1] == "ip":
                     output = "192.168.49.2\n"
+                elif args[-1] == "http://127.0.0.1:8080/operator-endpoint-probe":
+                    output = "404"
                 elif args[:2] == ("docker", "run"):
                     if args[-1] == "DESCRIBE CLUSTER;":
                         output = policy_description()
@@ -366,6 +377,17 @@ class ControllerTests(unittest.TestCase):
             self.assertEqual(identity["operator_source_revision"], "c" * 40)
             self.assertEqual(identity["server"], IMAGE)
             self.assertEqual(identity["operator"], OPERATOR_IMAGE)
+            self.assertEqual(json.loads((check.output / "endpoint-listeners.json").read_text()), {
+                f"pod/nervix-{i}": {"http_8080": 404, "https_8443_tcp": "connected"}
+                for i in range(3)
+            })
+            for i in range(3):
+                pod = f"pod/nervix-{i}"
+                commands_in_pod = [args for args in calls if "exec" in args and pod in args]
+                self.assertEqual([args[-1] for args in commands_in_pod], [
+                    "http://127.0.0.1:8080/operator-endpoint-probe",
+                    "exec 3<>/dev/tcp/127.0.0.1/8443",
+                ])
             commands = [args for args in calls if args[:2] == ("docker", "run")]
             self.assertEqual([args[-1] for args in commands], [
                 "SHOW CLUSTER STATUS;", "DESCRIBE CLUSTER;", "SHOW NODES FORMAT JSON;",

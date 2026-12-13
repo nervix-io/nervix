@@ -688,8 +688,8 @@ Feature: Resource-backed lookups
     And every node starts with execution-relay-encoded-bytes = 128KiB
     And every node starts with execution-relay-decoded-bytes = 128KiB
     And every node starts with execution-relay-scratch-bytes = 64KiB
-    And every node starts with http-body-bytes = 64KiB
-    And every node starts with listener-buffer-bytes = 8KiB
+    And every node starts with endpoint-http-max-request-body-bytes = 64KiB
+    And every node starts with public-listener-http1-buffer-bytes = 8KiB
     And a <cluster_size> node nervix cluster is started
     And node "node-1" has resource directory "zip_codes_dir" with file "zip_codes.jsonl" holding these lines, "@PAD@" written as 2048 KiB of padding
       """

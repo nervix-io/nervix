@@ -19191,6 +19191,57 @@ async fn when_emitter_enters_fault_mode(world: &mut ScenarioWorld, emitter: Stri
     world.cluster().fail_emitter_on_all_nodes(&emitter);
 }
 
+#[given(
+    expr = "the next forward from processor {string} to relay {string} in domain {string} is \
+            refused"
+)]
+#[when(
+    expr = "the next forward from processor {string} to relay {string} in domain {string} is \
+            refused"
+)]
+fn given_processor_forward_refused(
+    world: &mut ScenarioWorld,
+    processor: String,
+    relay: String,
+    domain: String,
+) {
+    let processor = expand_placeholders(world, &processor);
+    let relay = expand_placeholders(world, &relay);
+    let domain = expand_placeholders(world, &domain);
+    world
+        .cluster()
+        .refuse_next_processor_forward(&domain, &processor, &relay);
+}
+
+#[then(
+    expr = "the forward from processor {string} to relay {string} in domain {string} was refused"
+)]
+async fn then_processor_forward_was_refused(
+    world: &mut ScenarioWorld,
+    processor: String,
+    relay: String,
+    domain: String,
+) {
+    let processor = expand_placeholders(world, &processor);
+    let relay = expand_placeholders(world, &relay);
+    let domain = expand_placeholders(world, &domain);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        nervix_primitives::task::consume_budget().await;
+        if world
+            .cluster()
+            .processor_forward_refusal_fired(&domain, &processor, &relay)
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the named processor route did not reach its injected forward refusal in 30s"
+        );
+        nervix_primitives::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 #[when(expr = "emitter {string} enters stall mode")]
 async fn when_emitter_enters_stall_mode(world: &mut ScenarioWorld, emitter: String) {
     let emitter = expand_placeholders(world, &emitter);
