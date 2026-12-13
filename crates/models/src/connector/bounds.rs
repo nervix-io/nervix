@@ -411,7 +411,7 @@ mod tests {
                 DeclaredWait {
                     wait: "a request head",
                     bound: WaitBound::NodeSetting {
-                        setting: "listener-header-timeout",
+                        setting: "public-listener-http1-request-head-timeout",
                         expiry: "closes the connection without an answer",
                     },
                 },
@@ -428,7 +428,9 @@ mod tests {
                 DeclaredBuffer {
                     holds: "a request body",
                     bound: BufferBound::Bounded {
-                        capacity: BufferCapacity::NodeSetting("http-body-bytes"),
+                        capacity: BufferCapacity::NodeSetting(
+                            "endpoint-http-max-request-body-bytes",
+                        ),
                         overflow: BufferOverflow::RefuseOversized,
                     },
                 },
@@ -448,21 +450,21 @@ mod tests {
                 DeclaredWait {
                     wait: "a request head",
                     bound: WaitBound::NodeSetting {
-                        setting: "listener-header-timeout",
+                        setting: "public-listener-http1-request-head-timeout",
                         expiry: "closes the connection without an answer",
                     },
                 },
                 DeclaredWait {
                     wait: "a request body",
                     bound: WaitBound::NodeSetting {
-                        setting: "http-body-timeout",
+                        setting: "endpoint-http-request-body-timeout",
                         expiry: "refuses the request as timed out",
                     },
                 },
                 DeclaredWait {
                     wait: "the rest of a request body",
                     bound: WaitBound::NodeSetting {
-                        setting: "http-body-timeout",
+                        setting: "endpoint-http-request-body-timeout",
                         expiry: "refuses the request as timed out",
                     },
                 },
@@ -476,9 +478,9 @@ mod tests {
         assert_eq!(
             listener.node_settings(),
             BTreeSet::from([
-                "http-body-bytes",
-                "http-body-timeout",
-                "listener-header-timeout"
+                "endpoint-http-max-request-body-bytes",
+                "endpoint-http-request-body-timeout",
+                "public-listener-http1-request-head-timeout"
             ])
         );
         assert_eq!(listener.deadline_keys(), Vec::new());

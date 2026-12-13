@@ -57,26 +57,38 @@ the row acknowledgement accounting.
 Listener settings are local node capabilities. Startup logs the resolved values, and each node's
 committed `DESCRIBE CLUSTER` capability line includes the complete `listeners` record. Changing a
 flag requires restarting that node; it does not change Plexus or the cluster's graph definitions.
-Each public listener enforces its own connection ceiling, independently of placement and leadership.
+Set the graph endpoint addresses with `--endpoint-http-listen-addr` (default `0.0.0.0:8080`)
+and `--endpoint-https-listen-addr` (default `0.0.0.0:8443`). The same addresses receive WebSocket
+upgrades. An HTTPS endpoint presents the certificate configured for its `VHOST`. Each public
+listener enforces its own connection ceiling, independently of placement and leadership.
+
+The `--endpoint-*` bounds govern input to graph endpoints. The `--public-listener-*` controls
+have multiple owners. HTTP/1 controls apply to the graph endpoints, web console and observability
+server. The WebSocket write buffer applies to graph endpoints and the console. TCP connection,
+idle and keepalive controls also reach the native gRPC listener. The TLS handshake deadline applies
+to TLS on graph endpoints, the web console and native gRPC. Accept retry has a wider scope and
+also governs the interconnect. These HTTP/1 header limits govern transport parsing. The separate
+[committed request header limits](#committed-parameter-changes) govern the application headers
+that HTTP connectors may use.
 
 | Option | Default | Applies to |
 | --- | --- | --- |
-| `--listener-max-connections` | 1,024 | Each public TCP listener, including upgraded WebSockets and TLS handshakes |
-| `--listener-header-bytes` | 16 KiB | HTTP/1 request head and chunked trailers |
-| `--listener-max-headers` | 100, or fewer when `--listener-header-bytes` holds fewer header lines | Headers in one HTTP/1 request head or chunked trailer section |
-| `--listener-buffer-bytes` | 408 KiB | HTTP/1 read buffer, and the largest body copy made on the connection; minimum 8 KiB |
-| `--listener-header-timeout` | 30 s | Complete HTTP/1 request head |
-| `--listener-tls-timeout` | 10 s | HTTPS, console TLS and gRPC TLS handshake |
-| `--listener-idle-timeout` | 60 s | Accepted public I/O without read or write byte progress, except while an HTTP endpoint prepares a request's answer |
+| `--public-listener-max-connections` | 1,024 | Each public TCP listener, including upgraded WebSockets and TLS handshakes |
+| `--public-listener-http1-max-header-bytes` | 16 KiB | HTTP/1 request head and chunked trailers |
+| `--public-listener-http1-max-headers` | 100, or fewer when `--public-listener-http1-max-header-bytes` holds fewer header lines | Headers in one HTTP/1 request head or chunked trailer section |
+| `--public-listener-http1-buffer-bytes` | 408 KiB | HTTP/1 read buffer, and the largest body copy made on the connection; minimum 8 KiB |
+| `--public-listener-http1-request-head-timeout` | 30 s | Complete HTTP/1 request head |
+| `--public-listener-tls-handshake-timeout` | 10 s | HTTPS, console TLS and gRPC TLS handshake |
+| `--public-listener-io-idle-timeout` | 60 s | Accepted public I/O without read or write byte progress, except while an HTTP endpoint prepares a request's answer |
 | `--listener-accept-retry-delay` | 100 ms | Public and interconnect accepts after a node-local failure |
-| `--listener-http-keepalive` | true | HTTP/1 connection reuse |
-| `--http-body-bytes` | 32 MiB | Complete HTTP endpoint payload, including chunked input |
-| `--http-body-copy-bytes` | 64 KiB | Body bytes one cooperative unit of a body move copies before it yields, at most 64 KiB |
-| `--http-body-timeout` | 30 s | Complete HTTP input, including moving its body to a larger buffer |
-| `--http-refusal-drain-timeout` | 5 s | Transport drain after a completed HTTP input refusal |
-| `--websocket-message-bytes` | 64 MiB | Ingest endpoint WebSocket message |
-| `--websocket-frame-bytes` | 16 MiB | Ingest endpoint WebSocket frame |
-| `--websocket-write-buffer-bytes` | 128 KiB | Outgoing bytes an endpoint or console WebSocket collects before writing |
+| `--public-listener-http1-keepalive` | true | HTTP/1 connection reuse |
+| `--endpoint-http-max-request-body-bytes` | 32 MiB | Complete HTTP endpoint payload, including chunked input |
+| `--endpoint-http-request-body-copy-unit-bytes` | 64 KiB | Body bytes one cooperative unit of a body move copies before it yields, at most 64 KiB |
+| `--endpoint-http-request-body-timeout` | 30 s | Complete HTTP input, including moving its body to a larger buffer |
+| `--public-listener-http1-refusal-drain-timeout` | 5 s | Drain after an endpoint refuses an HTTP body or a cleartext endpoint, console or observability listener refuses an excess connection |
+| `--endpoint-websocket-max-message-bytes` | 64 MiB | Ingest endpoint WebSocket message |
+| `--endpoint-websocket-max-frame-bytes` | 16 MiB | Ingest endpoint WebSocket frame |
+| `--public-listener-websocket-write-buffer-bytes` | 128 KiB | Outgoing bytes an endpoint or console WebSocket collects before writing |
 | `--client-session-grpc-server-max-header-list-bytes` | 16 KiB | HTTP/2 header list |
 | `--client-session-grpc-server-max-handlers-per-connection` | 128 | Concurrent request handlers per gRPC connection |
 | `--client-session-grpc-server-request-handler-timeout` | 120 s | gRPC handler response deadline; an established streaming response keeps its lifetime |
@@ -88,22 +100,22 @@ Each public listener enforces its own connection ceiling, independently of place
 | `--client-session-grpc-server-max-error-reset-streams` | 1,024 | gRPC streams the listener resets for a client's protocol errors |
 | `--client-session-grpc-server-keepalive-ping-interval` | 30 s | HTTP/2 server ping interval |
 | `--client-session-grpc-server-keepalive-ping-timeout` | 20 s | HTTP/2 ping acknowledgement budget |
-| `--listener-tcp-keepalive-time` | 60 s | Kernel TCP keepalive idle time |
-| `--listener-tcp-keepalive-interval` | 10 s | Kernel keepalive probe interval |
-| `--listener-tcp-keepalive-retries` | 3 | Kernel unanswered probe count |
+| `--public-listener-tcp-keepalive-idle-time` | 60 s | Kernel TCP keepalive idle time |
+| `--public-listener-tcp-keepalive-probe-interval` | 10 s | Kernel keepalive probe interval |
+| `--public-listener-tcp-keepalive-probe-count` | 3 | Kernel unanswered probe count |
 
 Every option has the environment form `NERVIX_` followed by its uppercase name with underscores,
-for example `NERVIX_LISTENER_MAX_CONNECTIONS` and `NERVIX_HTTP_BODY_BYTES`. Counts and byte limits
+for example `NERVIX_PUBLIC_LISTENER_MAX_CONNECTIONS` and `NERVIX_ENDPOINT_HTTP_MAX_REQUEST_BODY_BYTES`. Counts and byte limits
 are positive and must fit their native protocol/admission representation. Deadlines are positive
 and representable by the monotonic clock. Kernel keepalive durations are whole seconds from 1
 through 32,767; the probe count is from 1 through 127, matching the native socket-option ranges.
 The HTTP/1 header default preserves the transport's 16 KiB trailer ceiling. Request heads also
 fit the configured read-buffer capacity.
 
-The shared HTTP/1 parser refuses a request head with more than `--listener-max-headers` headers
+The shared HTTP/1 parser refuses a request head with more than `--public-listener-http1-max-headers` headers
 with 431, including a WebSocket upgrade request; a chunked trailer section has the same count. The
 parser reserves one slot per allowed header for every request it reads, so the count is at most
-the header lines `--listener-header-bytes` holds at three bytes each, a one-byte name, its colon and
+the header lines `--public-listener-http1-max-header-bytes` holds at three bytes each, a one-byte name, its colon and
 a line feed, the shortest line RFC 9112 allows. A larger value refuses startup. The default is 100,
 or that number of lines when it is smaller: a request with more headers already exceeds the byte
 bound, so the default refuses nothing the byte bound admits.
@@ -114,7 +126,7 @@ receive windows bound what clients send ahead of the listener's reading: one str
 `--client-session-grpc-server-connection-receive-window-bytes`. Both are at most 2,147,483,647 bytes, the largest window HTTP/2
 can advertise, and the connection window is at least 65,535 bytes, the window RFC 9113 gives every
 new connection, which a receiver can only raise. Clients of the gRPC listener therefore hold at
-most `--listener-max-connections` connection windows of input on a node, 1 GiB at the defaults. Each
+most `--public-listener-max-connections` connection windows of input on a node, 1 GiB at the defaults. Each
 stream queues at most `--client-session-grpc-server-stream-send-buffer-bytes` of responses before it waits for its client, at
 most 4,294,967,295 bytes, so one connection queues at most `--client-session-grpc-server-max-streams-per-connection` times that. These
 bounds are declared rather than charged to the intake pool, and the startup memory check does not
@@ -125,10 +137,10 @@ ends a connection with `ENHANCE_YOUR_CALM` when its client resets more than
 `--client-session-grpc-server-max-pending-reset-streams` streams the listener has not accepted yet, or makes the listener
 reset more than `--client-session-grpc-server-max-error-reset-streams` streams for its protocol errors.
 
-An endpoint or console WebSocket collects up to `--websocket-write-buffer-bytes` of outgoing frames
+An endpoint or console WebSocket collects up to `--public-listener-websocket-write-buffer-bytes` of outgoing frames
 before writing them to its connection. A peer that stops reading holds at most that buffer, one
 more message and its 14-byte frame header: an endpoint socket's messages are at most
-`--websocket-message-bytes`, a console socket's one session frame. The socket refuses a message
+`--endpoint-websocket-max-message-bytes`, a console socket's one session frame. The socket refuses a message
 beyond that, and startup refuses a write buffer whose capacity does not fit the address space.
 Incoming frames are read in fixed 4 KiB chunks into storage that grows only to the frame being
 assembled, which the frame and message limits cap.
@@ -171,8 +183,8 @@ copy. From the second data frame on, the endpoint copies each frame into one bod
 arrives and releases the frame at once, so the connection keeps reusing its read buffer instead of
 holding one per read: the charge follows the body's size, however the network splits it. The body
 buffer is sized to a declared `Content-Length`; without one it doubles as frames arrive, up to
-`--http-body-bytes`. Every move runs on the connection's own task: a body of at most one read
-buffer moves at once, and a larger one moves in cooperative units of `--http-body-copy-bytes`, at
+`--endpoint-http-max-request-body-bytes`. Every move runs on the connection's own task: a body of at most one read
+buffer moves at once, and a larger one moves in cooperative units of `--endpoint-http-request-body-copy-unit-bytes`, at
 most 64 KiB each, yielding between them. Both allocations stay charged while the bytes move, and the
 final body keeps the charge for its own allocation until dispatch ends.
 
@@ -193,8 +205,10 @@ Input refusals admit no payload to the graph. Hyper completes the response and c
 side before a bounded transport drain discards residual bytes, so an ongoing upload cannot reset
 the connection before its client reads the refusal. The drain reuses the declared read-buffer
 capacity, retains the connection lease, and ends at peer closure, shutdown or
-`http-refusal-drain-timeout`. It does not parse HTTP or decode payloads; this follows the staged
-transport closure in [RFC 9112 §9.6](https://www.rfc-editor.org/rfc/rfc9112.html#section-9.6).
+`--public-listener-http1-refusal-drain-timeout`. Cleartext HTTP capacity refusals on the endpoint,
+console and observability listeners use the same drain timeout. The drain discards bytes without
+parsing HTTP or decoding payloads, as in the staged transport closure in
+[RFC 9112 §9.6](https://www.rfc-editor.org/rfc/rfc9112.html#section-9.6).
 An unfinished request
 head is closed at its header deadline; it is distinct from the body's 408 response. Existing route,
 quiesce and acknowledgement outcomes retain their own contracts.
@@ -1532,7 +1546,7 @@ describes, defaults included.
 | `--dns-cache-entries`, `--dns-positive-max-ttl`, `--dns-negative-max-ttl`, `--dns-hook-lookup-budget`, `--dns-address-family-policy`, `--dns-trust-negative-answers`, `--dns-concurrent-lookups` | node capability | name resolution |
 | `--interconnect-concurrent-handshakes` and the other [transport capacities](#transport-resolver-and-database-capacities) | node capability | interconnect transport |
 | `--interconnect-relay-batch-bytes`, `--interconnect-relay-decoded-bytes`, `--interconnect-bulk-chunk-bytes`, `--interconnect-bulk-receive-window` | node capability | peer receive bounds |
-| `--listener-*`, `--http-body-bytes`, `--http-body-copy-bytes`, `--http-body-timeout`, `--http-refusal-drain-timeout`, `--websocket-message-bytes`, `--websocket-frame-bytes`, `--client-session-grpc-server-max-header-list-bytes`, `--client-session-grpc-server-max-handlers-per-connection`, `--client-session-grpc-server-request-handler-timeout`, `--client-session-grpc-server-max-streams-per-connection`, `--client-session-grpc-server-keepalive-ping-interval`, `--client-session-grpc-server-keepalive-ping-timeout` | node capability | [listener bounds](#listener-bounds) |
+| `--public-listener-*`, `--listener-accept-retry-delay`, `--endpoint-http-max-request-body-bytes`, `--endpoint-http-request-body-copy-unit-bytes`, `--endpoint-http-request-body-timeout`, `--endpoint-websocket-max-message-bytes`, `--endpoint-websocket-max-frame-bytes`, `--client-session-grpc-server-max-header-list-bytes`, `--client-session-grpc-server-max-handlers-per-connection`, `--client-session-grpc-server-request-handler-timeout`, `--client-session-grpc-server-max-streams-per-connection`, `--client-session-grpc-server-keepalive-ping-interval`, `--client-session-grpc-server-keepalive-ping-timeout` | node capability | [listener bounds](#listener-bounds) |
 | `--vm-*`, `--wasm-stack-bytes`, `--wasm-memory-reservation-bytes`, `--udf-watchdog`, `--connector-retry-multiplier`, `--connector-retry-jitter-percent`, `--kafka-domain-assignment-retry`, `--connector-partition-topology-poll-interval`, `--syslog-intake-queue-capacity`, `--syslog-read-chunk-bytes` | node capability | [engine and connector host](#engine-and-connector-host-capabilities) |
 | `--state-inspection-max-rows`, `--state-inspection-max-sections`, `--state-inspection-read-timeout` | node capability | [state inspection](#state-inspection-capabilities) |
 | `--entity-labels-max-count`, `--entity-labels-max-key-bytes`, `--entity-labels-max-value-bytes`, `--entity-labels-max-bytes` | cluster parameter | [entity label limits](#entity-label-limits) |
