@@ -3,12 +3,14 @@
 //! Layer: engines and infrastructure.
 //!
 //! - **Owns.** Preparing a driver client locally from its address, authentication, the supplied
-//!   outward TLS policy and certificate trust settings. It builds and connects the prepared
-//!   client on request, configures one attempt per connection or operation, and carries typed
-//!   connection failures and broker refusals back to the caller, with the outcome an entity's
-//!   declaration gives a refusal.
-//! - **Depends on.** The connector contract's TLS configuration, typed client configuration
-//!   entries, the outcomes the Pulsar vocabulary declares, `error-stack` and `pulsar`.
+//!   outward TLS policy, certificate trust settings and the client's own receive limit. It builds
+//!   and connects the prepared client on request, configures one attempt per connection or
+//!   operation, carries typed connection failures and broker refusals back to the caller, with the
+//!   outcome an entity's declaration gives a refusal, and hands each receive-limit refusal the
+//!   driver reports to the instance's client stop.
+//! - **Depends on.** The connector contract's TLS configuration, client stop and offline refusal,
+//!   typed client configuration entries, the outcomes the Pulsar vocabulary declares,
+//!   `error-stack` and `pulsar`.
 //! - **Must not know.** Ingestors, emitters, topics, subscriptions, why a caller connects, or the
 //!   host's retry cadence.
 
@@ -24,20 +26,22 @@
     nervix::input(plans, reason = "the host supplies a validated connector plan")
 )]
 
-use std::{fmt, time::Duration};
+use std::{fmt, num::NonZeroU32, time::Duration};
 
+use arch_into::ArchInto as _;
 use error_stack::{Report, ResultExt as _};
 use nervix_connector::{
+    ClientReceiveLimitExceeded, ClientReceiveStop, OfflineClientConfigError,
     RustlsClientConfigProvider, ServerCertificateTrust, client_config_value, client_tls_paths,
     optional_bool_client_config_value, optional_client_config_value,
 };
 use nervix_models::{
     ClientConfigEntry, ConnectorKind, ConnectorOutcome, ExternalOutcomeDeclaration,
-    ExternalResponseCode,
+    ExternalResponseCode, PULSAR_MAX_MESSAGE_SIZE_KEY,
 };
 use pulsar::{
     Authentication, ConnectionRetryOptions, Error as PulsarError, OperationRetryOptions, Pulsar,
-    PulsarBuilder, TokioExecutor,
+    PulsarBuilder, ReceiveLimit, ReceiveLimitExceeded, TokioExecutor,
     error::{
         ConnectionError as PulsarConnectionError, ConsumerError as PulsarConsumerError,
         ProducerError as PulsarProducerError, ServiceDiscoveryError as PulsarServiceDiscoveryError,
@@ -183,13 +187,78 @@ impl PulsarClientError {
     }
 }
 
+/// Why a client's entries give it no receive limit the driver can keep.
+#[derive(Debug, Error)]
+#[error(
+    "'{key}' must be a positive byte count of at most {maximum}",
+    key = PULSAR_MAX_MESSAGE_SIZE_KEY,
+    maximum = u32::MAX
+)]
+pub struct PulsarReceiveSizeError;
+
+/// The largest message, in bytes, a client's connections take from a broker: its required
+/// `max_message_size`, which the driver's frame lengths and announced sizes count in.
+pub(super) fn receive_size(
+    config: &[ClientConfigEntry],
+) -> error_stack::Result<NonZeroU32, PulsarReceiveSizeError> {
+    let value = client_config_value(config, PULSAR_MAX_MESSAGE_SIZE_KEY, PULSAR)
+        .change_context(PulsarReceiveSizeError)?;
+    value
+        .parse::<NonZeroU32>()
+        .change_context(PulsarReceiveSizeError)
+}
+
+/// Checks, without a broker, that a client's entries give it a receive limit the driver can keep,
+/// before the client is committed.
+pub fn validate_client_configuration(
+    config: &[ClientConfigEntry],
+) -> error_stack::Result<(), OfflineClientConfigError> {
+    receive_size(config)
+        .change_context(OfflineClientConfigError::key(PULSAR_MAX_MESSAGE_SIZE_KEY))?;
+    Ok(())
+}
+
+/// The receive limit of `max_message_size` bytes, whose refusals end the instance `stop` belongs
+/// to, whichever operation of the client met them.
+fn receive_limit(max_message_size: NonZeroU32, stop: ClientReceiveStop) -> ReceiveLimit {
+    ReceiveLimit::new(max_message_size, move |exceeded| {
+        stop.stop(client_failure(exceeded));
+    })
+}
+
+/// The driver's refusal as the client failure the host reports.
+fn client_failure(exceeded: ReceiveLimitExceeded) -> ClientReceiveLimitExceeded {
+    match exceeded {
+        ReceiveLimitExceeded::Announced {
+            announced,
+            max_message_size,
+        } => ClientReceiveLimitExceeded::Announced {
+            announced: u64::from(announced),
+            maximum: max_message_size.arch_into(),
+        },
+        ReceiveLimitExceeded::Frame {
+            size,
+            max_frame_size,
+        } => {
+            let size: u64 = size.arch_into();
+            ClientReceiveLimitExceeded::Frame {
+                required: u128::from(size),
+                maximum: max_frame_size,
+            }
+        }
+    }
+}
+
 /// One connection a client's entries declare, with the operation timeout its user holds the driver
-/// to. Both directions connect through this, so they cannot disagree on how.
+/// to and the client stop of the instance it serves. Both directions connect through this, so they
+/// cannot disagree on how.
 pub(super) struct PulsarClientConnection<'a> {
     tls_policy: &'a nervix_connector::OutwardTlsPolicy,
     config: &'a [ClientConfigEntry],
     /// The time the driver gives one operation, or the driver's own 30 seconds when absent.
     operation_timeout: Option<Duration>,
+    /// Told of every connection the client's receive limit refuses.
+    receive_stop: ClientReceiveStop,
 }
 
 pub(super) struct PreparedPulsarClient {
@@ -197,6 +266,7 @@ pub(super) struct PreparedPulsarClient {
     authentication: Option<Authentication>,
     tls: Option<nervix_primitives::sync::StdArc<rustls::ClientConfig>>,
     operation_timeout: Option<Duration>,
+    receive_limit: ReceiveLimit,
 }
 
 impl PreparedPulsarClient {
@@ -213,7 +283,8 @@ impl PreparedPulsarClient {
             .with_operation_retry_options(PulsarClientConnection::operation_retry_options(
                 self.operation_timeout,
             ))
-            .with_outbound_channel_size(outbound_capacity());
+            .with_outbound_channel_size(outbound_capacity())
+            .with_receive_limit(self.receive_limit.clone());
         if let Some(auth) = &self.authentication {
             builder = builder.with_auth(auth.clone());
         }
@@ -229,11 +300,13 @@ impl<'a> PulsarClientConnection<'a> {
         config: &'a [ClientConfigEntry],
         operation_timeout: Option<Duration>,
         tls_policy: &'a nervix_connector::OutwardTlsPolicy,
+        receive_stop: ClientReceiveStop,
     ) -> Self {
         Self {
             tls_policy,
             config,
             operation_timeout,
+            receive_stop,
         }
     }
 
@@ -260,11 +333,14 @@ impl<'a> PulsarClientConnection<'a> {
         } else {
             None
         };
+        let max_message_size =
+            receive_size(self.config).change_context(PulsarClientError::Configuration)?;
         Ok(PreparedPulsarClient {
             address,
             authentication: self.authentication(),
             tls,
             operation_timeout: self.operation_timeout,
+            receive_limit: receive_limit(max_message_size, self.receive_stop.clone()),
         })
     }
 

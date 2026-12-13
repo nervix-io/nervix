@@ -25,7 +25,7 @@ Feature: Emitter batching configuration
       CREATE RELAY outgoing SCHEMA event UNPARAMETRIZED;
 
       CREATE KAFKA CLIENT kafka_main CONFIG { 'bootstrap.servers' = '127.0.0.1:9092' };
-      CREATE PULSAR CLIENT pulsar_main CONFIG { 'addr' = 'pulsar://127.0.0.1:6650' };
+      CREATE PULSAR CLIENT pulsar_main CONFIG { 'addr' = 'pulsar://127.0.0.1:6650', 'max_message_size' = 1048576 };
       CREATE RABBITMQ CLIENT rabbit_main CONFIG {
         'addr' = 'amqp://guest:guest@127.0.0.1:5672/%2f'
       };

@@ -2395,7 +2395,7 @@ does meanwhile:
 | Syslog | The kernel drops UDP datagrams beyond the socket's receive buffer; TCP and TLS connections fill the listener's 64-frame queue and then push back on their senders. |
 | Kafka | A consumer group's member pauses fetching and services its group through the hold hook, so it stays in its group; a domain-offset reader keeps its explicit assignment. |
 | Pulsar | The connection task answers the broker's pings, and the broker stops sending once the receiver queue's flow permits are spent. |
-| RabbitMQ | Heartbeats run on the client's own task. An acknowledged mode's prefetch bounds what the broker sends; under `NO ACK` Lapin's delivery queue keeps growing, without a bound. |
+| RabbitMQ | Heartbeats run on the client's own task. An acknowledged mode's prefetch bounds what the broker sends; under `NO ACK` Lapin stops reading the connection once its delivery queue holds the client's `no_ack_buffer_messages`, 8 by default, so TCP holds the broker back, and its heartbeats go on without counting the unread connection as a silent broker. |
 | MQTT | The driver leaves the next publish unread until the host asks for it. It continues to write keep-alive pings and requested acknowledgements. The broker and TCP govern unread publishes. |
 | Redis Pub/Sub | Nothing is read and no idle probe is sent: unread messages wait in the connection, where TCP holds Redis back. Redis closes the subscriber once its unsent messages pass its `client-output-buffer-limit`, and the ingestor subscribes again after its next read finds the connection closed. |
 | WebSocket client | The hold hook keeps reading, answering the server's pings and writing the client's own, and parks one data frame in a declared read-ahead that the next read hands over first. Once a frame is parked nothing further is read: unread frames stay with the transport, and a server that pings with a deadline can close the connection. The idle window restarts when reading resumes, so the held time is not counted as the peer's silence. |
@@ -2929,6 +2929,22 @@ refused credential (`AuthenticationError`), a role the broker does not authorize
 misconfiguration, which names a missing topic or subscription with the broker's answer beneath it.
 A `PROVISIONED` subscription that the ingestor's check finds missing is the same misconfiguration.
 
+### Pulsar client receive limit
+
+Every Pulsar connection a connector opens, for a lookup, a consumer, a producer or a partition
+inspection, keeps the client's required `max_message_size`, which the shared builder hands the
+driver with the instance's `ClientReceiveStop` from its host handle. The driver refuses a
+connection whose broker announces a larger `maxMessageSize` in its handshake, Pulsar's 5 MiB
+default when it announces none, and reads no frame above `max_message_size` and the 10 KiB of
+room a frame has for its command and metadata, whatever the broker announced. It reports either
+refusal to the stop handle before the operation that met it fails, so the host ends the ingestor
+or emitter instance with a typed client failure naming both sizes, `Announced` or `Frame`, even
+while the instance waits for a receipt or for nothing at all. The refusal is never a record's
+outcome and never retried: a consumer whose reconnection meets it ends with it, and neither
+connector maps it to a transport outcome of its own. A partition inspector's client keeps the same
+limit; its refused connection fails only that observation, since the ingestor's own client stops
+the ingestor.
+
 ### Pulsar subscription ownership
 
 A Pulsar ingestor's Model declares who owns its subscription, and its plan carries the declaration.
@@ -3073,8 +3089,11 @@ or its visibility timeout ended, so the rejection needs nothing more for it; an 
 fails on its side fails the rejection.
 
 RabbitMQ registers `NO ACK` as an automatically acknowledging AMQP consumer, with no `basic.qos`
-request and no later ACK or NACK traffic. Its existing Lapin delivery queue is unbounded without
-broker prefetch, and grows while a payload waits for a data-path permit. Closing the
+request and no later ACK or NACK traffic. With no broker prefetch to bound it, the connector bounds
+its Lapin delivery queue through the driver's `with_max_buffered_deliveries`, set from the client's
+`no_ack_buffer_messages`: once the queue holds that many deliveries, Lapin parses and reads nothing
+more from the connection, so TCP holds the broker back, until the ingestor took half of them. The
+acknowledged modes leave the queue to their prefetch. Closing the
 connection drops any auto-acknowledged deliveries it still held, and
 there is no transport position to recover. The gathered batch itself is bounded by the host's
 request: one delivery under `NO ACK` or `ACK SEQUENTIAL`, and at most the parallel maximum otherwise.

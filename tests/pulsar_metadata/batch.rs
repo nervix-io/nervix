@@ -74,7 +74,7 @@ async fn publish(address: SocketAddr, topic: &str, producer: &str) -> CommandSen
     let socket = TcpStream::connect(address)
         .await
         .assured("the real fixture broker accepts its batch producer");
-    let mut connection = Framed::new(socket, Codec);
+    let mut connection = Framed::new(socket, Codec::default());
     send(
         &mut connection,
         BaseCommand {

@@ -727,6 +727,7 @@ impl Runtime {
             }
             ModelKind::Ingestor
             | ModelKind::Reingestor
+            | ModelKind::Parametrizer
             | ModelKind::Inferencer
             | ModelKind::Junction
             | ModelKind::Correlator

@@ -288,6 +288,12 @@ ownership. The scheduler balances primary counts across eligible cluster nodes b
 ordinary assignment load, then uses round-robin ordering to break ties. Replicas do not count as
 additional active consumers. Existing live assignments remain sticky.
 
+Each parametrizer also has one scheduled ownership unit per partition. The scheduler places it
+after the existing relay and processor units and prefers the relay owners of the same partition;
+this does not move those existing units. Its registry has the configured state replicas and moves
+with a unit handoff or failover. The parametrizer unit is internal and is omitted from
+`SHOW CLUSTER STATUS` and ordinary `DESCRIBE` placement output.
+
 A hard identity group is placed independently for each partition index, so corresponding relay and
 processor partitions stay together while different groups can spread. Soft policies also score
 corresponding units. Upstream locality favors matching partition owners. Failover and drain move

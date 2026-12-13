@@ -89,20 +89,18 @@ Feature: MAX BRANCHES is a parametrizer's total, and each partition holds its sh
       """
       DESCRIBE RELAY notifications WHERE (tenant = 'acme');
       """
-    # The ingestor's route on node-1 evicted eta alone: acme stayed, so its second record created
-    # nothing and evicted nothing.
-    And node "node-1" observability metric "nervix_branch_evictions_total" with labels eventually equals 1
+    # The scheduled owner evicted eta alone: acme stayed, so its second record created nothing
+    # and evicted nothing. The owner may be on another node, so inspect the cluster total.
+    And cluster observability metric "nervix_branch_evictions_total" with labels eventually totals 1
       """
       domain="{{domain}}"
       parametrizer="by_tenant"
-      physical_node_id="node-1"
       reason="lru"
       """
-    And node "node-1" observability metric "nervix_branches" with labels eventually equals 2
+    And cluster observability metric "nervix_branches" with labels eventually totals 2
       """
       domain="{{domain}}"
       parametrizer="by_tenant"
-      physical_node_id="node-1"
       """
 
     Examples:
@@ -184,11 +182,11 @@ Feature: MAX BRANCHES is a parametrizer's total, and each partition holds its sh
       """
       DESCRIBE RELAY notifications WHERE (tenant = 'beta');
       """
-    And node "node-1" observability metric "nervix_branches" with labels eventually equals 3
+    # Owners may run on different nodes; the three live branches belong to the cluster.
+    And cluster observability metric "nervix_branches" with labels eventually totals 3
       """
       domain="{{domain}}"
       parametrizer="by_tenant"
-      physical_node_id="node-1"
       """
 
     Examples:

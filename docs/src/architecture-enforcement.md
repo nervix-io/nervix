@@ -401,6 +401,10 @@ resolved operation and reason across configurations. `just ratchet --show timer_
 lists the remaining sites. Removing a poll also removes its expectation and updates the
 baseline.
 
+When an existing expected wait moves with its owner, record its old and new identities in
+`timer_expectation_renames` in `debt-baseline.json`. The gate requires a one-for-one replacement
+with the same resolved operation and reason; the move does not add a wait or raise the count.
+
 The check runs for each declared compiler configuration, including the browser and `testing`.
 Test targets, `cfg(test)` modules and harness packages are outside the rule. A fault delay
 compiled with `testing` in a product owner declares what it simulates.
