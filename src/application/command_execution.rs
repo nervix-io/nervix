@@ -46,7 +46,7 @@ use nervix_primitives::{
     sync::{Mutex as AsyncMutex, OwnedMutexGuard, StdArc, StdWeak},
 };
 use thiserror::Error;
-use tracing::warn;
+use tracing::{debug, warn};
 
 use super::{
     authentication::{prepare_user_record, verify_password_credential},
@@ -665,11 +665,18 @@ impl SessionServiceImpl {
         {
             // The admitted command's password was inside the password profile, so a retried
             // password outside it cannot be the same and costs no password work.
-            let Ok(password) = UserPassword::try_from(create.body.password.clone()) else {
-                return Err(Box::new(conflicting_reference(
-                    reference,
-                    CommandExecutionRequestConflict::Content,
-                )));
+            let password = match UserPassword::try_from(create.body.password.clone()) {
+                Ok(password) => password,
+                Err(error) => {
+                    debug!(
+                        error = %format_args!("{error:#}"),
+                        "the retried password is outside the password profile"
+                    );
+                    return Err(Box::new(conflicting_reference(
+                        reference,
+                        CommandExecutionRequestConflict::Content,
+                    )));
+                }
             };
             let verified = verify_password_credential(
                 self.inner.runtime.executor(),
