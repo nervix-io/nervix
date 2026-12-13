@@ -42,6 +42,16 @@ fn an_append_that_lands_exactly_on_the_threshold_crosses_it() {
 }
 
 #[test]
+fn a_batch_crosses_the_threshold_only_from_below_it_however_large_the_batch() {
+    let size = LogSize::opened(0, THRESHOLD);
+    assert!(size.crosses_snapshot_threshold(THRESHOLD - 1, u64::MAX));
+    assert!(size.crosses_snapshot_threshold(0, THRESHOLD));
+    assert!(!size.crosses_snapshot_threshold(0, THRESHOLD - 1));
+    assert!(!size.crosses_snapshot_threshold(THRESHOLD, u64::MAX));
+    assert!(!size.crosses_snapshot_threshold(u64::MAX, 1));
+}
+
+#[test]
 fn a_seal_that_leaves_the_appended_bytes_below_the_threshold_lets_the_next_crossing_announce() {
     let size = LogSize::opened(0, THRESHOLD);
     size.appended(120, 120);

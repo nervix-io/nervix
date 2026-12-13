@@ -123,9 +123,12 @@ impl LogSize {
 
     /// Whether adding `bytes` to `before` appended bytes takes them from below the threshold to it.
     fn crosses_snapshot_threshold(&self, before: u64, bytes: u64) -> bool {
-        // A count that saturates is past every threshold.
-        before < self.snapshot_byte_threshold
-            && before.saturating_add(bytes) >= self.snapshot_byte_threshold
+        // The bytes the threshold still lacked before this batch. There are none when it was
+        // already reached, so only the batch that reaches it crosses it.
+        match self.snapshot_byte_threshold.checked_sub(before) {
+            Some(0) | None => false,
+            Some(missing) => bytes >= missing,
+        }
     }
 
     /// Announcements of the appended bytes crossing the snapshot byte threshold, from now on.
