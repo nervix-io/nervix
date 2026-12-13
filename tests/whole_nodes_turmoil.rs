@@ -22,9 +22,12 @@ use std::{
     time::{Duration, UNIX_EPOCH},
 };
 
-use arrow_array::{Int64Array, RecordBatch};
+use arrow_array::{Int64Array, RecordBatch, StringArray};
 use meticulous::{OptionExt as _, ResultExt as _};
-use nervix_client_core::{Client, CommandOutcome, ConnectOptions, ProducerOutcome};
+use nervix_client_core::{
+    Client, CommandOutcome, ConnectOptions, EmitterConsumer, Producer, ProducerOutcome,
+    SubmissionId,
+};
 use nervix_client_wire::{
     CellView, Leadership, StateInspectionPage, StateInspectionResult, StateInspectionUnit,
 };
@@ -32,7 +35,8 @@ use nervix_dns::{DnsResolver, DnsSettings};
 use nervix_interconnect::TransportEntropy;
 use nervix_model_harness::turmoil;
 use nervix_models::{
-    ClientProducerLimits, ClusterNodeName, DomainName, NodeEndpoint, ParseAsType, SchemaField,
+    ClientConsumerLimits, ClientProducerLimits, ClusterNodeName, DomainName, NodeEndpoint,
+    ParseAsType, SchemaField,
 };
 use nervix_primitives::{
     net::TcpStream,
@@ -40,6 +44,7 @@ use nervix_primitives::{
     task::{AbortOnDropHandle, consume_budget, spawn},
     time::{Instant, sleep, sleep_until, system_time, timeout},
 };
+use nervix_recovery::Discarded as _;
 use nervix_server::{
     ConfiguredFaultInjection, SchedulerMode,
     application::{Application, NodeIdentity, NodeSettings, SimulationSeeds},
@@ -130,6 +135,22 @@ fn whole_nodes_replicate_a_resource_after_source_loss_leader_change_and_rejoin()
 }
 
 #[test]
+fn whole_nodes_forward_consumers_both_ways_between_two_full_nodes() {
+    Scenario {
+        name: "consumers forwarded both ways between two full nodes",
+        fault_plan: "none; a client emitter on node-1 and one on node-2 fill their nodes' bulk \
+                     pools with deliveries for a consumer that reads each through the other node, \
+                     then both consumers read every delivery",
+        seeds: &[41],
+    }
+    .check(configuration, |run| {
+        Fixture::new()
+            .assured("the simulation provisions node directories and certificates")
+            .run(run, Check::ForwardedConsumers)
+    });
+}
+
+#[test]
 fn whole_nodes_join_after_resource_upload_fetches_the_committed_version() {
     Scenario {
         name: "a node joining after an upload fetches the committed version",
@@ -188,6 +209,7 @@ enum Check {
     ClockWrite,
     Resources,
     ResourceJoin,
+    ForwardedConsumers,
     Placement,
 }
 
@@ -320,7 +342,7 @@ impl Fixture {
             });
         };
         match check {
-            Check::Start => run.simulate(setup),
+            Check::Start | Check::ForwardedConsumers => run.simulate(setup),
             Check::Disrupt
             | Check::ClockWrite
             | Check::Resources
@@ -379,6 +401,9 @@ impl Fixture {
         };
         if identity.allow_bootstrap && first_start {
             settings.parameter_seeds.password_iterations = Some(1);
+        }
+        if check == Check::ForwardedConsumers {
+            settings.execution.bulk_memory_bytes = Some(ByteUnit::Mebibyte(FORWARDED_BULK_MIB));
         }
         if matches!(check, Check::Resources | Check::Placement) {
             settings.operational.control_plane = nervix_models::ControlPlaneCapabilities::resolve(
@@ -466,6 +491,9 @@ async fn exercise(
                 leader,
             )
             .await;
+        }
+        Check::ForwardedConsumers => {
+            return forwarded_consumers_plan(trace, &first, &second).await;
         }
         Check::Placement => return placement_fault_plan(trace, faults, pauses, leader).await,
         Check::Start | Check::Disrupt => {}
@@ -816,6 +844,262 @@ async fn check_session_response_date(node: &str) -> io::Result<()> {
         )));
     }
     Ok(())
+}
+
+/// The bulk pool of every node in the forwarded consumer check: the smallest whole number of
+/// mebibytes that holds a sealed snapshot section's working set beside one body chunk, which every
+/// node's startup preflight requires, and eight of its deliveries fill it.
+const FORWARDED_BULK_MIB: u64 = 17;
+/// The padding of each row, so that a delivery of one row takes two mebibytes.
+const FORWARDED_PADDING_BYTES: usize = 2 * 1024 * 1024;
+/// The rows each producer sends, more than one node's bulk pool holds deliveries of, which its
+/// ingestor's route collects into one relay batch within the relay batch bound.
+const FORWARDED_ROWS: i64 = 10;
+/// The deliveries one node's bulk pool holds: eight two-mebibyte payloads and their Arrow framing
+/// fit seventeen mebibytes, and a ninth does not.
+const FORWARDED_FULL: &str = "retained batches: 8";
+
+/// Two client emitters, each sending one row per delivery and keeping several attempts outstanding.
+/// Each ingestor's route collects what its producer submits into one relay batch: an emitter that
+/// waits for its application's ACK takes the next batch of its relay only once every message of the
+/// one before is confirmed, and one submission carries no more than one session frame, so only a
+/// relay batch of many submissions brings an emitter more deliveries than its node's bulk pool holds.
+const FORWARDED_GRAPH: &str = "
+    CREATE SCHEMA reading ( reading_id I64, padding STRING );
+    CREATE RELAY east SCHEMA reading UNPARAMETRIZED;
+    CREATE RELAY west SCHEMA reading UNPARAMETRIZED;
+    CREATE CLIENT PRODUCER INGESTOR east_in FROM SCHEMA reading
+        MODE ACK PARALLEL MAX 16 ACK TIMEOUT 5m RETRY POLICY BACKOFF 100ms MAX 1s
+        ON QUIESCE SUSPEND
+        TIMESTAMP NOW TO east INHERIT ALL UNPARAMETRIZED FLUSH EACH 5s MAX BATCH SIZE 24MiB;
+    CREATE CLIENT PRODUCER INGESTOR west_in FROM SCHEMA reading
+        MODE ACK PARALLEL MAX 16 ACK TIMEOUT 5m RETRY POLICY BACKOFF 100ms MAX 1s
+        ON QUIESCE SUSPEND
+        TIMESTAMP NOW TO west INHERIT ALL UNPARAMETRIZED FLUSH EACH 5s MAX BATCH SIZE 24MiB;
+    CREATE CLIENT CONSUMER EMITTER east_out FROM east TO SCHEMA reading
+        MODE ACK PARALLEL MAX 16 ACK TIMEOUT 5m RETRY POLICY BACKOFF 100ms MAX 1s
+        INHERIT ALL BATCH MAX MESSAGES 1 MAX SIZE 4MiB FLUSH IMMEDIATE;
+    CREATE CLIENT CONSUMER EMITTER west_out FROM west TO SCHEMA reading
+        MODE ACK PARALLEL MAX 16 ACK TIMEOUT 5m RETRY POLICY BACKOFF 100ms MAX 1s
+        INHERIT ALL BATCH MAX MESSAGES 1 MAX SIZE 4MiB FLUSH IMMEDIATE;
+";
+
+fn reading_fields() -> Vec<SchemaField> {
+    let field = |name: &str, ty| SchemaField {
+        name: name.parse().assured("the fixture column name is valid"),
+        ty,
+        optional: false,
+        sensitive: false,
+    };
+    vec![
+        field("reading_id", ParseAsType::I64),
+        field("padding", ParseAsType::String),
+    ]
+}
+
+/// Runs `east_out` on node-1 and `west_out` on node-2 and reads each through the other node, so
+/// each node serves a consumer of the emitter the other runs. Both emitters fill their nodes' bulk
+/// pools with deliveries before either consumer reads; the east consumer then reads all of its
+/// deliveries while node-2's pool is still full of west's, and the west consumer after it. Every
+/// row arrives once, and every batch the producers sent completes.
+async fn forwarded_consumers_plan(
+    trace: SemanticTrace,
+    first: &Client,
+    second: &Client,
+) -> io::Result<()> {
+    command(first, "CREATE UNPACED DOMAIN replay_domain;").await?;
+    first.set_domain(Some(domain())).await;
+    second.set_domain(Some(domain())).await;
+    command(first, "BEGIN;").await?;
+    command(first, FORWARDED_GRAPH).await?;
+    command(first, "COMMIT;").await?;
+    command(first, "START;").await?;
+    command(
+        first,
+        "RELOCATE EMITTER east_out ONTO NODE node-1 IGNORE PREFERENCES;",
+    )
+    .await?;
+    command(
+        first,
+        "RELOCATE EMITTER west_out ONTO NODE node-2 IGNORE PREFERENCES;",
+    )
+    .await?;
+    let east = open_forwarded(second, first, "east_out").await?;
+    let west = open_forwarded(first, second, "west_out").await?;
+    trace.record(
+        "observer",
+        "each emitter's consumer reads through the node that runs the other",
+    );
+    let (east_producer, east_sent) = send_rows(first, "east_in").await?;
+    let (west_producer, west_sent) = send_rows(second, "west_in").await?;
+    wait_for_description(first, "east_out", FORWARDED_FULL).await?;
+    wait_for_description(first, "west_out", FORWARDED_FULL).await?;
+    trace.record(
+        "observer",
+        "both emitters hold as many deliveries as their nodes' bulk pools allow",
+    );
+    let east_read = read_every_row(&east).await?;
+    trace.record(
+        "observer",
+        "the east consumer read every row through node-2",
+    );
+    let west_read = read_every_row(&west).await?;
+    trace.record(
+        "observer",
+        "the west consumer read every row through node-1",
+    );
+    let expected = (0..FORWARDED_ROWS).collect::<Vec<_>>();
+    if east_read != expected || west_read != expected {
+        return Err(io::Error::other(format!(
+            "every row arrives once: east read {east_read:?}, west read {west_read:?}"
+        )));
+    }
+    for (producer, sent) in [(east_producer, east_sent), (west_producer, west_sent)] {
+        for submission in sent {
+            consume_budget().await;
+            let outcome = producer
+                .rejoin(submission)
+                .await
+                .map_err(|report| io::Error::other(report.into_error()))?;
+            if outcome != ProducerOutcome::Completed {
+                return Err(io::Error::other(format!(
+                    "a producer batch did not complete: {outcome:?}"
+                )));
+            }
+        }
+    }
+    trace.record("observer", "every batch both producers sent completed");
+    Ok(())
+}
+
+/// Opens a consumer of `emitter` through `serving`'s session, once the emitter runs on another node
+/// than `serving`'s: until the relocation reached it, an open may attach on `serving` itself, which
+/// the emitter's description shows, and is opened again.
+async fn open_forwarded(
+    serving: &Client,
+    describing: &Client,
+    emitter: &str,
+) -> io::Result<EmitterConsumer> {
+    let limits = ClientConsumerLimits {
+        batches: NonZeroU32::new(16).assured("sixteen is positive"),
+        bytes: NonZeroU64::new(8 * 1024 * 1024).assured("the window holds a delivery"),
+    };
+    timeout(READY, async {
+        loop {
+            consume_budget().await;
+            let name = emitter.parse().assured("the fixture emitter name is valid");
+            if let Ok(consumer) = serving
+                .subscribe_emitter(domain(), name, reading_fields(), limits)
+                .await
+            {
+                // The executing node counts a forwarded consumer before it answers the open.
+                let description =
+                    command(describing, &format!("DESCRIBE EMITTER {emitter};")).await;
+                if let Ok(description) = description
+                    && description.message.contains("forwarded consumers: 1")
+                {
+                    return consumer;
+                }
+                consumer
+                    .close()
+                    .await
+                    .discarded("an open that attached on the serving node is opened again");
+            }
+            sleep(POLL).await;
+        }
+    })
+    .await
+    .map_err(|_| {
+        io::Error::other(format!(
+            "{emitter} never had a consumer served through another node"
+        ))
+    })
+}
+
+/// Opens a producer of `ingestor` and submits one row per batch, `0` up to [`FORWARDED_ROWS`],
+/// without waiting for any of them to complete. The ingestor's route collects them into one relay
+/// batch, whose rows their emitter sends as a delivery each, so its node fills as far as its bulk
+/// pool allows.
+async fn send_rows(client: &Client, ingestor: &str) -> io::Result<(Producer, Vec<SubmissionId>)> {
+    let limits = ClientProducerLimits {
+        batches: NonZeroU32::new(16).assured("sixteen is positive"),
+        bytes: NonZeroU64::new(24 * 1024 * 1024).assured("the window holds every row"),
+    };
+    let name = ingestor
+        .parse()
+        .assured("the fixture ingestor name is valid");
+    let producer = client
+        .open_ingestor(domain(), name, reading_fields(), limits)
+        .await
+        .map_err(|report| io::Error::other(report.into_error()))?;
+    let mut sent = Vec::new();
+    for reading in 0..FORWARDED_ROWS {
+        consume_budget().await;
+        let columns: Vec<arrow_array::ArrayRef> = vec![
+            StdArc::new(Int64Array::from(vec![reading])),
+            StdArc::new(StringArray::from(vec!["p".repeat(FORWARDED_PADDING_BYTES)])),
+        ];
+        let rows = RecordBatch::try_new(StdArc::new(producer.arrow_schema()), columns)
+            .map_err(io::Error::other)?;
+        let batch = producer
+            .batch(&rows)
+            .map_err(|report| io::Error::other(report.into_error()))?;
+        let submission = producer
+            .submit(batch)
+            .await
+            .map_err(|report| io::Error::other(report.into_error()))?;
+        sent.push(submission);
+    }
+    Ok((producer, sent))
+}
+
+/// Reads and acknowledges [`FORWARDED_ROWS`] deliveries, and returns their readings in order.
+async fn read_every_row(consumer: &EmitterConsumer) -> io::Result<Vec<i64>> {
+    let mut readings = Vec::new();
+    while readings.len() < usize::try_from(FORWARDED_ROWS).assured("ten rows fit usize") {
+        consume_budget().await;
+        let delivery = timeout(READY, consumer.next_batch())
+            .await
+            .map_err(|_| io::Error::other("a delivery never reached its consumer"))?
+            .map_err(|report| io::Error::other(report.into_error()))?
+            .ok_or_else(|| io::Error::other("the consumer ended before every row arrived"))?;
+        let rows = delivery
+            .record_batch()
+            .map_err(|report| io::Error::other(report.into_error()))?;
+        let column = rows
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .ok_or_else(|| io::Error::other("the reading column is I64"))?;
+        readings.extend(column.values().iter().copied());
+        delivery
+            .ack()
+            .await
+            .map_err(|report| io::Error::other(report.into_error()))?;
+    }
+    readings.sort_unstable();
+    Ok(readings)
+}
+
+/// Waits until `DESCRIBE EMITTER emitter` reports `line`.
+async fn wait_for_description(client: &Client, emitter: &str, line: &str) -> io::Result<()> {
+    timeout(READY, async {
+        loop {
+            consume_budget().await;
+            if let Ok(outcome) = command(client, &format!("DESCRIBE EMITTER {emitter};")).await
+                && outcome.message.contains(line)
+            {
+                return;
+            }
+            sleep(POLL).await;
+        }
+    })
+    .await
+    .map_err(|_| {
+        io::Error::other(format!(
+            "DESCRIBE EMITTER {emitter} never reported '{line}'"
+        ))
+    })
 }
 
 async fn resource_join_plan(

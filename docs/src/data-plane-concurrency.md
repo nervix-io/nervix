@@ -1073,12 +1073,7 @@ nothing in the loop and run there.
 Data work still waits in the loop in one place: a batch handed to a branch whose input is full waits
 for room as backpressure, and the loop answers nothing meanwhile. [Primitives: Keep a processor unit
 answering its commands while a batch waits for room in a full branch](https://app.clickup.com/t/86bd8azzr)
-removes it once every branch reads its own relay channel. One other owner still serves both planes
-from one task, with the task that splits it: a client session's ordered lane, where a consumer open
-served through another node waits for room for its window in that node's `bulk` pool, and the
-session's later requests, commands included, wait behind it until room frees or the session ends
-([its task](https://app.clickup.com/t/86bd91e5q);
-[Two Lanes](./client-session-protocol.md#two-lanes)).
+removes it once every branch reads its own relay channel.
 
 A processor branch's task answers its commands beside the event it runs: a batch, a tick, a retry of
 messages parked on materialized state, a force flush, or a checkpoint's own work. It takes its
@@ -2122,13 +2117,13 @@ The actor keeps only a bounded queue of completed references for duplicate ACK r
 A retained payload holds a charge on the emitter node's `bulk` pool, taken by a waiting
 reservation when the emitter publishes it, until application settlement or cancellation, and its
 prepared Arrow bytes and source members remain owned by the emitter host until the result is
-applied. A consumer attached through another node holds its window in its serving node's `bulk`
-pool from its open, taken while it holds nothing, so relaying a delivery never waits for memory;
-the open's wait for it ends when its session ends. Both `bulk` charges stand in for the removed
-consumer node credit: the serving node's window until [Client consumers: Relay a forwarded
-consumer's deliveries as its client reads them](https://app.clickup.com/t/86bd91e5q) removes it,
-and the emitter node's charge until [Node Memory 07](https://app.clickup.com/t/86bd821tg) removes
-the `bulk` pool. A session's consumer count and
+applied. That charge stands in for the removed consumer node credit until
+[Node Memory 07](https://app.clickup.com/t/86bd821tg) removes the `bulk` pool. A consumer attached
+through another node takes no charge on its serving node, and relaying a delivery there never waits
+for memory: the serving node's relay asks the executing node for one delivery at a time, the next
+only once the client took the last one, with that delivery's place in the client's queue of one
+reserved meanwhile, and it reads the consumer stream at all times, so the settlements' answers on
+that stream never wait behind a delivery. A session's consumer count and
 window use one short mutex; neither that mutex nor a runtime map guard
 crosses an await. A consumer read uses an asynchronous receiver lock only for that consumer; it
 cannot hold the session receive loop or the ordered command lane. Settlement is a concurrent

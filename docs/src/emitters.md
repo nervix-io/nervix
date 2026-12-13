@@ -614,11 +614,11 @@ emitter keeps its existing earlier source boundary. There is no durable consumer
 delivery history: an owner loss can require upstream replay, and a lost ACK can duplicate an
 application effect.
 
-`DESCRIBE EMITTER` reports active consumers, forwarded consumers and their granted credit,
-retained batches and IPC bytes, the forwarded subset of that retained work, assigned batches still
-awaiting application processing, retries, application ACKs, and application rejections. Retained
-work and forwarding counts describe the executing node's current owner generation; outcome
-counters remain on that node across emitter restarts.
+`DESCRIBE EMITTER` reports active consumers, forwarded consumers, retained batches and IPC bytes,
+the forwarded subset of that retained work, assigned batches still awaiting application processing,
+retries, application ACKs, and application rejections. Retained work and forwarding counts describe
+the executing node's current owner generation; outcome counters remain on that node across emitter
+restarts.
 
 ### HTTP request configuration
 

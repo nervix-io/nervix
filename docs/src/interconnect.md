@@ -2776,43 +2776,53 @@ node opens one `client_consumer_stream` duplex stream for that attachment on the
 shared subquota. The opening request names the authenticated serving node, domain, emitter, exact
 schema fields, granted window and the largest delivery chunk the serving node takes in one frame.
 The owner checks the peer identity and attaches to its local emitter endpoint before replying
-`Opened` with the endpoint description or `Refused` with a typed cause. The owner reserves nothing
-for the window: it charges each delivery to its `bulk` pool when its emitter prepares it, until the
-application settles it. The serving node has reserved the window in its own `bulk` pool before it
-opened the stream, waiting for room rather than refusing, and every delivery it relays is counted
-against that reservation, so relaying never waits for memory. A relay that waited could deadlock
-two nodes whose consumers read through each other: each pool full of deliveries that wait for the
-other node to relay them.
+`Opened` with the endpoint description or `Refused` with a typed cause. Neither node reserves
+memory for the window. The owner charges each delivery to its `bulk` pool when its emitter prepares
+it, until the application settles it. The serving node sets nothing aside: it sends `Fetch` to ask
+for one delivery, and asks for the next only once its client took the last one. It therefore holds
+at most one delivery its client has not read, outside every pool, at most the emitter's batch
+maximum, which the granted window holds. The owner sends a delivery only when asked, and every
+other attempt it assigned to the consumer waits on the owner, retained by its emitter; an attempt's
+`ACK TIMEOUT` runs from that assignment, as for a consumer on the owner's own node. The serving node
+reserves a delivery's place in its client's queue when it asks for the delivery, so relaying never
+waits for memory, and it reads the stream at all times. A serving node that stopped reading while
+its client was slow would leave the answers to the client's settlements behind the next delivery,
+and the stream's unread bytes would count against its connection's receive window, which four
+stalled streams fill at the default stream and connection windows, holding up every other stream of
+that connection.
 
 The owner sends each attempt's identity, fresh ACK reference, source relay, opaque branch
-fingerprint, member count, execution snapshot and total byte count before its Arrow IPC bytes,
-which it splits into ordered chunks charged by the relay pool. Every chunk frame stays within what
-both nodes carry, as a producer link's frames do. A chunk is at most 1 MiB, never more than the
-serving node announced, and never more than the owner's own relay encoded limit carries beside a
+fingerprint, member count, execution snapshot and total byte count before its Arrow IPC bytes, which
+it splits into ordered chunks charged by the relay pool. Every chunk frame stays within what both
+nodes carry, as a producer link's frames do. A chunk is at most 1 MiB, never more than the serving
+node announced, and never more than the owner's own relay encoded limit carries beside a
 `DeliveryChunk` frame's envelope, which the frame's archived layout fixes. The serving node
 announces 1 MiB, or less when its committed relay batch bound carries less beside that envelope.
-Both bounds carry at least one byte beside that envelope, since a node whose bounds cannot
-refuses to start, as [Client Producer Links](#client-producer-links) describes.
-The serving node checks the announced length against the grant, refuses a chunk larger than it
-announced as a break of the stream contract, and reassembles one delivery before answering a
-client read. It sends `Settle` frames with a stream-local correlation key and receives
-one typed result for each; an independent writer keeps settlement and heartbeat sends from
-blocking response reads. The opening request and the owner's first answer announce their
+Both bounds carry at least one byte beside that envelope, since a node whose bounds cannot refuses
+to start, as [Client Producer Links](#client-producer-links) describes. The serving node checks that
+a delivery was asked for and that its announced length is within the emitter's batch maximum,
+refuses a chunk larger than it announced as a break of the stream contract, and reassembles one
+delivery before answering a client read. It sends `Settle` frames with a stream-local correlation
+key and receives one typed result for each; an independent writer keeps settlement and heartbeat
+sends from blocking response reads. The opening request and the owner's first answer announce their
 respective heartbeat intervals. Each receiver tolerates five of the peer's intervals without
-traffic; each sender uses its own interval. The two-second default therefore tolerates ten
-seconds of silence, while mixed intervals remain independent in both directions. Stream-open
-deadlines and the owner-answer and serving-writer capacities are node capabilities. One captured open deadline covers both transport setup and the first answer; silence expiry follows the peer's announced cadence independently of the local send timer.
-A lost stream detaches the owner's consumer, revokes its attempts and
-allows the retained batches to be reassigned. Output and ACK state stay volatile, so an owner
-loss can require upstream replay. [Client Session
+traffic; each sender uses its own interval. The two-second default therefore tolerates ten seconds
+of silence, while mixed intervals remain independent in both directions. Stream-open deadlines and
+the owner-answer and serving-writer capacities are node capabilities. One captured open deadline
+covers both transport setup and the first answer; silence expiry follows the peer's announced
+cadence independently of the local send timer. A lost stream detaches the owner's consumer, revokes
+its attempts and allows the retained batches to be reassigned. Output and ACK state stay volatile,
+so an owner loss can require upstream replay. [Client Session
 Protocol](./client-session-protocol.md#emitter-consumers) owns what clients observe.
 
 `client-consumer-stream-frames` and `client-consumer-stream-frames-malformed` hold the stream's
 frames to its codec as the two link properties hold a link's: every opening message, serving-node
 frame and owning-node answer reaches the other end whole, a chunk of the largest size included, and
 damaged bytes fail with the typed decode failure or decode to a frame the codec keeps whole. They
-check each frame alone. Putting a delivery's chunks back together stays with the serving loop, and
-no property splits a delivery at arbitrary bytes. `client-emitter-deliveries` holds the Arrow IPC
+check each frame alone. Putting a delivery's chunks back together stays with the serving node's
+relay, and no property splits a delivery at arbitrary bytes; Shuttle checks hold that relay to
+asking for the next delivery only once its client took the last one, whether the client keeps
+reading, stops reading or the stream ends first. `client-emitter-deliveries` holds the Arrow IPC
 stream those chunks carry, from the emitter that writes it to the client library that decodes it.
 
 ## Domain Clock Progress
