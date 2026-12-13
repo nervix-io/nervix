@@ -435,6 +435,7 @@ fn test_session_service(
             admission_shutdown: CancellationToken::new(),
             drain_support_shutdown: CancellationToken::new(),
             events: SessionEvents::new(16),
+            leadership: super::session::leadership::LeadershipPublication::new(),
             subscription_interests,
             subscription_sampler: SubscriptionSampler::default(),
             client_producers,
@@ -1017,6 +1018,14 @@ async fn build_test_service_configured(
             application_progress,
             consensus.observer(),
             CancellationToken::new(),
+        ));
+    service
+        .inner
+        .service_tasks
+        .spawn(super::session::leadership::observe_leadership(
+            service.inner.leadership.clone(),
+            consensus.observer(),
+            service.inner.cluster.clone(),
         ));
     (
         TestService {

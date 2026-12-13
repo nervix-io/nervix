@@ -850,6 +850,20 @@ impl PeerHealthStateSnapshot {
 /// Application-health failure becomes effective after an elapsed monotonic deadline without a
 /// retained-input change. The watcher owns that deadline so consumers can re-evaluate cluster state
 /// without sampling it on an interval.
+/// A subscription to the live set gossip publishes. It reports the changes made after it: a node
+/// joining or leaving, and a change of a key a live node advertises, such as its endpoints.
+pub(crate) struct LiveNodeWatcher {
+    states: nervix_primitives::unmodeled::sync::watch::Receiver<BTreeMap<ChitchatId, NodeState>>,
+}
+
+impl LiveNodeWatcher {
+    /// Waits for the next change after the subscription or after the previous wait returned.
+    /// `false` once gossip stopped publishing the live set.
+    pub(crate) async fn changed(&mut self) -> bool {
+        self.states.changed().await.is_ok()
+    }
+}
+
 pub(crate) struct ClusterStateWatcher<'a> {
     live_node_states:
         nervix_primitives::unmodeled::sync::watch::Receiver<BTreeMap<ChitchatId, NodeState>>,
@@ -1732,6 +1746,13 @@ impl ClusterHandle {
         &self,
     ) -> nervix_primitives::unmodeled::sync::watch::Receiver<BTreeMap<ChitchatId, NodeState>> {
         Self::live_node_changes_after(self.chitchat.lock().await.live_nodes_watcher())
+    }
+
+    /// A subscription to the live set that an owner keeps for as long as it waits on it.
+    pub(crate) async fn watch_live_nodes(&self) -> LiveNodeWatcher {
+        LiveNodeWatcher {
+            states: self.subscribe_live_node_states().await,
+        }
     }
 
     /// A subscription to the live set, made from the receiver Chitchat hands out.

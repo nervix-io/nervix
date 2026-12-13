@@ -46,7 +46,7 @@ const SETTINGS_HEADINGS: [&str; 22] = [
 ];
 
 /// Every setting the settings groups declare, by the name its definition gives it.
-const SETTING_NAMES: [&str; 252] = [
+const SETTING_NAMES: [&str; 251] = [
     "runtime-delivery-capacity",
     "runtime-ingest-group-max-rows",
     "runtime-ingest-group-idle-flush",
@@ -280,7 +280,6 @@ const SETTING_NAMES: [&str; 252] = [
     "session-queue-memory-bytes",
     "session-subscription-rows-per-frame",
     "session-notice-capacity",
-    "session-leadership-check-interval",
     "session-snapshot-interval",
     "client-link-heartbeat-interval",
     "client-link-producer-open-timeout",

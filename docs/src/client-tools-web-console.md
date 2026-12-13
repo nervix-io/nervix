@@ -36,7 +36,8 @@ connected to leader 'node-2'
 
 The console reports the leader each time its session connects, so the notice appears again when
 the session reconnects: after a lost connection, after a reply that breaks the session contract, or
-after a leader change. A reconnect keeps the session's place: the console connects again where the
+after a leader change. During a leader change the node that led keeps the console's session open
+until it knows which node won, then sends the console straight there. A reconnect keeps the session's place: the console connects again where the
 redirect took it, selects its domain, attaches its clock, restores its subscription tabs and
 attaches its transaction again, and then sends its pending commands under their execution
 references.

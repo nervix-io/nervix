@@ -87,8 +87,6 @@ pub struct OperationalArgs {
     pub session_subscription_rows_per_frame: Option<NonZeroU64>,
     #[arg(long = SessionNoticeCapacity::NAME, env = "NERVIX_SESSION_NOTICE_CAPACITY", help = capability_help(NodeOperationalCapabilities::default().session.notice_capacity().to_string(), SessionNoticeCapacity::DERIVATION))]
     pub session_notice_capacity: Option<NonZeroU64>,
-    #[arg(long = SessionLeadershipCheckInterval::NAME, env = "NERVIX_SESSION_LEADERSHIP_CHECK_INTERVAL", help = capability_help(HumanDuration(NodeOperationalCapabilities::default().session.leadership_check_interval()).to_string(), SessionLeadershipCheckInterval::DERIVATION))]
-    pub session_leadership_check_interval: Option<HumanDuration>,
     #[arg(long = SessionSnapshotInterval::NAME, env = "NERVIX_SESSION_SNAPSHOT_INTERVAL", help = capability_help(HumanDuration(NodeOperationalCapabilities::default().session.snapshot_interval()).to_string(), SessionSnapshotInterval::DERIVATION))]
     pub session_snapshot_interval: Option<HumanDuration>,
     #[arg(long = ClientLinkHeartbeatInterval::NAME, env = "NERVIX_CLIENT_LINK_HEARTBEAT_INTERVAL", help = capability_help(HumanDuration(NodeOperationalCapabilities::default().links.heartbeat_interval()).to_string(), ClientLinkHeartbeatInterval::DERIVATION))]
@@ -218,9 +216,6 @@ impl OperationalArgs {
                 )?,
                 subscription_rows_per_frame: self.session_subscription_rows_per_frame,
                 notice_capacity: self.session_notice_capacity,
-                leadership_check_interval: self
-                    .session_leadership_check_interval
-                    .map(|value| value.0),
                 snapshot_interval: self.session_snapshot_interval.map(|value| value.0),
             })?,
             links: ClientLinkCapabilities::resolve(ClientLinkCapabilityValues {
@@ -340,9 +335,6 @@ impl OperationalArgs {
                 settings.session.subscription_rows_per_frame(),
             ),
             session_notice_capacity: Some(settings.session.notice_capacity()),
-            session_leadership_check_interval: Some(HumanDuration(
-                settings.session.leadership_check_interval(),
-            )),
             session_snapshot_interval: Some(HumanDuration(settings.session.snapshot_interval())),
             links_heartbeat_interval: Some(HumanDuration(settings.links.heartbeat_interval())),
             links_producer_open_timeout: Some(HumanDuration(
@@ -472,10 +464,6 @@ impl OperationalArgs {
             self.session_subscription_rows_per_frame,
         );
         command_line.optional(SessionNoticeCapacity::NAME, self.session_notice_capacity);
-        command_line.optional(
-            SessionLeadershipCheckInterval::NAME,
-            self.session_leadership_check_interval,
-        );
         command_line.optional(
             SessionSnapshotInterval::NAME,
             self.session_snapshot_interval,

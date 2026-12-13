@@ -1075,6 +1075,7 @@ impl Application {
                 admission_shutdown: shutdown_coordinator.admission_token(),
                 drain_support_shutdown: shutdown.clone(),
                 events: events.clone(),
+                leadership: session::leadership::LeadershipPublication::new(),
                 subscription_interests: SubscriptionInterests::new(
                     cluster.clone(),
                     runtime.metrics(),
@@ -1120,6 +1121,14 @@ impl Application {
                 restore_archives: Default::default(),
             }),
         };
+        service
+            .inner
+            .service_tasks
+            .spawn(session::leadership::observe_leadership(
+                service.inner.leadership.clone(),
+                consensus.observer(),
+                cluster.clone(),
+            ));
         info!(mode = grpc_mode.scheme(), addr = %grpc_listen_addr, "nervix gRPC server listening");
         info!(addr = %http_listen_addr, "nervix HTTP server listening");
         info!(addr = %https_listen_addr, "nervix HTTPS server listening");
