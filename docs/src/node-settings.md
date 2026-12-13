@@ -501,11 +501,12 @@ again. The initial membership and scheduling pass delays derive from the gossip 
 detection starts its first health round immediately. Derived values have no independent flag.
 
 Local transaction-application and gate release/engagement retries, clock-progress delivery,
-clock authority reassignment, backup retries and restore conversion admission have their own
+backup retries and restore conversion admission have their own
 `--control-plane-*` capabilities. Their defaults are 100ms for transaction application and for
-gate release and engagement, 200ms for clock progress and for clock authority reassignment
-(`--control-plane-domain-clock-authority-retry-interval`), 50ms for backups, and a 30s restore
+gate release and engagement, 200ms for clock progress, 50ms for backups, and a 30s restore
 conversion wait retried every 50ms. A change to the Raft heartbeat changes none of them.
+Clock authority reassignment wakes on changes in consensus, membership and committed domain
+state. See [Domain Clock](./domain-clock.md) for clock moves and progress delivery.
 `--control-plane-runtime-state-retry-interval` paces retries of a failed local runtime installation.
 The application barrier still uses half the interval while it waits for other nodes to report
 preparation and readiness. A node can tune this interval independently of the Raft heartbeat

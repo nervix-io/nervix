@@ -1603,12 +1603,24 @@ async fn purge_and_truncation_recover_with_their_position_metadata() -> TestResu
 #[nervix_primitives::test]
 async fn retained_log_bytes_follow_purge_truncation_and_reopen_without_flushing() -> TestResult {
     let mut harness = Harness::new().await?;
+    let mut removals = harness.store.retained_log_size().subscribe_removals();
     harness.append(6).await?;
     let appended_bytes = harness.store.retained_log_bytes();
     assert!(appended_bytes > 0, "the appended log must occupy bytes");
+    assert_eq!(
+        removals.has_changed().ok(),
+        Some(false),
+        "appends need no removal notification"
+    );
 
     harness.store.purge(Harness::log_id(2)).await?;
     let purged_bytes = harness.store.retained_log_bytes();
+    assert_eq!(
+        removals.has_changed().ok(),
+        Some(true),
+        "a durable purge wakes subscribers"
+    );
+    removals.mark_unchanged();
     assert!(
         purged_bytes < appended_bytes,
         "purging entries must reduce retained bytes before a memtable flush"
@@ -1619,6 +1631,11 @@ async fn retained_log_bytes_follow_purge_truncation_and_reopen_without_flushing(
         .truncate_after(Some(Harness::log_id(4)))
         .await?;
     let truncated_bytes = harness.store.retained_log_bytes();
+    assert_eq!(
+        removals.has_changed().ok(),
+        Some(true),
+        "a durable truncation wakes subscribers"
+    );
     assert!(
         truncated_bytes < purged_bytes,
         "truncating entries must reduce retained bytes before a memtable flush"
@@ -1626,6 +1643,11 @@ async fn retained_log_bytes_follow_purge_truncation_and_reopen_without_flushing(
 
     let harness = harness.reopen().await?;
     assert_eq!(harness.store.retained_log_bytes(), truncated_bytes);
+    harness
+        .store
+        .retained_log_size()
+        .wait_for_room(truncated_bytes)
+        .await;
     Ok(())
 }
 
