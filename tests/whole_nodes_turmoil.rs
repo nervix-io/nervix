@@ -47,12 +47,13 @@ use nervix_server::{
 };
 use rcgen::{
     BasicConstraints, Certificate, CertificateParams, ExtendedKeyUsagePurpose, IsCa, KeyPair,
-    KeyUsagePurpose, SanType,
+    KeyUsagePurpose, PKCS_RSA_SHA256, SanType,
 };
 use runner::{
     HostSupervisor, NetworkParameters, SemanticTrace, SimulatedEntropy, SimulationBounds,
     SimulationConfig, SimulationError, Topology,
 };
+use rustls::pki_types::PrivatePkcs8KeyDer;
 use scenario::{Scenario, ScenarioRun};
 use ubyte::ByteUnit;
 
@@ -216,7 +217,17 @@ impl Fixture {
         let mut params = CertificateParams::default();
         params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
         params.key_usages = vec![KeyUsagePurpose::KeyCertSign];
-        let key = KeyPair::generate().map_err(io::Error::other)?;
+        // Gossip compresses the prerequisites carrying the trust root fingerprint. A fresh
+        // root changes their compressed length and can move HTTP/2 flow-control updates between
+        // packets. This test key and deterministic signature keep the root certificate identical
+        // across replay processes. Each simulated node still generates its own leaf key.
+        let key = KeyPair::from_pkcs8_der_and_sign_algo(
+            &PrivatePkcs8KeyDer::from(
+                include_bytes!("fixtures/turmoil/whole-node-test-ca-key.pk8").as_slice(),
+            ),
+            &PKCS_RSA_SHA256,
+        )
+        .map_err(io::Error::other)?;
         let authority = params.self_signed(&key).map_err(io::Error::other)?;
         let ca = root.path().join("ca.pem");
         fs::write(&ca, authority.pem())?;

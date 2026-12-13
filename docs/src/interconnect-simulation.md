@@ -224,10 +224,13 @@ different values. Fixtures choose their own delivery identities and acknowledgem
 such as the channel incarnation and ACK identifier of each relay case and the run of the node that
 registers it, so a trace can name them.
 
-Certificates are generated for every run with fixed validity windows: 2027-01-01 to 2028-01-01 for
-the transport fixtures, and windows placed relative to the epoch for the certificate-clock checks.
-Validity decisions therefore replay while key bytes differ between runs. Rustls and AWS-LC keep
-their real cryptographic randomness; it changes ciphertext and never a decision the trace records.
+Transport fixtures generate certificates for each run, valid from 2027-01-01 to 2028-01-01.
+Certificate-clock checks place their validity windows relative to the simulated epoch.
+Whole-node fixtures use a fixed test authority and a reproducible certificate signature so that
+compressed gossip carries the same trust root fingerprint on every replay. A variable fingerprint
+can change the compressed message size and move an HTTP/2 receive-window update to a different
+packet. Each node still generates its own leaf key and validates the connection with Rustls and
+AWS-LC.
 
 The transport's concurrent maps use per-process hash seeds. Every walk over one of them that causes
 effects runs in semantic key order, as [Cluster Interconnect](./interconnect.md#simulation-boundary)
