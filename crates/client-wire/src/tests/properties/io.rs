@@ -108,6 +108,16 @@ impl WireValues<'_> {
                 message: self.arbitrary.string(),
             }));
         }
+        let mut dispositions = vec![ProducerCreditDisposition::Granted];
+        for &refusal in crate::producer::ALL_PRODUCER_CREDIT_REFUSALS {
+            dispositions.push(ProducerCreditDisposition::NotGranted(refusal));
+        }
+        for disposition in dispositions {
+            bodies.push(ReplyBody::ProducerCredit(ProducerCreditOutcome {
+                disposition,
+                message: self.arbitrary.string(),
+            }));
+        }
         for disposition in [
             CloseIngestorDisposition::Closed,
             CloseIngestorDisposition::NotOpen,

@@ -148,7 +148,7 @@ impl<'a> PresentRunsWatcher<'a> {
                 ),
                 _ = async {
                     match next_transition {
-                        Some(transition) => nervix_primitives::time::sleep_until(transition).await,
+                        Some(transition) => nervix_primitives::declare_timer!(silence, "A run stops being present by silence", nervix_primitives::time::sleep_until(transition)).await,
                         None => std::future::pending::<()>().await,
                     }
                 } => {}

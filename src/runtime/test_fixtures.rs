@@ -27,10 +27,10 @@ use arrow_schema::Schema as ArrowSchema;
 use nervix_models::{
     Assignment, AssignmentTarget, AssignmentTargetScope, ClusterNodeIncarnation, ClusterNodeName,
     CreateParametrizer, CreateSchema, DomainConfig, DomainName, DomainPace, DomainState,
-    DomainStatus, ErrorArms, Expression, FieldName, FieldReference, FieldScope, GeneralErrorPolicy,
-    IngestQuiesceMode, IngestorName, ModelKind, ModelName, NodeParametrization, ParametrizerName,
-    ParseAsType, ProcessorOutput, ProcessorOutputs, RelayName, ResolvedParametrization,
-    RouteParametrization, SchemaField, SchemaFingerprint, SchemaName, Timestamp,
+    DomainStatus, ErrorArms, Expression, FieldName, FieldReference, FieldScope, IngestQuiesceMode,
+    IngestorName, ModelKind, ModelName, NodeParametrization, ParametrizerName, ParseAsType,
+    ProcessorOutput, ProcessorOutputs, RelayName, ResolvedParametrization, RouteParametrization,
+    SchemaField, SchemaFingerprint, SchemaName, Timestamp,
 };
 use nervix_primitives::{
     sync::{Arc, watch},
@@ -1398,7 +1398,6 @@ pub(super) fn junction_branch_template(
         parametrizer: None,
         branch_ttl: None,
         branch_max_branches: None,
-        general_error_policy: GeneralErrorPolicy::Log,
         relays: HashMap::default(),
         processors: [(
             processor.clone(),
@@ -1407,7 +1406,6 @@ pub(super) fn junction_branch_template(
                 processor,
                 input_relays: vec![input_relay],
                 input_collect_policies: HashMap::default(),
-                general_error_policy: GeneralErrorPolicy::Log,
                 from_where: HashMap::default(),
                 compiled_from_where: HashMap::default(),
                 filter_where: None,
@@ -1531,13 +1529,13 @@ pub(super) fn emitter_context() -> EmitterConnectorContext {
         ),
         remote_ack_timing: runtime.remote_ack_timing().clone(),
         task_end: nervix_primitives::sync::CancellationToken::new(),
+        client_stop: nervix_connector::ClientReceiveStop::default(),
         lost_in_flight: None,
         runtime,
         clock: test_domain_clock(&domain),
         domain,
         emitter,
         unit: Unit::SINGLE,
-        general_error_policy: GeneralErrorPolicy::Log,
         udfs: None,
     }
 }

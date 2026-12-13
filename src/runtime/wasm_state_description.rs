@@ -393,9 +393,10 @@ impl WasmRenderJob {
         let budget = deadline
             .checked_duration_since(Instant::now())
             .unwrap_or_default();
-        let rendered = scheduler.block_on(nervix_primitives::time::timeout_at(
+        let rendered = scheduler.block_on(nervix_primitives::declare_timer!(
             deadline,
-            self.render(cancellation),
+            "Bounds the wait by the operation's deadline",
+            nervix_primitives::time::timeout_at(deadline, self.render(cancellation),)
         ));
         match rendered {
             Ok(result) => result,

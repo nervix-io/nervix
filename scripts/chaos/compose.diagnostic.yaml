@@ -4,7 +4,7 @@
 # before it removes anything. The runner creates each directory, writable by the image's user,
 # before the first node starts.
 x-deadlock-environment: &deadlock-environment
-  NERVIX_DEADLOCK_EVIDENCE: /var/lib/nervix-deadlock
+  NERVIX_DEADLOCK_EVIDENCE_DIRECTORY: /var/lib/nervix-deadlock
 
 services:
   nervix-1:

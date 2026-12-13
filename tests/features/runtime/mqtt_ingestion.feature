@@ -33,8 +33,7 @@ Feature: MQTT ingestion
         INHERIT ALL
         PARAMETRIZED BY by_mqtt_notifications
         SET user_id = message.user_id
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE SUBSCRIPTION notifications_subscription TO notifications;
         START;
       """
@@ -93,8 +92,7 @@ Feature: MQTT ingestion
         INHERIT ALL
         PARAMETRIZED BY by_mqtt_notifications
         SET user_id = message.user_id
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE SUBSCRIPTION notifications_subscription TO notifications;
         START;
       """
@@ -156,8 +154,7 @@ Feature: MQTT ingestion
         INHERIT ALL
         PARAMETRIZED BY by_mqtt_notifications
         SET user_id = message.user_id
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE SUBSCRIPTION notifications_subscription TO notifications;
         START;
       """
@@ -208,43 +205,43 @@ Feature: MQTT ingestion
       CREATE MQTT TOPIC INGESTOR clean_qos0_no_ack
         FROM mqtt_main TOPIC 'pairing_clean_qos0_no_ack_{{test_id}}' SESSION CLEAN QOS 0 MODE NO ACK
         ON QUIESCE DROP DECODE USING notification_codec
-        TO notifications INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO notifications INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE MQTT TOPIC INGESTOR clean_qos1_no_ack
         FROM mqtt_main TOPIC 'pairing_clean_qos1_no_ack_{{test_id}}' SESSION CLEAN QOS 1 MODE NO ACK
         ON QUIESCE DROP DECODE USING notification_codec
-        TO notifications INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO notifications INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE MQTT TOPIC INGESTOR clean_qos2_no_ack
         FROM mqtt_main TOPIC 'pairing_clean_qos2_no_ack_{{test_id}}' SESSION CLEAN QOS 2 MODE NO ACK
         ON QUIESCE DROP DECODE USING notification_codec
-        TO notifications INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO notifications INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE MQTT TOPIC INGESTOR kept_qos0_no_ack
         FROM mqtt_main TOPIC 'pairing_kept_qos0_no_ack_{{test_id}}' SESSION PERSISTENT QOS 0 MODE NO ACK
         ON QUIESCE DROP DECODE USING notification_codec
-        TO notifications INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO notifications INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE MQTT TOPIC INGESTOR kept_qos1_no_ack
         FROM mqtt_main TOPIC 'pairing_kept_qos1_no_ack_{{test_id}}' SESSION PERSISTENT QOS 1 MODE NO ACK
         ON QUIESCE DROP DECODE USING notification_codec
-        TO notifications INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO notifications INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE MQTT TOPIC INGESTOR kept_qos2_no_ack
         FROM mqtt_main TOPIC 'pairing_kept_qos2_no_ack_{{test_id}}' SESSION PERSISTENT QOS 2 MODE NO ACK
         ON QUIESCE DROP DECODE USING notification_codec
-        TO notifications INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO notifications INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE MQTT TOPIC INGESTOR kept_qos1_ack_sequential
         FROM mqtt_main TOPIC 'pairing_kept_qos1_ack_sequential_{{test_id}}' SESSION PERSISTENT QOS 1 MODE ACK SEQUENTIAL ACK TIMEOUT 5s RETRY POLICY BACKOFF 100ms MAX 200ms
         ON QUIESCE DROP DECODE USING notification_codec
-        TO notifications INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO notifications INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE MQTT TOPIC INGESTOR kept_qos1_ack_parallel
         FROM mqtt_main TOPIC 'pairing_kept_qos1_ack_parallel_{{test_id}}' SESSION PERSISTENT QOS 1 MODE ACK PARALLEL MAX 4 BATCH TIMEOUT 100ms ACK TIMEOUT 5s RETRY POLICY BACKOFF 100ms MAX 200ms
         ON QUIESCE DROP DECODE USING notification_codec
-        TO notifications INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO notifications INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE MQTT TOPIC INGESTOR kept_qos2_ack_sequential
         FROM mqtt_main TOPIC 'pairing_kept_qos2_ack_sequential_{{test_id}}' SESSION PERSISTENT QOS 2 MODE ACK SEQUENTIAL ACK TIMEOUT 5s RETRY POLICY BACKOFF 100ms MAX 200ms
         ON QUIESCE DROP DECODE USING notification_codec
-        TO notifications INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO notifications INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE MQTT TOPIC INGESTOR kept_qos2_ack_parallel
         FROM mqtt_main TOPIC 'pairing_kept_qos2_ack_parallel_{{test_id}}' SESSION PERSISTENT QOS 2 MODE ACK PARALLEL MAX 4 BATCH TIMEOUT 100ms ACK TIMEOUT 5s RETRY POLICY BACKOFF 100ms MAX 200ms
         ON QUIESCE DROP DECODE USING notification_codec
-        TO notifications INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO notifications INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION notifications_subscription TO notifications;
       START;
       """
@@ -341,8 +338,7 @@ Feature: MQTT ingestion
         INHERIT ALL
         PARAMETRIZED BY by_mqtt_notifications
         SET user_id = message.user_id
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         START;
       """
     Then within "10s" DESCRIBE INGESTOR "mqtt_notifications" on the leader node contains
@@ -390,8 +386,7 @@ Feature: MQTT ingestion
         INHERIT ALL
         PARAMETRIZED BY by_mqtt_notifications
         SET user_id = message.user_id
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE SUBSCRIPTION notifications_subscription TO notifications;
         START;
       """
@@ -447,8 +442,7 @@ Feature: MQTT ingestion
         TO notifications
         INHERIT ALL
         UNPARAMETRIZED
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       """
     Then the last command error contains
       """
@@ -504,12 +498,10 @@ Feature: MQTT ingestion
         INHERIT ALL
         PARAMETRIZED BY by_mqtt_notifications
         SET user_id = message.user_id
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE MQTT TOPIC EMITTER mqtt_forward FROM notifications TO mqtt_out TOPIC 'notifications_ack_out_{{test_id}}' QOS 0 MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING notification_codec
         INHERIT ALL
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE SUBSCRIPTION notifications_subscription TO notifications;
         START;
       """
@@ -587,12 +579,10 @@ Feature: MQTT ingestion
         INHERIT ALL
         PARAMETRIZED BY by_mqtt_notifications
         SET user_id = message.user_id
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE MQTT TOPIC EMITTER mqtt_forward FROM notifications TO mqtt_out TOPIC 'keepalive_ack_out_{{test_id}}' QOS 0 MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 1s ENCODE USING notification_codec
         INHERIT ALL
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE SUBSCRIPTION notifications_subscription TO notifications;
         START;
       """
@@ -629,10 +619,10 @@ Feature: MQTT ingestion
   # The ingestor's client connects to the broker listener that holds it to a 10-second keep-alive
   # and closes a connection that sends nothing for 15 seconds. The stalled emitter holds the
   # publish's acknowledgement for two of those keep-alive intervals.
-  # Reserve for the 128-publish flood, filtered acknowledgement drain and replicated three-node
+  # Reserve for the 128-publish burst, acknowledgement drain and replicated three-node
   # case. The shared quarter-pool cap still lets other scenarios make progress.
-  @mqtt_qos0_overflow_during_acknowledgement @slots_8
-  Scenario Outline: An MQTT ACK SEQUENTIAL ingestor keeps polling when QoS 0 fills its read-ahead during an acknowledgement wait
+  @mqtt_keepalive_during_acknowledgement @slots_8
+  Scenario Outline: An MQTT ACK SEQUENTIAL ingestor delivers the waiting QoS 0 burst without reconnecting
     Given MQTT is running
     Given runtime replication is configured with replica count <replica_count> and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
@@ -640,7 +630,7 @@ Feature: MQTT ingestion
       """
       CREATE UNPACED DOMAIN {{domain}};
       """
-    And MQTT topic "overflow_ack_out_{{test_id}}" is observed
+    And MQTT topic "waiting_ack_out_{{test_id}}" is observed
     When these Plexus statements are executed
       """
       CREATE SCHEMA notification (
@@ -658,26 +648,24 @@ Feature: MQTT ingestion
         CREATE MQTT CLIENT mqtt_ingress
         CONFIG {
           'addr' = '{{mqtt_short_keepalive_addr}}',
-          'client_id' = 'nervix-cucumber-ingestor-overflow-in-{{test_id}}'
+          'client_id' = 'nervix-cucumber-ingestor-waiting-in-{{test_id}}'
         };
         CREATE MQTT CLIENT mqtt_out
         CONFIG {
           'addr' = '{{mqtt_addr}}',
-          'client_id' = 'nervix-cucumber-ingestor-overflow-out-{{test_id}}'
+          'client_id' = 'nervix-cucumber-ingestor-waiting-out-{{test_id}}'
         };
         CREATE MQTT TOPIC INGESTOR mqtt_notifications
-        FROM mqtt_ingress TOPIC 'overflow_ack_{{test_id}}' SESSION PERSISTENT QOS 1 MODE ACK SEQUENTIAL ACK TIMEOUT 5m RETRY POLICY BACKOFF 100ms MAX 200ms
+        FROM mqtt_ingress TOPIC 'waiting_ack_{{test_id}}' SESSION PERSISTENT QOS 1 MODE ACK SEQUENTIAL ACK TIMEOUT 5m RETRY POLICY BACKOFF 100ms MAX 200ms
         ON QUIESCE DROP DECODE USING notification_codec
         TO notifications
         INHERIT ALL
         PARAMETRIZED BY by_mqtt_notifications
         SET user_id = message.user_id
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
-        CREATE MQTT TOPIC EMITTER mqtt_forward FROM notifications WHERE input.user_id = 61 OR input.user_id = 63 TO mqtt_out TOPIC 'overflow_ack_out_{{test_id}}' QOS 0 MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 1s ENCODE USING notification_codec
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
+        CREATE MQTT TOPIC EMITTER mqtt_forward FROM notifications TO mqtt_out TOPIC 'waiting_ack_out_{{test_id}}' QOS 0 MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 1s ENCODE USING notification_codec
         INHERIT ALL
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE SUBSCRIPTION notifications_subscription TO notifications WHERE user_id = 61 OR user_id = 63;
         START;
       """
@@ -685,13 +673,8 @@ Feature: MQTT ingestion
       """
       ready: true
       """
-    When these Plexus statements are executed
-      """
-      SHOW CLUSTER STATUS;
-      """
-    Then the last cluster status owner for scheduled "ingestor" "mqtt_notifications" is saved as placeholder "mqtt_owner"
     When emitter "mqtt_forward" enters stall mode
-    And MQTT QoS 1 message is published to topic "overflow_ack_{{test_id}}"
+    And MQTT QoS 1 message is published to topic "waiting_ack_{{test_id}}"
       """
       {"user_id":61}
       """
@@ -699,22 +682,15 @@ Feature: MQTT ingestion
       """
       "user_id":61
       """
-    When 128 JSON messages with user id 62 are rapidly published to "MQTT" input "overflow_ack_{{test_id}}"
-    Then node "{{mqtt_owner}}" observability metric "nervix_ingestor_read_ahead_dropped_payloads_total" with labels eventually equals 64
-      """
-      domain="{{domain}}"
-      ingestor="mqtt_notifications"
-      physical_node_id="{{mqtt_owner}}"
-      connector="MQTT"
-      entity="TOPIC"
-      """
-    When MQTT QoS 1 message is published to topic "overflow_ack_{{test_id}}"
+    When 128 JSON messages with user id 62 are rapidly published to "MQTT" input "waiting_ack_{{test_id}}"
+    When MQTT QoS 1 message is published to topic "waiting_ack_{{test_id}}"
       """
       {"user_id":63}
       """
     And physical time passes for "20s"
-    And emitter "mqtt_forward" leaves stall mode
-    Then within "30s" the observed broker receives exactly 2 messages
+    Then within "5s" the MQTT broker reports client "nervix-cucumber-ingestor-waiting-in-{{test_id}}" connected with a keep-alive of 10 seconds
+    When emitter "mqtt_forward" leaves stall mode
+    Then within "30s" the observed broker receives exactly 130 messages
     And the last observed broker payload contains
       """
       "user_id":63
@@ -727,14 +703,94 @@ Feature: MQTT ingestion
       "user_id":63
       """
     And the relay subscription does not receive a payload within "1s"
-    And node "{{mqtt_owner}}" observability metric "nervix_ingestor_read_ahead_dropped_payloads_total" with labels eventually equals 64
+    And within "10s" DESCRIBE INGESTOR "mqtt_notifications" on the leader node contains
+      """
+      nervix_ingestor_transport_redeliveries_total: 0
+      """
+
+    Examples:
+      | cluster_size | replica_count |
+      | 1            | 0             |
+      | 3            | 1             |
+
+  @mqtt_keepalive_while_input_waits @slots_8
+  Scenario Outline: An MQTT NO ACK ingestor keeps its connection during a blocked dispatch
+    Given MQTT is running
+    Given runtime replication is configured with replica count <replica_count> and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus statements
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    And MQTT topic "keepalive_noack_out_{{test_id}}" is observed at the quality of service it is published with
+    When these Plexus statements are executed
+      """
+      CREATE SCHEMA notification (
+        user_id I64
+      );
+        CREATE WIRE JSON SCHEMA notification_wire MODE STRICT (
+        user_id integer
+      );
+        CREATE WIRE JSON CODEC notification_codec
+        FROM WIRE SCHEMA notification_wire
+        TO SCHEMA notification;
+        CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
+        CREATE IF NOT EXISTS PARAMETRIZER by_mqtt_notifications SCHEMA user_id_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
+        CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_mqtt_notifications;
+        CREATE MQTT CLIENT mqtt_ingress
+        CONFIG {
+          'addr' = '{{mqtt_short_keepalive_addr}}',
+          'client_id' = 'nervix-cucumber-ingestor-keepalive-noack-in-{{test_id}}'
+        };
+        CREATE MQTT CLIENT mqtt_out
+        CONFIG {
+          'addr' = '{{mqtt_addr}}',
+          'client_id' = 'nervix-cucumber-ingestor-keepalive-noack-out-{{test_id}}'
+        };
+        CREATE MQTT TOPIC INGESTOR mqtt_notifications
+        FROM mqtt_ingress TOPIC 'keepalive_noack_{{test_id}}' SESSION PERSISTENT QOS 1 MODE NO ACK
+        ON QUIESCE DROP DECODE USING notification_codec
+        TO notifications
+        INHERIT ALL
+        PARAMETRIZED BY by_mqtt_notifications
+        SET user_id = message.user_id
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
+        CREATE MQTT TOPIC EMITTER mqtt_forward FROM notifications TO mqtt_out TOPIC 'keepalive_noack_out_{{test_id}}' QOS 1 MODE ACK SEQUENTIAL ACK TIMEOUT 5s RETRY POLICY BACKOFF 250ms MAX 1s ENCODE USING notification_codec
+        INHERIT ALL
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
+        CREATE SUBSCRIPTION notifications_subscription TO notifications WHERE user_id = 61 OR user_id = 63;
+        START;
+      """
+    Then within "10s" DESCRIBE INGESTOR "mqtt_notifications" on the leader node contains
+      """
+      ready: true
+      """
+    Given ingestor "mqtt_notifications" pauses inside dispatch
+    When MQTT QoS 1 message is published to topic "keepalive_noack_{{test_id}}"
+      """
+      {"user_id":61}
+      """
+    Then ingestor "mqtt_notifications" reaches the dispatch pause
+    When 128 JSON messages with user id 62 are rapidly published to "MQTT" input "keepalive_noack_{{test_id}}"
+    When MQTT QoS 1 message is published to topic "keepalive_noack_{{test_id}}"
+      """
+      {"user_id":63}
+      """
+    And physical time passes for "20s"
+    Then within "5s" the MQTT broker reports client "nervix-cucumber-ingestor-keepalive-noack-in-{{test_id}}" connected with a keep-alive of 10 seconds
+    When ingestor "mqtt_notifications" leaves the dispatch pause
+    Then cluster observability metric "nervix_ingestor_read_payloads_total" with labels eventually totals 130
       """
       domain="{{domain}}"
       ingestor="mqtt_notifications"
-      physical_node_id="{{mqtt_owner}}"
-      connector="MQTT"
-      entity="TOPIC"
       """
+    And within "10s" the relay subscription receives payloads
+      """
+      "user_id":61
+      "user_id":63
+      """
+    # Confirmed output keeps the count independent of best-effort delivery to the observer.
+    And within "30s" the observed broker receives exactly 130 messages
     And within "10s" DESCRIBE INGESTOR "mqtt_notifications" on the leader node contains
       """
       nervix_ingestor_transport_redeliveries_total: 0
@@ -784,8 +840,7 @@ Feature: MQTT ingestion
         INHERIT ALL
         PARAMETRIZED BY by_mqtt_notifications
         SET user_id = message.user_id
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         START;
       """
     Then within "10s" DESCRIBE INGESTOR "mqtt_notifications" on the leader node contains
@@ -844,8 +899,7 @@ Feature: MQTT ingestion
         INHERIT ALL
         PARAMETRIZED BY by_mqtt_notifications
         SET user_id = message.user_id
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE SUBSCRIPTION notifications_subscription TO notifications;
         START;
       """
@@ -913,8 +967,7 @@ Feature: MQTT ingestion
         INHERIT ALL
         PARAMETRIZED BY by_mqtt_notifications
         SET user_id = message.user_id
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE SUBSCRIPTION notifications_subscription TO notifications;
         START;
       """
@@ -1004,8 +1057,7 @@ Feature: MQTT ingestion
         TO notifications
         INHERIT ALL
         UNPARAMETRIZED
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION notifications_subscription TO notifications;
       START;
       """
@@ -1090,8 +1142,7 @@ Feature: MQTT ingestion
         TO notifications
         INHERIT ALL
         UNPARAMETRIZED
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION notifications_subscription TO notifications;
       START;
       """
@@ -1110,7 +1161,7 @@ Feature: MQTT ingestion
       """
     And within "30s" the active session observes a server error containing
       """
-      ingestor 'mqtt_poison' general error in domain '{{domain}}': decode rejection
+      ingestor 'mqtt_poison' message error in domain '{{domain}}': decode rejection
       """
     And the last server error contains
       """
@@ -1171,8 +1222,7 @@ Feature: MQTT ingestion
         TO notifications
         INHERIT ALL
         UNPARAMETRIZED
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION notifications_subscription TO notifications;
       START;
       """
@@ -1217,7 +1267,7 @@ Feature: MQTT ingestion
       CREATE MQTT TOPIC INGESTOR mqtt_downgraded
         FROM mqtt_capped TOPIC 'downgraded_{{test_id}}' SESSION PERSISTENT QOS <requested> MODE <mode>
         ON QUIESCE <quiesce> DECODE USING notification_codec
-        TO notifications INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO notifications INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION notifications_subscription TO notifications;
       START;
       """

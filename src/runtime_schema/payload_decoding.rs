@@ -195,6 +195,32 @@ impl PieceHistory {
 }
 
 impl StreamingInput {
+    /// Where the value that starts `start` bytes into the job's piece lies in the bytes the
+    /// decoding reads, after the space before it: up to `end` bytes into the piece when the reader
+    /// found where the value ends, and to the end of those bytes when it did not.
+    fn value_bytes(&self, piece: &[u8], start: usize, end: Option<usize>) -> ValueBytes {
+        let text = match end {
+            Some(end) => piece.get(start..end),
+            None => piece.get(start..),
+        };
+        let text = text.verified("a value a job read lies within its piece");
+        let space = self.format.leading_space(text);
+        let value_start = start
+            .checked_add(space)
+            .assured("the space before a value lies within its piece");
+        ValueBytes {
+            start: self.offset_of(value_start),
+            end: end.map(|end| self.offset_of(end)),
+        }
+    }
+
+    /// Where the byte `in_piece` bytes into the job's piece lies in the bytes the decoding reads.
+    fn offset_of(&self, in_piece: usize) -> usize {
+        self.next_offset
+            .checked_add(in_piece)
+            .assured("a piece lies within the bytes its decoding reads")
+    }
+
     /// The bytes of the payload not read yet.
     fn rest(&self) -> usize {
         self.payload_bytes
@@ -378,6 +404,54 @@ struct UnfoldedMessage {
     input: usize,
     output: usize,
     value: JsonValue,
+    /// Where the value the message came from lies, which a message that does not fit the schema
+    /// fails the payload at.
+    bytes: ValueBytes,
+}
+
+/// Where a value lies in the bytes its payload's decoding reads: every byte of a payload held
+/// whole, and the bytes of an arriving payload that arrived and were not dropped yet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ValueBytes {
+    /// Where the value starts, after the space before it.
+    pub(crate) start: usize,
+    /// Where the value ends, or `None` when nothing tells: a value the reader could not read,
+    /// which runs to the end of those bytes, or a payload read whole.
+    pub(crate) end: Option<usize>,
+}
+
+impl ValueBytes {
+    /// Every byte of a payload, the value of a format that needs its whole text.
+    pub(crate) const WHOLE: Self = Self {
+        start: 0,
+        end: None,
+    };
+
+    /// The value's bytes in `bytes`, the bytes its decoding read it from.
+    pub(crate) fn of(self, bytes: &[u8]) -> &[u8] {
+        let value = match self.end {
+            Some(end) => bytes.get(self.start..end),
+            None => bytes.get(self.start..),
+        };
+        value.verified("a value lies within the bytes its decoding read")
+    }
+}
+
+/// A payload's failure at one value, and where that value's bytes lie.
+#[derive(Debug)]
+pub(crate) struct FailedValue {
+    pub(crate) report: Report<CodecError>,
+    pub(crate) value: ValueBytes,
+}
+
+impl FailedValue {
+    /// The failure `report` of a payload read whole, whose value is the whole payload.
+    pub(crate) fn whole(report: Report<CodecError>) -> Self {
+        Self {
+            report,
+            value: ValueBytes::WHOLE,
+        }
+    }
 }
 
 /// How a payload stands after one job's messages.
@@ -388,7 +462,7 @@ pub(crate) enum SetEnd {
     /// The payload was read to its end.
     Ended,
     /// The payload failed after these messages: nothing after the failure is read.
-    Failed(Report<CodecError>),
+    Failed(FailedValue),
 }
 
 /// What appending a set did.
@@ -396,9 +470,9 @@ pub(crate) enum SetEnd {
 pub(crate) struct Appended {
     /// The messages appended to the builder.
     pub(crate) messages: usize,
-    /// The message that does not fit the schema, which fails the payload at its position. Nothing
-    /// after it is appended.
-    pub(crate) failed: Option<Report<CodecError>>,
+    /// The message that does not fit the schema, which fails the payload at its position and at
+    /// the value it came from. Nothing after it is appended.
+    pub(crate) failed: Option<FailedValue>,
 }
 
 impl PayloadDecoding {
@@ -610,6 +684,8 @@ struct ValueInPiece {
     end: usize,
     position: usize,
     piece_bytes: usize,
+    /// Where the value lies in the bytes the payload's decoding reads.
+    bytes: ValueBytes,
 }
 
 impl PayloadDecoding {
@@ -618,6 +694,19 @@ impl PayloadDecoding {
         match &self.input {
             DecodingInput::Streaming(input) => input.next_position,
             DecodingInput::Whole { .. } | DecodingInput::Ended => 0,
+        }
+    }
+
+    /// Where the value the next job reads first lies, as far as anything read tells: from where
+    /// reading it starts, any space before it included, to the end of the bytes the decoding
+    /// reads; every byte of a payload that needs its whole text.
+    pub(crate) fn next_value(&self) -> ValueBytes {
+        match &self.input {
+            DecodingInput::Streaming(input) => ValueBytes {
+                start: input.next_offset,
+                end: None,
+            },
+            DecodingInput::Whole { .. } | DecodingInput::Ended => ValueBytes::WHOLE,
         }
     }
 
@@ -705,6 +794,7 @@ impl PayloadDecoding {
     fn refused(&mut self, requested: u64, capacity: u64) -> UnfoldedSet {
         let position = self.next_position();
         let whole = matches!(self.input, DecodingInput::Whole { .. });
+        let value = self.next_value();
         self.input = DecodingInput::Ended;
         let cause = Report::new(AdmissionError::ExceedsBudget {
             class: MemoryClass::Relay.as_str(),
@@ -716,10 +806,10 @@ impl PayloadDecoding {
         });
         UnfoldedSet {
             messages: VecDeque::new(),
-            end: SetEnd::Failed(CodecError::at(
-                cause,
-                UnfoldPosition::Input { input: position },
-            )),
+            end: SetEnd::Failed(FailedValue {
+                report: CodecError::at(cause, UnfoldPosition::Input { input: position }),
+                value,
+            }),
             whole,
         }
     }
@@ -826,17 +916,27 @@ impl PayloadDecoding {
                 }
                 PieceValue::Malformed(error) => {
                     let failure = self.read_failure(error);
-                    let failed = CodecError::at(failure, UnfoldPosition::Input { input: position });
+                    // The reader cannot tell where the value it could not read ends.
+                    let failed = FailedValue {
+                        report: CodecError::at(failure, UnfoldPosition::Input { input: position }),
+                        value: input.value_bytes(piece, value_start, None),
+                    };
                     return input.stop(value_start, position, messages, SetEnd::Failed(failed));
                 }
             };
+            let value_end = values.read_bytes();
             let at = ValueInPiece {
                 start: value_start,
-                end: values.read_bytes(),
+                end: value_end,
                 position,
                 piece_bytes: piece.len(),
+                bytes: input.value_bytes(piece, value_start, Some(value_end)),
             };
-            if let Some(failed) = self.over_limit(input, piece, at) {
+            if let Some(report) = self.over_limit(input, piece, at) {
+                let failed = FailedValue {
+                    report,
+                    value: at.bytes,
+                };
                 return input.stop(at.start, position, messages, SetEnd::Failed(failed));
             }
             let value_bytes = value.held_bytes();
@@ -855,7 +955,10 @@ impl PayloadDecoding {
                 let output = match output {
                     Ok(output) => output,
                     Err(error) => {
-                        let failed = self.evaluation_failure(position, error);
+                        let failed = FailedValue {
+                            report: self.evaluation_failure(position, error),
+                            value: at.bytes,
+                        };
                         return input.stop(at.end, position, messages, SetEnd::Failed(failed));
                     }
                 };
@@ -865,7 +968,10 @@ impl PayloadDecoding {
                         let cause = error.change_context(CodecError::JaqTransform {
                             codec: self.codec.name.as_str().to_string(),
                         });
-                        let failed = CodecError::at(cause, output_at);
+                        let failed = FailedValue {
+                            report: CodecError::at(cause, output_at),
+                            value: at.bytes,
+                        };
                         return input.stop(at.end, position, messages, SetEnd::Failed(failed));
                     }
                 };
@@ -883,6 +989,7 @@ impl PayloadDecoding {
                     input: position,
                     output: output_index,
                     value: message,
+                    bytes: at.bytes,
                 });
             }
             // The program consumed the value, so only its messages stay held.
@@ -946,7 +1053,11 @@ impl PayloadDecoding {
                 .checked_sub(value_text)
                 .assured("a value starts within its piece");
             if limit.exceeded_by(taken) {
-                let failed = self.value_over_limit(limit, position);
+                // The value goes on past the piece, which is all of it the payload holds now.
+                let failed = FailedValue {
+                    report: self.value_over_limit(limit, position),
+                    value: input.value_bytes(piece, start, None),
+                };
                 return input.stop(value_text, position, messages, SetEnd::Failed(failed));
             }
         }
@@ -1017,7 +1128,10 @@ impl PayloadDecoding {
                 let cause = report.change_context(CodecError::ValueExceedsMemory {
                     codec: self.codec.name.as_str().to_string(),
                 });
-                let failed = CodecError::at(cause, UnfoldPosition::Input { input: at.position });
+                let failed = FailedValue {
+                    report: CodecError::at(cause, UnfoldPosition::Input { input: at.position }),
+                    value: at.bytes,
+                };
                 input.stop(0, at.position, messages, SetEnd::Failed(failed))
             }
         }
@@ -1086,6 +1200,7 @@ impl PayloadDecoding {
                     input: position,
                     output: output_index,
                     value,
+                    bytes: ValueBytes::WHOLE,
                 });
             }
             charge.release(value_bytes);
@@ -1157,7 +1272,7 @@ fn unfolded(messages: VecDeque<UnfoldedMessage>, end: SetEnd) -> UnfoldStep {
 fn whole_failed(failed: Report<CodecError>) -> UnfoldStep {
     UnfoldStep::Unfolded(UnfoldedSet {
         messages: VecDeque::new(),
-        end: SetEnd::Failed(failed),
+        end: SetEnd::Failed(FailedValue::whole(failed)),
         whole: true,
     })
 }
@@ -1377,13 +1492,13 @@ impl PayloadDecoding {
                 let outcome = set.append_to(codec, builder);
                 appended += outcome.messages;
                 if let Some(failed) = outcome.failed {
-                    return Err(failed);
+                    return Err(failed.report);
                 }
             }
             match set.into_end() {
                 SetEnd::More => {}
                 SetEnd::Ended => return Ok(appended),
-                SetEnd::Failed(failed) => return Err(failed),
+                SetEnd::Failed(failed) => return Err(failed.report),
             }
         }
     }
@@ -1450,6 +1565,7 @@ impl UnfoldedSet {
             input,
             output,
             value,
+            bytes,
         }) = self.messages.pop_front()
         {
             let decoded = decode_json_value(codec, &value, builder);
@@ -1457,10 +1573,10 @@ impl UnfoldedSet {
                 self.messages.clear();
                 return Appended {
                     messages: appended,
-                    failed: Some(CodecError::at(
-                        cause,
-                        UnfoldPosition::Output { input, output },
-                    )),
+                    failed: Some(FailedValue {
+                        report: CodecError::at(cause, UnfoldPosition::Output { input, output }),
+                        value: bytes,
+                    }),
                 };
             }
             appended = appended
@@ -1486,7 +1602,7 @@ impl UnfoldedSet {
         let appended = self.append_to(codec, builder);
         if let Some(failed) = appended.failed {
             builder.abandon_rows_after(rows_before);
-            return Err(failed);
+            return Err(failed.report);
         }
         Ok(appended.messages)
     }

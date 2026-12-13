@@ -29,7 +29,7 @@ use nervix_connector::{
     EmitterWriteError, PerRecordOutcome, RejectedEmitterMember,
 };
 use nervix_models::{EmitterBatchPolicy, MessageErrorOperation, Timestamp};
-use uuid::Uuid;
+use nervix_primitives::time::uuid_v7;
 
 use super::{
     internal_batch_payloads::{PreparedContent, PreparedPayload},
@@ -98,7 +98,7 @@ impl ClientConsumerConnector {
                 retry_max_backoff: retry.max_backoff,
                 give_up_after,
             },
-            context.runtime.inner.client_emitter_budget.clone(),
+            context.runtime.executor().clone(),
             context
                 .runtime
                 .inner
@@ -231,7 +231,7 @@ impl ClientConsumerConnector {
                     continue;
                 }
                 let payload = ClientEmitterPayload {
-                    identity: Uuid::now_v7(),
+                    identity: uuid_v7(),
                     source: batch.source_relay().clone(),
                     branch: branch.clone(),
                     body,

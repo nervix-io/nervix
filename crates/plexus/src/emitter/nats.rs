@@ -122,7 +122,7 @@ mod tests {
         format!(
             "CREATE NATS SUBJECT EMITTER publishing FROM events TO nats_main SUBJECT '{subject}' \
              MODE {mode} ON LOST IN FLIGHT RESEND ENCODE USING event_codec INHERIT ALL FLUSH \
-             IMMEDIATE ON GENERAL ERROR LOG;"
+             IMMEDIATE;"
         )
     }
 
@@ -143,7 +143,7 @@ mod tests {
         let statement = format!(
             "CREATE NATS STREAM EMITTER publishing FROM events TO nats_main STREAM 'orders' \
              SUBJECT '{subject}' MODE {STREAM_ACK} ENCODE USING event_codec MESSAGE ID input.id \
-             INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;"
+             INHERIT ALL FLUSH IMMEDIATE;"
         );
         let Some(Model::Emitter(emitter)) = created_model(&statement) else {
             panic!("the NATS STREAM destination parses: {statement}");

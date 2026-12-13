@@ -34,9 +34,15 @@ class DecisionTests(unittest.TestCase):
         self.assertTrue(busy.start)
         self.assertEqual(idle.compiler_jobs, "24")
         self.assertEqual(busy.compiler_jobs, "3")
-        self.assertEqual(busy.step_limit, 3)
-        wait = sizing.decide(sizing.Mode.MEASURED, self.readings(idle_cpus=3.6), active_steps=3)
-        self.assertFalse(wait.start)
+
+    def test_measured_starts_another_step_when_running_builds_free_cpus(self) -> None:
+        busy = self.readings(affinity_cpus=8, idle_cpus=0.0)
+        finishing = replace(busy, idle_cpus=4.0)
+        self.assertFalse(sizing.decide(sizing.Mode.MEASURED, busy, active_steps=4).start)
+        decision = sizing.decide(sizing.Mode.MEASURED, finishing, active_steps=4)
+        self.assertTrue(decision.start)
+        self.assertEqual(decision.compiler_jobs, "4")
+        self.assertIsNone(decision.step_limit)
 
     def test_measured_waits_for_cpu_memory_and_pressure_and_starts_alone(self) -> None:
         cases = (
@@ -89,7 +95,10 @@ class DecisionTests(unittest.TestCase):
                 self.assertEqual(explicit.step_limit, 7)
                 self.assertEqual(explicit.compiler_jobs, "8")
         self.assertFalse(sizing.decide(sizing.Mode.MEASURED, readings, 1, cargo_override="4").start)
-        self.assertEqual(sizing.decide(sizing.Mode.MEASURED, readings, 1, recipe_jobs=2).compiler_jobs, "1")
+        ci = sizing.decide(sizing.Mode.MEASURED, self.readings(idle_cpus=3.6), 1, recipe_jobs=4)
+        self.assertTrue(ci.start)
+        self.assertEqual(ci.step_limit, 4)
+        self.assertEqual(ci.compiler_jobs, "3")
 
     def test_cargo_cli_override_has_native_precedence_and_stops_at_separator(self) -> None:
         for arguments, value in (

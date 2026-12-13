@@ -28,13 +28,12 @@ Feature: Remote relay senders held back while relay memory is full
           MODE NO ACK
           ON QUIESCE SUSPEND DECODE USING grant_hold_codec
         TO grant_hold_records INHERIT ALL UNPARAMETRIZED
-          FLUSH EACH 1s MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+          FLUSH EACH 1s MAX BATCH SIZE 1MiB;
       CREATE KAFKA TOPIC EMITTER grant_hold_emitter
         FROM grant_hold_records
         TO grant_hold_kafka TOPIC 'grant_hold_out_{{test_id}}'
           MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 1s ENCODE USING grant_hold_codec
-        INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        INHERIT ALL FLUSH IMMEDIATE;
       START;
       """
     And these Plexus statements are executed on the leader node
@@ -129,13 +128,12 @@ Feature: Remote relay senders held back while relay memory is full
           MODE NO ACK
           ON QUIESCE SUSPEND DECODE USING storage_hold_codec
         TO storage_hold_records INHERIT ALL UNPARAMETRIZED
-          FLUSH EACH 1s MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+          FLUSH EACH 1s MAX BATCH SIZE 1MiB;
       CREATE KAFKA TOPIC EMITTER storage_hold_emitter
         FROM storage_hold_records
         TO storage_hold_kafka TOPIC 'storage_hold_out_{{test_id}}'
           MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 1s ENCODE USING storage_hold_codec
-        INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        INHERIT ALL FLUSH IMMEDIATE;
       START;
       """
     And these Plexus statements are executed on the leader node

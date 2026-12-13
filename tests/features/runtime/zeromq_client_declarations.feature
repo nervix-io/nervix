@@ -115,7 +115,7 @@ Feature: ZeroMQ client declarations
       };
       CREATE ZEROMQ PULL INGESTOR receive FROM incoming MODE NO ACK
         ON QUIESCE SUSPEND DECODE USING notification_codec
-        TO notifications INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO notifications INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE ZEROMQ CLIENT outgoing CONFIG {
         'addr' = '{{zeromq_emit_addr}}',
         'bind' = 'false',
@@ -123,7 +123,7 @@ Feature: ZeroMQ client declarations
       };
       CREATE ZEROMQ PUSH EMITTER send FROM notifications TO outgoing
         MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s
-        ENCODE USING notification_codec INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        ENCODE USING notification_codec INHERIT ALL FLUSH IMMEDIATE;
       START;
       """
     And ZeroMQ message is published

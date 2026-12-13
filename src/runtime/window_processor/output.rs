@@ -163,6 +163,7 @@ pub(super) async fn report_failed_window_output(
                     .map(|output| &output.0),
                 materialized_state: &materialized_state,
                 ingest_metadata: None,
+                payload: None,
             },
         )
         .await;

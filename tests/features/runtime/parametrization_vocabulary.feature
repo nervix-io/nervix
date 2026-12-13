@@ -2,16 +2,18 @@
 Feature: The parametrization vocabulary on one revision
   One graph uses the whole parametrization vocabulary together. The ingestor parametrizes its
   readings route by route: by tenant into a parametrizer with PARTITIONS and room for every tenant,
-  and by tenant again into a parametrizer with one partition and MAX BRANCHES 2. A parametrized
+  and by tenant again into a parametrizer whose two partitions share MAX BRANCHES 2, one branch
+  each. A parametrized
   relay, deduplicator and WASM processor keep each branch apart. A reingestor route parametrizes the
   rows anew by bucket, another route leaves parametrized execution, and a bucket that cannot be
   computed sends its row to the route's error relay. BRANCH KEY selects one branch in a state
   inspection and in a WASM reset, ALTER PARAMETRIZER changes the partition count of the running
   domain, nervix_branches and the eviction counter carry the parametrizer label, and SHOW CREATE
-  renders every statement written. The readings of two branches, eta and beta, are interleaved. A
-  third tenant, theta, arrives after beta's last reading, so the parametrizer with room for two
-  evicts eta, its least recently used branch, in the ingestor's route on node-1, which keeps that
-  parametrizer's keys.
+  renders every statement written. The readings of two branches, eta and beta, are interleaved, and
+  eta reads once more after beta's last reading, so beta is the least recently used branch. A third
+  tenant, theta, then joins eta's partition, which holds one branch: it evicts eta, its own least
+  recently used branch, in the ingestor's route on node-1, which keeps that parametrizer's keys, and
+  in the relay, while beta, alone in the other partition, stays.
 
   Scenario Outline: The parametrization vocabulary works together on <cluster_size> nodes
     Given runtime replication is configured with replica count <replica_count> and snapshot interval "100ms"
@@ -38,7 +40,8 @@ Feature: The parametrization vocabulary on one revision
       CREATE WIRE JSON SCHEMA reading_wire MODE STRICT ( tenant string, sequence integer );
       CREATE WIRE JSON CODEC reading_codec FROM WIRE SCHEMA reading_wire TO SCHEMA reading;
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 1h PARTITIONS 2 MAX BRANCHES 8 EVICT LRU;
-      CREATE PARAMETRIZER by_recent_tenant SCHEMA tenant_key TTL 1h MAX BRANCHES 2 EVICT LRU;
+      CREATE PARAMETRIZER by_recent_tenant
+        SCHEMA tenant_key TTL 1h PARTITIONS 2 MAX BRANCHES 2 EVICT LRU;
       CREATE PARAMETRIZER by_bucket SCHEMA bucket_key TTL 1h MAX BRANCHES 16 EVICT LRU;
       CREATE RELAY readings SCHEMA reading PARAMETRIZED BY by_tenant;
       CREATE RELAY recent_readings SCHEMA reading PARAMETRIZED BY by_recent_tenant;
@@ -57,8 +60,7 @@ Feature: The parametrization vocabulary on one revision
         FLUSH IMMEDIATE
         TO recent_readings INHERIT ALL
         PARAMETRIZED BY by_recent_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE DEDUPLICATOR unique_sequences FROM readings
         DEDUPLICATE ON input.sequence MAX TIME 1h PARAMETRIZED BY by_tenant
         TO unique_readings INHERIT ALL FLUSH IMMEDIATE;
@@ -71,8 +73,7 @@ Feature: The parametrization vocabulary on one revision
         PARAMETRIZED BY by_tenant
         TO counted_events
         SET tenant = branch.tenant,
-            note = coalesce(note, 'even')
-        ON GLOBAL ERROR LOG;
+            note = coalesce(note, 'even');
       CREATE REINGESTOR rekey FROM unique_readings ATTACHED
         TO bucketed_readings INHERIT ALL
         PARAMETRIZED BY by_bucket SET bucket = 12 / message.sequence
@@ -187,6 +188,17 @@ Feature: The parametrization vocabulary on one revision
       key={"bucket":1} | "tenant":"beta" | "sequence":12
       "channel":"audit" | "tenant":"beta" | "sequence":12
       """
+    # eta reads after beta, so beta is the least recently used branch of by_recent_tenant, while eta
+    # is the only branch of its own partition.
+    When http payload is posted to node "node-1" with host "vocabulary-{{test_id}}.example.com" path "/readings"
+      """
+      {"tenant":"eta","sequence":13}
+      """
+    Then within "30s" the relay subscription receives exactly one payload for each fragment set
+      """
+      key={"bucket":0} | "tenant":"eta" | "sequence":13
+      "channel":"audit" | "tenant":"eta" | "sequence":13
+      """
     When http payload is posted to node "node-1" with host "vocabulary-{{test_id}}.example.com" path "/readings"
       """
       {"tenant":"theta","sequence":24}
@@ -208,6 +220,14 @@ Feature: The parametrization vocabulary on one revision
       domain="{{domain}}"
       parametrizer="by_recent_tenant"
       physical_node_id="node-1"
+      """
+    And within "30s" node "node-1" eventually reports describe relay as "not exists"
+      """
+      DESCRIBE RELAY recent_readings WHERE (tenant = 'eta');
+      """
+    And within "30s" node "node-1" eventually reports describe relay as "exists"
+      """
+      DESCRIBE RELAY recent_readings WHERE (tenant = 'beta');
       """
     When these Plexus commands are executed on the leader node
       """
@@ -318,7 +338,7 @@ Feature: The parametrization vocabulary on one revision
       """
     Then the last command output contains
       """
-      CREATE PARAMETRIZER by_recent_tenant SCHEMA tenant_key TTL 1h MAX BRANCHES 2 EVICT LRU;
+      CREATE PARAMETRIZER by_recent_tenant SCHEMA tenant_key TTL 1h PARTITIONS 2 MAX BRANCHES 2 EVICT LRU;
       """
     When these Plexus commands are executed on the leader node
       """
@@ -408,8 +428,7 @@ Feature: The parametrization vocabulary on one revision
         TO recent_readings
           INHERIT ALL
           PARAMETRIZED BY by_recent_tenant SET tenant = message.tenant
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       """
     When these Plexus commands are executed on the leader node
       """
@@ -445,8 +464,7 @@ Feature: The parametrization vocabulary on one revision
         TO counted_events
           SET tenant = branch.tenant,
               note = coalesce(note, 'even')
-        ON REJECTED STATE PRESERVE
-        ON GLOBAL ERROR LOG;
+        ON REJECTED STATE PRESERVE;
       """
     When these Plexus commands are executed on the leader node
       """

@@ -3,14 +3,16 @@
 //! Layer: vocabulary.
 //!
 //! - **Owns.** An arm's class selector, condition, actions and ending; the list of arms a route or
-//!   an emitter writes; which arm of a list can never run; and the changes an `ALTER` makes to a
-//!   list by position.
+//!   a node writes; which arm of a list can never run; and the changes an `ALTER` makes to a list
+//!   by position.
 //! - **Depends on.** The error classes, relay names and the expression vocabulary.
 //! - **Must not know.** Which statement or route holds a list, how an arm is validated against a
 //!   graph, or how it executes.
 //!
-//! A route of every route-bearing node and an emitter, which has no routes, write the same list,
-//! so an error is matched, handled and altered the same way on either.
+//! A route writes a list for the errors of its rows inside the route, and a node writes one for the
+//! errors that happen before a row reaches a route; an emitter, which has no routes, writes only
+//! its node list. The two levels are independent: an error a route's list does not finish never
+//! reaches the node's list. Every list is matched, handled and altered the same way.
 
 #![cfg_attr(
     nervix_lint,
@@ -143,6 +145,30 @@ impl ErrorArm {
     /// What the arm does, in the order it does it.
     pub fn actions(&self) -> impl Iterator<Item = &ErrorArmAction> {
         self.body.actions()
+    }
+
+    /// Visits every field the arm's condition and the records it sends read, in written order.
+    pub fn visit_fields(&self, visitor: &mut impl FnMut(&crate::FieldReference)) {
+        if let Some(condition) = &self.where_clause {
+            condition.visit_fields(visitor);
+        }
+        for action in self.actions() {
+            match action {
+                ErrorArmAction::SendTo { assignments, .. } => {
+                    for assignment in assignments {
+                        assignment.value.visit_fields(visitor);
+                    }
+                }
+                ErrorArmAction::Log | ErrorArmAction::Drop => {}
+            }
+        }
+    }
+
+    /// Whether the arm's condition or a record it sends reads a field of `scope`.
+    pub fn reads_scope(&self, scope: &FieldScope) -> bool {
+        let mut reads = false;
+        self.visit_fields(&mut |field| reads |= field.scope == *scope);
+        reads
     }
 
     /// Whether handling an error can read the row it names: the arm sends a record constructed from
@@ -310,8 +336,8 @@ impl fmt::Display for ErrorArmPosition {
     }
 }
 
-/// The arms a route or an emitter writes, in the order an error is offered to them. A list without
-/// arms is valid: no error is handled.
+/// The arms a route or a node writes, in the order an error is offered to them. A list without arms
+/// is valid: no error is handled.
 #[derive(
     Debug,
     Clone,
@@ -376,6 +402,36 @@ impl ErrorArms {
     /// need no row.
     pub fn read_rows(&self) -> bool {
         self.0.iter().any(ErrorArm::reads_row)
+    }
+
+    /// Whether an arm of this list reads a field of `scope`.
+    pub fn reads_scope(&self, scope: &FieldScope) -> bool {
+        self.0.iter().any(|arm| arm.reads_scope(scope))
+    }
+
+    /// Whether an arm of this list reads the field `field` of the `error` scope, such as its
+    /// `payload`.
+    pub fn reads_error_field(&self, field: &str) -> bool {
+        let mut reads = false;
+        for arm in &self.0 {
+            arm.visit_fields(&mut |reference| {
+                reads |= reference.scope == FieldScope::Error && reference.field.as_str() == field;
+            });
+        }
+        reads
+    }
+
+    /// The fields of `scope` the arms of this list read, once each.
+    pub fn fields_read(&self, scope: &FieldScope) -> BTreeSet<crate::FieldName> {
+        let mut fields = BTreeSet::new();
+        for arm in &self.0 {
+            arm.visit_fields(&mut |reference| {
+                if reference.scope == *scope {
+                    fields.insert(reference.field.clone());
+                }
+            });
+        }
+        fields
     }
 
     /// The first arm that can never run, because an arm above it has no condition and covers every

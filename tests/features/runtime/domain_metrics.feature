@@ -34,8 +34,7 @@ Feature: Domain metrics
         INHERIT ALL
         PARAMETRIZED BY by_domain_metrics_source
         SET tenant = message.tenant
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE DEDUPLICATOR domain_metrics_dedup FROM domain_metrics_raw
         DEDUPLICATE ON input.transaction_id
         MAX TIME 10m
@@ -51,8 +50,7 @@ Feature: Domain metrics
         };
         CREATE ZEROMQ PUSH EMITTER domain_metrics_emitter FROM domain_metrics_deduped TO zeromq_main MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING transaction_codec
         INHERIT ALL
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         START;
       """
     And http payload is posted to host "http-{{test_id}}.example.com" path "/domain-metrics"

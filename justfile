@@ -54,6 +54,16 @@ validate-kani:
 test-kani filter="":
     python3 scripts/kani_runner.py test {{ quote(filter) }}
 
+# Verify every registered proof after the proof packages' unit tests, and also keep the run's
+# record at the given path, as the `kani` CI job does.
+test-kani-inventory record:
+    python3 scripts/kani_runner.py test --owner-tests --record {{ quote(record) }}
+
+# Judge a run record: every registered proof discovered and verified on the given revision of a
+# clean checkout, with its evidence beside the record.
+verify-kani-record record revision:
+    python3 scripts/kani_runner.py verify {{ quote(record) }} --revision {{ quote(revision) }}
+
 # Keep the caller's repository overrides. Validation installs its step admission before Just
 # expands the graph. An explicit job count keeps Just's own cap for the entire invocation.
 [private]
@@ -331,6 +341,7 @@ test: tests-deps build-client-jvm-tests build-client-ruby build-client-c-suites
         'nervix-connector*'
         nervix-consensus
         nervix-deadlock
+        nervix-dns
         nervix-execution
         nervix-interconnect
         nervix-model-harness
@@ -357,6 +368,7 @@ test: tests-deps build-client-jvm-tests build-client-ruby build-client-c-suites
         --package 'nervix-connector*' \
         --package nervix-consensus \
         --package nervix-deadlock \
+        --package nervix-dns \
         --package nervix-execution \
         --package nervix-interconnect \
         --package nervix-model-harness \
@@ -1287,8 +1299,8 @@ test-diagnostic-scenarios selection feature *args: tests-deps
     diagnostic_attempts={{ quote(cargo_target_dir + "/deloxide/focused/" + selection) }}
     mkdir -p "$diagnostic_attempts"
     diagnostic_attempt="$(mktemp -d "$diagnostic_attempts/run.XXXXXX")"
-    export NERVIX_DEADLOCK_EVIDENCE="${NERVIX_DEADLOCK_EVIDENCE:-$diagnostic_attempt/evidence}"
-    mkdir -p "$NERVIX_DEADLOCK_EVIDENCE"
+    export NERVIX_DEADLOCK_EVIDENCE_DIRECTORY="${NERVIX_DEADLOCK_EVIDENCE_DIRECTORY:-$diagnostic_attempt/evidence}"
+    mkdir -p "$NERVIX_DEADLOCK_EVIDENCE_DIRECTORY"
     echo "diagnostic scenario attempt: $diagnostic_attempt"
     export ORT_DYLIB_PATH="$(bash scripts/download_onnxruntime.sh --print-path)"
     export NERVIX_TEST_CLI_PATH={{ quote(cargo_target_dir + "/debug/nervix-cli") }}
@@ -1328,12 +1340,12 @@ test-diagnostic-lib selection test *args: tests-deps
     library_attempts={{ quote(cargo_target_dir + "/deloxide/focused/" + selection) }}
     mkdir -p "$library_attempts"
     library_attempt="$(mktemp -d "$library_attempts/library.XXXXXX")"
-    export NERVIX_DEADLOCK_EVIDENCE="${NERVIX_DEADLOCK_EVIDENCE:-$library_attempt/evidence}"
-    if [[ -e "$NERVIX_DEADLOCK_EVIDENCE" ]] && { [[ ! -d "$NERVIX_DEADLOCK_EVIDENCE" ]] || [[ -n "$(ls -A -- "$NERVIX_DEADLOCK_EVIDENCE")" ]]; }; then
+    export NERVIX_DEADLOCK_EVIDENCE_DIRECTORY="${NERVIX_DEADLOCK_EVIDENCE_DIRECTORY:-$library_attempt/evidence}"
+    if [[ -e "$NERVIX_DEADLOCK_EVIDENCE_DIRECTORY" ]] && { [[ ! -d "$NERVIX_DEADLOCK_EVIDENCE_DIRECTORY" ]] || [[ -n "$(ls -A -- "$NERVIX_DEADLOCK_EVIDENCE_DIRECTORY")" ]]; }; then
         echo "diagnostic library evidence directory must be empty" >&2
         exit 2
     fi
-    mkdir -p "$NERVIX_DEADLOCK_EVIDENCE"
+    mkdir -p "$NERVIX_DEADLOCK_EVIDENCE_DIRECTORY"
     export ORT_DYLIB_PATH="$(bash scripts/download_onnxruntime.sh --print-path)"
     echo "diagnostic library attempt: $library_attempt"
     CARGO_TARGET_DIR={{ quote(cargo_target_dir + "/deloxide") }} cargo test --package nervix-server --features {{ quote("testing," + selection) }} --lib -- --exact {{ quote(test) }} {{ quote(args) }} 2>&1 | tee "$library_attempt/library.log"
@@ -1342,7 +1354,7 @@ test-diagnostic-lib selection test *args: tests-deps
         exit 1
     fi
     shopt -s nullglob
-    library_evidence=("$NERVIX_DEADLOCK_EVIDENCE"/deadlock-*.rkyv)
+    library_evidence=("$NERVIX_DEADLOCK_EVIDENCE_DIRECTORY"/deadlock-*.rkyv)
     if [[ ${#library_evidence[@]} -eq 0 ]]; then
         echo "diagnostic library selection retained no process evidence" >&2
         exit 1
@@ -1852,6 +1864,11 @@ test-nkeys-signing checkout *args:
 test-pulsar-driver checkout *args:
     CARGO_TARGET_DIR={{ quote(cargo_target_dir + "/pulsar-driver") }} cargo test --manifest-path {{ quote(checkout + "/Cargo.toml") }} --no-default-features --features compression,tokio-rustls-runtime --lib -- {{ args }}
 
+# Qualify the pinned Redis driver's bounded reply reader with the product's async runtime: its unit
+# tests and its partial-read, cancellation and oversized-reply properties.
+test-redis-driver checkout *args:
+    CARGO_TARGET_DIR={{ quote(cargo_target_dir + "/redis-driver") }} cargo test --manifest-path {{ quote(checkout + "/Cargo.toml") }} --package redis --features tokio-comp --lib --test parser -- {{ args }}
+
 # Qualify the pinned Kafka driver through its own tests with the product's enabled features: its
 # AWS-LC backend, which is librdkafka built against aws-lc-sys, an AWS-LC TLS context and an SSL
 # client, and its library, which holds the flush a producer's polling thread makes.
@@ -2176,7 +2193,7 @@ test-loom-qualification shard="1/1": build-web-console
     python3 -m scripts.loom_models --target-dir {{ quote(cargo_target_dir) }} qualify --shard {{ quote(shard) }}
 
 # Run the Turmoil suite: the primitive boundary's simulated-host checks, the execution and library
-# simulation checks, then every interconnect scenario over its committed regression seeds. Tokio's
+# simulation checks, then every interconnect and whole-node scenario over its committed seeds. Tokio's
 # unstable runtime knobs seed per-host scheduling and turn unhandled task panics into runtime
 # failures; the cfg is scoped to this test mode, and ordinary and Shuttle builds keep their flags.
 # After the build, the tests run inside a real-time budget of `budget_seconds` and end with status
@@ -2228,9 +2245,25 @@ test-turmoil budget_seconds="480":
     within_budget interconnect-simulation \
         cargo test --package nervix-interconnect --features turmoil --test simulation -- \
             --test-threads=1
+    within_budget whole-nodes \
+        cargo test --package nervix-scenarios --features turmoil --test whole_nodes_turmoil -- \
+            whole_nodes_ --test-threads=1
     python3 -m scripts.libtest_accounting turmoil --inventory tests/turmoil-inventory.toml \
         "${logs}/primitives.log" "${logs}/execution.log" "${logs}/interconnect-library.log" \
-        "${logs}/interconnect-simulation.log"
+        "${logs}/interconnect-simulation.log" "${logs}/whole-nodes.log"
+
+# Check the server library in the whole-node simulation mode.
+[private]
+check-turmoil-nodes:
+    RUSTFLAGS="--cfg tokio_unstable ${RUSTFLAGS:-}" cargo check --package nervix-scenarios --features turmoil --test whole_nodes_turmoil
+
+# Run just the whole-node scenarios with the shared seeded replay driver.
+[private]
+test-turmoil-nodes *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    export NERVIX_TURMOIL_FAILURES={{ quote(turmoil_failures) }}
+    RUSTFLAGS="--cfg tokio_unstable ${RUSTFLAGS:-}" cargo test --package nervix-scenarios --features turmoil --test whole_nodes_turmoil -- {{ args }}
 
 # Compile every test target `test-turmoil` runs, with its flags, and run none of them.
 [private]
@@ -2244,6 +2277,8 @@ build-turmoil-simulations:
         --package nervix-execution --features turmoil --lib
     RUSTFLAGS="${turmoil_rustflags}" cargo test --no-run \
         --package nervix-interconnect --features turmoil --lib --test simulation
+    RUSTFLAGS="${turmoil_rustflags}" cargo test --no-run \
+        --package nervix-scenarios --features turmoil --test whole_nodes_turmoil
 
 # Run the interconnect's Turmoil simulation scenarios. Extra arguments filter or configure the test
 # binary, so one test can run without the execution and library checks. A selection that executes
@@ -2270,7 +2305,7 @@ test-turmoil-simulation *args:
 # package, test target and test, so nothing else runs. The replay reports how the recorded build
 # differs from this one, compares its outcome and semantic trace with the record, and fails when
 # the recorded failure reproduces.
-test-turmoil-replay record:
+test-turmoil-replay record executable="":
     #!/usr/bin/env bash
     set -euo pipefail
     record="$(realpath -e {{ quote(record) }})"
@@ -2283,9 +2318,13 @@ test-turmoil-replay record:
     fi
     output="$(mktemp)"
     trap 'rm -f "${output}"' EXIT
+    runner=(cargo test --package "${selection[0]}" --features turmoil --test "${selection[1]}" --)
+    if [[ -n {{ quote(executable) }} ]]; then
+        runner=({{ quote(executable) }})
+    fi
     status=0
     NERVIX_TURMOIL_REPLAY="${record}" RUSTFLAGS="--cfg tokio_unstable ${RUSTFLAGS:-}" \
-        cargo test --package "${selection[0]}" --features turmoil --test "${selection[1]}" -- \
+        "${runner[@]}" \
             "${selection[2]}" --exact --include-ignored --test-threads=1 --nocapture 2>&1 \
         | tee "${output}" \
         || status=$?
@@ -2295,41 +2334,77 @@ test-turmoil-replay record:
     fi
     exit "${status}"
 
-# Prove the replay path end to end: inject a harness failure into one scenario, require exactly one
-# failure record, and reproduce it in a fresh process through `test-turmoil-replay`.
-test-turmoil-replay-check:
+# Prove the replay path end to end for a transport and a whole-node scenario. Inject a failure,
+# require exactly one record, and reproduce its outcome and trace in a fresh process. CI passes
+# the coverage attempt directory to reuse the exact test executables that ran there.
+test-turmoil-replay-check coverage_attempts="":
     #!/usr/bin/env bash
     set -euo pipefail
     check="$(mktemp -d)"
     trap 'rm -rf "${check}"' EXIT
-    records="${check}/records"
-    if NERVIX_TURMOIL_FAILURES="${records}" NERVIX_TURMOIL_INJECT_FAILURE=5s \
-        RUSTFLAGS="--cfg tokio_unstable ${RUSTFLAGS:-}" \
-        cargo test --package nervix-interconnect --features turmoil --test simulation -- \
-            transport::network_disruption_respects_deadlines_and_repairs_authenticated_service \
-            --exact --test-threads=1 >"${check}/injected.log" 2>&1; then
-        cat "${check}/injected.log"
-        echo "the injected harness failure did not fail its scenario" >&2
-        exit 1
+    execution_log=""
+    if [[ -n {{ quote(coverage_attempts) }} ]]; then
+        mapfile -t logs < <(find {{ quote(coverage_attempts) }} -name executions.jsonl)
+        if ((${#logs[@]} != 1)); then
+            echo "expected one Turmoil coverage execution log, found ${#logs[@]}" >&2
+            exit 1
+        fi
+        execution_log="${logs[0]}"
     fi
-    mapfile -t found < <(find "${records}" -name '*.json')
-    if ((${#found[@]} != 1)); then
-        cat "${check}/injected.log"
-        echo "expected one failure record, found ${#found[@]}" >&2
-        exit 1
-    fi
-    if just test-turmoil-replay "${found[0]}" >"${check}/replay.log" 2>&1; then
-        cat "${check}/replay.log"
-        echo "the replay of an injected failure passed" >&2
-        exit 1
-    fi
-    if ! grep -Fq 'turmoil replay: reproduced the recorded outcome and trace' \
-        "${check}/replay.log"; then
-        cat "${check}/replay.log"
-        echo "the replay did not reproduce the recorded failure" >&2
-        exit 1
-    fi
-    grep -F 'turmoil replay' "${check}/replay.log"
+    export LLVM_PROFILE_FILE="${check}/replay-%p-%m.profraw"
+    check_replay() {
+        local package="$1" target="$2" test="$3" inject_at="$4"
+        local records="${check}/${target}"
+        local executable=""
+        local -a found runner=(cargo test --package "${package}" --features turmoil --test "${target}" --)
+        if [[ -n "${execution_log}" ]]; then
+            executable="$(python3 - "${execution_log}" "${target}" <<'PY'
+    import sys
+    from pathlib import Path
+    from scripts.native_coverage import build_id, read_executions
+    log, target = sys.argv[1:]
+    matches = [run for run in read_executions(Path(log))
+               if run.executable.name.startswith(f"{target}-")]
+    if len(matches) != 1:
+        sys.exit(f"expected one coverage execution of {target}, found {len(matches)}")
+    run = matches[0]
+    if build_id(run.executable) != run.build_id:
+        sys.exit(f"{run.executable} changed after the coverage run")
+    print(run.executable)
+    PY
+            )"
+            runner=("${executable}")
+        fi
+        if NERVIX_TURMOIL_FAILURES="${records}" NERVIX_TURMOIL_INJECT_FAILURE="${inject_at}" \
+            RUSTFLAGS="--cfg tokio_unstable ${RUSTFLAGS:-}" \
+            "${runner[@]}" \
+                "${test}" --exact --test-threads=1 >"${check}/injected.log" 2>&1; then
+            cat "${check}/injected.log"
+            echo "the injected harness failure did not fail ${test}" >&2
+            exit 1
+        fi
+        mapfile -t found < <(find "${records}" -name '*.json')
+        if ((${#found[@]} != 1)); then
+            cat "${check}/injected.log"
+            echo "expected one failure record for ${test}, found ${#found[@]}" >&2
+            exit 1
+        fi
+        if just test-turmoil-replay "${found[0]}" "${executable}" >"${check}/replay.log" 2>&1; then
+            cat "${check}/replay.log"
+            echo "the replay of an injected failure passed for ${test}" >&2
+            exit 1
+        fi
+        if ! grep -Fq 'turmoil replay: reproduced the recorded outcome and trace' "${check}/replay.log"; then
+            cat "${check}/replay.log"
+            echo "the replay did not reproduce the recorded failure for ${test}" >&2
+            exit 1
+        fi
+        grep -F 'turmoil replay' "${check}/replay.log"
+    }
+    check_replay nervix-interconnect simulation \
+        transport::network_disruption_respects_deadlines_and_repairs_authenticated_service 5s
+    check_replay nervix-scenarios whole_nodes_turmoil \
+        whole_nodes_replay_partition_restart_and_leader_loss_during_relocation 10s
 
 # Explore every interconnect scenario over `count` consecutive seeds from `first` instead of its
 # committed regression seeds, running each seed twice, inside a real-time budget of
@@ -2470,9 +2545,22 @@ test-crypto-scenarios *args: build-deps build-plexus-format build-test-cli build
 test-interconnect *args:
     cargo test --package nervix-interconnect --lib -- {{ args }}
 
+# Exercise cluster peer admission and credential rotation on the selected AWS-LC build.
+test-interconnect-scenarios build="ordinary" *args: build-deps build-plexus-format build-test-cli build-deadlock-report
+    #!/usr/bin/env bash
+    set -euo pipefail
+    export ORT_DYLIB_PATH="$(bash scripts/download_onnxruntime.sh --print-path)"
+    cargo test --package nervix-scenarios --test scenarios {{ server_build_features(build) }} -- \
+        --input {{ quote(justfile_directory() / "tests/features/cluster/internal_tls.feature") }} \
+        --concurrency 2 --retry 0 {{ quote(args) }}
+
 # Run the interconnect's API examples, optionally matching one API.
 test-interconnect-docs filter="":
     cargo test --package nervix-interconnect --doc {{ quote(filter) }}
+
+# Exercise the fixed FIPS interconnect profile with OpenSSL 3.5 as each TLS peer.
+test-interconnect-openssl:
+    cargo test --package nervix-interconnect --features nervix-crypto/fips --lib -- --ignored tests::fips_tls::
 
 # Run the resolver's unit tests and its focused protocol tests, which ask local DNS authorities the
 # tests start themselves.
@@ -2999,8 +3087,8 @@ test-relay-channel-mutants *args:
     #!/usr/bin/env bash
     set -euo pipefail
     selectors=(
-        'replace > with >= in Writer::try_reserve$'
-        'replace \|\| with && in Writer::try_reserve$'
+        'replace > with >= in State::direct_reserve$'
+        'replace \|\| with && in State::direct_reserve$'
         'replace match guard state.waiting != 0 with false in Writer::try_reserve$'
         'replace Granter::remove_cancelled with \(\)$'
         'replace == with != in Granter::finish$'
@@ -3011,7 +3099,9 @@ test-relay-channel-mutants *args:
         'replace Channel<T, K>::finish_retirements with \(\)$'
         'replace != with == in Snapshot<T, K>::check$'
     )
-    arguments=(--package nervix-relay-channel --timeout 10)
+    # The ordinary tests never compile the cfg(kani) proof modules, so no test can catch a mutant
+    # of them; `just test-kani` owns their evidence.
+    arguments=(--package nervix-relay-channel --timeout 10 --exclude 'kani_proofs.rs')
     for selector in "${selectors[@]}"; do arguments+=(--re "$selector"); done
     listed=$(cargo mutants "${arguments[@]}" --list)
     for selector in "${selectors[@]}"; do
@@ -3086,6 +3176,7 @@ test-coverage-binaries: tests-deps
         'nervix-connector*'
         nervix-consensus
         nervix-deadlock
+        nervix-dns
         nervix-execution
         nervix-interconnect
         nervix-model-harness
@@ -3136,6 +3227,7 @@ test-coverage-binaries: tests-deps
         --package 'nervix-connector*' \
         --package nervix-consensus \
         --package nervix-deadlock \
+        --package nervix-dns \
         --package nervix-execution \
         --package nervix-interconnect \
         --package nervix-model-harness \
@@ -4158,6 +4250,7 @@ coverage-model-runner:
 bench *args: build-web-console
     cargo bench --package nervix-primitives --features native --bench ordinary_cost -- {{ args }}
     cargo bench --package nervix-server --bench relay_interaction --features benchmarks -- {{ args }}
+    cargo bench --package nervix-server --bench route_branch_limit --features benchmarks -- {{ args }}
     cargo bench --package nervix-branches --bench owned_branches -- {{ args }}
     cargo bench --package nervix-server --bench subscription_row_encoding --features benchmarks -- {{ args }}
     cargo bench --package nervix-server --bench wasm_checkpoint --features benchmarks -- {{ args }}
@@ -4175,6 +4268,7 @@ bench-smoke-bodies:
     cargo bench --profile dev --package nervix-primitives --features native --bench ordinary_cost -- --test
     cargo bench --profile dev --package nervix-relay-channel --bench weighted -- --test
     cargo bench --profile dev --package nervix-server --bench relay_interaction --features benchmarks -- --test
+    cargo bench --profile dev --package nervix-server --bench route_branch_limit --features benchmarks -- --test
     cargo bench --profile dev --package nervix-server --bench admitted_work --features benchmarks -- --test
     cargo bench --profile dev --package nervix-server --bench emitter_flush --features benchmarks -- --rows 1 --iterations 1 --trials 1 --warmup 0
     cargo bench --profile dev --package nervix-branches --bench owned_branches -- --test
@@ -4277,6 +4371,13 @@ bench-relay-interaction *args: build-web-console
 # match its left ones, at 1, 16 and 256 rows. Extra arguments are forwarded to Criterion.
 bench-processor-branches *args: build-web-console
     cargo bench --package nervix-server --bench processor_branches --features benchmarks -- {{ args }}
+
+# Measure branch creation at an ingestor or reingestor route's limit with 1, 100 and 10,000 live
+# keys: the registry-wide eviction beside the partition-local one, at the limit, at the limit with
+# every branch of the other partitions older than the new key's partition, and below the limit.
+# Extra arguments are forwarded to Criterion.
+bench-route-branch-limit *args: build-web-console
+    cargo bench --package nervix-server --bench route_branch_limit --features benchmarks -- {{ args }}
 
 # Measure the branch owner a relay owner task holds: batches for established branches, which
 # publish nothing, and branch churn, which creates, evicts and publishes once per batch.
@@ -4588,8 +4689,6 @@ clippy_foundation_packages_2 := [
 
 clippy_foundation_packages_3 := ["nervix-licensing-vocabulary", "nervix-licensing-protocol", "nervix-simd-kernels", "nervix-wasm-protocol", "nervix-wasm-sdk"]
 
-clippy_cluster_packages := ["nervix-dns", "nervix-test-environment"]
-
 # The connector packages, by lane: the contract and the HTTP services, the databases, the message
 # brokers, and the streams and stores of messages.
 clippy_service_connector_packages_1 := ["nervix-connector", "nervix-connector-http", "nervix-connector-otel", "nervix-connector-prometheus", "nervix-connector-sentry"]
@@ -4652,7 +4751,8 @@ ordinary-clippy-targets: \
 # The server's lane starts with the cluster's network stack, every package of which it compiles.
 [private]
 clippy-lane-ordinary-server: \
-    *(clippy-target "ordinary-server" *clippy_cluster_packages ["--all-features", "--all-targets"]) \
+    (clippy-target "ordinary-server" "nervix-test-environment" ["--all-features", "--all-targets"]) \
+    (clippy-target "ordinary-server" "nervix-dns" ["--all-targets"]) \
     (clippy-target "ordinary-server" "nervix-interconnect" ["--all-targets"]) \
     (clippy-target "ordinary-server" "nervix-consensus" ["--all-targets", "--features", "testing"]) \
     (clippy-target "ordinary-server" "nervix-server" ["--all-targets"]) \
@@ -4749,7 +4849,10 @@ clippy-lane-shuttle-server: *(clippy-target "shuttle-server" *["nervix-connector
 turmoil-clippy-targets: \
     (clippy-target "turmoil" "nervix-primitives" ["--all-targets", "--features", "turmoil native"]) \
     *(clippy-target "turmoil" *["nervix-execution", "nervix-interconnect"] ["--all-targets", "--features", "turmoil"]) \
-    (clippy-target "turmoil" "nervix-rate-limit" ["--lib", "--features", "turmoil"])
+    *(clippy-target "turmoil" *["nervix-connector-mqtt", "nervix-connector-redis", "nervix-connector-syslog"] ["--lib", "--features", "turmoil"]) \
+    (clippy-target "turmoil" "nervix-rate-limit" ["--lib", "--features", "turmoil"]) \
+    (clippy-target "turmoil" "nervix-server" ["--lib", "--features", "turmoil"]) \
+    (clippy-target "turmoil" "nervix-scenarios" ["--test", "whole_nodes_turmoil", "--features", "turmoil"])
 
 # Lint the Loom models and harness, the primitive boundary, and each library as it ships and
 # in test mode. The same lanes run in the full validation matrix.
@@ -4826,6 +4929,11 @@ audit:
 # ratchet remains the complete workspace gate and reads no coverage for its complexity verdict.
 complexity-path path: typed-ratchet-source-build install-cargo-crap
     {{ quote(cargo_target_dir / "typed-ratchet/source/debug/nervix-ratchet") }} crap run -- --path {{ quote(path) }} --no-default-excludes --format json --sort file
+
+# Sample voluntary context switches per idle Nervix server process on Linux.
+[positional-arguments]
+measure-idle-wakeups seconds +pids:
+    python3 scripts/measure_idle_wakeups.py "$@"
 
 # Count the architecture debt and fail when a count is above its baseline in debt-baseline.json.
 ratchet *args: typed-ratchet-build typed-ratchet-source-build install-cargo-crap
@@ -6248,9 +6356,9 @@ cluster-dashboard: build-all
     #!/usr/bin/env bash
     set -euo pipefail
     mkdir -p .nervix-db/node1 .nervix-db/node2 .nervix-db/node3
-    dashboard_password="${NERVIX_PASSWORD:-${NERVIX_INIT_DEFAULT_USER_PASSWORD:-nervix}}"
+    dashboard_password="${NERVIX_PASSWORD:-${NERVIX_INITIAL_USER_PASSWORD:-nervix}}"
     export NERVIX_PASSWORD="${dashboard_password}"
-    export NERVIX_INIT_DEFAULT_USER_PASSWORD="${NERVIX_INIT_DEFAULT_USER_PASSWORD:-${dashboard_password}}"
+    export NERVIX_INITIAL_USER_PASSWORD="${NERVIX_INITIAL_USER_PASSWORD:-${dashboard_password}}"
     target_dir="${CARGO_TARGET_DIR:-target}"
     case "${target_dir}" in
         /*) ;;

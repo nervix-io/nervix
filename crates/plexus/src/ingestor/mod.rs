@@ -2,7 +2,7 @@
 //!
 //! Layer: language.
 //! - **Owns.** The heads that name an ingestor's connector and entity, the statement tail every
-//!   ingestor shares — timestamp, filter, routes and general error policy — and the alterations
+//!   ingestor shares — timestamp, filter, its own error arms and routes — and the alterations
 //!   every entity accepts.
 //! - **Depends on.** Shared Plexus grammar primitives, the connector grammar modules that own each
 //!   entity's body, and the connector vocabulary.
@@ -47,10 +47,10 @@ use crate::{
     parser_support::{
         ConstructionChanges, LexedInput, ParseError, ParseFromSourceError,
         alter_ingestor_route_body, alter_op_separator, altered_route, boxed_choice, client_ref,
-        codec_for, construction_alteration, error_arms_alteration, field_ref, filter_where_clause,
-        flushed_ingestor_outputs, general_error_policy, if_not_exists_clause, ingestor_name,
-        into_parse_error, kw, kw_phrase2, lex_input, relay_ref, set_general_error_policy,
-        suggest_from, tok, where_expression,
+        codec_for, construction_alteration, error_arms, error_arms_alteration, field_ref,
+        filter_where_clause, flushed_ingestor_outputs, if_not_exists_clause, ingestor_name,
+        into_parse_error, kw, kw_phrase2, lex_input, relay_ref, suggest_from, tok,
+        where_expression,
     },
 };
 
@@ -182,12 +182,12 @@ pub fn create_ingestor_parser<'src>()
             .then(timestamp_source().or_not())
             .then(filter_where_clause().or_not())
             .boxed()
+            .then(error_arms())
             .then(flushed_ingestor_outputs())
-            .then(general_error_policy())
             .map(
                 |(
-                    ((((if_not_exists, declared), timestamp_source), filter_where), output_routes),
-                    general_error_policy,
+                    ((((if_not_exists, declared), timestamp_source), filter_where), error_arms),
+                    output_routes,
                 )| {
                     CreateStatement::new(
                         CreateIngestor {
@@ -196,8 +196,8 @@ pub fn create_ingestor_parser<'src>()
                             output_routes,
                             input: declared.input,
                             timestamp_source,
-                            general_error_policy,
                             filter_where,
+                            error_arms,
                         },
                         if_not_exists,
                     )
@@ -208,7 +208,7 @@ pub fn create_ingestor_parser<'src>()
 }
 
 /// The operations every ingestor accepts whatever it reads: a quiesce mode its entity declares, the
-/// client where it reads through one, its timestamp, filter, routes and general error policy.
+/// client where it reads through one, its timestamp, filter, routes and its own error arms.
 fn shared_operation<'src, S>()
 -> impl Parser<'src, &'src [Token], AlterIngestorOperation<S>, extra::Err<ParseError<'src>>> + Clone
 where
@@ -258,8 +258,8 @@ where
                     alteration,
                 },
             );
-    let set_general_error =
-        set_general_error_policy().map(|policy| AlterIngestorOperation::SetGeneralError { policy });
+    let alter_error_arms = error_arms_alteration()
+        .map(|alteration| AlterIngestorOperation::AlterErrorArms { alteration });
     let rate_limit_operations = rate_limit_operations::<S>();
 
     let mut operations = vec![
@@ -273,7 +273,7 @@ where
         replace_route.boxed(),
         alter_route.boxed(),
         alter_route_error_arms.boxed(),
-        set_general_error.boxed(),
+        alter_error_arms.boxed(),
     ];
     operations.extend(rate_limit_operations);
     if let IngestorReferenceKind::Client(_) = capabilities.reference {
@@ -287,16 +287,17 @@ where
     choice(operations).boxed()
 }
 
-/// `SET RATE LIMIT <clause> …` and `DROP RATE LIMIT` where the pair `S` holds its source back in
-/// some delivery mode. Whether the mode of the complete result holds it back is checked once every
-/// operation applied. Elsewhere both are refused by name and never offered.
+/// `SET RATE LIMIT <clause> …` and `DROP RATE LIMIT` where the pair `S` can hold its source or
+/// throttle excess payloads. Elsewhere both are refused by name and never offered.
 fn rate_limit_operations<'src, S>()
 -> Vec<Boxed<'src, 'src, &'src [Token], AlterIngestorOperation<S>, extra::Err<ParseError<'src>>>>
 where
     S: IngestorEntityModel + Clone + 'src,
 {
     let refusal = match S::KIND.capabilities().rate_limit {
-        RateLimitDeclaration::Held | RateLimitDeclaration::HeldIn(_) => {
+        RateLimitDeclaration::Held
+        | RateLimitDeclaration::HeldIn(_)
+        | RateLimitDeclaration::Throttled => {
             let set = kw(Identifier::Set)
                 .ignore_then(delivery::rate_limit_sequence())
                 .map(|limits| AlterIngestorOperation::SetRateLimit { limits });
@@ -514,11 +515,11 @@ mod tests {
     use meticulous::ResultExt as _;
     use nervix_models::{
         ClientIngestMode, ClientIngestorAlteration, ClientProducerIngestor, CodecName,
-        EndpointIngestMode, FlushPolicy, GeneralErrorPolicy, HttpEndpointIngestor, HttpIngestor,
-        HttpRequestIngestMode, HttpRequestIngestor, HttpRequestIngestorAlteration,
-        IngestQuiesceMode, IngestQuiesceOverflow, IngestStartPosition, KafkaIngestMode,
-        KafkaIngestor, KafkaOffsetMode, KafkaTopicIngestor, MqttIngestMode, MqttIngestor, MqttQos,
-        MqttSession, MqttTopicIngestor, MqttTopicIngestorAlteration, NatsIngestMode, NatsIngestor,
+        EndpointIngestMode, FlushPolicy, HttpEndpointIngestor, HttpIngestor, HttpRequestIngestMode,
+        HttpRequestIngestor, HttpRequestIngestorAlteration, IngestQuiesceMode,
+        IngestQuiesceOverflow, IngestStartPosition, KafkaIngestMode, KafkaIngestor,
+        KafkaOffsetMode, KafkaTopicIngestor, MqttIngestMode, MqttIngestor, MqttQos, MqttSession,
+        MqttTopicIngestor, MqttTopicIngestorAlteration, NatsIngestMode, NatsIngestor,
         NatsSubjectIngestor, PrometheusIngestMode, PrometheusIngestor, PrometheusQueryIngestor,
         PulsarIngestMode, PulsarIngestor, PulsarSubscription, PulsarSubscriptionOwnership,
         PulsarTopicIngestor, RabbitMqIngestMode, RabbitMqIngestor, RabbitMqQueueIngestor,
@@ -552,10 +553,7 @@ mod tests {
     /// A whole statement around `source`, which names its head and its body: the head, the
     /// ingestor's name and `FROM` the body.
     fn ingestor_with_source(source: &str) -> String {
-        format!(
-            "CREATE {source} DECODE USING sch TO s UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL \
-             ERROR LOG;"
-        )
+        format!("CREATE {source} DECODE USING sch TO s UNPARAMETRIZED FLUSH IMMEDIATE;")
     }
 
     #[test]
@@ -842,7 +840,7 @@ mod tests {
              TIMESTAMP NOW, SET FILTER WHERE concat(input.kind, ',') != '', REPLACE ROUTE TO \
              events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON ANY ERROR SEND TO errors SET \
              class = concat(error.class, ',bad'), ADD ROUTE TO audit INHERIT ALL UNPARAMETRIZED \
-             FLUSH EACH 10ms MAX BATCH SIZE 1MiB, SET GENERAL ERROR IGNORE;",
+             FLUSH EACH 10ms MAX BATCH SIZE 1MiB, ADD ON ANY ERROR DROP;",
         )
         .expect("ALTER INGESTOR should parse all operations");
 
@@ -873,12 +871,20 @@ mod tests {
             fifth.as_ref(),
             AlterIngestorOperation::ReplaceRoute { .. }
         ));
-        assert_eq!(
-            operations[6],
-            AlterTransportIngestorOperation::from(AlterIngestorOperation::SetGeneralError {
-                policy: GeneralErrorPolicy::Ignore
-            })
-        );
+        let AlterTransportIngestorOperation::Ingestor(seventh) = &operations[6] else {
+            panic!("the seventh operation is one every ingestor accepts");
+        };
+        let AlterIngestorOperation::AlterErrorArms {
+            alteration:
+                nervix_models::ErrorArmsAlteration::Add {
+                    arm,
+                    position: None,
+                },
+        } = seventh.as_ref()
+        else {
+            panic!("the seventh operation adds an arm to the ingestor's own list");
+        };
+        assert_eq!(arm.class, nervix_models::ErrorClassSelector::Any);
     }
 
     #[test]
@@ -897,8 +903,10 @@ mod tests {
         assert!(suggestions.contains(&"DECODE USING".to_string()));
         assert!(suggestions.contains(&"TIMESTAMP".to_string()));
         assert!(suggestions.contains(&"FILTER".to_string()));
-        assert!(suggestions.contains(&"GENERAL".to_string()));
         assert!(!suggestions.contains(&"SCHEMA".to_string()));
+        let operation = "ALTER KAFKA TOPIC INGESTOR event_source ";
+        let suggestions = suggest_alter_ingestor(operation, operation.len());
+        assert!(suggestions.contains(&"ADD".to_string()));
 
         let client = "ALTER CLIENT PRODUCER INGESTOR event_source SET ";
         let suggestions = suggest_alter_ingestor(client, client.len());
@@ -911,22 +919,52 @@ mod tests {
     }
 
     #[test]
-    fn parses_route_error_arms_and_node_general_policy() {
+    fn parses_node_error_arms_before_the_first_route_apart_from_route_arms() {
         let input = r#"
             CREATE HTTP ENDPOINT INGESTOR route_ingestor
                 FROM input_endpoint MODE NO ACK
                 ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING input_codec
+                ON CODEC ERROR SEND TO undecodable SET body = error.payload
+                ON ANY ERROR DROP
                 TO accepted UNPARAMETRIZED FLUSH IMMEDIATE ON ANY ERROR DROP
-                TO rejected UNPARAMETRIZED FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-                ON GENERAL ERROR IGNORE;
+                TO rejected UNPARAMETRIZED FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         "#;
 
-        let parsed = parse_create_ingestor(input).expect("route error arms should parse");
+        let parsed = parse_create_ingestor(input).expect("node and route error arms should parse");
+        assert_eq!(parsed.error_arms.len(), 2);
+        assert!(parsed.error_arms.reads_error_field("payload"));
         assert_eq!(parsed.output_routes.routes[0].error_arms.len(), 1);
         assert!(parsed.output_routes.routes[1].error_arms.is_empty());
-        assert_eq!(
-            parsed.general_error_policy,
-            nervix_models::GeneralErrorPolicy::Ignore
+    }
+
+    #[test]
+    fn an_arm_after_the_last_route_belongs_to_that_route() {
+        let input = r#"
+            CREATE HTTP ENDPOINT INGESTOR route_ingestor
+                FROM input_endpoint MODE NO ACK
+                ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING input_codec
+                TO accepted UNPARAMETRIZED FLUSH IMMEDIATE
+                ON ANY ERROR DROP;
+        "#;
+
+        let parsed = parse_create_ingestor(input).expect("a route's error arm should parse");
+        assert!(parsed.error_arms.is_empty());
+        assert_eq!(parsed.output_routes.routes[0].error_arms.len(), 1);
+    }
+
+    #[test]
+    fn node_error_arms_complete_before_the_first_route() {
+        let input = "CREATE HTTP ENDPOINT INGESTOR route_ingestor FROM input_endpoint MODE NO ACK \
+                     ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING input_codec ";
+        let suggestions = suggest_create_ingestor(input, input.len());
+        assert!(suggestions.contains(&"ON".to_string()), "{suggestions:?}");
+        assert!(suggestions.contains(&"TO".to_string()), "{suggestions:?}");
+        let arm = format!("{input}ON ");
+        let suggestions = suggest_create_ingestor(&arm, arm.len());
+        assert!(suggestions.contains(&"ANY".to_string()), "{suggestions:?}");
+        assert!(
+            suggestions.contains(&"CODEC".to_string()),
+            "{suggestions:?}"
         );
     }
 
@@ -942,8 +980,7 @@ mod tests {
                 ON QUIESCE SUSPEND DECODE USING notification_kafka_message
                 TO notifications
                 PARAMETRIZED BY notification_params SET user_id = message.user_id
-                FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-                ON GENERAL ERROR LOG;
+                FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         "#;
 
         let tokens = to_tokens(input);
@@ -1016,8 +1053,7 @@ mod tests {
                 FROM http_notifications_endpoint
                 MODE NO ACK
                 ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
-                TO notifications UNPARAMETRIZED FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-                ON GENERAL ERROR LOG;
+                TO notifications UNPARAMETRIZED FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         "#;
 
         let tokens = to_tokens(input);
@@ -1036,8 +1072,7 @@ mod tests {
               FROM ep MODE NO ACK
               ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING sch
               TO s PARAMETRIZED BY u_branch SET u = message.u
-              FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-              ON GENERAL ERROR LOG;
+              FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         "#;
 
         let parsed = parse_create_ingestor_tokens(&to_tokens(input)).expect("parse should succeed");
@@ -1067,8 +1102,7 @@ mod tests {
             CREATE HTTP ENDPOINT INGESTOR i
               FROM ep MODE NO ACK ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING sch
               TO s BY u_branch
-              FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-              ON GENERAL ERROR LOG;
+              FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         "#;
 
         parse_create_ingestor_tokens(&to_tokens(input))
@@ -1081,8 +1115,7 @@ mod tests {
             CREATE HTTP ENDPOINT INGESTOR i
               FROM ep MODE NO ACK ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING sch
               TO s UNPARAMETRIZED TTL 5m
-              FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-              ON GENERAL ERROR LOG;
+              FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         "#;
 
         parse_create_ingestor_tokens(&to_tokens(input))
@@ -1096,8 +1129,7 @@ mod tests {
               FROM t TOPIC 'top' OFFSET BY CONSUMER GROUP 'g' START AT LATEST MODE ACK SEQUENTIAL ACK TIMEOUT 15s RETRY POLICY BACKOFF 250ms MAX 8s
               ON QUIESCE SUSPEND DECODE USING sch
               TO s PARAMETRIZED BY u_branch SET u = message.u
-              FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-              ON GENERAL ERROR LOG;
+              FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         "#;
 
         let tokens = to_tokens(input);
@@ -1131,8 +1163,7 @@ mod tests {
               FROM t TOPIC 'top' OFFSET BY CONSUMER GROUP 'g' START AT LATEST MODE NO ACK
               ON QUIESCE SUSPEND DECODE USING sch
               TO s PARAMETRIZED BY u_branch SET u = message.u
-              FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-              ON GENERAL ERROR LOG;
+              FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         "#;
 
         let tokens = to_tokens(input);
@@ -1152,8 +1183,7 @@ mod tests {
               FROM t TOPIC 'top' OFFSET BY CONSUMER GROUP 'g' START AT LATEST MODE NO ACK MAX 20
               ON QUIESCE SUSPEND DECODE USING sch
               TO s PARAMETRIZED BY u_branch SET u = message.u
-              FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-              ON GENERAL ERROR LOG;
+              FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         "#;
 
         parse_create_ingestor_tokens(&to_tokens(input))
@@ -1177,8 +1207,7 @@ mod tests {
               FROM pulsar_main TOPIC 'notifications' SUBSCRIPTION 'nervix_subscription' OWNED BY INGESTOR START AT EARLIEST TYPE SHARED MODE ACK SEQUENTIAL ACK TIMEOUT 15s RETRY POLICY BACKOFF 250ms MAX 8s
               ON QUIESCE SUSPEND DECODE USING notification_codec
               TO notifications PARAMETRIZED BY user_id_branch SET user_id = message.user_id
-              FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-              ON GENERAL ERROR LOG;
+              FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         "#;
 
         let tokens = to_tokens(input);
@@ -1220,8 +1249,7 @@ mod tests {
               FROM pulsar_main TOPIC 'notifications'
               MODE ACK SEQUENTIAL ACK TIMEOUT 15s RETRY POLICY BACKOFF 250ms MAX 8s
               ON QUIESCE SUSPEND DECODE USING notification_codec
-              TO notifications UNPARAMETRIZED FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-              ON GENERAL ERROR LOG;
+              TO notifications UNPARAMETRIZED FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         "#;
 
         let tokens = to_tokens(input);
@@ -1236,8 +1264,7 @@ mod tests {
               FROM rabbit_main QUEUE 'notifications' MODE ACK SEQUENTIAL ACK TIMEOUT 20s RETRY POLICY BACKOFF 1s MAX 30s
               ON QUIESCE SUSPEND DECODE USING notification_codec
               TO notifications PARAMETRIZED BY user_id_branch SET user_id = message.user_id
-              FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-              ON GENERAL ERROR LOG;
+              FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         "#;
 
         let tokens = to_tokens(input);
@@ -1280,8 +1307,7 @@ mod tests {
               FROM redis_main CHANNEL 'notifications' MODE NO ACK
               ON QUIESCE DROP DECODE USING notification_codec
               TO notifications PARAMETRIZED BY user_id_branch SET user_id = message.user_id
-              FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-              ON GENERAL ERROR LOG;
+              FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         "#;
 
         let tokens = to_tokens(input);
@@ -1298,6 +1324,7 @@ mod tests {
                         .expect("valid channel identifier")
                 ),
                 mode: RedisPubSubIngestMode::NoAck,
+                rate_limits: nervix_models::RateLimits::NONE,
                 quiesce: IngestQuiesceMode::Drop,
             }))
         );
@@ -1486,8 +1513,7 @@ mod tests {
               FROM pulsar_main TOPIC 'notifications' SUBSCRIPTION SHARED 'nervix_subscription'
               MODE ACK SEQUENTIAL ACK TIMEOUT 15s RETRY POLICY BACKOFF 250ms MAX 8s
               ON QUIESCE SUSPEND DECODE USING notification_codec
-              TO notifications UNPARAMETRIZED FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-              ON GENERAL ERROR LOG;
+              TO notifications UNPARAMETRIZED FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         "#;
 
         parse_create_ingestor_tokens(&to_tokens(input))
@@ -1504,8 +1530,7 @@ mod tests {
                     MODE ACK PARALLEL MAX 10 BATCH TIMEOUT 500ms ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 5s
                 ON QUIESCE SUSPEND DECODE USING notification_kafka_message
                 TO notifications PARAMETRIZED BY user_id_kind_branch SET user_id = message.user_id
-                FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-                ON GENERAL ERROR LOG;
+                FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         "#;
 
         let tokens = to_tokens(input);
@@ -1529,8 +1554,7 @@ mod tests {
               FROM ep MODE NO ACK
               ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING sch
               TO s PARAMETRIZED BY u_branch SET u = message.u
-              FLUSH IMMEDIATE
-              ON GENERAL ERROR LOG;
+              FLUSH IMMEDIATE;
         "#;
 
         let parsed = parse_create_ingestor_tokens(&to_tokens(input)).expect("parse should succeed");
@@ -1551,8 +1575,7 @@ mod tests {
               COLLECT FOR 1s
               ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING sch
               TO s UNPARAMETRIZED
-              FLUSH IMMEDIATE
-              ON GENERAL ERROR LOG;
+              FLUSH IMMEDIATE;
         "#;
 
         parse_create_ingestor_tokens(&to_tokens(input))
@@ -1582,8 +1605,7 @@ mod tests {
             CREATE HTTP ENDPOINT INGESTOR i
               FROM ep MODE NO ACK ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING sch
               TO s UNPARAMETRIZED VALUES {}
-              FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-              ON GENERAL ERROR LOG;
+              FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         "#;
 
         parse_create_ingestor_tokens(&to_tokens(input))
@@ -1647,8 +1669,7 @@ mod tests {
               FROM mqtt_main TOPIC 'notifications' SESSION CLEAN QOS 0 MODE NO ACK
               ON QUIESCE DROP DECODE USING notification_codec
               TO notifications PARAMETRIZED BY user_id_branch SET user_id = message.user_id
-              FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-              ON GENERAL ERROR LOG;
+              FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         "#;
 
         let tokens = to_tokens(input);
@@ -1679,8 +1700,7 @@ mod tests {
               FROM mqtt_main TOPIC 'notifications' SESSION CLEAN QOS 1 MODE NO ACK
               ON QUIESCE DROP DECODE USING notification_codec
               TO notifications PARAMETRIZED BY user_id_branch SET user_id = message.user_id
-              FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-              ON GENERAL ERROR LOG;
+              FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         "#;
 
         let parsed = parse_create_ingestor_tokens(&to_tokens(input)).expect("parse should succeed");
@@ -1718,8 +1738,7 @@ mod tests {
               MODE ACK PARALLEL MAX 8 BATCH TIMEOUT 250ms ACK TIMEOUT 5s RETRY POLICY BACKOFF 100ms MAX 2s
               ON QUIESCE DROP DECODE USING notification_codec
               TO notifications PARAMETRIZED BY user_id_branch SET user_id = message.user_id
-              FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-              ON GENERAL ERROR LOG;
+              FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         "#;
 
         let parsed = parse_create_ingestor_tokens(&to_tokens(input)).expect("parse should succeed");
@@ -1759,8 +1778,7 @@ mod tests {
               SESSION CLEAN QOS 0 MODE NO ACK
               ON QUIESCE DROP DECODE USING notification_codec
               TO notifications PARAMETRIZED BY user_id_branch SET user_id = message.user_id
-              FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-              ON GENERAL ERROR LOG;
+              FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         "#;
 
         parse_create_ingestor_tokens(&to_tokens(input)).expect_err(
@@ -1775,8 +1793,7 @@ mod tests {
               FROM mqtt_main TOPIC 'notifications' SESSION PERSISTENT QOS 1 MODE ACK SEQUENTIAL ACK TIMEOUT 5s RETRY POLICY BACKOFF 100ms MAX 2s
               ON QUIESCE DROP DECODE USING notification_codec
               TO notifications PARAMETRIZED BY user_id_branch SET user_id = message.user_id
-              FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-              ON GENERAL ERROR LOG;
+              FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         "#;
 
         let parsed = parse_create_ingestor_tokens(&to_tokens(input)).expect("parse should succeed");
@@ -1805,8 +1822,7 @@ mod tests {
               FROM mqtt_main TOPIC 'notifications' SESSION CLEAN QOS 1 MODE ACK SEQUENTIAL ACK TIMEOUT 5s RETRY POLICY BACKOFF 100ms MAX 2s
               ON QUIESCE DROP DECODE USING notification_codec
               TO notifications PARAMETRIZED BY user_id_branch SET user_id = message.user_id
-              FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-              ON GENERAL ERROR LOG;
+              FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         "#;
 
         parse_create_ingestor_tokens(&to_tokens(input))
@@ -1820,8 +1836,7 @@ mod tests {
               FROM mqtt_main TOPIC 'notifications' SESSION PERSISTENT QOS 0 MODE ACK SEQUENTIAL ACK TIMEOUT 5s RETRY POLICY BACKOFF 100ms MAX 2s
               ON QUIESCE DROP DECODE USING notification_codec
               TO notifications PARAMETRIZED BY user_id_branch SET user_id = message.user_id
-              FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-              ON GENERAL ERROR LOG;
+              FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         "#;
 
         parse_create_ingestor_tokens(&to_tokens(input))
@@ -1835,8 +1850,7 @@ mod tests {
               FROM mqtt_main TOPIC 'notifications' SESSION CLEAN QOS 0 MODE NO ACK MAX 4
               ON QUIESCE DROP DECODE USING notification_codec
               TO notifications PARAMETRIZED BY user_id_branch SET user_id = message.user_id
-              FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-              ON GENERAL ERROR LOG;
+              FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         "#;
 
         parse_create_ingestor_tokens(&to_tokens(input))
@@ -1850,8 +1864,7 @@ mod tests {
               FROM nats_main SUBJECT 'notifications' QUEUE GROUP 'nats_notifications_group' INSTANCES 3 MODE NO ACK
               ON QUIESCE DROP DECODE USING notification_codec
               TO notifications PARAMETRIZED BY user_id_branch SET user_id = message.user_id
-              FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-              ON GENERAL ERROR LOG;
+              FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         "#;
 
         let tokens = to_tokens(input);
@@ -1870,6 +1883,7 @@ mod tests {
                 .expect("valid queue group identifier"),
                 instances: nervix_models::IngestorInstances::Count(nonzero!(3u64)),
                 mode: NatsIngestMode::NoAck,
+                rate_limits: nervix_models::RateLimits::NONE,
                 quiesce: IngestQuiesceMode::Drop,
             }))
         );
@@ -1882,8 +1896,7 @@ mod tests {
               FROM nats_main SUBJECT 'notifications' MODE NO ACK
               ON QUIESCE DROP DECODE USING notification_codec
               TO notifications PARAMETRIZED BY user_id_branch SET user_id = message.user_id
-              FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-              ON GENERAL ERROR LOG;
+              FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         "#;
 
         parse_create_ingestor_tokens(&to_tokens(input)).expect_err(
@@ -1898,8 +1911,7 @@ mod tests {
               FROM nats_main SUBJECT 'notifications' QUEUE GROUP 'nats_notifications_group' INSTANCES 0 MODE NO ACK
               ON QUIESCE DROP DECODE USING notification_codec
               TO notifications PARAMETRIZED BY user_id_branch SET user_id = message.user_id
-              FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-              ON GENERAL ERROR LOG;
+              FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         "#;
 
         let tokens = to_tokens(input);
@@ -1962,8 +1974,7 @@ mod tests {
               EVERY 15s
               MODE NO ACK ON QUIESCE SUSPEND DECODE USING sample_codec
               TO samples PARAMETRIZED BY source_branch SET source = message.source
-              FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-              ON GENERAL ERROR LOG;
+              FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         "#;
 
         let tokens = to_tokens(input);
@@ -2078,8 +2089,7 @@ mod tests {
               FROM http_main METHOD 'GET' EVERY 1s
               MODE NO ACK ON QUIESCE SUSPEND DECODE USING notification_codec
               TO notifications PARAMETRIZED BY user_id_branch SET user_id = message.user_id
-              FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-              ON GENERAL ERROR LOG;
+              FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         "#;
 
         let tokens = to_tokens(input);
@@ -2110,8 +2120,7 @@ mod tests {
               MODE NO ACK ON QUIESCE SUSPEND DECODE USING notification_codec
               TIMESTAMP AT occurred_at
               TO notifications PARAMETRIZED BY user_id_branch SET user_id = message.user_id
-              FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-              ON GENERAL ERROR LOG;
+              FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         "#;
 
         let tokens = to_tokens(input);
@@ -2128,7 +2137,7 @@ mod tests {
         let input = format!(
             "CREATE HTTP REQUEST INGESTOR polled FROM http_main METHOD 'GET' EVERY 1s MODE NO ACK \
              ON QUIESCE SUSPEND DECODE USING event_codec {clause} TO events UNPARAMETRIZED FLUSH \
-             IMMEDIATE ON GENERAL ERROR LOG;"
+             IMMEDIATE;"
         );
         let tokens = to_tokens(&input);
         let parsed = parse_create_ingestor_tokens(&tokens).expect("parse should succeed");
@@ -2168,7 +2177,7 @@ mod tests {
             let input = format!(
                 "CREATE HTTP REQUEST INGESTOR polled FROM http_main METHOD 'GET' EVERY 1s MODE NO \
                  ACK ON QUIESCE SUSPEND DECODE USING event_codec {clause} TO events \
-                 UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;"
+                 UNPARAMETRIZED FLUSH IMMEDIATE;"
             );
             let tokens = to_tokens(&input);
             assert!(
@@ -2230,8 +2239,7 @@ mod tests {
               MODE NO ACK ON QUIESCE SUSPEND DECODE USING notification_codec
               TIMESTAMP NOW
               TO notifications PARAMETRIZED BY user_id_branch SET user_id = message.user_id
-              FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-              ON GENERAL ERROR LOG;
+              FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         "#;
 
         let tokens = to_tokens(input);
@@ -2246,8 +2254,7 @@ mod tests {
               FROM http_notifications_endpoint MODE NO ACK
               ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
               TO notifications PARAMETRIZED BY user_id_branch SET user_id = message.user_id
-              FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-              ON GENERAL ERROR LOG;
+              FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         "#;
 
         let tokens = to_tokens(input);
@@ -2274,8 +2281,7 @@ mod tests {
               FROM ws_notifications_endpoint MODE NO ACK
               ON QUIESCE REJECT RETRY AFTER 2s DECODE USING notification_codec
               TO notifications PARAMETRIZED BY user_id_branch SET user_id = message.user_id
-              FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-              ON GENERAL ERROR LOG;
+              FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         "#;
 
         let parsed = parse_create_ingestor(input).expect("parse should succeed");
@@ -2300,8 +2306,7 @@ mod tests {
               FROM ws_main MODE NO ACK
               ON QUIESCE DROP DECODE USING notification_codec
               TO notifications PARAMETRIZED BY user_id_branch SET user_id = message.user_id
-              FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-              ON GENERAL ERROR LOG;
+              FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         "#;
 
         let tokens = to_tokens(input);
@@ -2315,6 +2320,7 @@ mod tests {
                     client: nervix_models::ClientName::try_from("ws_main")
                         .expect("valid client identifier"),
                     mode: WebsocketsIngestMode::NoAck,
+                    rate_limits: nervix_models::RateLimits::NONE,
                     quiesce: IngestQuiesceMode::Drop,
                 }
             ))
@@ -2328,8 +2334,7 @@ mod tests {
               FROM zmq_main MODE NO ACK
               ON QUIESCE SUSPEND DECODE USING notification_codec
               TO notifications PARAMETRIZED BY user_id_branch SET user_id = message.user_id
-              FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-              ON GENERAL ERROR LOG;
+              FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         "#;
 
         let tokens = to_tokens(input);
@@ -2355,8 +2360,7 @@ mod tests {
               ON QUIESCE BUFFER MAX SIZE 1MiB ON OVERFLOW DROP OLDEST
               DECODE USING syslog_codec
               TO events INHERIT ALL UNPARAMETRIZED
-              FLUSH IMMEDIATE
-              ON GENERAL ERROR LOG;
+              FLUSH IMMEDIATE;
         "#;
 
         let parsed = parse_create_ingestor(input).expect("parse should succeed");
@@ -2380,8 +2384,7 @@ mod tests {
         assert!(
             parse_create_ingestor(
                 "CREATE SYSLOG LISTENER INGESTOR i FROM c INSTANCES 2 MODE NO ACK ON QUIESCE \
-                 SUSPEND DECODE USING codec TO out INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON \
-                 GENERAL ERROR LOG;",
+                 SUSPEND DECODE USING codec TO out INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;",
             )
             .is_err()
         );
@@ -2389,7 +2392,7 @@ mod tests {
             parse_create_ingestor(
                 "CREATE SYSLOG LISTENER INGESTOR i FROM c MODE ACK SEQUENTIAL ACK TIMEOUT 1s \
                  RETRY POLICY BACKOFF 1s MAX 2s ON QUIESCE SUSPEND DECODE USING codec TO out \
-                 INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;",
+                 INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;",
             )
             .is_err()
         );
@@ -2411,8 +2414,7 @@ mod tests {
               FROM sqs_main QUEUE 'notifications' MODE ACK SEQUENTIAL ACK TIMEOUT 45s RETRY POLICY BACKOFF 2s MAX 1m
               ON QUIESCE SUSPEND DECODE USING notification_codec
               TO notifications PARAMETRIZED BY user_id_branch SET user_id = message.user_id
-              FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-              ON GENERAL ERROR LOG;
+              FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         "#;
 
         let tokens = to_tokens(input);
@@ -2446,8 +2448,7 @@ mod tests {
               FROM t TOPIC 'top' OFFSET BY CONSUMER GROUP 'g' START AT LATEST INSTANCES 3 MODE NO ACK
               ON QUIESCE SUSPEND DECODE USING sch
               TO s PARAMETRIZED BY u_branch SET u = message.u
-              FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-              ON GENERAL ERROR LOG;
+              FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         "#;
 
         let tokens = to_tokens(input);
@@ -2470,8 +2471,7 @@ mod tests {
               FROM rabbit_main QUEUE 'notifications' INSTANCES 2 MODE ACK SEQUENTIAL ACK TIMEOUT 20s RETRY POLICY BACKOFF 1s MAX 30s
               ON QUIESCE SUSPEND DECODE USING notification_codec
               TO notifications PARAMETRIZED BY user_id_branch SET user_id = message.user_id
-              FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-              ON GENERAL ERROR LOG;
+              FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         "#;
 
         let tokens = to_tokens(input);
@@ -2496,8 +2496,7 @@ mod tests {
               FROM sqs_main QUEUE 'notifications' INSTANCES 4 MODE ACK SEQUENTIAL ACK TIMEOUT 45s RETRY POLICY BACKOFF 2s MAX 1m
               ON QUIESCE SUSPEND DECODE USING notification_codec
               TO notifications PARAMETRIZED BY user_id_branch SET user_id = message.user_id
-              FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-              ON GENERAL ERROR LOG;
+              FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         "#;
 
         let tokens = to_tokens(input);
@@ -2520,8 +2519,7 @@ mod tests {
               FROM t TOPIC 'top' OFFSET BY CONSUMER GROUP 'g' START AT LATEST INSTANCES 0 MODE NO ACK
               ON QUIESCE SUSPEND DECODE USING sch
               TO s PARAMETRIZED BY u_branch SET u = message.u
-              FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-              ON GENERAL ERROR LOG;
+              FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         "#;
 
         let tokens = to_tokens(input);
@@ -2546,8 +2544,7 @@ mod tests {
                 FLUSH EACH 100ms MAX BATCH SIZE 1MiB
               TO audit_notifications INHERIT ALL
                 PARAMETRIZED BY user_id_branch SET user_id = message.user_id
-                FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-              ON GENERAL ERROR LOG;
+                FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         "#;
 
         let parsed = parse_create_ingestor(input).expect("parse should succeed");
@@ -2591,8 +2588,7 @@ mod tests {
               FROM kafka_main TOPIC 'notifications' OFFSET BY CONSUMER GROUP 'nervix_consumer' START AT LATEST
               MODE NO ACK ON QUIESCE SUSPEND DECODE USING notification_kafka_message
               TO notifications UNPARAMETRIZED FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-                SET notifications.normalized =
-              ON GENERAL ERROR LOG;
+                SET notifications.normalized =;
         "#;
 
         let error = parse_create_ingestor(input).expect_err("parse should fail");
@@ -2618,7 +2614,7 @@ mod tests {
     fn client_ingestor(source: &str) -> String {
         format!(
             "CREATE {source} TIMESTAMP NOW TO events INHERIT ALL UNPARAMETRIZED FLUSH EACH 10ms \
-             MAX BATCH SIZE 1MiB ON GENERAL ERROR LOG;"
+             MAX BATCH SIZE 1MiB;"
         )
     }
 
@@ -2698,7 +2694,7 @@ mod tests {
         assert!(
             parse_create_ingestor(
                 "CREATE KAFKA TOPIC INGESTOR i FROM c TOPIC 't' OFFSET BY DOMAIN MODE NO ACK ON \
-                 QUIESCE SUSPEND TO s UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;"
+                 QUIESCE SUSPEND TO s UNPARAMETRIZED FLUSH IMMEDIATE;"
             )
             .is_err()
         );

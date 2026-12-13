@@ -40,23 +40,58 @@ pub const NODE_TAGS_OPTION: &str = "node-tags";
 #[derive(clap::Args, Debug, Clone, PartialEq)]
 #[command(next_help_heading = "Identity, addresses and paths")]
 pub struct NodeArgs {
-    #[arg(long, env = "NERVIX_ADDR", default_value = "127.0.0.1:47391")]
+    #[arg(
+        long = "client-session-grpc-server-http-listen-addr",
+        env = "NERVIX_CLIENT_SESSION_GRPC_SERVER_HTTP_LISTEN_ADDR",
+        default_value = "127.0.0.1:47391",
+        help = "Plaintext HTTP/2 listen address for native client sessions"
+    )]
     pub addr: String,
-    #[arg(long, env = "NERVIX_GRPC_MODE", value_enum, default_value_t)]
+    #[arg(
+        long = "client-session-grpc-server-transport-mode",
+        env = "NERVIX_CLIENT_SESSION_GRPC_SERVER_TRANSPORT_MODE",
+        value_enum,
+        default_value_t,
+        help = "Transport used by the native client-session gRPC server"
+    )]
     pub grpc_mode: InternalTransportMode,
-    #[arg(long, env = "NERVIX_GRPC_HTTPS_LISTEN_ADDR")]
+    #[arg(
+        long = "client-session-grpc-server-https-listen-addr",
+        env = "NERVIX_CLIENT_SESSION_GRPC_SERVER_HTTPS_LISTEN_ADDR",
+        help = "HTTPS listen address for native client sessions"
+    )]
     pub grpc_https_listen_addr: Option<String>,
-    #[arg(long, env = "NERVIX_GRPC_HTTPS_ADVERTISE_ADDR")]
+    #[arg(
+        long = "client-session-grpc-server-https-advertise-addr",
+        env = "NERVIX_CLIENT_SESSION_GRPC_SERVER_HTTPS_ADVERTISE_ADDR",
+        help = "HTTPS address advertised to native session clients"
+    )]
     pub grpc_https_advertise_addr: Option<String>,
     /// PEM certificate chain presented to native session clients in HTTPS mode; loaded at startup.
-    #[arg(long, env = "NERVIX_GRPC_TLS_CERT")]
+    #[arg(
+        long = "client-session-grpc-server-tls-cert",
+        env = "NERVIX_CLIENT_SESSION_GRPC_SERVER_TLS_CERT"
+    )]
     pub grpc_tls_cert: Option<PathBuf>,
     /// Matching PEM private key for the native session certificate; loaded at startup.
-    #[arg(long, env = "NERVIX_GRPC_TLS_KEY")]
+    #[arg(
+        long = "client-session-grpc-server-tls-key",
+        env = "NERVIX_CLIENT_SESSION_GRPC_SERVER_TLS_KEY"
+    )]
     pub grpc_tls_key: Option<PathBuf>,
-    #[arg(long, env = "NERVIX_HTTP_LISTEN_ADDR", default_value = "0.0.0.0:8080")]
+    #[arg(
+        long = "endpoint-http-listen-addr",
+        env = "NERVIX_ENDPOINT_HTTP_LISTEN_ADDR",
+        default_value = "0.0.0.0:8080",
+        help = "Plaintext HTTP listen address for graph endpoints, including WebSocket upgrades"
+    )]
     pub http_listen_addr: String,
-    #[arg(long, env = "NERVIX_HTTPS_LISTEN_ADDR", default_value = "0.0.0.0:8443")]
+    #[arg(
+        long = "endpoint-https-listen-addr",
+        env = "NERVIX_ENDPOINT_HTTPS_LISTEN_ADDR",
+        default_value = "0.0.0.0:8443",
+        help = "HTTPS listen address for graph endpoints, including secure WebSocket upgrades"
+    )]
     pub https_listen_addr: String,
     #[arg(
         long,
@@ -66,10 +101,17 @@ pub struct NodeArgs {
     pub observability_listen_addr: String,
     /// The OpenTelemetry collector the node exports its own traces to over OTLP gRPC, such as
     /// `http://collector:4317`. Without it the node exports no traces.
-    #[arg(long, env = "NERVIX_OTEL_OTLP_ENDPOINT")]
+    #[arg(
+        long = "node-trace-export-otlp-endpoint",
+        env = "NERVIX_NODE_TRACE_EXPORT_OTLP_ENDPOINT"
+    )]
     pub otel_otlp_endpoint: Option<String>,
     /// The OpenTelemetry service name the node's exported traces carry.
-    #[arg(long, env = "NERVIX_OTEL_SERVICE_NAME", default_value = "nervix")]
+    #[arg(
+        long = "node-trace-export-service-name",
+        env = "NERVIX_NODE_TRACE_EXPORT_SERVICE_NAME",
+        default_value = "nervix"
+    )]
     pub otel_service_name: String,
     #[arg(
         long,
@@ -101,7 +143,11 @@ pub struct NodeArgs {
                 text without a comma; at most 64 tags, each key once"
     )]
     pub node_tags: Vec<String>,
-    #[arg(long, env = "NERVIX_GRPC_ADVERTISE_ADDR")]
+    #[arg(
+        long = "client-session-grpc-server-http-advertise-addr",
+        env = "NERVIX_CLIENT_SESSION_GRPC_SERVER_HTTP_ADVERTISE_ADDR",
+        help = "Plaintext HTTP/2 address advertised to native session clients"
+    )]
     pub grpc_advertise_addr: Option<String>,
     #[arg(long, env = "NERVIX_INTERCONNECT_LISTEN_ADDR")]
     pub interconnect_listen_addr: Option<String>,
@@ -115,11 +161,17 @@ pub struct NodeArgs {
     pub interconnect_tls_key: PathBuf,
     #[arg(long, env = "NERVIX_ALLOW_BOOTSTRAP", default_value_t = false)]
     pub allow_bootstrap: bool,
-    #[arg(long, env = "NERVIX_DEFAULT_USER", default_value = DEFAULT_USER)]
-    pub default_user: String,
+    /// The user this node creates with `--initial-user-password` when no user of that name exists.
     #[arg(
-        long,
-        env = "NERVIX_INIT_DEFAULT_USER_PASSWORD",
+        long = "initial-user-name",
+        env = "NERVIX_INITIAL_USER_NAME",
+        default_value = DEFAULT_USER
+    )]
+    pub default_user: String,
+    /// The password of the initial user, which this node creates while that user does not exist.
+    #[arg(
+        long = "initial-user-password",
+        env = "NERVIX_INITIAL_USER_PASSWORD",
         hide_env_values = true
     )]
     pub init_default_user_password: Option<String>,
@@ -160,17 +212,23 @@ pub struct NodeArgs {
     pub dns_hosts_file: PathBuf,
     #[arg(
         long = "dns-name-server",
-        env = "NERVIX_DNS_NAME_SERVERS",
+        env = "NERVIX_DNS_NAME_SERVER",
         value_delimiter = ',',
         help = "A name server address with its port, replacing the resolver configuration's name \
                 servers; repeatable or comma-separated"
     )]
     pub dns_name_servers: Vec<SocketAddr>,
-    #[arg(long, env = "NERVIX_DB_PATH", default_value = "./.nervix-db")]
+    /// The directory of this node's stores and resources: its node database, the consensus
+    /// database beneath it and its resource versions.
+    #[arg(
+        long = "node-data-directory",
+        env = "NERVIX_NODE_DATA_DIRECTORY",
+        default_value = "./.nervix-db"
+    )]
     pub db_path: String,
     #[arg(
-        long,
-        env = "NERVIX_TEMP_DIR",
+        long = "node-temp-directory",
+        env = "NERVIX_NODE_TEMP_DIRECTORY",
         default_value = crate::runtime::DEFAULT_TEMP_DIR,
         help = "Directory used for local temporary files such as Iceberg emitter staging"
     )]

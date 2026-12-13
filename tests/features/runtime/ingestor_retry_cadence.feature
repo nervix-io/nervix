@@ -39,7 +39,7 @@ Feature: Ingestor retry cadence
         MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 10ms MAX 40ms
         ON QUIESCE SUSPEND DECODE USING event_codec
         TO events INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION event_subscription TO events;
       START;
       """
@@ -97,7 +97,7 @@ Feature: Ingestor retry cadence
         MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 500ms MAX 2s
         ON QUIESCE SUSPEND DECODE USING event_codec
         TO events INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     Then HTTP receiver "sqs" eventually receives at least 5 requests
@@ -141,7 +141,7 @@ Feature: Ingestor retry cadence
           MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 10ms MAX 40ms
         ON QUIESCE SUSPEND DECODE USING event_codec
         TO events INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION event_subscription TO events;
       START;
       """
@@ -175,12 +175,12 @@ Feature: Ingestor retry cadence
   Scenario Outline: A NO ACK ingestor whose broker is down tries again on its node's reconnect policy, however short, on <cluster_size> nodes
     Given a mock Kafka broker serves topic "cadence_{{test_id}}"
     And the mock Kafka broker goes down
-    And node-1 starts with runtime-reconnect-initial = 10ms
-    And node-2 starts with runtime-reconnect-initial = 10ms
-    And node-3 starts with runtime-reconnect-initial = 10ms
-    And node-1 starts with runtime-reconnect-max = 40ms
-    And node-2 starts with runtime-reconnect-max = 40ms
-    And node-3 starts with runtime-reconnect-max = 40ms
+    And node-1 starts with connector-reconnect-initial-delay = 10ms
+    And node-2 starts with connector-reconnect-initial-delay = 10ms
+    And node-3 starts with connector-reconnect-initial-delay = 10ms
+    And node-1 starts with connector-reconnect-max-delay = 40ms
+    And node-2 starts with connector-reconnect-max-delay = 40ms
+    And node-3 starts with connector-reconnect-max-delay = 40ms
     And a <cluster_size> node nervix cluster is started
     And the active domain is "{{domain}}"
     When these Plexus statements are executed on the leader node
@@ -199,7 +199,7 @@ Feature: Ingestor retry cadence
         OFFSET BY DOMAIN MODE NO ACK
         ON QUIESCE SUSPEND DECODE USING event_codec
         TO events INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION event_subscription TO events;
       START;
       """
@@ -243,7 +243,7 @@ Feature: Ingestor retry cadence
       CREATE HTTP REQUEST INGESTOR polled FROM source METHOD 'GET' EVERY 1s
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING event_codec
         TO events INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION event_subscription TO events;
       START;
       """

@@ -51,7 +51,7 @@ impl SettingDefinition for TaskGracePeriod {
     type Context = ();
     type Error = Infallible;
 
-    const NAME: &'static str = "task-grace-period";
+    const NAME: &'static str = "shutdown-task-grace-period";
     const DERIVATION: Option<&'static str> = None;
 
     fn default_value(_: &()) -> Duration {

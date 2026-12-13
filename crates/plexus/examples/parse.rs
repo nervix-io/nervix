@@ -153,12 +153,12 @@ fn main() -> ExitCode {
          SUBJECT|RABBITMQ QUEUE|REDIS PUBSUB|PROMETHEUS QUERY|ZEROMQ PULL|SQS QUEUE|WEBSOCKETS \
          CONNECTION|WEBSOCKETS ENDPOINT|SYSLOG LISTENER INGESTOR <name> FROM <body> MODE \
          <delivery mode> ON QUIESCE <quiesce mode> DECODE USING <codec> [FILTER WHERE <expr>] TO \
-         <relay> ... [ON GENERAL ERROR LOG;]"
+         <relay> ... [;]"
     );
     println!(
         "  CREATE <CONNECTOR> <ENTITY> EMITTER <name> FROM <s> TO <reference> [<LOCATOR> \
-         '<external name>'] MODE <entity publishing mode> ENCODE USING <codec> ... [ ON GENERAL \
-         ERROR LOG;]"
+         '<external name>'] MODE <entity publishing mode> ENCODE USING <codec> ... [ON <class> \
+         ERROR ...] [;]"
     );
     println!("  SHOW CREATE SCHEMA|CODEC|CLIENT|VHOST|ENDPOINT|INGESTOR|RELAY|EMITTER <name> [;]");
     println!("  SHOW CLUSTER STATUS [;]");

@@ -22,8 +22,8 @@ use nervix_models::{
     BatchMessageLimit, ByteSizeUnit, CodecJaqFormat, CodecJaqTransformations, CodecWireFormat,
     CreateCodec, DomainClockAuthority, DomainConfig, DomainName, DomainNodeRef, DomainPace,
     DomainStartPoint, DomainState, DomainStatus, EmitterBatchPolicy, EmitterName, FieldName,
-    GeneralErrorPolicy, ModelKind, ParseAsType, PayloadSizeLimit, ResolvedCodecWireFormat,
-    SchemaDefinition, SchemaName, Timestamp,
+    ModelKind, ParseAsType, PayloadSizeLimit, ResolvedCodecWireFormat, SchemaDefinition,
+    SchemaName, Timestamp,
 };
 
 use super::{
@@ -275,12 +275,12 @@ impl TransformedEncodingBenchmark {
                 ),
                 remote_ack_timing: node_runtime.remote_ack_timing().clone(),
                 task_end: nervix_primitives::sync::CancellationToken::new(),
+                client_stop: nervix_connector::ClientReceiveStop::default(),
                 lost_in_flight: None,
                 runtime: node_runtime,
                 domain,
                 emitter,
                 unit: nervix_models::Unit::SINGLE,
-                general_error_policy: GeneralErrorPolicy::Log,
                 udfs: None,
                 clock,
             },
@@ -530,7 +530,12 @@ impl JaqDecodingBenchmark {
                 nervix_models::DataPlaneSettings::default().ingest_group_idle_flush(),
             );
             let payload = [super::BatchPayload::Lent(self.payload.as_slice())];
-            let mut decoding = super::BatchDecoding::new(&self.codec, payload, self.row_bound);
+            let mut decoding = super::BatchDecoding::new(
+                &self.codec,
+                payload,
+                self.row_bound,
+                super::RefusedPayloadBytes::Discard,
+            );
             let mut messages = 0_usize;
             loop {
                 let event = decoding.next(&self.node, &mut collector).await;

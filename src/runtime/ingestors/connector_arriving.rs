@@ -131,12 +131,15 @@ impl RuntimeIngestorHost {
             &self.codec,
             limit,
             self.group_row_bound(),
+            self.refused_bytes(),
             &self.held_payloads,
         );
         let mut decoding = match decoding {
             Ok(decoding) => decoding,
             Err(report) => {
-                self.consume_refused(&row, &report, actual_utc_now());
+                // Nothing of the answer was read, and nothing waits on an unacknowledged poll.
+                self.consume_refused(&row, &report, actual_utc_now(), None, AckSet::empty())
+                    .await;
                 return Ok(ArrivingIntake {
                     entered: false,
                     end: ArrivingAnswerEnd::NotTaken { bytes: 0 },
@@ -202,12 +205,14 @@ impl RuntimeIngestorHost {
                         },
                     });
                 }
-                ArrivingEvent::Failed { report } => {
+                ArrivingEvent::Failed { report, bytes } => {
                     let accepted = std::mem::take(&mut runs);
                     entered |= self
                         .accept_unacknowledged(accepted, actual_utc_now())
                         .await?;
-                    self.consume_refused(&row, &report, actual_utc_now());
+                    // Nothing waits on an unacknowledged poll, so nothing waits on its arms.
+                    self.consume_refused(&row, &report, actual_utc_now(), bytes, AckSet::empty())
+                        .await;
                     return Ok(ArrivingIntake {
                         entered,
                         end: ArrivingAnswerEnd::Read {

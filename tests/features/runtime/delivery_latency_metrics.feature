@@ -29,7 +29,7 @@ Feature: Delivery latency metrics
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING reading_batch_codec
         TIMESTAMP AT occurred_at
         TO raw_readings INHERIT ALL PARAMETRIZED BY tenants SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE JUNCTION admit FROM raw_readings
         FILTER WHERE input.sequence < 100
         PARAMETRIZED BY tenants
@@ -48,7 +48,7 @@ Feature: Delivery latency metrics
         };
       CREATE ZEROMQ PUSH EMITTER publish FROM emitted_readings TO zeromq_main MODE NO ACK
         RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING reading_wire_codec
-        INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        INHERIT ALL FLUSH IMMEDIATE;
       START AT '2000-01-01T00:01:00Z' TIME RATE 1e-300;
       """
     # Each tenant's first batch holds one row 100 ms or 2.5 s before the domain time and one row

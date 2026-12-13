@@ -19,12 +19,11 @@ Feature: Relay delivery across a node capability roll
         FROM SCHEMA incoming MODE ACK SEQUENTIAL ACK TIMEOUT 1m
           RETRY POLICY BACKOFF 100ms MAX 1s ON QUIESCE SUSPEND TIMESTAMP NOW
         TO records INHERIT ALL PARAMETRIZED BY tenants SET tenant = message.tenant
-          FLUSH EACH 250ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+          FLUSH EACH 250ms MAX BATCH SIZE 1MiB;
       CREATE CLIENT CONSUMER EMITTER output FROM records
         TO SCHEMA incoming MODE ACK SEQUENTIAL ACK TIMEOUT 1m
           RETRY POLICY BACKOFF 100ms MAX 1s
-        INHERIT ALL BATCH MAX MESSAGES 16 MAX SIZE 1MiB FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        INHERIT ALL BATCH MAX MESSAGES 16 MAX SIZE 1MiB FLUSH IMMEDIATE;
       START;
       RELOCATE INGESTOR input ONTO NODE node-1 IGNORE PREFERENCES;
       RELOCATE RELAY records ONTO NODE node-2 IGNORE PREFERENCES;
@@ -59,7 +58,7 @@ Feature: Relay delivery across a node capability roll
     Given the production sticky scheduler is configured
     And runtime replication is configured with replica count 0 and snapshot interval "100ms"
     And node-2 starts with interconnect-relay-batch-bytes = 2KiB
-    And node-2 starts with memory-limit = 1GiB
+    And node-2 starts with node-memory-limit = 1GiB
     And node-2 starts with execution-relay-encoded-bytes = 2KiB
     And a 3 node nervix cluster is started
     And the leader node is configured with these Plexus commands
@@ -73,12 +72,11 @@ Feature: Relay delivery across a node capability roll
         FROM SCHEMA incoming MODE ACK SEQUENTIAL ACK TIMEOUT 1m
           RETRY POLICY BACKOFF 100ms MAX 1s ON QUIESCE SUSPEND TIMESTAMP NOW
         TO records INHERIT ALL PARAMETRIZED BY tenants SET tenant = message.tenant
-          FLUSH EACH 250ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+          FLUSH EACH 250ms MAX BATCH SIZE 1MiB;
       CREATE CLIENT CONSUMER EMITTER output FROM records
         TO SCHEMA incoming MODE ACK SEQUENTIAL ACK TIMEOUT 1m
           RETRY POLICY BACKOFF 100ms MAX 1s
-        INHERIT ALL BATCH MAX MESSAGES 16 MAX SIZE 1MiB FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        INHERIT ALL BATCH MAX MESSAGES 16 MAX SIZE 1MiB FLUSH IMMEDIATE;
       START;
       RELOCATE INGESTOR input ONTO NODE node-1 IGNORE PREFERENCES;
       RELOCATE RELAY records ONTO NODE node-2 IGNORE PREFERENCES;

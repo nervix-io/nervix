@@ -63,6 +63,8 @@ struct Decoded {
     sets: usize,
     /// The failure that ended the payload, after the messages appended before it.
     failed: Option<Report<CodecError>>,
+    /// Where the value the payload failed at lies in it.
+    failed_value: Option<ValueBytes>,
 }
 
 /// Decodes `payload` into `builder` as an ingest group would, `room` messages per job.
@@ -91,6 +93,7 @@ async fn decode_on(
         appended: 0,
         sets: 0,
         failed: None,
+        failed_value: None,
     };
     loop {
         let ChargedSet { mut set, charge } = PayloadDecoding::next_set(
@@ -108,13 +111,17 @@ async fn decode_on(
         if set.is_whole() {
             match set.append_whole_to(codec, builder) {
                 Ok(appended) => decoded.appended += appended,
-                Err(failed) => decoded.failed = Some(failed),
+                Err(failed) => {
+                    decoded.failed = Some(failed);
+                    decoded.failed_value = Some(ValueBytes::WHOLE);
+                }
             }
         } else {
             let appended = set.append_to(codec, builder);
             decoded.appended += appended.messages;
             if let Some(failed) = appended.failed {
-                decoded.failed = Some(failed);
+                decoded.failed = Some(failed.report);
+                decoded.failed_value = Some(failed.value);
             }
         }
         drop(charge);
@@ -125,7 +132,8 @@ async fn decode_on(
             SetEnd::More => continue,
             SetEnd::Ended => return decoded,
             SetEnd::Failed(failed) => {
-                decoded.failed = Some(failed);
+                decoded.failed = Some(failed.report);
+                decoded.failed_value = Some(failed.value);
                 return decoded;
             }
         }
@@ -366,6 +374,65 @@ async fn a_whole_yaml_payload_is_kept_all_or_none_and_names_a_scalar_without_quo
     // YAML needs the whole text: its first document is not kept without the second.
     assert_eq!(decoded.appended, 0);
     assert_eq!(builder.rows(), 0);
+}
+
+/// The bytes of the value `decoded` failed at, in `payload`.
+fn failed_value<'p>(decoded: &Decoded, payload: &'p [u8]) -> &'p [u8] {
+    let value = decoded.failed_value.expect("the payload failed at a value");
+    value.of(payload)
+}
+
+/// A message that does not fit the schema fails the payload at the value it came from: exactly
+/// that value's bytes, without the space before it, however many jobs read the payload.
+#[nervix_primitives::test]
+async fn a_message_that_does_not_fit_fails_at_exactly_its_values_bytes() {
+    let codec = unfolding_codec(CodecJaqFormat::Json, ".");
+    let mut builder = codec.schema().batch_builder(3);
+    let payload = b"{\"user_id\":1}\n  {\"user_id\":\"two\"}\n{\"user_id\":3}\n";
+
+    let decoded = decode_with_room(&codec, &mut builder, payload, 1).await;
+
+    assert_eq!(decoded.appended, 1);
+    assert_eq!(failed_value(&decoded, payload), br#"{"user_id":"two"}"#);
+}
+
+/// A value the reader cannot read fails the payload from where it starts to the payload's end,
+/// since nothing tells where it would have ended.
+#[nervix_primitives::test]
+async fn a_value_the_reader_cannot_read_fails_from_its_start_to_the_payloads_end() {
+    let codec = unfolding_codec(CodecJaqFormat::Json, ".");
+    let mut builder = codec.schema().batch_builder(3);
+    let payload = b"{\"user_id\":1}\n{bad}\n{\"user_id\":3}\n";
+
+    let decoded = decode(&codec, &mut builder, payload).await;
+
+    assert_eq!(decoded.appended, 1);
+    assert_eq!(failed_value(&decoded, payload), b"{bad}\n{\"user_id\":3}\n");
+}
+
+/// A value the ON INGESTION program fails on fails the payload at exactly that value's bytes.
+#[nervix_primitives::test]
+async fn a_value_the_program_fails_on_fails_at_exactly_its_bytes() {
+    let codec = unfolding_codec(CodecJaqFormat::Json, "{user_id: (.user_id + 1)}");
+    let mut builder = codec.schema().batch_builder(3);
+    let payload = b"{\"user_id\":1}\n{\"user_id\":\"x\"}\n{\"user_id\":3}";
+
+    let decoded = decode(&codec, &mut builder, payload).await;
+
+    assert_eq!(decoded.appended, 1);
+    assert_eq!(failed_value(&decoded, payload), br#"{"user_id":"x"}"#);
+}
+
+/// A format that needs its whole text fails the payload as a whole.
+#[nervix_primitives::test]
+async fn a_whole_payload_fails_with_every_byte_as_its_value() {
+    let codec = unfolding_codec(CodecJaqFormat::Yaml, ".");
+    let mut builder = codec.schema().batch_builder(1);
+    let payload = b"user_id: 1\n---\nuser_id: !!int secret\n";
+
+    let decoded = decode(&codec, &mut builder, payload).await;
+
+    assert_eq!(failed_value(&decoded, payload), payload);
 }
 
 #[nervix_primitives::test]
@@ -1003,7 +1070,7 @@ impl ArrivingPayload {
             run.appended += appended.messages;
             drop(charge);
             if let Some(failed) = appended.failed {
-                run.end = Some(Err(failed));
+                run.end = Some(Err(failed.report));
                 return run;
             }
             match set.into_end() {
@@ -1016,7 +1083,7 @@ impl ArrivingPayload {
                     return run;
                 }
                 SetEnd::Failed(failed) => {
-                    run.end = Some(Err(failed));
+                    run.end = Some(Err(failed.report));
                     return run;
                 }
             }
@@ -1166,7 +1233,7 @@ async fn a_value_larger_than_its_limit_fails_a_payload_held_whole_at_that_value(
     drop(charge);
 
     assert_eq!(appended.messages, 1);
-    let SetEnd::Failed(error) = set.into_end() else {
+    let SetEnd::Failed(FailedValue { report: error, .. }) = set.into_end() else {
         panic!("the second value fails the payload");
     };
     assert!(
@@ -1333,13 +1400,13 @@ fn decode_whole_bounded(
         };
         let outcome = set.append_to(codec, builder);
         appended += outcome.messages;
-        if outcome.failed.is_some() {
-            return DecodedOutcome::of(appended, outcome.failed);
+        if let Some(failed) = outcome.failed {
+            return DecodedOutcome::of(appended, Some(failed.report));
         }
         match set.into_end() {
             SetEnd::More => {}
             SetEnd::Ended => return DecodedOutcome::of(appended, None),
-            SetEnd::Failed(failed) => return DecodedOutcome::of(appended, Some(failed)),
+            SetEnd::Failed(failed) => return DecodedOutcome::of(appended, Some(failed.report)),
         }
     }
 }
@@ -1396,8 +1463,8 @@ fn decode_arriving_in_chunks(
         };
         let outcome = set.append_to(codec, builder);
         appended += outcome.messages;
-        if outcome.failed.is_some() {
-            return DecodedOutcome::of(appended, outcome.failed);
+        if let Some(failed) = outcome.failed {
+            return DecodedOutcome::of(appended, Some(failed.report));
         }
         match set.into_end() {
             SetEnd::More => {
@@ -1405,7 +1472,7 @@ fn decode_arriving_in_chunks(
                 held.drain(..read);
             }
             SetEnd::Ended => return DecodedOutcome::of(appended, None),
-            SetEnd::Failed(failed) => return DecodedOutcome::of(appended, Some(failed)),
+            SetEnd::Failed(failed) => return DecodedOutcome::of(appended, Some(failed.report)),
         }
     }
 }

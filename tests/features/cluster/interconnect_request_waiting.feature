@@ -49,8 +49,7 @@ Feature: Interconnect requests wait for their peer's streams
         INHERIT ALL
         PARAMETRIZED BY by_user
         SET user_id = message.user_id
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     When http payloads are posted concurrently to host "waiting-{{test_id}}.example.com" path "/ingest"

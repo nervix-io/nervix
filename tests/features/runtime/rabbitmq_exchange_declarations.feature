@@ -24,7 +24,7 @@ Feature: RabbitMQ exchange declarations
         <envelope>
         INHERIT ALL
         <batch>
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       SHOW CREATE EMITTER outgoing;
       """
     Then the last command output contains
@@ -77,7 +77,7 @@ Feature: RabbitMQ exchange declarations
         ENCODE USING event_codec
         MANDATORY
         INHERIT ALL
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       SHOW CREATE EMITTER outgoing;
       """
     Then the last command output contains
@@ -116,7 +116,7 @@ Feature: RabbitMQ exchange declarations
         TO broker EXCHANGE 'events' ROUTING KEY <routing_key>
         MODE NO ACK RETRY POLICY BACKOFF 200ms MAX 3s ON LOST IN FLIGHT RESEND ENCODE USING published_codec
         INHERIT ALL EXCEPT note, token
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       """
 
     Examples:
@@ -139,7 +139,7 @@ Feature: RabbitMQ exchange declarations
       CREATE RABBITMQ EXCHANGE EMITTER outgoing FROM events TO broker EXCHANGE '<exchange>'
         ROUTING KEY input.category
         MODE NO ACK RETRY POLICY BACKOFF 200ms MAX 3s ON LOST IN FLIGHT RESEND ENCODE USING event_codec
-        INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        INHERIT ALL FLUSH IMMEDIATE;
       """
 
     Examples:

@@ -135,12 +135,12 @@ render_description() {
              (if $node.claim == "awaiting" then "  capabilities: awaiting committed claim"
               elif ($node.claim | tostring | startswith("retained:"))
               then "  capabilities: awaiting this incarnation; retained \($name)#\($node.claim | tostring | ltrimstr("retained:"))"
-              else "  capabilities: committed \($name)#\($node.incarnation) cpu-count=4 memory-bytes=8589934592 \(bounds($node.claim)) vm-inline-row-limit=1024 vm-regex-search-cache-bytes=2097152 wasm-stack-bytes=524288 wasm-parallel-compilation=false connector-retry-multiplier=2 delivery-capacity=8192 shutdown-timeout=50s task-grace-period=2s listeners=ListenerBounds { max_connections: 1024 } membership-round=1s"
+              else "  capabilities: committed \($name)#\($node.incarnation) node-cpu-count=4 memory-bytes=8589934592 \(bounds($node.claim)) vm-inline-row-limit=1024 vm-regex-search-cache-bytes=2097152 wasm-stack-bytes=524288 wasm-parallel-compilation=false connector-retry-multiplier=2 delivery-capacity=8192 shutdown-timeout=50s shutdown-task-grace-period=2s listeners=ListenerBounds { max_connections: 1024 } membership-round=1s"
               end),
              (if $node.claim == "awaiting" or ($node.claim | tostring | startswith("retained:")) then empty
               else "  interconnect: handshakes=32 queue=1024 stream-window=65536 connection-window=262144 setup=5s request=10s progress=5s backoff=200ms max-backoff=5s jitter-permille=0",
                    "  dns: cache-entries=4096 positive-max-ttl=1h negative-max-ttl=30s hook-budget=30s families=dual-stack trust-negative=true concurrent-lookups=64",
-                   "  database: cache-bytes=33554432 journal-bytes=536870912 workers=4",
+                   "  node database: cache-bytes=33554432 journal-bytes=536870912 workers=4",
                    "  raft database: cache-bytes=33554432 journal-bytes=536870912 workers=4",
                    "  consensus events: capacity=256",
                    "  consensus: append-batch-entries=256 outstanding-append-batches=16 outstanding-append-bytes=16777216"
@@ -182,7 +182,7 @@ describe_spec() {
     "${verify}" describe --transcript "${output%.json}.txt" --node "${node}" --output "${output}"
 }
 
-parameters_before='{"node-unavailability-timeout":"10s","state-snapshot-interval":"30s","replica-count":"0","command-retry-validity":"15m","remote-ack-alive-interval":"100ms","remote-relay-total-timeout":"5m","tls-cipher-suites":"('"'"'TLS13_AES_128_GCM_SHA256'"'"', '"'"'TLS13_AES_256_GCM_SHA384'"'"')"}'
+parameters_before='{"node-unavailability-timeout":"10s","runtime-state-snapshot-interval":"30s","runtime-state-replica-count":"0","command-retry-validity":"15m","remote-ack-alive-interval":"100ms","remote-relay-total-timeout":"5m","outward-tls-cipher-suites":"('"'"'TLS13_AES_128_GCM_SHA256'"'"', '"'"'TLS13_AES_256_GCM_SHA384'"'"')"}'
 # The settled cluster before a roll: every node claims the deployment's relay bound.
 settled_spec="$(jq -nc --argjson parameters "${parameters_before}" '
     {leader: "node-1", revision: 2, parameters: $parameters,
@@ -207,7 +207,7 @@ jq -e '.answered and .leader == "node-1" and .timing_drift == "none"
     and .effective.relay_batch_bytes == 33554432 and .effective_state == "committed"
     and (.adopted | keys) == ["node-2", "node-3"] and .adopted["node-3"].incarnation == "3"
     and .committed_revision == "2" and .committed_consistent
-    and .committed["tls-cipher-suites"] == "('"'"'TLS13_AES_128_GCM_SHA256'"'"', '"'"'TLS13_AES_256_GCM_SHA384'"'"')"
+    and .committed["outward-tls-cipher-suites"] == "('"'"'TLS13_AES_128_GCM_SHA256'"'"', '"'"'TLS13_AES_256_GCM_SHA384'"'"')"
     and .running["node-3"] == {state: "installed", values: .committed, revision: "2", consistent: true}' \
     "${tmp_dir}/settled-node-1.json" >/dev/null || fail 'the description of a settled cluster was not projected'
 printf '%s\n' 'Error: the node could not be reached' >"${tmp_dir}/unanswered.txt"
@@ -298,8 +298,8 @@ describe_spec node-2 "$(jq -c '.running["node-3"] = "not installed"' <<<"${chang
 expect_rejected 'a node that installed nothing' 'node-3 running not installed' \
     "${verify}" installed --before "${tmp_dir}/settled-node-1.json" "${changed_expectations[@]}" \
     --output "${tmp_dir}/installed.json" "${tmp_dir}/uninstalled.json"
-describe_spec node-1 "$(jq -c '.parameters["replica-count"] = "1"' <<<"${changed_spec}")" "${tmp_dir}/extra-change.json"
-expect_rejected 'a change of a parameter the statement did not assign' 'differ from the change in replica-count' \
+describe_spec node-1 "$(jq -c '.parameters["runtime-state-replica-count"] = "1"' <<<"${changed_spec}")" "${tmp_dir}/extra-change.json"
+expect_rejected 'a change of a parameter the statement did not assign' 'differ from the change in runtime-state-replica-count' \
     "${verify}" installed --before "${tmp_dir}/settled-node-1.json" "${changed_expectations[@]}" \
     --output "${tmp_dir}/installed.json" "${tmp_dir}/extra-change.json"
 describe_spec node-1 "$(jq -c '.nodes["node-2"].liveness = "ping-interval=5s ping-timeout=2s 500ms probe-timeout=1s"' \
@@ -327,9 +327,9 @@ status_answer() {
         'node=node-3 cluster parameters running=not installed'
     printf '=== status nervix-3 1800000000400000000\n'
     status_answer node-3 ready 'node=node-3 node-unavailability-timeout running=15s revision=3' \
-        'node=node-3 state-snapshot-interval running=20s revision=3'
+        'node=node-3 runtime-state-snapshot-interval running=20s revision=3'
 } >"${tmp_dir}/samples.log"
-return_expectations=(--expect node-unavailability-timeout=15s --expect state-snapshot-interval=20s)
+return_expectations=(--expect node-unavailability-timeout=15s --expect runtime-state-snapshot-interval=20s)
 expect_accepted 'a returning node that installed only the live record' \
     "${verify}" samples --transcript "${tmp_dir}/samples.log" --node node-3 --revision 3 \
     "${return_expectations[@]}" --output "${tmp_dir}/samples.json"
@@ -339,10 +339,10 @@ jq -e '.samples == 2 and .not_installed_samples == 1 and .running_samples == 1
 {
     printf '=== status nervix-3 1800000000200000000\n'
     status_answer node-3 initializing 'node=node-3 node-unavailability-timeout running=10s revision=2' \
-        'node=node-3 state-snapshot-interval running=30s revision=2'
+        'node=node-3 runtime-state-snapshot-interval running=30s revision=2'
     printf '=== status nervix-3 1800000000400000000\n'
     status_answer node-3 ready 'node=node-3 node-unavailability-timeout running=15s revision=3' \
-        'node=node-3 state-snapshot-interval running=20s revision=3'
+        'node=node-3 runtime-state-snapshot-interval running=20s revision=3'
 } >"${tmp_dir}/stale-samples.log"
 expect_rejected 'a returning node that ran its stale record' 'reported running revisions 2' \
     "${verify}" samples --transcript "${tmp_dir}/stale-samples.log" --node node-3 --revision 3 \
@@ -421,8 +421,8 @@ expect_rejected 'a refused run without its exit report' 'without an exit report'
 expect_accepted 'a start refused for its parameter seed' \
     "${verify}" seed-refusal --log "${tmp_dir}/seed.log" --parameter node-unavailability-timeout \
     --output "${tmp_dir}/seed.json"
-expect_rejected 'a start refused for another seed' 'did not refuse state-snapshot-interval' \
-    "${verify}" seed-refusal --log "${tmp_dir}/seed.log" --parameter state-snapshot-interval \
+expect_rejected 'a start refused for another seed' 'did not refuse runtime-state-snapshot-interval' \
+    "${verify}" seed-refusal --log "${tmp_dir}/seed.log" --parameter runtime-state-snapshot-interval \
     --output "${tmp_dir}/seed.json"
 
 # The survivors' side of a refusal: the handshake an acceptor refused, or the leader's verdict.

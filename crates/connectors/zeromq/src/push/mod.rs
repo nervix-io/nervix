@@ -131,7 +131,13 @@ impl ZeroMqPushEmitter {
         addr: &str,
         connect_timeout: ConfiguredDeadline,
     ) -> EmitterStartResult<()> {
-        match timeout(connect_timeout.bound(), socket.connect(addr)).await {
+        match nervix_primitives::declare_timer!(
+            deadline,
+            "Bounds the wait by the operation's deadline",
+            timeout(connect_timeout.bound(), socket.connect(addr))
+        )
+        .await
+        {
             Ok(Ok(())) => Ok(()),
             Ok(Err(refused)) => Err(Self::start_error(
                 refused,
@@ -187,7 +193,13 @@ impl ZeroMqPushEmitter {
         let send = socket.send(ZmqMessage::from(payload));
         let sent = match self.send_timeout {
             None => send.await.map_err(Self::publish_error),
-            Some(deadline) => match timeout(deadline.bound(), send).await {
+            Some(deadline) => match nervix_primitives::declare_timer!(
+                deadline,
+                "Bounds the wait by the operation's deadline",
+                timeout(deadline.bound(), send)
+            )
+            .await
+            {
                 Ok(sent) => sent.map_err(Self::publish_error),
                 Err(_) => Err(Self::send_elapsed(deadline)),
             },

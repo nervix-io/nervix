@@ -20,8 +20,7 @@ Feature: Ingest listener peer IPs
         FILTER WHERE payload.bytes > (0 AS U64)
         TO events INHERIT ALL SET remote_ip = metadata.remote_ip
           WHERE metadata.remote_ip = '::1'
-          UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION observations TO events;
       START;
       """
@@ -58,8 +57,7 @@ Feature: Ingest listener peer IPs
         FILTER WHERE payload.bytes > (0 AS U64)
         TO events INHERIT ALL SET remote_ip = metadata.remote_ip
           WHERE metadata.remote_ip = '::1'
-          UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION observations TO events;
       START;
       """
@@ -95,8 +93,7 @@ Feature: Ingest listener peer IPs
         FILTER WHERE payload.bytes > (0 AS U64)
         TO events INHERIT ALL SET remote_ip = metadata.remote_ip
           WHERE metadata.remote_ip = '::1'
-          UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION observations TO events;
       START;
       """

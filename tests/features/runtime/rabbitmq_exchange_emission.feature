@@ -34,16 +34,14 @@ Feature: RabbitMQ exchange emission and unroutable messages
         TO events
         INHERIT ALL
         UNPARAMETRIZED
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE RABBITMQ CLIENT broker CONFIG { 'addr' = '{{rabbitmq_addr}}' };
       CREATE RABBITMQ EXCHANGE EMITTER routed FROM events
         TO broker EXCHANGE 'events_{{test_id}}' ROUTING KEY input.category
           MODE <mode> RETRY POLICY BACKOFF 50ms MAX 1s <lost_in_flight>
           ENCODE USING event_codec
         INHERIT ALL
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     And http payload is posted to host "exchange-{{test_id}}.example.com" path "/events"
@@ -100,8 +98,7 @@ Feature: RabbitMQ exchange emission and unroutable messages
         TO events
         INHERIT ALL
         UNPARAMETRIZED
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE RABBITMQ CLIENT broker CONFIG { 'addr' = '{{rabbitmq_addr}}' };
       CREATE RABBITMQ EXCHANGE EMITTER routed FROM events
         TO broker EXCHANGE 'events_{{test_id}}' ROUTING KEY input.category
@@ -109,8 +106,7 @@ Feature: RabbitMQ exchange emission and unroutable messages
           ENCODE USING event_codec
         INHERIT ALL
         BATCH MAX MESSAGES 3 MAX SIZE 64KiB
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     And http payload is posted to host "batched-{{test_id}}.example.com" path "/events"
@@ -154,16 +150,14 @@ Feature: RabbitMQ exchange emission and unroutable messages
         TO events
         INHERIT ALL
         UNPARAMETRIZED
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE RABBITMQ CLIENT broker CONFIG { 'addr' = '{{rabbitmq_addr}}' };
       CREATE RABBITMQ EXCHANGE EMITTER routed FROM events
         TO broker EXCHANGE 'provisioned_{{test_id}}' ROUTING KEY input.category
           MODE <mode> RETRY POLICY BACKOFF 50ms MAX 1s <lost_in_flight>
           ENCODE USING event_codec
         INHERIT ALL
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     Then within "30s" DESCRIBE EMITTER "routed" on the leader node contains
@@ -215,13 +209,13 @@ Feature: RabbitMQ exchange emission and unroutable messages
       CREATE HTTP ENDPOINT INGESTOR http_events
         FROM events_endpoint MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE RABBITMQ CLIENT broker CONFIG { 'addr' = '{{rabbitmq_writer_addr}}' };
       CREATE RABBITMQ EXCHANGE EMITTER routed FROM events
         TO broker EXCHANGE 'deleted_{{test_id}}' ROUTING KEY input.category
           MODE <mode> RETRY POLICY BACKOFF 100ms MAX 2s <lost_in_flight>
           ENCODE USING event_codec
-        INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        INHERIT ALL FLUSH IMMEDIATE;
       START;
       """
     And http payload is posted to host "deleted-{{test_id}}.example.com" path "/events"
@@ -298,8 +292,7 @@ Feature: RabbitMQ exchange emission and unroutable messages
         TO events
         INHERIT ALL
         UNPARAMETRIZED
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE RABBITMQ CLIENT broker CONFIG { 'addr' = '{{rabbitmq_addr}}' };
       CREATE RABBITMQ EXCHANGE EMITTER routed FROM events
         TO broker EXCHANGE 'events_{{test_id}}' ROUTING KEY input.category
@@ -314,8 +307,7 @@ Feature: RabbitMQ exchange emission and unroutable messages
               error_code = error.class,
               operation = error.operation,
               error_message = error.message,
-              external_code = error.external_code
-        ON GENERAL ERROR LOG;
+              external_code = error.external_code;
       CREATE SUBSCRIPTION rejected_events_subscription TO rejected_events;
       START;
       """
@@ -379,8 +371,7 @@ Feature: RabbitMQ exchange emission and unroutable messages
         TO events
         INHERIT ALL
         UNPARAMETRIZED
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE RABBITMQ CLIENT broker CONFIG { 'addr' = '{{rabbitmq_confirm_addr}}' };
       CREATE RABBITMQ EXCHANGE EMITTER routed FROM events
         TO broker EXCHANGE 'events_{{test_id}}' ROUTING KEY input.category
@@ -393,8 +384,7 @@ Feature: RabbitMQ exchange emission and unroutable messages
           SET seq = input.seq,
               error_code = error.class,
               operation = error.operation,
-              error_message = error.message
-        ON GENERAL ERROR LOG;
+              error_message = error.message;
       CREATE SUBSCRIPTION rejected_events_subscription TO rejected_events;
       START;
       """
@@ -452,8 +442,7 @@ Feature: RabbitMQ exchange emission and unroutable messages
         TO events
         INHERIT ALL
         UNPARAMETRIZED
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE RABBITMQ CLIENT broker CONFIG { 'addr' = '{{rabbitmq_addr}}' };
       CREATE RABBITMQ QUEUE EMITTER queued FROM events
         TO broker QUEUE 'deleted_{{test_id}}'
@@ -467,8 +456,7 @@ Feature: RabbitMQ exchange emission and unroutable messages
               error_code = error.class,
               operation = error.operation,
               error_message = error.message,
-              external_code = error.external_code
-        ON GENERAL ERROR LOG;
+              external_code = error.external_code;
       CREATE SUBSCRIPTION rejected_events_subscription TO rejected_events;
       START;
       """
@@ -522,16 +510,14 @@ Feature: RabbitMQ exchange emission and unroutable messages
         TO events
         INHERIT ALL
         UNPARAMETRIZED
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE RABBITMQ CLIENT broker CONFIG { 'addr' = '{{rabbitmq_addr}}' };
       CREATE RABBITMQ QUEUE EMITTER queued FROM events
         TO broker QUEUE 'dropped_{{test_id}}'
           MODE <mode> RETRY POLICY BACKOFF 50ms MAX 1s <lost_in_flight>
           ENCODE USING event_codec
         INHERIT ALL
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     And http payload is posted to host "dropped-{{test_id}}.example.com" path "/events"

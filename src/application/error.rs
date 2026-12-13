@@ -29,21 +29,21 @@ pub enum AppError {
     ParseAddress,
     #[error("failed to bind gRPC listen address")]
     BindGrpcListenAddress,
-    #[error("failed to parse HTTP listen address")]
+    #[error("failed to parse the endpoint HTTP listen address --endpoint-http-listen-addr")]
     ParseHttpListenAddress,
-    #[error("failed to bind HTTP listen address")]
+    #[error("failed to bind the endpoint HTTP listen address --endpoint-http-listen-addr")]
     BindHttpListenAddress,
-    #[error("failed to parse HTTPS listen address")]
+    #[error("failed to parse the endpoint HTTPS listen address --endpoint-https-listen-addr")]
     ParseHttpsListenAddress,
     #[error("failed to parse observability listen address")]
     ParseObservabilityListenAddress,
-    #[error("failed to parse the trace collector endpoint --otel-otlp-endpoint")]
+    #[error("failed to parse the trace collector endpoint --node-trace-export-otlp-endpoint")]
     ParseTraceCollectorEndpoint,
     #[error("failed to parse web console listen address")]
     ParseWebConsoleListenAddress,
     #[error("failed to parse web console https listen address")]
     ParseWebConsoleHttpsListenAddress,
-    #[error("failed to bind HTTPS listen address")]
+    #[error("failed to bind the endpoint HTTPS listen address --endpoint-https-listen-addr")]
     BindHttpsListenAddress,
     #[error("failed to bind observability listen address")]
     BindObservabilityListenAddress,
@@ -138,8 +138,6 @@ pub enum AppError {
     InvalidDnsSettings,
     #[error("invalid interconnect settings")]
     InvalidTransportSettings,
-    #[error("invalid client endpoint byte capacity")]
-    InvalidClientEndpointCapacity,
     #[error("invalid execution capacity")]
     InvalidExecutionSettings,
     #[error("invalid operational node capabilities")]

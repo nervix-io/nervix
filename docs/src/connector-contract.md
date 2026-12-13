@@ -185,8 +185,10 @@ has an independent fixed provider. [Cryptography](cryptography.md#outward-tls-po
 membership and the governed-path inventory; connectors still own trust roots, identities and
 protocol negotiation. A new connector TLS path takes the committed policy, or joins that
 inventory's driver-owned gaps in the same change. Driver cryptography outside AWS-LC is listed in
-the [inventory](cryptography.md#inventory-outside-aws-lc) with what the later FIPS mode refuses,
-and a connector change adds none.
+the [inventory](cryptography.md#inventory-outside-aws-lc), and a connector change adds none.
+The FIPS image review accounts for the shipped libraries. Customers assess their connector
+authentication, TLS, credentials and storage settings with the peers and services they use.
+See [Customer connector uses](cryptography.md#customer-connector-uses).
 An integration crate may depend on the contract, vocabulary, Arrow, and its own driver stack. It
 must not depend on the server, another integration crate, or runtime collectors. Driver libraries
 belong in that integration's manifest, with test-harness dependencies kept separately. A
@@ -243,8 +245,8 @@ outward TLS policy and hands it to the inspector's constructor: Kafka's
 consumer's destruction, and Pulsar's `PulsarTopicPartitionInspector::connect` the TLS policy its
 client connects under. Neither inspector dials through the node's resolver, because each driver
 resolves broker names itself, as [Residual Resolution](./name-resolution.md#residual-resolution)
-lists, and neither publishes a status, an event or a measurement: the leader reports a failed
-observation under the ingestor's general error policy.
+lists, and neither publishes a status, an event or a measurement: the leader always reports a failed
+observation, as `ingestor '<name>' partition observation failure in domain '<domain>': <cause>`.
 
 Every public method of a handle hands over one service:
 
@@ -258,7 +260,7 @@ Every public method of a handle hands over one service:
 | `cancellation` | `cancellation` | Both | A token cancelled once the host has let the instance go, for work a connector started beside its reads or publishes. |
 | `metrics` | `event_counter`, `read_ahead_overflow` on an ingestor, `record_prepared_payload` and `record_payload_subdivisions` on an emitter | Both | The recorders of what only the connector can count. No connector crate names a metrics type. |
 | `staging` | `staging_directory` | Emitter | The directory an emitter stages local files in. |
-| `general_errors` | `handle_general_error` | Emitter | The node's general error policy, applied to acknowledgements the emitter retained. |
+| `batch_failures` | `handle_batch_failure` | Emitter | The failure of a batch no row of which is at fault, reported and refused on the acknowledgements the emitter retained. |
 | `pool` | `pool::<K>` | Emitter | The pooled client the host leased for the emitter, as the [pooled-client service](#the-pooled-client-service) describes. |
 | `domain_offsets` | `domain_offsets` | Ingestor | The offsets an ingestor's domain keeps for it: a Kafka ingestor in `DOMAIN` offset mode reads, replaces and commits them through `DomainOffsets`, which the contract defines. |
 | `session_retirement` | `session_retirement` | Ingestor | The retirement an instance owes the broker session it resumes, which the cluster committed with the alteration that left the session holding a subscription the replacement does not declare. An MQTT topic ingestor takes it once when it opens, retires the session unless the handle says the host already did, records the retirement through `SessionRetirement` and only then subscribes, as [MQTT session retirement](#mqtt-session-retirement) describes. |
@@ -574,8 +576,9 @@ including a path another feature adds or changes. Each rule names the section th
   graceful stop wait for that confirmation within their deadlines; see
   [Confirmed acknowledgements](#confirmed-acknowledgements).
 - **A codec's refusal is consumed once.** A payload its codec refuses leaves its batch as a decode
-  rejection, which the ingestor's `ON GENERAL ERROR` policy reports, and in an acknowledged mode its
-  position is acknowledged with the batch's other positions instead of being presented again. A
+  rejection, which the ingestor's own error arms handle, and in an acknowledged mode its position is
+  acknowledged with the batch's other positions, once what the arms send of it is accepted, instead
+  of being presented again. A
   refusal for room judged nothing and stays a retry; see
   [Decode Rejections](./errors-and-diagnostics.md#decode-rejections).
 - **A cancelled read keeps what it took.** The host awaits every read it starts, and a read it
@@ -901,10 +904,10 @@ client's `connect_timeout_ms`. A failed restoration is retried as soon as it end
 with the pool's last handle.
 
 An ingestor opens a dedicated stream on every initial subscribe and resume. It uses Redis's command
-encoder and asynchronous RESP parser for authentication, database selection, protocol negotiation and
-the subscription on that stream: `SUBSCRIBE` for a `CHANNEL` and `PSUBSCRIBE` for a `PATTERN`, each
-confirmed by Redis before the reader starts. The dedicated subscription never occupies a pooled
-command connection.
+encoder and the driver's bounded reply reader for authentication, database selection, protocol
+negotiation and the subscription on that stream: `SUBSCRIBE` for a `CHANNEL` and `PSUBSCRIBE` for a
+`PATTERN`, each confirmed by Redis before the ingestor reads its first message. The dedicated
+subscription never occupies a pooled command connection.
 
 For a secure address, the configured hostname remains the TLS server name after an address is chosen.
 Every connection negotiates under the node's committed outward TLS policy as it is when the connection
@@ -933,24 +936,30 @@ according to its existing policy. A Pub/Sub connection broken by the broker or n
 and reopened with a new lookup, while an established connection is not interrupted solely because
 its answer expires.
 
-One subscription reader owns that socket and a bounded handoff to intake. The client key
-`subscription_buffer_messages` is required for an ingestor and declares a positive whole message
-capacity that fits the bounded channel. The reader
-reserves a handoff slot before decoding another frame; a full handoff stops transport reads and
-TCP applies backpressure. The message bound is separate from the host's byte-bounded quiesce
-buffer and from wire-parser and kernel byte buffers. `BUFFER` and `DROP` retain their host-owned
-retention and drop counters. Redis Pub/Sub supplies no replay after a disconnect.
+The subscription reads that socket only while the host asks it for a batch, one reply at a time,
+so no message waits in the ingestor between reads: what Redis sends meanwhile stays in the
+connection, and TCP holds Redis back. A read the host cancels keeps its progress for the next one.
+The client key `max_message_size` is required for an ingestor. It is the longest message, in bytes
+as Redis sends it with its channel, pattern and framing, that the driver's reply reader holds, a
+positive whole number that one allocation can hold. The reader holds at most that many bytes of a
+reply and one 8 KiB read. A longer message is read past and discarded as it arrives, never held
+whole, and the ingestor returns `IngestorBatch::Oversized`: the host counts it and the next message
+still arrives on the same connection; see [Oversized payloads](#oversized-payloads). This bound is
+separate from the host's byte-bounded quiesce buffer and from kernel byte buffers. `BUFFER` and
+`DROP` retain their host-owned retention and drop counters. Redis Pub/Sub supplies no replay after a
+disconnect.
 
-The ingestor client's required `idle_timeout_ms` bounds a silent active read. After half the
-interval the reader sends `PING` on the subscription connection; activity must arrive within the
-remaining half. Activity means a complete Redis message or probe reply. Both RESP2 and RESP3 are
-supported: a delivery is a `message` for a `CHANNEL` and a `pmessage` for a `PATTERN`, as a RESP2
-array or a RESP3 push, and the reader moves its channel, pattern and payload bytes out of the
-parsed reply without copying them. Any other reply ends the read as an unexpected response.
-Waiting for handoff room precedes the read and does not spend its idle interval. A failed probe
-closes the connection and fails the read, and the host tries again on the ingestor's
-[retry cadence](#retry-cadence). Ingestor suspend and close abort and join the exact reader before a
-replacement can open; queued messages are otherwise delivered before a terminal read failure.
+The ingestor client's required `idle_timeout_ms` bounds a silent read. After half the interval
+the subscription sends `PING` on its own connection; activity must arrive within the remaining
+half. Activity means a complete Redis message or probe reply, and each one starts the interval
+again. Both RESP2 and RESP3 are supported: a delivery is a `message` for a `CHANNEL` and a
+`pmessage` for a `PATTERN`, as a RESP2 array or a RESP3 push, and the subscription moves its
+channel, pattern and payload bytes out of the parsed reply without copying them. Any other reply
+ends the read as an unexpected response. The interval runs only while the host reads: between
+reads nothing is read and no probe is sent, and a probe a cancelled read began writing is finished
+before the next read writes anything else. A failed probe fails the read and closes the
+connection, and the host tries again on the ingestor's [retry cadence](#retry-cadence). Suspend and
+close drop the subscription with its connection; no task of the subscription outlives a read.
 
 ### DNS for MQTT
 
@@ -1231,14 +1240,21 @@ render these bounds from the declaration, so a reader sees the same facts a revi
 
 The node's held-memory report includes storage the connector itself keeps. A Syslog listener
 counts frame assembly and completed frames waiting for intake. `HTTP REQUEST` and `PROMETHEUS
-QUERY` ingestors count whole response bodies as their storage grows. Redis Pub/Sub and MQTT
-ingestors count the messages waiting in their read-ahead queues. OTLP emitters count the request
-storage they hold while preparing and sending an export.
+QUERY` ingestors count whole response bodies as their storage grows. OTLP emitters count the
+request storage they hold while preparing and sending an export.
 
 The host supplies the accounting handle when the connector opens. Ingestors report under
 `ingest` and emitters under `emitters`. The current owner's count follows its allocation until
 the owner releases the storage or hands it on. Each buffer's capacity and each wait still
 follow the entity's declaration.
+
+A connector that reads an answer's body whole reads it into the contract's `BoundedBody`. The
+body takes chunks as they arrive and refuses one that would take it past its bound, which the
+connector reports as its own failure of the read. The body's storage doubles as chunks arrive, or
+grows to what the next chunk needs when that is more, but stops at the bound, so neither what it
+holds nor what its line counts passes the bound however the chunks arrive. `HTTP REQUEST` and
+`PROMETHEUS QUERY` ingestors read whole response bodies within `MAX BODY SIZE` this way, and
+OTLP/HTTP emitters read an Export answer within its 4 MiB bound.
 
 HTTP and WebSocket endpoint declarations include the HTTP/1 request head they accept and its
 deadline. The WebSocket endpoint also declares its frame and assembled-message caps and the
@@ -1309,15 +1325,15 @@ A connector that refuses a request it cannot hold declares which refusal it give
 pool refuses the request for its sender to retry. A request above its size limit is refused as too
 large, and that refusal is final: the same request sent again is refused again. An `HTTP ENDPOINT`
 request passes the node's [Listener Bounds](node-settings.md#listener-bounds) before the endpoint
-dispatches it, so the endpoint's declaration names node settings. `http-body-bytes` refuses a larger
+dispatches it, so the endpoint's declaration names node settings. `endpoint-http-max-request-body-bytes` refuses a larger
 request body as too large. The `execution-intake-memory-bytes` pool, which every HTTP endpoint
 connection on the node shares, refuses request input it cannot back, for its sender to retry.
-`listener-header-timeout` closes a connection whose request head is unfinished, without an answer,
-and `http-body-timeout` refuses a request whose body does not arrive in time.
+`public-listener-http1-request-head-timeout` closes a connection whose request head is unfinished, without an answer,
+and `endpoint-http-request-body-timeout` refuses a request whose body does not arrive in time.
 
 A wait ends at a client deadline key, a statement clause such as `ACK TIMEOUT`, a protocol interval
 another client key sets, such as MQTT's `keep_alive_ms`, a node setting such as a listener's
-`listener-header-timeout`, a fixed bound Nervix sets, or the driver's own default. A protocol
+`public-listener-http1-request-head-timeout`, a fixed bound Nervix sets, or the driver's own default. A protocol
 interval is not a deadline key: it keeps its protocol's meaning, and the entity declares how its
 wait follows from the key and what applies where the client leaves the key out. A node setting is
 not one either: it belongs to the node, an operator chooses it when the node starts, no statement or
@@ -1472,9 +1488,9 @@ class or a closed executor still fails inspection, and no uncharged config copy 
 Rendered values also pass the WebSockets configuration owner, which holds a schema-valid
 WebSockets client to an endpoint without a fragment or user information, counts within their ranges
 and a derivable idle deadline, and the Prometheus API-root owner;
-an optional Redis subscription capacity passes the same range rule a Redis ingestor reads it by. The
-two keys only that ingestor requires, `subscription_buffer_messages` and `idle_timeout_ms`, are
-required when it opens, because a client used only by emitters needs neither.
+an optional Redis `max_message_size` passes the same range rule a Redis ingestor reads it by. The
+two keys only that ingestor requires, `max_message_size` and `idle_timeout_ms`, are required when it
+opens, because a client used only by emitters needs neither.
 MQTT's representative first instance uses the same instance-template renderer as execution.
 Connector-owned offline parsers check librdkafka property names and values, sqlx and mysql_async
 options, Redis connection information, lapin AMQP URIs, NATS server addresses, ZeroMQ endpoints,
@@ -1728,7 +1744,7 @@ count. The delivered reply is the `$JS.ACK` subject used for settlement. Deliver
 decoded only for fields a program requests. The ingestor retains its opaque acknowledgement
 independently of metadata decoding. A malformed metadata field, a nonpositive sequence or delivery
 count, or an out-of-range publication timestamp carries a typed field failure through retention
-and replay. A requested invalid field refuses its row through every route's error arms, after
+and replay. A requested invalid field refuses its row through the ingestor's own error arms, after
 `FILTER WHERE` and before event-time selection. An unread field refuses nothing. One synchronous
 visit borrows and parses the acknowledgement once, only if a requested stream field needs it;
 no metadata is persisted.
@@ -1741,6 +1757,14 @@ setup's too. Each but `Unavailable` makes the resume a misconfiguration. The NAT
 required `max_pull_bytes` goes in its `INGESTOR` block. If the consumer's `MaxRequestMaxBytes`
 is smaller, the connector reports both values and waits for a configuration that can run.
 
+The NATS connection reader uses the configured client's required `max_message_size` on every
+incoming protocol frame, including handshake traffic, server replies and subscription messages.
+The driver checks the complete frame size when it reads the size line. The same cap bounds an
+unfinished protocol line. It runs before any per-subscription delivery checks and cannot be
+increased by a server announcement. If the frame exceeds it, the connection closes and the
+driver signals a typed client failure with both sizes. The host ends the connector instance
+and leaves ordinary transport retries and record settlement to their own contracts.
+
 One request at a time asks within the host's delivery window, the consumer's `MaxRequestBatch`
 and `max_pull_bytes`. It waits without expiry or for the consumer's `MaxRequestExpires`. The
 inbox holds the requested deliveries and the completion notices from the current and preceding
@@ -1749,7 +1773,7 @@ An exact fit ends the request at once. When the next delivery exceeds the remain
 the connector requests one delivery alone. The driver applies the same subscription size limit
 and discards an oversized delivery incrementally. The connector sends `+TERM` for it and hands
 the host its permanent error after JetStream confirms the settlement. The host counts the
-oversized delivery and applies the ingestor's error policy. A delivery that fits the limit
+oversized delivery and reports it as a failure that names no row. A delivery that fits the limit
 follows the ordinary intake path.
 
 Each ordinary delivery is settled individually: acknowledging sends `+ACK`
@@ -2053,10 +2077,12 @@ current Model. Its declaration supplies the connector/entity phrase, locator key
 order and effective defaults. Canonical Plexus and `DESCRIBE` consume that projection; canonical
 text preserves omitted optional Model fields, while inspection includes their effective defaults.
 `DESCRIBE INGESTOR` and `DESCRIBE EMITTER` begin their configuration block with `from:` or `to:`,
-then `options:`, `mode:`, `quiesce:`, `envelope:`, `batch:`, `flush:` and `errors:`. Empty options,
+then `options:`, `mode:`, `quiesce:`, `envelope:`, `batch:` and `flush:`. Empty options,
 unavailable quiesce, an absent envelope and absent batching print `none`. An emitter's `envelope:`
-is the envelope section it writes, as one line of canonical Plexus. An ingestor's flush policies and
-error arms name their output relays; its general error policy belongs to the node. Runtime
+is the envelope section it writes, as one line of canonical Plexus, and its error arms follow
+`flush:` as `error arm <n>: <arm>` lines. An ingestor's flush policies name their output relays; its
+own error arms are listed as `error arm <n>: <arm>` lines, or `error arms: none`, before its
+outputs, and each route's as `output <i> error arm <n>: <arm>`. Runtime
 health and counters follow configuration, including Kafka's observed partition assignments.
 
 `SHOW INGESTORS`, `SHOW EMITTERS` and graph transport labels use the same declared entity phrase.
@@ -2185,9 +2211,9 @@ declared fields its arrival filter, route programs and `TIMESTAMP AT metadata.<f
 group of the ingestor builds Arrow columns for those fields and no others. A group of an ingestor
 that reads none visits no metadata value at all. A message whose value for a read field is
 unrepresentable or invalid is refused once its ingestor's `FILTER WHERE` has kept it and before
-its event time is selected: each output route's error arms receive a message error
+its event time is selected: the ingestor's own error arms receive one message error
 with class `validation` and operation `admit` that names `metadata.<field>` and describes the value
-or typed failure. The message's ACK resolves through that policy as any other refused message's
+or typed failure. The message's ACK resolves through those arms as any other failed message's
 does. An unrepresentable or invalid value in a field no program reads refuses nothing, so the lazy
 projection still decides what a message costs and whether it can fail. Transport headers keep their
 projection whatever the programs read, because an ingestor's error-route programs may call
@@ -2263,20 +2289,22 @@ tree or an intermediate row representation. A rejected payload abandons only the
 it started, including any list value it left half-filled at any depth, preserving the accepted rows
 and transport positions around it: every payload decodes into its group exactly as it would alone.
 A payload its codec refuses leaves its batch instead of failing it, because presenting it again
-would repeat the refusal. The host consumes it as a decode rejection, which the ingestor's
-`ON GENERAL ERROR` policy reports and which names the transport position the payload's typed
-metadata carries; see [When The Codec Refuses A Payload](./ingestors.md#when-the-codec-refuses-a-payload).
-In an acknowledged mode the host gives the refused payload a confirmed root and resolves it at once,
-so its position is acknowledged together with the batch's other positions and a drain or an
-ownership handoff waits for that confirmation, as it waits for a dispatched payload's. In
-`MODE NO ACK` the host drops it. A payload whose unfolding finds every data-path permit held has not
-been judged, so its whole batch waits for a permit, whatever its delivery mode, as the unfolding
-admission above describes.
-At group execution, the host resolves event timestamps into one Arrow column and tests paced-domain
-admission with one bitmap. It selects the accepted batch and its ACK and metadata sidecars together.
-Each timestamp rejection retains the source row's ACK for its route-local message-error delivery;
-accepted neighbors continue into the graph. An ingestor position is acknowledged only after every
-message it unfolded into has completed its own route or error delivery.
+would repeat the refusal. The host consumes it as a decode rejection, which the ingestor's own
+error arms handle and which names the transport position the payload's typed metadata carries; the
+host keeps a copy of the refused bytes (the value that failed, for a payload read value by value)
+for the arms only while one of them reads `error.payload`.
+See [When The Codec Refuses A Payload](./ingestors.md#when-the-codec-refuses-a-payload).
+In an acknowledged mode the host gives the refused payload a confirmed root and resolves it once
+the arms are done with it and what they sent is accepted, so its position is acknowledged together
+with the batch's other positions and a drain or an ownership handoff waits for that confirmation, as
+it waits for a dispatched payload's. In `MODE NO ACK` the host drops it. A payload whose unfolding
+finds every data-path permit held has not been judged, so its whole batch waits for a permit,
+whatever its delivery mode, as the unfolding admission above describes. At group execution, the host
+resolves event timestamps into one Arrow column and tests paced-domain admission with one bitmap. It
+selects the accepted batch and its ACK and metadata sidecars together. Each timestamp rejection
+retains the source row's ACK for its route-local message-error delivery; accepted neighbors continue
+into the graph. An ingestor position is acknowledged only after every message it unfolded into has
+completed its own route or error delivery.
 
 Remote delivery retains that host-owned ACK share in a bounded delivery owner, with independent
 row outcomes and an exact generation identity. Admission refusal or cancellation before admission
@@ -2368,8 +2396,8 @@ does meanwhile:
 | Kafka | A consumer group's member pauses fetching and services its group through the hold hook, so it stays in its group; a domain-offset reader keeps its explicit assignment. |
 | Pulsar | The connection task answers the broker's pings, and the broker stops sending once the receiver queue's flow permits are spent. |
 | RabbitMQ | Heartbeats run on the client's own task. An acknowledged mode's prefetch bounds what the broker sends; under `NO ACK` Lapin's delivery queue keeps growing, without a bound. |
-| MQTT | The connection's driver task keeps the event loop, and with it the keep-alive, running while it reads up to `--mqtt-read-ahead-headroom` publishes, 64 by default, ahead under `NO ACK`. Once those fill, the driver stops reading, and the broker closes the connection once one and a half keep-alive intervals pass without a packet from the client. |
-| Redis Pub/Sub | The dedicated reader keeps reading and sending idle probes until `subscription_buffer_messages` messages wait, then applies TCP backpressure; Redis closes the subscriber at its `client-output-buffer-limit`. |
+| MQTT | The driver leaves the next publish unread until the host asks for it. It continues to write keep-alive pings and requested acknowledgements. The broker and TCP govern unread publishes. |
+| Redis Pub/Sub | Nothing is read and no idle probe is sent: unread messages wait in the connection, where TCP holds Redis back. Redis closes the subscriber once its unsent messages pass its `client-output-buffer-limit`, and the ingestor subscribes again after its next read finds the connection closed. |
 | WebSocket client | The hold hook keeps reading, answering the server's pings and writing the client's own, and parks one data frame in a declared read-ahead that the next read hands over first. Once a frame is parked nothing further is read: unread frames stay with the transport, and a server that pings with a deadline can close the connection. The idle window restarts when reading resumes, so the held time is not counted as the peer's silence. |
 
 A waiting payload races the ingestor's stop and every new quiesce decision. The stop ends the
@@ -2450,7 +2478,7 @@ The host tries an ingestor's transport again on one cadence, which the ingestor'
 `IngestorRetryCadence`: after a failed resume, a failed read, a requested reconnect, a failed
 acknowledgement, a failed rejection, and a failed service of a transport it holds while a payload
 waits. The cadence is the delivery mode's declared `RETRY POLICY`, or the node's reconnect policy
-(`runtime-reconnect-initial` and `runtime-reconnect-max`) for a mode that declares none, paced
+(`connector-reconnect-initial-delay` and `connector-reconnect-max-delay`) for a mode that declares none, paced
 ingestors included. Each wait is exactly the policy's, with no floor beneath it and no fixed retry
 beside it: the first failure waits `BACKOFF`, each further one waits longer up to `MAX`, and a
 misconfiguration follows the same growing waits. A successful connection alone does not reset the
@@ -2536,10 +2564,10 @@ delivers them again, possibly after the held delivery was admitted.
 ### Read budgets and rate-limit holds
 
 An ingestor's [`RATE LIMIT`](./ingestors.md#rate-limits) is host policy: the entity declares only
-whether, and in which delivery modes, its transport keeps what the host has not taken, and the host
-owns the allowance of each execution unit, its waits and its rejections. A connector learns of an
-allowance through the size of the reads it is asked for and the optional `IngestorReadHold`
-session-control hook, which the host also drives while a payload it took waits for a data-path
+whether each delivery mode holds its source or immediately consumes excess payloads as `THROTTLED`
+errors, and the host owns the allowance of each execution unit, its waits and its rejections. A
+connector learns of an allowance through the size of the reads it is asked for and the optional
+`IngestorReadHold` session-control hook, which the host also drives while a payload it took waits for a data-path
 permit.
 
 Before every broker read the host asks its services for the read's budget,
@@ -2550,8 +2578,9 @@ to how many one-unit payloads the clauses without `OF` admit now, or is `WaitUnt
 while any clause has no room for a single unit. A read takes no more than `max_messages`: an SQS
 receive and a NATS STREAM pull ask for no more, the gathering reads of Kafka, Pulsar, RabbitMQ and
 MQTT stop once they hold that many, and a ZeroMQ or Syslog read takes one message, so everything
-else stays with the transport. On `WaitUntil` the loop
-holds before reading, on a deadline of the boundary's timer, servicing its ingest group's flush
+else stays with the transport in a source-holding mode. A source that cannot be held back reads
+within its delivery window; its excess payloads become `THROTTLED` errors without a hold. On
+`WaitUntil` in a source-holding mode, the loop holds before reading, on a deadline of the boundary's timer, servicing its ingest group's flush
 cadence; a quiesce change or a stop ends the hold, and every turn asks for the budget again.
 `IngestorLoopServices::record_rate_limit_hold_started` counts each hold as it starts and
 `record_rate_limit_hold_ended` adds its length once it ended.
@@ -2646,61 +2675,44 @@ in one of these ways:
 | Entities | A cancelled read |
 | --- | --- |
 | `KAFKA TOPIC`, `PULSAR TOPIC` | Ends at once, while it waits for a batch's first record or between the records of an `ACK PARALLEL` batch, with every record it gathered. |
-| `MQTT TOPIC` | Ends at once, while it waits for a batch's first publish or between the publishes of an `ACK PARALLEL` batch, with every publish it gathered. A publish the connection had already read when the read stopped waiting stays in the connection's read-ahead, which hands it to the next read first. |
+| `MQTT TOPIC` | Returns the publishes already gathered. Cancellation or batch timeout withdraws the request for the next publish, and if the driver has already read its reply, the next read takes that reply first. |
 | `RABBITMQ QUEUE` | Ends at once while waiting for the first delivery or between deliveries of a parallel batch, returning every gathered delivery. A transport failure found after gathering is retained and reported on the next read, after the gathered deliveries reach the host. |
 | `NATS STREAM` | Ends at once while waiting for the first delivery or between deliveries of a parallel batch, returning every gathered delivery. Its pull request stays outstanding, so a delivery that reaches the instance's inbox afterwards waits there for the next read, which sends no new pull request until that one has brought what it asked for or ended. A transport failure found after gathering is retained and reported on the next read. |
 | `NATS SUBJECT`, `REDIS PUBSUB`, `ZEROMQ PULL`, `WEBSOCKETS CONNECTION`, `SYSLOG LISTENER` | Reads one message at a time and takes nothing until that read returns, so it ends at once while it waits. |
 | `SQS QUEUE` | Sends no further `ReceiveMessage`. SQS hides the messages it returns from other receives until their visibility timeout ends, so the ingestor waits for the receive already in flight and returns its messages with every message the `ACK PARALLEL` batch had already gathered. The receive asks for a long poll of at most one second. If SQS does not answer within 10 seconds of cancellation, or within the receive's `timeout_ms` after its long poll when that ends sooner, the read ends with a typed failure and a message SQS was returning stays invisible until its visibility timeout. A failure found after gathering, such as a failed receive or a message without a receipt handle, is reported on the next read, after the gathered messages reach the host. |
 
-An MQTT read takes its publishes from its connection's read-ahead, which the connection's driver
-task fills while it polls the client's event loop; see
-[MQTT ingestor connections](#mqtt-ingestor-connections). A read that stops waiting, because the host
-cancelled it or its batch timeout passed, drops only its wait on the read-ahead, so it loses no
-publish, and the driver's poll never stops for it.
-
 ### MQTT ingestor connections
 
-An ingestor instance subscribes at startup, even when its broker kept a persistent session. It
-reports ready after the broker grants the declared QoS. When that instance later reconnects to the
-same session, it reuses its confirmed subscription. The subscription sets Retain As Published so
-that a delivered publish keeps the retain flag its publisher wrote.
+An ingestor instance subscribes at startup, even when its broker kept a persistent session. A
+connection with a confirmed subscription reuses it on reconnect. Retain As Published preserves the
+flag its publisher wrote.
 
-Once an MQTT ingestor instance has established its subscription, a task the connector owns drives
-its connection until the connection ends or the ingestor drops it. The task is the only owner of the
-client's event loop and polls it without pause, so the client writes the acknowledgements the
-ingestor requests and the keep-alive pings its broker expects whatever the host does meanwhile,
-including waiting on a batch's acknowledgement trees for as long as a downstream emitter holds
-them. The task classifies each decoded publish before decoding another, then hands admitted
-publishes or compact discard acknowledgements to the ingestor through a bounded read-ahead, in
-packet order. Admitted topic, payload and correlation bytes are copied out of the raw framing
-allocation, so a small admitted slice cannot retain an oversized neighbouring frame.
+The connector's event loop services MQTT traffic while the host dispatches a batch or waits for
+downstream acknowledgement. The host asks for one publish at a time while collecting the batch.
+The driver decodes at most one packet at a time, and handles the next publish only when a read
+requests it. A read that loses interest after decoding leaves its one reply available to the next
+read. A read cannot request another reply before collecting the previous one. The driver copies
+admitted topic, payload and correlation bytes from the raw frame, so a small publish cannot hold
+the allocation of an oversized neighbour. The driver's framing buffer can take bytes from several
+packets in one socket read. Those bytes stay in the framing buffer until each packet is needed.
+The Maximum Packet Size limits how much the decoder requests to finish an incomplete packet.
+Incoming topic aliases are disabled so they cannot retain topic bytes after delivery.
 
-In an `ACK` mode every `CONNECT` advertises the mode's acknowledgement window plus the node's
-`--mqtt-read-ahead-headroom`, 64 by default, as its Receive Maximum, up to MQTT's largest Receive
-Maximum, 65,535: at the default, 65 under `ACK SEQUENTIAL` and `ACK PARALLEL MAX` plus 64 under
-`ACK PARALLEL`. The headroom is a node capability of the connector host, so nodes may run different
-values during a roll, and it changes nothing a statement declares. The broker then sends no further
-publish at QoS 1 or 2 while that many wait on their acknowledgements, so a batch holds at most that
-many, and an `ACK PARALLEL MAX` above 65,535 gathers at most 65,535 of them before its
-`BATCH TIMEOUT` ends it. The extra capacity lets the connection keep reading while the host holds a
-batch. The broker holds back no publish at QoS 0, which a subscription at QoS 1 or 2 receives from a
-publisher that sends at QoS 0. In an `ACK` mode the read-ahead reserves the full Receive Maximum for
-QoS 1/2 packet outcomes and admits up to the headroom's count of QoS 0 outcomes alongside them, in
-the same packet-ordered queue. Each queued QoS 0 outcome owns one capacity permit until the ingestor
-takes it. Excess QoS 0 publishes are dropped and counted, so they cannot stop event-loop polling,
-consume a QoS 1/2 slot, delay a `PUBACK` or `PUBREC`, or stop keep-alive pings. An oversized QoS 0
-publish that cannot enter read-ahead is counted as overflow rather than as an oversized outcome; no
-payload is counted twice.
+Every CONNECT sets a Maximum Packet Size and a Receive Maximum. In an ACK mode the Receive
+Maximum is the acknowledgement window, 1 for sequential and MAX for parallel, capped at 65,535.
+A host window bigger than the protocol can hold gathers at most that many unacknowledged QoS
+1/2 publishes before its batch timeout. NO ACK advertises 65,535 and acknowledges on receipt.
+The driver tracks packet identifiers for these exchanges using MQTT's 16-bit identifier range.
+The Receive Maximum does not limit QoS 0. When TCP buffers fill, the broker handles further
+publishes by its own queue, expiry and session rules. QoS 0 is best effort and can be discarded by
+the broker when its queue is full. The connector does not drop an admitted publish because a graph
+is slow.
 
-The host resolves `nervix_ingestor_read_ahead_dropped_payloads_total` for each ingestor unit,
-registered at zero, and hands the connector an `IngestorReadAheadOverflow` report in the unit's
-plan; the connector names no metrics type. Each connection's driver keeps a clone of the report and
-records overflow through it as it happens, including while the host waits for downstream
-acknowledgement: one call to the host's recorder, which increments the unit's child without a
-registry lookup, allocation or wait. Prometheus keeps the same local series across reconnects.
-[Ingestor intake and payload
-handling](metrics-and-observability.md#ingestor-intake-and-payload-handling) lists this counter and
-the other intake observations.
+Requests to write an acknowledgement and scheduled keep-alive pings continue when a publish is
+waiting for a host read. A broker packet before the waiting publish can still be read. Later
+packets, including ping replies, stay in wire order behind that publish. The driver continues
+pinging and does not use a missing reply to end the connection until it can read again. A
+detected transport error still ends the connection.
 
 Both MQTT topic entities classify the driver's typed `CONNACK` refusal through the connection
 outcomes in the vocabulary. Refused credentials or an unsupported protocol are misconfigurations.
@@ -2710,8 +2722,9 @@ broker explicitly advertises that shared subscriptions are unavailable, the inge
 connection before sending `SUBSCRIBE`. A `SUBACK` that refuses permission or shared subscriptions
 also reports a misconfiguration. Each misconfiguration retries from `BACKOFF`, increasing to the applicable `MAX`.
 
-Every MQTT subscription checks the successful `SUBACK` grant against its declared QoS before
-publishing readiness, including under `NO ACK`. A lower grant is
+Every MQTT subscription checks the `SUBACK` grant against its declared QoS, including under
+`NO ACK`. It waits for the grant unless an earlier publish needs a host read to let the driver
+reach the answer. A lower grant is
 `MqttTopicIngestorError::SubscriptionDowngraded`, carrying the requested and granted levels, beneath
 the host's resume context. An explicit refused `SUBACK` reports `SubscriptionRefused`, even if the
 broker keeps an empty persistent session. On a fresh session, a refusal or downgrade leaves the
@@ -2740,23 +2753,14 @@ Real scripted wire checks cover refused and granted pending subscriptions, early
 cancellation, retirement debt and terminal close. The registered Shuttle check covers the
 production subscription owner's lifetime with controlled completion and no modeled network.
 
-Under `NO ACK`, the client acknowledges every publish on receipt and the broker holds back none.
-Its read-ahead holds the headroom's count of outcomes, 64 by default. Once it is full, the task
-holds the next outcome and polls nothing until the ingestor reads one, so the connection's flow
-control holds the broker back and the client sends no keep-alive until the host reads again.
-
 Acknowledging a batch requests a `PUBACK` for each of its publishes at QoS 1, and a `PUBREC` for
 each at QoS 2, and returns once the event loop has written all of them to the connection and
 flushed them. The broker answers a `PUBACK` with nothing, and a `PUBREC` with a `PUBREL` that the
 client completes with `PUBCOMP` on its own, so the written acknowledgement is everything the ingestor
 can confirm. A rejected publish asks for no acknowledgement: the ingestor replays it ahead of the
-connection and asks for its one acknowledgement once the host accepts it. A batch never asks for more acknowledgements than the
-client's request queue holds, so no request waits for room. The acknowledgement never waits on a
-task that stopped polling. While the task holds a publish for room in a full read-ahead, only the
-host's next read, which follows the acknowledgement, could let it write, so the acknowledgement
-fails with `MqttTopicIngestorError::ReadAheadFull`. In an ACK mode, QoS 0 cannot cause this state:
-the broker would have to exceed the advertised Receive Maximum for acknowledged publishes.
-When the connection ended first, it fails with the
+connection and asks for its one acknowledgement once the host accepts it. A batch requests no
+more acknowledgements than the client's request queue holds. A publish waiting to be read cannot
+prevent an acknowledgement from being written. When the connection ends first, failure keeps the
 lost connection beneath `MqttTopicIngestorError::Acknowledge`. A connection whose broker stopped reading
 it holds the writes, and the client's flush has no deadline of its own, so the acknowledgement
 waits at most one keep-alive interval, the client's `keep_alive_ms` unless the broker's `CONNACK`
@@ -2771,7 +2775,7 @@ Every `CONNECT` advertises MQTT's full framing limit, 268,435,460 bytes: the max
 Length plus its fixed header. This transport bound is separate from the admission bound for each
 complete publish, including its topic and properties: the client's `max_packet_size`, 10,240 bytes
 when omitted, which the ingestor's plan carries to the task. Local admission drops an oversized
-publish's bytes before read-ahead and retains only its prepared acknowledgement, if required.
+publish's bytes and retains only its prepared acknowledgement, if required.
 At QoS 1 or 2 under manual acknowledgement the ingestor queues its `PUBACK` or `PUBREC` through the
 same request owner as ordinary acknowledgements and waits for its write before returning
 `IngestorBatch::Oversized`. Automatic acknowledgement remains the client's responsibility; QoS 0
@@ -2800,7 +2804,9 @@ with how many it dropped. The host counts them in `nervix_ingestor_oversized_pay
 `DESCRIBE INGESTOR` renders, and reads again at once; the drop is neither a read failure nor a
 decode rejection, because the payload never reached the codec. A `SYSLOG LISTENER` does this for a
 UDP datagram larger than `max_message_size`; an `MQTT TOPIC` does it for a complete publish above
-its client's `max_packet_size`, after acknowledging it when required. A stream ingestor that cannot
+its client's `max_packet_size`, after acknowledging it when required; a `REDIS PUBSUB` ingestor does
+it for a message above its client's `max_message_size`, which the driver reads past without holding
+it, since Redis announces every length. A stream ingestor that cannot
 identify the next frame closes that connection instead and counts nothing.
 
 ### MQTT session retirement
@@ -4233,12 +4239,12 @@ reports sent metrics only after the commit reports publication. A failed commit 
 emitter's declared backoff until it succeeds, the stop deadline ends the attempt, or the emitter's
 `GIVE UP AFTER`, counted from the first failed commit attempt, passes. Then the host calls
 `EmitterLifecycle::abandon_staged`, which drops what the emitter staged, with its staging state, and
-returns the staged rows' acknowledgements; the host reports them through the emitter's general error
-policy with the class `unavailable`. Giving up undoes nothing the destination applied, such as a
-commit it applied without its answer reaching the emitter. A connector that stages nothing keeps the
-default, which returns nothing. See
-[ACK Semantics And Effective Delivery](./emitters.md#ack-semantics-and-effective-delivery) for the
-user-visible delivery consequences.
+returns the staged rows' acknowledgements; the host reports a batch failure with the class
+`unavailable` and refuses those acknowledgements. Giving up undoes nothing the destination applied,
+such as a commit it applied without its answer reaching the emitter. A connector that stages nothing
+keeps the default, which returns nothing. See [ACK Semantics And Effective
+Delivery](./emitters.md#ack-semantics-and-effective-delivery) for the user-visible delivery
+consequences.
 
 ```mermaid
 sequenceDiagram
@@ -4981,7 +4987,7 @@ scheduled, so a capped hint reads shorter there.
   connection established.
 
   The ingestor implements `BrokerIngestorConnector`. `open` reads the client: its address, its
-  deadlines, its read-ahead capacity and, for a secure address, the files and trust its connections
+  deadlines, its `max_message_size` and, for a secure address, the files and trust its connections
   use, which it reads on the node's bounded executor. It makes no lookup and no connection. A client
   it cannot read fails the ingestor's start, and a later resume reads no file. `resume` opens the
   instance's one dedicated connection and returns ready once Redis confirmed the subscription; a
@@ -5597,14 +5603,6 @@ host. [Connector Interaction Metrics](metrics-and-observability.md#connector-int
 owns the family inventory and inspection format. The generated capability reference owns each
 entity's declared events.
 
-A connector task that polls its transport apart from the host's loop never reaches
-`IngestorLoopHost`, so a fact only that task sees arrives through a report the connector takes from
-its handle when it opens. An ingestor connection's read-ahead overflow is the one such fact:
-`IngestorHost::read_ahead_overflow` hands over an `IngestorReadAheadOverflow` around the unit's
-counter child, and the task records each drop through its retained clone, with the same rules as an
-event counter. The host keeps the family, its
-labels and its registration; see [MQTT ingestor connections](#mqtt-ingestor-connections).
-
 The ingestor host resolves its interaction counter children once at startup for its exact execution
 unit. The retained group preserves each instance's counters, including decode rejections, without
 resolving labels or looking up a shared registry while recording a payload outcome.
@@ -5627,8 +5625,8 @@ The emitter host observes one publish or due staged-commit attempt through retai
 children. Its existing typed result selects `succeeded`, `transient`, `misconfigured` or
 `violation`; cancellation before a definitive answer is transient. A settled record rejection
 does not itself fail the attempt. Unknown or repeated record answers remain contract violations.
-The observation keeps the original report, retry decision, pending acknowledgements, error arms and
-general error policy intact. The owner reports the attempt and its duration under `destination:`.
+The observation keeps the original report, retry decision, pending acknowledgements and error arms
+intact. The owner reports the attempt and its duration under `destination:`.
 
 Each entity's vocabulary declaration names its native payload format; codec formats and their
 batch container selection remain with the codec Model. Inspection projects the emitter and codec
@@ -5683,13 +5681,14 @@ records that failure held. The connector takes the code from the typed answer it
 status, a reason code or an error code its driver hands it, never from message text, and gives none
 for a refusal its own client made before the outside system answered; the entity's declaration
 states what the code holds. The host reports transient and misconfigured status and events,
-retries unresolved work, and preserves the configured error arms and general error policy. The
-general error policy receives the host's typed report of a failure that ended a batch's work and
-renders its whole chain once: the event and every negative acknowledgement carry it after the
-emitter's name and domain, and the log records it beside them. A general error the connector reports
-itself, through `EmitterHost::handle_general_error`, reaches the same policy with the connector's
+retries unresolved work, and preserves the configured error arms. A failure that ended a batch's
+work and names no row has no policy: the host always reports its typed report, as `emitter '<name>'
+batch failure in domain '<domain>': <cause>`, rendering its whole chain once, and refuses the
+acknowledgements the work held. The event and every negative acknowledgement carry it after the
+emitter's name and domain, and the log records it beside them. A batch failure the connector reports
+itself, through `EmitterHost::handle_batch_failure`, is reported the same way with the connector's
 description and the error class the connector names, because only the connector knows what failed;
-the policy's event carries that class and the emitter as the producing node. An emitter that does
+the event carries that class and the emitter as the producing node. An emitter that does
 not start on a node reports an `EmitterStartError` naming the emitter, its domain and the step that
 failed, such as a client configuration that does not resolve, a codec that cannot hold a batch, or a
 program that does not compile. A swap whose old task does not stop keeps that task installed and
@@ -5732,8 +5731,9 @@ driver's error, before its next pass retries; a later writer's failure remains a
 diagnostic. MySQL retains its effective `pool_acquire_timeout_ms` checkout budget, defaulted by
 its client schema to 30 seconds, and optional `timeout_ms` operation budget through
 `ConfiguredDeadline`. Every checkout, including the minimum keeper's, takes the shorter applicable
-bound and names that bound's key on expiry. Initial validation and each insert separately retain
-the operation bound; without `timeout_ms` those operations remain unbounded after checkout.
+bound and names that bound's key on expiry. Initial validation, the table check's prepare and its
+`information_schema.COLUMNS` read, and each insert separately retain the operation bound; without
+`timeout_ms` those operations remain unbounded after checkout.
 An elapsed operation keeps the typed `DeadlineElapsed` beneath its MySQL and host contexts and
 attaches its safe operation, key and duration for public emitter diagnostics. MySQL composition
 preserves the shared-client report through initialization. An elapsed operation is infrastructure

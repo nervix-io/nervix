@@ -139,8 +139,7 @@ mod tests {
     fn statement(mode: &str) -> String {
         format!(
             "CREATE RABBITMQ QUEUE INGESTOR events FROM broker QUEUE 'orders' MODE {mode} ON \
-             QUIESCE SUSPEND DECODE USING codec TO events UNPARAMETRIZED FLUSH IMMEDIATE ON \
-             GENERAL ERROR LOG;"
+             QUIESCE SUSPEND DECODE USING codec TO events UNPARAMETRIZED FLUSH IMMEDIATE;"
         )
     }
 
@@ -212,20 +211,19 @@ mod tests {
     }
 
     #[test]
-    fn completion_composes_consumer_modes_without_another_entitys_clauses() {
+    fn completion_composes_queue_modes_and_rate_limits() {
         let prefix = "CREATE RABBITMQ QUEUE INGESTOR events FROM broker QUEUE 'orders' MODE ";
         assert_offers_exactly(prefix, &["NO ACK", "ACK SEQUENTIAL", "ACK PARALLEL"]);
         assert_offers_exactly(&format!("{prefix}ACK "), &["SEQUENTIAL", "PARALLEL"]);
         assert_offers_exactly(&format!("{prefix}ACK PARALLEL "), &["MAX"]);
-        assert_offers_exactly(&format!("{prefix}NO ACK "), &["ON QUIESCE"]);
+        assert_offers_exactly(&format!("{prefix}NO ACK "), &["RATE LIMIT", "ON QUIESCE"]);
     }
 
     fn queue_statement(queue: &str, instances: &str) -> String {
         format!(
             "CREATE RABBITMQ QUEUE INGESTOR incoming FROM broker QUEUE '{queue}' {instances} MODE \
              ACK SEQUENTIAL ACK TIMEOUT 7s RETRY POLICY BACKOFF 200ms MAX 3s ON QUIESCE SUSPEND \
-             DECODE USING events_codec TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON \
-             GENERAL ERROR LOG;"
+             DECODE USING events_codec TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;"
         )
     }
 

@@ -7,11 +7,11 @@ Feature: A DESCRIBE summary streams each unit's state as its owner answers, with
 
   @processor_state_inspection
   Scenario Outline: A DESCRIBE reports a slow owner's counts when it answers, after the other units
-    # Every node's own inspection-read-timeout is far shorter than the hold below, so a limit per
+    # Every node's own state-inspection-read-timeout is far shorter than the hold below, so a limit per
     # unit or per command would report the held unit as unavailable (deadline).
-    Given node-1 starts with inspection-read-timeout = 1s
-    And node-2 starts with inspection-read-timeout = 1s
-    And node-3 starts with inspection-read-timeout = 1s
+    Given node-1 starts with state-inspection-read-timeout = 1s
+    And node-2 starts with state-inspection-read-timeout = 1s
+    And node-3 starts with state-inspection-read-timeout = 1s
     And a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus commands
       """
@@ -31,7 +31,7 @@ Feature: A DESCRIBE summary streams each unit's state as its owner answers, with
       CREATE HTTP ENDPOINT INGESTOR events FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO incoming INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE REORDERER held
         FROM incoming
         BY input.sequence
@@ -129,9 +129,9 @@ Feature: A DESCRIBE summary streams each unit's state as its owner answers, with
 
   @materialized_state_inspection
   Scenario Outline: A materialized relay's DESCRIBE reports a slow owner's counts when it answers
-    Given node-1 starts with inspection-read-timeout = 1s
-    And node-2 starts with inspection-read-timeout = 1s
-    And node-3 starts with inspection-read-timeout = 1s
+    Given node-1 starts with state-inspection-read-timeout = 1s
+    And node-2 starts with state-inspection-read-timeout = 1s
+    And node-3 starts with state-inspection-read-timeout = 1s
     And a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus commands
       """

@@ -76,7 +76,7 @@ retained result.
 | Setting | Environment variable | Default |
 | --- | --- | --- |
 | `--command-retry-validity` | `NERVIX_COMMAND_RETRY_VALIDITY` | `15m` |
-| `--command-execution-capacity` | `NERVIX_COMMAND_EXECUTION_CAPACITY` | `65536` |
+| `--command-outcome-retention-capacity` | `NERVIX_COMMAND_OUTCOME_RETENTION_CAPACITY` | `65536` |
 
 An ordinary configuration command applies through a frozen internal transaction attempt. If its
 captured planning inputs change before the effect is recorded, the command retains that failed

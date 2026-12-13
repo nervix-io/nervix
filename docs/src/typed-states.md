@@ -124,7 +124,7 @@ revision.
 Opening a WebSockets ingest metadata builder validates the frame-label byte capacity derived from
 the group's row bound and the vocabulary's frame labels. An estimate that exceeds the address space
 is a typed error before allocation; the ingest group adds the opening operation's context and
-retains the cause for its general-error policy.
+retains the cause for the batch failure it reports.
 
 An SQS received message validates its system-attribute numbers at construction. The receive count
 is an optional `U32`, and send and first-receive times are optional `Timestamp` values converted
@@ -224,11 +224,12 @@ admission prefixes remain volatile. A peer-pool publication retains the committe
 slots, and `RelaySliceCursor` advances a contiguous prefix only after confirmed admission.
 
 A Redis ingestor's plan carries its client's resolved entries and its subscription. Opening the
-ingestor reads a nonzero bounded message capacity and a validated idle deadline from those entries,
-so an opened instance always holds both. The ingestor's absent subscription means it needs a resume.
-An installed subscription owns its bounded receiver and exact reader task; close and suspend join
-that task before replacing it. Queued messages precede its terminal read failure. These handles,
-queued payloads and parsing state remain volatile and are never part of a persisted Model.
+ingestor reads a validated `max_message_size` and idle deadline from those entries, so an opened
+instance always holds both. The ingestor's absent subscription means it needs a resume. An
+installed subscription owns its connection, its bounded reply reader and its idle probe's progress;
+a read the host cancels leaves them for the next read, and close, suspend and a failed read drop
+them. The connection, partial replies and probe state remain volatile and are never part of a
+persisted Model.
 
 Running MQTT acknowledgement state distinguishes automatic acknowledgement from manual
 acknowledgement with its bounded QoS 0 capacity. Each queued QoS 0 outcome owns its permit until
@@ -359,12 +360,12 @@ transport offset conversion. The SDK's indexed authoring and typed-inspection vi
 empty JSON value arrays. These driver representations never enter semantic Models or plans.
 
 A NATS ingestor or emitter Model distinguishes `NATS SUBJECT` and `NATS STREAM` entities in its archived union.
-The registry's `NERVIX CLIENTCFG` archive signature identifies the current Model layout, including
+The registry's `NERVIX PUSH CCFG` archive signature identifies the current Model layout, including
 the shared and per-use client settings blocks and the order of entries in each block,
 the optional positive `MAX REQUESTS` count on `HTTP` and `CLICKHOUSE` clients,
 the `parametrizer` kind with its required positive branch maximum, that union, a
 placement's colocation or node rule with its `FOR` members or domain-wide scope and its
-`REQUIRE NODES`, `PREFER NODES` or `ANY NODE` policy and selector, the ordered `RATE LIMIT` clauses an ingestor body writes, the endpoint kind and an endpoint pause buffer’s response timing, the separate JSON and CBOR wire type enums (CBOR has six types), AVRO representation types whose arrays declare their item type, explicit `BASE64` codec
+`REQUIRE NODES`, `PREFER NODES` or `ANY NODE` policy and selector, the ordered `RATE LIMIT` clauses every supported ingestor body writes, including NATS subjects, Redis pub/sub and WebSocket connections, the endpoint kind and an endpoint pause buffer’s response timing, the separate JSON and CBOR wire type enums (CBOR has six types), AVRO representation types whose arrays declare their item type, explicit `BASE64` codec
 encoding, the `ISO8601`, `NANOS`, `MICROS`, `MILLIS` and `SECONDS` duration rules with the `ROUND`,
 `CEIL` or `FLOOR` word of the coarse three, a Pulsar subscription's required type and an owned subscription's required start position,
 a Kafka consumer group's required start position, the direct, automatic inherited or grouped inherited partitions of a parametrizer,
@@ -378,8 +379,8 @@ that header state, inferencer state bindings with their initial expressions, an 
 required working memory, the typed `payload` expression scope, an emitter's `INSTANCES`
 declaration, the `DURATION` type with the duration literals expressions, subscription
 bindings and branch selections hold, a WASM processor's required `MAX TABLE ELEMENTS`, an
-emitter's `RETRY POLICY` with its optional `GIVE UP AFTER` and `ON LOST IN FLIGHT` action, and the error arms each route and
-emitter writes.
+emitter's `RETRY POLICY` with its optional `GIVE UP AFTER` and `ON LOST IN FLIGHT` action, and the
+error arms each route, each node with routes but a generator, and each emitter writes.
 Placement coverage is one semantic choice: a corridor with named endpoints or a domain-wide
 rule. Domain configuration contains its pace; named placement rules belong to the Model index.
 Relocation selects whole nodes or exact partition/instance indices using the shared node identity.
@@ -390,8 +391,8 @@ complete unsigned 64-bit range. Duration settings preserve their declared range 
 precision in eight bytes. Decoding validates the same declaration before publishing a parameter
 value.
 
-Consensus's `raft_6e6e05bd028746df_` keyspaces and `ClusterState`
-metadata encoding 82 identify its stored shapes, including a domain's Models apart from the record of each of its units, the MQTT session retirements a write of its Models left owed, the licensing transitions that keep a removed capability, what a change of a domain reads and writes, the verdicts that a recorded run is lost, the outcome a `CANCEL` or `ENFORCE` by id records with its command, the withdrawal of a `STOP` request, the publication revision and targets
+Consensus's `raft_a436156830e0641c_` keyspaces and `ClusterState`
+metadata encoding 85 identify its stored shapes, including a domain's Models apart from the record of each of its units, the MQTT session retirements a write of its Models left owed, the licensing transitions that keep a removed capability, what a change of a domain reads and writes, the verdicts that a recorded run is lost, the outcome a `CANCEL` or `ENFORCE` by id records with its command, the withdrawal of a `STOP` request, the publication revision and targets
 kept by a completed drop step, the drop report and the stop report a command's stored result keeps,
 the `parametrizer` kind text, endpoint pause response choices,
 domain, resource and user labels, the one label edit that sets and removes keys, node selector statements, placement node rules,

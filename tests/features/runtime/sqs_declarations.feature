@@ -28,7 +28,7 @@ Feature: SQS queue declarations
         ON QUIESCE SUSPEND DECODE USING event_codec
         TO events INHERIT ALL
         SET tenant = coalesce(read_header('tenant'), 'absent')
-        UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        UNPARAMETRIZED FLUSH IMMEDIATE;
       SHOW CREATE INGESTOR intake;
       """
     Then the last command output contains
@@ -43,7 +43,7 @@ Feature: SQS queue declarations
         ENCODE USING event_codec <envelope> INHERIT ALL
         INVOKE write_header('tenant', input.tenant), write_header('size', length(input.value))
         <batch>
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       SHOW CREATE EMITTER publishing;
       """
     Then the last command output contains
@@ -98,8 +98,7 @@ Feature: SQS queue declarations
       CREATE SQS QUEUE INGESTOR refused
         FROM sqs_main QUEUE 'orders' MODE <mode>
         ON QUIESCE <quiesce> DECODE USING event_codec
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       """
     Then the last command error contains
       """
@@ -139,8 +138,7 @@ Feature: SQS queue declarations
         FROM sqs_main QUEUE 'orders' INSTANCES 2
         MODE <mode>
         ON QUIESCE SUSPEND DECODE USING event_codec
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       SHOW CREATE INGESTOR parallel;
       """
     Then the last command output contains
@@ -175,7 +173,7 @@ Feature: SQS queue declarations
       """
       CREATE SQS QUEUE EMITTER refused FROM events TO sqs_main QUEUE 'orders'
         <publishing> ENCODE USING event_codec INHERIT ALL
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       """
     Then the last command error contains
       """
@@ -214,7 +212,7 @@ Feature: SQS queue declarations
       CREATE SQS QUEUE EMITTER refused FROM events TO sqs_main QUEUE '<queue>' <fifo_group>
         SEND SINGLE MODE ACK RETRY POLICY BACKOFF 1s MAX 30s
         ENCODE USING event_codec <envelope> INHERIT ALL <invoke>
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       """
     Then the last command error contains
       """
@@ -256,8 +254,7 @@ Feature: SQS queue declarations
         FROM sqs_main QUEUE '<queue>'
         MODE ACK SEQUENTIAL ACK TIMEOUT 5s RETRY POLICY BACKOFF 1s MAX 30s
         ON QUIESCE SUSPEND DECODE USING event_codec
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       """
     Then the last command error contains
       """
@@ -269,7 +266,7 @@ Feature: SQS queue declarations
         TO sqs_main QUEUE '<queue>'
         SEND SINGLE MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s
         ENCODE USING event_codec INHERIT ALL
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       """
     Then the last command error contains
       """

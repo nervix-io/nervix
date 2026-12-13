@@ -145,7 +145,8 @@ reply to the command are separate. The driver's connection deadline applies thro
 connection work as described below.
 
 An acquisition timeout, an inability to connect, or the loss of a connection is an infrastructure
-failure instead, and follows the emitter's existing retry policy and general-error reporting.
+failure instead, and follows the emitter's retry policy; work it ends is reported as a batch
+failure.
 
 A Postgres client's `pool_acquire_timeout_ms`, 30 seconds by default, starts when the request has a
 place. It bounds opening or testing the connection the pool hands over, including name resolution,
@@ -174,9 +175,10 @@ driver bound declared in the [connector contract](connector-contract.md#emitter-
 
 MySQL uses `pool_acquire_timeout_ms`, 30 seconds by default, for each checkout after a place is
 granted, including connection establishment and authentication. Its optional `timeout_ms` also bounds each checkout, initial
-validation and each insert as separate operations. When both checkout bounds apply, the shorter
-one wins and the diagnostic names its key and duration. The minimum keeper uses that same checkout
-bound. Omitting `timeout_ms` leaves validation after checkout and inserts without an operation
+validation, preparing the insert and reading the table's columns in the emitter's table check, and
+each insert as separate operations. When both checkout bounds apply, the shorter one wins and the
+diagnostic names its key and duration. The minimum keeper uses that same checkout bound. Omitting
+`timeout_ms` leaves validation after checkout, the table check and inserts without an operation
 deadline; checkout remains bounded. Each isolated row's insert receives its own operation bound,
 so neither key is a deadline for the entire flush or its retries. See the
 [MySQL emitter contract](emitters.md#mysql) for insert sizing, TLS identity and exact value bindings.

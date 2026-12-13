@@ -34,15 +34,14 @@ Feature: Filter selections
         FROM reading_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING reading_batch_codec
         FILTER WHERE input.amount / input.divisor > 0
-        TO readings
-          INHERIT ALL
-          PARAMETRIZED BY by_tenant SET tenant = message.tenant
-          FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-          ON ANY ERROR SEND TO filter_failures
+        ON EVALUATION ERROR SEND TO filter_failures
           SET failed_id = input.id,
               tenant = input.tenant,
               error_message = error.message
-        ON GENERAL ERROR LOG;
+        TO readings
+          INHERIT ALL
+          PARAMETRIZED BY by_tenant SET tenant = message.tenant
+          FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       CREATE JUNCTION select_wanted
         FROM readings
         FILTER WHERE input.wanted
@@ -71,8 +70,9 @@ Feature: Filter selections
       """
       [{"id":"gone-none-1","tenant":"north","amount":-1,"divisor":1,"wanted":true},{"id":"gone-none-2","tenant":"south","amount":0,"divisor":9,"wanted":true},{"id":"gone-none-3","tenant":"north","amount":2,"divisor":3,"wanted":true},{"id":"gone-none-4","tenant":"south","amount":-5,"divisor":5,"wanted":true}]
       """
-    # A zero divisor fails its row in each branch. The failed rows go to the error route and every
-    # other row of the batch is still selected or dropped by its own value.
+    # A zero divisor fails its row in each branch before any route. The failed rows go to the
+    # ingestor's own error arm and every other row of the batch is still selected or dropped by its
+    # own value.
     And http payload is posted to node "node-1" with host "filter-selection-{{test_id}}.example.com" path "/readings"
       """
       [{"id":"kept-failing-1","tenant":"north","amount":6,"divisor":3,"wanted":true},{"id":"gone-failing-2","tenant":"south","amount":4,"divisor":0,"wanted":true},{"id":"gone-failing-3","tenant":"north","amount":-2,"divisor":1,"wanted":true},{"id":"kept-failing-4","tenant":"south","amount":10,"divisor":5,"wanted":true},{"id":"gone-failing-5","tenant":"north","amount":1,"divisor":0,"wanted":false},{"id":"gone-failing-6","tenant":"south","amount":3,"divisor":1,"wanted":false},{"id":"kept-failing-7","tenant":"north","amount":9,"divisor":1,"wanted":true}]

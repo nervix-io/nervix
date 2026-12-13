@@ -11,11 +11,12 @@ use std::{collections::BTreeMap, path::PathBuf, time::Duration};
 
 use meticulous::OptionExt as _;
 use nervix_connector::{
-    ConnectorEventCounter, ConnectorEventProvider, EmitterBoundedExecution, EmitterEventReporter,
-    EmitterGeneralErrorHandler, EmitterHost, EmitterNameResolution, EmitterOutwardTls,
-    EmitterPayloadMeasurement, EmitterPayloadObserver, EmitterRecordAcknowledgements,
-    EmitterStagingDirectory, EmitterTaskEnd, EmitterTransientErrorStatus, HostServiceError,
-    OutwardTlsPolicy, PooledClient, PooledClientLease, UndeclaredConnectorEvent,
+    ConnectorEventCounter, ConnectorEventProvider, EmitterBatchFailureHandler,
+    EmitterBoundedExecution, EmitterEventReporter, EmitterHost, EmitterNameResolution,
+    EmitterOutwardTls, EmitterPayloadMeasurement, EmitterPayloadObserver,
+    EmitterRecordAcknowledgements, EmitterStagingDirectory, EmitterTaskEnd,
+    EmitterTransientErrorStatus, HostServiceError, OutwardTlsPolicy, PooledClient,
+    PooledClientLease, UndeclaredConnectorEvent,
 };
 use nervix_dns::DnsResolver;
 use nervix_execution::{Executor, HeldLine};
@@ -38,8 +39,8 @@ pub struct EmitterHostObservations {
     pub misconfiguration: Option<String>,
     /// Every error event the emitter reported, in order.
     pub reported_errors: Vec<String>,
-    /// Every failure the emitter handed to the node's general error policy, in order.
-    pub general_errors: Vec<(MessageErrorClass, String)>,
+    /// Every batch failure the emitter reported, in order.
+    pub batch_failures: Vec<(MessageErrorClass, String)>,
 }
 
 /// A test host for one emitter instance.
@@ -52,6 +53,7 @@ pub struct FakeEmitterHost {
     dns: Option<DnsResolver>,
     tls_policy: OutwardTlsPolicy,
     task_end: CancellationToken,
+    client_receive_stop: nervix_connector::ClientReceiveStop,
     observations: Arc<Mutex<EmitterHostObservations>>,
     declared_events: DeclaredEvents,
     events: BTreeMap<ConnectorEvent, Arc<AtomicU64>>,
@@ -64,6 +66,7 @@ impl Default for FakeEmitterHost {
             dns: None,
             tls_policy: OutwardTlsPolicy::default(),
             task_end: CancellationToken::new(),
+            client_receive_stop: nervix_connector::ClientReceiveStop::default(),
             observations: Arc::new(Mutex::new(EmitterHostObservations::default())),
             declared_events: DeclaredEvents::NONE,
             events: BTreeMap::new(),
@@ -292,17 +295,17 @@ impl EmitterStagingDirectory for FakeEmitterHost {
     }
 }
 
-impl EmitterGeneralErrorHandler for FakeEmitterHost {
+impl EmitterBatchFailureHandler for FakeEmitterHost {
     #[cfg_attr(
         nervix_lint,
         nervix::context(
             bounded,
             key = "one native emitter observation log",
             bound = "one synchronous append; no guard crosses await",
-            reason = "the harness records the failure handed to the general error policy"
+            reason = "the harness records the batch failure the emitter reported"
         )
     )]
-    fn handle_general_error(
+    fn handle_batch_failure(
         &self,
         _acks: &EmitterRecordAcknowledgements,
         class: MessageErrorClass,
@@ -310,7 +313,7 @@ impl EmitterGeneralErrorHandler for FakeEmitterHost {
     ) {
         self.observations
             .lock()
-            .general_errors
+            .batch_failures
             .push((class, reason));
     }
 }
@@ -330,6 +333,10 @@ impl EmitterOutwardTls for FakeEmitterHost {
 impl EmitterTaskEnd for FakeEmitterHost {
     fn cancellation(&self) -> CancellationToken {
         self.task_end.clone()
+    }
+
+    fn client_receive_stop(&self) -> nervix_connector::ClientReceiveStop {
+        self.client_receive_stop.clone()
     }
 }
 

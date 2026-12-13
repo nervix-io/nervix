@@ -15,6 +15,10 @@ It is responsible for:
 
 The most important property is that control-plane state is authoritative. A runtime node only exists because the control plane says it exists.
 
+Control-plane loops follow the [event-driven wait contract](data-plane-concurrency.md#event-driven-waits).
+They subscribe before reading committed state, activation progress, or the peer conditions
+they need. Explicit deadlines remain part of the wait when time affects the decision.
+
 Session admission consumes pure statement-routing decisions for request-domain, existing-domain,
 leader and persistence requirements. These decisions depend only on typed statements; the session
 edge performs registry reads and dispatch. `DESCRIBE CLIENT` requires an existing request domain
@@ -57,9 +61,12 @@ This is the part of Nervix where Raft-backed consistency matters. It keeps clust
 ## Durability And Recovery
 
 Reconciliation cadences and local concurrency are node capabilities. Membership, scheduling,
-resource replication, application-health probing, transaction/archive maintenance and restore
-staging each use the immutable settings of their node incarnation. Transaction recovery retains
-its rotating cursor while bounding concurrent recoveries; lowering its concurrency does not
+application-health probing, transaction/archive maintenance and restore staging each use the
+immutable settings of their node incarnation. Resource replication wakes when a version or replica
+status commits, node availability changes, leadership changes, or an in-flight upload installation
+ends while the leader waits to recover it. Only a failed copy with no recovery notification uses
+the node's resource replication retry interval. Transaction recovery
+retains its rotating cursor while bounding concurrent recoveries; lowering its concurrency does not
 favor the first transaction identities. Resource replication keeps its independent concurrency
 bound. [Node Settings](node-settings.md#control-plane-and-session-capabilities) owns the
 declarations, defaults and inspection of these capabilities.
@@ -82,8 +89,8 @@ command from a partial state-machine update.
 accumulate context and become client diagnostics. This chapter owns the command's durability and
 transaction outcome.
 
-Consensus uses a dedicated database and journal under `<db-path>/consensus`. Registry and runtime
-state remain in the node database at `<db-path>`, so consensus synchronization does not flush or
+Consensus uses a dedicated database and journal under `<node-data-directory>/consensus`. Registry and runtime
+state remain in the node database at `<node-data-directory>`, so consensus synchronization does not flush or
 wait behind data-plane journal writes. The full durability boundary, append-stream pacing, log
 reader bounds, retention policy, snapshot lifecycle, storage layout, and operator settings are
 defined in [Consensus Storage And Replication](./consensus-storage-and-replication.md).
@@ -544,7 +551,7 @@ operator `PAUSE` or `RESUME` statement.
   old ordering buffers before swapping. Relay materialized-state changes update membership in
   place. Emitter source-predicate, emitter, publishing-mode (including any confirmation window,
   timeout, or retry-policy variable), client, codec, envelope, construction, input-collection,
-  attachment, error arm and general error policy changes drain and replace only the affected emitter
+  attachment and error arm changes drain and replace only the affected emitter
   task, whether `SET TO` restates the destination or an operation changes one part of it in place.
   Every ingestor alteration quiesces and drains only the affected ingestor instances under their
   declared ingestor mode, then starts their desired ingestor configuration from the published
@@ -1197,7 +1204,7 @@ and recovery; [Node Settings](node-settings.md#permanent-cluster-identity) owns 
 
 ## Cluster Policy Administration
 
-`ALTER CLUSTER SET NODE_UNAVAILABILITY_TIMEOUT = 15s, STATE_SNAPSHOT_INTERVAL = 250ms;`
+`ALTER CLUSTER SET NODE_UNAVAILABILITY_TIMEOUT = 15s, RUNTIME_STATE_SNAPSHOT_INTERVAL = 250ms;`
 changes Nervix cluster policy without a selected domain. It runs outside domain transactions.
 Assignments are structured Plexus Models, validated together against the current parameter record,
 every committed model and completed resource metadata. Publication compares those captured inputs

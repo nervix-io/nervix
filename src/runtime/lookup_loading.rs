@@ -530,14 +530,18 @@ impl LookupFileReading<'_> {
                 .checked_add(appended.messages)
                 .assured("the batch holds fewer rows than memory has bytes");
             positions.truncate(rows);
-            if let Some(report) = appended.failed {
-                return Err(self.value_failed(&values, report, start.position).await);
+            if let Some(failed) = appended.failed {
+                return Err(self
+                    .value_failed(&values, failed.report, start.position)
+                    .await);
             }
             match set.into_end() {
                 SetEnd::More => {}
                 SetEnd::Ended => break,
-                SetEnd::Failed(report) => {
-                    return Err(self.value_failed(&values, report, start.position).await);
+                SetEnd::Failed(failed) => {
+                    return Err(self
+                        .value_failed(&values, failed.report, start.position)
+                        .await);
                 }
             }
         }
@@ -1016,8 +1020,10 @@ impl LookupFileReading<'_> {
             match set.into_end() {
                 SetEnd::More => {}
                 SetEnd::Ended => return Ok(None),
-                SetEnd::Failed(report) => {
-                    return Err(report.change_context(self.value_decode_failed(position)));
+                SetEnd::Failed(failed) => {
+                    return Err(failed
+                        .report
+                        .change_context(self.value_decode_failed(position)));
                 }
             }
         }

@@ -12,8 +12,7 @@ use std::{any::Any, collections::BTreeMap, net::SocketAddr, time::Duration};
 use meticulous::OptionExt as _;
 use nervix_connector::{
     ConnectorEventCounter, ConnectorEventProvider, DomainOffsets, IngestorHost,
-    IngestorHostServices, IngestorReadAheadOverflow, OutwardTlsPolicy, SessionRetirement,
-    UndeclaredConnectorEvent,
+    IngestorHostServices, OutwardTlsPolicy, SessionRetirement, UndeclaredConnectorEvent,
 };
 use nervix_dns::DnsResolver;
 use nervix_execution::{Executor, HeldLine};
@@ -37,8 +36,6 @@ pub struct IngestorHostObservations {
     pub reported_errors: Vec<String>,
     /// How often the connector recorded each event its entity declares.
     pub events: BTreeMap<ConnectorEvent, u64>,
-    /// How many payloads the connector's connections dropped for lack of read-ahead room.
-    pub dropped_payloads: u64,
 }
 
 /// A test host for one ingestor connector instance.
@@ -58,7 +55,6 @@ pub struct FakeIngestorHost {
     listener_bind_addr: Option<SocketAddr>,
     declared_events: DeclaredEvents,
     events: BTreeMap<ConnectorEvent, Arc<AtomicU64>>,
-    dropped_payloads: Arc<AtomicU64>,
     instance_end: CancellationToken,
     observations: Arc<Mutex<IngestorHostObservations>>,
 }
@@ -75,7 +71,6 @@ impl Default for FakeIngestorHost {
             listener_bind_addr: None,
             declared_events: DeclaredEvents::NONE,
             events: BTreeMap::new(),
-            dropped_payloads: Arc::new(AtomicU64::new(0)),
             instance_end: CancellationToken::new(),
             observations: Arc::new(Mutex::new(IngestorHostObservations::default())),
         }
@@ -179,7 +174,6 @@ impl FakeIngestorHost {
             .iter()
             .map(|(event, counter)| (*event, counter.load(Ordering::Relaxed)))
             .collect();
-        observations.dropped_payloads = self.dropped_payloads.load(Ordering::Relaxed);
         observations
     }
 }
@@ -269,13 +263,6 @@ impl IngestorHostServices for FakeIngestorHost {
 
     fn cancellation(&self) -> CancellationToken {
         self.instance_end.clone()
-    }
-
-    fn read_ahead_overflow(&self) -> IngestorReadAheadOverflow {
-        let dropped = self.dropped_payloads.clone();
-        IngestorReadAheadOverflow::new(move || {
-            dropped.fetch_add(1, Ordering::Relaxed);
-        })
     }
 
     fn domain_offsets(&self) -> Option<DomainOffsets> {

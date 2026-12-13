@@ -28,7 +28,8 @@ Keep detailed grammar in those chapters when reviewing a configuration.
 | Domain timing and lifecycle | `Domains And Time` |
 | Detected or overridden node CPU/memory, committed capability rolls, negotiated peer receive bounds and proportional placement | `Node Settings` → `Committed Node Capabilities`, then `Placement` → `Capacity At The Load Tier` |
 | Detected node properties (architecture, CPU model, GPUs, ONNX Runtime and its CUDA provider), the FIPS image's model library policy, operator tags from `--node-tags`, and the node record `DESCRIBE CLUSTER` prints | `Node Settings` → `The Node Record` |
-| Executor CPU semaphore permits, memory ceilings, runtime threads, client node credit and pressure thresholds | `Node Settings` → `Execution Capabilities`, then `Capacity Planning` |
+| Executor CPU semaphore permits, memory ceilings, runtime threads and pressure thresholds | `Node Settings` → `Execution Capabilities`, then `Capacity Planning` |
+| Native client-session gRPC server addresses, TLS files and connection limits | `Client Session Protocol` → `Transports, Endpoints, And Authentication`, then `Node Settings` → `Listener Bounds` |
 | Administrative durability, storage errors, and recovery of uncertain commits | `Control Plane` → `Durability and recovery` |
 | Internal/wire schemas, schema evolution, codecs, JAQ, Protobuf, and type mapping | `Schemas And Codecs` and `Control Plane` |
 | Expressions, operators, casts, built-in functions, window aggregates, and approximate sketches | `Expression Functions` |
@@ -265,7 +266,7 @@ current connection, retry and deadline limits.
   TLS trust roots, handshake capacity, message/frame limits, inbound idle bounds, recovery and graceful close,
   read `Ingestors` → `WEBSOCKETS CONNECTION` in the selected documentation index.
   A successful upgrade does not establish data delivery or reset repeated-failure backoff.
-  Committed `http-header-fields` and `http-header-bytes` caps govern literal upgrade headers,
+  Committed `connector-http-request-max-header-fields` and `connector-http-request-max-header-bytes` caps govern literal upgrade headers,
   including the canonical subprotocol offer, at admission and during parameter changes.
   Check the effective idle bound together with the ping cadence and the peer's inbound activity.
   `DESCRIBE INGESTOR` shows a `401` or `403` to the upgrade, a failure of TLS and a Close with `1008`
@@ -315,7 +316,10 @@ current connection, retry and deadline limits.
   additional fixed dispatch slot. `ALTER PARAMETRIZER <parametrizer> SET PARTITIONS <n>` changes the count on a
   running domain and moves each key's state to its new partition; confirm with `DESCRIBE PARAMETRIZER`
   that no previous count is still moving before changing it again; read `Streams And State` →
-  `Changing the partition count`.
+  `Changing the partition count`. `MAX BRANCHES` is the parametrizer's total, which its partitions
+  share, so it must be at least the partition count; `ALTER PARAMETRIZER <parametrizer> SET MAX
+  BRANCHES <n>` changes it, and `DESCRIBE PARAMETRIZER` shows each partition's share; read `Streams
+  And State` → `The Branch Maximum`.
   For automatic or grouped external partition inheritance, source agreement and Kafka/Pulsar
   reader placement, read `Inherited Partitions` before choosing a declaration. Do not invent a
   count while discovery is pending or choose an external partition with a branch key expression.
@@ -579,9 +583,9 @@ current connection, retry and deadline limits.
   MQTT wildcards only in an ingestor's `TOPIC`, as whole levels with `#` last and never a leading
   `$share` level, which Nervix forms itself; an emitter's `TOPIC` is one literal topic. Check both
   against the MQTT sections of `Ingestors` and `Emitters`.
-- Redis Pub/Sub separates message read-ahead from the byte-bound quiesce buffer. Check the client
-  required capacity and idle-probe keys against `Ingestors` → `Redis Pub/Sub`; retain the ingestor's explicit
-  `BUFFER` or `DROP` policy in generated Plexus.
+- A Redis Pub/Sub ingestor reads one message at a time, only while the host reads, and its client
+  requires `max_message_size` and `idle_timeout_ms`. Check both keys against `Ingestors` →
+  `Redis Pub/Sub`; retain the ingestor's explicit `BUFFER` or `DROP` policy in generated Plexus.
 - Redis Pub/Sub uses `NO ACK` in both directions. Treat `CHANNEL` as a literal, case-preserving
   name. An ingestor writes exactly one of `CHANNEL` and `PATTERN`; use `PATTERN` only for a Redis
   glob over channel names, and read `metadata.channel` and `metadata.pattern` to tell deliveries
@@ -971,4 +975,4 @@ Runtime events and report-bearing log fields show the owning operation followed 
 chain. Read the deepest cause together with the node or clock context when diagnosing cadence,
 partition inspection, relay delivery, checkpoint, or error-route failures. A failed error-route
 dispatch includes the same report chain in its runtime event and negative acknowledgement;
-the configured error policy and retry classification still determine recovery.
+the configured error arms and retry classification still determine recovery.

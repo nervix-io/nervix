@@ -140,15 +140,13 @@ Feature: Relay partitions
         INHERIT ALL
         PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
 
       CREATE ZEROMQ PUSH EMITTER partitioned_notifications_out
         FROM notifications TO partitioned_out MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s
         ENCODE USING notification_codec
         INHERIT ALL
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
 
       START;
       """
@@ -343,8 +341,7 @@ Feature: Relay partitions
         INHERIT ALL
         PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
 
       CREATE GENERATOR synth_notifications
         USING MATERIALIZED STATE notifications
@@ -472,8 +469,7 @@ Feature: Relay partitions
         INHERIT ALL
         PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
 
       START;
       """
@@ -552,7 +548,7 @@ Feature: Relay partitions
       CREATE SCHEMA tenant_branch ( tenant STRING );
 
       CREATE PARAMETRIZER by_tenant
-        SCHEMA tenant_branch TTL 5m PARTITIONS 2 MAX BRANCHES 1 EVICT LRU;
+        SCHEMA tenant_branch TTL 5m PARTITIONS 2 MAX BRANCHES 2 EVICT LRU;
 
       CREATE PARAMETRIZER by_tenant_short
         SCHEMA tenant_branch TTL 3s PARTITIONS 2 MAX BRANCHES 1024 EVICT LRU;
@@ -576,8 +572,7 @@ Feature: Relay partitions
         INHERIT ALL
         PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
 
       CREATE HTTP ENDPOINT INGESTOR http_short_lived
         FROM short_ingress MODE NO ACK
@@ -586,14 +581,14 @@ Feature: Relay partitions
         INHERIT ALL
         PARAMETRIZED BY by_tenant_short
         SET tenant = message.tenant
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
 
       START;
       """
     Then within "30s" DESCRIBE PARAMETRIZER "by_tenant" on node "<reader>" contains
       """
-      max branches: 1
+      max branches: 2
+      partition shares: 1 in partitions 0-1
       """
     And node "node-1" observability metric "nervix_branches" with labels eventually equals 0
       """
@@ -727,8 +722,7 @@ Feature: Relay partitions
         INHERIT ALL
         PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
 
       CREATE HTTP ENDPOINT INGESTOR http_flowing
         FROM flowing_ingress MODE NO ACK
@@ -737,8 +731,7 @@ Feature: Relay partitions
         INHERIT ALL
         PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
 
       START;
       """
@@ -839,8 +832,7 @@ Feature: Relay partitions
         INHERIT ALL
         PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
 
       START;
       """
@@ -941,8 +933,7 @@ Feature: Relay partitions
         INHERIT ALL
         PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
 
       START;
       """

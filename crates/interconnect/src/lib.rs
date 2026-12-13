@@ -66,6 +66,9 @@ mod settings;
 #[cfg(all(test, feature = "turmoil"))]
 #[path = "../tests/simulation/runner.rs"]
 mod simulation_runner;
+#[cfg(all(test, feature = "turmoil"))]
+#[path = "../tests/simulation/utc.rs"]
+mod simulation_utc;
 mod wasm_state;
 mod wire;
 
@@ -777,6 +780,8 @@ pub enum TransportPositionEnvelope {
 pub struct IngestorRateLimitDescribeEnvelope {
     /// How many times the unit held its source back.
     pub held_total: u64,
+    /// Payloads consumed because an allowance had no room at arrival.
+    pub throttled_total: u64,
     /// How long it held its source back, in milliseconds of the physical clock.
     pub hold_millis_total: u64,
     /// Payloads consumed because they cost more than a clause's burst.
@@ -1159,11 +1164,30 @@ pub struct Transport {
     pub(crate) inner: connection::TransportState,
 }
 
+/// Owns the registrations of a transport running on one simulated host.
+#[cfg(feature = "turmoil")]
+#[must_use = "hold the binding for the lifetime of the simulated host"]
+pub struct SimulatedHostBinding(connection::TransportState);
+
+#[cfg(feature = "turmoil")]
+impl Drop for SimulatedHostBinding {
+    fn drop(&mut self) {
+        self.0.release_host_registrations();
+    }
+}
+
 #[derive(Debug, Error)]
 #[error("this process exhausted its coordination identity sequence")]
 pub struct CoordinationIdentityAllocationError;
 
 impl Transport {
+    /// Give a simulated host's future ownership of its transport registrations. When Turmoil
+    /// drops the host, release callbacks that hold its services and those services' store handles.
+    #[cfg(feature = "turmoil")]
+    pub fn bind_to_simulated_host(&self) -> SimulatedHostBinding {
+        SimulatedHostBinding(self.inner.clone())
+    }
+
     /// Arm one test transport to reset its next nonempty relay body after the receiver grants it.
     #[cfg(feature = "testing")]
     #[cfg_attr(
@@ -1742,6 +1766,18 @@ pub enum TlsPemFailureKind {
 pub enum TlsConfigError {
     #[error("interconnect TLS algorithm policy is invalid")]
     AlgorithmPolicy,
+    #[error("every certificate in {file} must use ML-DSA-65 for its key and signature")]
+    FipsCertificateAlgorithm { file: TlsPemFileKind },
+    #[error(
+        "the provisioned FIPS interconnect certificate path is invalid for TLS client \
+         authentication"
+    )]
+    FipsClientCertificatePath,
+    #[error(
+        "the provisioned FIPS interconnect certificate path is invalid for TLS server \
+         authentication"
+    )]
+    FipsServerCertificatePath,
     #[error("io error: {0}")]
     Io(#[from] io::Error),
     #[error("tls error: {0}")]

@@ -34,12 +34,10 @@ Feature: Pulsar emission
         INHERIT ALL
         PARAMETRIZED BY by_pulsar_ingress
         SET user_id = message.user_id
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE PULSAR TOPIC EMITTER pulsar_notifications FROM notifications TO pulsar_main TOPIC 'notifications_out_{{test_id}}' MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING notification_codec
         INHERIT ALL
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         START;
       """
     And emitter "pulsar_notifications" enters stall mode
@@ -103,8 +101,7 @@ Feature: Pulsar emission
           INHERIT ALL
           PARAMETRIZED BY by_kafka_notifications
           SET user_id = message.user_id
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE PULSAR CLIENT pulsar_sink CONFIG {
         'addr' = '{{pulsar_stallable_addr}}'
       };
@@ -115,8 +112,7 @@ Feature: Pulsar emission
           ENCODE USING notification_codec
         INHERIT ALL
         <batch>
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     Then Kafka consumer group "pulsar_boundary_group_{{test_id}}" eventually has 1 consumers
@@ -182,8 +178,7 @@ Feature: Pulsar emission
         TO events
         INHERIT ALL
         UNPARAMETRIZED
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE PULSAR CLIENT pulsar_main CONFIG { 'addr' = '{{pulsar_addr}}' };
       CREATE PULSAR TOPIC EMITTER timestamped FROM events
         TO pulsar_main TOPIC 'event_time_{{test_id}}'
@@ -196,8 +191,7 @@ Feature: Pulsar emission
           SET seq = input.seq,
               error_code = error.class,
               operation = error.operation,
-              error_message = error.message
-        ON GENERAL ERROR LOG;
+              error_message = error.message;
       CREATE SUBSCRIPTION rejected_events_subscription TO rejected_events;
       START;
       """
@@ -281,8 +275,7 @@ Feature: Pulsar emission
         TO events
         INHERIT ALL
         UNPARAMETRIZED
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE PULSAR CLIENT pulsar_main CONFIG { 'addr' = '{{pulsar_addr}}' };
       CREATE PULSAR TOPIC EMITTER delayed FROM events
         TO pulsar_main TOPIC 'delayed_{{test_id}}'
@@ -291,8 +284,7 @@ Feature: Pulsar emission
           TIMESTAMP now()
           DELIVER AFTER 4s
         INHERIT ALL
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     And http payload is posted to host "delayed-{{test_id}}.example.com" path "/events"
@@ -356,8 +348,7 @@ Feature: Pulsar emission
         TO events
         INHERIT ALL
         UNPARAMETRIZED
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE PULSAR CLIENT pulsar_sink CONFIG { 'addr' = '{{pulsar_stallable_addr}}' };
       CREATE PULSAR TOPIC EMITTER resent FROM events
         TO pulsar_sink TOPIC 'resent_{{test_id}}'
@@ -366,8 +357,7 @@ Feature: Pulsar emission
           TIMESTAMP now()
           DELIVER AFTER 5s
         INHERIT ALL
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     And the Pulsar endpoint pauses after its producer is ready within "30s"
@@ -415,16 +405,14 @@ Feature: Pulsar emission
         TO events
         INHERIT ALL
         UNPARAMETRIZED
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE PULSAR CLIENT pulsar_main CONFIG { 'addr' = '{{pulsar_addr}}' };
       CREATE PULSAR TOPIC EMITTER altered FROM events
         TO pulsar_main TOPIC 'altered_{{test_id}}'
           MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 50ms MAX 1s
           ENCODE USING event_codec
         INHERIT ALL
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     And http payload is posted to host "altered-{{test_id}}.example.com" path "/events"
@@ -518,8 +506,7 @@ Feature: Pulsar emission
         TO events
         INHERIT ALL
         UNPARAMETRIZED
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE PULSAR CLIENT pulsar_main CONFIG { 'addr' = '{{pulsar_addr}}' };
       CREATE PULSAR TOPIC EMITTER delayed FROM events
         TO pulsar_main TOPIC 'delay_limit_{{test_id}}'
@@ -533,8 +520,7 @@ Feature: Pulsar emission
               error_code = error.class,
               operation = error.operation,
               error_message = error.message,
-              external_code = error.external_code
-        ON GENERAL ERROR LOG;
+              external_code = error.external_code;
       CREATE SUBSCRIPTION rejected_events_subscription TO rejected_events;
       START;
       """
@@ -588,8 +574,7 @@ Feature: Pulsar emission
         TO events
         INHERIT ALL
         UNPARAMETRIZED
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE PULSAR CLIENT pulsar_main CONFIG { 'addr' = '{{pulsar_addr}}' };
       CREATE PULSAR TOPIC EMITTER delayed FROM events
         TO pulsar_main TOPIC 'last_time_{{test_id}}'
@@ -602,8 +587,7 @@ Feature: Pulsar emission
           SET seq = input.seq,
               error_code = error.class,
               operation = error.operation,
-              error_message = error.message
-        ON GENERAL ERROR LOG;
+              error_message = error.message;
       CREATE SUBSCRIPTION rejected_events_subscription TO rejected_events;
       START AT '2200-01-01T00:00:00Z' TIME RATE 1.0;
       """
@@ -649,16 +633,14 @@ Feature: Pulsar emission
         TO events
         INHERIT ALL
         UNPARAMETRIZED
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE PULSAR CLIENT pulsar_sink CONFIG { 'addr' = '{{owned_pulsar_addr}}' };
       CREATE PULSAR TOPIC EMITTER restarted FROM events
         TO pulsar_sink TOPIC 'restarted_{{test_id}}'
           MODE <mode>
           ENCODE USING event_codec
         INHERIT ALL
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     And http payload is posted to host "restarted-{{test_id}}.example.com" path "/events"
@@ -728,16 +710,14 @@ Feature: Pulsar emission
         TO events
         INHERIT ALL
         UNPARAMETRIZED
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE PULSAR CLIENT pulsar_sink CONFIG { 'addr' = '{{pulsar_stallable_addr}}' };
       CREATE PULSAR TOPIC EMITTER refused FROM events
         TO pulsar_sink TOPIC 'refused_{{test_id}}'
           MODE <mode>
           ENCODE USING event_codec
         INHERIT ALL
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     And http payload is posted to host "refused-{{test_id}}.example.com" path "/events"
@@ -810,8 +790,7 @@ Feature: Pulsar emission
         TO events
         INHERIT ALL
         UNPARAMETRIZED
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE PULSAR CLIENT pulsar_sink CONFIG { 'addr' = '{{pulsar_stallable_addr}}' };
       CREATE PULSAR TOPIC EMITTER given_up FROM events
         TO pulsar_sink TOPIC 'given_up_{{test_id}}'
@@ -823,8 +802,7 @@ Feature: Pulsar emission
           SET seq = input.seq,
               error_code = error.class,
               operation = error.operation,
-              external_code = error.external_code
-        ON GENERAL ERROR LOG;
+              external_code = error.external_code;
       CREATE SUBSCRIPTION failed_events_subscription TO failed_events;
       START;
       """
@@ -891,16 +869,14 @@ Feature: Pulsar emission
         TO events
         INHERIT ALL
         UNPARAMETRIZED
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE PULSAR CLIENT pulsar_sink CONFIG { 'addr' = '{{pulsar_stallable_addr}}' };
       CREATE PULSAR TOPIC EMITTER closed FROM events
         TO pulsar_sink TOPIC 'closed_{{test_id}}'
           MODE <mode>
           ENCODE USING event_codec
         INHERIT ALL
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     And http payload is posted to host "closed-{{test_id}}.example.com" path "/events"
@@ -964,16 +940,14 @@ Feature: Pulsar emission
         TO events
         INHERIT ALL
         UNPARAMETRIZED
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE PULSAR CLIENT pulsar_sink CONFIG { 'addr' = '{{pulsar_stallable_addr}}' };
       CREATE PULSAR TOPIC EMITTER stalled FROM events
         TO pulsar_sink TOPIC 'stalled_{{test_id}}'
           MODE ACK SEQUENTIAL ACK TIMEOUT 20s RETRY POLICY BACKOFF 50ms MAX 1s
           ENCODE USING event_codec
         INHERIT ALL
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     And the Pulsar endpoint stalls the connection its producer is registered on within "30s"

@@ -8,19 +8,19 @@ Feature: Committed outward TLS algorithm policy
     Then every native and console listener refuses the ChaCha20 and X25519 peer
     When these Plexus statements are executed on the leader node
       """
-      ALTER CLUSTER SET TLS_CIPHER_SUITES = ('fips', 'TLS13_CHACHA20_POLY1305_SHA256');
+      ALTER CLUSTER SET OUTWARD_TLS_CIPHER_SUITES = ('fips', 'TLS13_CHACHA20_POLY1305_SHA256');
       """
     Then every native and console listener refuses the ChaCha20 and X25519 peer
     When these Plexus statements are executed on the leader node
       """
-      ALTER CLUSTER SET TLS_CIPHER_SUITES = ('fips', 'TLS13_CHACHA20_POLY1305_SHA256'), TLS_KEY_EXCHANGE_GROUPS = ('fips', 'X25519');
+      ALTER CLUSTER SET OUTWARD_TLS_CIPHER_SUITES = ('fips', 'TLS13_CHACHA20_POLY1305_SHA256'), OUTWARD_TLS_KEY_EXCHANGE_GROUPS = ('fips', 'X25519');
       """
-    Then node "node-1" eventually reports status containing "tls-cipher-suites committed="
-    And node "node-<cluster_size>" eventually reports status containing "node=node-<cluster_size> tls-key-exchange-groups running="
+    Then node "node-1" eventually reports status containing "outward-tls-cipher-suites committed="
+    And node "node-<cluster_size>" eventually reports status containing "node=node-<cluster_size> outward-tls-key-exchange-groups running="
     And every native and console listener accepts and retains the ChaCha20 and X25519 peer
     When these Plexus statements are executed on the leader node
       """
-      ALTER CLUSTER SET TLS_CIPHER_SUITES = ('fips'), TLS_KEY_EXCHANGE_GROUPS = ('fips');
+      ALTER CLUSTER SET OUTWARD_TLS_CIPHER_SUITES = ('fips'), OUTWARD_TLS_KEY_EXCHANGE_GROUPS = ('fips');
       """
     Then every native and console listener refuses the ChaCha20 and X25519 peer
     When the next transport write on each retained connection has to wait once
@@ -60,7 +60,7 @@ Feature: Committed outward TLS algorithm policy
       CREATE HTTP ENDPOINT INGESTOR policy_ingestor
         FROM policy_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING policy_codec
-        TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT policy_client MOUNT policy_tls VERSION 1 CONFIG {
         'endpoint' = '{{http_receiver.policy_peer}}', 'timeout_ms' = 5000,
         'tls_ca_file' = '{{policy_tls}}/ca.pem'
@@ -68,7 +68,7 @@ Feature: Committed outward TLS algorithm policy
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         TO policy_client METHOD 'POST' PATH '/events'
         MODE ACK RETRY POLICY BACKOFF 250ms MAX 1s WITHOUT BODY
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       """
     Given constructions of emitter "published" are observed
     When these Plexus commands are executed
@@ -83,7 +83,7 @@ Feature: Committed outward TLS algorithm policy
     And HTTP receiver "policy_peer" has captured exactly 0 requests
     When these Plexus statements are executed on the leader node
       """
-      ALTER CLUSTER SET TLS_CIPHER_SUITES = ('fips', 'TLS13_CHACHA20_POLY1305_SHA256'), TLS_KEY_EXCHANGE_GROUPS = ('fips', 'X25519');
+      ALTER CLUSTER SET OUTWARD_TLS_CIPHER_SUITES = ('fips', 'TLS13_CHACHA20_POLY1305_SHA256'), OUTWARD_TLS_KEY_EXCHANGE_GROUPS = ('fips', 'X25519');
       """
     Then HTTP receiver "policy_peer" eventually receives at least 1 request
     And HTTP receiver "policy_peer" has captured exactly 1 request
@@ -125,25 +125,22 @@ Feature: Committed outward TLS algorithm policy
       CREATE HTTP ENDPOINT INGESTOR http_notifications
         FROM notifications_endpoint MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
-        TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE REDIS CLIENT redis_main POOL SIZE MIN 0 MAX 1 MOUNT policy_tls VERSION 1 CONFIG {
         'addr' = '{{redis_restricted_tls_addr}}',
         'tls_ca_file' = '{{policy_tls}}/ca.pem',
         'connect_timeout_ms' = '1000',
-        'subscription_buffer_messages' = '1024',
+        'max_message_size' = '1048576',
         'idle_timeout_ms' = '30000'
       };
       CREATE REDIS PUBSUB INGESTOR redis_in
         FROM redis_main CHANNEL 'policy_in_{{test_id}}' MODE NO ACK
         ON QUIESCE DROP DECODE USING notification_codec
-        TO incoming INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        TO incoming INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE REDIS PUBSUB EMITTER redis_out FROM outgoing
         TO redis_main CHANNEL 'policy_out_{{test_id}}'
         MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 1s ENCODE USING notification_codec
-        INHERIT ALL FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        INHERIT ALL FLUSH IMMEDIATE;
       """
     Given constructions of emitter "redis_out" are observed
     When these Plexus commands are executed
@@ -162,7 +159,7 @@ Feature: Committed outward TLS algorithm policy
     And the restricted TLS endpoint has completed no handshake
     When these Plexus statements are executed on the leader node
       """
-      ALTER CLUSTER SET TLS_CIPHER_SUITES = ('fips', 'TLS13_CHACHA20_POLY1305_SHA256'), TLS_KEY_EXCHANGE_GROUPS = ('fips', 'X25519');
+      ALTER CLUSTER SET OUTWARD_TLS_CIPHER_SUITES = ('fips', 'TLS13_CHACHA20_POLY1305_SHA256'), OUTWARD_TLS_KEY_EXCHANGE_GROUPS = ('fips', 'X25519');
       """
     Then the observed broker receives a payload
       """
@@ -197,7 +194,7 @@ Feature: Committed outward TLS algorithm policy
     Then every HTTPS listener for host "policy-{{test_id}}.example.com" refuses the restricted peer trusting resource directory "tls_first"
     When these Plexus statements are executed on the leader node
       """
-      ALTER CLUSTER SET TLS_CIPHER_SUITES = ('fips', 'TLS13_CHACHA20_POLY1305_SHA256'), TLS_KEY_EXCHANGE_GROUPS = ('fips', 'X25519');
+      ALTER CLUSTER SET OUTWARD_TLS_CIPHER_SUITES = ('fips', 'TLS13_CHACHA20_POLY1305_SHA256'), OUTWARD_TLS_KEY_EXCHANGE_GROUPS = ('fips', 'X25519');
       """
     Then every HTTPS listener for host "policy-{{test_id}}.example.com" accepts the restricted peer trusting resource directory "tls_first"
     When these Plexus commands are executed through the client on the leader node
@@ -215,7 +212,7 @@ Feature: Committed outward TLS algorithm policy
     And every HTTPS listener for host "policy-{{test_id}}.example.com" accepts the restricted peer trusting resource directory "tls_next"
     When these Plexus statements are executed on the leader node
       """
-      ALTER CLUSTER SET TLS_CIPHER_SUITES = ('fips'), TLS_KEY_EXCHANGE_GROUPS = ('fips');
+      ALTER CLUSTER SET OUTWARD_TLS_CIPHER_SUITES = ('fips'), OUTWARD_TLS_KEY_EXCHANGE_GROUPS = ('fips');
       """
     Then every HTTPS listener for host "policy-{{test_id}}.example.com" refuses the restricted peer trusting resource directory "tls_next"
 
@@ -225,11 +222,11 @@ Feature: Committed outward TLS algorithm policy
       | 3            |
 
   Scenario Outline: A cluster forms with an outward-only ChaCha20 policy on <cluster_size> nodes
-    Given node-1 starts with tls-cipher-suites = TLS13_CHACHA20_POLY1305_SHA256
-    And node-1 starts with tls-key-exchange-groups = X25519
+    Given node-1 starts with outward-tls-cipher-suites = TLS13_CHACHA20_POLY1305_SHA256
+    And node-1 starts with outward-tls-key-exchange-groups = X25519
     And a <cluster_size> node nervix cluster is started
-    Then node "node-1" eventually reports status containing "tls-cipher-suites committed=('TLS13_CHACHA20_POLY1305_SHA256')"
-    And node "node-<cluster_size>" eventually reports status containing "node=node-<cluster_size> tls-key-exchange-groups running=('X25519')"
+    Then node "node-1" eventually reports status containing "outward-tls-cipher-suites committed=('TLS13_CHACHA20_POLY1305_SHA256')"
+    And node "node-<cluster_size>" eventually reports status containing "node=node-<cluster_size> outward-tls-key-exchange-groups running=('X25519')"
 
     Examples:
       | cluster_size |

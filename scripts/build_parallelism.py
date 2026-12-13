@@ -115,14 +115,15 @@ def decide(mode: Mode, readings: Readings, active_steps: int, *,
             or readings.memory_pressure is None):
         return Decision(active_steps < CAUTIOUS_STEPS, jobs, CAUTIOUS_STEPS, "readings unavailable")
     if active_steps == 0:
-        return Decision(True, jobs, max(1, idle), "first active step")
+        return Decision(True, jobs, None, "first active step")
     if idle < MINIMUM_IDLE_CPUS:
-        return Decision(False, jobs, idle, "no idle CPU")
+        return Decision(False, jobs, None, "no idle CPU")
     if readings.available_memory <= MEMORY_FLOOR_BYTES:
-        return Decision(False, jobs, idle, "low available memory")
+        return Decision(False, jobs, None, "low available memory")
     if readings.memory_pressure >= MEMORY_PRESSURE_WARNING:
-        return Decision(False, jobs, idle, "memory pressure")
-    return Decision(active_steps < idle, jobs, idle, "measured CPU slots")
+        return Decision(False, jobs, None, "memory pressure")
+    # Idle CPUs already account for the running steps, including builds using one CPU to finish.
+    return Decision(True, jobs, None, "CPU and memory available")
 
 
 def read_text(path: Path) -> str | None:
@@ -371,7 +372,7 @@ def report(step: str, mode: Mode, readings: Readings, decision: Decision,
         idle = f"{effective_idle:.2f}"
         busy = f"{readings.usable_cpus - effective_idle:.2f}"
     action = "start" if decision.start else "wait"
-    step_limit = "unlimited" if decision.step_limit is None else str(decision.step_limit)
+    step_limit = "none" if decision.step_limit is None else str(decision.step_limit)
     now = datetime.now(timezone.utc).isoformat(timespec="milliseconds")
     line = (f"build parallelism time={now} step={step!r} mode={mode} "
             f"affinity_cpus={show(readings.affinity_cpus)} quota_cpus={quota} "

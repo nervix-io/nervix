@@ -28,7 +28,7 @@ Feature: Relocating runtime nodes onto a named cluster node
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING state_event_codec
         TO moving_state INHERIT ALL PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       SHOW RELAY moving_state MATERIALIZED STATE;
       """
@@ -100,7 +100,7 @@ Feature: Relocating runtime nodes onto a named cluster node
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING state_event_codec
         TO moving_state INHERIT ALL PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     And these Plexus commands are executed through the client on node "node-1"
@@ -168,7 +168,7 @@ Feature: Relocating runtime nodes onto a named cluster node
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING state_event_codec
         TO moving_state INHERIT ALL PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       SHOW RELAY moving_state MATERIALIZED STATE;
       """
@@ -222,7 +222,7 @@ Feature: Relocating runtime nodes onto a named cluster node
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING transaction_codec
         TO inbound INHERIT ALL PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE DEDUPLICATOR dedup_txns FROM inbound
         DEDUPLICATE ON input.transaction_id MAX TIME 10m
         PARAMETRIZED BY by_tenant
@@ -306,7 +306,7 @@ Feature: Relocating runtime nodes onto a named cluster node
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING transaction_codec
         TO inbound INHERIT ALL PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE DEDUPLICATOR dedup_txns FROM inbound
         DEDUPLICATE ON input.transaction_id MAX TIME 10m
         PARAMETRIZED BY by_tenant
@@ -369,7 +369,7 @@ Feature: Relocating runtime nodes onto a named cluster node
         FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO raw_events INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE WASM PROCESSOR stateful_guest FROM raw_events
         USING RESOURCE rejecting_guest VERSION 1
         FILE 'processors/filter_even.wasm'
@@ -377,7 +377,7 @@ Feature: Relocating runtime nodes onto a named cluster node
         MAX MEMORY 64MiB
         MAX TABLE ELEMENTS 4096
         UNPARAMETRIZED
-        TO restored_events SET value = value ON GLOBAL ERROR LOG;
+        TO restored_events SET value = value;
       START;
       """
     And these Plexus commands are executed through the client on node "node-1"
@@ -589,7 +589,7 @@ Feature: Relocating runtime nodes onto a named cluster node
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING transaction_codec
         TO inbound INHERIT ALL PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE DEDUPLICATOR dedup_txns FROM inbound
         DEDUPLICATE ON input.transaction_id MAX TIME 10m
         PARAMETRIZED BY by_tenant
@@ -728,7 +728,7 @@ Feature: Relocating runtime nodes onto a named cluster node
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING transaction_codec
         TO inbound INHERIT ALL PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE DEDUPLICATOR dedup_txns FROM inbound
         DEDUPLICATE ON input.transaction_id MAX TIME 10m
         PARAMETRIZED BY by_tenant
@@ -879,7 +879,7 @@ Feature: Relocating runtime nodes onto a named cluster node
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING transaction_codec
         TO inbound INHERIT ALL PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE DEDUPLICATOR dedup_txns FROM inbound
         DEDUPLICATE ON input.transaction_id MAX TIME 10m
         PARAMETRIZED BY by_tenant
@@ -1029,7 +1029,7 @@ Feature: Relocating runtime nodes onto a named cluster node
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING transaction_codec
         TO inbound INHERIT ALL PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE DEDUPLICATOR dedup_txns FROM inbound
         DEDUPLICATE ON input.transaction_id MAX TIME 10m
         PARAMETRIZED BY by_tenant
@@ -1166,7 +1166,7 @@ Feature: Relocating runtime nodes onto a named cluster node
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING transaction_codec
         TO inbound INHERIT ALL PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE DEDUPLICATOR dedup_txns FROM inbound
         DEDUPLICATE ON input.transaction_id MAX TIME 10m
         PARAMETRIZED BY by_tenant
@@ -1434,7 +1434,7 @@ Feature: Relocating runtime nodes onto a named cluster node
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING state_event_codec
         TO moving_state INHERIT ALL PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       SHOW RELAY moving_state MATERIALIZED STATE;
       """
@@ -1539,7 +1539,7 @@ Feature: Relocating runtime nodes onto a named cluster node
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING transaction_codec
         TO inbound INHERIT ALL PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE DEDUPLICATOR dedup_txns FROM inbound
         DEDUPLICATE ON input.transaction_id MAX TIME 10m
         PARAMETRIZED BY by_tenant
@@ -2077,7 +2077,7 @@ Feature: Relocating runtime nodes onto a named cluster node
         FROM reject_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING reject_event_codec
         TO reject_input INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE JUNCTION reject_route FROM reject_input UNPARAMETRIZED
         TO reject_output INHERIT ALL FLUSH IMMEDIATE;
       START;
@@ -2165,7 +2165,7 @@ Feature: Relocating runtime nodes onto a named cluster node
         FROM failover_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING failover_event_codec
         TO failover_input INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE JUNCTION failover_route FROM failover_input UNPARAMETRIZED
         TO failover_output INHERIT ALL FLUSH IMMEDIATE;
       START;
@@ -2243,7 +2243,7 @@ Feature: Relocating runtime nodes onto a named cluster node
         TO promote_output INHERIT ALL
         PARAMETRIZED BY promote_by_tenant
         SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       SHOW CLUSTER STATUS;
       """
@@ -2415,7 +2415,7 @@ Feature: Relocating runtime nodes onto a named cluster node
         FROM abort_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING abort_event_codec
         TO abort_input INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE JUNCTION abort_route FROM abort_input UNPARAMETRIZED
         TO abort_staged INHERIT ALL FLUSH IMMEDIATE;
       CREATE ZEROMQ CLIENT abort_sink CONFIG {
@@ -2426,7 +2426,7 @@ Feature: Relocating runtime nodes onto a named cluster node
       CREATE ZEROMQ PUSH EMITTER stalled_emitter FROM abort_staged
         TO abort_sink MODE NO ACK RETRY POLICY BACKOFF 10ms MAX 100ms
           ENCODE USING abort_event_codec
-        INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        INHERIT ALL FLUSH IMMEDIATE;
       START;
       """
     And these Plexus commands are executed through the client on node "node-1"
@@ -2527,14 +2527,14 @@ Feature: Relocating runtime nodes onto a named cluster node
           RETRY POLICY BACKOFF 100ms MAX 500ms
         ON QUIESCE SUSPEND DECODE USING wait_event_codec
         TO untouched_input INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE KAFKA TOPIC INGESTOR state_ingestor
         FROM wait_kafka TOPIC 'untouched_state_{{test_id}}'
           OFFSET BY CONSUMER GROUP 'nervix_cucumber_untouched_state_{{test_id}}' START AT EARLIEST
           MODE NO ACK
         ON QUIESCE SUSPEND DECODE USING wait_event_codec
         TO untouched_state INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE JUNCTION untouched_waiter FROM untouched_input UNPARAMETRIZED
         USING MATERIALIZED STATE untouched_state REQUIRED WAIT
         TO untouched_output INHERIT ALL
@@ -2674,7 +2674,7 @@ Feature: Relocating runtime nodes onto a named cluster node
         ON QUIESCE SUSPEND DECODE USING state_event_codec
         TO moving_state INHERIT ALL PARAMETRIZED BY state_by_tenant
         SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE KAFKA TOPIC INGESTOR reader_ingestor
         FROM state_kafka TOPIC 'relay_reader_{{test_id}}'
           OFFSET BY CONSUMER GROUP 'nervix_cucumber_relay_reader_{{test_id}}' START AT EARLIEST
@@ -2683,7 +2683,7 @@ Feature: Relocating runtime nodes onto a named cluster node
         ON QUIESCE SUSPEND DECODE USING state_event_codec
         TO reader_input INHERIT ALL PARAMETRIZED BY state_by_tenant
         SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE JUNCTION state_reader FROM reader_input PARAMETRIZED BY state_by_tenant
         USING MATERIALIZED STATE moving_state REQUIRED WAIT
         TO reader_output INHERIT ALL

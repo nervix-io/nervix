@@ -11,7 +11,11 @@
     nervix::layer(vocabulary, reason = "owns the vocabulary boundary declared above")
 )]
 
-use std::{fmt, str::FromStr, time::Duration};
+use std::{
+    fmt,
+    str::FromStr,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
 use chrono::{DateTime, SecondsFormat, Utc};
 use error_stack::Report;
@@ -38,6 +42,8 @@ pub enum TimestampError {
     InvalidRfc3339(#[source] chrono::ParseError),
     #[error("timestamp '{timestamp}' is outside the signed Unix-nanosecond range")]
     OutsideUnixNanosecondRange { timestamp: DateTime<Utc> },
+    #[error("system time {time:?} is outside the signed Unix-nanosecond range")]
+    SystemTimeOutsideUnixNanosecondRange { time: SystemTime },
     #[error("timestamp arithmetic leaves the signed Unix-nanosecond range")]
     ArithmeticOverflow,
 }
@@ -171,6 +177,24 @@ impl TryFrom<DateTime<Utc>> for Timestamp {
     }
 }
 
+impl TryFrom<SystemTime> for Timestamp {
+    type Error = TimestampError;
+
+    fn try_from(value: SystemTime) -> Result<Self, Self::Error> {
+        let signed = match value.duration_since(UNIX_EPOCH) {
+            Ok(elapsed) => i64::try_from(elapsed.as_nanos()),
+            Err(before_epoch) => {
+                let elapsed = i128::try_from(before_epoch.duration().as_nanos())
+                    .assured("even u64::MAX seconds fit in signed 128-bit nanoseconds");
+                i64::try_from(-elapsed)
+            }
+        };
+        let nanos = signed
+            .map_err(|_| TimestampError::SystemTimeOutsideUnixNanosecondRange { time: value })?;
+        Ok(Self::from_unix_nanos(nanos))
+    }
+}
+
 /// Reads RFC 3339 text, converting its offset to UTC. Fractional digits past the ninth are
 /// truncated, and a leap second, which RFC 3339 writes as `:60`, reads as the instant one second
 /// past the second before it.
@@ -294,9 +318,10 @@ impl From<Timestamp> for AtomicTimestamp {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
+    use std::time::{Duration, UNIX_EPOCH};
 
     use chrono::{DateTime, TimeZone, Utc};
+    use meticulous::{OptionExt as _, ResultExt as _};
     use rkyv::{from_bytes, rancor::Error, to_bytes};
     use rstest::rstest;
 
@@ -413,6 +438,37 @@ mod tests {
                 Err(TimestampError::OutsideUnixNanosecondRange { .. })
             ));
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn refuses_a_system_time_beyond_the_calendar_range() {
+        let beyond_calendar = Duration::from_secs(10_000_000_000_000);
+        let clock = UNIX_EPOCH
+            .checked_add(beyond_calendar)
+            .assured("Linux SystemTime represents this number of seconds from the epoch");
+        assert!(matches!(
+            Timestamp::try_from(clock),
+            Err(TimestampError::SystemTimeOutsideUnixNanosecondRange { time }) if time == clock
+        ));
+    }
+
+    #[rstest]
+    #[case(i64::MIN)]
+    #[case(-1)]
+    #[case(0)]
+    #[case(1)]
+    #[case(i64::MAX)]
+    fn system_time_preserves_signed_unix_nanoseconds(#[case] nanos: i64) {
+        let elapsed = Duration::from_nanos(nanos.unsigned_abs());
+        let clock = if nanos < 0 {
+            UNIX_EPOCH.checked_sub(elapsed)
+        } else {
+            UNIX_EPOCH.checked_add(elapsed)
+        }
+        .assured("system time represents the signed Unix-nanosecond range");
+        let timestamp = Timestamp::try_from(clock).assured("the clock fixture is in range");
+        assert_eq!(timestamp.unix_nanos(), nanos);
     }
 
     #[test]

@@ -43,18 +43,19 @@ pub(super) fn subject_body<'src>()
         .then(instances::<NatsSubjectIngestor>())
         .then_ignore(kw(Identifier::Mode))
         .then(no_ack().to(NatsIngestMode::NoAck))
-        .then_ignore(rate_limits_in::<NatsSubjectIngestor>(
+        .then(rate_limits_in::<NatsSubjectIngestor>(
             IngestDeliveryKind::NoAck,
         ))
         .then(push_quiesce_clause())
         .map(
-            |(((((client, subject), queue_group), instances), mode), quiesce)| {
+            |((((((client, subject), queue_group), instances), mode), rate_limits), quiesce)| {
                 NatsSubjectIngestor {
                     client,
                     subject,
                     queue_group,
                     instances,
                     mode,
+                    rate_limits,
                     quiesce,
                 }
             },
@@ -176,7 +177,7 @@ mod tests {
         format!(
             "CREATE NATS SUBJECT INGESTOR intake FROM nats_main SUBJECT '{subject}' QUEUE GROUP \
              '{queue_group}' INSTANCES 2 MODE NO ACK ON QUIESCE DROP DECODE USING event_codec TO \
-             events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;"
+             events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;"
         )
     }
 
@@ -263,7 +264,7 @@ mod tests {
         format!(
             "CREATE NATS STREAM INGESTOR intake FROM nats_main STREAM '{stream}' CONSUMER \
              '{consumer}' MODE {mode} ON QUIESCE SUSPEND DECODE USING event_codec TO events \
-             INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;"
+             INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;"
         )
     }
 
@@ -355,15 +356,14 @@ mod tests {
         assert!(refused(
             "CREATE NATS STREAM INGESTOR intake FROM nats_main STREAM 'orders' MODE ACK \
              SEQUENTIAL ACK TIMEOUT 10s RETRY POLICY BACKOFF 100ms MAX 1s ON QUIESCE SUSPEND \
-             DECODE USING event_codec TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON \
-             GENERAL ERROR LOG;"
+             DECODE USING event_codec TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;"
         ));
         assert!(refused(&stream_statement("orders", "nervix", "NO ACK")));
         assert!(refused(
             "CREATE NATS STREAM INGESTOR intake FROM nats_main STREAM 'orders' CONSUMER 'nervix' \
              INSTANCES 2 MODE ACK SEQUENTIAL ACK TIMEOUT 10s RETRY POLICY BACKOFF 100ms MAX 1s ON \
              QUIESCE SUSPEND DECODE USING event_codec TO events INHERIT ALL UNPARAMETRIZED FLUSH \
-             IMMEDIATE ON GENERAL ERROR LOG;"
+             IMMEDIATE;"
         ));
     }
 

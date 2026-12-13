@@ -27,8 +27,8 @@ use nervix_models::CreateDeduplicator;
 use nervix_models::{
     AckMode, CorrelationTimeoutAction, CorrelationTimeoutPolicy, CorrelatorMatchPolicy,
     CreateCorrelator, CreateJunction, CreateReorderer, CreateSchema, DomainConfig, DomainName,
-    DomainNodeRef, DomainPace, DomainStartPoint, DomainState, DomainStatus, FlushPolicy, Model,
-    ModelKind, ModelName, NodeParametrization, NodeRef, ParseAsType, ProcessorInputs,
+    DomainNodeRef, DomainPace, DomainStartPoint, DomainState, DomainStatus, ErrorArms, FlushPolicy,
+    Model, ModelKind, ModelName, NodeParametrization, NodeRef, ParseAsType, ProcessorInputs,
     ProcessorOutput, ProcessorOutputs, RelayName, SchemaField, SchemaFingerprint, Unit,
 };
 use nervix_primitives::sync::{
@@ -151,6 +151,7 @@ impl FixtureProcessor {
                 parametrized_by: NodeParametrization::unparametrized(),
                 mode: AckMode::Attached,
                 filter_where: None,
+                error_arms: ErrorArms::NONE,
                 materialized_state: Vec::new(),
             }),
             Self::Reorderer { max_time, flush } => Model::Reorderer(CreateReorderer {
@@ -163,6 +164,7 @@ impl FixtureProcessor {
                 max_time: max_time.to_owned(),
                 mode: AckMode::Attached,
                 filter_where: None,
+                error_arms: ErrorArms::NONE,
                 materialized_state: Vec::new(),
             }),
             Self::Correlator => {
@@ -187,6 +189,7 @@ impl FixtureProcessor {
                     },
                     mode: AckMode::Attached,
                     filter_where: None,
+                    error_arms: ErrorArms::NONE,
                     materialized_state: Vec::new(),
                 })
             }
@@ -201,6 +204,7 @@ impl FixtureProcessor {
                 max_time: "1h".to_owned(),
                 mode: AckMode::Attached,
                 filter_where: None,
+                error_arms: ErrorArms::NONE,
                 materialized_state: Vec::new(),
             }),
         }

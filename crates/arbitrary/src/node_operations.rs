@@ -117,7 +117,7 @@ impl Entropy<'_> {
             control_plane: ControlPlaneCapabilities::resolve(ControlPlaneCapabilityValues {
                 membership_interval: Some(self.operational_duration()),
                 scheduling_interval: Some(self.operational_duration()),
-                resource_replication_interval: Some(self.operational_duration()),
+                resource_replication_retry_interval: Some(self.operational_duration()),
                 health_probe_interval: Some(self.operational_duration()),
                 leadership_sync_retry: Some(self.operational_duration()),
                 runtime_state_retry_interval: Some(self.operational_duration()),

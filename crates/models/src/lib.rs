@@ -144,8 +144,6 @@ pub use completion::{
     BuiltinFunctionScope, CodecDirection, RelayQuestion, RelayRule, SemanticReference,
     WindowRouteValue,
 };
-/// The required byte limit of a NATS STREAM pull.
-pub use connector::NATS_MAX_PULL_BYTES_KEY;
 pub use connector::{
     AcknowledgementConfirmation, AlterClient, AlterClientError, AlterClientOperation,
     AzureBlobConfigEntry, BufferBound, BufferCapacity, BufferOverflow, CLICKHOUSE_EXCEPTION_NAMES,
@@ -270,9 +268,9 @@ pub use connector::{
     RabbitMqIngestMode, RabbitMqIngestor, RabbitMqIngestorEntity, RabbitMqQueueEmitter,
     RabbitMqQueueEmitterChange, RabbitMqQueueIngestor, RabbitMqQueueIngestorAlteration,
     RabbitMqQueueIngestorChange, RabbitMqQueueName, RabbitMqQueuePublishingMode, RateLimit,
-    RateLimitDeclaration, RateLimitRefusal, RateLimits, RatePeriodError, RateQuantity,
-    RateQuantityError, RedisChannelName, RedisChannelPattern, RedisConfigEntry, RedisEmitter,
-    RedisEmitterChange, RedisEmitterEntity, RedisIngestor, RedisIngestorAlteration,
+    RateLimitDeclaration, RateLimitHandling, RateLimitRefusal, RateLimits, RatePeriodError,
+    RateQuantity, RateQuantityError, RedisChannelName, RedisChannelPattern, RedisConfigEntry,
+    RedisEmitter, RedisEmitterChange, RedisEmitterEntity, RedisIngestor, RedisIngestorAlteration,
     RedisIngestorEntity, RedisPubSubEmitter, RedisPubSubEmitterChange, RedisPubSubEmitterMode,
     RedisPubSubIngestMode, RedisPubSubIngestor, RedisPubSubIngestorChange,
     RedisPubSubPublishingMode, RedisSubscriptionTarget, ReplacedHeaderWrite, RuntimeCapability,
@@ -304,6 +302,8 @@ pub use connector::{
     ZeroMqPushEmitterChange, ZeroMqPushEmitterMode, ZeroMqPushPublishingMode,
     validate_clickhouse_client_config, validate_syslog_client_config,
 };
+/// The required byte limit of a NATS STREAM pull.
+pub use connector::{NATS_MAX_MESSAGE_SIZE_KEY, NATS_MAX_PULL_BYTES_KEY};
 pub use construction_alteration::{ConstructionAlteration, ConstructionAlterationError};
 pub use domain_clock::{
     DomainAdmissionWindow, DomainClockAdvancement, DomainClockAuthority,
@@ -396,7 +396,9 @@ pub use node_ref::{DomainNodeRef, NodeRef};
 pub use operation::{
     OperationResolution, ResolveOperation, ShowOperations, WaitingOperation, WaitingOperationKind,
 };
-pub use parametrizer_partitions::{ParametrizerPartitions, ResolvedParametrizerPartitions};
+pub use parametrizer_partitions::{
+    BranchShareGroup, BranchShares, ParametrizerPartitions, ResolvedParametrizerPartitions,
+};
 pub use partition_epoch::{ParametrizerPartitionEpoch, PartitionEpochNumber, PartitionTransition};
 pub use partition_topology::{
     ExternalPartition, ExternalPartitionAssignment, ExternalPartitionRead, ExternalPartitionSet,
@@ -414,18 +416,20 @@ pub use prerequisites::{
     timing_text,
 };
 pub use processor::{
-    AlterDeduplicator, AlterDeduplicatorError, AlterDeduplicatorOperation, AlterJunction,
+    AlterCorrelator, AlterDeduplicator, AlterDeduplicatorError, AlterDeduplicatorOperation,
+    AlterErrorArmsError, AlterErrorArmsOperation, AlterInferencer, AlterJunction,
     AlterJunctionError, AlterProcessorError, AlterProcessorOperation, AlterReingestor,
     AlterReingestorError, AlterReorderer, AlterReordererError, AlterReordererOperation,
-    CorrelationTimeoutAction, CorrelationTimeoutPolicy, CorrelatorMatchPolicy, CreateCorrelator,
-    CreateDeduplicator, CreateInferencer, CreateJunction, CreateReingestor, CreateReorderer,
-    CreateWasmProcessor, CreateWindowProcessor, DescribeInferencer, DescribeWasmProcessor,
-    FlushPolicy, InferencerExecutionMode, InferencerStateBinding, InferencerStateInitial,
-    InferencerTensorDeclaration, InferencerTensorDimension, InferencerTensorElementType,
-    InferencerTensorMapping, InferencerTensorRepresentation, InferencerTensorSchema,
-    InferencerTensorSchemaError, InferencerWorkingMemory, InputCollectPolicy, ProcessorInputWhere,
-    ProcessorInputs, ProcessorOutput, ProcessorOutputs, WasmProcessorLimits,
-    WasmRejectedStatePolicy, WindowBound, WindowStateLimit,
+    AlterWasmProcessor, AlterWindowProcessor, CorrelationTimeoutAction, CorrelationTimeoutPolicy,
+    CorrelatorMatchPolicy, CreateCorrelator, CreateDeduplicator, CreateInferencer, CreateJunction,
+    CreateReingestor, CreateReorderer, CreateWasmProcessor, CreateWindowProcessor,
+    DescribeInferencer, DescribeWasmProcessor, FlushPolicy, InferencerExecutionMode,
+    InferencerStateBinding, InferencerStateInitial, InferencerTensorDeclaration,
+    InferencerTensorDimension, InferencerTensorElementType, InferencerTensorMapping,
+    InferencerTensorRepresentation, InferencerTensorSchema, InferencerTensorSchemaError,
+    InferencerWorkingMemory, InputCollectPolicy, ProcessorInputWhere, ProcessorInputs,
+    ProcessorOutput, ProcessorOutputs, WasmProcessorLimits, WasmRejectedStatePolicy, WindowBound,
+    WindowStateLimit,
 };
 pub use quiesce::{
     ActivationAction, ActivationImpact, ActualExecutionStepImpact, ActualQuiescence,
@@ -520,17 +524,17 @@ pub use statement::{
     DescribeResource, DescribeTransaction, DescribeUdf, DescribeWindowProcessor, DomainConfig,
     DomainLifecycleCommand, DomainPace, DomainStartPoint, DomainState, DomainStatus, DomainTick,
     DrainNode, DropModel, DropNode, DurationRounding, EmitterRetryPolicy, EndpointKind,
-    EndpointType, GeneralErrorPolicy, IngestTimestampSource, InspectionFormat, LookupQuery,
-    MaterializedRelayState, Model, ModelKind, NodeParametrization, PartitionSeed,
-    RelayParametrization, Relocation, RelocationMember, RelocationPreferenceOverride,
-    RelocationPreferenceStrategy, RelocationSelection, RelocationUnitSelection,
-    ResolvedCodecWireFormat, ResolvedParametrization, RetryPolicy, ShowClusterStatus, ShowCreate,
-    ShowEmitters, ShowIngestors, ShowNodes, ShowPlacements, ShowProcessorState,
-    ShowRelayMaterializedState, ShowTransactions, ShowUdfs, SignalingProtobufConfig,
-    SignalingProtocolOnConnect, SignalingStep, SignalingWaitStep, SignalingWireFormat, StartDomain,
-    StateInspectedProcessor, StateInspectionPageRequest, Statement, StopDomain,
-    SubscriptionBinding, SubscriptionDeliveryBehavior, SubscriptionLiteral, UncordonNode,
-    UniquelyKindedModel, UploadResource, VhostTlsResource, WireSchemaLookup, default_relay_buffer,
+    EndpointType, IngestTimestampSource, InspectionFormat, LookupQuery, MaterializedRelayState,
+    Model, ModelKind, NodeParametrization, PartitionSeed, RelayParametrization, Relocation,
+    RelocationMember, RelocationPreferenceOverride, RelocationPreferenceStrategy,
+    RelocationSelection, RelocationUnitSelection, ResolvedCodecWireFormat, ResolvedParametrization,
+    RetryPolicy, ShowClusterStatus, ShowCreate, ShowEmitters, ShowIngestors, ShowNodes,
+    ShowPlacements, ShowProcessorState, ShowRelayMaterializedState, ShowTransactions, ShowUdfs,
+    SignalingProtobufConfig, SignalingProtocolOnConnect, SignalingStep, SignalingWaitStep,
+    SignalingWireFormat, StartDomain, StateInspectedProcessor, StateInspectionPageRequest,
+    Statement, StopDomain, SubscriptionBinding, SubscriptionDeliveryBehavior, SubscriptionLiteral,
+    UncordonNode, UniquelyKindedModel, UploadResource, VhostTlsResource, WireSchemaLookup,
+    default_relay_buffer,
 };
 pub use timestamp::{AtomicTimestamp, Timestamp, TimestampError};
 pub use udf::{CreateUdf, UdfArgument, UdfLanguage, UdfReturn};

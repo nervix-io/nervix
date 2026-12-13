@@ -38,8 +38,7 @@ Feature: Emitter relay inputs
           INHERIT ALL
           PARAMETRIZED BY by_source_a
           SET tenant = message.tenant
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE HTTP ENDPOINT INGESTOR ingestor_b
         FROM source_b_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
@@ -47,8 +46,7 @@ Feature: Emitter relay inputs
           INHERIT ALL
           PARAMETRIZED BY by_source_b
           SET tenant = message.tenant
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE ZEROMQ CLIENT emitter
         CONFIG {
           'addr' = '{{zeromq_emit_addr}}',
@@ -61,8 +59,7 @@ Feature: Emitter relay inputs
         COLLECT FOR 20ms MAX BATCH SIZE 1MiB
         TO emitter MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING event_codec
           INHERIT ALL
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       START;
       """
     When emitter "combined_emitter" enters stall mode

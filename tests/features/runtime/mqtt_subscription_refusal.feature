@@ -29,7 +29,7 @@ Feature: Refused MQTT subscriptions never become ready through an empty retained
         FROM broker TOPIC 'refused_{{test_id}}' SESSION PERSISTENT QOS 1
         MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 2s
         ON QUIESCE SUSPEND DECODE USING item_codec
-        TO received INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO received INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       START;
       CREATE SUBSCRIPTION observed TO received;
       """

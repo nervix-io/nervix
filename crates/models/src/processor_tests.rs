@@ -100,6 +100,7 @@ fn junction_alter_preserves_order_and_rejects_ambiguous_routes_atomically() {
         mode: AckMode::Attached,
         filter_where: None,
         materialized_state: Vec::new(),
+        error_arms: crate::ErrorArms::NONE,
     };
     let before = junction.clone();
     let error = junction
@@ -141,6 +142,7 @@ fn junction_alter_applies_ordered_collection_filter_dependency_and_route_updates
         mode: AckMode::Attached,
         filter_where: None,
         materialized_state: Vec::new(),
+        error_arms: crate::ErrorArms::NONE,
     };
     let true_expression = Expression::Literal(Literal::Bool(true));
     let false_expression = Expression::Literal(Literal::Bool(false));
@@ -252,6 +254,7 @@ fn junction_alter_reports_each_typed_lookup_and_last_element_error() {
             relay: named("profiles"),
             policy: MaterializedStatePolicy::RequiredWait,
         }],
+        error_arms: crate::ErrorArms::NONE,
     };
     let true_expression = Expression::Literal(Literal::Bool(true));
     let cases = vec![
@@ -394,6 +397,7 @@ fn deduplicator() -> CreateDeduplicator {
         mode: AckMode::Attached,
         filter_where: None,
         materialized_state: Vec::new(),
+        error_arms: crate::ErrorArms::NONE,
     }
 }
 
@@ -409,6 +413,7 @@ fn reorderer() -> CreateReorderer {
         mode: AckMode::Attached,
         filter_where: None,
         materialized_state: Vec::new(),
+        error_arms: crate::ErrorArms::NONE,
     }
 }
 
@@ -561,6 +566,7 @@ fn reingestor_alter_is_ordered_atomic_and_rejects_node_parametrization() {
         mode: AckMode::Attached,
         materialized_state: Vec::new(),
         filter_where: None,
+        error_arms: crate::ErrorArms::NONE,
     };
     reingestor
         .apply_alter(&AlterReingestor {
@@ -652,6 +658,7 @@ fn inferencer(
         mode: AckMode::Attached,
         filter_where: None,
         materialized_state: Vec::new(),
+        error_arms: crate::ErrorArms::NONE,
     }
 }
 

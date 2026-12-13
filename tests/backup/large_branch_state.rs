@@ -86,12 +86,10 @@ async fn when_large_branch_state_workload_is_created(world: &mut ScenarioWorld) 
          CREATE HTTP ENDPOINT metric_ingress ON edge PATH '/metrics';
          CREATE HTTP ENDPOINT INGESTOR payment_source FROM payment_ingress MODE ACK MAX 8 ACK \
          TIMEOUT 60s ON QUIESCE REJECT RETRY AFTER 1s DECODE USING payment_codec TO payments \
-         INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant FLUSH IMMEDIATE ON \
-         GENERAL ERROR LOG;
+         INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant FLUSH IMMEDIATE;
          CREATE HTTP ENDPOINT INGESTOR metric_ingestor FROM metric_ingress MODE NO ACK ON QUIESCE \
          BUFFER MAX SIZE 2MiB RESPOND IMMEDIATE DECODE USING metric_codec TO metrics INHERIT ALL \
-         PARAMETRIZED BY by_tenant SET tenant = message.tenant FLUSH IMMEDIATE ON GENERAL ERROR \
-         LOG;
+         PARAMETRIZED BY by_tenant SET tenant = message.tenant FLUSH IMMEDIATE;
          CREATE DEDUPLICATOR unique_key_filter FROM payments DEDUPLICATE ON input.transaction_id, \
          input.amount MAX TIME 30m PARAMETRIZED BY by_tenant TO unique_keys SET tenant = \
          input.tenant, amount = input.amount, key_bytes = octet_length(input.transaction_id) \

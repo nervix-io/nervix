@@ -26,7 +26,7 @@ Feature: A moving processor key has one inspection partition
       CREATE HTTP ENDPOINT INGESTOR events FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO incoming INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE DEDUPLICATOR quick FROM incoming DEDUPLICATE ON input.seq MAX TIME 1h
         PARAMETRIZED BY by_tenant TO outgoing INHERIT ALL FLUSH IMMEDIATE;
       CREATE DEDUPLICATOR remembered FROM incoming DEDUPLICATE ON input.seq MAX TIME 1h
@@ -120,7 +120,7 @@ Feature: A moving processor key has one inspection partition
       CREATE HTTP ENDPOINT INGESTOR events FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO incoming INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       <definition>
       START;
       """
@@ -188,9 +188,9 @@ Feature: A moving processor key has one inspection partition
     And the production sticky scheduler is configured
     # The read waits for as long as the scenario holds the memory it needs, so its own deadline
     # ends none of the waits below.
-    And node-1 starts with inspection-read-timeout = 10m
-    And node-2 starts with inspection-read-timeout = 10m
-    And node-3 starts with inspection-read-timeout = 10m
+    And node-1 starts with state-inspection-read-timeout = 10m
+    And node-2 starts with state-inspection-read-timeout = 10m
+    And node-3 starts with state-inspection-read-timeout = 10m
     And a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus commands
       """
@@ -210,7 +210,7 @@ Feature: A moving processor key has one inspection partition
       CREATE HTTP ENDPOINT INGESTOR events FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO incoming INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE WINDOW PROCESSOR remembered FROM incoming
         WIDTH 10 MESSAGES 1h DURATION STEP 10 MESSAGES MAX STATE SIZE 1MiB
         PARAMETRIZED BY by_tenant

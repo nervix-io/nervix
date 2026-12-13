@@ -446,8 +446,7 @@ Feature: Session protocol
         TO held_events
         INHERIT ALL
         UNPARAMETRIZED
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION held_subscription TO held_events;
       """
     Then the current leader node is saved as placeholder "admitted_leader"

@@ -24,10 +24,10 @@ use crate::{
     lexer::{Identifier, Token},
     parser_support::{
         LexedInput, ParseError, ParseFromSourceError, ack_mode, boxed_choice, byte_size_lit,
-        duration_lit, explicit_processor_outputs, filter_where_clause, from_relay_clauses,
-        if_not_exists_clause, into_parse_error, kw, kw_phrase2, kw_phrase3, lex_input,
-        materialized_state_dependencies, node_parametrization, output_route_head, suggest_from,
-        window_processor_name,
+        duration_lit, error_arms, explicit_processor_outputs, filter_where_clause,
+        from_relay_clauses, if_not_exists_clause, into_parse_error, kw, kw_phrase2, kw_phrase3,
+        lex_input, materialized_state_dependencies, node_parametrization, output_route_head,
+        suggest_from, window_processor_name,
     },
     semantic_program::{open_assignment, open_builtin_calls},
 };
@@ -221,10 +221,12 @@ struct WindowDeclaration {
     state_limit: WindowStateLimit,
     parametrized_by: NodeParametrization,
     materialized_state: Vec<MaterializedStateDependency>,
+    error_arms: nervix_models::ErrorArms,
 }
 
 /// The clauses of a window processor statement before its output routes: its name and inputs,
-/// acknowledgement, filter, bounds, state limit, branch and materialized state.
+/// acknowledgement, filter, bounds, state limit, branch, materialized state and its own error
+/// arms.
 fn declaration<'src>()
 -> impl Parser<'src, &'src [Token], WindowDeclaration, extra::Err<ParseError<'src>>> + Clone {
     kw(Identifier::Create)
@@ -242,7 +244,9 @@ fn declaration<'src>()
         .then(state_limit())
         .then(node_parametrization())
         .then(materialized_state_dependencies())
+        .then(error_arms())
         .map(|parsed| {
+            let (parsed, error_arms) = parsed;
             let (parsed, materialized_state) = parsed;
             let (parsed, parametrized_by) = parsed;
             let (parsed, state_limit) = parsed;
@@ -259,6 +263,7 @@ fn declaration<'src>()
                 state_limit,
                 parametrized_by,
                 materialized_state,
+                error_arms,
             }
         })
         .boxed()
@@ -284,6 +289,7 @@ pub fn create_window_processor_parser<'src>()
                         mode: declaration.mode.unwrap_or_default(),
                         filter_where: declaration.filter_where,
                         materialized_state: declaration.materialized_state,
+                        error_arms: declaration.error_arms,
                     },
                     declaration.if_not_exists,
                 )
@@ -356,6 +362,53 @@ pub fn parse_create_window_processor(
 
 pub fn suggest_create_window_processor(input: &str, cursor: usize) -> Vec<String> {
     suggest_from!(input, cursor, create_window_processor_parser())
+}
+
+/// `ALTER WINDOW PROCESSOR <name> <operation>, …`, which changes the processor's own error arms and the arms
+/// of its routes, and nothing else.
+pub fn alter_window_processor_parser<'src>()
+-> impl Parser<'src, &'src [Token], nervix_models::AlterWindowProcessor, extra::Err<ParseError<'src>>>
++ Clone {
+    kw(Identifier::Alter)
+        .ignore_then(kw_phrase2(Identifier::Window, Identifier::Processor))
+        .ignore_then(crate::parser_support::window_processor_ref())
+        .then(crate::parser_support::alter_error_arms_operations())
+        .then_ignore(crate::parser_support::tok(Token::Semicolon).or_not())
+        .map(
+            |(window_processor, operations)| nervix_models::AlterWindowProcessor {
+                window_processor,
+                operations,
+            },
+        )
+        .boxed()
+}
+
+pub fn parse_alter_window_processor(
+    input: &str,
+) -> error_stack::Result<nervix_models::AlterWindowProcessor, ParseFromSourceError> {
+    let LexedInput {
+        source,
+        spanned_tokens,
+        tokens,
+    } = lex_input(input)?;
+    let out = alter_window_processor_parser()
+        .then_ignore(end())
+        .parse(&tokens);
+    if out.has_errors() {
+        return Err(into_parse_error(
+            source,
+            &spanned_tokens,
+            input.len(),
+            out.into_errors(),
+        ));
+    }
+    Ok(out
+        .into_output()
+        .verified("has_errors returned false above, so this parse produced output"))
+}
+
+pub fn suggest_alter_window_processor(input: &str, cursor: usize) -> Vec<String> {
+    suggest_from!(input, cursor, alter_window_processor_parser())
 }
 
 #[cfg(test)]

@@ -359,12 +359,15 @@ impl CreateSignals {
                 )
             }
             ChoiceControl::ProcessorOutputField | ChoiceControl::ProcessorErrorField => {
-                let Some(route) = draft.active_route() else {
-                    return Err("Add a route before choosing a field");
-                };
                 let relay = if control == ChoiceControl::ProcessorErrorField {
-                    route.error_arms.current_relay()
+                    let Some(arms) = draft.edited_error_arms() else {
+                        return Err("Add a route before choosing a field");
+                    };
+                    arms.current_relay()
                 } else {
+                    let Some(route) = draft.active_route() else {
+                        return Err("Add a route before choosing a field");
+                    };
                     route.current_relay()
                 };
                 let Some(relay) = relay else {
@@ -631,10 +634,13 @@ impl CreateSignals {
                 controls.push(ChoiceControl::ProcessorBranchField);
             }
             controls.push(ChoiceControl::ProcessorOutputField);
-            if route.error_arms.active_record().is_some() {
-                controls.push(ChoiceControl::ProcessorErrorRelay);
-                controls.push(ChoiceControl::ProcessorErrorField);
-            }
+        }
+        if draft
+            .edited_error_arms()
+            .is_some_and(|arms| arms.active_record().is_some())
+        {
+            controls.push(ChoiceControl::ProcessorErrorRelay);
+            controls.push(ChoiceControl::ProcessorErrorField);
         }
         controls
     }

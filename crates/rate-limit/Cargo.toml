@@ -31,7 +31,7 @@ shuttle = [
   "nervix-model-harness/shuttle",
   "nervix-primitives/shuttle",
 ]
-turmoil = ["nervix-primitives/turmoil"]
+turmoil = ["nervix-model-harness/turmoil", "nervix-primitives/turmoil"]
 
 [dependencies]
 chrono = { workspace = true }

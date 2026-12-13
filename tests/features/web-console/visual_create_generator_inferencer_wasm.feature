@@ -24,8 +24,7 @@ Feature: Web console visual generator, inferencer and WASM processor creation
       CREATE HTTP ENDPOINT INGESTOR visual_generator_ingestor FROM visual_generator_endpoint MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING visual_generator_codec TIMESTAMP NOW
         TO visual_generator_state INHERIT ALL PARAMETRIZED BY visual_generator_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       """
     And the web console is opened on the leader node
     Then selector ".domain-menu [data-domain='{{domain}}'].active" exists
@@ -133,8 +132,7 @@ Feature: Web console visual generator, inferencer and WASM processor creation
       CREATE HTTP ENDPOINT INGESTOR visual_infer_ingestor FROM visual_infer_endpoint MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING visual_infer_codec
         TO visual_infer_features INHERIT ALL PARAMETRIZED BY visual_infer_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       """
     And the web console is opened on the leader node
     Then selector ".domain-menu [data-domain='{{domain}}'].active" exists
@@ -263,8 +261,7 @@ Feature: Web console visual generator, inferencer and WASM processor creation
       CREATE HTTP ENDPOINT INGESTOR visual_wasm_ingestor FROM visual_wasm_endpoint MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING visual_wasm_codec
         TO visual_wasm_events INHERIT ALL PARAMETRIZED BY visual_wasm_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       """
     And the web console is opened on the leader node
     Then selector ".domain-menu [data-domain='{{domain}}'].active" exists
@@ -293,8 +290,7 @@ Feature: Web console visual generator, inferencer and WASM processor creation
     And selector ".create-wasm-rejected-state-consequence" contains "keeps the snapshot"
     When selector ".create-wasm-rejected-state [data-policy='reset']" is clicked
     Then selector ".create-wasm-rejected-state-consequence" contains "initial state"
-    When selector ".create-wasm-global-error [data-error='log']" is clicked
-    And selector ".create-processor-route-relay .create-choice-search" is filled with "visual_wasm_tagged_events"
+    When selector ".create-processor-route-relay .create-choice-search" is filled with "visual_wasm_tagged_events"
     Then selector ".create-processor-route-relay [data-value='visual_wasm_tagged_events']" exists
     # The guest owns when a route emits, so a WASM route declares no flush and inherits nothing.
     And selector ".create-processor-flush" does not exist
@@ -319,7 +315,7 @@ Feature: Web console visual generator, inferencer and WASM processor creation
     Then selector ".create-wasm-guest-fields [data-value='bucket']" exists
     When selector ".create-wasm-guest-fields [data-value='bucket']" is clicked
     Then selector ".create-preview" contains "USING RESOURCE visual_wasm_bundle VERSION LATEST FILE 'processors/filter_even.wasm' MAX FUEL 1000000000 MAX MEMORY 64MiB MAX TABLE ELEMENTS 4096 PARAMETRIZED BY visual_wasm_tenant"
-    And selector ".create-preview" contains "SET value = value, tenant = tenant, bucket = bucket ON REJECTED STATE RESET ON GLOBAL ERROR LOG"
+    And selector ".create-preview" contains "SET value = value, tenant = tenant, bucket = bucket ON REJECTED STATE RESET"
     When selector ".create-submit" is clicked
     Then selector ".create-status" contains "Completed"
     When selector ".create-close" is clicked
@@ -610,7 +606,7 @@ Feature: Web console visual generator, inferencer and WASM processor creation
       """
 
   @visual_wasm_validation
-  Scenario: A WASM processor draft requires positive limits and its global error policy, and keeps itself through refused scopes and a missing guest
+  Scenario: A WASM processor draft requires positive limits, writes arms of its own before its routes, and keeps itself through refused scopes and a missing guest
     Given a 1 node nervix cluster is started
     And the active domain is "{{domain}}"
     And node "node-1" has WASM processor fixture resource directory "visual_wasm_check"
@@ -661,9 +657,11 @@ Feature: Web console visual generator, inferencer and WASM processor creation
     Then selector ".create-wasm-guest-fields [data-value='value']" exists
     When selector ".create-wasm-guest-fields [data-value='value']" is clicked
     Then selector ".create-processor-assignment-expression" has value "value"
-    When selector ".create-submit" is clicked
-    Then selector ".create-validation" contains "ON GLOBAL ERROR"
-    When selector ".create-wasm-global-error [data-error='ignore']" is clicked
+    When selector ".create-error-arms-list [data-arms-list='node']" is clicked
+    Then selector ".create-error-arms-scope" contains "before the routes"
+    When selector ".create-error-arm-add" is clicked
+    And selector ".create-error-arm-class" is set to option "LIMIT"
+    And selector ".create-error-action-add-drop" is clicked
     And selector ".create-submit" is clicked
     # The guest module is compiled when the processor is created; the refusal keeps the draft.
     Then selector ".create-status" contains "Failed"
@@ -679,7 +677,8 @@ Feature: Web console visual generator, inferencer and WASM processor creation
     And selector ".create-processor-file" has value "processors/filter_even.wasm"
     When selector ".create-processor-assignment-expression" is filled with "value"
     Then selector ".create-preview" contains "MAX FUEL 500000000 MAX MEMORY 32MiB MAX TABLE ELEMENTS 4096 UNPARAMETRIZED"
-    And selector ".create-preview" contains "ON REJECTED STATE PRESERVE ON GLOBAL ERROR IGNORE"
+    And selector ".create-preview" contains "UNPARAMETRIZED ON LIMIT ERROR DROP TO visual_check_filtered"
+    And selector ".create-preview" contains "ON REJECTED STATE PRESERVE"
     When selector ".create-submit" is clicked
     Then selector ".create-status" contains "Completed"
     When selector ".create-close" is clicked
@@ -697,7 +696,7 @@ Feature: Web console visual generator, inferencer and WASM processor creation
       """
     And the last command output contains
       """
-      ON GLOBAL ERROR IGNORE
+      ON LIMIT ERROR DROP
       """
 
   @visual_inferencer_stale_scope

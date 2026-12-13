@@ -70,7 +70,7 @@ Feature: Bounded typed materialized relay inspection
       CREATE HTTP ENDPOINT INGESTOR event_ingestor FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO events INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     And http payloads are posted concurrently to host "bounded-message-{{test_id}}.example.com" path "/events"
@@ -252,12 +252,12 @@ Feature: Bounded typed materialized relay inspection
       CREATE HTTP ENDPOINT INGESTOR event_ingestor FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO events INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE HTTP ENDPOINT root_ingress ON edge PATH '/root';
       CREATE HTTP ENDPOINT INGESTOR root_ingestor FROM root_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO root_events INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION evidence TO events;
       START;
       """
@@ -432,7 +432,7 @@ Feature: Bounded typed materialized relay inspection
       CREATE HTTP ENDPOINT INGESTOR event_ingestor FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO events INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     And http payload is posted to node "node-1" with host "partition-counts-{{test_id}}.example.com" path "/events"
@@ -553,7 +553,7 @@ Feature: Bounded typed materialized relay inspection
       CREATE HTTP ENDPOINT INGESTOR event_ingestor FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO events INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     And http payload is posted to node "node-1" with host "waiting-state-{{test_id}}.example.com" path "/events"
@@ -595,9 +595,9 @@ Feature: Bounded typed materialized relay inspection
     And the production sticky scheduler is configured
     # The read waits for as long as the scenario holds the memory it needs, so its own deadline
     # ends none of the waits below.
-    And node-1 starts with inspection-read-timeout = 10m
-    And node-2 starts with inspection-read-timeout = 10m
-    And node-3 starts with inspection-read-timeout = 10m
+    And node-1 starts with state-inspection-read-timeout = 10m
+    And node-2 starts with state-inspection-read-timeout = 10m
+    And node-3 starts with state-inspection-read-timeout = 10m
     And a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus commands
       """
@@ -616,7 +616,7 @@ Feature: Bounded typed materialized relay inspection
       CREATE HTTP ENDPOINT INGESTOR event_ingestor FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO events INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     And http payload is posted to node "node-1" with host "moving-state-{{test_id}}.example.com" path "/events"
@@ -688,7 +688,7 @@ Feature: Bounded typed materialized relay inspection
       CREATE HTTP ENDPOINT INGESTOR ingest FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 4MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO events INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     And http payload for tenant "north" with value 1 and a 1048576 byte message is posted to host "first-row-relay-{{test_id}}.example.com" path "/events"
@@ -737,7 +737,7 @@ Feature: Bounded typed materialized relay inspection
       CREATE HTTP ENDPOINT INGESTOR ingest FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 4MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO events INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     And http payload for tenant "north" with value 1 and a 1048576 byte message is posted to host "paged-relay-{{test_id}}.example.com" path "/events"

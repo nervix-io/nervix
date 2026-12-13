@@ -20,7 +20,7 @@ use nervix_connector::{IngestMetadataRow, NoIngestHeaders};
 use nervix_execution::{CpuSemaphore, ExecutionError};
 use nervix_models::{
     AckMode, CodecJaqFormat, CodecJaqTransformations, CodecWireFormat, CreateCodec, CreateSchema,
-    CreateWireSchema, GeneralErrorPolicy, IngestorDeclaration, JsonType, ModelKind, ParseAsType,
+    CreateWireSchema, IngestorDeclaration, JsonType, ModelKind, ParseAsType,
     ResolvedCodecWireFormat, SchemaField, Timestamp, WireSchemaField,
 };
 use nervix_primitives::{
@@ -179,8 +179,27 @@ async fn decode_batch(
     codec: &Arc<CompiledCodec>,
     payloads: &[&[u8]],
 ) -> Vec<DecodeEvent> {
+    decode_batch_keeping(
+        runtime,
+        collector,
+        codec,
+        payloads,
+        RefusedPayloadBytes::Discard,
+    )
+    .await
+}
+
+/// Decodes `payloads` as [`decode_batch`] does, keeping the bytes of what the codec refuses as
+/// `refused_bytes` says.
+async fn decode_batch_keeping(
+    runtime: &Runtime,
+    collector: &mut IngestRouteCollector,
+    codec: &Arc<CompiledCodec>,
+    payloads: &[&[u8]],
+    refused_bytes: RefusedPayloadBytes,
+) -> Vec<DecodeEvent> {
     let batch = payloads.iter().map(|payload| BatchPayload::Lent(payload));
-    let mut decoding = BatchDecoding::new(codec, batch, 1_024);
+    let mut decoding = BatchDecoding::new(codec, batch, 1_024, refused_bytes);
     let mut events = Vec::new();
     loop {
         let event = decoding
@@ -218,6 +237,72 @@ fn failed_payloads(events: &[DecodeEvent]) -> Vec<(usize, &Report<CodecError>)> 
         }
     }
     failed
+}
+
+/// The bytes `events` hands on with each failed payload, in order.
+fn refused_bytes(events: &[DecodeEvent]) -> Vec<Option<bytes::Bytes>> {
+    let mut refused = Vec::new();
+    for event in events {
+        if let DecodeEvent::Failed { bytes, .. } = event {
+            refused.push(bytes.clone());
+        }
+    }
+    refused
+}
+
+/// A batch that keeps refused bytes hands on, with each payload its codec refused, the bytes of
+/// the value that failed: the one value of a payload read value by value, and every byte of one
+/// its codec decodes whole. A batch that discards them hands on none.
+#[nervix_primitives::test]
+async fn a_batch_hands_on_the_bytes_of_the_value_its_codec_refused() {
+    let runtime = Runtime::default();
+    let new_collector = || {
+        IngestRouteCollector::new(
+            IngestMetadataProjection::none(),
+            8,
+            grouped_event_ingestor_metrics(),
+            nervix_models::DataPlaneSettings::default().ingest_group_idle_flush(),
+        )
+    };
+    let lines: [&[u8]; 1] = [b"{\"user_id\":1}\n{\"user_id\":\"two\"}\n{\"user_id\":3}\n"];
+    let whole: [&[u8]; 1] = [br#"{"user_id":"two"}"#];
+
+    let mut collector = new_collector();
+    let by_value = decode_batch_keeping(
+        &runtime,
+        &mut collector,
+        &unfolding_event_codec("."),
+        &lines,
+        RefusedPayloadBytes::Keep,
+    )
+    .await;
+    let mut collector = new_collector();
+    let read_whole = decode_batch_keeping(
+        &runtime,
+        &mut collector,
+        &grouped_event_codec(),
+        &whole,
+        RefusedPayloadBytes::Keep,
+    )
+    .await;
+    let mut collector = new_collector();
+    let discarded = decode_batch(
+        &runtime,
+        &mut collector,
+        &unfolding_event_codec("."),
+        &lines,
+    )
+    .await;
+
+    assert_eq!(
+        refused_bytes(&by_value),
+        [Some(bytes::Bytes::from_static(br#"{"user_id":"two"}"#))]
+    );
+    assert_eq!(
+        refused_bytes(&read_whole),
+        [Some(bytes::Bytes::from_static(br#"{"user_id":"two"}"#))]
+    );
+    assert_eq!(refused_bytes(&discarded), [None]);
 }
 
 /// Accepts runs of messages, each with the ACK set beside it, as an ingestor accepts the runs its
@@ -684,7 +769,12 @@ async fn a_payload_that_fills_its_group_goes_on_into_the_next_one() {
     let payload = br#"[{"user_id":1},{"user_id":2}]
 [{"user_id":3},{"user_id":4}]
 [{"user_id":5}]"#;
-    let mut decoding = BatchDecoding::new(&codec, [BatchPayload::Lent(payload.as_slice())], 2);
+    let mut decoding = BatchDecoding::new(
+        &codec,
+        [BatchPayload::Lent(payload.as_slice())],
+        2,
+        RefusedPayloadBytes::Discard,
+    );
     let mut groups = Vec::new();
     let mut runs = Vec::new();
     loop {
@@ -1255,7 +1345,7 @@ fn parametrized_entrypoint_batch_reports_structural_input_errors() {
 
 #[nervix_primitives::test]
 async fn parametrized_entrypoint_batch_groups_and_filters_each_branch() {
-    let batch = EntrypointDispatchBatch::from_inputs(vec![
+    let mut batch = EntrypointDispatchBatch::from_inputs(vec![
         parametrized_input("acme", 1),
         parametrized_input("beta", 2),
         parametrized_input("acme", 3),
@@ -1282,14 +1372,20 @@ async fn parametrized_entrypoint_batch_groups_and_filters_each_branch() {
     );
 
     let invalid_selection = RoutedBranchSelection {
-        key: string_branch_key("tenant", "missing"),
-        rows: vec![3],
+        key: string_branch_key("tenant", "beta"),
+        rows: vec![1, 3],
     };
+    let (other_acks, other_completion) = AckSet::root();
+    let (failed_acks, failed_completion) = AckSet::root();
+    batch.acks[0] = other_acks.clone();
+    batch.acks[1] = failed_acks;
     let invalid = expect_failure(
-        batch.filter_branch(invalid_selection, BranchAckBoundary::Preserve),
+        batch.filter_branch(
+            invalid_selection,
+            BranchAckBoundary::Reingestor(AckMode::Attached),
+        ),
         "a branch selection cannot address a missing row",
     );
-    assert_eq!(invalid.preserved.len(), 3);
     assert!(matches!(
         invalid.error.current_context(),
         IngestGroupError::BranchSelectionRowOutOfBounds {
@@ -1297,6 +1393,15 @@ async fn parametrized_entrypoint_batch_groups_and_filters_each_branch() {
             batch_rows: 3,
         }
     ));
+    for acks in invalid.preserved {
+        acks.no_ack("the selected branch failed");
+    }
+    other_acks.ack_success();
+    assert_eq!(other_completion.wait().await, AckOutcome::Ack);
+    assert_eq!(
+        failed_completion.wait().await,
+        AckOutcome::NoAck("the selected branch failed".into())
+    );
 
     let mut malformed = EntrypointDispatchBatch::from_inputs(vec![parametrized_input("acme", 1)])
         .expect("the fixture input must build");
@@ -1387,7 +1492,6 @@ async fn parametrized_root_without_children_acks_success() {
             Unit::SINGLE,
         ),
         root_relay: root_relay.clone(),
-        general_error_policy: GeneralErrorPolicy::Log,
         relays: [(
             root_relay.clone(),
             ConcreteRelayRuntime::new(ConcreteRelayRuntimeBuild {
@@ -1489,7 +1593,6 @@ async fn branch_entrypoint_dispatches_an_ingestor_prepared_batch_immediately() {
             parametrizer: None,
             branch_ttl: None,
             branch_max_branches: None,
-            general_error_policy: GeneralErrorPolicy::Log,
             relays: [(
                 root_relay,
                 RelayProcessorRelayTemplate {
@@ -1502,6 +1605,7 @@ async fn branch_entrypoint_dispatches_an_ingestor_prepared_batch_immediately() {
             wasm_state_reset: None,
             partition_transition: None,
         },
+        None,
         Duration::from_secs(30),
     );
 
@@ -1585,7 +1689,6 @@ impl UnreadRelay {
             parametrizer: None,
             branch_ttl: None,
             branch_max_branches: None,
-            general_error_policy: GeneralErrorPolicy::Log,
             relays: [(root_relay, RelayProcessorRelayTemplate { services })]
                 .into_iter()
                 .collect(),
@@ -1670,6 +1773,7 @@ impl UnreadEntrypoint {
             domain,
             named("notifications_ingestor"),
             template,
+            None,
             Duration::from_secs(30),
         );
         Self {
@@ -1869,6 +1973,7 @@ async fn an_enforced_route_stop_refuses_what_the_routes_flush_still_holds() {
             ack_boundary: BranchAckBoundary::Preserve,
             // The route's flush never comes due within the test, so a row it took stays in its
             // buffer until the stop.
+            branch_limit: None,
             flush_policy: RuntimeFlushPolicy::Each {
                 interval: Duration::from_secs(3600),
                 max_batch_size: u64::MAX,
@@ -1979,7 +2084,6 @@ async fn ingestor_and_reingestor_routes_apply_size_boundaries_independently_per_
                     parametrizer: None,
                     branch_ttl: None,
                     branch_max_branches: None,
-                    general_error_policy: GeneralErrorPolicy::Log,
                     relays: [(
                         root_relay,
                         RelayProcessorRelayTemplate {
@@ -1993,6 +2097,7 @@ async fn ingestor_and_reingestor_routes_apply_size_boundaries_independently_per_
                     partition_transition: None,
                 },
                 ack_boundary,
+                branch_limit: None,
                 flush_policy: RuntimeFlushPolicy::Each {
                     interval: Duration::from_secs(10),
                     max_batch_size,
@@ -2324,7 +2429,10 @@ async fn a_message_whose_read_metadata_value_its_type_cannot_hold_is_refused_bef
         Some(RuntimeValue::I64(2))
     );
     assert!(remaining.ingest_metadata.refusal(0).is_none());
-    assert!(!collector.input_refused, "no route logs the refusal");
+    assert!(
+        collector.input_refused,
+        "the ingestor writes no arm of its own, so its own list refuses the error"
+    );
     assert_eq!(
         timeout(Duration::from_secs(1), refused_completion.wait())
             .await

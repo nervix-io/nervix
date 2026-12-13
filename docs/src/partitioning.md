@@ -36,6 +36,29 @@ and idle groups. An automatic count above 65535 cannot be installed; a declared 
 a larger enumerable set into the supported number of parametrizer partitions.
 The largest native partition coordinate must also fit the connectors' signed 32-bit metadata.
 
+### The Branch Maximum Of An Observed Count
+
+`MAX BRANCHES` is the parametrizer's total across its partitions, and each partition holds its
+share of it, as [The Branch Maximum](relay.md#the-branch-maximum) describes. A grouped declaration
+writes its count, so `CREATE PARAMETRIZER` and `ALTER PARAMETRIZER` refuse a `MAX BRANCHES` below
+it. An automatic count is observed only after the commit, and a topic can have, or grow to, more
+partitions than `MAX BRANCHES`. Nothing is refused then, and reading never pauses: every partition
+still holds one branch, so the parametrizer can hold one branch per partition, more than its
+`MAX BRANCHES`. `DESCRIBE PARAMETRIZER` reports that effective maximum:
+
+```text
+max branches: 2
+partition declaration: INHERITED
+partitions: 4
+external partitions: 4
+idle partitions: none
+partition shares: 1 in partitions 0-3
+effective max branches: 4 (the transport's 4 partitions exceed max branches 2; each holds one branch)
+```
+
+`ALTER PARAMETRIZER ... SET MAX BRANCHES` raises the maximum, so the partitions share it again.
+Until the count is first observed, `DESCRIBE PARAMETRIZER` reports the shares as awaiting topology.
+
 ## Producers And Key Identity
 
 Only Kafka topic and Pulsar topic ingestors can construct keys for a parametrization with inherited
@@ -50,8 +73,8 @@ A key's canonical field text and fingerprint remain field-based across external 
 Co-producing topics must have equal observed partition counts. They must also publish each key
 consistently to its partition to preserve that key's source order. Nervix checks the observed
 counts; it does not reconstruct an undeclared publisher's hash function. A count mismatch is
-reported through the ingestors' general error policies, suspends their intake and retains the last
-committed layout and state until coherent observations are available.
+always reported as each ingestor's partition observation failure, suspends their intake and retains
+the last committed layout and state until coherent observations are available.
 
 ## Reader Placement
 
@@ -86,7 +109,7 @@ the rest of the domain continues running.
 Before readers change, Nervix drains admitted work, including pending key claims, and transfers
 committed offsets into the new reader layout. Intake resumes after the affected owners install the
 new schedule. Kafka observation follows the leader's `control-plane-kafka-partition-watch-interval`.
-Pulsar observation and topology observer reconciliation use `partition-topology-poll-interval`.
+Pulsar observation and topology observer reconciliation use `connector-partition-topology-poll-interval`.
 
 The transfer is a planned ownership handoff of the reader's units. When a reader with `INSTANCES PER
 TRANSPORT PARTITION` grows from twelve units to sixteen, each of the sixteen new units receives its

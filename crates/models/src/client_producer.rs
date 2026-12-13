@@ -300,11 +300,6 @@ pub enum ClientProducerRefusal {
     /// The session's producer byte budget cannot hold the requested window.
     #[strum(serialize = "session capacity exhausted")]
     SessionCapacityExhausted,
-    /// The byte budget of the serving node, or of the node the producer is forwarded to, cannot
-    /// hold the requested window, or a relay bound of those two nodes cannot carry one forwarded
-    /// batch.
-    #[strum(serialize = "node capacity exhausted")]
-    NodeCapacityExhausted,
     /// The requested limits are zero or larger than one producer may ask for.
     #[strum(serialize = "invalid limits")]
     InvalidLimits,
@@ -389,7 +384,8 @@ pub enum ClientSubmissionRefusal {
     Draining,
     /// The producer was closed or its attachment ended before the batch was admitted.
     ProducerEnded,
-    /// The batch exceeded the producer's granted credit, which also ends the producer.
+    /// The batch named no granted credit of its producer, a credit already used, or a credit smaller
+    /// than the batch, which also ends the producer.
     CreditExceeded,
 }
 
@@ -553,7 +549,8 @@ pub enum ClientProducerEndReason {
     /// The node that owns the ingestor's execution, or the connection to it, was lost.
     #[strum(serialize = "owner lost")]
     OwnerLost,
-    /// The producer sent a batch beyond its granted credit.
+    /// The producer sent a batch without granted credit or larger than its credit, or asked for
+    /// credit beyond its window.
     #[strum(serialize = "protocol violated")]
     ProtocolViolated,
 }

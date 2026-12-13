@@ -194,20 +194,20 @@ Feature: Database client connection pool bounds
       CREATE HTTP ENDPOINT second_endpoint ON edge PATH '/second';
       CREATE HTTP ENDPOINT INGESTOR first_reader FROM first_endpoint MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING decode_notification
-        TO first_input INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO first_input INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP ENDPOINT INGESTOR second_reader FROM second_endpoint MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING decode_notification
-        TO second_input INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO second_input INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE MONGODB CLIENT shared_mongo POOL SIZE MIN 1 MAX 1
         CONFIG { 'addr' = '{{mongodb_pool_addr}}', 'database' = 'nervix' };
       CREATE MONGODB COLLECTION EMITTER first_writer FROM first_input
         TO shared_mongo COLLECTION 'pool_writes_{{test_id}}' MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s
         VALUES { "user_id" = input.user_id, "writer" = 'first' }
-        BATCH MAX MESSAGES 1 MAX SIZE 1MiB FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        BATCH MAX MESSAGES 1 MAX SIZE 1MiB FLUSH IMMEDIATE;
       CREATE MONGODB COLLECTION EMITTER second_writer FROM second_input
         TO shared_mongo COLLECTION 'pool_writes_{{test_id}}' MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s
         VALUES { "user_id" = input.user_id, "writer" = 'second' }
-        BATCH MAX MESSAGES 1 MAX SIZE 1MiB FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        BATCH MAX MESSAGES 1 MAX SIZE 1MiB FLUSH IMMEDIATE;
       START;
       """
     And these Plexus commands are executed on the leader node
