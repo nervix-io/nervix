@@ -491,7 +491,7 @@ node=node-3 cluster parameters running=not installed
 | `record: revision 41 (incarnation 1763746870315562047)` | The node's committed record, with its detected properties and tags after it; `record: not announced` before the first one |
 | `node: node-3 (departed)` | A member that is no longer live. Its last claim and record stay until `DROP NODE` removes them |
 | `cluster-effective receive bounds:` | The smallest of each receive bound among live nodes whose committed claim is for their current run; `awaiting committed live claims` until one is |
-| `adopted peer receive bounds: node=node-2 incarnation=1763745911204836625` | The receive bounds the answering node's connections use for each peer. A peer's newly committed claim is adopted on the cadence of `--control-plane-runtime-state-retry-interval`, `500ms` by default |
+| `adopted peer receive bounds: node=node-2 incarnation=1763745911204836625` | The receive bounds the answering node's connections use for each peer. A peer's claim is adopted when its record commits. A new connection target receives the last committed claim at creation |
 | `runtime-state-replica-count committed=2 revision=4` | The committed value of each parameter and the revision that committed it |
 | `node=node-3 runtime-state-replica-count running=2 revision=4` | The value each live node has installed and its revision; `node=node-3 cluster parameters running=not installed` while a node has installed none |
 | `local execution capacity:` | The answering node's own blocking threads and semaphore permits, memory pools and operation limits, such as `blocking execution: threads=512 connector_permits=256 data_path_permits=8 password_permits=1 control_permits=1` |

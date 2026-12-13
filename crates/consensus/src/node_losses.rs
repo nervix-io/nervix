@@ -78,7 +78,8 @@ pub(super) fn record(
     if let Some(refusal) = refusal(state, run, tenure, context) {
         return AppliedConsensusCommand::conflict(ConsensusConflict::NodeLoss { refusal });
     }
-    if !state.node_losses.contains_key(run.node_id()) {
+    let changed = !state.node_losses.contains_key(run.node_id());
+    if changed {
         state.node_losses.insert(
             run.node_id().clone(),
             NodeLoss {
@@ -88,7 +89,10 @@ pub(super) fn record(
             },
         );
     }
-    AppliedConsensusCommand::applied(StateMachineChanges::default())
+    AppliedConsensusCommand::applied(StateMachineChanges {
+        placement_changed: changed,
+        ..StateMachineChanges::default()
+    })
 }
 
 /// Withdraws the verdict about `run`, if one is recorded.
@@ -101,8 +105,14 @@ pub(super) fn withdraw(
     if let Some(refusal) = refusal(state, run, tenure, context) {
         return AppliedConsensusCommand::conflict(ConsensusConflict::NodeLoss { refusal });
     }
-    state.node_losses.remove(run.node_id());
-    AppliedConsensusCommand::applied(StateMachineChanges::default())
+    let changed = state.node_losses.contains_key(run.node_id());
+    if changed {
+        end(state, run.node_id());
+    }
+    AppliedConsensusCommand::applied(StateMachineChanges {
+        placement_changed: changed,
+        ..StateMachineChanges::default()
+    })
 }
 
 /// Ends the verdict about `node` with the record of the run it judged.
@@ -195,7 +205,7 @@ impl Proposer {
     ) -> error_stack::Result<(), ConsensusError> {
         let response = self
             .inner
-            .client_write(ConsensusCommand::RecordNodeLoss { run, since, tenure })
+            .try_placement_write(ConsensusCommand::RecordNodeLoss { run, since, tenure })
             .await?;
         Self::applied_response(response.data)
     }
@@ -208,7 +218,7 @@ impl Proposer {
     ) -> error_stack::Result<(), ConsensusError> {
         let response = self
             .inner
-            .client_write(ConsensusCommand::WithdrawNodeLoss { run, tenure })
+            .try_placement_write(ConsensusCommand::WithdrawNodeLoss { run, tenure })
             .await?;
         Self::applied_response(response.data)
     }
@@ -340,6 +350,85 @@ mod tests {
             apply(&mut state, withdrawal, TERM + 1),
             ConsensusResponse::Applied,
             "withdrawing a verdict that is gone changes nothing"
+        );
+    }
+
+    #[test]
+    fn judging_the_committed_verdict_again_does_not_publish_a_placement_change() {
+        let mut state = state();
+        let context = AppliedEntryContext { leader_term: TERM };
+        let run = run(7);
+        let tenure = tenure(TERM);
+        let recorded = record(&mut state, &run, at(100), &tenure, context);
+        assert!(recorded.placement_changed);
+        let judged_again = record(&mut state, &run, at(101), &tenure, context);
+        assert!(!judged_again.placement_changed);
+        let withdrawn = withdraw(&mut state, &run, &tenure, context);
+        assert!(withdrawn.placement_changed);
+        let already_withdrawn = withdraw(&mut state, &run, &tenure, context);
+        assert!(!already_withdrawn.placement_changed);
+    }
+
+    #[cfg(feature = "shuttle")]
+    #[test]
+    fn shuttle_a_committed_loss_verdict_wakes_one_pass_without_a_second_proposal() {
+        use nervix_interconnect::{HealthProbeAnswer, LossRuling, RunProbes};
+        use nervix_model_harness::shuttle::check_dfs;
+        use nervix_primitives::{runtime::Builder, sync::watch, time::Instant};
+
+        check_dfs(
+            || {
+                Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("the modeled runtime needs no external resources")
+                    .block_on(async {
+                        let mut state = state();
+                        let run = run(7);
+                        let started = Instant::now();
+                        let interval = Duration::from_secs(2);
+                        let mut probes = RunProbes::default();
+                        probes.follow(&BTreeMap::from([(
+                            run.node_id().clone(),
+                            Some(run.incarnation()),
+                        )]));
+                        for observed_at in [started, started + Duration::from_secs(1)] {
+                            assert!(probes.record(
+                                run.node_id(),
+                                Some(run.incarnation()),
+                                &HealthProbeAnswer::Failed,
+                                observed_at,
+                                interval,
+                            ));
+                        }
+                        let due = started + interval;
+                        let (committed, mut placement) = watch::channel(0);
+                        drop(placement.borrow_and_update());
+                        let lost = state.recorded_members()[run.node_id()].loss.is_some();
+                        assert_eq!(
+                            probes.ruling(&run, lost, due, interval),
+                            Some(LossRuling::Record)
+                        );
+
+                        let applied = record(
+                            &mut state,
+                            &run,
+                            at(100),
+                            &tenure(TERM),
+                            AppliedEntryContext { leader_term: TERM },
+                        );
+                        assert!(applied.placement_changed);
+                        committed.send_replace(1);
+                        placement
+                            .changed()
+                            .await
+                            .expect("the verdict was committed");
+                        let lost = state.recorded_members()[run.node_id()].loss.is_some();
+                        assert_eq!(probes.ruling(&run, lost, due, interval), None);
+                        assert!(!placement.has_changed().expect("the publisher is live"));
+                    });
+            },
+            Some(100),
         );
     }
 

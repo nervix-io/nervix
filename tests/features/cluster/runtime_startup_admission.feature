@@ -1,6 +1,42 @@
 @shutdown_qualification
 Feature: Runtime startup admission
 
+  @placement_input_waits
+  Scenario Outline: A node resumes HTTP intake as soon as its new run is recorded in a cluster of <nodes>
+    Given the production sticky scheduler is configured
+    And a <nodes> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA admission_row (sequence U64);
+      CREATE WIRE JSON SCHEMA admission_wire MODE STRICT (sequence integer);
+      CREATE WIRE JSON CODEC admission_codec FROM WIRE SCHEMA admission_wire TO SCHEMA admission_row;
+      CREATE RELAY admission_input SCHEMA admission_row UNPARAMETRIZED;
+      CREATE VHOST admission_edge http-quick-admission-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT admission_ingress ON admission_edge PATH '/events';
+      CREATE HTTP ENDPOINT INGESTOR admission_ingestor
+        FROM admission_ingress MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING admission_codec
+        TO admission_input INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
+      START;
+      """
+    Then node "node-<nodes>" eventually accepts http traffic for host "http-quick-admission-{{test_id}}.example.com" path "/events"
+      """
+      {"sequence":1}
+      """
+    When node "node-<nodes>" is stopped
+    Given node-<nodes> starts with control-plane-runtime-state-retry-interval = 1m
+    When node "node-<nodes>" holds back the announcement of its node record
+    And node "node-<nodes>" restarts and resumes HTTP intake within "15s" for host "http-quick-admission-{{test_id}}.example.com" path "/events"
+      """
+      {"sequence":2}
+      """
+
+    Examples:
+      | nodes |
+      | 1     |
+      | 3     |
+
   Scenario: A restarting node waits for linearizable consensus catch-up before executing persisted ownership
     Given Kafka is running
     And runtime replication is configured with replica count 0 and snapshot interval "100ms"

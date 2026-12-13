@@ -3033,15 +3033,25 @@ the whole interval. A process that has just started observed nothing yet, so aft
 restart each voter has the whole interval from the new leader's first failed probe to answer, and no
 further grace.
 
-The leader judges again after every probe result, at the moment a standing next changes, and at
-least every `--control-plane-health-probe-interval`, and proposes each change through Raft under the
-leader tenure that judged it. A new leader judges nothing before it [caught
+The leader judges when a probe result or a committed placement input changes, at the next silence
+transition, and when Raft reports new leadership or membership. It proposes each change under
+the tenure that judged it. A new leader judges after it has [caught
 up](./consensus-storage-and-replication.md#a-leaders-catch-up) with what its predecessors committed,
 so the recorded runs and the verdicts it judges by are the cluster's. The verdict records the run,
 the leader's clock when it recorded it and the leader's term. It is refused once another leader
 leads, when the node is no member, or when its committed record names another run. The first verdict
 about a run stands until it ends: the leader withdraws it when the run answers again, and a newer run
 that commits its record, or removing the node, ends it with the record of the run it judged.
+
+A new round of health probes starts immediately at startup, after gossip or a committed placement
+input changes, or when the health round cadence is due. A node joining through a peer keeps its
+transport's initial live set unpublished until it has a peer to reach.
+
+Node-record and runtime-admission requests ask the receiving node for a capacity notice. A busy
+receiver sends an HTTP/2 429 response with the capacity notice header and keeps that response
+open. Once a request slot is free, it ends the response normally, telling the sender to try again.
+The original stream limit bounds the number of pending notices. A reset or a closed connection
+ends the notice and lets the sender observe peer or leadership changes.
 
 `raft.lost_nodes` in `SHOW CLUSTER STATUS`, the `lost` state of `SHOW NODES` and the `lost` line of
 `DESCRIBE CLUSTER` show each verdict with its run, since when and the leader term, apart from the

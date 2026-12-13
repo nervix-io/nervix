@@ -8,32 +8,45 @@
 
 use ahash::RandomState;
 use nervix_models::ClusterNodeName;
-use nervix_primitives::collections::DashMap;
+use nervix_primitives::{collections::DashMap, sync::Notify};
 
 use super::FaultInjection;
 
 /// The nodes that hold back the announcement of their record.
 #[derive(Debug, Default)]
-pub(super) struct HeldRecordAnnouncements(DashMap<ClusterNodeName, (), RandomState>);
+pub(super) struct HeldRecordAnnouncements {
+    held: DashMap<ClusterNodeName, (), RandomState>,
+    released: Notify,
+}
 
 impl FaultInjection {
     /// Makes `node` hold back the announcement of its record until
     /// [`Self::release_node_record_announcement`]. A scenario arms the hold while the node is
     /// stopped, so the node's next run keeps the record of its previous run committed.
     pub fn hold_node_record_announcement(&self, node: ClusterNodeName) {
-        self.inner.held_node_record_announcements.0.insert(node, ());
-    }
-
-    /// Lets `node` announce its record again on its next attempt.
-    pub fn release_node_record_announcement(&self, node: &ClusterNodeName) {
-        self.inner.held_node_record_announcements.0.remove(node);
-    }
-
-    /// Whether `node` holds back the announcement of its record.
-    pub(crate) fn holds_node_record_announcement(&self, node: &ClusterNodeName) -> bool {
         self.inner
             .held_node_record_announcements
-            .0
-            .contains_key(node)
+            .held
+            .insert(node, ());
+    }
+
+    /// Lets `node` announce its record again.
+    pub fn release_node_record_announcement(&self, node: &ClusterNodeName) {
+        let holds = &self.inner.held_node_record_announcements;
+        holds.held.remove(node);
+        holds.released.notify_waiters();
+    }
+
+    /// The test that released this hold wakes a pending announcement directly.
+    pub(crate) async fn wait_for_node_record_announcement_release(&self, node: &ClusterNodeName) {
+        let holds = &self.inner.held_node_record_announcements;
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            let released = holds.released.notified();
+            if !holds.held.contains_key(node) {
+                return;
+            }
+            released.await;
+        }
     }
 }
