@@ -405,9 +405,11 @@ coverage as `coverage-bolero-fuzz-<shard>` and the combined campaign record and 
 Discovery, replay and deliberate qualification failures supply no live campaign counters, and
 an incomplete campaign retains its failure instead of claiming complete coverage.
 
-Every record is mapped onto the repository. The merge strips the producer's checkout root and
-resolves `..` segments lexically, so the record of a `#[path]` module names the file it includes,
-and it keeps a record only when its file is tracked at the tested revision, test sources included.
+Every record is mapped onto the repository. The merge strips the producer's checkout root; Rust
+reports may also name kache's virtual `/src` workspace root. Python tooling reports use only their
+producer's checkout root. It resolves `..` segments lexically, so the record of a `#[path]` module
+names the file it includes, and keeps a record only when its file is tracked at the tested revision,
+test sources included.
 It drops the rest and counts the dropped files by class: dependencies below `~/.cargo/registry`,
 `~/.cargo/git` and `/kache/.cargo/registry`, the standard library below `/rustc/<commit>` or a
 local rustup toolchain, files generated below the checkout's Cargo target directory, such as the

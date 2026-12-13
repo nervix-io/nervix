@@ -20,7 +20,7 @@ requested_cluster_parameters() {
     done
     jq -cn --arg replicas "${replicas}" --arg snapshot "${snapshot}" \
         --arg unavailable "${unavailable}" --arg retry "${retry}" \
-        '{"replica-count":$replicas,"state-snapshot-interval":$snapshot,
+        '{"runtime-state-replica-count":$replicas,"runtime-state-snapshot-interval":$snapshot,
           "node-unavailability-timeout":$unavailable,"command-retry-validity":$retry}'
 }
 
@@ -49,7 +49,7 @@ cluster_parameter_observation() {
             and ($nodes | unique | length) == ($nodes | length)
             and ($committed | length) > 0 and ($revisions | length) == 1
             and ($committed | group_by(.parameter) | all(length == 1))
-            and (["replica-count","state-snapshot-interval","node-unavailability-timeout","command-retry-validity"] - ($values | keys) | length) == 0
+            and (["runtime-state-replica-count","runtime-state-snapshot-interval","node-unavailability-timeout","command-retry-validity"] - ($values | keys) | length) == 0
             and (($committed | length) + ($running | length)) == ($lines | map(select(test(" committed=| running="))) | length)
             and ($running | map(.node) | unique | sort) == ($nodes | sort)
             and ($running | group_by([.node,.parameter]) | all(length == 1))

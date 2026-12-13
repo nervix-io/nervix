@@ -27,13 +27,11 @@
     )
 )]
 
-use error_stack::Report;
+use error_stack::{Report, ResultExt as _};
 
 use super::*;
 
-/// Every way an inferencer fails to take an admitted batch through its model. The inferencer
-/// names itself when it reports the failure, and the acknowledgements of the messages it names
-/// fail with it.
+/// The typed cause of a failure in preparing an admitted batch or running its model.
 #[derive(Debug, thiserror::Error)]
 pub(super) enum InferencerAdmissionError {
     #[error("the resource store is not attached")]
@@ -83,9 +81,8 @@ pub(super) struct InferencerAdmission<'a> {
     pub(super) execution_now: Timestamp,
 }
 
-/// Messages of the admitted batch that a route-independent step refused, each with the error its
-/// routes' error arms receive.
-struct RejectedRow {
+/// A message that failed before it had a model result, with the inferencer's own error.
+struct FailedInput {
     row: usize,
     error: RaisedMessageError,
 }
@@ -123,8 +120,8 @@ impl processor_output::ProcessorOutputErrorSource for AdmittedInputRows<'_> {
 }
 
 impl inferencer::MessageRefusal {
-    /// The value-free error a message the model run refused alone carries to its routes'
-    /// error arms. No native diagnostic and no tensor value is copied into it.
+    /// The value-free error a message the model run refused alone carries to the inferencer's
+    /// error arms. No native diagnostic or tensor value is copied into it.
     fn message_error(self, execution_now: Timestamp) -> RaisedMessageError {
         let (class, message) = match self {
             Self::Input => (
@@ -168,17 +165,25 @@ impl<'a> InferencerAdmission<'a> {
     }
 
     async fn admit_batch(mut self, mut batch: RelayRecordBatch) {
-        if self.session.needs_load() && !self.load_session(&batch).await {
-            return;
-        }
-        let Some(executed) = self.evaluate_inputs(&batch).await else {
-            return;
+        let executed = match self.prepare_inputs(&batch).await {
+            Ok(executed) => executed,
+            Err(error) => {
+                let acks = std::mem::take(&mut batch.acks);
+                self.handle_input_errors(
+                    &batch,
+                    acks.into_iter().enumerate(),
+                    MessageErrorClass::INTERNAL,
+                    format!("{error:#}"),
+                )
+                .await;
+                return;
+            }
         };
-        let mut rejected = Vec::new();
+        let mut input_failures = Vec::new();
         let mut mapped_rows = Vec::with_capacity(batch.acks.len());
         for row in 0..batch.acks.len() {
             if let Some(error) = executed.batch.errors().row(row).first() {
-                rejected.push(RejectedRow {
+                input_failures.push(FailedInput {
                     row,
                     error: self.program.structured_side_error(
                         self.execution_now,
@@ -191,38 +196,44 @@ impl<'a> InferencerAdmission<'a> {
             }
             mapped_rows.push(row);
         }
-        let mut run = inferencer::InferenceRun::default();
-        if !mapped_rows.is_empty() {
+        let run = if mapped_rows.is_empty() {
+            Ok(inferencer::InferenceRun::default())
+        } else {
             match vm_typed_batch_selected_rows_to_runtime_batch(&executed.batch, &mapped_rows) {
-                Ok(mapped) => {
-                    run = self
-                        .branch
-                        .remote_ack_timing
-                        .keep_alive_while_pending(
-                            batch.acks.as_slice(),
-                            self.session
-                                .run(&self.branch.executor, self.prepared, &mapped),
-                        )
-                        .await;
-                }
-                Err(error) => {
-                    let acks = mapped_rows
-                        .iter()
-                        .map(|row| &batch.acks[*row])
-                        .collect::<Vec<_>>();
-                    self.fail(
-                        acks,
-                        &error.change_context(InferencerAdmissionError::InputsOutput),
-                    );
-                    mapped_rows.clear();
-                }
+                Ok(mapped) => Ok(self
+                    .branch
+                    .remote_ack_timing
+                    .keep_alive_while_pending(
+                        batch.acks.as_slice(),
+                        self.session
+                            .run(&self.branch.executor, self.prepared, &mapped),
+                    )
+                    .await),
+                Err(error) => Err(error.change_context(InferencerAdmissionError::InputsOutput)),
             }
-        }
+        };
         drop(executed);
         let mut acks = std::mem::take(&mut batch.acks)
             .into_iter()
             .map(Some)
             .collect::<Vec<_>>();
+        let mut run = match run {
+            Ok(run) => run,
+            Err(error) => {
+                let rows = mapped_rows
+                    .iter()
+                    .copied()
+                    .filter_map(|row| acks[row].take().map(|ack| (row, ack)));
+                self.handle_input_errors(
+                    &batch,
+                    rows,
+                    MessageErrorClass::INTERNAL,
+                    format!("{error:#}"),
+                )
+                .await;
+                inferencer::InferenceRun::default()
+            }
+        };
         let accepted = run
             .accepted
             .iter()
@@ -232,31 +243,31 @@ impl<'a> InferencerAdmission<'a> {
             self.dispatch(&batch, &mut acks, outputs, &accepted).await;
         }
         for refused in run.refused {
-            rejected.push(RejectedRow {
+            input_failures.push(FailedInput {
                 row: mapped_rows[refused.row],
                 error: refused.refusal.message_error(self.execution_now),
             });
         }
-        rejected.sort_by_key(|rejected| rejected.row);
-        for rejected in rejected {
-            nervix_primitives::task::consume_budget().await;
-            let Some(row_acks) = acks[rejected.row].take() else {
+        input_failures.sort_by_key(|failure| failure.row);
+        for failure in input_failures {
+            let Some(row_acks) = acks[failure.row].take() else {
                 continue;
             };
-            self.reject(&batch, rejected.row, row_acks, rejected.error)
+            self.handle_input_error(&batch, failure.row, row_acks, failure.error)
                 .await;
         }
         for failed in run.failed {
-            let mut failed_acks = Vec::with_capacity(failed.rows.len());
-            for row in &failed.rows {
-                if let Some(row_acks) = acks[mapped_rows[*row]].take() {
-                    failed_acks.push(row_acks);
-                }
-            }
-            self.fail(
-                failed_acks.iter(),
-                &failed.error.change_context(self.execute_failure()),
-            );
+            let class = match failed.error.current_context() {
+                inferencer::InferencerError::Refused { .. } => MessageErrorClass::REFUSED,
+                _ => MessageErrorClass::INTERNAL,
+            };
+            let error = failed.error.change_context(self.execute_failure());
+            let rows = failed.rows.into_iter().filter_map(|index| {
+                let row = mapped_rows[index];
+                acks[row].take().map(|ack| (row, ack))
+            });
+            self.handle_input_errors(&batch, rows, class, format!("{error:#}"))
+                .await;
         }
         if run.advanced
             && let Some(carried) = self.session.carried()
@@ -265,67 +276,57 @@ impl<'a> InferencerAdmission<'a> {
         }
     }
 
-    /// Load the branch's session from the resource version the inferencer pins. A failure fails
-    /// the whole batch, and the next batch tries again.
-    async fn load_session(&mut self, batch: &RelayRecordBatch) -> bool {
-        let Some(store) = self.branch.runtime.inner.resource_store.load_full() else {
-            self.fail(
-                batch.acks.iter(),
-                &Report::new(InferencerAdmissionError::ResourceStoreDetached),
-            );
-            return false;
-        };
+    /// Load the branch's session from the resource version the inferencer pins. A failed load
+    /// leaves the session empty so the next batch can try again.
+    async fn load_session(
+        &mut self,
+        batch: &RelayRecordBatch,
+    ) -> error_stack::Result<(), InferencerAdmissionError> {
+        let store = self
+            .branch
+            .runtime
+            .inner
+            .resource_store
+            .load_full()
+            .ok_or_else(|| Report::new(InferencerAdmissionError::ResourceStoreDetached))?;
         let id = ResourceId::new(
             self.branch.domain.clone(),
             self.resource.clone(),
             self.resource_version,
         );
-        let path = match store.resolve_content_path(&id, self.file) {
-            Ok(path) => path,
-            Err(error) => {
-                self.fail(
-                    batch.acks.iter(),
-                    &error.change_context(InferencerAdmissionError::ResolveFile {
-                        resource: self.resource.clone(),
-                        version: self.resource_version,
-                        file: self.file.to_owned(),
-                    }),
-                );
-                return false;
-            }
-        };
-        let loaded = self
-            .branch
+        let path = store
+            .resolve_content_path(&id, self.file)
+            .change_context_lazy(|| InferencerAdmissionError::ResolveFile {
+                resource: self.resource.clone(),
+                version: self.resource_version,
+                file: self.file.to_owned(),
+            })?;
+        self.branch
             .remote_ack_timing
             .keep_alive_while_pending(
                 batch.acks.as_slice(),
                 self.session
                     .load(&self.branch.executor, &path, self.prepared),
             )
-            .await;
-        if let Err(error) = loaded {
-            self.fail(
-                batch.acks.iter(),
-                &error.change_context(InferencerAdmissionError::LoadModel {
-                    resource: self.resource.clone(),
-                    version: self.resource_version,
-                    file: self.file.to_owned(),
-                }),
-            );
-            return false;
-        }
-        true
+            .await
+            .change_context_lazy(|| InferencerAdmissionError::LoadModel {
+                resource: self.resource.clone(),
+                version: self.resource_version,
+                file: self.file.to_owned(),
+            })
     }
 
-    /// Evaluate `INPUTS` once over the whole admitted batch. A failure of the whole evaluation
-    /// fails the batch; a row the evaluation refuses is left to its routes' policies.
-    async fn evaluate_inputs(
-        &self,
+    /// Prepare the model session and evaluate `INPUTS` once over the admitted batch.
+    async fn prepare_inputs(
+        &mut self,
         batch: &RelayRecordBatch,
-    ) -> Option<nervix_vm::ExecutionResult> {
+    ) -> error_stack::Result<nervix_vm::ExecutionResult, InferencerAdmissionError> {
+        if self.session.needs_load() {
+            self.load_session(batch).await?;
+        }
         let side_inputs = HashMap::default();
         let lookup_columns = HashMap::default();
-        let projected = match project_vm_input_batch(
+        let projected = project_vm_input_batch(
             &self.program.compiled.input_schema,
             &VmInputProjectionSources {
                 carrier: &batch.batch,
@@ -338,18 +339,9 @@ impl<'a> InferencerAdmission<'a> {
                 uninitialized: None,
             },
             None,
-        ) {
-            Ok(projected) => projected,
-            Err(error) => {
-                self.fail(
-                    batch.acks.iter(),
-                    &error.change_context(InferencerAdmissionError::InputsBatch),
-                );
-                return None;
-            }
-        };
-        let executed = self
-            .branch
+        )
+        .change_context(InferencerAdmissionError::InputsBatch)?;
+        self.branch
             .remote_ack_timing
             .keep_alive_while_pending(
                 batch.acks.as_slice(),
@@ -363,17 +355,8 @@ impl<'a> InferencerAdmission<'a> {
                     },
                 ),
             )
-            .await;
-        match executed {
-            Ok(executed) => Some(executed),
-            Err(error) => {
-                self.fail(
-                    batch.acks.iter(),
-                    &error.change_context(InferencerAdmissionError::InputsExecution),
-                );
-                None
-            }
-        }
+            .await
+            .change_context(InferencerAdmissionError::InputsExecution)
     }
 
     /// Hand the accepted messages' outputs to every route at once, and release the inferencer's
@@ -385,6 +368,25 @@ impl<'a> InferencerAdmission<'a> {
         outputs: RuntimeRecordBatch,
         accepted: &[usize],
     ) {
+        let output_rows = outputs.batch().num_rows();
+        if output_rows != accepted.len() {
+            let failure = InferencerAdmissionError::OutputRows {
+                outputs: output_rows,
+                accepted: accepted.len(),
+            };
+            let rows = accepted
+                .iter()
+                .copied()
+                .filter_map(|row| acks[row].take().map(|ack| (row, ack)));
+            self.handle_input_errors(
+                batch,
+                rows,
+                MessageErrorClass::INTERNAL,
+                failure.to_string(),
+            )
+            .await;
+            return;
+        }
         let mut accepted_acks = Vec::with_capacity(accepted.len());
         for row in accepted {
             accepted_acks.push(
@@ -392,17 +394,6 @@ impl<'a> InferencerAdmission<'a> {
                     .take()
                     .verified("each admitted message is accepted, refused or failed exactly once"),
             );
-        }
-        let output_rows = outputs.batch().num_rows();
-        if output_rows != accepted.len() {
-            self.fail(
-                accepted_acks.iter(),
-                &Report::new(InferencerAdmissionError::OutputRows {
-                    outputs: output_rows,
-                    accepted: accepted.len(),
-                }),
-            );
-            return;
         }
         let metadata = batch
             .metadata
@@ -441,75 +432,83 @@ impl<'a> InferencerAdmission<'a> {
         }
     }
 
-    /// Offer a message one step refused to every route's error arms, each with its own share of the
-    /// message's acknowledgement. Without routes the message is complete.
-    async fn reject(
+    /// Offer an early failure to the inferencer's own arms with the original input and its
+    /// acknowledgement.
+    async fn handle_input_error(
         &self,
         batch: &RelayRecordBatch,
         row: usize,
         acks: AckSet,
         error: RaisedMessageError,
     ) {
+        nervix_primitives::task::consume_budget().await;
         let record = match batch.runtime_row(row) {
             Ok(record) => record,
             Err(failure) => {
-                self.fail(
-                    std::iter::once(&acks),
-                    &failure.change_context(InferencerAdmissionError::InputRow { row }),
-                );
+                self.branch
+                    .runtime
+                    .handle_internal_processor_error_for_acks(
+                        &self.branch.domain,
+                        ModelKind::Inferencer,
+                        self.processor,
+                        std::iter::once(&acks),
+                        &failure.change_context(InferencerAdmissionError::InputRow { row }),
+                    );
                 return;
             }
         };
-        let count = self.output_routes.routes.len();
-        if count == 0 {
-            acks.ack_success();
-            return;
-        }
-        let mut shares = Vec::with_capacity(count);
-        for _ in 1..count {
-            shares.push(acks.attached());
-        }
-        shares.push(acks);
-        for (route, share) in shares.into_iter().enumerate() {
-            nervix_primitives::task::consume_budget().await;
+        let handling = MessageErrorHandling {
+            routing: self.branch.routing_snapshot.as_deref(),
+            domain: &self.branch.domain,
+            node_kind: ModelKind::Inferencer,
+            node: self.processor,
+            arms: Some(ErrorArmsSite::Node),
+            message: RelayMessage {
+                key: batch.key.clone(),
+                record,
+                acks,
+            },
+            error,
+            partial_output: None,
+            materialized_state: self.materialized_values.clone(),
+            ingest_metadata: None,
+            execution_now: self.execution_now,
+        };
+        // Keep the rule interpreter's future out of the batch's stack frame. The
+        // allocation happens only when an input fails.
+        Box::pin(
             self.branch
                 .runtime
-                .handle_structured_message_error(MessageErrorHandling {
-                    routing: self.branch.routing_snapshot.as_deref(),
-                    domain: &self.branch.domain,
-                    node_kind: ModelKind::Inferencer,
-                    node: self.processor,
-                    arms: Some(ErrorArmsSite::Route(route)),
-                    message: RelayMessage {
-                        key: batch.key.clone(),
-                        record: record.clone(),
-                        acks: share,
-                    },
-                    error: error.clone(),
-                    partial_output: None,
-                    materialized_state: self.materialized_values.clone(),
-                    ingest_metadata: None,
-                    execution_now: self.execution_now,
-                })
-                .await;
-        }
+                .handle_structured_message_error(handling),
+        )
+        .await;
     }
 
-    /// Fail `acks` with a batch failure of the inferencer.
-    fn fail<'b, C: error_stack::Context>(
+    /// Give each input affected by one batch failure its own error and settlement.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(
+            reason = "the caller supplies iteration over the admitted rows this failure affects"
+        )
+    )]
+    async fn handle_input_errors(
         &self,
-        acks: impl IntoIterator<Item = &'b AckSet>,
-        error: &Report<C>,
+        batch: &RelayRecordBatch,
+        rows: impl IntoIterator<Item = (usize, AckSet)>,
+        class: MessageErrorClass,
+        reason: String,
     ) {
-        self.branch
-            .runtime
-            .handle_internal_processor_error_for_acks(
-                &self.branch.domain,
-                ModelKind::Inferencer,
-                self.processor,
-                acks,
-                error,
+        for (row, acks) in rows {
+            let error = raised_message_error(
+                self.execution_now,
+                class,
+                reason.clone(),
+                MessageErrorOperation::Inferencer,
+                None,
+                [],
             );
+            self.handle_input_error(batch, row, acks, error).await;
+        }
     }
 
     fn execute_failure(&self) -> InferencerAdmissionError {

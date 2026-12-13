@@ -100,7 +100,7 @@ async fn a_high_watermark_above_the_memory_limit_refuses_the_node_naming_both() 
     assert_eq!(*memory, NodeMemory::Configured(ByteUnit::Gibibyte(4)));
     assert_eq!(
         refused.current_context().to_string(),
-        "memory-high-watermark (8GiB) exceeds memory-limit (4GiB)"
+        "memory-high-watermark (8GiB) exceeds node-memory-limit (4GiB)"
     );
 }
 
@@ -285,7 +285,7 @@ async fn a_node_whose_memory_is_unknown_refuses_to_start_naming_the_memory_limit
     };
     assert_eq!(
         refused.current_context().to_string(),
-        "the node's memory is unknown: the platform reports none, so memory-limit must name it"
+        "the node's memory is unknown: the platform reports none, so node-memory-limit must name it"
     );
     assert!(!db_path.exists(), "the refusal comes before any directory");
 
@@ -305,7 +305,7 @@ async fn a_node_whose_memory_is_unknown_refuses_to_start_naming_the_memory_limit
     }
     .run(None)
     .await
-    .assured("memory-limit names the memory the platform does not report");
+    .assured("node-memory-limit names the memory the platform does not report");
     assert_eq!(
         super::known_memory(NodeMemory::Detected(ByteUnit::Gibibyte(2)))
             .assured("a detected memory sizes Data")
@@ -356,7 +356,8 @@ async fn the_startup_total_is_data_the_four_extras_and_the_database_caches() {
     assert_eq!(*budgets, ByteUnit::Mebibyte(1043));
     assert_eq!(
         refused.current_context().to_string(),
-        "memory-limit (1GiB) cannot hold Data, the four extras and the database caches, 1.02GiB"
+        "node-memory-limit (1GiB) cannot hold Data, the four extras and the database caches, \
+         1.02GiB"
     );
     assert!(!scratch.path().join("db").exists());
 
@@ -396,7 +397,8 @@ async fn a_memory_limit_below_the_default_total_is_refused_naming_both_values() 
     let refused = refusal(&settings, &scratch.path().join("db"), scratch.path()).await;
     assert_eq!(
         refused.current_context().to_string(),
-        "memory-limit (200MiB) cannot hold Data, the four extras and the database caches, 204MiB"
+        "node-memory-limit (200MiB) cannot hold Data, the four extras and the database caches, \
+         204MiB"
     );
     assert!(!scratch.path().join("db").exists());
 }

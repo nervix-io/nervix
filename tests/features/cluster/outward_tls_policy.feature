@@ -8,19 +8,19 @@ Feature: Committed outward TLS algorithm policy
     Then every native and console listener refuses the ChaCha20 and X25519 peer
     When these Plexus statements are executed on the leader node
       """
-      ALTER CLUSTER SET TLS_CIPHER_SUITES = ('fips', 'TLS13_CHACHA20_POLY1305_SHA256');
+      ALTER CLUSTER SET OUTWARD_TLS_CIPHER_SUITES = ('fips', 'TLS13_CHACHA20_POLY1305_SHA256');
       """
     Then every native and console listener refuses the ChaCha20 and X25519 peer
     When these Plexus statements are executed on the leader node
       """
-      ALTER CLUSTER SET TLS_CIPHER_SUITES = ('fips', 'TLS13_CHACHA20_POLY1305_SHA256'), TLS_KEY_EXCHANGE_GROUPS = ('fips', 'X25519');
+      ALTER CLUSTER SET OUTWARD_TLS_CIPHER_SUITES = ('fips', 'TLS13_CHACHA20_POLY1305_SHA256'), OUTWARD_TLS_KEY_EXCHANGE_GROUPS = ('fips', 'X25519');
       """
-    Then node "node-1" eventually reports status containing "tls-cipher-suites committed="
-    And node "node-<cluster_size>" eventually reports status containing "node=node-<cluster_size> tls-key-exchange-groups running="
+    Then node "node-1" eventually reports status containing "outward-tls-cipher-suites committed="
+    And node "node-<cluster_size>" eventually reports status containing "node=node-<cluster_size> outward-tls-key-exchange-groups running="
     And every native and console listener accepts and retains the ChaCha20 and X25519 peer
     When these Plexus statements are executed on the leader node
       """
-      ALTER CLUSTER SET TLS_CIPHER_SUITES = ('fips'), TLS_KEY_EXCHANGE_GROUPS = ('fips');
+      ALTER CLUSTER SET OUTWARD_TLS_CIPHER_SUITES = ('fips'), OUTWARD_TLS_KEY_EXCHANGE_GROUPS = ('fips');
       """
     Then every native and console listener refuses the ChaCha20 and X25519 peer
     When the next transport write on each retained connection has to wait once
@@ -83,7 +83,7 @@ Feature: Committed outward TLS algorithm policy
     And HTTP receiver "policy_peer" has captured exactly 0 requests
     When these Plexus statements are executed on the leader node
       """
-      ALTER CLUSTER SET TLS_CIPHER_SUITES = ('fips', 'TLS13_CHACHA20_POLY1305_SHA256'), TLS_KEY_EXCHANGE_GROUPS = ('fips', 'X25519');
+      ALTER CLUSTER SET OUTWARD_TLS_CIPHER_SUITES = ('fips', 'TLS13_CHACHA20_POLY1305_SHA256'), OUTWARD_TLS_KEY_EXCHANGE_GROUPS = ('fips', 'X25519');
       """
     Then HTTP receiver "policy_peer" eventually receives at least 1 request
     And HTTP receiver "policy_peer" has captured exactly 1 request
@@ -159,7 +159,7 @@ Feature: Committed outward TLS algorithm policy
     And the restricted TLS endpoint has completed no handshake
     When these Plexus statements are executed on the leader node
       """
-      ALTER CLUSTER SET TLS_CIPHER_SUITES = ('fips', 'TLS13_CHACHA20_POLY1305_SHA256'), TLS_KEY_EXCHANGE_GROUPS = ('fips', 'X25519');
+      ALTER CLUSTER SET OUTWARD_TLS_CIPHER_SUITES = ('fips', 'TLS13_CHACHA20_POLY1305_SHA256'), OUTWARD_TLS_KEY_EXCHANGE_GROUPS = ('fips', 'X25519');
       """
     Then the observed broker receives a payload
       """
@@ -194,7 +194,7 @@ Feature: Committed outward TLS algorithm policy
     Then every HTTPS listener for host "policy-{{test_id}}.example.com" refuses the restricted peer trusting resource directory "tls_first"
     When these Plexus statements are executed on the leader node
       """
-      ALTER CLUSTER SET TLS_CIPHER_SUITES = ('fips', 'TLS13_CHACHA20_POLY1305_SHA256'), TLS_KEY_EXCHANGE_GROUPS = ('fips', 'X25519');
+      ALTER CLUSTER SET OUTWARD_TLS_CIPHER_SUITES = ('fips', 'TLS13_CHACHA20_POLY1305_SHA256'), OUTWARD_TLS_KEY_EXCHANGE_GROUPS = ('fips', 'X25519');
       """
     Then every HTTPS listener for host "policy-{{test_id}}.example.com" accepts the restricted peer trusting resource directory "tls_first"
     When these Plexus commands are executed through the client on the leader node
@@ -212,7 +212,7 @@ Feature: Committed outward TLS algorithm policy
     And every HTTPS listener for host "policy-{{test_id}}.example.com" accepts the restricted peer trusting resource directory "tls_next"
     When these Plexus statements are executed on the leader node
       """
-      ALTER CLUSTER SET TLS_CIPHER_SUITES = ('fips'), TLS_KEY_EXCHANGE_GROUPS = ('fips');
+      ALTER CLUSTER SET OUTWARD_TLS_CIPHER_SUITES = ('fips'), OUTWARD_TLS_KEY_EXCHANGE_GROUPS = ('fips');
       """
     Then every HTTPS listener for host "policy-{{test_id}}.example.com" refuses the restricted peer trusting resource directory "tls_next"
 
@@ -222,11 +222,11 @@ Feature: Committed outward TLS algorithm policy
       | 3            |
 
   Scenario Outline: A cluster forms with an outward-only ChaCha20 policy on <cluster_size> nodes
-    Given node-1 starts with tls-cipher-suites = TLS13_CHACHA20_POLY1305_SHA256
-    And node-1 starts with tls-key-exchange-groups = X25519
+    Given node-1 starts with outward-tls-cipher-suites = TLS13_CHACHA20_POLY1305_SHA256
+    And node-1 starts with outward-tls-key-exchange-groups = X25519
     And a <cluster_size> node nervix cluster is started
-    Then node "node-1" eventually reports status containing "tls-cipher-suites committed=('TLS13_CHACHA20_POLY1305_SHA256')"
-    And node "node-<cluster_size>" eventually reports status containing "node=node-<cluster_size> tls-key-exchange-groups running=('X25519')"
+    Then node "node-1" eventually reports status containing "outward-tls-cipher-suites committed=('TLS13_CHACHA20_POLY1305_SHA256')"
+    And node "node-<cluster_size>" eventually reports status containing "node=node-<cluster_size> outward-tls-key-exchange-groups running=('X25519')"
 
     Examples:
       | cluster_size |

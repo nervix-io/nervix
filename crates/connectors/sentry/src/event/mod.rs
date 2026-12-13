@@ -412,6 +412,7 @@ impl RecordEmitter for SentryEventEmitter {
                 fields: Default::default(),
                 occurred_at,
                 external_code: None,
+                retry_after: None,
             }
         })
     }

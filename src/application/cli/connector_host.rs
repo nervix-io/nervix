@@ -36,7 +36,7 @@ pub struct ConnectorHostArgs {
     pub connector_retry_jitter_percent: Option<u8>,
     #[arg(long = KafkaDomainAssignmentRetry::NAME, env = "NERVIX_KAFKA_DOMAIN_ASSIGNMENT_RETRY", help = format!("Retry cadence while a Kafka domain assignment is unavailable. Default: {}", humantime::format_duration(KafkaDomainAssignmentRetry::default_value(&()))))]
     pub kafka_domain_assignment_retry: Option<HumanDuration>,
-    #[arg(long = PartitionTopologyPollInterval::NAME, env = "NERVIX_PARTITION_TOPOLOGY_POLL_INTERVAL", help = format!("Pulsar partition inspection and leader-owned topology observer reconciliation cadence. Kafka inspection follows control-plane-kafka-partition-watch-interval. Default: {}", humantime::format_duration(PartitionTopologyPollInterval::default_value(&()))))]
+    #[arg(long = PartitionTopologyPollInterval::NAME, env = "NERVIX_CONNECTOR_PARTITION_TOPOLOGY_POLL_INTERVAL", help = format!("Pulsar partition inspection and leader-owned topology observer reconciliation cadence. Kafka inspection follows control-plane-kafka-partition-watch-interval. Default: {}", humantime::format_duration(PartitionTopologyPollInterval::default_value(&()))))]
     pub partition_topology_poll_interval: Option<HumanDuration>,
     #[arg(long = SyslogIntakeQueueCapacity::NAME, env = "NERVIX_SYSLOG_INTAKE_QUEUE_CAPACITY", help = format!("Frames queued between stream connections and the Syslog ingestor. Default: {}", SyslogIntakeQueueCapacity::default_value(&())))]
     pub syslog_intake_queue_capacity: Option<NonZeroUsize>,

@@ -215,6 +215,7 @@ pub(super) fn raised_message_error<Class>(
         fields: SortedSet::from_unsorted(fields.into_iter().collect()),
         occurred_at: execution_now,
         external_code: None,
+        retry_after: None,
     }
 }
 

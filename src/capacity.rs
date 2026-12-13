@@ -67,7 +67,7 @@ impl SettingDefinition for CpuCount {
     type Context = ();
     type Error = CapacitySettingsError;
 
-    const NAME: &'static str = "cpu-count";
+    const NAME: &'static str = "node-cpu-count";
     const DERIVATION: Option<&'static str> =
         Some("the process's cgroup-aware available parallelism");
 
@@ -104,7 +104,7 @@ impl SettingDefinition for MemoryLimit {
     type Context = ();
     type Error = CapacitySettingsError;
 
-    const NAME: &'static str = "memory-limit";
+    const NAME: &'static str = "node-memory-limit";
     const DERIVATION: Option<&'static str> = Some(
         "the smallest memory limit of the node's control group and its ancestors, or its physical \
          memory when no limit is smaller",
@@ -132,7 +132,7 @@ impl SettingDefinition for NodeDetectionTimeout {
     type Context = ();
     type Error = CapacitySettingsError;
 
-    const NAME: &'static str = "node-detection-timeout";
+    const NAME: &'static str = "node-property-detection-timeout";
     const DERIVATION: Option<&'static str> = None;
 
     fn default_value(_: &()) -> Duration {
@@ -236,7 +236,7 @@ pub enum NodeMemory {
     /// The operating system reported it.
     Detected(ByteUnit),
     /// Neither gave one. Data and the extras are shares of the node's memory, so the node
-    /// refuses to start and names `memory-limit`.
+    /// refuses to start and names `node-memory-limit`.
     Unknown,
 }
 
@@ -334,7 +334,7 @@ mod tests {
             .expect_err("no memory is no limit");
         assert_eq!(
             format!("{refused:#}"),
-            "memory-limit must be greater than zero"
+            "node-memory-limit must be greater than zero"
         );
     }
 
@@ -344,7 +344,7 @@ mod tests {
             .expect_err("no time is no deadline");
         assert_eq!(
             format!("{refused:#}"),
-            "node-detection-timeout must be greater than zero"
+            "node-property-detection-timeout must be greater than zero"
         );
         let defaulted = CapacitySettings::resolve(None, None, None).expect("defaults are valid");
         assert_eq!(defaulted.detection_timeout(), Duration::from_secs(30));

@@ -438,7 +438,7 @@ fn infrastructure_lines(record: &NodeCapabilityRecord) -> Vec<String> {
         dns.concurrent_lookups
     ));
     for (name, database) in [
-        ("database", claim.node_database),
+        ("node database", claim.node_database),
         ("raft database", claim.consensus_database),
     ] {
         lines.push(format!(
@@ -574,10 +574,10 @@ fn capability_line(record: &NodeCapabilityRecord) -> String {
         .collect::<Vec<_>>()
         .join(" ");
     format!(
-        "  capabilities: committed {} cpu-count={cpu} memory-bytes={memory} \
+        "  capabilities: committed {} node-cpu-count={cpu} memory-bytes={memory} \
          database-volume-bytes={} execution-data-path-permits={} execution-password-permits={} \
          execution-control-permits={} {}={} {}={} {}={} {}={} {}={} {} {} {} {} \
-         shutdown-timeout={} task-grace-period={} listeners={:?} {operational}",
+         shutdown-timeout={} shutdown-task-grace-period={} listeners={:?} {operational}",
         record.identity,
         capabilities.database_volume_bytes,
         capabilities.cpu_permits.data_path,
@@ -974,7 +974,7 @@ mod tests {
         let lines = description.lines();
         assert!(lines.contains(&capability_line(&first)));
         assert!(capability_line(&first).contains(
-            "cpu-count=unknown memory-bytes=8589934592 database-volume-bytes=1099511627776 "
+            "node-cpu-count=unknown memory-bytes=8589934592 database-volume-bytes=1099511627776 "
         ));
         assert!(lines.contains(&"node: node-4 (departed)".to_string()));
         assert!(lines.contains(&capability_line(&departed)));

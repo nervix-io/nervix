@@ -149,6 +149,12 @@ impl<'a> MessageErrorProgramScope<'a> {
                 RuntimeValue::String(external_code.as_str().to_string()),
             );
         }
+        if let Some(retry_after) = error.retry_after {
+            side_inputs.insert(
+                error_field(message_error_scope::RETRY_AFTER),
+                RuntimeValue::Duration(retry_after),
+            );
+        }
         Self {
             carrier: match input.record {
                 Some(record) => record.one_row_batch(),
@@ -369,6 +375,7 @@ mod tests {
             occurred_at,
             node: NodeRef::new(ModelKind::WindowProcessor, named::<ModelName>("calculate")),
             external_code: ExternalErrorCode::new("23514"),
+            retry_after: None,
         };
         let input_schema = test_schema(&[("input_id", ParseAsType::U32)]);
         let partial_schema = test_schema(&[("total", ParseAsType::I64)]);
@@ -567,6 +574,7 @@ mod tests {
             occurred_at: Timestamp::now(),
             node: NodeRef::new(ModelKind::Emitter, named::<ModelName>("calculate")),
             external_code: None,
+            retry_after: None,
         };
         let message = RelayMessage {
             key: None,
@@ -652,6 +660,7 @@ mod tests {
             occurred_at: Timestamp::now(),
             node: NodeRef::new(ModelKind::Emitter, named::<ModelName>("calculate")),
             external_code: None,
+            retry_after: None,
         };
         let state_schema = test_schema(&[("plan", ParseAsType::String)]);
         let materialized_specs = HashMap::from_iter([(

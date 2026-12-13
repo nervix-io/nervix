@@ -16,8 +16,8 @@
 #   reverted   after the `fips` policy is committed again, every node runs it and refuses the probe
 
 # shellcheck disable=SC2034
-outward_tls_permissive_statement="ALTER CLUSTER SET TLS_CIPHER_SUITES = ('fips', 'TLS13_CHACHA20_POLY1305_SHA256'), TLS_KEY_EXCHANGE_GROUPS = ('fips', 'X25519');"
-outward_tls_fips_statement="ALTER CLUSTER SET TLS_CIPHER_SUITES = ('fips'), TLS_KEY_EXCHANGE_GROUPS = ('fips');"
+outward_tls_permissive_statement="ALTER CLUSTER SET OUTWARD_TLS_CIPHER_SUITES = ('fips', 'TLS13_CHACHA20_POLY1305_SHA256'), OUTWARD_TLS_KEY_EXCHANGE_GROUPS = ('fips', 'X25519');"
+outward_tls_fips_statement="ALTER CLUSTER SET OUTWARD_TLS_CIPHER_SUITES = ('fips'), OUTWARD_TLS_KEY_EXCHANGE_GROUPS = ('fips');"
 # The answer of an acknowledged ALTER CLUSTER SET, sent once the leader applied the new revision.
 outward_tls_acknowledgement='cluster parameters changed'
 

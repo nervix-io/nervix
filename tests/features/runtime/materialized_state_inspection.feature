@@ -595,9 +595,9 @@ Feature: Bounded typed materialized relay inspection
     And the production sticky scheduler is configured
     # The read waits for as long as the scenario holds the memory it needs, so its own deadline
     # ends none of the waits below.
-    And node-1 starts with inspection-read-timeout = 10m
-    And node-2 starts with inspection-read-timeout = 10m
-    And node-3 starts with inspection-read-timeout = 10m
+    And node-1 starts with state-inspection-read-timeout = 10m
+    And node-2 starts with state-inspection-read-timeout = 10m
+    And node-3 starts with state-inspection-read-timeout = 10m
     And a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus commands
       """

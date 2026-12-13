@@ -753,7 +753,7 @@ A scenario binary built for the `deloxide` mode, which `just test-deloxide`, `ju
 deadlock diagnostics in `main`, right after it configures the lifecycle of its test dependencies and
 before it builds its runtime, so its one detector is installed before any tracked lock or runtime
 worker exists and every in-process node shares it; the helper process that holds a dependency
-container open starts its own. It records its evidence in `NERVIX_DEADLOCK_EVIDENCE` when that is
+container open starts its own. It records its evidence in `NERVIX_DEADLOCK_EVIDENCE_DIRECTORY` when that is
 set. A binary whose diagnostics cannot start exits with status `4` before any scenario runs, and the
 first active deadlock any of its tracked locks reports ends the whole run with status `3`, its
 description on standard error. A server child started with the fixture's deadlock evidence option
@@ -3710,7 +3710,7 @@ goes back with the scenario's other fixture ports at the end of cleanup.
 ## gRPC Receivers
 
 The node trace-export scenarios start one or three real server processes with a collector
-endpoint, given as `--otel-otlp-endpoint` or as its environment twin, separate service names and
+endpoint, given as `--node-trace-export-otlp-endpoint` or as its environment twin, separate service names and
 the scenario's DNS configuration. One scenario also sets every OpenTelemetry environment variable
 and requires that none of them reaches the export. A local gRPC collector captures their
 OTLP trace requests; the steps decode the current trace schema and require spans from every node
@@ -4618,7 +4618,7 @@ Cucumber's relative input glob walks the entire working directory, including bui
 before starting any scenario. The absolute input glob matches the exact file in its containing
 directory. Argument boundaries, including a scenario name with spaces, are preserved. Each attempt
 retains its output under `target/deloxide/focused/<selection>/run.*` and rejects an empty scenario
-selection. It records detector evidence there unless `NERVIX_DEADLOCK_EVIDENCE` names another
+selection. It records detector evidence there unless `NERVIX_DEADLOCK_EVIDENCE_DIRECTORY` names another
 directory. Use a fresh evidence directory for each run and retain the standard output, scenario
 log and suite summary together. The complete lane remains the entry point for inventory accounting
 and diagnostic evidence qualification.
@@ -5065,7 +5065,7 @@ CLI, formatter and paced-simulation tool builds. The full scenario entry point r
 
 ### Password Policy In Fixtures
 
-Fresh in-process scenario clusters explicitly seed `PASSWORD_ITERATIONS=1` through the real
+Fresh in-process scenario clusters explicitly seed `USER_PASSWORD_PBKDF2_ITERATIONS=1` through the real
 bootstrap setting. Joining and returning nodes use the committed record. Service unit fixtures
 seed the same explicit low cost. Product builds retain the setting definition's 210,000 default;
 there is no algorithm-cost branch selected by the testing feature. The password-credential

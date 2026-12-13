@@ -352,7 +352,7 @@ pub(super) fn rate_limit_sequence<'src>()
         .boxed()
 }
 
-/// A `RATE LIMIT` written where its entity cannot hold its source back in the delivery mode the
+/// A `RATE LIMIT` written where its entity cannot honor one in the delivery mode the
 /// statement names. Its first keyword is read without a label, so a parse that reaches it refuses
 /// the clause by name, and completion, which offers only labelled expectations, never offers it.
 pub(super) fn refused_rate_limit<'src, R>(
@@ -366,8 +366,8 @@ where
 }
 
 /// What may follow `MODE <mode>` in the body of an entity `S` whose statement names the delivery
-/// mode `delivery`: any number of `RATE LIMIT` clauses where `S` declares the mode holds its source
-/// back, and otherwise none, refusing one written by name.
+/// mode `delivery`: any number of `RATE LIMIT` clauses where it holds or throttles, and otherwise
+/// none, refusing one written by name.
 pub(super) fn rate_limits_in<'src, S: IngestorEntityModel>(
     delivery: IngestDeliveryKind,
 ) -> Boxed<'src, 'src, &'src [Token], RateLimits, extra::Err<ParseError<'src>>> {

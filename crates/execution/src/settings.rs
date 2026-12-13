@@ -186,7 +186,7 @@ macro_rules! memory_setting {
 }
 
 /// Data and the four extras together: the most the node's graphs can hold. The node's memory is
-/// `memory-limit`'s value; a node whose memory is unknown is refused at startup before this
+/// `node-memory-limit`'s value; a node whose memory is unknown is refused at startup before this
 /// default is used, so the default for unknown memory serves a standalone executor alone.
 pub struct GraphMemory;
 
@@ -197,8 +197,8 @@ impl SettingDefinition for GraphMemory {
     type Error = ExecutionConfigError;
     const NAME: &'static str = "execution-graph-memory-bytes";
     const DERIVATION: Option<&'static str> = Some(
-        "70% of the node's memory, memory-limit's value; 320 MiB for a standalone executor, whose \
-         memory is unknown",
+        "70% of the node's memory, node-memory-limit's value; 320 MiB for a standalone executor, \
+         whose memory is unknown",
     );
     fn default_value(memory: &Self::Context) -> ByteUnit {
         match memory {

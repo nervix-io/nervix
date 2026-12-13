@@ -394,14 +394,14 @@ impl Preflight<'_> {
     }
 }
 
-/// The node's memory, which Data and the extras are shares of. A node whose memory nothing names, the
-/// platform or `memory-limit`, cannot size them, so it refuses to start and names the setting to
-/// supply.
+/// The node's memory, which Data and the extras are shares of. A node whose memory nothing names,
+/// the platform or `node-memory-limit`, cannot size them, so it refuses to start and names the
+/// setting to supply.
 fn known_memory(memory: NodeMemory) -> Result<std::num::NonZeroU64, Report<PreflightError>> {
     let Some(limit) = memory.limit() else {
         return Err(Report::new(PreflightError::MemoryUnknown));
     };
-    // `memory-limit` refuses zero, so only a platform that reports no memory at all gives one.
+    // `node-memory-limit` refuses zero, so only a platform that reports no memory at all gives one.
     match std::num::NonZeroU64::new(limit.as_u64()) {
         Some(bytes) => Ok(bytes),
         None => Err(Report::new(PreflightError::MemoryUnknown)),

@@ -420,7 +420,7 @@ struct ProcessorInspectionPlan {
     sections: usize,
     cursor: Option<StateInspectionCursor>,
     limits: SessionLimits,
-    /// The read's deadline: when it began plus the serving node's `inspection-read-timeout`. Each
+    /// The read's deadline: when it began plus the serving node's `state-inspection-read-timeout`. Each
     /// page's exchange and the owner's page end at it, never at a limit of their own.
     deadline: nervix_primitives::time::Instant,
 }

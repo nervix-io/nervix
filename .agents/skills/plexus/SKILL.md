@@ -167,8 +167,8 @@ commits, read [Signing In](../../../docs/src/client-tools-web-console.md#signing
 Read [Layout](../../../docs/src/client-tools-web-console.md#layout) before interpreting footer totals.
 Listener certificates are node provisioning, configured outside Plexus statements.
 For TLS algorithm choices, read [Cryptography](../../../docs/src/cryptography.md#outward-tls-policy):
-use ordered string lists with `ALTER CLUSTER SET TLS_CIPHER_SUITES = ('fips'),
-TLS_KEY_EXCHANGE_GROUPS = ('fips');`. Read that chapter before choosing exact names or aliases,
+use ordered string lists with `ALTER CLUSTER SET OUTWARD_TLS_CIPHER_SUITES = ('fips'),
+OUTWARD_TLS_KEY_EXCHANGE_GROUPS = ('fips');`. Read that chapter before choosing exact names or aliases,
 changing both lists, or promising which connector handshakes are governed. The interconnect keeps
 its fixed provider; existing connections retain their negotiation and connector trust/identity
 remain with their declared client keys.
@@ -321,7 +321,8 @@ routes before setting a count or following parametrizer partitions. Use `DESCRIB
 verify the planned instance placement.
 To cap how fast an ingestor takes from its source, read [Ingestors → Rate
 Limits](../../../docs/src/ingestors.md#rate-limits) first: write `RATE LIMIT` clauses between `MODE`
-and `ON QUIESCE` only for an entity and mode its table says holds the source back, remember that
+and `ON QUIESCE` only for an entity and mode its table says holds the source back or throttles
+excess payloads, remember that
 each instance keeps its own allowance, and give an `OF` measure an exact, required `U64` over
 payload facts, metadata and headers.
 For payload sizes, client batch row counts or peer-address keys, read [Ingestors → Payload
@@ -541,7 +542,7 @@ requirement can relocate the corresponding unit groups.
 
 During node startup, `SHOW CLUSTER STATUS;` and `DESCRIBE CLUSTER;` remain available while live cluster policy is discovered. Status reports `node.initialization=initializing` until initialization finishes; wait for `ready` before policy-dependent commands or transfers.
 
-Use `ALTER CLUSTER SET NODE_UNAVAILABILITY_TIMEOUT = 15s, STATE_SNAPSHOT_INTERVAL = 250ms;`
+Use `ALTER CLUSTER SET NODE_UNAVAILABILITY_TIMEOUT = 15s, RUNTIME_STATE_SNAPSHOT_INTERVAL = 250ms;`
 for committed Nervix cluster policy changes. Keep it outside domain transactions; it needs no
 selected domain. Read `Domains And Time` → `Duration Literals` for duration spelling, and
 `Node Settings` for the complete parameter set, one assignment per parameter, positive duration
@@ -553,7 +554,7 @@ A resource byte quota above any admitted node's committed `database-volume-bytes
 raise the timeout before lengthening a node's interval.
 Seed flags belong only to the first bootstrap, including when their value equals the default.
 Later starts, including the returning bootstrap node, omit them.
-`HTTP_HEADER_FIELDS` ranges from 1 to 16,384, leaving capacity for client and transport headers. Committed header byte and field caps also protect
+`CONNECTOR_HTTP_REQUEST_MAX_HEADER_FIELDS` ranges from 1 to 16,384, leaving capacity for client and transport headers. Committed header byte and field caps also protect
 literal HTTP polling headers, at model creation and when a later cap is lowered.
 
 ## Preserve Plexus semantics

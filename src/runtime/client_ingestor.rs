@@ -1911,7 +1911,7 @@ impl AdmissionWorker {
                         actual_utc_now(),
                     ));
                 }
-                AllowanceDecision::WaitUntil(until) => until,
+                AllowanceDecision::WaitUntil { until, .. } => until,
             };
             if held_since.is_none() {
                 held_since = Some(Instant::now());
