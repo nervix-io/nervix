@@ -81,6 +81,13 @@ pub enum DataKind {
 }
 
 /// How many kinds of request there are.
+#[cfg_attr(
+    nervix_lint,
+    nervix::constant(
+        fixed,
+        reason = "counts the variants of DataKind, one per kind of request"
+    )
+)]
 const KINDS: usize = DataKind::ALL.len();
 
 impl DataKind {
@@ -185,6 +192,13 @@ pub enum DataExtra {
 }
 
 /// How many extras there are.
+#[cfg_attr(
+    nervix_lint,
+    nervix::constant(
+        fixed,
+        reason = "counts the variants of DataExtra, one per extra beyond Data"
+    )
+)]
 const EXTRAS: usize = DataExtra::ALL.len();
 
 impl DataExtra {
@@ -489,6 +503,18 @@ impl DataRequest<'_> {
 }
 
 /// The node's total of the memory its graphs hold, and the admission that limits it.
+#[cfg_attr(
+    nervix_lint,
+    nervix::context(
+        bounded,
+        reason = "a reservation the lock-free compare-and-swap cannot grant, a release that finds \
+                  requests waiting and an engagement that lets them through decide under the \
+                  node's admission lock",
+        key = "one node's total",
+        bound = "one synchronous decision over the waiting lines, with at most one waiter's lock \
+                 inside it for each grant it hands, and no guard held across an await"
+    )
+)]
 #[derive(Debug)]
 pub(crate) struct NodeTotal {
     fence: Fence,
@@ -543,6 +569,17 @@ impl Fence {
 }
 
 /// The limit on one node's total, the extras' use and the requests that wait.
+#[cfg_attr(
+    nervix_lint,
+    nervix::context(
+        bounded,
+        reason = "serving the waiting lines hands each grant to its request under that request's \
+                  own lock, inside the admission lock",
+        key = "one node's total",
+        bound = "one waiter's lock for each grant handed, taken inside the admission lock and \
+                 released before the next"
+    )
+)]
 #[derive(Debug)]
 struct Admission {
     limits: DataLimits,
@@ -657,6 +694,13 @@ impl NodeTotal {
     }
 
     /// What the total holds against its limit now, or `None` on a total with no limit.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            observer,
+            reason = "reports what the node's total holds against Data, for metrics and DESCRIBE"
+        )
+    )]
     pub(crate) fn snapshot(&self) -> Option<DataSnapshot> {
         let admission = self.admission.as_ref()?;
         Some(admission.snapshot(&self.fence))
@@ -769,6 +813,17 @@ impl NodeTotal {
 
 /// A waiting request's place in line. It gives back its place, or its grant if the admission made
 /// one its request did not take, when the request is dropped.
+#[cfg_attr(
+    nervix_lint,
+    nervix::context(
+        bounded,
+        reason = "a waiting request takes its own grant, or gives back its place or its grant \
+                  when it is dropped",
+        key = "one waiting request",
+        bound = "one transition of its waiter's state, taken alone or inside the admission lock, \
+                 and never held across an await"
+    )
+)]
 struct Place<'a> {
     total: &'a NodeTotal,
     admission: &'a Admission,
@@ -1080,6 +1135,13 @@ impl Admission {
         true
     }
 
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            observer,
+            reason = "reports what the node's total holds against Data, for metrics and DESCRIBE"
+        )
+    )]
     fn snapshot(&self, fence: &Fence) -> DataSnapshot {
         let mut state = self.state.lock();
         let total_bytes = fence.total.load(Ordering::Acquire);
