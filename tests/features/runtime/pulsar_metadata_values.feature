@@ -23,7 +23,7 @@ Feature: Pulsar transport metadata values
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( seq integer );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE RELAY events SCHEMA observed UNPARAMETRIZED;
-      CREATE PULSAR CLIENT source CONFIG { 'addr' = '{{pulsar_addr}}' };
+      CREATE PULSAR CLIENT source CONFIG { 'addr' = '{{pulsar_addr}}', 'max_message_size' = 1048576 };
       CREATE PULSAR TOPIC INGESTOR records FROM source TOPIC 'values_{{test_id}}'
         SUBSCRIPTION 'values_{{test_id}}' PROVISIONED TYPE SHARED MODE <mode>
         ON QUIESCE SUSPEND DECODE USING event_codec TIMESTAMP AT metadata.publish_time
@@ -83,7 +83,7 @@ Feature: Pulsar transport metadata values
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY events SCHEMA timed PARAMETRIZED BY by_tenant;
       CREATE RELAY summaries SCHEMA summary PARAMETRIZED BY by_tenant;
-      CREATE PULSAR CLIENT source CONFIG { 'addr' = '{{pulsar_addr}}' };
+      CREATE PULSAR CLIENT source CONFIG { 'addr' = '{{pulsar_addr}}', 'max_message_size' = 1048576 };
       CREATE PULSAR TOPIC INGESTOR records FROM source TOPIC 'windows_{{test_id}}'
         SUBSCRIPTION 'windows_{{test_id}}' PROVISIONED TYPE SHARED MODE NO ACK
         ON QUIESCE SUSPEND DECODE USING event_codec TIMESTAMP AT metadata.event_time
@@ -144,7 +144,7 @@ Feature: Pulsar transport metadata values
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( seq integer );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE RELAY events SCHEMA observed UNPARAMETRIZED;
-      CREATE PULSAR CLIENT source CONFIG { 'addr' = '{{pulsar_addr}}' };
+      CREATE PULSAR CLIENT source CONFIG { 'addr' = '{{pulsar_addr}}', 'max_message_size' = 1048576 };
       CREATE PULSAR TOPIC INGESTOR records FROM source TOPIC 'redelivery_{{test_id}}'
         SUBSCRIPTION 'redelivery_{{test_id}}' PROVISIONED TYPE SHARED
         MODE ACK SEQUENTIAL ACK TIMEOUT 2s RETRY POLICY BACKOFF 100ms MAX 1s

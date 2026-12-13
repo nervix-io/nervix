@@ -343,7 +343,7 @@ Feature: Pulsar subscription types
       CREATE WIRE JSON SCHEMA item_wire MODE STRICT (user_id integer);
       CREATE WIRE JSON CODEC item_codec FROM WIRE SCHEMA item_wire TO SCHEMA item;
       CREATE RELAY output SCHEMA item UNPARAMETRIZED;
-      CREATE PULSAR CLIENT broker CONFIG {'addr' = 'pulsar://127.0.0.1:1'};
+      CREATE PULSAR CLIENT broker CONFIG {'addr' = 'pulsar://127.0.0.1:1', 'max_message_size' = 1048576};
       CREATE PULSAR TOPIC INGESTOR events FROM broker TOPIC 'events'
         SUBSCRIPTION 'readers' PROVISIONED TYPE SHARED INSTANCES 2 MODE NO ACK ON QUIESCE SUSPEND
         DECODE USING item_codec TO output INHERIT ALL UNPARAMETRIZED
