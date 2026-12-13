@@ -74,6 +74,25 @@ def with_server_image(documents: str, image: str) -> dict:
     return {"apiVersion": "v1", "kind": "List", "items": items}
 
 
+def example_password(manifest: dict) -> str:
+    # The example's Secret is the one statement of the initial password. The check signs in with
+    # the value the operator hands to the bootstrap node, never a second copy of it.
+    spec = next(item["spec"] for item in manifest["items"] if item["kind"] == "NervixCluster")
+    reference = spec.get("initialUserPasswordSecretRef")
+    if not isinstance(reference, dict):
+        raise ValueError("the shipped example must name its initial password Secret")
+    secrets = [
+        item for item in manifest["items"]
+        if item["kind"] == "Secret" and item.get("metadata", {}).get("name") == reference.get("name")
+    ]
+    if len(secrets) != 1:
+        raise ValueError("the shipped example must contain exactly one Secret its cluster names")
+    password = secrets[0].get("stringData", {}).get(reference.get("key"))
+    if not isinstance(password, str) or not password:
+        raise ValueError("the shipped example's Secret must hold the initial password under its named key")
+    return password
+
+
 def example_node_tags(manifest: dict) -> dict[str, dict[str, str]]:
     spec = next(item["spec"] for item in manifest["items"] if item["kind"] == "NervixCluster")
     common = spec.get("nodeTags", {})
@@ -202,11 +221,11 @@ class DeploymentCheck:
         self.save("pods.json", pods)
         return pods_ready(pods, image)
 
-    def public_status(self, image: str, endpoint: str) -> bool:
+    def public_status(self, image: str, endpoint: str, password: str) -> bool:
         status = self.command(
             "docker", "run", "--rm", "--name", self.cli_container, "--network", "host",
             "--entrypoint", "/usr/local/bin/nervix-cli", image, "--server", endpoint,
-            "--password", "nervix", "--command", "SHOW CLUSTER STATUS;", timeout=45, required=False,
+            "--password", password, "--command", "SHOW CLUSTER STATUS;", timeout=45, required=False,
         )
         (self.output / "cluster-status.txt").write_text(status.stdout + status.stderr)
         return status.returncode == 0 and cluster_ready(status.stdout)
@@ -230,11 +249,11 @@ class DeploymentCheck:
             observations[pod] = {"http_8080": int(http.stdout), "https_8443_tcp": "connected"}
         self.save("endpoint-listeners.json", observations)
 
-    def public_policy(self, image: str, endpoint: str, phase: str) -> bool:
+    def public_policy(self, image: str, endpoint: str, password: str, phase: str) -> bool:
         description = self.command(
             "docker", "run", "--rm", "--name", self.cli_container, "--network", "host",
             "--entrypoint", "/usr/local/bin/nervix-cli", image, "--server", endpoint,
-            "--password", "nervix", "--command", "DESCRIBE CLUSTER;", timeout=45, required=False,
+            "--password", password, "--command", "DESCRIBE CLUSTER;", timeout=45, required=False,
         )
         (self.output / f"replica-policy-{phase}.txt").write_text(description.stdout + description.stderr)
         if description.returncode != 0:
@@ -246,12 +265,12 @@ class DeploymentCheck:
             self.policy_revision = revision
         return revision == self.policy_revision
 
-    def public_node_tags(self, image: str, endpoint: str, phase: str,
+    def public_node_tags(self, image: str, endpoint: str, password: str, phase: str,
                          expected: dict[str, dict[str, str]]) -> bool:
         inspection = self.command(
             "docker", "run", "--rm", "--name", self.cli_container, "--network", "host",
             "--entrypoint", "/usr/local/bin/nervix-cli", image, "--server", endpoint,
-            "--password", "nervix", "--command", "SHOW NODES FORMAT JSON;", timeout=45, required=False,
+            "--password", password, "--command", "SHOW NODES FORMAT JSON;", timeout=45, required=False,
         )
         (self.output / f"node-tags-{phase}.json").write_text(inspection.stdout)
         return inspection.returncode == 0 and node_tags_match(inspection.stdout, expected)
@@ -298,6 +317,7 @@ class DeploymentCheck:
                                str(self.source / "examples/nervix-cluster.yaml"), "-o", "json")
         manifest = with_server_image(example.stdout, image)
         expected_tags = example_node_tags(manifest)
+        password = example_password(manifest)
         self.save("deployment.json", manifest)
         self.save("expected-node-tags.json", expected_tags)
         self.kubectl("apply", "-f", str(self.output / "deployment.json"))
@@ -306,12 +326,12 @@ class DeploymentCheck:
         self.wait("three ready pods on the tested image", lambda: self.ready(image), 120)
         address = self.command("minikube", "-p", self.profile, "ip").stdout.strip()
         endpoint = f"http://{address}:31390"
-        self.wait("public three-voter cluster status", lambda: self.public_status(image, endpoint), 120)
+        self.wait("public three-voter cluster status", lambda: self.public_status(image, endpoint, password), 120)
         self.check_endpoint_listeners()
         self.wait("replica count 2 committed and running on every node",
-                  lambda: self.public_policy(image, endpoint, "before-restart"), 120)
+                  lambda: self.public_policy(image, endpoint, password, "before-restart"), 120)
         self.wait("every live node has the example's committed tags",
-                  lambda: self.public_node_tags(image, endpoint, "before-restart", expected_tags), 120)
+                  lambda: self.public_node_tags(image, endpoint, password, "before-restart", expected_tags), 120)
 
         pod = json.loads(self.kubectl("-n", "nervix", "get", "pod/nervix-0", "-o", "json").stdout)
         claim = json.loads(self.kubectl("-n", "nervix", "get", "pvc/data-nervix-0", "-o", "json").stdout)
@@ -325,11 +345,11 @@ class DeploymentCheck:
         self.wait("bootstrap pod replaced on its volume with all three pods ready",
                   lambda: self.bootstrap_restarted(image, uid, claim_uid), 300)
         self.wait("public three-voter cluster status after bootstrap restart",
-                  lambda: self.public_status(image, endpoint), 120)
+                  lambda: self.public_status(image, endpoint, password), 120)
         self.wait("every node keeps the replica policy and its committed revision after bootstrap restart",
-                  lambda: self.public_policy(image, endpoint, "after-restart"), 120)
+                  lambda: self.public_policy(image, endpoint, password, "after-restart"), 120)
         self.wait("every live node has the example's committed tags after bootstrap restart",
-                  lambda: self.public_node_tags(image, endpoint, "after-restart", expected_tags), 120)
+                  lambda: self.public_node_tags(image, endpoint, password, "after-restart", expected_tags), 120)
 
     def diagnostics(self) -> None:
         if not self.started:

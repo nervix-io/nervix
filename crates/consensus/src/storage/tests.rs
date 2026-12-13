@@ -1645,7 +1645,11 @@ async fn snapshots_recover_state_and_snapshot_metadata_atomically() -> TestResul
     domain.labels = labels.clone();
     let user = crate::UserRecord {
         name: nervix_models::UserName::parse("operator")?,
-        password_credential: nervix_models::PasswordCredential::from_parts(10, [11; 16], [17; 64])?,
+        password_credential: nervix_models::PasswordCredential::from_parts(
+            nervix_models::PasswordIterations::MINIMUM,
+            [11; 16],
+            [17; 64],
+        )?,
         labels: labels.clone(),
     };
     let commands = [
