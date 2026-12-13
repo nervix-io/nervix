@@ -1410,7 +1410,7 @@ fn parametrized_entrypoint_batch_reports_structural_input_errors() {
 
 #[nervix_primitives::test]
 async fn parametrized_entrypoint_batch_groups_and_filters_each_branch() {
-    let batch = EntrypointDispatchBatch::from_inputs(vec![
+    let mut batch = EntrypointDispatchBatch::from_inputs(vec![
         parametrized_input("acme", 1),
         parametrized_input("beta", 2),
         parametrized_input("acme", 3),
@@ -1437,14 +1437,20 @@ async fn parametrized_entrypoint_batch_groups_and_filters_each_branch() {
     );
 
     let invalid_selection = RoutedBranchSelection {
-        key: string_branch_key("tenant", "missing"),
-        rows: vec![3],
+        key: string_branch_key("tenant", "beta"),
+        rows: vec![1, 3],
     };
+    let (other_acks, other_completion) = AckSet::root();
+    let (failed_acks, failed_completion) = AckSet::root();
+    batch.acks[0] = other_acks.clone();
+    batch.acks[1] = failed_acks;
     let invalid = expect_failure(
-        batch.filter_branch(invalid_selection, BranchAckBoundary::Preserve),
+        batch.filter_branch(
+            invalid_selection,
+            BranchAckBoundary::Reingestor(AckMode::Attached),
+        ),
         "a branch selection cannot address a missing row",
     );
-    assert_eq!(invalid.preserved.len(), 3);
     assert!(matches!(
         invalid.error.current_context(),
         IngestGroupError::BranchSelectionRowOutOfBounds {
@@ -1452,6 +1458,52 @@ async fn parametrized_entrypoint_batch_groups_and_filters_each_branch() {
             batch_rows: 3,
         }
     ));
+    for acks in invalid.preserved {
+        acks.no_ack("the selected branch failed");
+    }
+    other_acks.ack_success();
+    assert_eq!(other_completion.wait().await, AckOutcome::Ack);
+    assert_eq!(
+        failed_completion.wait().await,
+        AckOutcome::NoAck("the selected branch failed".into())
+    );
+
+    let mut contiguous = EntrypointDispatchBatch::from_inputs(vec![
+        parametrized_input("acme", 1),
+        parametrized_input("beta", 2),
+    ])
+    .expect("compatible branch inputs must concatenate");
+    let (other_acks, other_completion) = AckSet::root();
+    let (failed_acks, failed_completion) = AckSet::root();
+    contiguous.acks[0] = other_acks.clone();
+    contiguous.acks[1] = failed_acks;
+    let invalid = expect_failure(
+        contiguous.filter_branch(
+            RoutedBranchSelection {
+                key: string_branch_key("tenant", "beta"),
+                rows: vec![1, 2],
+            },
+            BranchAckBoundary::Reingestor(AckMode::Attached),
+        ),
+        "a contiguous branch selection cannot address a missing row",
+    );
+    assert!(matches!(
+        invalid.error.current_context(),
+        IngestGroupError::BranchSelectionRowOutOfBounds {
+            row: 2,
+            batch_rows: 2,
+        }
+    ));
+    assert_eq!(invalid.preserved.len(), 1);
+    for acks in invalid.preserved {
+        acks.no_ack("the selected branch failed");
+    }
+    other_acks.ack_success();
+    assert_eq!(other_completion.wait().await, AckOutcome::Ack);
+    assert_eq!(
+        failed_completion.wait().await,
+        AckOutcome::NoAck("the selected branch failed".into())
+    );
 
     let mut malformed = EntrypointDispatchBatch::from_inputs(vec![parametrized_input("acme", 1)])
         .expect("the fixture input must build");

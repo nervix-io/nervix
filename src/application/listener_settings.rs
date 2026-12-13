@@ -28,11 +28,15 @@ use ubyte::ByteUnit;
 pub enum ListenerSettingsError {
     #[error("{name} must be positive and fit the listener implementation")]
     Invalid { name: &'static str },
-    #[error("listener buffer capacity must be at least 8192 bytes")]
+    #[error("{name} must be at least 8192 bytes", name = BufferBytes::NAME)]
     BufferTooSmall,
     #[error("listener accept retry delay is invalid")]
     AcceptRetryDelay,
-    #[error("HTTP body and read scratch exceed the intake memory budget of {capacity} bytes")]
+    #[error(
+        "HTTP input configured by {body} and {buffer} exceeds the intake memory budget of {capacity} bytes",
+        body = HttpBodyBytes::NAME,
+        buffer = BufferBytes::NAME
+    )]
     InputExceedsMemory { capacity: u64 },
     #[error("{name} must be from {minimum} through {maximum} bytes")]
     Http2Window {
@@ -89,7 +93,7 @@ macro_rules! definition {
 
 definition!(
     MaxConnections,
-    "listener-max-connections",
+    "public-listener-max-connections",
     u32,
     1024,
     |v: &u32| *v > 0
@@ -99,7 +103,7 @@ definition!(
 
 definition!(
     HeaderBytes,
-    "listener-header-bytes",
+    "public-listener-http1-max-header-bytes",
     ByteUnit,
     ByteUnit::Byte(16384),
     |v: &ByteUnit| v.as_u64() > 0 && usize::try_from(v.as_u64()).is_ok()
@@ -121,9 +125,8 @@ const SHORTEST_HEADER_LINE_BYTES: u64 = 3;
 /// The headers the parser accepts in one HTTP/1 request head, or chunked trailer section.
 ///
 /// The parser reserves one slot per allowed header for every request it reads, so the count is
-/// held to the header lines `listener-header-bytes` can hold. A request with more headers than
-/// that already exceeds the byte bound, so the derived default refuses nothing the byte bound
-/// admits.
+/// held to the header lines `public-listener-http1-max-header-bytes` can hold. A request with more
+/// headers already exceeds the byte bound, so the derived default refuses nothing it admits.
 pub struct MaxHeaders;
 impl MaxHeaders {
     /// The most header lines `header_bytes` can hold, and at least one, so a head bound too
@@ -141,9 +144,11 @@ impl SettingDefinition for MaxHeaders {
     type Value = u32;
     type Context = ByteUnit;
     type Error = ListenerSettingsError;
-    const NAME: &'static str = "listener-max-headers";
-    const DERIVATION: Option<&'static str> =
-        Some("100, or the three-byte header lines listener-header-bytes holds when fewer");
+    const NAME: &'static str = "public-listener-http1-max-headers";
+    const DERIVATION: Option<&'static str> = Some(
+        "100, or the three-byte header lines public-listener-http1-max-header-bytes holds when \
+         fewer",
+    );
     fn default_value(header_bytes: &ByteUnit) -> u32 {
         match u32::try_from(Self::limit(*header_bytes)) {
             Ok(limit) if limit < 100 => limit,
@@ -171,7 +176,7 @@ impl SettingDefinition for MaxHeaders {
 
 definition!(
     BufferBytes,
-    "listener-buffer-bytes",
+    "public-listener-http1-buffer-bytes",
     ByteUnit,
     ByteUnit::Byte(417792),
     |v: &ByteUnit| v.as_u64() > 0 && usize::try_from(v.as_u64()).is_ok()
@@ -179,7 +184,7 @@ definition!(
 
 definition!(
     HeaderTimeout,
-    "listener-header-timeout",
+    "public-listener-http1-request-head-timeout",
     Duration,
     Duration::from_secs(30),
     |v: &Duration| !v.is_zero() && Instant::now().checked_add(*v).is_some()
@@ -187,7 +192,7 @@ definition!(
 
 definition!(
     TlsTimeout,
-    "listener-tls-timeout",
+    "public-listener-tls-handshake-timeout",
     Duration,
     Duration::from_secs(10),
     |v: &Duration| !v.is_zero() && Instant::now().checked_add(*v).is_some()
@@ -195,7 +200,7 @@ definition!(
 
 definition!(
     IdleTimeout,
-    "listener-idle-timeout",
+    "public-listener-io-idle-timeout",
     Duration,
     Duration::from_secs(60),
     |v: &Duration| !v.is_zero() && Instant::now().checked_add(*v).is_some()
@@ -203,7 +208,7 @@ definition!(
 
 definition!(
     HttpKeepalive,
-    "listener-http-keepalive",
+    "public-listener-http1-keepalive",
     bool,
     true,
     |_: &bool| true
@@ -211,7 +216,7 @@ definition!(
 
 definition!(
     HttpBodyBytes,
-    "http-body-bytes",
+    "endpoint-http-max-request-body-bytes",
     ByteUnit,
     ByteUnit::Byte(33554432),
     |v: &ByteUnit| v.as_u64() > 0 && usize::try_from(v.as_u64()).is_ok()
@@ -219,7 +224,7 @@ definition!(
 
 definition!(
     HttpBodyCopyBytes,
-    "http-body-copy-bytes",
+    "endpoint-http-request-body-copy-unit-bytes",
     ByteUnit,
     ByteUnit::Byte(64 * 1024),
     |v: &ByteUnit| v.as_u64() > 0 && usize::try_from(v.as_u64()).is_ok()
@@ -227,7 +232,7 @@ definition!(
 
 definition!(
     HttpBodyTimeout,
-    "http-body-timeout",
+    "endpoint-http-request-body-timeout",
     Duration,
     Duration::from_secs(30),
     |v: &Duration| !v.is_zero() && Instant::now().checked_add(*v).is_some()
@@ -235,7 +240,7 @@ definition!(
 
 definition!(
     HttpRefusalDrainTimeout,
-    "http-refusal-drain-timeout",
+    "public-listener-http1-refusal-drain-timeout",
     Duration,
     Duration::from_secs(5),
     |v: &Duration| !v.is_zero() && Instant::now().checked_add(*v).is_some()
@@ -243,7 +248,7 @@ definition!(
 
 definition!(
     WebsocketMessageBytes,
-    "websocket-message-bytes",
+    "endpoint-websocket-max-message-bytes",
     ByteUnit,
     ByteUnit::Byte(67108864),
     |v: &ByteUnit| v.as_u64() > 0 && usize::try_from(v.as_u64()).is_ok()
@@ -251,7 +256,7 @@ definition!(
 
 definition!(
     WebsocketFrameBytes,
-    "websocket-frame-bytes",
+    "endpoint-websocket-max-frame-bytes",
     ByteUnit,
     ByteUnit::Byte(16777216),
     |v: &ByteUnit| v.as_u64() > 0 && usize::try_from(v.as_u64()).is_ok()
@@ -260,7 +265,7 @@ definition!(
 // The bytes an endpoint or console WebSocket collects before it writes them to its connection.
 definition!(
     WebsocketWriteBufferBytes,
-    "websocket-write-buffer-bytes",
+    "public-listener-websocket-write-buffer-bytes",
     ByteUnit,
     ByteUnit::Kibibyte(128),
     |v: &ByteUnit| v.as_u64() > 0 && usize::try_from(v.as_u64()).is_ok()
@@ -427,7 +432,7 @@ const TCP_KEEPALIVE_MAX_RETRIES: u32 = 127;
 
 definition!(
     TcpKeepaliveTime,
-    "listener-tcp-keepalive-time",
+    "public-listener-tcp-keepalive-idle-time",
     Duration,
     Duration::from_secs(60),
     |v: &Duration| !v.is_zero()
@@ -437,7 +442,7 @@ definition!(
 
 definition!(
     TcpKeepaliveInterval,
-    "listener-tcp-keepalive-interval",
+    "public-listener-tcp-keepalive-probe-interval",
     Duration,
     Duration::from_secs(10),
     |v: &Duration| !v.is_zero()
@@ -447,7 +452,7 @@ definition!(
 
 definition!(
     TcpKeepaliveRetries,
-    "listener-tcp-keepalive-retries",
+    "public-listener-tcp-keepalive-probe-count",
     u32,
     3,
     |v: &u32| (1..=TCP_KEEPALIVE_MAX_RETRIES).contains(v)
@@ -728,7 +733,7 @@ impl ListenerSettings {
             .checked_add(WEBSOCKET_FRAME_HEADER_BYTES)
     }
     /// The write capacity of an endpoint WebSocket, whose messages are at most
-    /// `websocket-message-bytes`.
+    /// `endpoint-websocket-max-message-bytes`.
     pub fn endpoint_websocket_write_capacity(&self) -> usize {
         let largest_message = usize::try_from(self.websocket_message_bytes().as_u64())
             .assured("the WebSocket message setting checks usize representation");

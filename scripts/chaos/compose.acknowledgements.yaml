@@ -1,0 +1,6 @@
+services:
+  nervix-2:
+    environment:
+      NERVIX_INTERCONNECT_RELAY_BATCH_BYTES: 2KiB
+      NERVIX_EXECUTION_RELAY_ENCODED_BYTES: 2KiB
+      NERVIX_MEMORY_LIMIT: 1GiB
