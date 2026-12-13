@@ -70,7 +70,7 @@ pub(super) async fn notify_capacity(
         slots
             .acquire()
             .await
-            .map_err(|_| TransportError::ShuttingDown)
+            .map_err(|_| Report::new(TransportError::ShuttingDown))
     };
     nervix_primitives::select! {
         reset = poll_fn(|cx| notice.poll_reset(cx)) => {
