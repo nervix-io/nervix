@@ -285,7 +285,8 @@ async fn a_node_whose_memory_is_unknown_refuses_to_start_naming_the_memory_limit
     };
     assert_eq!(
         refused.current_context().to_string(),
-        "the node's memory is unknown: the platform reports none, so node-memory-limit must name it"
+        "the node's memory is unknown: the platform reports none, so node-memory-limit must name \
+         it"
     );
     assert!(!db_path.exists(), "the refusal comes before any directory");
 
