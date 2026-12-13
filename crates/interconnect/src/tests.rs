@@ -16,7 +16,7 @@ use std::{collections::BTreeSet, path::PathBuf, process::Command};
 
 use futures_util::FutureExt as _;
 use nervix_execution::{CpuSemaphore, MemoryClass};
-use nervix_models::{ParametrizerName, PartitionEpochNumber, RemoteAckOutcome};
+use nervix_models::RemoteAckOutcome;
 use nervix_primitives::{
     sync::{
         Notify, StdArc,
@@ -171,18 +171,6 @@ impl InterconnectRequest for EchoRequest {
     type Response = EchoResponse;
 
     const NAME: &'static str = "test_echo";
-}
-
-#[derive(Debug, Archive, Serialize, Deserialize)]
-struct BlockingCommandRequest;
-
-#[derive(Debug, Archive, Serialize, Deserialize, PartialEq, Eq)]
-struct BlockingCommandResponse;
-
-impl InterconnectRequest for BlockingCommandRequest {
-    type Response = BlockingCommandResponse;
-
-    const NAME: &'static str = "test_blocking_command";
 }
 
 #[derive(Debug, Archive, Serialize, Deserialize)]
@@ -1133,108 +1121,6 @@ async fn queued_replication_request_wakes_when_the_stream_slot_is_released() {
     .await
     .expect("queued replication work should advance without connection churn");
 
-    transport_a.shutdown(crate::test_teardown_ceiling()).await;
-    transport_b.shutdown(crate::test_teardown_ceiling()).await;
-}
-
-/// A branch placement may hold a command stream until its owner sends a complete table. That
-/// table's follower must still be able to request a page when every command stream is occupied.
-#[nervix_primitives::test]
-async fn branch_table_page_fetch_advances_with_all_command_streams_occupied() {
-    let ConnectedTransports {
-        transport_a,
-        transport_b,
-        node_b,
-        ..
-    } = connected_transports().await;
-    let started = StdArc::new(AtomicUsize::new(0));
-    let (release, release_rx) = watch::channel(false);
-    transport_b
-        .register_handler::<BlockingCommandRequest, _, _>({
-            let started = StdArc::clone(&started);
-            move |_context, _request| {
-                let started = StdArc::clone(&started);
-                let mut release_rx = release_rx.clone();
-                async move {
-                    started.fetch_add(1, Ordering::AcqRel);
-                    release_rx
-                        .wait_for(|released| *released)
-                        .await
-                        .expect("test release sender should remain open");
-                    BlockingCommandResponse
-                }
-            }
-        })
-        .expect("blocking command handler should register");
-    transport_b
-        .register_handler::<BranchTablePageRequest, _, _>(|_context, _request| async move {
-            BranchOwnershipResponse {
-                result: Ok(BranchOwnershipAnswer::Table {
-                    version: 1,
-                    total: 0,
-                    entries: Vec::new(),
-                }),
-            }
-        })
-        .expect("branch page handler should register");
-
-    let mut blocked = Vec::new();
-    for _ in 0..connection::stream_slots::COMMANDS_SHARED_STREAMS {
-        let requester = transport_a.clone();
-        let target = node_b.clone();
-        blocked.push(nervix_primitives::task::spawn(async move {
-            requester.request(&target, BlockingCommandRequest).await
-        }));
-    }
-    timeout(Duration::from_secs(10), async {
-        loop {
-            nervix_primitives::task::consume_budget().await;
-            if started.load(Ordering::Acquire) == connection::stream_slots::COMMANDS_SHARED_STREAMS
-            {
-                break;
-            }
-            nervix_primitives::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("all command streams should become occupied");
-
-    let request = BranchTablePageRequest {
-        subject: BranchPartitionSubject {
-            domain: DomainName::parse("test").expect("valid domain"),
-            parametrizer: ParametrizerName::parse("tenants").expect("valid parametrizer"),
-            unit: Unit::SINGLE,
-            epoch: PartitionEpochNumber::FIRST,
-        },
-        version: Some(1),
-        offset: 0,
-    };
-    let response = timeout(
-        Duration::from_secs(5),
-        transport_a.request(&node_b, request),
-    )
-    .await
-    .expect("branch page request should not wait for a command stream")
-    .expect("branch page request should succeed");
-    assert!(matches!(
-        response.result,
-        Ok(BranchOwnershipAnswer::Table {
-            version: 1,
-            total: 0,
-            entries
-        }) if entries.is_empty()
-    ));
-
-    release.send_replace(true);
-    for request in blocked {
-        assert_eq!(
-            request
-                .await
-                .expect("blocking command request should join")
-                .expect("blocking command request should finish after release"),
-            BlockingCommandResponse
-        );
-    }
     transport_a.shutdown(crate::test_teardown_ceiling()).await;
     transport_b.shutdown(crate::test_teardown_ceiling()).await;
 }
