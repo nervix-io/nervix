@@ -35,6 +35,8 @@ struct RemoteConsumerDelivery<'a> {
 }
 
 impl RelayBoundaryServices {
+    /// Delivers `batch` to each runtime consumer of `unit` on another node, encoding the body and
+    /// storing the records through `executor`, the relay unit's.
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -45,8 +47,6 @@ impl RelayBoundaryServices {
                      dispatch gate"
         )
     )]
-    /// Delivers `batch` to each runtime consumer of `unit` on another node, encoding the body and
-    /// storing the records through `executor`, the relay unit's.
     pub(super) async fn dispatch_remote_runtime_consumers(
         &self,
         domain: &DomainName,

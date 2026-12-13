@@ -68,6 +68,11 @@ impl CapacityWaits {
 
     /// Await `acquisition`, counting it as a wait for capacity from the first poll that finds it
     /// not ready until it is ready or dropped. One that is ready when first polled never counts.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(reason = "polls the caller's own acquisition, whose effects the \
+                                   caller's contract states, and only counts the wait around it")
+    )]
     pub(crate) async fn report<F: Future>(&self, acquisition: F) -> F::Output {
         let mut acquisition = pin!(acquisition);
         let mut wait = None::<CapacityWait<'_>>;
