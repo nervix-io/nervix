@@ -38,7 +38,7 @@ use nervix_primitives::{
     net::TcpStream,
     sync::{StdArc, mpsc, oneshot},
     task::{AbortOnDropHandle, consume_budget, spawn},
-    time::{sleep, system_time, timeout},
+    time::{Instant, sleep, sleep_until, system_time, timeout},
 };
 use nervix_server::{
     ConfiguredFaultInjection, SchedulerMode,
@@ -96,6 +96,21 @@ fn whole_nodes_replay_partition_restart_and_leader_loss_during_relocation() {
         Fixture::new()
             .assured("the simulation provisions node directories and certificates")
             .run(run, Check::Disrupt)
+    });
+}
+
+#[test]
+fn whole_nodes_reassign_a_clock_when_a_lease_recovers_or_a_new_leader_wins() {
+    Scenario {
+        name: "clock moves follow recovered write readiness",
+        fault_plan: "isolate all voters to lapse one leader's lease, repair until the same leader \
+                     can write, then isolate that leader while the other two elect",
+        seeds: &[41],
+    }
+    .check(configuration, |run| {
+        Fixture::new()
+            .assured("the simulation provisions node directories and certificates")
+            .run(run, Check::ClockWrite)
     });
 }
 
@@ -170,6 +185,7 @@ struct Fixture {
 enum Check {
     Start,
     Disrupt,
+    ClockWrite,
     Resources,
     ResourceJoin,
     Placement,
@@ -305,15 +321,18 @@ impl Fixture {
         };
         match check {
             Check::Start => run.simulate(setup),
-            Check::Disrupt | Check::Resources | Check::ResourceJoin | Check::Placement => run
-                .simulate_with_control(setup, move |simulation| {
-                    if let Ok(FaultRequest { fault, applied }) = requested.try_recv() {
-                        fault.apply(simulation, &controls);
-                        applied
-                            .send(())
-                            .assured("the observer waits for the controller to apply its fault");
-                    }
-                }),
+            Check::Disrupt
+            | Check::ClockWrite
+            | Check::Resources
+            | Check::ResourceJoin
+            | Check::Placement => run.simulate_with_control(setup, move |simulation| {
+                if let Ok(FaultRequest { fault, applied }) = requested.try_recv() {
+                    fault.apply(simulation, &controls);
+                    applied
+                        .send(())
+                        .assured("the observer waits for the controller to apply its fault");
+                }
+            }),
         }
     }
 
@@ -423,22 +442,33 @@ async fn exercise(
     wait_for_voters(&first).await?;
     let leader = observe_leader(&first, None).await?;
     trace.record("observer", format!("three nodes ready, leader {leader}"));
-    if check == Check::Resources {
-        return resource_fault_plan(
-            trace,
-            [&first, &second, &third],
-            faults,
-            pauses,
-            leader,
-            resource_dir,
-        )
-        .await;
-    }
-    if check == Check::ResourceJoin {
-        return resource_join_plan(trace, &first, faults, leader, resource_dir).await;
-    }
-    if check == Check::Placement {
-        return placement_fault_plan(trace, faults, pauses, leader).await;
+    match check {
+        Check::Resources => {
+            return resource_fault_plan(
+                trace,
+                [&first, &second, &third],
+                faults,
+                pauses,
+                leader,
+                resource_dir,
+            )
+            .await;
+        }
+        Check::ResourceJoin => {
+            return resource_join_plan(trace, &first, faults, leader, resource_dir).await;
+        }
+        Check::ClockWrite => {
+            return clock_write_fault_plan(
+                trace,
+                [&first, &second, &third],
+                &faults,
+                &pauses,
+                leader,
+            )
+            .await;
+        }
+        Check::Placement => return placement_fault_plan(trace, faults, pauses, leader).await,
+        Check::Start | Check::Disrupt => {}
     }
     let initial_leader = host_name(&leader)?;
     command(&first, &format!("CORDON NODE {initial_leader};")).await?;
@@ -472,20 +502,177 @@ async fn exercise(
             format!("{name} served cluster status and graph state"),
         );
     }
-    match check {
-        Check::Start => {
-            check_session_response_date(NODES[0]).await?;
-            trace.record(
-                "observer",
-                "the session listener dated its response in simulated time",
-            );
-        }
-        Check::Disrupt => fault_plan(trace, sessions, faults, pauses, leader, owner).await?,
-        Check::Resources => unreachable!("resource checks return before the graph setup"),
-        Check::ResourceJoin => unreachable!("resource checks return before the graph setup"),
-        Check::Placement => unreachable!("placement checks return before the graph setup"),
+    if check == Check::Disrupt {
+        return fault_plan(trace, sessions, faults, pauses, leader, owner).await;
     }
+    check_session_response_date(NODES[0]).await?;
+    trace.record(
+        "observer",
+        "the session listener dated its response in simulated time",
+    );
     Ok(())
+}
+
+async fn clock_write_fault_plan(
+    trace: SemanticTrace,
+    sessions: [&Client; 3],
+    faults: &mpsc::Sender<FaultRequest>,
+    pauses: &ConfiguredFaultInjection,
+    leader: ClusterNodeName,
+) -> io::Result<()> {
+    // Storage work completes asynchronously. Sample each phase at a fixed simulated instant
+    // after checking the actual outcomes and their deadlines.
+    let timeline = Instant::now();
+    let domain = DomainName::parse("clock_recovery").assured("the fixture domain name is valid");
+    let leader_host = host_name(&leader)?;
+    let survivor = NODES
+        .into_iter()
+        .zip(sessions)
+        .find_map(|(host, client)| (host != leader_host).then_some(client))
+        .assured("two sessions reach other voters");
+    let client = sessions[0];
+    command(
+        client,
+        "CREATE PACED DOMAIN clock_recovery WITH PERIOD 100ms SKEW 10ms;",
+    )
+    .await?;
+    client.set_domain(Some(domain.clone())).await;
+    command(client, "START AT '2026-01-01T00:00:00Z' TIME RATE 1.0;").await?;
+    let starting_lease = pauses
+        .wait_for_clock_write_lease(&leader)
+        .await
+        .map_err(|report| io::Error::other(report.into_error()))?;
+
+    let proposal = pauses.probe_clock_authority_proposals(&leader);
+    pauses
+        .assign_clock_to_departed_node(&leader, domain.clone())
+        .await
+        .map_err(|report| io::Error::other(report.into_error()))?;
+    timeout(READY, proposal.wait_until_first_proposal())
+        .await
+        .map_err(|_| io::Error::other("the initial leader never proposed the clock move"))?;
+    for host in NODES {
+        request(faults, Fault::Partition(host)).await?;
+    }
+    wait_for_clock_lease_to_lapse(pauses, &leader).await?;
+    proposal.release_first_proposal();
+    timeout(READY, proposal.wait_until_lease_refusal())
+        .await
+        .map_err(|_| io::Error::other("Raft did not refuse the isolated leader's clock move"))?;
+    // Leave no route to a quorum for four intervals of the removed 200ms retry.
+    let isolated = Duration::from_millis(800);
+    sleep(isolated).await;
+    reach_clock_checkpoint(timeline + Duration::from_secs(6), "isolated leader").await?;
+    if proposal.attempts() != 1 {
+        return Err(io::Error::other(format!(
+            "the isolated leader proposed {} times before a voter replied",
+            proposal.attempts()
+        )));
+    }
+    trace.record(
+        "observer",
+        "the isolated leader refused exactly one clock move",
+    );
+
+    request(faults, Fault::Repair(leader_host)).await?;
+    let renewed = timeout(READY, pauses.wait_for_clock_write_lease(&leader))
+        .await
+        .map_err(|_| io::Error::other("the repaired leader never confirmed its lease"))?
+        .map_err(|report| io::Error::other(report.into_error()))?;
+    let confirmed_at = Instant::now();
+    if renewed.tenure() != starting_lease.tenure() {
+        return Err(io::Error::other("repair changed the leader's term"));
+    }
+    timeout(
+        Duration::from_secs(2),
+        pauses.wait_for_live_clock_owner(&leader, &domain),
+    )
+    .await
+    .map_err(|_| {
+        io::Error::other("the same leader failed to commit the clock move after repair")
+    })?;
+    if proposal.attempts() != 2 {
+        return Err(io::Error::other(
+            "the recovered leader did not propose the move exactly once",
+        ));
+    }
+    eprintln!(
+        "same-term clock move observed {:?} after the renewed lease",
+        confirmed_at.elapsed()
+    );
+    reach_clock_checkpoint(timeline + Duration::from_secs(11), "repaired leader").await?;
+    trace.record(
+        "observer",
+        "the same leader committed the clock move after renewing its lease",
+    );
+
+    check_clock_move_after_leader_changes(survivor, faults, pauses, &leader, &domain).await?;
+    reach_clock_checkpoint(timeline + Duration::from_secs(25), "replacement leader").await?;
+    trace.record(
+        "observer",
+        "a different leader committed the second clock move",
+    );
+    Ok(())
+}
+
+async fn check_clock_move_after_leader_changes(
+    survivor: &Client,
+    faults: &mpsc::Sender<FaultRequest>,
+    pauses: &ConfiguredFaultInjection,
+    leader: &ClusterNodeName,
+    domain: &DomainName,
+) -> io::Result<()> {
+    for host in NODES {
+        request(faults, Fault::Repair(host)).await?;
+    }
+    let lost_proposal = pauses.probe_clock_authority_proposals(leader);
+    pauses
+        .assign_clock_to_departed_node(leader, domain.clone())
+        .await
+        .map_err(|report| io::Error::other(report.into_error()))?;
+    timeout(READY, lost_proposal.wait_until_first_proposal())
+        .await
+        .map_err(|_| io::Error::other("the initial leader never proposed the second clock move"))?;
+    request(faults, Fault::Partition(host_name(leader)?)).await?;
+    wait_for_clock_lease_to_lapse(pauses, leader).await?;
+    lost_proposal.release_first_proposal();
+    timeout(READY, lost_proposal.wait_until_lease_refusal())
+        .await
+        .map_err(|_| io::Error::other("Raft did not refuse the former leader's second move"))?;
+    let new_leader = observe_leader(survivor, Some(leader)).await?;
+    timeout(READY, pauses.wait_for_live_clock_owner(&new_leader, domain))
+        .await
+        .map_err(|_| io::Error::other("the next leader never committed a live clock owner"))?;
+    if lost_proposal.attempts() != 1 {
+        return Err(io::Error::other(
+            "the isolated former leader attempted the second move again",
+        ));
+    }
+    eprintln!("new leader {new_leader} committed the second clock move");
+    Ok(())
+}
+
+async fn reach_clock_checkpoint(at: Instant, phase: &str) -> io::Result<()> {
+    if Instant::now() > at {
+        return Err(io::Error::other(format!(
+            "the {phase} phase did not finish before its observation time"
+        )));
+    }
+    sleep_until(at).await;
+    Ok(())
+}
+
+async fn wait_for_clock_lease_to_lapse(
+    pauses: &ConfiguredFaultInjection,
+    leader: &ClusterNodeName,
+) -> io::Result<()> {
+    timeout(READY, async {
+        while pauses.current_clock_write_lease(leader).is_some() {
+            sleep(POLL).await;
+        }
+    })
+    .await
+    .map_err(|_| io::Error::other("the cut-off leader never lost its writable lease"))
 }
 
 async fn placement_fault_plan(

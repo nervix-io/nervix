@@ -85,11 +85,11 @@ mod test_allocator;
 
 #[cfg(feature = "testing")]
 pub use fault_injection::{
-    BackupCutBoundary, DomainResumeBoundary, FaultInjection, ForeignExecutionObservation,
-    ModelPublicationRefusalKind, ObservedOwnershipHandoffReconciliations,
-    OwnershipHandoffReleaseEvent, RelayCapabilityRefusal, RestoreStagingKind,
-    StandaloneTransactionBoundary, StartPlacementBoundary, WasmCheckpointWindow,
-    WasmStatePageFault, WasmStateResetRequestError,
+    BackupCutBoundary, ClockAuthorityProposalProbe, DomainResumeBoundary, FaultInjection,
+    ForeignExecutionObservation, ModelPublicationRefusalKind,
+    ObservedOwnershipHandoffReconciliations, OwnershipHandoffReleaseEvent, RelayCapabilityRefusal,
+    RestoreStagingKind, StandaloneTransactionBoundary, StartPlacementBoundary,
+    WasmCheckpointWindow, WasmStatePageFault, WasmStateResetRequestError,
 };
 #[cfg(feature = "testing")]
 pub use registry::SchedulerMode;

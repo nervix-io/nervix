@@ -124,6 +124,29 @@ the tenure and with the node's consensus. A leader cut off before its first entr
 waits until it reaches a quorum or its tenure ends. Reads through an `Observer` keep their contract:
 they return what their node applied, and wait for nothing.
 
+### Waiting To Write
+
+The leader can accept a new write while its lease is confirmed. A lease is the period during
+which the leader can record changes after a majority of voters acknowledged it.
+The consensus crate reads the most recent majority acknowledgement from Raft and uses Raft's
+configured lease length. The sole voter in a one-node cluster can write as soon as it leads.
+Unrelated log and heartbeat metrics leave a waiting writer asleep.
+
+The wait returns once the leader has a usable lease in the term the writer was waiting for.
+A writer that was refused can require an acknowledgement newer than the one it used. Raft
+checks again when a write reaches it. The wait ends with loss of the term, Raft shutdown,
+or caller cancellation.
+
+| Why a proposal was refused | What lets the operation continue |
+| --- | --- |
+| Another node leads, a transfer forwards the write, or an election has left the leader unknown | The topology publication reports the next election. A clock move is reconsidered by the node that leads. |
+| The same leader has an unconfirmed lease | A majority replies and confirms its lease in the same term. |
+| The domain is held for a mutation | The committed-state publication lets the clock reconciler see the hold's release. It can keep reconciling other domains. |
+| The retained log stays above its cap for the admission deadline | The store announces a successful removal after recording the new byte count. The same event covers purges and truncations. The waiter reads the current size and retries when it fits. |
+| A voter promotion or another membership change times out | Membership reconciliation follows Raft's progress for the learner. |
+| Raft stops after a storage failure or a fatal write failure | The local wait ends. A new leader or restarted node needs its usual readiness before it proposes. |
+| The state machine returns a response that does not belong to the command | The operation ends with a diagnostic because its outcome is unknown. |
+
 ### Storage Working Sets
 
 Every storage operation charged to the Commands class reserves the same 16 MiB working set: an
@@ -619,8 +642,8 @@ or a write to an unrelated record does not notify this watch.
 
 The current emitter Models carry explicit key expressions, source-partition routing and
 expression-only SQS FIFO groups. The dedicated database owns exactly four current keyspaces:
-`raft_a436156830e0641c_logs`, `raft_a436156830e0641c_meta`, `raft_a436156830e0641c_state` and
-`raft_a436156830e0641c_snapshots`, named by the stored-shape marker `a436156830e0641c` ([Keyspace
+`raft_8865733be273c2b6_logs`, `raft_8865733be273c2b6_meta`, `raft_8865733be273c2b6_state` and
+`raft_8865733be273c2b6_snapshots`, named by the stored-shape marker `8865733be273c2b6` ([Keyspace
 Names And The Stored-Shape Marker](#keyspace-names-and-the-stored-shape-marker)). Opening it
 validates the complete keyspace namespace before reading any records. The committed
 cluster-parameter record stores ordered typed TLS cipher suites and key-exchange groups. Recovery
@@ -628,8 +651,7 @@ validates their complete pair before returning the record. The parameters also c
 group, payload unfold policy and UDF compile budget. Their durations use validated, lossless seconds
 and nanoseconds projections so ordinary Raft records keep their inline footprint bound. Admitted node
 capabilities carry runtime capacities, the local relay and replica cadences and the threshold at
-which a stop still under way is reported. They also carry the control-plane cadences, among
-them the domain clock's authority retry, the UDF watchdog among the engine capabilities, local shutdown budgets, listener bounds and the
+which a stop still under way is reported. They also carry the control-plane cadences and the UDF watchdog among the engine capabilities, local shutdown budgets, listener bounds and the
 size of the volume that holds the node's database directory.
 This namespace also includes durable cluster identity rotation and activation release operations.
 It identifies the current Model and stored transaction statement layouts, including
@@ -667,7 +689,7 @@ the record of each of its units](#domain-schedule-records). Record-family tag `M
 MQTT session retirements a write of its Models left owed: each owing ingestor instance with the
 generation of the Models write the debt arose at, which a `PayMqttSessionRetirement` command naming
 that generation clears. Its state metadata
-requires the current `ClusterState` encoding, 85. The state carries the outcome a `CANCEL` or
+requires the current `ClusterState` encoding, 86. The state carries the outcome a `CANCEL` or
 `ENFORCE` by id records with its command and the withdrawal a `STOP` records with its own, the runtime publication
 revision and effective targets of a completed drop step, the drop report and the stop report a
 command's stored result keeps, the endpoint pause response
