@@ -17,7 +17,8 @@ use error_stack::{Report, ResultExt as _};
 use meticulous::{OptionExt, ResultExt};
 use nervix_models::{
     CreateEndpoint, DomainName, IngestorInput, IngestorReference, Model, ModelIndex, ModelKind,
-    NodeRef, PrometheusApiRoot, RelayName, WebsocketsClientConfig, parse_duration_text,
+    NodeParametrization, NodeRef, PrometheusApiRoot, RelayName, WebsocketsClientConfig,
+    parse_duration_text,
 };
 use nervix_primitives::sync::Arc;
 use petgraph::graph::DiGraph;
@@ -131,6 +132,12 @@ impl DomainState {
         for (key, model) in models {
             has_inherited_partitions |= matches!(model, Model::Parametrizer(parametrizer) if parametrizer.partitions.is_inherited());
             let resolved_parametrization = match model {
+                Model::Parametrizer(parametrizer) => Some(resolve_parametrization(
+                    domain,
+                    &key.identifier,
+                    models,
+                    &NodeParametrization::parametrized_by(parametrizer.name.clone()),
+                )?),
                 Model::Relay(relay) => Some(resolve_parametrization(
                     domain,
                     &key.identifier,

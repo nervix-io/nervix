@@ -143,6 +143,7 @@ mod authentication;
 mod automatic_schedule;
 mod background_task;
 mod backup;
+mod branch_ownership;
 mod cli;
 #[cfg(not(feature = "turmoil"))]
 mod cli_completions;
@@ -2003,6 +2004,7 @@ impl Application {
         service.register_mqtt_session_retirement_service(shutdown.clone())?;
         service.register_wasm_state_recovery_interconnect_handler()?;
         service.register_partition_transition_handler()?;
+        service.register_branch_ownership_handler()?;
         service.register_stopping_node_drain_handler()?;
         service.register_wasm_state_recovery_coordinator(shutdown.clone());
         service.register_partition_transition_retirement(shutdown.clone());

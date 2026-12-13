@@ -26,6 +26,7 @@
 use error_stack::ResultExt as _;
 
 use super::{
+    parametrizer_partition::BranchTableView,
     processor_branch_task::*,
     processor_unit_steps::{StepDone, StepReach, UnitSteps},
     *,
@@ -57,6 +58,7 @@ pub(super) fn processor_reset_target_keys(
     instances: &ProcessorBranches,
     scope: WasmStateResetScope,
     branch_key: Option<BranchKey>,
+    published_view: Option<&BranchTableView>,
 ) -> error_stack::Result<Vec<Option<BranchKey>>, WasmStateResetRuntimeError> {
     if template.owner.node.kind != ModelKind::WasmProcessor {
         return Err(Report::new(WasmStateResetRuntimeError::NotWasmProcessor {
@@ -66,32 +68,50 @@ pub(super) fn processor_reset_target_keys(
     match (template.parametrizer.as_ref(), scope, branch_key) {
         (None, WasmStateResetScope::Unparametrized, None) => Ok(vec![None]),
         (Some(_), WasmStateResetScope::Branch(selected), Some(branch))
-            if branch.fingerprint() == selected
-                && instances.contains_key(&Some(branch.clone())) =>
-        {
-            Ok(vec![Some(branch)])
-        }
-        (Some(_), WasmStateResetScope::Branch(selected), Some(branch))
             if branch.fingerprint() == selected =>
         {
-            Err(Report::new(WasmStateResetRuntimeError::BranchUnavailable {
-                processor: processor.clone(),
-            }))
+            let live = match published_view {
+                Some(view) => view.entry(&branch).is_some_and(|entry| !entry.draining),
+                None => instances.contains_key(&Some(branch.clone())),
+            };
+            if live {
+                Ok(vec![Some(branch)])
+            } else {
+                Err(Report::new(WasmStateResetRuntimeError::BranchUnavailable {
+                    processor: processor.clone(),
+                }))
+            }
         }
-        (Some(_), WasmStateResetScope::Branch(selected), None) => Ok(instances
-            .snapshot_entries()
-            .into_iter()
-            .map(|entry| entry.key)
-            .filter(|key| {
-                key.as_ref()
-                    .is_some_and(|branch| branch.fingerprint() == selected)
-            })
-            .collect()),
-        (Some(_), WasmStateResetScope::AllBranches, None) => Ok(instances
-            .snapshot_entries()
-            .into_iter()
-            .map(|entry| entry.key)
-            .collect()),
+        (Some(_), WasmStateResetScope::Branch(selected), None) => Ok(match published_view {
+            Some(view) => view
+                .branches
+                .iter()
+                .filter(|(key, entry)| key.fingerprint() == selected && !entry.draining)
+                .map(|(key, _)| Some(key.clone()))
+                .collect(),
+            None => instances
+                .snapshot_entries()
+                .into_iter()
+                .map(|entry| entry.key)
+                .filter(|key| {
+                    key.as_ref()
+                        .is_some_and(|branch| branch.fingerprint() == selected)
+                })
+                .collect(),
+        }),
+        (Some(_), WasmStateResetScope::AllBranches, None) => Ok(match published_view {
+            Some(view) => view
+                .branches
+                .iter()
+                .filter(|(_, entry)| !entry.draining)
+                .map(|(key, _)| Some(key.clone()))
+                .collect(),
+            None => instances
+                .snapshot_entries()
+                .into_iter()
+                .map(|entry| entry.key)
+                .collect(),
+        }),
         _ => Err(Report::new(WasmStateResetRuntimeError::InvalidScope {
             processor: processor.clone(),
         })),
@@ -310,12 +330,42 @@ impl ProcessorWasmStateResetContext<'_> {
             };
             return PreparationStart::Ended(PreparationEnd::of(then, result, fence));
         }
+        // A published reset can have stopped its old processor branch before a crash. Its
+        // schedule remembers the fingerprint but not the key's fields, so recover the key from
+        // the partition owner's one published view. A removed key must not be revived.
+        let published_view = if preparation.published {
+            match self.template.parametrizer.as_ref() {
+                Some(parametrizer) => match self.runtime.branch_partition_view_for_unit(
+                    self.domain,
+                    parametrizer,
+                    self.template.owner.unit,
+                ) {
+                    Ok(view) => Some(view),
+                    Err(error) => {
+                        let error = error.change_context(
+                            WasmStateResetRuntimeError::BranchDecisionUnavailable {
+                                processor: processor.clone(),
+                            },
+                        );
+                        return PreparationStart::Ended(PreparationEnd::of(
+                            then,
+                            Err(error),
+                            fence,
+                        ));
+                    }
+                },
+                None => None,
+            }
+        } else {
+            None
+        };
         let targets = match processor_reset_target_keys(
             &processor,
             self.template,
             instances,
             preparation.scope,
             preparation.branch_key.clone(),
+            published_view.as_deref(),
         ) {
             Ok(targets) => targets,
             Err(error) => {

@@ -20,7 +20,7 @@ Feature: Header models
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (event_id string, tenant string);
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE RELAY outgoing SCHEMA event UNPARAMETRIZED;
-      CREATE PULSAR CLIENT pulsar_main CONFIG { 'addr' = 'pulsar://127.0.0.1:6650' };
+      CREATE PULSAR CLIENT pulsar_main CONFIG { 'addr' = 'pulsar://127.0.0.1:6650', 'max_message_size' = 1048576 };
       CREATE KAFKA CLIENT kafka_main CONFIG { 'bootstrap.servers' = '127.0.0.1:9092' };
       """
     When these Plexus statements fail with "emitter 'repeated' in domain '{{domain}}' writes header 'route' at INVOKE #1 and again at #3, but PULSAR TOPIC emitters keep one value per header name, so the later write would replace the earlier one on every record"

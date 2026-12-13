@@ -446,7 +446,10 @@ async fn a_reset_held_past_the_lifecycle_snapshot_interval_leaves_its_unit_takin
     let snapshot_interval = Duration::from_millis(20);
     let directory = tempfile::tempdir().expect("the state directory opens");
     let (runtime, domain) = wasm_unit_runtime(&fixture, snapshot_interval, &directory);
-    let alpha = string_branch_key("tenant", "alpha");
+    // This isolated fixture feeds batches directly to the processor, without the scheduled
+    // parametrizer owner. Select its unparametrized instance for the reset and use a keyed
+    // sibling only to prove that a held reset does not block another branch's input.
+    let alpha = None;
     let beta = string_branch_key("tenant", "beta");
     let input = RelayBroadcast::with_capacity(nonzero_capacity(4));
     let processor = fixture.start(&runtime, &domain, &input, Vec::new());
@@ -466,10 +469,6 @@ async fn a_reset_held_past_the_lifecycle_snapshot_interval_leaves_its_unit_takin
         .inner
         .fault_injection
         .pause_wasm_state_reset_preparation(held.clone());
-    let alpha_fingerprint = alpha
-        .as_ref()
-        .map(BranchKey::fingerprint)
-        .expect("alpha's branch has a key");
     let (response, mut prepared) = oneshot::channel();
     processor
         .commands
@@ -477,7 +476,7 @@ async fn a_reset_held_past_the_lifecycle_snapshot_interval_leaves_its_unit_takin
             preparation: WasmStateResetPreparation {
                 request: CommandExecutionReference::parse("reset-alpha")
                     .expect("the reference is valid"),
-                scope: WasmStateResetScope::Branch(alpha_fingerprint),
+                scope: WasmStateResetScope::Unparametrized,
                 branch_key: alpha.clone(),
                 published: false,
                 reason: WasmStateResetReason::Operator,

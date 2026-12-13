@@ -5301,6 +5301,34 @@ workloads = [
 ]
 
 [[owner]]
+gap = "These workloads reach the tracked maintenance-handle lock during partition installation and retirement. The partition registry's async owner lock and immutable table publication are outside Deloxide; the targeted Shuttle and Turmoil tests cover their ordering and transport faults."
+path = "src/runtime/parametrizer_partition.rs"
+workloads = [
+  "scenario.branch-state-resume",
+  "stress.branch-state-resume",
+  "scenario.inherited-count-agreement",
+  "stress.inherited-count-agreement",
+]
+
+[[owner]]
+gap = "The listed schedule-transition workloads reach the tracked maintenance-handle lock when an existing partition service is replaced. The partition registry's async owner lock and immutable branch-table publication are outside Deloxide; focused Shuttle and Turmoil checks cover their ordering and transport faults."
+path = "src/runtime/parametrizer_partition/install.rs"
+workloads = [
+  "scenario.inherited-count-agreement",
+  "stress.inherited-count-agreement",
+]
+
+[[owner]]
+gap = "The listed workloads reach the tracked maintenance-handle lock when a partition's maintenance task is installed. The task's async owner lock and branch-table publication are outside Deloxide; focused Shuttle and Turmoil checks cover their ordering and transport faults."
+path = "src/runtime/parametrizer_partition/maintenance.rs"
+workloads = [
+  "scenario.branch-state-resume",
+  "stress.branch-state-resume",
+  "scenario.inherited-count-agreement",
+  "stress.inherited-count-agreement",
+]
+
+[[owner]]
 path = "src/runtime/branch_runtime.rs"
 workloads = [
   "scenario.inherited-kafka-readers",
@@ -5353,6 +5381,18 @@ workloads = [
   "stress.ingestor-instance-layout-02",
   "scenario.ingestor-instance-layout-03",
   "stress.ingestor-instance-layout-03",
+]
+
+[[owner]]
+gap = "The listed ingestor workloads reach the tracked route-task lock when an entry point starts and stops. They do not force a stop between task spawn and its first poll; that brief setup race is outside these lane workloads. The lock holds only the task handle and is not nested with another blocking acquisition."
+path = "src/runtime/branch_runtime/entrypoint.rs"
+workloads = [
+  "scenario.inherited-kafka-readers",
+  "stress.inherited-kafka-readers",
+  "scenario.ingestor-instance-01",
+  "stress.ingestor-instance-01",
+  "scenario.shutdown-flush-before-freeze",
+  "stress.shutdown-flush-before-freeze",
 ]
 
 [[owner]]

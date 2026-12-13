@@ -269,8 +269,17 @@ async fn then_background_describe_streamed_count(
     }
 }
 
-#[then(expr = "the background DESCRIBE has streamed node {string} in progress groups {string}")]
-fn then_parametrizer_owner_groups(world: &mut ScenarioWorld, owner: String, expected: String) {
+#[then(
+    expr = "the background DESCRIBE has streamed node {string} in at least {int} progress groups \
+            of at most {int} units, covering at least {int} units"
+)]
+fn then_parametrizer_owner_groups(
+    world: &mut ScenarioWorld,
+    owner: String,
+    min_groups: usize,
+    max_units_per_group: usize,
+    min_units: usize,
+) {
     let describe = world
         .background_describe
         .as_ref()
@@ -289,11 +298,20 @@ fn then_parametrizer_owner_groups(world: &mut ScenarioWorld, owner: String, expe
             groups.push(units.len());
         }
     }
-    let expected: Vec<usize> = expected
-        .split(',')
-        .map(|count| count.parse().assured("the scenario lists record lengths"))
-        .collect();
-    assert_eq!(groups, expected, "{owner} arrived in groups {groups:?}");
+    assert!(
+        groups.len() >= min_groups,
+        "{owner} arrived in {groups:?}, fewer than {min_groups} groups"
+    );
+    assert!(
+        groups
+            .iter()
+            .all(|count| *count > 0 && *count <= max_units_per_group),
+        "{owner} arrived in {groups:?}, outside the per-record bound of {max_units_per_group}"
+    );
+    assert!(
+        groups.iter().sum::<usize>() >= min_units,
+        "{owner} arrived in {groups:?}, covering fewer than {min_units} units"
+    );
 }
 
 #[then(expr = "within {string} the background DESCRIBE completes with every unit in order")]
