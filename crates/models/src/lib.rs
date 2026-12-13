@@ -269,9 +269,9 @@ pub use connector::{
     RabbitMqIngestMode, RabbitMqIngestor, RabbitMqIngestorEntity, RabbitMqQueueEmitter,
     RabbitMqQueueEmitterChange, RabbitMqQueueIngestor, RabbitMqQueueIngestorAlteration,
     RabbitMqQueueIngestorChange, RabbitMqQueueName, RabbitMqQueuePublishingMode, RateLimit,
-    RateLimitDeclaration, RateLimitRefusal, RateLimits, RatePeriodError, RateQuantity,
-    RateQuantityError, RedisChannelName, RedisChannelPattern, RedisConfigEntry, RedisEmitter,
-    RedisEmitterChange, RedisEmitterEntity, RedisIngestor, RedisIngestorAlteration,
+    RateLimitDeclaration, RateLimitHandling, RateLimitRefusal, RateLimits, RatePeriodError,
+    RateQuantity, RateQuantityError, RedisChannelName, RedisChannelPattern, RedisConfigEntry,
+    RedisEmitter, RedisEmitterChange, RedisEmitterEntity, RedisIngestor, RedisIngestorAlteration,
     RedisIngestorEntity, RedisPubSubEmitter, RedisPubSubEmitterChange, RedisPubSubEmitterMode,
     RedisPubSubIngestMode, RedisPubSubIngestor, RedisPubSubIngestorChange,
     RedisPubSubPublishingMode, RedisSubscriptionTarget, ReplacedHeaderWrite, RuntimeCapability,
@@ -397,7 +397,9 @@ pub use node_ref::{DomainNodeRef, NodeRef};
 pub use operation::{
     OperationResolution, ResolveOperation, ShowOperations, WaitingOperation, WaitingOperationKind,
 };
-pub use parametrizer_partitions::{ParametrizerPartitions, ResolvedParametrizerPartitions};
+pub use parametrizer_partitions::{
+    BranchShareGroup, BranchShares, ParametrizerPartitions, ResolvedParametrizerPartitions,
+};
 pub use partition_epoch::{ParametrizerPartitionEpoch, PartitionEpochNumber, PartitionTransition};
 pub use partition_topology::{
     ExternalPartition, ExternalPartitionAssignment, ExternalPartitionRead, ExternalPartitionSet,

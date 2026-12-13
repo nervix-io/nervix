@@ -204,7 +204,7 @@ impl IngestorEntityDraft {
         let Some(kind) = self.kind else {
             return false;
         };
-        kind.capabilities().rate_limit.holds_in_some_mode()
+        kind.capabilities().rate_limit.accepts_in_some_mode()
     }
 
     /// The refusal the chosen entity's declaration gives a `RATE LIMIT` in the chosen delivery
@@ -522,6 +522,7 @@ impl IngestorEntityDraft {
                     .change_context(IngestorEntityDraftError::QueueGroup)?,
                 instances: self.instances()?,
                 mode: NatsIngestMode::NoAck,
+                rate_limits,
                 quiesce,
             }
             .into(),
@@ -550,6 +551,7 @@ impl IngestorEntityDraft {
                 client: self.client()?,
                 subscription: self.redis_subscription()?,
                 mode: RedisPubSubIngestMode::NoAck,
+                rate_limits,
                 quiesce,
             }
             .into(),
@@ -586,6 +588,7 @@ impl IngestorEntityDraft {
                     client: self.client()?,
                     headers: self.build_upgrade_headers()?,
                     mode: WebsocketsIngestMode::NoAck,
+                    rate_limits,
                     quiesce,
                 }
                 .into()
@@ -1399,40 +1402,30 @@ mod tests {
     }
 
     #[test]
-    fn rate_limit_rows_follow_whether_the_chosen_mode_holds_the_source_back() {
+    fn rate_limit_rows_follow_the_entity_and_delivery_declaration() {
         let mut nats = complete(IngestorEntityKind::Nats(NatsIngestorEntity::Subject));
-        assert!(!nats.offers_rate_limits());
-        assert!(!nats.rate_limits_enabled());
-        nats.rate_limits = vec![super::RateLimitDraft::default()];
-        let error = nats
-            .build()
-            .expect_err("a NATS SUBJECT ingestor cannot hold its source back");
-        assert_eq!(
-            error.current_context().to_string(),
-            "NATS SUBJECT ingestors in MODE NO ACK cannot hold their source back, so they take no \
-             RATE LIMIT"
-        );
+        assert!(nats.offers_rate_limits());
+        assert!(nats.rate_limits_enabled());
+        let clause = super::RateLimitDraft {
+            count: "10".into(),
+            measure: String::new(),
+            period: "1s".into(),
+            burst: "10".into(),
+        };
+        nats.rate_limits = vec![clause.clone()];
+        nats.build()
+            .assured("a NATS SUBJECT accepts this rate limit");
 
         let mut rabbitmq = complete(IngestorEntityKind::RabbitMq(
             nervix_models::RabbitMqIngestorEntity::Queue,
         ));
         rabbitmq.delivery = Some(IngestDeliveryKind::NoAck);
         assert!(rabbitmq.offers_rate_limits());
-        assert!(!rabbitmq.rate_limits_enabled());
-        rabbitmq.rate_limits = vec![super::RateLimitDraft {
-            count: "10".into(),
-            measure: String::new(),
-            period: "1s".into(),
-            burst: "10".into(),
-        }];
-        let error = rabbitmq
+        assert!(rabbitmq.rate_limits_enabled());
+        rabbitmq.rate_limits = vec![clause];
+        rabbitmq
             .build()
-            .expect_err("RABBITMQ QUEUE holds its source back only in its ACK modes");
-        assert_eq!(
-            error.current_context().to_string(),
-            "RABBITMQ QUEUE ingestors in MODE NO ACK cannot hold their source back, so they take \
-             no RATE LIMIT"
-        );
+            .assured("a RABBITMQ QUEUE in NO ACK accepts this rate limit");
         rabbitmq.delivery = Some(IngestDeliveryKind::AckSequential);
         assert!(rabbitmq.rate_limits_enabled());
     }

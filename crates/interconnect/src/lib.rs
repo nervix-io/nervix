@@ -757,6 +757,8 @@ pub enum TransportPositionEnvelope {
 pub struct IngestorRateLimitDescribeEnvelope {
     /// How many times the unit held its source back.
     pub held_total: u64,
+    /// Payloads consumed because an allowance had no room at arrival.
+    pub throttled_total: u64,
     /// How long it held its source back, in milliseconds of the physical clock.
     pub hold_millis_total: u64,
     /// Payloads consumed because they cost more than a clause's burst.

@@ -2,8 +2,8 @@
 
 Nervix bounds work; the operator sizes it. The runtime provides backpressure for message-batch
 processing through bounded [relay capacity](relay.md#capacity). The required `MAX BRANCHES <n>
-EVICT LRU` clause limits the live branch population of each parametrizer partition, and `TTL`
-determines when an idle branch expires. The capacity-planning contract
+EVICT LRU` clause limits the live branch population of each parametrizer across its partitions,
+each partition holding its share, and `TTL` determines when an idle branch expires. The capacity-planning contract
 also requires observable eviction and resource consumption. Current signals cover process memory,
 traffic, latency, relay-buffer occupancy, branch population, eviction counts, and branch-local
 relay inspection, but not per-node state size. Remaining signals are stated in
@@ -136,8 +136,7 @@ and bulk each 1/32, relay 1/16, bulk receive windows 1/64, credentials 1/256, an
 1/8. Active materialized reads and retained source reads each default to the resolved relay
 capacity. Minimum working sets, representation caps, explicit overrides and unknown-capacity
 defaults are listed in [Execution Capabilities](node-settings.md#execution-capabilities).
-The 1 GiB example totals 427 MiB of executor ceilings, plus 32 MiB each of producer and consumer
-node byte credit. The pools cannot borrow from one another.
+The 1 GiB example totals 427 MiB of executor ceilings. The pools cannot borrow from one another.
 
 A relay operation defaults to one sixth of the relay pool each for encoded body and decoded data,
 and one twelfth for scratch, capped at 32, 32 and 16 MiB respectively. The validated pools hold two
@@ -208,7 +207,7 @@ A node checks its memory and its database volume against its configuration befor
 its [startup preflight](node-settings.md#the-startup-preflight), and refuses to start when they
 cannot hold it:
 
-- **Memory.** The node's memory limit is `--memory-limit` (`NERVIX_MEMORY_LIMIT`) when given, and
+- **Memory.** The node's memory limit is `--node-memory-limit` (`NERVIX_NODE_MEMORY_LIMIT`) when given, and
   otherwise the smallest memory limit of its control group and the groups above it, or its
   physical memory when no group limit is smaller. It must hold all nine derived executor pools
   and both node client-credit capacities once each, plus the configured node and consensus database
@@ -254,7 +253,7 @@ memory limit, its budgets, the size of its volumes, the restore-staging quota it
 
 ## Sizing Knobs
 
-CPU and memory claims also weight independent placement units. Set `--cpu-count` or `--memory-limit`
+CPU and memory claims also weight independent placement units. Set `--node-cpu-count` or `--node-memory-limit`
 only when the operating system's detected capacity is not the intended claim. Inspect the committed
 values with `DESCRIBE CLUSTER`; peers and placement adopt the new incarnation's record after a
 restart. [Node Settings](node-settings.md#committed-node-capabilities) lists the receive-bound
@@ -267,10 +266,13 @@ The claim does not itself resize executor pools or memory budgets.
   population reflects the TTL plus that scan latency. See [TTL](relay.md#ttl).
 - `MAX BRANCHES <n> EVICT LRU` trades branch coverage against a hard branch-population ceiling.
   Eviction drops the least recently used branch and its suspended or buffered branch-local work.
-  A partitioned relay applies the ceiling in each partition owner, so its relay keeps up to `n`
-  branches per partition. Four partitions at 500 branches each can hold 2000 live branches;
-  they start empty. Use the declared maximum to plan placement and the live branch metric to see
-  how much of that population is present.
+  The ceiling is the parametrizer's total: each partition owner applies its partition's share, so
+  `PARTITIONS 4 MAX BRANCHES 2000` holds at most 2000 live branches, 500 in each partition, and
+  adding partitions divides the same total rather than raising it. Partitions start empty. A
+  parametrizer whose observed inherited partitions outnumber its `MAX BRANCHES` holds one branch per
+  partition; see [Inherited Partitions](partitioning.md#the-branch-maximum-of-an-observed-count). Use
+  the declared maximum to plan placement and the live branch metric to see how much of that
+  population is present.
 - Parametrizer `PARTITIONS <n>` trades relay-owner throughput against per-partition overhead. Each
   partition of a relay has its own owner, buffer, dispatch slots and metric series, and the
   scheduler spreads the partitions over the cluster, so a relay's records stop funnelling through
@@ -347,9 +349,8 @@ defaults.
   number the node's memory limit will apply to. `nervix_held_memory_by_holder_bytes` breaks it down
   by kind of holder, so a sustained `relays` or `waiting_for_room` line shows where data piles up.
   The lines overlap where holders share a batch and need not add up to the total.
-  The `ingest` figure includes owned Syslog frame storage, whole HTTP and Prometheus response
-  bodies and Redis read-ahead. The `emitters` figure includes OTLP export request
-  storage.
+  The `ingest` figure includes owned Syslog frame storage and whole HTTP and Prometheus response
+  bodies. The `emitters` figure includes OTLP export request storage.
   `DESCRIBE CLUSTER` and `SHOW NODES` show the same figures for every live node, each read when the
   command asks that node. See [Bounds and deadlines](connector-contract.md#bounds-and-deadlines).
 - `nervix_graph_node_private_state_bytes` and `nervix_graph_node_shared_state_input_bytes`

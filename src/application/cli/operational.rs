@@ -25,8 +25,8 @@ pub struct OperationalArgs {
     pub control_plane_membership_interval: Option<HumanDuration>,
     #[arg(long = SchedulingReconcileInterval::NAME, env = "NERVIX_CONTROL_PLANE_SCHEDULING_INTERVAL", help = capability_help(HumanDuration(NodeOperationalCapabilities::default().control_plane.scheduling_interval()).to_string(), SchedulingReconcileInterval::DERIVATION))]
     pub control_plane_scheduling_interval: Option<HumanDuration>,
-    #[arg(long = ResourceReconcileInterval::NAME, env = "NERVIX_CONTROL_PLANE_RESOURCE_REPLICATION_INTERVAL", help = capability_help(HumanDuration(NodeOperationalCapabilities::default().control_plane.resource_replication_interval()).to_string(), ResourceReconcileInterval::DERIVATION))]
-    pub control_plane_resource_replication_interval: Option<HumanDuration>,
+    #[arg(long = ResourceReplicationRetryInterval::NAME, env = "NERVIX_CONTROL_PLANE_RESOURCE_REPLICATION_RETRY_INTERVAL", help = format!("Retry a failed resource fetch or local installation when no event can announce recovery; {}", capability_help(HumanDuration(NodeOperationalCapabilities::default().control_plane.resource_replication_retry_interval()).to_string(), ResourceReplicationRetryInterval::DERIVATION)))]
+    pub control_plane_resource_replication_retry_interval: Option<HumanDuration>,
     #[arg(long = HealthProbeInterval::NAME, env = "NERVIX_CONTROL_PLANE_HEALTH_PROBE_INTERVAL", help = capability_help(HumanDuration(NodeOperationalCapabilities::default().control_plane.health_probe_interval()).to_string(), HealthProbeInterval::DERIVATION))]
     pub control_plane_health_probe_interval: Option<HumanDuration>,
     #[arg(long = LeadershipSyncRetry::NAME, env = "NERVIX_CONTROL_PLANE_LEADERSHIP_SYNC_RETRY", help = capability_help(HumanDuration(NodeOperationalCapabilities::default().control_plane.leadership_sync_retry()).to_string(), LeadershipSyncRetry::DERIVATION))]
@@ -140,8 +140,8 @@ impl OperationalArgs {
             control_plane: ControlPlaneCapabilities::resolve(ControlPlaneCapabilityValues {
                 membership_interval: self.control_plane_membership_interval.map(|value| value.0),
                 scheduling_interval: self.control_plane_scheduling_interval.map(|value| value.0),
-                resource_replication_interval: self
-                    .control_plane_resource_replication_interval
+                resource_replication_retry_interval: self
+                    .control_plane_resource_replication_retry_interval
                     .map(|value| value.0),
                 health_probe_interval: self
                     .control_plane_health_probe_interval
@@ -244,8 +244,8 @@ impl OperationalArgs {
             control_plane_scheduling_interval: Some(HumanDuration(
                 settings.control_plane.scheduling_interval(),
             )),
-            control_plane_resource_replication_interval: Some(HumanDuration(
-                settings.control_plane.resource_replication_interval(),
+            control_plane_resource_replication_retry_interval: Some(HumanDuration(
+                settings.control_plane.resource_replication_retry_interval(),
             )),
             control_plane_health_probe_interval: Some(HumanDuration(
                 settings.control_plane.health_probe_interval(),
@@ -367,8 +367,8 @@ impl OperationalArgs {
             self.control_plane_scheduling_interval,
         );
         command_line.optional(
-            ResourceReconcileInterval::NAME,
-            self.control_plane_resource_replication_interval,
+            ResourceReplicationRetryInterval::NAME,
+            self.control_plane_resource_replication_retry_interval,
         );
         command_line.optional(
             HealthProbeInterval::NAME,

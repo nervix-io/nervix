@@ -1590,6 +1590,7 @@ mod tests {
                 queue_group: named("nervix"),
                 instances: nervix_models::IngestorInstances::Count(nonzero!(1u64)),
                 mode: nervix_models::NatsIngestMode::NoAck,
+                rate_limits: nervix_models::RateLimits::NONE,
                 quiesce: IngestQuiesceMode::Drop,
             })),
             source_model: Model::ClientNats(CreateClientNats {
@@ -1654,6 +1655,7 @@ mod tests {
                 client: named("upstream"),
                 subscription: nervix_models::RedisSubscriptionTarget::Channel(named("events")),
                 mode: nervix_models::RedisPubSubIngestMode::NoAck,
+                rate_limits: nervix_models::RateLimits::NONE,
                 quiesce: IngestQuiesceMode::Drop,
             })),
             source_model: Model::ClientRedis(CreateClientRedis {
@@ -1796,6 +1798,7 @@ mod tests {
                     client: named("upstream"),
                     headers: Vec::new(),
                     mode: nervix_models::WebsocketsIngestMode::NoAck,
+                    rate_limits: nervix_models::RateLimits::NONE,
                     quiesce: IngestQuiesceMode::Drop,
                 },
             )),

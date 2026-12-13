@@ -30,9 +30,9 @@ pub fn validate_client_configuration(
     let address = client_config_value(config, "addr", ConnectorKind::Redis)
         .change_context(OfflineClientConfigError::key("addr"))?;
     redis::Client::open(address.as_str()).change_context(OfflineClientConfigError::key("addr"))?;
-    if optional_client_config_value(config, "subscription_buffer_messages").is_some() {
-        crate::RedisPubSubIngestorPlan::buffer_messages(config).change_context(
-            OfflineClientConfigError::key("subscription_buffer_messages"),
+    if optional_client_config_value(config, crate::pubsub::MAX_MESSAGE_SIZE).is_some() {
+        crate::RedisPubSubIngestorPlan::max_message_size(config).change_context(
+            OfflineClientConfigError::key(crate::pubsub::MAX_MESSAGE_SIZE),
         )?;
     }
     Ok(())
@@ -43,33 +43,41 @@ mod tests {
     use super::*;
 
     #[test]
-    fn offline_subscription_capacity_uses_the_ingestor_plan_range() {
+    fn offline_max_message_size_uses_the_ingestor_plan_range() {
         let address = ClientConfigEntry {
             key: "addr".to_string(),
             value: "redis://127.0.0.1:6379/0".to_string(),
         };
-        for value in ["1", "1024"] {
+        validate_client_configuration(std::slice::from_ref(&address))
+            .expect("a client used only by emitters needs no max_message_size");
+        for value in ["1", "1048576"] {
             validate_client_configuration(&[
                 address.clone(),
                 ClientConfigEntry {
-                    key: "subscription_buffer_messages".to_string(),
+                    key: "max_message_size".to_string(),
                     value: value.to_string(),
                 },
             ])
-            .expect("a bounded subscription capacity is valid offline");
+            .expect("a positive message size is valid offline");
         }
-        let refusal = validate_client_configuration(&[
-            address,
-            ClientConfigEntry {
-                key: "subscription_buffer_messages".to_string(),
-                value: u64::MAX.to_string(),
-            },
-        ])
-        .expect_err("the channel cannot represent this subscription capacity");
-        assert!(matches!(
-            refusal.current_context(),
-            OfflineClientConfigError::InvalidKey { key } if key == "subscription_buffer_messages"
-        ));
+        for value in ["0", "-1", u64::MAX.to_string().as_str()] {
+            let refusal = validate_client_configuration(&[
+                address.clone(),
+                ClientConfigEntry {
+                    key: "max_message_size".to_string(),
+                    value: value.to_string(),
+                },
+            ])
+            .expect_err("no subscription can read replies of this size");
+            assert!(matches!(
+                refusal.current_context(),
+                OfflineClientConfigError::InvalidKey { key } if key == "max_message_size"
+            ));
+            assert_eq!(
+                refusal.to_string(),
+                "invalid client config key 'max_message_size'"
+            );
+        }
     }
 
     #[test]

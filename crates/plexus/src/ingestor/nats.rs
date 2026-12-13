@@ -43,18 +43,19 @@ pub(super) fn subject_body<'src>()
         .then(instances::<NatsSubjectIngestor>())
         .then_ignore(kw(Identifier::Mode))
         .then(no_ack().to(NatsIngestMode::NoAck))
-        .then_ignore(rate_limits_in::<NatsSubjectIngestor>(
+        .then(rate_limits_in::<NatsSubjectIngestor>(
             IngestDeliveryKind::NoAck,
         ))
         .then(push_quiesce_clause())
         .map(
-            |(((((client, subject), queue_group), instances), mode), quiesce)| {
+            |((((((client, subject), queue_group), instances), mode), rate_limits), quiesce)| {
                 NatsSubjectIngestor {
                     client,
                     subject,
                     queue_group,
                     instances,
                     mode,
+                    rate_limits,
                     quiesce,
                 }
             },

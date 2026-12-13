@@ -382,16 +382,18 @@ def manual(row, side, notes):
 
 
 def rate_limit_text(limit):
-    """The delivery modes in which an entity takes `RATE LIMIT`, as its declaration states them."""
+    """How an entity handles `RATE LIMIT` in each declared delivery mode."""
     if limit["class"] == "paced":
         return "Refused: the entity reads on its `EVERY` cadence."
-    if not limit["held"]:
-        return "Refused in every mode: the entity cannot hold its source back."
-    held = ", ".join(f"`{mode}`" for mode in limit["held"])
-    if not limit["refused"]:
-        return f"Accepted in {held}."
-    refused = ", ".join(f"`{mode}`" for mode in limit["refused"])
-    return f"Accepted in {held}; refused in {refused}."
+    parts = []
+    for key, action in (("held", "holds its source in"),
+                        ("throttled", "raises THROTTLED in"),
+                        ("refused", "refuses RATE LIMIT in")):
+        if limit[key]:
+            modes = ", ".join(f"`{mode}`" for mode in limit[key])
+            parts.append(f"{action} {modes}")
+    description = "; ".join(parts)
+    return description[0].upper() + description[1:] + "."
 
 
 def rate_limit_table(surface, explanations):
@@ -403,9 +405,10 @@ def rate_limit_table(surface, explanations):
     for row in surface["ingest"]:
         limit = row["rate_limit"]
         held = ", ".join(f"`{mode}`" for mode in limit["held"]) or "None"
+        throttled = ", ".join(f"`{mode}`" for mode in limit["throttled"]) or "None"
         refused = ", ".join(f"`{mode}`" for mode in limit["refused"]) or "None"
-        rows.append((f"`{row['entity']}`", held, refused, explanations[limit["class"]]))
-    return table(rows, ("Entity", "Takes `RATE LIMIT` in", "Refuses it in", "Why"))
+        rows.append((f"`{row['entity']}`", held, throttled, refused, explanations[limit["class"]]))
+    return table(rows, ("Entity", "Holds source in", "Raises `THROTTLED` in", "Refuses `RATE LIMIT` in", "Why"))
 
 
 def classified_table(surface, field, explanations):

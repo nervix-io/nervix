@@ -47,7 +47,7 @@ Feature: Ingestor parametrization consistency
         POOL SIZE MIN 1 MAX 4
         CONFIG {
           'addr' = '{{redis_addr}}',
-          'subscription_buffer_messages' = '1024',
+          'max_message_size' = '1048576',
           'idle_timeout_ms' = '30000'
         }; CREATE MQTT TOPIC INGESTOR mqtt_notifications
         FROM mqtt_main TOPIC 'notifications_{{test_id}}' SESSION CLEAN QOS 0 MODE NO ACK

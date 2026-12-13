@@ -55,9 +55,9 @@ const CLIENT_CONFIG: crate::ClientConfigSchema = {
             K::required("addr", V::DriverAddress),
             K::CONNECT_TIMEOUT,
             K::IDLE_TIMEOUT,
+            K::optional("max_message_size", V::PositiveInteger),
             K::defaulted("pool_idle_timeout_ms", V::Milliseconds, "600000"),
             K::defaulted("pool_max_lifetime_ms", V::Milliseconds, "1800000"),
-            K::optional("subscription_buffer_messages", V::PositiveInteger),
             K::TIMEOUT.in_block(
                 ClientConfigBlock::Emitter,
                 ClientConfigReaders::Only(&[ClientConfigEntity::Emitter(
@@ -161,6 +161,7 @@ pub struct RedisPubSubIngestor {
     pub client: ClientName,
     pub subscription: RedisSubscriptionTarget,
     pub mode: RedisPubSubIngestMode,
+    pub rate_limits: crate::RateLimits,
     pub quiesce: IngestQuiesceMode,
 }
 
@@ -197,20 +198,15 @@ const AUTH_WITH_NO_SERVER_PASSWORD: ExternalOutcomeDeclaration = ExternalOutcome
 
 /// What the connector of a REDIS PUBSUB ingestor holds and how long it waits.
 const REDIS_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
-    buffers: &[
-        DeclaredBuffer {
-            holds: "the message the reply decoder is reading, held whole; only the server's \
-                    proto-max-bulk-len bounds it",
-            bound: BufferBound::Unbounded,
+    buffers: &[DeclaredBuffer {
+        holds: "the message the reply decoder is reading, counted in bytes as Redis sends it with \
+                its channel, pattern and framing, plus one 8 KiB read; nothing is read while the \
+                host asks for no batch, and a longer message is discarded as it arrives",
+        bound: BufferBound::Bounded {
+            capacity: BufferCapacity::Setting("max_message_size"),
+            overflow: BufferOverflow::DropAndCount,
         },
-        DeclaredBuffer {
-            holds: "messages read ahead of intake, each held whole",
-            bound: BufferBound::Bounded {
-                capacity: BufferCapacity::Setting("subscription_buffer_messages"),
-                overflow: BufferOverflow::Backpressure,
-            },
-        },
-    ],
+    }],
     waits: &[
         DeclaredWait {
             wait: "subscription: name resolution, address attempts, TLS, Redis setup and \
@@ -319,7 +315,7 @@ impl IngestorDeclaration for RedisPubSubIngestor {
         // Redis has no retained Pub/Sub backlog. Intake must keep reading and buffer or drop.
         quiesce: &[DeclaredQuiesce::BUFFER, DeclaredQuiesce::DROP],
         // Redis sends every Pub/Sub message the moment it is published and keeps none.
-        rate_limit: crate::RateLimitDeclaration::Unheld,
+        rate_limit: crate::RateLimitDeclaration::Throttled,
         locator: Some(CHANNEL_LOCATOR),
         options: &[],
         bounds: REDIS_INGESTOR_BOUNDS,
@@ -351,6 +347,14 @@ impl IngestorEntityBody for RedisPubSubIngestor {
 
     fn quiesce_mut(&mut self) -> &mut IngestQuiesceMode {
         &mut self.quiesce
+    }
+
+    fn rate_limits(&self) -> &crate::RateLimits {
+        &self.rate_limits
+    }
+
+    fn rate_limits_mut(&mut self) -> Option<&mut crate::RateLimits> {
+        Some(&mut self.rate_limits)
     }
 
     fn acknowledgement(&self) -> IngestAcknowledgement<'_> {

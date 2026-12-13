@@ -1345,7 +1345,7 @@ fn parametrized_entrypoint_batch_reports_structural_input_errors() {
 
 #[nervix_primitives::test]
 async fn parametrized_entrypoint_batch_groups_and_filters_each_branch() {
-    let batch = EntrypointDispatchBatch::from_inputs(vec![
+    let mut batch = EntrypointDispatchBatch::from_inputs(vec![
         parametrized_input("acme", 1),
         parametrized_input("beta", 2),
         parametrized_input("acme", 3),
@@ -1372,14 +1372,20 @@ async fn parametrized_entrypoint_batch_groups_and_filters_each_branch() {
     );
 
     let invalid_selection = RoutedBranchSelection {
-        key: string_branch_key("tenant", "missing"),
-        rows: vec![3],
+        key: string_branch_key("tenant", "beta"),
+        rows: vec![1, 3],
     };
+    let (other_acks, other_completion) = AckSet::root();
+    let (failed_acks, failed_completion) = AckSet::root();
+    batch.acks[0] = other_acks.clone();
+    batch.acks[1] = failed_acks;
     let invalid = expect_failure(
-        batch.filter_branch(invalid_selection, BranchAckBoundary::Preserve),
+        batch.filter_branch(
+            invalid_selection,
+            BranchAckBoundary::Reingestor(AckMode::Attached),
+        ),
         "a branch selection cannot address a missing row",
     );
-    assert_eq!(invalid.preserved.len(), 3);
     assert!(matches!(
         invalid.error.current_context(),
         IngestGroupError::BranchSelectionRowOutOfBounds {
@@ -1387,6 +1393,15 @@ async fn parametrized_entrypoint_batch_groups_and_filters_each_branch() {
             batch_rows: 3,
         }
     ));
+    for acks in invalid.preserved {
+        acks.no_ack("the selected branch failed");
+    }
+    other_acks.ack_success();
+    assert_eq!(other_completion.wait().await, AckOutcome::Ack);
+    assert_eq!(
+        failed_completion.wait().await,
+        AckOutcome::NoAck("the selected branch failed".into())
+    );
 
     let mut malformed = EntrypointDispatchBatch::from_inputs(vec![parametrized_input("acme", 1)])
         .expect("the fixture input must build");
@@ -1590,6 +1605,7 @@ async fn branch_entrypoint_dispatches_an_ingestor_prepared_batch_immediately() {
             wasm_state_reset: None,
             partition_transition: None,
         },
+        None,
         Duration::from_secs(30),
     );
 
@@ -1757,6 +1773,7 @@ impl UnreadEntrypoint {
             domain,
             named("notifications_ingestor"),
             template,
+            None,
             Duration::from_secs(30),
         );
         Self {
@@ -1956,6 +1973,7 @@ async fn an_enforced_route_stop_refuses_what_the_routes_flush_still_holds() {
             ack_boundary: BranchAckBoundary::Preserve,
             // The route's flush never comes due within the test, so a row it took stays in its
             // buffer until the stop.
+            branch_limit: None,
             flush_policy: RuntimeFlushPolicy::Each {
                 interval: Duration::from_secs(3600),
                 max_batch_size: u64::MAX,
@@ -2079,6 +2097,7 @@ async fn ingestor_and_reingestor_routes_apply_size_boundaries_independently_per_
                     partition_transition: None,
                 },
                 ack_boundary,
+                branch_limit: None,
                 flush_policy: RuntimeFlushPolicy::Each {
                     interval: Duration::from_secs(10),
                     max_batch_size,

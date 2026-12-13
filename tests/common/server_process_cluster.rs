@@ -134,7 +134,7 @@ impl ServerProcessCluster {
         let evidence = root.path().join(DEADLOCK_EVIDENCE_DIRECTORY);
         std::fs::create_dir(&evidence)?;
         let option = ServerProcessOption::Written {
-            option: "--deadlock-evidence".to_string(),
+            option: "--deadlock-evidence-directory".to_string(),
             value: evidence.display().to_string(),
         };
         Self::start_in(root, node_count, &[option]).await

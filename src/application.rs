@@ -148,6 +148,7 @@ mod cli_completions;
 mod cli_values;
 mod client_consumers;
 mod client_description;
+mod client_link_bounds;
 mod client_producers;
 mod client_traffic;
 mod cluster_description;
@@ -477,7 +478,7 @@ impl Application {
             data_plane,
             properties,
             peer_receive,
-            client_endpoints,
+            client_links,
             memory_pressure,
             restore_staging_max_bytes,
         } = match preflight {
@@ -602,7 +603,6 @@ impl Application {
             let mapping_input = Runtime::with_environment(
                 RuntimeEnvironment {
                     executor,
-                    client_endpoints,
                     outward_tls: outward_tls.clone(),
                     dns: Some(dns.clone()),
                     db: Some(db.clone()),
@@ -929,10 +929,6 @@ impl Application {
         let membership_interval = settings.operational.control_plane.membership_interval();
         let scheduling_interval = settings.operational.control_plane.scheduling_interval();
         let health_interval = settings.operational.control_plane.health_probe_interval();
-        let resource_interval = settings
-            .operational
-            .control_plane
-            .resource_replication_interval();
         let leadership_sync_retry = settings.operational.control_plane.leadership_sync_retry();
         let transaction_sweep_interval = settings
             .operational
@@ -1087,12 +1083,14 @@ impl Application {
                     interconnect.clone(),
                     consensus.proposer().local_node_id().clone(),
                     settings.operational.links,
+                    client_links,
                 ),
                 client_consumers: ClientConsumerRouter::new(
                     runtime.clone(),
                     interconnect.clone(),
                     consensus.proposer().local_node_id().clone(),
                     settings.operational.links,
+                    client_links,
                 ),
                 service_tasks: ServiceTasks::default(),
                 authentication_pacing: SessionServiceImpl::new_authentication_pacing(
@@ -1432,20 +1430,20 @@ impl Application {
                                             {
                                                 warn!(
                                                     error = %format_args!("{error:#}"),
-                                                    "failed to create configured default user"
+                                                    "failed to create the configured initial user"
                                                 );
                                             } else {
                                                 default_user_resolved = true;
                                                 info!(
                                                     user = user_name.as_str(),
-                                                    "created configured default user"
+                                                    "created the configured initial user"
                                                 );
                                             }
                                         }
                                         Err(error) => {
                                             warn!(
                                                 error = %format_args!("{error:#}"),
-                                                "failed to prepare configured default user"
+                                                "failed to prepare the configured initial user"
                                             );
                                             default_user_resolved = true;
                                         }
@@ -1453,9 +1451,9 @@ impl Application {
                                 } else if !missing_init_default_user_password_warned {
                                     warn!(
                                         user = default_user.as_str(),
-                                        "default user is not configured; set \
-                                         --init-default-user-password or \
-                                         NERVIX_INIT_DEFAULT_USER_PASSWORD before first startup"
+                                        "the initial user is not configured; set \
+                                         --initial-user-password or \
+                                         NERVIX_INITIAL_USER_PASSWORD before first startup"
                                     );
                                     missing_init_default_user_password_warned = true;
                                 }
@@ -1468,7 +1466,7 @@ impl Application {
                                     warn!(
                                         user = default_user.as_str(),
                                         error = %format_args!("{error:#}"),
-                                        "configured default user name is invalid"
+                                        "the configured initial user name is invalid"
                                     );
                                     missing_init_default_user_password_warned = true;
                                 }
@@ -2441,16 +2439,77 @@ impl Application {
         let resource_service = service.clone();
         let resource_shutdown = shutdown.clone();
         background_tasks.push(nervix_primitives::task::spawn(async move {
-            if resource_shutdown.run_until_cancelled(nervix_primitives::expect_lint!(nervix::undeclared_timer, "Resource replication delays its first pass by a gossip interval. https://app.clickup.com/t/86bd9guzd", sleep(startup_delay))).await.is_none() { return; }
+            let mut resources_changed = resource::ResourceChanges::new(
+                resource_service.inner.consensus.subscribe_resources(),
+            );
+            let mut cluster_changed = resource_service.inner.cluster.subscribe_state_changes().await;
+            let mut topology_changed = resource_service.inner.consensus.subscribe_topology();
+            let mut upload_execution_released = resource_service
+                .inner
+                .resource_upload_executions
+                .subscribe_releases();
+            #[cfg(feature = "testing")]
+            let mut source_discovery_changed = resource_service
+                .inner
+                .runtime
+                .fault_injection()
+                .subscribe_resource_source_discovery_changes();
+            let mut reconciliation = resource::ResourceReconciliation::default();
             loop {
                 nervix_primitives::task::consume_budget().await;
                 if resource_shutdown.is_cancelled() {
                     break;
                 }
-                resource_service.reconcile_resources_once().await;
+                #[cfg(feature = "testing")]
+                resource_service.inner.runtime.fault_injection().record_resource_reconciliation_pass(
+                    resource_service.inner.consensus.local_node_id(),
+                );
+                resource_service.reconcile_resources_once(&mut reconciliation).await;
+                let retry_at = reconciliation.next_retry();
+                let waiting_on_upload_execution = reconciliation.waiting_on_upload_execution();
+                let retry = async move {
+                    if let Some(deadline) = retry_at {
+                        nervix_primitives::declare_timer!(
+                            retry,
+                            "Retry a failed resource fetch or local installation at control-plane-resource-replication-retry-interval because no event announces recovery",
+                            setting = "control-plane-resource-replication-retry-interval" => nervix_primitives::time::sleep_until(deadline)
+                        ).await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                };
+                let upload_release = async {
+                    if waiting_on_upload_execution {
+                        upload_execution_released.changed().await.assured(
+                            "the resource service retains its upload execution owner",
+                        );
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                };
+                #[cfg(feature = "testing")]
+                let source_change = async {
+                    source_discovery_changed.changed().await.assured(
+                        "the testing fault owner retains its source-discovery sender while the application runs",
+                    );
+                };
+                #[cfg(not(feature = "testing"))]
+                let source_change = std::future::pending::<()>();
                 nervix_primitives::select! {
                     _ = resource_shutdown.cancelled() => break,
-                    _ = nervix_primitives::expect_lint!(nervix::undeclared_timer, "Every node re-reads committed resources and availability every second. https://app.clickup.com/t/86bd9guzd", sleep(resource_interval)) => {}
+                    open = resources_changed.changed() => {
+                        if !open { break; }
+                    }
+                    _ = cluster_changed.wait_for_change_or_next_unavailability() => {
+                        reconciliation.publication_conditions_changed();
+                    }
+                    _ = source_change => {}
+                    _ = upload_release => {}
+                    open = topology_changed.changed() => {
+                        if !open { break; }
+                        reconciliation.publication_conditions_changed();
+                    }
+                    _ = retry => {}
                 }
             }
         }));

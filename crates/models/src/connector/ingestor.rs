@@ -891,14 +891,14 @@ pub trait IngestorEntityBody {
 
     fn quiesce_mut(&mut self) -> &mut IngestQuiesceMode;
 
-    /// The `RATE LIMIT` clauses the body writes. An entity whose ingestors cannot hold their source
-    /// back writes none.
+    /// The `RATE LIMIT` clauses the body writes. An entity that neither holds its source nor
+    /// throttles excess payloads writes none.
     fn rate_limits(&self) -> &crate::RateLimits {
         &crate::connector::NO_RATE_LIMITS
     }
 
-    /// The clauses `SET RATE LIMIT` and `DROP RATE LIMIT` replace, for an entity whose ingestors can
-    /// hold their source back in some delivery mode.
+    /// The clauses `SET RATE LIMIT` and `DROP RATE LIMIT` replace, for an entity whose ingestors
+    /// hold their source or throttle excess payloads in some delivery mode.
     fn rate_limits_mut(&mut self) -> Option<&mut crate::RateLimits> {
         None
     }

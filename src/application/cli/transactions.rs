@@ -52,7 +52,7 @@ pub struct TransactionArgs {
     pub command_retry_validity: Option<HumanDuration>,
     #[arg(
         long = CommandExecutionCapacity::NAME,
-        env = "NERVIX_COMMAND_EXECUTION_CAPACITY",
+        env = "NERVIX_COMMAND_OUTCOME_RETENTION_CAPACITY",
         help = super::settings::parameter_seed_help(nervix_models::ClusterParameterKey::CommandExecutionCapacity, "The most command executions the cluster retains outcomes for at once")
     )]
     pub command_execution_capacity: Option<usize>,

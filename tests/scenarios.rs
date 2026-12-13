@@ -784,6 +784,9 @@ struct ScenarioWorld {
     consensus_commit_delays: BTreeMap<String, Duration>,
     burst_raft_retention_peak: Option<nervix_consensus::RaftLogRetention>,
     saved_raft_log_heads: BTreeMap<String, Option<u64>>,
+    saved_resource_revisions: BTreeMap<String, u64>,
+    saved_resource_states: BTreeMap<String, nervix_models::ResourceVersionStatus>,
+    saved_resource_passes: BTreeMap<String, (u64, Instant)>,
     durable_catch_up: Option<DurableCatchUpObservation>,
     append_setup_observation: Option<AppendSetupObservation>,
     moving_catch_up: Option<paced_replication::MovingCatchUp>,
@@ -990,6 +993,7 @@ impl fmt::Debug for ScenarioWorld {
             .field("avro_http_field_types", &self.avro_http_field_types)
             .field("burst_raft_retention_peak", &self.burst_raft_retention_peak)
             .field("saved_raft_log_heads", &self.saved_raft_log_heads)
+            .field("saved_resource_revisions", &self.saved_resource_revisions)
             .field("transaction_qualification", &self.transaction_qualification)
             .field("temp_root_initialized", &self.temp_root.is_some())
             .field("browser_initialized", &self.browser.is_some())
@@ -5078,6 +5082,34 @@ async fn given_nervix_server_process_is_started_with_these_options(
         });
     }
     start_ready_server_process(world, &options).await;
+}
+
+/// Starts a real server with an environment value, an option, or both. The table order is the
+/// order in which launch inputs are supplied, so precedence remains the command line's decision.
+#[given("a nervix-server process is started with these launch inputs")]
+async fn given_nervix_server_process_is_started_with_these_launch_inputs(
+    world: &mut ScenarioWorld,
+    #[step] step: &Step,
+) {
+    let table = step.table.as_ref().expect("the step lists launch inputs");
+    let mut inputs = Vec::with_capacity(table.rows.len());
+    for row in table.rows.iter().skip(1) {
+        let [source, name, value] = row.as_slice() else {
+            panic!("each row names its source, name and value, got {row:?}");
+        };
+        inputs.push(match source.as_str() {
+            "option" => ServerProcessOption::Written {
+                option: name.clone(),
+                value: value.clone(),
+            },
+            "environment" => ServerProcessOption::Environment {
+                variable: name.clone(),
+                value: value.clone(),
+            },
+            _ => panic!("unknown launch input source {source}"),
+        });
+    }
+    start_ready_server_process(world, &inputs).await;
 }
 
 #[when(
@@ -12131,6 +12163,41 @@ fn onnx_fixture_path(fixture: &str) -> PathBuf {
         .join(fixture)
 }
 
+#[when(
+    expr = "installed model file {string} of resource {string} version {int} on node {string} \
+            becomes {word}"
+)]
+async fn when_installed_model_file_availability_changes(
+    world: &mut ScenarioWorld,
+    file: String,
+    resource: String,
+    version: u64,
+    node: String,
+    availability: String,
+) {
+    let node = expand_placeholders(world, &node);
+    let path = world
+        .cluster()
+        .node_base_dir(&node)
+        .expect("the inferencer owner has a local test directory")
+        .join("db")
+        .join("resources")
+        .join(&world.domain)
+        .join(resource)
+        .join(version.to_string())
+        .join("content")
+        .join(file);
+    let parked = path.with_extension("unavailable");
+    let (from, to) = match availability.as_str() {
+        "unavailable" => (&path, &parked),
+        "available" => (&parked, &path),
+        _ => panic!("expected available or unavailable, got {availability}"),
+    };
+    tokio::fs::rename(from, to).await.unwrap_or_else(|error| {
+        panic!("could not move installed test model from {from:?} to {to:?} on {node}: {error}");
+    });
+}
+
 /// Writes every generated ONNX model into a fresh resource directory for `node_id` and registers
 /// the directory under `placeholder`.
 async fn place_onnx_fixture_resource_directory(
@@ -16862,6 +16929,185 @@ async fn given_resource_installation_failure(world: &mut ScenarioWorld, node_id:
         .fail_next_resource_installation_on(crate::common::cluster::node_name(&node_id));
 }
 
+#[given(expr = "resource fetches on node {string} fail until released")]
+fn given_resource_fetches_fail_until_released(world: &mut ScenarioWorld, node_id: String) {
+    let node_id = expand_placeholders(world, &node_id);
+    world
+        .fault_injection
+        .block_resource_fetches_on(crate::common::cluster::node_name(&node_id));
+}
+
+#[when(expr = "resource fetches on node {string} resume")]
+fn when_resource_fetches_resume(world: &mut ScenarioWorld, node_id: String) {
+    let node_id = expand_placeholders(world, &node_id);
+    world
+        .fault_injection
+        .allow_resource_fetches_on(&crate::common::cluster::node_name(&node_id));
+}
+
+#[then(expr = "within {string} node {string} has at least {int} failed resource fetches")]
+async fn then_node_has_failed_resource_fetches(
+    world: &mut ScenarioWorld,
+    within: String,
+    node_id: String,
+    expected: usize,
+) {
+    let node_id = expand_placeholders(world, &node_id);
+    let within = parse_duration_text(&within).expect("the observation budget is valid");
+    let node = crate::common::cluster::node_name(&node_id);
+    let deadline = Instant::now() + within;
+    loop {
+        nervix_primitives::task::consume_budget().await;
+        let failures = world.fault_injection.resource_fetch_failures(&node);
+        if failures >= u64::try_from(expected).expect("the expected count fits in u64") {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "node '{node_id}' recorded only {failures} failed fetches before {within:?}"
+        );
+        nervix_primitives::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+#[then(expr = "node {string} resource fetch attempt count is {int}")]
+fn then_node_resource_fetch_attempt_count(
+    world: &mut ScenarioWorld,
+    node_id: String,
+    expected: usize,
+) {
+    let node_id = expand_placeholders(world, &node_id);
+    let attempts = world
+        .fault_injection
+        .resource_fetch_attempts(&crate::common::cluster::node_name(&node_id));
+    assert_eq!(
+        attempts,
+        u64::try_from(expected).expect("the expected count fits in u64"),
+        "node '{node_id}' fetched an unexpected number of resource archives"
+    );
+}
+
+#[given(expr = "node {string} resource revision is saved")]
+async fn given_node_resource_revision_is_saved(world: &mut ScenarioWorld, node_id: String) {
+    let node_id = expand_placeholders(world, &node_id);
+    let observer = world
+        .fault_injection
+        .consensus_observer(&crate::common::cluster::node_name(&node_id));
+    let resources = observer.subscribe_resources();
+    let revision = *resources.borrow();
+    let state = observer.current_resources().await;
+    world.saved_resource_states.insert(node_id.clone(), state);
+    world.saved_resource_revisions.insert(node_id, revision);
+}
+
+#[given(expr = "node {string} resource replication pass count is saved")]
+fn given_node_resource_replication_pass_count_is_saved(world: &mut ScenarioWorld, node_id: String) {
+    let node_id = expand_placeholders(world, &node_id);
+    let node = crate::common::cluster::node_name(&node_id);
+    let count = world.fault_injection.resource_reconciliation_passes(&node);
+    world
+        .saved_resource_passes
+        .insert(node_id, (count, Instant::now()));
+}
+
+#[then(expr = "node {string} resource replication pass rate is reported for the upload burst")]
+fn then_node_resource_replication_pass_rate_is_reported(
+    world: &mut ScenarioWorld,
+    node_id: String,
+) {
+    let node_id = expand_placeholders(world, &node_id);
+    let (before, started_at) = world
+        .saved_resource_passes
+        .remove(&node_id)
+        .expect("the scenario saved this node's resource pass count");
+    let after = world
+        .fault_injection
+        .resource_reconciliation_passes(&crate::common::cluster::node_name(&node_id));
+    let passes = after
+        .checked_sub(before)
+        .expect("the pass count only increases");
+    let seconds = started_at.elapsed().as_secs_f64();
+    assert!(passes > 0, "the uploads must wake resource replication");
+    println!(
+        "RESOURCE_BURST_PASSES node={node_id} passes={passes} elapsed_s={seconds:.3} \
+         passes_per_s={:.2}",
+        f64::from(u32::try_from(passes).expect("the scenario pass count fits in u32")) / seconds
+    );
+}
+
+#[then(expr = "within {string} node {string} resource replication makes no new pass for {string}")]
+async fn then_node_resource_replication_becomes_idle(
+    world: &mut ScenarioWorld,
+    within: String,
+    node_id: String,
+    quiet: String,
+) {
+    let node_id = expand_placeholders(world, &node_id);
+    let within = parse_duration_text(&within).expect("the observation budget is valid");
+    let quiet = parse_duration_text(&quiet).expect("the quiet interval is valid");
+    let node = crate::common::cluster::node_name(&node_id);
+    let deadline = Instant::now() + within;
+    loop {
+        nervix_primitives::task::consume_budget().await;
+        let before = world.fault_injection.resource_reconciliation_passes(&node);
+        nervix_primitives::time::sleep(quiet).await;
+        let after = world.fault_injection.resource_reconciliation_passes(&node);
+        if after == before {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "node '{node_id}' kept checking idle resources: {before} to {after} passes"
+        );
+    }
+}
+
+#[then(expr = "node {string} resource revision remains unchanged for {string}")]
+async fn then_node_resource_revision_remains_unchanged(
+    world: &mut ScenarioWorld,
+    node_id: String,
+    duration: String,
+) {
+    let node_id = expand_placeholders(world, &node_id);
+    let duration = parse_duration_text(&duration).expect("the observation duration is valid");
+    let mut expected = *world
+        .saved_resource_revisions
+        .get(&node_id)
+        .expect("the scenario saved this node's resource revision");
+    let mut expected_state = world
+        .saved_resource_states
+        .get(&node_id)
+        .cloned()
+        .expect("the scenario saved this node's resource state");
+    let observer = world
+        .fault_injection
+        .consensus_observer(&crate::common::cluster::node_name(&node_id));
+    let deadline = Instant::now() + duration;
+    loop {
+        nervix_primitives::task::consume_budget().await;
+        let resources = observer.subscribe_resources();
+        let revision = *resources.borrow();
+        if revision != expected {
+            let state = observer.current_resources().await;
+            assert_eq!(
+                state.replicas, expected_state.replicas,
+                "node '{node_id}' changed a replica status while its failed copy was retrying"
+            );
+            assert_ne!(
+                state, expected_state,
+                "node '{node_id}' committed the same resource state again without changing an \
+                 outcome"
+            );
+            expected = revision;
+            expected_state = state;
+        }
+        if Instant::now() >= deadline {
+            return;
+        }
+        nervix_primitives::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
 #[given(
     expr = "node {string} refuses its next uploaded resource version publication as a lost \
             leadership"
@@ -18939,6 +19185,57 @@ fn then_wasm_reset_publication_authority_refusals(
 async fn when_emitter_enters_fault_mode(world: &mut ScenarioWorld, emitter: String) {
     let emitter = expand_placeholders(world, &emitter);
     world.cluster().fail_emitter_on_all_nodes(&emitter);
+}
+
+#[given(
+    expr = "the next forward from processor {string} to relay {string} in domain {string} is \
+            refused"
+)]
+#[when(
+    expr = "the next forward from processor {string} to relay {string} in domain {string} is \
+            refused"
+)]
+fn given_processor_forward_refused(
+    world: &mut ScenarioWorld,
+    processor: String,
+    relay: String,
+    domain: String,
+) {
+    let processor = expand_placeholders(world, &processor);
+    let relay = expand_placeholders(world, &relay);
+    let domain = expand_placeholders(world, &domain);
+    world
+        .cluster()
+        .refuse_next_processor_forward(&domain, &processor, &relay);
+}
+
+#[then(
+    expr = "the forward from processor {string} to relay {string} in domain {string} was refused"
+)]
+async fn then_processor_forward_was_refused(
+    world: &mut ScenarioWorld,
+    processor: String,
+    relay: String,
+    domain: String,
+) {
+    let processor = expand_placeholders(world, &processor);
+    let relay = expand_placeholders(world, &relay);
+    let domain = expand_placeholders(world, &domain);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        nervix_primitives::task::consume_budget().await;
+        if world
+            .cluster()
+            .processor_forward_refusal_fired(&domain, &processor, &relay)
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the named processor route did not reach its injected forward refusal in 30s"
+        );
+        nervix_primitives::time::sleep(Duration::from_millis(50)).await;
+    }
 }
 
 #[when(expr = "emitter {string} enters stall mode")]
@@ -25148,7 +25445,7 @@ impl UnacknowledgedSourceFixture {
                 r#"
       CREATE REDIS CLIENT unacknowledged_client POOL SIZE MIN 1 MAX 4 CONFIG {
         'addr' = '{{redis_addr}}',
-        'subscription_buffer_messages' = '1024',
+        'max_message_size' = '1048576',
         'idle_timeout_ms' = '30000'
       };"#
             }
@@ -34177,6 +34474,49 @@ async fn when_nats_message_is_published(
         .expect("failed to publish nats message");
 }
 
+#[when(expr = "One NATS message is published to subject {string}")]
+async fn when_one_nats_message_is_published(
+    world: &mut ScenarioWorld,
+    subject: String,
+    #[step] step: &Step,
+) {
+    let subject = expand_placeholders(world, &subject);
+    let payload = expand_placeholders(world, docstring(step));
+    world
+        .cluster()
+        .publish_nats_payloads(&subject, &[payload])
+        .await
+        .expect("failed to publish one NATS message");
+}
+
+#[when(expr = "NATS message with headers {string} is published to subject {string}")]
+async fn when_nats_message_with_headers_is_published(
+    world: &mut ScenarioWorld,
+    headers: String,
+    subject: String,
+    #[step] step: &Step,
+) {
+    let subject = expand_placeholders(world, &subject);
+    let payload = expand_placeholders(world, docstring(step));
+    let headers = headers
+        .split(',')
+        .map(str::trim)
+        .filter(|header| !header.is_empty())
+        .map(|header| {
+            header
+                .split_once('=')
+                .assured("the scenario writes each NATS header as name=value")
+        })
+        .collect::<Vec<_>>();
+    if let Err(error) = world
+        .cluster()
+        .publish_nats_with_headers(&subject, &payload, &headers)
+        .await
+    {
+        panic!("failed to publish NATS message with headers: {error:#}");
+    }
+}
+
 #[when(expr = "NATS message with reply {string} is published to subject {string}")]
 async fn when_nats_message_with_reply_is_published(
     world: &mut ScenarioWorld,
@@ -42696,7 +43036,7 @@ fn run_scenario_process(helper_scope: Option<OsString>) {
 /// The environment variable naming the directory a diagnostic scenario binary records its deadlock
 /// evidence in, the same one a diagnostic server reads.
 #[cfg(feature = "deloxide")]
-const DEADLOCK_EVIDENCE_ENV: &str = "NERVIX_DEADLOCK_EVIDENCE";
+const DEADLOCK_EVIDENCE_ENV: &str = "NERVIX_DEADLOCK_EVIDENCE_DIRECTORY";
 
 /// Start this process's deadlock diagnostics, or end the process: its tracked locks refuse to run
 /// without them.

@@ -245,9 +245,12 @@ struct ReportedRequest {
 enum InFlightKind {
     /// A request the session's in-flight limit bounds, which a cancellation can end.
     Request,
-    /// A submitted batch. Its producer's granted credit bounds these rather than the in-flight
-    /// limit, and its outcome always follows: nothing a client sends withdraws it.
+    /// A submitted batch. Its producer's window bounds these rather than the in-flight limit, and
+    /// its outcome always follows: nothing a client sends withdraws it.
     Submission,
+    /// A producer's credit request. Like a submitted batch, its producer's window bounds these
+    /// rather than the in-flight limit, and its reply always follows.
+    Credit,
 }
 
 /// The requests of a session still owed their terminal reply, and how many of them the in-flight
@@ -759,13 +762,17 @@ impl SessionShared {
             self.reply(request_id, ReplyBody::Cancel(outcome)).await;
             return;
         };
-        if let InFlightKind::Submission = entry.kind {
+        let withdrawn = match entry.kind {
+            InFlightKind::Request => None,
+            InFlightKind::Submission => Some("submitted a batch"),
+            InFlightKind::Credit => Some("asked for producer credit"),
+        };
+        if let Some(what) = withdrawn {
             let rejection = RequestRejected {
                 rejection: RequestRejection::InvalidRequest,
                 field: Some("CancelRequest.target_request_id".to_string()),
                 message: format!(
-                    "request {target} submitted a batch, which cannot be withdrawn; its outcome \
-                     always follows"
+                    "request {target} {what}, which cannot be withdrawn; its reply always follows"
                 ),
             };
             self.reject(request_id, rejection).await;
@@ -1029,6 +1036,12 @@ async fn accept_frame(
     let routed = match request {
         ClientRequest::Cancel(cancel) => {
             shared.cancel(request_id, cancel).await;
+            return true;
+        }
+        ClientRequest::ProducerCredit(credit) => {
+            shared
+                .request_producer_credit(request_id, credit, progress)
+                .await;
             return true;
         }
         ClientRequest::SubmitBatch(submit) => {

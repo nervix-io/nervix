@@ -17,11 +17,11 @@ to its `docker run` command:
 
 | Variable | Example value |
 |---|---|
-| `NERVIX_GRPC_MODE` | `https` |
-| `NERVIX_GRPC_HTTPS_LISTEN_ADDR` | `0.0.0.0:47390` |
-| `NERVIX_GRPC_HTTPS_ADVERTISE_ADDR` | `nervix.example.com:47390` |
-| `NERVIX_GRPC_TLS_CERT` | `/etc/nervix/session/chain.pem` |
-| `NERVIX_GRPC_TLS_KEY` | `/etc/nervix/session/key.pem` |
+| `NERVIX_CLIENT_SESSION_GRPC_SERVER_TRANSPORT_MODE` | `https` |
+| `NERVIX_CLIENT_SESSION_GRPC_SERVER_HTTPS_LISTEN_ADDR` | `0.0.0.0:47390` |
+| `NERVIX_CLIENT_SESSION_GRPC_SERVER_HTTPS_ADVERTISE_ADDR` | `nervix.example.com:47390` |
+| `NERVIX_CLIENT_SESSION_GRPC_SERVER_TLS_CERT` | `/etc/nervix/session/chain.pem` |
+| `NERVIX_CLIENT_SESSION_GRPC_SERVER_TLS_KEY` | `/etc/nervix/session/key.pem` |
 
 Publish the HTTPS listener's port and choose a client-reachable advertised host and port for
 every node. The leaf certificate must cover that advertised hostname or IP address. Clients
@@ -89,7 +89,7 @@ to drain it under its node certificate.
 
 ```bash
 export NERVIX_IMAGE=ghcr.io/nervix-io/nervix:al2023-latest
-export NERVIX_INIT_DEFAULT_USER_PASSWORD='replace-with-a-password'
+export NERVIX_INITIAL_USER_PASSWORD='replace-with-a-password'
 
 docker network create nervix
 docker pull "$NERVIX_IMAGE"
@@ -128,8 +128,8 @@ docker run --detach \
   --publish 47391:47391 \
   --publish 47421:47420 \
   --publish 9091:9090 \
-  --env NERVIX_ADDR=0.0.0.0:47391 \
-  --env NERVIX_GRPC_ADVERTISE_ADDR=127.0.0.1:47391 \
+  --env NERVIX_CLIENT_SESSION_GRPC_SERVER_HTTP_LISTEN_ADDR=0.0.0.0:47391 \
+  --env NERVIX_CLIENT_SESSION_GRPC_SERVER_HTTP_ADVERTISE_ADDR=127.0.0.1:47391 \
   --env NERVIX_WEB_CONSOLE_LISTEN_ADDR=0.0.0.0:47420 \
   --env NERVIX_WEB_CONSOLE_ADVERTISE_ADDR=127.0.0.1:47421 \
   --env NERVIX_OBSERVABILITY_LISTEN_ADDR=0.0.0.0:9090 \
@@ -142,7 +142,7 @@ docker run --detach \
   --env NERVIX_INTERCONNECT_TLS_CERT=/etc/nervix/interconnect/node.pem \
   --env NERVIX_INTERCONNECT_TLS_KEY=/etc/nervix/interconnect/node-key.pem \
   --env NERVIX_ALLOW_BOOTSTRAP=true \
-  --env NERVIX_INIT_DEFAULT_USER_PASSWORD \
+  --env NERVIX_INITIAL_USER_PASSWORD \
   "$NERVIX_IMAGE"
 ```
 
@@ -171,8 +171,8 @@ docker run --detach \
   --publish 47392:47391 \
   --publish 47422:47420 \
   --publish 9092:9090 \
-  --env NERVIX_ADDR=0.0.0.0:47391 \
-  --env NERVIX_GRPC_ADVERTISE_ADDR=127.0.0.1:47392 \
+  --env NERVIX_CLIENT_SESSION_GRPC_SERVER_HTTP_LISTEN_ADDR=0.0.0.0:47391 \
+  --env NERVIX_CLIENT_SESSION_GRPC_SERVER_HTTP_ADVERTISE_ADDR=127.0.0.1:47392 \
   --env NERVIX_WEB_CONSOLE_LISTEN_ADDR=0.0.0.0:47420 \
   --env NERVIX_WEB_CONSOLE_ADVERTISE_ADDR=127.0.0.1:47422 \
   --env NERVIX_OBSERVABILITY_LISTEN_ADDR=0.0.0.0:9090 \
@@ -200,8 +200,8 @@ docker run --detach \
   --publish 47393:47391 \
   --publish 47423:47420 \
   --publish 9093:9090 \
-  --env NERVIX_ADDR=0.0.0.0:47391 \
-  --env NERVIX_GRPC_ADVERTISE_ADDR=127.0.0.1:47393 \
+  --env NERVIX_CLIENT_SESSION_GRPC_SERVER_HTTP_LISTEN_ADDR=0.0.0.0:47391 \
+  --env NERVIX_CLIENT_SESSION_GRPC_SERVER_HTTP_ADVERTISE_ADDR=127.0.0.1:47393 \
   --env NERVIX_WEB_CONSOLE_LISTEN_ADDR=0.0.0.0:47420 \
   --env NERVIX_WEB_CONSOLE_ADVERTISE_ADDR=127.0.0.1:47423 \
   --env NERVIX_OBSERVABILITY_LISTEN_ADDR=0.0.0.0:9090 \
@@ -239,12 +239,12 @@ From the same session, ask for two replicas of each piece of runtime state, so t
 replicated to both other nodes:
 
 ```text
-ALTER CLUSTER SET REPLICA_COUNT = 2;
+ALTER CLUSTER SET RUNTIME_STATE_REPLICA_COUNT = 2;
 ```
 
-`REPLICA_COUNT` is a cluster parameter: the whole cluster holds one committed value of it, which
+`RUNTIME_STATE_REPLICA_COUNT` is a cluster parameter: the whole cluster holds one committed value of it, which
 `DESCRIBE CLUSTER` reports with the value each node runs. The containers deliberately carry no
-cluster parameter option such as `NERVIX_REPLICA_COUNT`. Such an option seeds a parameter only on
+cluster parameter option such as `NERVIX_RUNTIME_STATE_REPLICA_COUNT`. Such an option seeds a parameter only on
 the very first start of the bootstrapping node and refuses every other start, so the joining nodes
 would not start and `nervix-1` could not restart. [Sizing A Node](sizing.md#cluster-parameters)
 lists every parameter.
@@ -285,7 +285,7 @@ x-nervix-common: &nervix-common
   restart: unless-stopped
   stop_grace_period: 720s
   environment: &nervix-environment
-    NERVIX_ADDR: 0.0.0.0:47391
+    NERVIX_CLIENT_SESSION_GRPC_SERVER_HTTP_LISTEN_ADDR: 0.0.0.0:47391
     NERVIX_WEB_CONSOLE_LISTEN_ADDR: 0.0.0.0:47420
     NERVIX_OBSERVABILITY_LISTEN_ADDR: 0.0.0.0:9090
     NERVIX_CLUSTER_ID: nervix-docker
@@ -304,11 +304,11 @@ services:
       <<: *nervix-environment
       NERVIX_NODE_ID: node-1
       NERVIX_NODE_TAGS: rack=r1
-      NERVIX_GRPC_ADVERTISE_ADDR: 127.0.0.1:47391
+      NERVIX_CLIENT_SESSION_GRPC_SERVER_HTTP_ADVERTISE_ADDR: 127.0.0.1:47391
       NERVIX_WEB_CONSOLE_ADVERTISE_ADDR: 127.0.0.1:47421
       NERVIX_INTERCONNECT_ADVERTISE_ADDR: nervix-1:47395
       NERVIX_ALLOW_BOOTSTRAP: "true"
-      NERVIX_INIT_DEFAULT_USER_PASSWORD: ${NERVIX_INIT_DEFAULT_USER_PASSWORD:?set NERVIX_INIT_DEFAULT_USER_PASSWORD}
+      NERVIX_INITIAL_USER_PASSWORD: ${NERVIX_INITIAL_USER_PASSWORD:?set NERVIX_INITIAL_USER_PASSWORD}
     ports:
       - "47391:47391"
       - "47421:47420"
@@ -328,7 +328,7 @@ services:
       <<: *nervix-environment
       NERVIX_NODE_ID: node-2
       NERVIX_NODE_TAGS: rack=r2
-      NERVIX_GRPC_ADVERTISE_ADDR: 127.0.0.1:47392
+      NERVIX_CLIENT_SESSION_GRPC_SERVER_HTTP_ADVERTISE_ADDR: 127.0.0.1:47392
       NERVIX_WEB_CONSOLE_ADVERTISE_ADDR: 127.0.0.1:47422
       NERVIX_INTERCONNECT_ADVERTISE_ADDR: nervix-2:47395
       NERVIX_CLUSTER_BOOTSTRAP_HOST: nervix-1:47395
@@ -351,7 +351,7 @@ services:
       <<: *nervix-environment
       NERVIX_NODE_ID: node-3
       NERVIX_NODE_TAGS: rack=r3
-      NERVIX_GRPC_ADVERTISE_ADDR: 127.0.0.1:47393
+      NERVIX_CLIENT_SESSION_GRPC_SERVER_HTTP_ADVERTISE_ADDR: 127.0.0.1:47393
       NERVIX_WEB_CONSOLE_ADVERTISE_ADDR: 127.0.0.1:47423
       NERVIX_INTERCONNECT_ADVERTISE_ADDR: nervix-3:47395
       NERVIX_CLUSTER_BOOTSTRAP_HOST: nervix-1:47395
@@ -377,13 +377,13 @@ volumes:
 Set the required initial password and start the cluster from the directory containing that file:
 
 ```bash
-export NERVIX_INIT_DEFAULT_USER_PASSWORD='replace-with-a-password'
+export NERVIX_INITIAL_USER_PASSWORD='replace-with-a-password'
 docker compose up --detach
 ```
 
 Set `NERVIX_IMAGE` before `docker compose up` to use a pinned tag or digest instead of
 `al2023-latest`. Once the nodes have joined, set the replica count once with
-`ALTER CLUSTER SET REPLICA_COUNT = 2;`, as for the `docker run` cluster above.
+`ALTER CLUSTER SET RUNTIME_STATE_REPLICA_COUNT = 2;`, as for the `docker run` cluster above.
 
 Inspect the containers and follow their logs:
 
@@ -406,7 +406,7 @@ timeout. To permanently delete all three nodes' persisted state, add `--volumes`
 
 ## Size The Containers
 
-A node sizes its worker pools, memory budgets, client credit and memory-pressure watermarks from
+A node sizes its worker pools, memory budgets and memory-pressure watermarks from
 the CPUs and memory its container may use, as [Sizing A Node](sizing.md) describes. The examples
 above set no container limits, so each node counts every CPU of the Docker host and the host's
 physical memory, and the three nodes on one host each size themselves for all of it. Give each
@@ -416,8 +416,8 @@ each Compose service. With 2 GiB, a node derives 963 MiB of execution budgets, 1
 credit and 64 MiB of database caches, and pauses its ingestors at 1,792 MiB of allocated memory. A
 memory limit that cannot hold a node's budgets refuses its start.
 
-To size a node for a capacity its limits do not express, set `NERVIX_CPU_COUNT` and
-`NERVIX_MEMORY_LIMIT`, such as `--env NERVIX_MEMORY_LIMIT=2GiB`. They change what the node sizes
+To size a node for a capacity its limits do not express, set `NERVIX_NODE_CPU_COUNT` and
+`NERVIX_NODE_MEMORY_LIMIT`, such as `--env NERVIX_NODE_MEMORY_LIMIT=2GiB`. They change what the node sizes
 itself from and the claim it announces, and limit nothing: the container's limits still apply.
 Every other node setting takes its environment variable the same way, and the
 [nervix-server Reference](nervix-server-reference.md) lists them.
@@ -432,7 +432,7 @@ capabilities are committed for its new incarnation and that every node runs the 
 revision; [Reading DESCRIBE CLUSTER During A Roll](sizing.md#reading-describe-cluster-during-a-roll)
 explains the lines.
 
-- A node capability, such as `NERVIX_MEMORY_LIMIT` or an execution pool, may differ between nodes.
+- A node capability, such as `NERVIX_NODE_MEMORY_LIMIT` or an execution pool, may differ between nodes.
 - A prerequisite timing, `NERVIX_RAFT_HEARTBEAT_INTERVAL`, `NERVIX_GOSSIP_INTERVAL` or
   `NERVIX_CLOCK_SKEW_TOLERANCE`, moves by less than a factor of two in each round of restarts.
 - The image's build fixes the node-to-node wire contract, the consensus floors and the durability

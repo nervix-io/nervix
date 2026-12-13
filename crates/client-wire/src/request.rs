@@ -17,7 +17,9 @@ use crate::{
     },
     frame::{ClientFrame, EncodedFrame, VerifiedFrame},
     limits::SessionLimits,
-    producer::{CloseIngestorRequest, OpenIngestorRequest, SubmitBatchRequest},
+    producer::{
+        CloseIngestorRequest, OpenIngestorRequest, ProducerCreditRequest, SubmitBatchRequest,
+    },
     row::RowSchema,
     server::ReplyBodyKind,
     subscription::SubscriptionType,
@@ -205,6 +207,7 @@ pub enum ClientRequest {
     AttachDomainClock(AttachDomainClockRequest),
     DetachDomainClock(DetachDomainClockRequest),
     OpenIngestor(OpenIngestorRequest),
+    ProducerCredit(ProducerCreditRequest),
     SubmitBatch(SubmitBatchRequest),
     CloseIngestor(CloseIngestorRequest),
     OpenEmitter(OpenEmitterRequest),
@@ -242,6 +245,7 @@ impl ClientRequestKind {
             Self::AttachDomainClock => ReplyBodyKind::DomainClockAttach,
             Self::DetachDomainClock => ReplyBodyKind::DomainClockDetach,
             Self::OpenIngestor => ReplyBodyKind::OpenIngestor,
+            Self::ProducerCredit => ReplyBodyKind::ProducerCredit,
             Self::SubmitBatch => ReplyBodyKind::Submission,
             Self::CloseIngestor => ReplyBodyKind::CloseIngestor,
             Self::OpenEmitter => ReplyBodyKind::OpenEmitter,
@@ -252,11 +256,12 @@ impl ClientRequestKind {
     }
 
     /// Whether a cancellation can end a request of this kind with `RequestCancelled`. A
-    /// cancellation is answered at once, so nothing cancels it, and a submitted batch cannot be
-    /// withdrawn: a cancellation naming it is refused and the batch's outcome always follows.
+    /// cancellation is answered at once, so nothing cancels it, and neither a credit request nor a
+    /// submitted batch can be withdrawn: a cancellation naming either is refused and its outcome
+    /// always follows.
     pub fn is_cancellable(self) -> bool {
         match self {
-            Self::Cancel | Self::SubmitBatch => false,
+            Self::Cancel | Self::ProducerCredit | Self::SubmitBatch => false,
             Self::Command
             | Self::Suggest
             | Self::Choice
@@ -483,6 +488,10 @@ impl ClientRequest {
                 wire::ClientRequest::OpenIngestorRequest,
                 open.encode(encoder)?,
             ),
+            Self::ProducerCredit(credit) => EncodedUnion::new(
+                wire::ClientRequest::ProducerCreditRequest,
+                credit.encode(encoder),
+            ),
             Self::SubmitBatch(submit) => EncodedUnion::new(
                 wire::ClientRequest::SubmitBatchRequest,
                 submit.encode(encoder)?,
@@ -627,6 +636,10 @@ impl ClientRequest {
             wire::ClientRequest::OpenIngestorRequest => {
                 let open = request_member(message.request_as_open_ingestor_request());
                 Self::OpenIngestor(OpenIngestorRequest::decode(decoder, open)?)
+            }
+            wire::ClientRequest::ProducerCreditRequest => {
+                let credit = request_member(message.request_as_producer_credit_request());
+                Self::ProducerCredit(ProducerCreditRequest::decode(decoder, credit)?)
             }
             wire::ClientRequest::SubmitBatchRequest => {
                 let submit = request_member(message.request_as_submit_batch_request());

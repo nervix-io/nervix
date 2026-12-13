@@ -460,7 +460,7 @@ take.
 | `--max-recovery-backlog N`, `--max-memory-bytes N`, `--max-pending N` | `degraded-links`, `mixed-instability` | 0 to `--max-backlog`, default 20; at least 1 MiB, default 1 GiB; at least 1, default 128 |
 | `--seed N`, `--duration D`, `--policy POLICY`, `--coverage LIST`, `--plan FILE` | `mixed-instability` | See [Mixed Instability](#mixed-instability) |
 | `--seed N` | `relocate-leader-loss` | 0 to 2,147,483,646, drawn and recorded when omitted; selects where each round's leader kill lands. See [Relocate Leader Loss](#relocate-leader-loss) |
-| `--expect-failure SYMPTOM[,SYMPTOM...]` | A scenario whose verdict names symptoms: `graceful-stop`, `alteration-handover`, `key-failures`, `correlator-comparison`, `window-result`, `window-terminal` and `relocate-leader-loss` | Repeatable. Records a run of an image that still has the defect as its expected failure; see [Expected Failures](#expected-failures) |
+| `--expect-failure SYMPTOM[,SYMPTOM...]` | A scenario whose verdict names symptoms: `graceful-stop`, `alteration-handover`, `acknowledgements`, `key-failures`, `correlator-comparison`, `inferencer-errors`, `window-result`, `window-terminal` and `relocate-leader-loss` | Repeatable. Records a run of an image that still has the defect as its expected failure; see [Expected Failures](#expected-failures) |
 
 The focused checks run parts of the runner on their own:
 
@@ -991,6 +991,7 @@ trap ran exits on its own, 15 minutes after the run's bound.
 | `graceful-stop` | 3 | A domain `STOP` while records rest in every buffer and a slow destination holds a publish on the wire, then a `START` | 1 s, and two [burst loads](#burst-loads) of an acknowledged and an unacknowledged source | 1,000, 1,800 s |
 | `mixed-instability` | 3 | A seeded or explicit plan of the families above, alone and combined | 1 s | Twice the planned timeline plus 15 minutes of records, at most 20,000; the duration plus the larger of the duration and 20 minutes, at most 6 hours |
 | `alteration-handover` | 1 or 3 | None; an alteration replaces a deduplicator holding 6,000 branches while a burst is in motion, after `DOMAIN_DRAIN_TIMEOUT` is lowered to 1.5 s | 1 s, and two burst loads per source | 1,000, 1,800 s |
+| `acknowledgements` | 3 | Separate Kafka sources feed a small row and an oversized row into one junction collector; node 2 refuses the oversized route's relay grant after the junction has handed the small row to its relay | 1 s, plus two scenario records | 24 baseline records, 900 s |
 | `key-failures` | 3 | None; a deduplicator whose key cannot be computed for every third record of the source without acknowledgements | 1 s, and one burst load per source | 1,000, 1,800 s |
 | `correlator-comparison` | 1 or 3 | None; a correlator holds 60 orders while 72 payments arrive, 12 of which cannot be compared with any order | 1 s, and one burst load per source | 1,000, 1,800 s |
 | `relocate-leader-loss` | 3 | A SIGKILL of the leader at a seeded point of each of six moves of a deduplicator and a window processor between two followers | 3 s, and one burst load per source and round | 1,000, 2,400 s |
@@ -1496,8 +1497,8 @@ committed policy admits both members. The observations are:
 
 1. Before the kill, every node refuses the probe with a `handshake_failure` alert under the
    bootstrap `fips` policy, within 60 seconds.
-2. From the kill on, the controller commits `TLS_CIPHER_SUITES = ('fips',
-   'TLS13_CHACHA20_POLY1305_SHA256')` and `TLS_KEY_EXCHANGE_GROUPS = ('fips', 'X25519')` through the
+2. From the kill on, the controller commits `OUTWARD_TLS_CIPHER_SUITES = ('fips',
+   'TLS13_CHACHA20_POLY1305_SHA256')` and `OUTWARD_TLS_KEY_EXCHANGE_GROUPS = ('fips', 'X25519')` through the
    first survivor. It retries each unacknowledged attempt for up to 90 seconds, in the background,
    so the statement crosses the election and re-placement without changing their measured times. A
    change must be acknowledged while the killed leader is still down.
@@ -1986,7 +1987,7 @@ step's incarnations and timings and the refusal counts.
 The run proceeds in order:
 
 1. On a settled cluster, every node must run one committed parameter record holding
-   `NODE_UNAVAILABILITY_TIMEOUT = 10s` and `STATE_SNAPSHOT_INTERVAL = 30s`, the harness's
+   `NODE_UNAVAILABILITY_TIMEOUT = 10s` and `RUNTIME_STATE_SNAPSHOT_INTERVAL = 30s`, the harness's
    [committed policy](#committed-parameter-policy-in-the-harness), and a control canary must be
    acknowledged.
 2. The observed follower that owns execution stops gracefully. The survivors must agree on a
@@ -1995,7 +1996,7 @@ The run proceeds in order:
 3. The survivor leader commits the change:
 
    ```plexus
-   ALTER CLUSTER SET NODE_UNAVAILABILITY_TIMEOUT = 15s, STATE_SNAPSHOT_INTERVAL = 20s;
+   ALTER CLUSTER SET NODE_UNAVAILABILITY_TIMEOUT = 15s, RUNTIME_STATE_SNAPSHOT_INTERVAL = 20s;
    ```
 
    It must be acknowledged, and within 60 seconds both survivors must describe one later revision
@@ -3158,6 +3159,30 @@ timing, the settle observations, both counter snapshots, the observers' transcri
 test-chaos-alteration-handover` runs the scenario's option checks, its fixture generator and its
 verdict without Docker.
 
+### Acknowledgements
+
+```bash
+just chaos run acknowledgements --image nervix:al2023 --nodes 3
+```
+
+Two acknowledged Kafka sources send one small healthy row and one oversized row from different
+topics. Kafka settles each source's read batch independently. Both rows reach the same junction
+within its collection window. The junction sends the small row to the healthy relay and attempts
+the oversized row's route.
+The oversized relay runs on node 2 with a receive bound smaller than that row, so the grant is
+refused. The small row must reach the Kafka output once while the oversized source retries its
+row. The sources' acknowledgement timeout exceeds the junction's collection window, so a healthy
+row cannot replay merely because it is still waiting in the collector. The scenario confirms the
+refusal, the oversized source's replay and the healthy source's acknowledgement before judging the
+output. This exercises the independent external outcomes; a remote grant refusal does not by
+itself prove that the junction's failed-forward path ran in the same dispatch. Its verdict names
+`oversized-grant-not-refused`, `source-replay-not-observed`, `healthy-source-unacknowledged` and
+`healthy-row-wrong-count`; the last symptom includes a missing row, a duplicate row or a row with
+the wrong identity. The exact
+rows and observations are in `acknowledgements/`, with the verdict copied to
+`results/acknowledgements-progress.json` and `results/symptoms.json`.
+The soak suite includes this scenario as its `acknowledgements` entry.
+
 ### Relocate Leader Loss
 
 ```bash
@@ -3449,6 +3474,21 @@ and sent again looks like; and every source they judge is Kafka, which sends a d
 so it never shows as missing. The pieces below give a reproduction what it needs instead. They
 belong to the one harness under `scripts/chaos`: the first reproduction to need a piece adds it,
 and every later one reuses and extends it. [Graceful Stop](#graceful-stop) is the first.
+
+### Inferencer Input Failures
+
+`just chaos run inferencer-errors --nodes 3 --image IMAGE` sends good and invalid model inputs
+from two Kafka sources. One waits for acknowledgements and the other does not. A stateless
+inferencer calculates a score for each good record and sends it to both score destinations. Its
+own error rule sends a record that fails input preparation to the review topic once. Both output
+routes also have review rules, so the review ledger shows exactly which rule handled each record.
+
+The verdict compares both score ledgers and the review ledger to the inputs accepted by Kafka.
+It requires the exact record IDs, scores, error class, operation and handler, and checks source
+completion and negative-outcome counters. The broken image reports
+`inferencer-error-duplicates` when the two route rules review the same failed input. The
+`inferencer-errors/` directory keeps the ledgers, counters, model identity and verdict. The
+scenario runs in the soak suite.
 
 ### Window Result Failures
 
@@ -3917,7 +3957,7 @@ A diagnostic image declares its selection, `deloxide`, `deloxide-order` or `delo
 the selection and revision in `manifest.json`. It requires the image to package
 `nervix-deadlock-report`, and it adds `compose.diagnostic.yaml` to the deployment. Every node then
 records its evidence in `deadlock/node-N/` of the run directory, mounted at
-`/var/lib/nervix-deadlock` and named by `NERVIX_DEADLOCK_EVIDENCE`, so the evidence outlives the
+`/var/lib/nervix-deadlock` and named by `NERVIX_DEADLOCK_EVIDENCE_DIRECTORY`, so the evidence outlives the
 node's container and volume. A fresh-cluster restore adds `compose.fresh-cluster.diagnostic.yaml`
 to its second project in the same way. Its nodes record their evidence in `deadlock/fresh-N/`, and
 the verdict below counts them beside the run's own nodes. Nothing else of the deployment, the

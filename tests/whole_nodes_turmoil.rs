@@ -165,6 +165,35 @@ fn whole_nodes_complete_a_move_whose_source_is_cut_off_from_the_leader_while_it_
     });
 }
 
+#[test]
+fn whole_nodes_replicate_a_resource_after_source_loss_leader_change_and_rejoin() {
+    Scenario {
+        name: "resource replication follows availability and leadership",
+        fault_plan: "cut the archive stream after its first chunk, repair it, then replace the \
+                     leader while its fetched copy is being installed; restart the old leader",
+        seeds: &[41],
+    }
+    .check(configuration, |run| {
+        Fixture::new()
+            .assured("the simulation provisions node directories and certificates")
+            .run(run, Check::Resources)
+    });
+}
+
+#[test]
+fn whole_nodes_join_after_resource_upload_fetches_the_committed_version() {
+    Scenario {
+        name: "a node joining after an upload fetches the committed version",
+        fault_plan: "stop one follower, upload on the two live nodes, then restart that follower",
+        seeds: &[41],
+    }
+    .check(configuration, |run| {
+        Fixture::new()
+            .assured("the simulation provisions node directories and certificates")
+            .run(run, Check::ResourceJoin)
+    });
+}
+
 fn configuration(seed: u64) -> SimulationConfig {
     SimulationConfig {
         seed,
@@ -193,6 +222,8 @@ enum Check {
     Start,
     Disrupt,
     Move(MoveFault),
+    Resources,
+    ResourceJoin,
 }
 
 /// Where a relocation of the deduplicator meets its fault.
@@ -272,6 +303,12 @@ impl Fixture {
             self.provision(name)
                 .assured("the fixture can provision its declared node")
         });
+        let resource_dir = self.root.path().join("resource-fixture");
+        if matches!(check, Check::Resources | Check::ResourceJoin) {
+            fs::create_dir(&resource_dir).assured("the resource fixture directory is created");
+            fs::write(resource_dir.join("content.bin"), vec![b'r'; 1024 * 1024])
+                .assured("the resource fixture content is written");
+        }
         let (faults, mut requested) = mpsc::channel(1);
         let controls = self.fault.clone();
         let pauses = self.fault.clone();
@@ -301,7 +338,7 @@ impl Fixture {
                         } else {
                             trace.record(name, "restarting the node with its own files");
                         }
-                        Self::application(identity, fault, first_start)?
+                        Self::application(identity, fault, first_start, check)?
                             .run(seeds)
                             .await
                             .map_err(|report| io::Error::other(format!("{report:#}")))
@@ -309,13 +346,15 @@ impl Fixture {
                 });
             }
             simulation.client("observer", async move {
-                HostSupervisor::run(async move { exercise(trace, check, faults, pauses).await })
-                    .await
+                HostSupervisor::run(async move {
+                    exercise(trace, check, faults, pauses, resource_dir).await
+                })
+                .await
             });
         };
         match check {
             Check::Start => run.simulate(setup),
-            Check::Disrupt | Check::Move(_) => {
+            Check::Disrupt | Check::Move(_) | Check::Resources | Check::ResourceJoin => {
                 run.simulate_with_control(setup, move |simulation| {
                     if let Ok(FaultRequest { fault, applied }) = requested.try_recv() {
                         fault.apply(simulation, &controls);
@@ -362,6 +401,7 @@ impl Fixture {
         identity: NodeIdentity,
         fault: ConfiguredFaultInjection,
         first_start: bool,
+        check: Check,
     ) -> io::Result<Application> {
         let mut settings = NodeSettings {
             capacity: CapacitySettings::resolve(Some(ByteUnit::Gibibyte(8)), Some(2), None)
@@ -370,6 +410,15 @@ impl Fixture {
         };
         if identity.allow_bootstrap && first_start {
             settings.parameter_seeds.password_iterations = Some(1);
+        }
+        if check == Check::Resources {
+            settings.operational.control_plane = nervix_models::ControlPlaneCapabilities::resolve(
+                nervix_models::ControlPlaneCapabilityValues {
+                    resource_replication_retry_interval: Some(Duration::from_secs(30)),
+                    ..Default::default()
+                },
+            )
+            .assured("the long retry interval is a valid node capability");
         }
         Ok(Application::builder()
             .identity(identity)
@@ -413,6 +462,7 @@ async fn exercise(
     check: Check,
     faults: mpsc::Sender<FaultRequest>,
     pauses: ConfiguredFaultInjection,
+    resource_dir: PathBuf,
 ) -> io::Result<()> {
     let first = ready(NODES[0]).await?;
     let second = ready(NODES[1]).await?;
@@ -420,6 +470,20 @@ async fn exercise(
     wait_for_voters(&first).await?;
     let leader = observe_leader(&first, None).await?;
     trace.record("observer", format!("three nodes ready, leader {leader}"));
+    if check == Check::Resources {
+        return resource_fault_plan(
+            trace,
+            [&first, &second, &third],
+            faults,
+            pauses,
+            leader,
+            resource_dir,
+        )
+        .await;
+    }
+    if check == Check::ResourceJoin {
+        return resource_join_plan(trace, &first, faults, leader, resource_dir).await;
+    }
     let initial_leader = host_name(&leader)?;
     command(&first, &format!("CORDON NODE {initial_leader};")).await?;
     command(&first, "CREATE UNPACED DOMAIN replay_domain;").await?;
@@ -465,6 +529,8 @@ async fn exercise(
             let roles = MoveRoles::of(&leader, &owner)?;
             move_plan(trace, sessions, faults, pauses, roles, fault).await?;
         }
+        Check::Resources => unreachable!("resource checks return before the graph setup"),
+        Check::ResourceJoin => unreachable!("resource checks return before the graph setup"),
     }
     Ok(())
 }
@@ -509,6 +575,220 @@ async fn check_session_response_date(node: &str) -> io::Result<()> {
         )));
     }
     Ok(())
+}
+
+async fn resource_join_plan(
+    trace: SemanticTrace,
+    observer: &Client,
+    faults: mpsc::Sender<FaultRequest>,
+    leader: ClusterNodeName,
+    resource_dir: PathBuf,
+) -> io::Result<()> {
+    let leader_name = host_name(&leader)?;
+    let joiner = NODES
+        .into_iter()
+        .find(|name| *name != leader_name && *name != NODES[0])
+        .assured("the leader and observer leave a follower to restart");
+    request(&faults, Fault::Crash(joiner)).await?;
+    wait_for_node_lost(observer, joiner).await?;
+
+    command(observer, "CREATE DOMAIN replay_domain;").await?;
+    observer.set_domain(Some(domain())).await;
+    command(observer, "CREATE RESOURCE event_archive;").await?;
+    let uploaded = timeout(
+        READY,
+        observer.upload_resource_from_directory("event_archive", resource_dir, |_| {}),
+    )
+    .await
+    .map_err(|_| io::Error::other("the upload did not complete on the two live nodes"))?
+    .map_err(|report| io::Error::other(report.into_error()))?;
+    if !uploaded.succeeded() {
+        return Err(io::Error::other(uploaded.message));
+    }
+    trace.record("observer", format!("uploaded while {joiner} was stopped"));
+
+    request(&faults, Fault::Restart(joiner)).await?;
+    let returned = ready(joiner).await?;
+    returned.set_domain(Some(domain())).await;
+    wait_for_voters(observer).await?;
+    wait_for_resource_ready(&returned, joiner).await?;
+    trace.record(
+        "observer",
+        format!("{joiner} joined and fetched the committed version"),
+    );
+    Ok(())
+}
+
+async fn resource_fault_plan(
+    trace: SemanticTrace,
+    sessions: [&Client; NODES.len()],
+    faults: mpsc::Sender<FaultRequest>,
+    pauses: ConfiguredFaultInjection,
+    leader: ClusterNodeName,
+    resource_dir: PathBuf,
+) -> io::Result<()> {
+    let [first, second, third] = sessions;
+    let leader_name = host_name(&leader)?;
+    let destination = NODES
+        .into_iter()
+        .find(|name| *name != leader_name && *name != NODES[0])
+        .assured("the leader and observer leave a follower to receive the resource");
+    let destination_node: ClusterNodeName = destination
+        .parse()
+        .assured("the destination has a valid node name");
+    let (_, destination_client) = NODES
+        .into_iter()
+        .zip(sessions)
+        .find(|(name, _)| *name == destination)
+        .assured("the destination has a client session");
+    let (_, survivor) = NODES
+        .into_iter()
+        .zip(sessions)
+        .find(|(name, _)| *name != leader_name && *name != destination)
+        .assured("a third node remains to elect the next leader");
+
+    command(first, "CREATE DOMAIN replay_domain;").await?;
+    first.set_domain(Some(domain())).await;
+    command(first, "CREATE RESOURCE event_archive;").await?;
+    for client in [first, second, third] {
+        client.set_domain(Some(domain())).await;
+    }
+    pauses.pause_resource_fetch_after_first_chunk_on(destination_node.clone());
+    pauses.pause_resource_installation_on(destination_node.clone());
+    let uploading = (*first).clone();
+    let _upload = AbortOnDropHandle::new(spawn(async move {
+        uploading
+            .upload_resource_from_directory("event_archive", resource_dir, |_| {})
+            .await
+    }));
+    timeout(
+        READY,
+        pauses.wait_for_resource_fetch_chunk_pause(&destination_node),
+    )
+    .await
+    .map_err(|_| io::Error::other("the destination never fetched its first archive chunk"))?;
+
+    request(&faults, Fault::Partition(destination)).await?;
+    wait_for_node_lost(first, destination).await?;
+    // A failed fetch from an apparently reachable source uses the declared retry. Wait until
+    // this node has actually observed the source's loss, so repairing the partition supplies
+    // the availability event that is supposed to wake it before that retry.
+    for peer in NODES.into_iter().filter(|peer| *peer != destination) {
+        wait_for_node_lost(destination_client, peer).await?;
+    }
+    trace.record(
+        "observer",
+        format!("{destination} observed its sources leave before the cut fetch ended"),
+    );
+    pauses.release_resource_fetch_chunk_pause(&destination_node);
+    timeout(READY, async {
+        loop {
+            consume_budget().await;
+            if pauses.resource_fetch_failures(&destination_node) > 0 {
+                return;
+            }
+            sleep(POLL).await;
+        }
+    })
+    .await
+    .map_err(|_| io::Error::other("the cut did not fail the in-flight archive fetch"))?;
+    trace.record(
+        "observer",
+        format!("{destination}'s in-flight fetch failed"),
+    );
+    request(&faults, Fault::Repair(destination)).await?;
+    wait_for_node_live(destination_client, leader_name).await?;
+    trace.record(
+        "observer",
+        format!("{destination} sees its source available after repair"),
+    );
+    timeout(
+        Duration::from_secs(5),
+        pauses.wait_for_resource_installation_pause(&destination_node),
+    )
+    .await
+    .map_err(|_| io::Error::other("the returning source did not beat the 30-second retry"))?;
+    trace.record(
+        "observer",
+        format!("{destination} fetched after source repair and paused before publication"),
+    );
+
+    request(&faults, Fault::Crash(leader_name)).await?;
+    pauses.release_resource_installation_pause(&destination_node);
+    let new_leader = observe_leader(survivor, Some(&leader)).await?;
+    wait_for_resource_ready(survivor, destination).await?;
+    trace.record(
+        "observer",
+        format!("new leader {new_leader} committed {destination}'s ready copy"),
+    );
+
+    request(&faults, Fault::Restart(leader_name)).await?;
+    let returned = ready(leader_name).await?;
+    returned.set_domain(Some(domain())).await;
+    wait_for_voters(survivor).await?;
+    wait_for_resource_ready(&returned, leader_name).await?;
+    trace.record(
+        "observer",
+        format!("{leader_name} rejoined after the upload and holds its ready copy"),
+    );
+    Ok(())
+}
+
+async fn wait_for_node_lost(client: &Client, node: &str) -> io::Result<()> {
+    timeout(READY, async {
+        loop {
+            consume_budget().await;
+            if let Ok(outcome) = command(client, "SHOW NODES;").await
+                && let Some(inspection) = outcome.node_inspection
+                && inspection
+                    .nodes
+                    .iter()
+                    .any(|row| row.name.as_str() == node && !row.live)
+            {
+                return;
+            }
+            sleep(POLL).await;
+        }
+    })
+    .await
+    .map_err(|_| io::Error::other(format!("{node}'s loss never became visible")))
+}
+
+async fn wait_for_node_live(client: &Client, node: &str) -> io::Result<()> {
+    timeout(READY, async {
+        loop {
+            consume_budget().await;
+            if let Ok(outcome) = command(client, "SHOW NODES;").await
+                && let Some(inspection) = outcome.node_inspection
+                && inspection
+                    .nodes
+                    .iter()
+                    .any(|row| row.name.as_str() == node && row.live)
+            {
+                return;
+            }
+            sleep(POLL).await;
+        }
+    })
+    .await
+    .map_err(|_| io::Error::other(format!("{node}'s return never became visible")))
+}
+
+async fn wait_for_resource_ready(client: &Client, node: &str) -> io::Result<()> {
+    let expected = format!("- {node} topology=alive state=ready");
+    timeout(READY, async {
+        loop {
+            consume_budget().await;
+            if let Ok(outcome) = command(client, "DESCRIBE RESOURCE event_archive VERSION 1;").await
+                && outcome.message.contains(&expected)
+            {
+                return;
+            }
+            sleep(POLL).await;
+        }
+    })
+    .await
+    .map_err(|_| io::Error::other(format!("{node} never reported its ready resource copy")))
 }
 
 async fn fault_plan(

@@ -15,8 +15,9 @@ use std::{
 
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_client_core::wire::{
-    ClientFrame, ClientMessage, ClientRequest, EncodedFrame, Reply, ReplyBody, ReplyDelivery,
-    RequestId, ServerFrame, SessionLimits, VerifiedFrame,
+    ClientFrame, ClientMessage, ClientRequest, EncodedFrame, ProducerCreditDisposition,
+    ProducerCreditOutcome, Reply, ReplyBody, ReplyDelivery, RequestId, ServerFrame, SessionLimits,
+    VerifiedFrame,
     grpc::{EXCHANGE_PATH, SERVICE_NAME, ServerExchangeCodec},
 };
 use nervix_primitives::{
@@ -153,17 +154,31 @@ impl TestServer {
         })
     }
 
-    /// The next request the session sends on `exchange`.
+    /// The next request the session sends on `exchange`, after granting every credit a producer
+    /// asks for before it sends a batch.
     pub(super) fn next_request(&self, exchange: &mut Exchange) -> (RequestId, ClientRequest) {
-        let message = self.runtime.block_on(async {
-            let frame = nervix_primitives::time::timeout(DEADLINE, exchange.requests.message())
-                .await
-                .assured("the session sends its request within the test deadline")
-                .assured("the exchange stays open")
-                .assured("the session sends a request");
-            ClientMessage::decode(&frame).assured("a request the client encoded decodes")
-        });
-        (message.request_id, message.request)
+        loop {
+            let message = self.runtime.block_on(async {
+                let frame = nervix_primitives::time::timeout(DEADLINE, exchange.requests.message())
+                    .await
+                    .assured("the session sends its request within the test deadline")
+                    .assured("the exchange stays open")
+                    .assured("the session sends a request");
+                ClientMessage::decode(&frame).assured("a request the client encoded decodes")
+            });
+            let ClientRequest::ProducerCredit(_) = message.request else {
+                return (message.request_id, message.request);
+            };
+            let granted = ProducerCreditOutcome {
+                disposition: ProducerCreditDisposition::Granted,
+                message: String::new(),
+            };
+            self.answer(
+                exchange,
+                message.request_id,
+                ReplyBody::ProducerCredit(granted),
+            );
+        }
     }
 
     /// Waits until the session ends `exchange` without sending another request.

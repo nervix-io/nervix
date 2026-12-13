@@ -29,8 +29,8 @@ Point it at another cluster with `--server`, which takes a full URL. An `https:/
 nervix-cli --server https://nervix.example.com:47390 --tls required --tls-ca-cert ./ca.pem
 ```
 
-The server presents the certificate configured by its `--grpc-tls-cert` and `--grpc-tls-key`
-options in `--grpc-mode https`. Provision the certificate for the hostname in `--server`, and give
+The server presents the certificate configured by its `--client-session-grpc-server-tls-cert` and `--client-session-grpc-server-tls-key`
+options in `--client-session-grpc-server-transport-mode https`. Provision the certificate for the hostname in `--server`, and give
 the CLI its issuing CA. [Native session TLS](installation-cargo.md#native-session-tls) shows the
 server options and their environment variables.
 
@@ -43,7 +43,7 @@ server options and their environment variables.
 | `--tls-ca-cert <PATH>` | | | PEM certificate authority used to verify the server |
 | `--dns-resolver-config <PATH>` | `NERVIX_DNS_RESOLVER_CONFIG` | `/etc/resolv.conf` | resolver configuration for native hostname connections |
 | `--dns-hosts-file <PATH>` | `NERVIX_DNS_HOSTS_FILE` | `/etc/hosts` | hosts file consulted before DNS |
-| `--dns-name-server <ADDRESS:PORT>` | `NERVIX_DNS_NAME_SERVERS` | from resolver configuration | replacement name server; repeatable or comma-separated |
+| `--dns-name-server <ADDRESS:PORT>` | `NERVIX_DNS_NAME_SERVER` | from resolver configuration | replacement name server; repeatable or comma-separated |
 | `--domain <NAME>` | | `default` | domain the session starts in |
 | `--username <NAME>` | `NERVIX_USERNAME` | `default` | registry user |
 | `--password <PASSWORD>` | `NERVIX_PASSWORD` | | prompted interactively when unset |

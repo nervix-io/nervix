@@ -19,9 +19,10 @@ record lists it as left out. No other file of an input is read.
 or native collection. Other artifact directories still require ordinary Rust coverage, and the
 merged report must still measure every workspace member.
 
-Each record's source is mapped onto the repository. The producer's checkout root is stripped and `..`
-segments resolve lexically; a relative source is already relative to the repository. A record is
-kept only when its file is tracked at the tested revision. Dependency, toolchain, generated and any
+Each record's source is mapped onto the repository. The producer's checkout root is stripped;
+Rust reports may also use kache's virtual `/src` workspace root. `..` segments resolve lexically,
+and a relative source is already relative to the repository. A record is kept only when its file is
+tracked at the tested revision. Dependency, toolchain, generated and any
 other records are dropped, and the merge record counts them by class. The counters of every report
 that measured a file are summed by `bolero_coverage.merge_lcov`. The report holds line and function
 counters: llvm-cov exports no branches for the Rust producers, and coverage.py names Python branches
@@ -66,6 +67,7 @@ ROOT = Path(__file__).resolve().parent.parent
 SOURCE_ROOT_FILE = "coverage-source-root.txt"
 WORKSPACE_REPORT = "lcov-workspace.info"
 PYTHON_REPORT = "python.lcov"
+KACHE_WORKSPACE_ROOT = PurePosixPath("/src")
 RECORD = Path("target/coverage-merge/record.json")
 ORDINARY = "ordinary"
 
@@ -502,10 +504,13 @@ class Merge:
         """Copy a report's kept records, with repository paths, for the merge, and count the rest."""
         counts = Counts()
         destination = self.scratch / f"{len(self.normalized)}.info"
+        origins = (report.origin,)
+        if report.path.name != PYTHON_REPORT:
+            origins = (report.origin, KACHE_WORKSPACE_ROOT)
         try:
             with report.path.open(encoding="utf-8") as content, destination.open("w", encoding="utf-8") as normalized:
                 for record in native.lcov_records(content):
-                    self.place(record, report.origin, counts, normalized)
+                    self.place(record, origins, counts, normalized)
         except native.RunnerError as error:
             raise MergeError(f"{self.display(report.path)}: {error}") from error
         if counts.records and not counts.inside:
@@ -532,13 +537,13 @@ class Merge:
             described.update(report.collection.describe())
         return described
 
-    def place(self, record: native.LcovRecord, origin: PurePosixPath, counts: Counts, normalized: TextIO) -> None:
+    def place(self, record: native.LcovRecord, origins: Sequence[PurePosixPath], counts: Counts, normalized: TextIO) -> None:
         """Keep one record under its repository path, or count it under the class it is dropped as.
         A kept record's counters that wrapped below zero are listed instead of summed."""
         counts.records += 1
         if counts.first is None:
             counts.first = record.source
-        located = self.checkout.locate(record.source, (origin,))
+        located = self.checkout.locate(record.source, origins)
         if isinstance(located, Tracked):
             counts.kept += 1
             counts.inside += 1

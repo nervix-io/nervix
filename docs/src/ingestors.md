@@ -226,8 +226,8 @@ it, whatever failed: connecting or subscribing, reading, confirming a message or
 or keeping a connection alive while the ingestor holds a payload back.
 
 - The cadence is the mode's declared `RETRY POLICY`. `MODE NO ACK` declares none, so an ingestor in
-  that mode follows its node's reconnect policy, `--runtime-reconnect-initial` (250 ms) and
-  `--runtime-reconnect-max` (30 s); see
+  that mode follows its node's reconnect policy, `--connector-reconnect-initial-delay` (250 ms) and
+  `--connector-reconnect-max-delay` (30 s); see
   [Node Settings](node-settings.md#data-plane-runtime-policy-and-capacity).
 - The first failure waits `BACKOFF`. Each further one waits longer, twice as long by default, until
   the wait reaches `MAX`; a node's `--connector-retry-multiplier` and
@@ -261,8 +261,9 @@ describe any retries the driver still owns. See the
 
 ## Rate Limits
 
-An ingestor that holds its source back can cap how fast it takes from it. Each `RATE LIMIT` clause
-declares one allowance, written after the `MODE` body and before `ON QUIESCE`; a body may write
+An ingestor whose entity accepts rate limits can cap how fast it admits payloads. Each
+`RATE LIMIT` clause declares one allowance, written after the `MODE` body and before `ON QUIESCE`;
+a body may write
 several, and a payload is admitted only once every clause can pay for it:
 
 ```plexus
@@ -309,8 +310,8 @@ producers all share it. An allowance starts full when its unit starts, after an 
 the unit or when the unit moves to another node, and nothing of it is stored. Its waits are on the
 node's physical clock, not the domain clock, so a paced or stopped domain clock changes nothing.
 
-While an allowance has no room, the ingestor takes nothing more from its transport, which keeps what
-the allowance cannot admit yet:
+When an entity and delivery mode can hold their source back, an empty allowance makes the
+ingestor take nothing more from its transport, which keeps what the allowance cannot admit yet:
 
 - A read takes no more messages than the clauses without `OF` admit now, and no read starts while
   any clause has no room for a single unit. The ingestor holds its loop until the allowance
@@ -340,38 +341,45 @@ poll. An actual membership change, such as another consumer joining, can still m
 partitions. Fetching resumes at the next unread offset when the allowance returns. Kafka's
 retention governs records the ingestor has yet to read, including copies prefetched by the driver.
 
-An entity accepts `RATE LIMIT` only in the delivery modes in which it holds its source back. One
-whose transport or peers push every message the moment it arrives, or a polling entity whose
-`EVERY` cadence already decides how often it reads, refuses the clause where it is written, naming
-why, such as `RABBITMQ QUEUE ingestors in MODE NO ACK cannot hold their source back, so they take
-no RATE LIMIT` or `PROMETHEUS QUERY ingestors read on their EVERY cadence, so they take no RATE
-LIMIT`:
+`NATS SUBJECT`, `REDIS PUBSUB` and `WEBSOCKETS CONNECTION` accept `RATE LIMIT` in `MODE NO ACK`.
+`RABBITMQ QUEUE` and `MQTT TOPIC` accept it in `MODE NO ACK` as well as their acknowledged modes.
+These five modes cannot hold their source back. They read each payload and admit it only when all
+clauses have room at that instant. An excess payload is consumed at once as a `THROTTLED` message
+error with operation `rate_limit`; it is neither buffered nor retried. The ingestor's own
+`ON THROTTLED ERROR` arms may read its metadata, headers, sensitive `error.payload` bytes and
+optional `error.retry_after` duration, the time the allowance engine computed until this cost fits.
+No clause is charged for a throttled payload. An unhandled error is reported and counted; only
+that payload ends. The existing `ON QUIESCE` policy still decides administrative intake separately.
+
+The `HTTP ENDPOINT` and `WEBSOCKETS ENDPOINT` entities do not accept `RATE LIMIT`. A polling entity
+whose `EVERY` cadence already decides how often it reads also refuses the clause, naming why:
 
 <!-- connector-matrix:rate-limit:start -->
-| Entity | Takes `RATE LIMIT` in | Refuses it in | Why |
-| --- | --- | --- | --- |
-| `CLIENT PRODUCER` | `ACK SEQUENTIAL`, `ACK PARALLEL` | None | In every mode the table lists, the transport keeps what the host has not taken, within its own bounds, so the ingestor reads no more than its allowance admits and waits while it admits nothing. |
-| `HTTP REQUEST` | None | `NO ACK` | The entity reads on its `EVERY` cadence, which already decides how often it reads. |
-| `HTTP ENDPOINT` | None | `NO ACK`, `ACK` | The transport or its peers push every message the moment it arrives, so the ingestor cannot hold them back without losing them. |
-| `KAFKA TOPIC` | `NO ACK`, `ACK SEQUENTIAL`, `ACK PARALLEL` | None | In every mode the table lists, the transport keeps what the host has not taken, within its own bounds, so the ingestor reads no more than its allowance admits and waits while it admits nothing. |
-| `PULSAR TOPIC` | `NO ACK`, `ACK SEQUENTIAL`, `ACK PARALLEL` | None | In every mode the table lists, the transport keeps what the host has not taken, within its own bounds, so the ingestor reads no more than its allowance admits and waits while it admits nothing. |
-| `MQTT TOPIC` | `ACK SEQUENTIAL`, `ACK PARALLEL` | `NO ACK` | In every mode the table lists, the transport keeps what the host has not taken, within its own bounds, so the ingestor reads no more than its allowance admits and waits while it admits nothing. |
-| `NATS SUBJECT` | None | `NO ACK` | The transport or its peers push every message the moment it arrives, so the ingestor cannot hold them back without losing them. |
-| `NATS STREAM` | `ACK SEQUENTIAL`, `ACK PARALLEL` | None | In every mode the table lists, the transport keeps what the host has not taken, within its own bounds, so the ingestor reads no more than its allowance admits and waits while it admits nothing. |
-| `RABBITMQ QUEUE` | `ACK SEQUENTIAL`, `ACK PARALLEL` | `NO ACK` | In every mode the table lists, the transport keeps what the host has not taken, within its own bounds, so the ingestor reads no more than its allowance admits and waits while it admits nothing. |
-| `REDIS PUBSUB` | None | `NO ACK` | The transport or its peers push every message the moment it arrives, so the ingestor cannot hold them back without losing them. |
-| `PROMETHEUS QUERY` | None | `NO ACK` | The entity reads on its `EVERY` cadence, which already decides how often it reads. |
-| `ZEROMQ PULL` | `NO ACK` | None | In every mode the table lists, the transport keeps what the host has not taken, within its own bounds, so the ingestor reads no more than its allowance admits and waits while it admits nothing. |
-| `SQS QUEUE` | `ACK SEQUENTIAL`, `ACK PARALLEL` | None | In every mode the table lists, the transport keeps what the host has not taken, within its own bounds, so the ingestor reads no more than its allowance admits and waits while it admits nothing. |
-| `WEBSOCKETS CONNECTION` | None | `NO ACK` | The transport or its peers push every message the moment it arrives, so the ingestor cannot hold them back without losing them. |
-| `WEBSOCKETS ENDPOINT` | None | `NO ACK`, `ACK` | The transport or its peers push every message the moment it arrives, so the ingestor cannot hold them back without losing them. |
-| `SYSLOG LISTENER` | `NO ACK` | None | In every mode the table lists, the transport keeps what the host has not taken, within its own bounds, so the ingestor reads no more than its allowance admits and waits while it admits nothing. |
+| Entity | Holds source in | Raises `THROTTLED` in | Refuses `RATE LIMIT` in | Why |
+| --- | --- | --- | --- | --- |
+| `CLIENT PRODUCER` | `ACK SEQUENTIAL`, `ACK PARALLEL` | None | None | In every mode the table lists, the transport keeps what the host has not taken, within its own bounds, so the ingestor reads no more than its allowance admits and waits while it admits nothing. |
+| `HTTP REQUEST` | None | None | `NO ACK` | The entity reads on its `EVERY` cadence, which already decides how often it reads. |
+| `HTTP ENDPOINT` | None | None | `NO ACK`, `ACK` | This endpoint does not yet admit a rate-limit clause. |
+| `KAFKA TOPIC` | `NO ACK`, `ACK SEQUENTIAL`, `ACK PARALLEL` | None | None | In every mode the table lists, the transport keeps what the host has not taken, within its own bounds, so the ingestor reads no more than its allowance admits and waits while it admits nothing. |
+| `PULSAR TOPIC` | `NO ACK`, `ACK SEQUENTIAL`, `ACK PARALLEL` | None | None | In every mode the table lists, the transport keeps what the host has not taken, within its own bounds, so the ingestor reads no more than its allowance admits and waits while it admits nothing. |
+| `MQTT TOPIC` | `ACK SEQUENTIAL`, `ACK PARALLEL` | `NO ACK` | None | The transport can hold its source in acknowledged modes. In `NO ACK`, excess payloads become `THROTTLED` errors at arrival. |
+| `NATS SUBJECT` | None | `NO ACK` | None | The source cannot be held back; excess payloads become `THROTTLED` errors at arrival. |
+| `NATS STREAM` | `ACK SEQUENTIAL`, `ACK PARALLEL` | None | None | In every mode the table lists, the transport keeps what the host has not taken, within its own bounds, so the ingestor reads no more than its allowance admits and waits while it admits nothing. |
+| `RABBITMQ QUEUE` | `ACK SEQUENTIAL`, `ACK PARALLEL` | `NO ACK` | None | The transport can hold its source in acknowledged modes. In `NO ACK`, excess payloads become `THROTTLED` errors at arrival. |
+| `REDIS PUBSUB` | None | `NO ACK` | None | The source cannot be held back; excess payloads become `THROTTLED` errors at arrival. |
+| `PROMETHEUS QUERY` | None | None | `NO ACK` | The entity reads on its `EVERY` cadence, which already decides how often it reads. |
+| `ZEROMQ PULL` | `NO ACK` | None | None | In every mode the table lists, the transport keeps what the host has not taken, within its own bounds, so the ingestor reads no more than its allowance admits and waits while it admits nothing. |
+| `SQS QUEUE` | `ACK SEQUENTIAL`, `ACK PARALLEL` | None | None | In every mode the table lists, the transport keeps what the host has not taken, within its own bounds, so the ingestor reads no more than its allowance admits and waits while it admits nothing. |
+| `WEBSOCKETS CONNECTION` | None | `NO ACK` | None | The source cannot be held back; excess payloads become `THROTTLED` errors at arrival. |
+| `WEBSOCKETS ENDPOINT` | None | None | `NO ACK`, `ACK` | This endpoint does not yet admit a rate-limit clause. |
+| `SYSLOG LISTENER` | `NO ACK` | None | None | In every mode the table lists, the transport keeps what the host has not taken, within its own bounds, so the ingestor reads no more than its allowance admits and waits while it admits nothing. |
 <!-- connector-matrix:rate-limit:end -->
 
-`DESCRIBE INGESTOR` lists each clause as a `rate limit:` line in written order, and `SHOW CREATE`
+`DESCRIBE INGESTOR` lists each clause as a `rate limit:` line in written order with whether the
+unit holds its source or throttles excess payloads, and `SHOW CREATE`
 writes them back after the mode. For a unit whose ingestor writes `RATE LIMIT`, its `source:`
-section counts the times the unit held its source back, how long it held it, and its rejections and
-program rejections, as the `nervix_ingestor_rate_limit_*` families do; see
+section counts the times the unit held its source back, how long it held it, its throttled payloads,
+rejections and program rejections, as the `nervix_ingestor_rate_limit_*` families do; see
 [Ingestor Rate Limits](metrics-and-observability.md#ingestor-rate-limits).
 
 ## Altering Ingestors
@@ -809,7 +817,7 @@ While a payload waits, its ingestor keeps its transport within the transport's o
 | `PULSAR TOPIC` | The consumer keeps its connection, and the broker stops sending once the receiver queue's flow permits are spent. |
 | `RABBITMQ QUEUE` | The connection keeps its heartbeats. In an acknowledged mode the prefetch bounds what the broker sends; in `MODE NO ACK` the client keeps receiving deliveries into a buffer without a bound, as it does whenever the ingestor falls behind. |
 | `MQTT TOPIC` | The connection waits for a host read before taking the next publish. Keep-alive pings and requested acknowledgements still go out. The broker and TCP govern unread publishes. |
-| `REDIS PUBSUB` | The dedicated reader keeps reading and probing until `subscription_buffer_messages` messages wait, then stops reading. Redis closes a subscriber whose output buffer passes its `client-output-buffer-limit`. |
+| `REDIS PUBSUB` | Nothing is read and no idle probe is sent, so unread messages wait in the connection. Redis closes a subscriber whose output buffer passes its `client-output-buffer-limit`, and the ingestor subscribes again once its next read finds the connection closed. |
 | `WEBSOCKETS CONNECTION` | The connection keeps reading, so the client answers the server's pings and writes its own on their cadence, and it parks the first data frame it reads. Once a frame is parked it reads nothing further, so a server that pings with a deadline shorter than the rest of the wait closes the connection until the ingestor reconnects. |
 
 A wait never delays a stop or a new quiesce beyond their own limits. A graceful stop, a shutdown
@@ -833,8 +841,9 @@ parametrizes its rows or becomes unparametrized. The parametrizer owns the key s
 maximum branch count.
 
 - `CREATE PARAMETRIZER <parametrizer> SCHEMA <schema> TTL <duration> MAX BRANCHES <n> EVICT LRU`
-  declares the key schema, lifetime and positive limit per partition. A full partition evicts its
-  least recently used branch.
+  declares the key schema, lifetime and positive limit across all partitions. Each partition holds
+  its share of the limit, and a full partition evicts its own least recently used branch, never a
+  branch of another partition; see [The Branch Maximum](relay.md#the-branch-maximum).
 - `PARAMETRIZED BY <parametrizer> SET field = expression, ...` constructs the route's key after output
   finalization and route filtering
 - `UNPARAMETRIZED` produces an absent branch key; it is not encoded as an empty string or synthetic
@@ -1176,9 +1185,9 @@ cannot be cancelled; their caller's budget limits waiting while an already-runni
 worker.
 
 Redis Pub/Sub requires `idle_timeout_ms` in its ingestor client's `CONFIG`. It bounds silence on an
-established subscription, including its same-connection liveness probe; time waiting for room in
-the bounded read-ahead handoff is outside that active read. A failed probe reports the key and its
-bound as a transient status and the host reconnects on the ingestor's
+established subscription while the ingestor reads, including its same-connection liveness probe;
+while the ingestor does not read, nothing is read and no probe is sent. A failed probe reports the
+key and its bound as a transient status and the host reconnects on the ingestor's
 [retry cadence](#retry-cadence).
 
 ## Client Ingestors
@@ -1232,7 +1241,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Instancing | single |
 | External partitions | No enumerable external partition set. |
 | Quiesce (complete bodies after ON QUIESCE) | SUSPEND |
-| RATE LIMIT | Accepted in `ACK SEQUENTIAL`, `ACK PARALLEL`. |
+| RATE LIMIT | Holds its source in `ACK SEQUENTIAL`, `ACK PARALLEL`. |
 | Metadata | metadata.user: STRING OPTIONAL |
 | Payload facts | payload.bytes: U64<br>payload.rows: U64 |
 | Every live node | no; scheduled owner |
@@ -1344,7 +1353,7 @@ may ask for, the session or node has no room left, or the session holds a transa
 | --- | --- |
 | Producers per session | 32 |
 | Outstanding bytes per session | Committed producer cap, 32 MiB by default |
-| Outstanding bytes per node, including batches retained for forwarded producers | Resolved producer node credit; see [Execution Capabilities](node-settings.md#execution-capabilities) |
+| Outstanding bytes per node, including batches retained for forwarded producers | No limit of its own: each batch's credit is reserved in the node's `intake` memory pool, and credit waits while the pool is full; see [Client Session Protocol](client-session-protocol.md#producers) |
 | Batches one producer may ask to have outstanding | 1,024 |
 | Rows per batch | Grant's committed client-row cap, 65,536 by default |
 
@@ -1810,7 +1819,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Instancing | per_transport_partition |
 | External partitions | Enumerable; native coordinate from metadata.partition |
 | Quiesce (complete bodies after ON QUIESCE) | SUSPEND |
-| RATE LIMIT | Accepted in `NO ACK`, `ACK SEQUENTIAL`, `ACK PARALLEL`. |
+| RATE LIMIT | Holds its source in `NO ACK`, `ACK SEQUENTIAL`, `ACK PARALLEL`. |
 | Metadata | metadata.topic: STRING OPTIONAL<br>metadata.partition: I32 OPTIONAL<br>metadata.offset: I64 OPTIONAL<br>metadata.key: BYTES OPTIONAL<br>metadata.timestamp: DATETIME OPTIONAL<br>metadata.timestamp_type: STRING OPTIONAL<br>metadata.tombstone: BOOL OPTIONAL |
 | Payload facts | payload.bytes: U64 |
 | Every live node | no; scheduled owner |
@@ -2108,7 +2117,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Instancing | per_transport_partition |
 | External partitions | Enumerable; native coordinate from metadata.partition |
 | Quiesce (complete bodies after ON QUIESCE) | SUSPEND |
-| RATE LIMIT | Accepted in `NO ACK`, `ACK SEQUENTIAL`, `ACK PARALLEL`. |
+| RATE LIMIT | Holds its source in `NO ACK`, `ACK SEQUENTIAL`, `ACK PARALLEL`. |
 | Metadata | metadata.topic: STRING OPTIONAL<br>metadata.message_id: STRING OPTIONAL<br>metadata.publish_time: DATETIME OPTIONAL<br>metadata.event_time: DATETIME OPTIONAL<br>metadata.key: STRING OPTIONAL<br>metadata.ordering_key: BYTES OPTIONAL<br>metadata.producer_name: STRING OPTIONAL<br>metadata.sequence_id: I64 OPTIONAL<br>metadata.redelivery_count: I64 OPTIONAL<br>metadata.partition: I32 OPTIONAL |
 | Payload facts | payload.bytes: U64 |
 | Every live node | no; scheduled owner |
@@ -2415,7 +2424,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Instancing | instances |
 | External partitions | No enumerable external partition set. |
 | Quiesce (complete bodies after ON QUIESCE) | SUSPEND |
-| RATE LIMIT | Accepted in `ACK SEQUENTIAL`, `ACK PARALLEL`; refused in `NO ACK`. |
+| RATE LIMIT | Holds its source in `ACK SEQUENTIAL`, `ACK PARALLEL`; raises THROTTLED in `NO ACK`. |
 | Metadata | metadata.exchange: STRING OPTIONAL<br>metadata.routing_key: STRING OPTIONAL<br>metadata.delivery_tag: U64 OPTIONAL<br>metadata.redelivered: BOOL OPTIONAL<br>metadata.content_type: STRING OPTIONAL<br>metadata.content_encoding: STRING OPTIONAL<br>metadata.message_id: STRING OPTIONAL<br>metadata.correlation_id: STRING OPTIONAL<br>metadata.reply_to: STRING OPTIONAL<br>metadata.type: STRING OPTIONAL<br>metadata.app_id: STRING OPTIONAL<br>metadata.user_id: STRING OPTIONAL<br>metadata.priority: U8 OPTIONAL<br>metadata.expiration: STRING OPTIONAL<br>metadata.timestamp: DATETIME OPTIONAL |
 | Payload facts | payload.bytes: U64 |
 | Every live node | no; scheduled owner |
@@ -2603,7 +2612,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Instancing | single |
 | External partitions | No enumerable external partition set. |
 | Quiesce (complete bodies after ON QUIESCE) | BUFFER MAX SIZE 64MiB ON OVERFLOW DROP OLDEST<br>DROP |
-| RATE LIMIT | Refused in every mode: the entity cannot hold its source back. |
+| RATE LIMIT | Raises THROTTLED in `NO ACK`. |
 | Metadata | metadata.channel: STRING OPTIONAL<br>metadata.pattern: STRING OPTIONAL |
 | Payload facts | payload.bytes: U64 |
 | Every live node | no; scheduled owner |
@@ -2612,7 +2621,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Position class | none |
 | Acknowledgement confirmation | none |
 | External outcomes | `NOAUTH`: misconfigured<br>`WRONGPASS`: misconfigured<br>`NOPERM`: misconfigured<br>`text containing called without any password configured for the default user`: misconfigured<br>`text containing client sent auth, but no password is set`: misconfigured |
-| Buffers | the message the reply decoder is reading, held whole; only the server's proto-max-bulk-len bounds it: unbounded<br>messages read ahead of intake, each held whole: set by subscription_buffer_messages; when full, holds back what fills it |
+| Buffers | the message the reply decoder is reading, counted in bytes as Redis sends it with its channel, pattern and framing, plus one 8 KiB read; nothing is read while the host asks for no batch, and a longer message is discarded as it arrives: set by max_message_size; when full, drops and counts what does not fit |
 | Network waits | subscription: name resolution, address attempts, TLS, Redis setup and SUBSCRIBE or PSUBSCRIBE: `connect_timeout_ms`; 30s when omitted<br>idle subscription activity, including its PING probe: `idle_timeout_ms`; required |
 | Driver limits | Redis closes a subscription whose unsent messages pass the server's client-output-buffer-limit for Pub/Sub clients, by default 32 MiB at once or 8 MiB held for 60 seconds; the messages it held are lost. |
 | Stalled-peer checks | `STALLED PEER connect_timeout_ms`<br>`STALLED PEER idle_timeout_ms` |
@@ -2664,8 +2673,8 @@ suspending the ingestor, and suspending a Redis ingestor closes its subscription
 from then until an instance subscribes again reaches no Nervix subscriber and is lost: after a
 handoff, until the destination subscribes once the new schedule revision activates, and after a
 failed fence or drain, until the former owner subscribes again. A payload intake had already taken
-continues through its routes, while messages still waiting in the subscription's read-ahead are
-discarded with it.
+continues through its routes, while messages Redis had already sent that the ingestor had not read
+are lost with the closed connection.
 
 A `REDIS CLIENT` declares connection-pool bounds even when only ingestors reference it; see
 [Database Client Connection Pools](database-client-pools.md). Each subscription owns a separate
@@ -2691,34 +2700,43 @@ or a malformed certificate, Nervix logs a warning and trusts the certificates it
 opened with it; the ingestor and the emitter each report the refusal as their transient error and
 retry on their policy.
 
-A Redis ingestor's client must set `subscription_buffer_messages` and `idle_timeout_ms` in its
-`CONFIG`; neither key has an implicit default. The message capacity bounds read-ahead separately
-from `BUFFER MAX SIZE`, which bounds retained payload bytes during quiesce. It is a positive whole
-number that fits the bounded channel.
-For example, choose `'subscription_buffer_messages' = '1024'` and `'idle_timeout_ms' = '30000'`
-for a 1,024-message handoff and a 30-second idle interval. A full message handoff stops TCP reads;
-quiesced intake still applies its declared `BUFFER` overflow policy or counts the messages `DROP`
-discards. Malformed capacity values are refused at CREATE CLIENT, including after template
-rendering. The ingestor still requires both keys when it opens. This handoff applies TCP
-backpressure when full; it does not discard a message to make room. Redis Pub/Sub still offers no
-replay or delivery acknowledgement, so neither buffer recovers messages missed during a disconnect.
+A Redis ingestor's client must set `max_message_size` and `idle_timeout_ms` in its `CONFIG`;
+neither key has an implicit default, and a client used only by emitters needs neither.
+`max_message_size` is the longest message the ingestor reads, in bytes as Redis sends it: the
+channel, the pattern of a pattern subscription, the payload and Redis's framing, about 30 bytes plus
+the channel's and pattern's lengths more than the payload. It is a positive whole number of bytes
+that one allocation can hold. For example, choose `'max_message_size' = '1048576'` and
+`'idle_timeout_ms' = '30000'` for messages of up to 1 MiB and a 30-second idle interval. Malformed
+values are refused at CREATE CLIENT, including after template rendering, and the ingestor still
+requires both keys when it opens.
+
+The ingestor reads its subscription only while the host asks it for messages, one message at a
+time, so it keeps no queue of its own: a message the host has not asked for yet waits in the
+connection. While a message arrives, the ingestor holds at most `max_message_size` bytes of it and
+one 8 KiB read. A longer message is read past and discarded as it arrives, never held whole. It does
+not reach the codec and is not a decode rejection: the ingestor counts it in
+`nervix_ingestor_oversized_payloads_total`, which `DESCRIBE INGESTOR` shows, and the next message
+arrives on the same connection. Quiesced intake still applies its declared `BUFFER` overflow policy
+or counts the messages `DROP` discards. Redis Pub/Sub still offers no replay or delivery
+acknowledgement, so no buffer recovers messages missed during a disconnect.
 
 Redis does not wait for a subscriber that stops reading. It keeps what it cannot send in the
 subscriber's output buffer and closes the subscription once that passes its
 `client-output-buffer-limit` for Pub/Sub clients, by default 32 MiB at once or 8 MiB held for 60
 seconds. The messages it held are lost. The ingestor hands intake what it had already read, then
 reports the closed subscription as a transient read failure and subscribes again on its retry
-cadence. Where intake can fall that far behind its publishers, raise the server's limit or expect
-that loss.
+cadence. Since the ingestor reads only what the host asks for, a graph that falls behind leaves
+the unread messages there. Where intake can fall that far behind its publishers, raise the server's
+limit or expect that loss.
 
 `idle_timeout_ms` is a positive whole number of schedulable milliseconds. The
 subscription sends a same-connection `PING` after half that interval without activity and requires
 activity within the remaining half. Activity means a complete Redis message or probe reply.
 A probe that goes unanswered is a transient read failure visible in `DESCRIBE INGESTOR`, followed by
-the existing reconnect backoff. A healthy idle connection stays subscribed. Time spent waiting for
-read-ahead room is outside an active idle read. Neither the message capacity nor the quiesce byte
-bound includes kernel buffers or bytes in a partial wire frame. Configure both bounds for the
-expected payload sizes.
+the existing reconnect backoff. A healthy idle connection stays subscribed. The interval counts only
+while the host is reading: time the host spends with a batch, or holding intake, is not the
+connection's silence. Neither `max_message_size` nor the quiesce byte bound includes kernel buffers.
+Configure both bounds for the expected payload sizes.
 
 #### Redis answers and outcomes
 
@@ -2741,8 +2759,8 @@ only receives records, so these failures describe its connection to Redis.
 
 `DESCRIBE INGESTOR` shows `misconfigured: <failure>` or `transient error: <failure>`. After a
 transient failure the ingestor waits the next wait of its [retry cadence](#retry-cadence). After a
-misconfigured one it starts at the node's `--runtime-reconnect-initial` and grows toward
-`--runtime-reconnect-max` until an operator repairs the setup. The user it logs in as needs permission for `SUBSCRIBE` or
+misconfigured one it starts at the node's `--connector-reconnect-initial-delay` and grows toward
+`--connector-reconnect-max-delay` until an operator repairs the setup. The user it logs in as needs permission for `SUBSCRIBE` or
 `PSUBSCRIBE` and its channel or pattern, for `PING`, and for `SELECT` when `addr` names a database
 other than 0.
 
@@ -2774,7 +2792,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Instancing | instances |
 | External partitions | No enumerable external partition set. |
 | Quiesce (complete bodies after ON QUIESCE) | SUSPEND (requires SESSION PERSISTENT and QOS 1 or 2)<br>BUFFER MAX SIZE 64MiB ON OVERFLOW DROP OLDEST<br>DROP |
-| RATE LIMIT | Accepted in `ACK SEQUENTIAL`, `ACK PARALLEL`; refused in `NO ACK`. |
+| RATE LIMIT | Holds its source in `ACK SEQUENTIAL`, `ACK PARALLEL`; raises THROTTLED in `NO ACK`. |
 | Metadata | metadata.topic: STRING OPTIONAL<br>metadata.retain: BOOL OPTIONAL<br>metadata.qos: U8 OPTIONAL<br>metadata.duplicate: BOOL OPTIONAL<br>metadata.content_type: STRING OPTIONAL<br>metadata.response_topic: STRING OPTIONAL<br>metadata.correlation_data: BYTES OPTIONAL<br>metadata.message_expiry: U32 OPTIONAL |
 | Payload facts | payload.bytes: U64 |
 | Every live node | no; scheduled owner |
@@ -3111,7 +3129,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Instancing | instances |
 | External partitions | No enumerable external partition set. |
 | Quiesce (complete bodies after ON QUIESCE) | BUFFER MAX SIZE 64MiB ON OVERFLOW DROP OLDEST<br>DROP |
-| RATE LIMIT | Refused in every mode: the entity cannot hold its source back. |
+| RATE LIMIT | Raises THROTTLED in `NO ACK`. |
 | Metadata | metadata.subject: STRING OPTIONAL<br>metadata.reply: STRING OPTIONAL |
 | Payload facts | payload.bytes: U64 |
 | Every live node | no; scheduled owner |
@@ -3211,7 +3229,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Instancing | single |
 | External partitions | No enumerable external partition set. |
 | Quiesce (complete bodies after ON QUIESCE) | SUSPEND<br>BUFFER MAX SIZE 64MiB ON OVERFLOW DROP OLDEST<br>DROP |
-| RATE LIMIT | Accepted in `ACK SEQUENTIAL`, `ACK PARALLEL`. |
+| RATE LIMIT | Holds its source in `ACK SEQUENTIAL`, `ACK PARALLEL`. |
 | Metadata | metadata.subject: STRING OPTIONAL<br>metadata.reply: STRING OPTIONAL<br>metadata.stream: STRING OPTIONAL<br>metadata.consumer: STRING OPTIONAL<br>metadata.sequence: U64 OPTIONAL<br>metadata.timestamp: DATETIME OPTIONAL<br>metadata.delivered: U64 OPTIONAL |
 | Payload facts | payload.bytes: U64 |
 | Every live node | no; scheduled owner |
@@ -3350,7 +3368,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Instancing | single |
 | External partitions | No enumerable external partition set. |
 | Quiesce (complete bodies after ON QUIESCE) | SUSPEND<br>BUFFER MAX SIZE 64MiB ON OVERFLOW DROP OLDEST<br>DROP |
-| RATE LIMIT | Accepted in `NO ACK`. |
+| RATE LIMIT | Holds its source in `NO ACK`. |
 | Metadata | Not offered: The driver exposes no peer identity on receive. Only frame 0 is ingested, with no broker position or typed transport metadata namespace. |
 | Payload facts | payload.bytes: U64 |
 | Every live node | no; scheduled owner |
@@ -3465,7 +3483,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Instancing | single |
 | External partitions | No enumerable external partition set. |
 | Quiesce (complete bodies after ON QUIESCE) | SUSPEND<br>BUFFER MAX SIZE 64MiB ON OVERFLOW DROP OLDEST<br>DROP |
-| RATE LIMIT | Accepted in `NO ACK`. |
+| RATE LIMIT | Holds its source in `NO ACK`. |
 | Metadata | metadata.peer_addr: STRING OPTIONAL<br>metadata.transport: STRING OPTIONAL<br>metadata.tls_peer: STRING OPTIONAL<br>metadata.remote_ip: STRING OPTIONAL |
 | Payload facts | payload.bytes: U64 |
 | Every live node | yes |
@@ -3524,7 +3542,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Instancing | instances |
 | External partitions | No enumerable external partition set. |
 | Quiesce (complete bodies after ON QUIESCE) | SUSPEND |
-| RATE LIMIT | Accepted in `ACK SEQUENTIAL`, `ACK PARALLEL`. |
+| RATE LIMIT | Holds its source in `ACK SEQUENTIAL`, `ACK PARALLEL`. |
 | Metadata | metadata.message_id: STRING OPTIONAL<br>metadata.sent_at: DATETIME OPTIONAL<br>metadata.receive_count: U32 OPTIONAL<br>metadata.first_received_at: DATETIME OPTIONAL<br>metadata.group_id: STRING OPTIONAL<br>metadata.deduplication_id: STRING OPTIONAL<br>metadata.sequence_number: STRING OPTIONAL<br>metadata.sender_id: STRING OPTIONAL |
 | Payload facts | payload.bytes: U64 |
 | Every live node | no; scheduled owner |
@@ -3816,8 +3834,8 @@ the poll met decides how `DESCRIBE INGESTOR` shows it and when the next query ru
   next due instant.
 - A failure only a change of the setup repairs is shown as `misconfigured: <failure>`. The server
   answers every query the same way until then, so the next one waits the initial delay of the
-  ingestor's [retry cadence](#retry-cadence), the node's `--runtime-reconnect-initial`, and later
-  waits grow to `--runtime-reconnect-max`. `DESCRIBE INGESTOR` shows the current wait as `reconnect
+  ingestor's [retry cadence](#retry-cadence), the node's `--connector-reconnect-initial-delay`, and later
+  waits grow to `--connector-reconnect-max-delay`. `DESCRIBE INGESTOR` shows the current wait as `reconnect
   backoff:`, and Nervix coalesces the query occurrences it missed meanwhile.
 
 A `429 Too Many Requests` or `503 Service Unavailable` with one valid `Retry-After` defers the query
@@ -3969,7 +3987,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Instancing | single |
 | External partitions | No enumerable external partition set. |
 | Quiesce (complete bodies after ON QUIESCE) | REJECT RETRY AFTER 5s<br>BUFFER MAX SIZE 64MiB RESPOND IMMEDIATE<br>BUFFER MAX SIZE 64MiB RESPOND AFTER RESUME |
-| RATE LIMIT | Refused in every mode: the entity cannot hold its source back. |
+| RATE LIMIT | Refuses RATE LIMIT in `NO ACK`, `ACK`. |
 | Metadata | metadata.method: STRING OPTIONAL<br>metadata.path: STRING OPTIONAL<br>metadata.query: STRING OPTIONAL<br>metadata.remote_addr: STRING OPTIONAL<br>metadata.host: STRING OPTIONAL<br>metadata.remote_ip: STRING OPTIONAL |
 | Payload facts | payload.bytes: U64 |
 | Every live node | yes |
@@ -3977,8 +3995,8 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Node resolver | not used |
 | Position class | none |
 | Acknowledgement confirmation | none |
-| Buffers | a request head: set by node setting `--listener-header-bytes`; when exceeded, refuses the request as too large; the same request sent again is refused again<br>the header lines of a request head: set by node setting `--listener-max-headers`; when exceeded, refuses the request as too large; the same request sent again is refused again<br>a request body: set by node setting `--http-body-bytes`; when exceeded, refuses the request as too large; the same request sent again is refused again<br>the request input of every HTTP endpoint connection on the node together, read buffers included: set by node setting `--execution-intake-memory-bytes`; when full, immediately refuses the request for its sender to retry<br>unresolved requests under MODE ACK, per node and ingestor: set by MODE ACK MAX; when full, immediately refuses the request for its sender to retry<br>request bodies and their metadata retained during a pause, per node and ingestor: set by ON QUIESCE BUFFER MAX SIZE; when full, immediately refuses the request for its sender to retry |
-| Network waits | a client's request head: node setting `--listener-header-timeout`; at the bound, closes the connection without an answer<br>a client's request body: node setting `--http-body-timeout`; at the bound, refuses the request as timed out<br>graph acknowledgement under MODE ACK: `ACK TIMEOUT from complete body arrival, client disconnect, or intake ending`<br>HTTP MODE NO ACK response under RESPOND AFTER RESUME: `resume, client disconnect, or intake ending` |
+| Buffers | a request head: set by node setting `--public-listener-http1-max-header-bytes`; when exceeded, refuses the request as too large; the same request sent again is refused again<br>the header lines of a request head: set by node setting `--public-listener-http1-max-headers`; when exceeded, refuses the request as too large; the same request sent again is refused again<br>a request body: set by node setting `--endpoint-http-max-request-body-bytes`; when exceeded, refuses the request as too large; the same request sent again is refused again<br>the request input of every HTTP endpoint connection on the node together, read buffers included: set by node setting `--execution-intake-memory-bytes`; when full, immediately refuses the request for its sender to retry<br>unresolved requests under MODE ACK, per node and ingestor: set by MODE ACK MAX; when full, immediately refuses the request for its sender to retry<br>request bodies and their metadata retained during a pause, per node and ingestor: set by ON QUIESCE BUFFER MAX SIZE; when full, immediately refuses the request for its sender to retry |
+| Network waits | a client's request head: node setting `--public-listener-http1-request-head-timeout`; at the bound, closes the connection without an answer<br>a client's request body: node setting `--endpoint-http-request-body-timeout`; at the bound, refuses the request as timed out<br>graph acknowledgement under MODE ACK: `ACK TIMEOUT from complete body arrival, client disconnect, or intake ending`<br>HTTP MODE NO ACK response under RESPOND AFTER RESUME: `resume, client disconnect, or intake ending` |
 | Driver limits | None declared. |
 | Stalled-peer checks | None: no client deadline key bounds a wait. |
 
@@ -4010,7 +4028,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Instancing | single |
 | External partitions | No enumerable external partition set. |
 | Quiesce (complete bodies after ON QUIESCE) | REJECT RETRY AFTER 5s<br>BUFFER MAX SIZE 64MiB RESPOND IMMEDIATE<br>BUFFER MAX SIZE 64MiB RESPOND AFTER RESUME |
-| RATE LIMIT | Refused in every mode: the entity cannot hold its source back. |
+| RATE LIMIT | Refuses RATE LIMIT in `NO ACK`, `ACK`. |
 | Metadata | metadata.frame_type: STRING OPTIONAL<br>metadata.remote_addr: STRING OPTIONAL<br>metadata.path: STRING OPTIONAL<br>metadata.remote_ip: STRING OPTIONAL |
 | Payload facts | payload.bytes: U64 |
 | Every live node | yes |
@@ -4018,8 +4036,8 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Node resolver | not used |
 | Position class | none |
 | Acknowledgement confirmation | none |
-| Buffers | the upgrade request head: set by node setting `--listener-header-bytes`; when exceeded, refuses the request as too large; the same request sent again is refused again<br>the header lines of the upgrade request head: set by node setting `--listener-max-headers`; when exceeded, refuses the request as too large; the same request sent again is refused again<br>an incoming frame payload, per session: set by node setting `--websocket-frame-bytes`; when exceeded, closes only that peer's session<br>an incoming message assembled from frames, per session: set by node setting `--websocket-message-bytes`; when exceeded, closes only that peer's session<br>outgoing frames collected before a write, per session: set by node setting `--websocket-write-buffer-bytes`; when full, holds back what fills it<br>unresolved data frames under MODE ACK, per node and ingestor: set by MODE ACK MAX; when full, immediately refuses the request for its sender to retry<br>data frames and their metadata retained during a pause, per node and ingestor: set by ON QUIESCE BUFFER MAX SIZE; when exceeded, closes only that peer's session<br>a data frame waiting for admission under RESPOND AFTER RESUME: at most 1 frame per connection; when exceeded, closes only that peer's session<br>a message read as the previous frame enters the graph: at most 1 message per connection; when full, holds back what fills it |
-| Network waits | the upgrade request head: node setting `--listener-header-timeout`; at the bound, closes the connection without an answer<br>the signaling handshake: `the signaling protocol's TIMEOUT`<br>reading the next frame: node setting `--listener-idle-timeout`; at the bound, closes that session after no read or write byte progress<br>graph acknowledgement under MODE ACK: `ACK TIMEOUT from complete frame arrival, client disconnect, or intake ending` |
+| Buffers | the upgrade request head: set by node setting `--public-listener-http1-max-header-bytes`; when exceeded, refuses the request as too large; the same request sent again is refused again<br>the header lines of the upgrade request head: set by node setting `--public-listener-http1-max-headers`; when exceeded, refuses the request as too large; the same request sent again is refused again<br>an incoming frame payload, per session: set by node setting `--endpoint-websocket-max-frame-bytes`; when exceeded, closes only that peer's session<br>an incoming message assembled from frames, per session: set by node setting `--endpoint-websocket-max-message-bytes`; when exceeded, closes only that peer's session<br>outgoing frames collected before a write, per session: set by node setting `--public-listener-websocket-write-buffer-bytes`; when full, holds back what fills it<br>unresolved data frames under MODE ACK, per node and ingestor: set by MODE ACK MAX; when full, immediately refuses the request for its sender to retry<br>data frames and their metadata retained during a pause, per node and ingestor: set by ON QUIESCE BUFFER MAX SIZE; when exceeded, closes only that peer's session<br>a data frame waiting for admission under RESPOND AFTER RESUME: at most 1 frame per connection; when exceeded, closes only that peer's session<br>a message read as the previous frame enters the graph: at most 1 message per connection; when full, holds back what fills it |
+| Network waits | the upgrade request head: node setting `--public-listener-http1-request-head-timeout`; at the bound, closes the connection without an answer<br>the signaling handshake: `the signaling protocol's TIMEOUT`<br>reading the next frame: node setting `--public-listener-io-idle-timeout`; at the bound, closes that session after no read or write byte progress<br>graph acknowledgement under MODE ACK: `ACK TIMEOUT from complete frame arrival, client disconnect, or intake ending` |
 | Driver limits | None declared. |
 | Stalled-peer checks | None: no client deadline key bounds a wait. |
 
@@ -4241,7 +4259,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Instancing | single |
 | External partitions | No enumerable external partition set. |
 | Quiesce (complete bodies after ON QUIESCE) | BUFFER MAX SIZE 64MiB ON OVERFLOW DROP OLDEST<br>DROP |
-| RATE LIMIT | Refused in every mode: the entity cannot hold its source back. |
+| RATE LIMIT | Raises THROTTLED in `NO ACK`. |
 | Metadata | metadata.frame_type: STRING OPTIONAL |
 | Payload facts | payload.bytes: U64 |
 | Every live node | no; scheduled owner |
@@ -4263,7 +4281,7 @@ binary frames. Its optional `HEADERS { 'authorization' = 'Bearer token' }` claus
 <client>` and takes literal string names and values. Names are case-insensitive; repeated names,
 protocol-owned fields (`Host`, hop-by-hop framing fields and every `Sec-WebSocket-*` field except
 `Sec-WebSocket-Protocol`) and malformed values are refused before activation. The committed
-`http-header-fields` and `http-header-bytes` parameters bound the field count and the total field
+`connector-http-request-max-header-fields` and `connector-http-request-max-header-bytes` parameters bound the field count and the total field
 name/value bytes; their defaults are 128 fields and 32 KiB. Admission and parameter changes check
 these requirements, so lowering a cap cannot invalidate an existing ingestor. Raising a cap
 permits new declarations above those defaults, within the HTTP representation's bounds. Each
@@ -4554,8 +4572,8 @@ the permission, the client's certificates or what the client sends first. `DESCR
 | A message a `FAIL JAQ` guard of the signaling protocol rejects, or a handshake that outlasts its `TIMEOUT` | transient error | `signaling rejected by FAIL JAQ matcher '.error': subscription refused` |
 
 After a transient failure the ingestor waits the next wait of its [retry cadence](#retry-cadence).
-After a misconfigured one it starts at the node's `--runtime-reconnect-initial` and grows toward
-`--runtime-reconnect-max` until an operator repairs the setup. A setup refused by the upgrade's answer, by TLS or by a
+After a misconfigured one it starts at the node's `--connector-reconnect-initial-delay` and grows toward
+`--connector-reconnect-max-delay` until an operator repairs the setup. A setup refused by the upgrade's answer, by TLS or by a
 Close during signaling clears once a connection is ready. A server that closes a ready connection with
 `1008` lets each new one in first, so that failure stays shown until the ingestor takes in a batch.
 

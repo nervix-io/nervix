@@ -521,6 +521,7 @@ impl UnavailableRowRequest {
                 fields: std::iter::empty().collect(),
                 occurred_at,
                 external_code: None,
+                retry_after: None,
             },
         }
     }
@@ -752,6 +753,7 @@ impl<Id> RejectedEmitterMember<Id> {
                 fields: fields.into_iter().collect(),
                 occurred_at,
                 external_code,
+                retry_after: None,
             },
         }
     }

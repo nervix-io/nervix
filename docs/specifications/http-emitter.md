@@ -260,8 +260,8 @@ The transport owns `Host`, HTTP/2 pseudoheaders, `Content-Length`, `Transfer-Enc
 `Cookie`, and application headers are ordinary declared headers. A declared `Cookie` is independent
 of response cookies, which are not retained.
 
-A request carries at most `HTTP_HEADER_FIELDS` application headers, 128 by default, totalling at
-most `HTTP_HEADER_BYTES` of UTF-8 name and value bytes, 32 KiB by default; each field is also held
+A request carries at most `CONNECTOR_HTTP_REQUEST_MAX_HEADER_FIELDS` application headers, 128 by default, totalling at
+most `CONNECTOR_HTTP_REQUEST_MAX_HEADER_BYTES` of UTF-8 name and value bytes, 32 KiB by default; each field is also held
 to the byte bound alone. These limits exclude transport-generated framing fields. `CREATE`, `ALTER`
 and `ALTER CLUSTER SET` hold the declared literals, and the secret values the client states, to the
 committed limits. `CREATE` and `ALTER` refuse a reference to a key the client does not hold, to a

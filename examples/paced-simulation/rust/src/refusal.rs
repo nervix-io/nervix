@@ -22,7 +22,6 @@ pub(crate) enum Refusal {
     SchemaMismatch,
     TooManyEndpoints,
     SessionCapacityExhausted,
-    NodeCapacityExhausted,
     InvalidLimits,
     InTransaction,
 }
@@ -38,7 +37,6 @@ impl Refusal {
             Self::SchemaMismatch => "schema mismatch",
             Self::TooManyEndpoints => "too many endpoints",
             Self::SessionCapacityExhausted => "session capacity exhausted",
-            Self::NodeCapacityExhausted => "node capacity exhausted",
             Self::InvalidLimits => "invalid limits",
             Self::InTransaction => "in transaction",
         }
@@ -56,7 +54,6 @@ impl From<EmitterOpenRefusal> for Refusal {
             EmitterOpenRefusal::SchemaMismatch => Self::SchemaMismatch,
             EmitterOpenRefusal::TooManyConsumers => Self::TooManyEndpoints,
             EmitterOpenRefusal::SessionCapacityExhausted => Self::SessionCapacityExhausted,
-            EmitterOpenRefusal::NodeCapacityExhausted => Self::NodeCapacityExhausted,
             EmitterOpenRefusal::InvalidLimits => Self::InvalidLimits,
             EmitterOpenRefusal::InTransaction => Self::InTransaction,
         }
@@ -74,7 +71,6 @@ impl From<ClientProducerRefusal> for Refusal {
             ClientProducerRefusal::SchemaMismatch => Self::SchemaMismatch,
             ClientProducerRefusal::TooManyProducers => Self::TooManyEndpoints,
             ClientProducerRefusal::SessionCapacityExhausted => Self::SessionCapacityExhausted,
-            ClientProducerRefusal::NodeCapacityExhausted => Self::NodeCapacityExhausted,
             ClientProducerRefusal::InvalidLimits => Self::InvalidLimits,
             ClientProducerRefusal::InTransaction => Self::InTransaction,
         }

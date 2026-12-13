@@ -2057,6 +2057,9 @@ impl CreateParametrizer {
             AlterParametrizerOperation::SetPartitions { partitions } => {
                 self.partitions = *partitions;
             }
+            AlterParametrizerOperation::SetMaxBranches { max_branches } => {
+                self.max_branches = *max_branches;
+            }
         }
     }
 }
@@ -2097,6 +2100,9 @@ pub enum AlterParametrizerOperation {
     /// on a stopped one. Keys the previous count placed elsewhere move to their new partition when
     /// their next record reaches it.
     SetPartitions { partitions: ParametrizerPartitions },
+    /// `SET MAX BRANCHES n`: changes the parametrizer's total of live branches across its
+    /// partitions, which divide it into their shares, on a running domain as on a stopped one.
+    SetMaxBranches { max_branches: NonZeroU64 },
 }
 
 impl AlterParametrizer {
@@ -2113,8 +2119,9 @@ impl AlterParametrizer {
     pub fn requested_partitions(&self) -> Option<ParametrizerPartitions> {
         let mut requested = None;
         for operation in &self.operations {
-            let AlterParametrizerOperation::SetPartitions { partitions } = operation;
-            requested = Some(*partitions);
+            if let AlterParametrizerOperation::SetPartitions { partitions } = operation {
+                requested = Some(*partitions);
+            }
         }
         requested
     }

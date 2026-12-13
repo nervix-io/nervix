@@ -17,7 +17,7 @@ use crate::application::cli_values::{HumanBytes, HumanDuration};
 #[derive(clap::Args, Debug, Clone, PartialEq)]
 #[command(next_help_heading = "First-bootstrap cluster parameters")]
 pub struct ClusterParameterArgs {
-    #[arg(long = nervix_models::ForcedRecoveryBudget::NAME, env = "NERVIX_FORCED_RECOVERY_BUDGET", help = super::settings::parameter_seed_help(nervix_models::ClusterParameterKey::ForcedRecoveryBudget, "How long a forced ownership recovery gives its destination to prepare"))]
+    #[arg(long = nervix_models::ForcedRecoveryBudget::NAME, env = "NERVIX_OWNERSHIP_FORCED_RECOVERY_BUDGET", help = super::settings::parameter_seed_help(nervix_models::ClusterParameterKey::ForcedRecoveryBudget, "How long a forced ownership recovery gives its destination to prepare"))]
     pub forced_recovery_budget: Option<HumanDuration>,
     #[arg(long = nervix_models::OwnershipHandoffPollInterval::NAME, env = "NERVIX_OWNERSHIP_HANDOFF_POLL_INTERVAL", help = super::settings::parameter_seed_help(nervix_models::ClusterParameterKey::OwnershipHandoffPollInterval, "How often planned ownership handoffs are reconciled"))]
     pub ownership_handoff_poll_interval: Option<HumanDuration>,
@@ -27,11 +27,11 @@ pub struct ClusterParameterArgs {
     pub domain_drain_poll_interval: Option<HumanDuration>,
     #[arg(long = nervix_models::RuntimeReadinessPropagationBound::NAME, env = "NERVIX_RUNTIME_READINESS_PROPAGATION_BOUND", help = super::settings::parameter_seed_help(nervix_models::ClusterParameterKey::RuntimeReadinessPropagationBound, "How long a live node has to report an applied revision ready"))]
     pub runtime_readiness_propagation_bound: Option<HumanDuration>,
-    #[arg(long = nervix_models::TlsCipherSuites::NAME, env = "NERVIX_TLS_CIPHER_SUITES", help = super::settings::parameter_seed_help(nervix_models::ClusterParameterKey::TlsCipherSuites, "The cipher suites of outward TLS connections, in order, as comma-separated algorithm names or aliases"))]
+    #[arg(long = nervix_models::TlsCipherSuites::NAME, env = "NERVIX_OUTWARD_TLS_CIPHER_SUITES", help = super::settings::parameter_seed_help(nervix_models::ClusterParameterKey::TlsCipherSuites, "The cipher suites of outward TLS connections, in order, as comma-separated algorithm names or aliases"))]
     pub tls_cipher_suites: Option<nervix_crypto_policy::TlsCipherSuites>,
-    #[arg(long = nervix_models::TlsKeyExchangeGroups::NAME, env = "NERVIX_TLS_KEY_EXCHANGE_GROUPS", help = super::settings::parameter_seed_help(nervix_models::ClusterParameterKey::TlsKeyExchangeGroups, "The key-exchange groups of outward TLS connections, in order, as comma-separated algorithm names or aliases"))]
+    #[arg(long = nervix_models::TlsKeyExchangeGroups::NAME, env = "NERVIX_OUTWARD_TLS_KEY_EXCHANGE_GROUPS", help = super::settings::parameter_seed_help(nervix_models::ClusterParameterKey::TlsKeyExchangeGroups, "The key-exchange groups of outward TLS connections, in order, as comma-separated algorithm names or aliases"))]
     pub tls_key_exchange_groups: Option<nervix_crypto_policy::TlsKeyExchangeGroups>,
-    #[arg(long = nervix_models::PasswordIterations::NAME, env = "NERVIX_PASSWORD_ITERATIONS", help = super::settings::parameter_seed_help(nervix_models::ClusterParameterKey::PasswordIterations, "The PBKDF2 iterations of newly created user credentials"))]
+    #[arg(long = nervix_models::PasswordIterations::NAME, env = "NERVIX_USER_PASSWORD_PBKDF2_ITERATIONS", help = super::settings::parameter_seed_help(nervix_models::ClusterParameterKey::PasswordIterations, "The PBKDF2 iterations of newly created user credentials"))]
     pub password_iterations: Option<u64>,
     #[arg(long = nervix_models::LicensingRequestTimeout::NAME, env = "NERVIX_LICENSING_REQUEST_TIMEOUT", help = super::settings::parameter_seed_help(nervix_models::ClusterParameterKey::LicensingRequestTimeout, "One licensing request, including resolution, TLS and the response body"))]
     pub licensing_request_timeout: Option<HumanDuration>,
@@ -50,7 +50,7 @@ pub struct ClusterParameterArgs {
     #[arg(long = nervix_models::RemoteRelayTotalTimeout::NAME, env = "NERVIX_REMOTE_RELAY_TOTAL_TIMEOUT", help = super::settings::parameter_seed_help(nervix_models::ClusterParameterKey::RemoteRelayTotalTimeout, "The whole budget of one remote admission"))]
     pub remote_relay_total_timeout: Option<HumanDuration>,
 
-    #[arg(long = nervix_models::MaxBatchMessages::NAME, env = "NERVIX_MAX_BATCH_MESSAGES", help = super::settings::parameter_seed_help(nervix_models::ClusterParameterKey::MaxBatchMessages, "The most records one declared emitter batch may contain"))]
+    #[arg(long = nervix_models::MaxBatchMessages::NAME, env = "NERVIX_EMITTER_BATCH_MAX_MESSAGES", help = super::settings::parameter_seed_help(nervix_models::ClusterParameterKey::MaxBatchMessages, "The most records one declared emitter batch may contain"))]
     pub max_batch_messages: Option<u64>,
     #[arg(long = nervix_models::ClientProducerSessionBytes::NAME, env = "NERVIX_CLIENT_PRODUCER_SESSION_BYTES", help = super::settings::parameter_seed_help(nervix_models::ClusterParameterKey::ClientProducerSessionBytes, "The outstanding producer payload bytes one session may reserve"))]
     pub client_producer_session_bytes: Option<HumanBytes>,
@@ -68,9 +68,9 @@ pub struct ClusterParameterArgs {
     pub entity_labels_max_value_bytes: Option<HumanBytes>,
     #[arg(long = nervix_models::EntityLabelsMaxBytes::NAME, env = "NERVIX_ENTITY_LABELS_MAX_BYTES", help = super::settings::parameter_seed_help(nervix_models::ClusterParameterKey::EntityLabelsMaxBytes, "The most combined key and value bytes of one entity's labels"))]
     pub entity_labels_max_bytes: Option<HumanBytes>,
-    #[arg(long = nervix_models::HttpHeaderBytes::NAME, env = "NERVIX_HTTP_HEADER_BYTES", help = super::settings::parameter_seed_help(nervix_models::ClusterParameterKey::HttpHeaderBytes, "The most application header bytes one HTTP request may carry"))]
+    #[arg(long = nervix_models::HttpHeaderBytes::NAME, env = "NERVIX_CONNECTOR_HTTP_REQUEST_MAX_HEADER_BYTES", help = super::settings::parameter_seed_help(nervix_models::ClusterParameterKey::HttpHeaderBytes, "The most application header bytes one HTTP request may carry"))]
     pub http_header_bytes: Option<HumanBytes>,
-    #[arg(long = nervix_models::HttpHeaderFields::NAME, env = "NERVIX_HTTP_HEADER_FIELDS", help = super::settings::parameter_seed_help(nervix_models::ClusterParameterKey::HttpHeaderFields, "The most distinct application header fields one HTTP request may carry"))]
+    #[arg(long = nervix_models::HttpHeaderFields::NAME, env = "NERVIX_CONNECTOR_HTTP_REQUEST_MAX_HEADER_FIELDS", help = super::settings::parameter_seed_help(nervix_models::ClusterParameterKey::HttpHeaderFields, "The most distinct application header fields one HTTP request may carry"))]
     pub http_header_fields: Option<u64>,
     #[arg(long = nervix_models::ClientBatchRows::NAME, env = "NERVIX_CLIENT_BATCH_ROWS", help = super::settings::parameter_seed_help(nervix_models::ClusterParameterKey::ClientBatchRows, "The most rows one client payload batch may contain"))]
     pub client_batch_rows: Option<u64>,

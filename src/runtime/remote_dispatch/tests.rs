@@ -1411,8 +1411,8 @@ async fn teardown_ends_the_acknowledgement_sweeps_after_the_overrunning_sweep_it
 #[cfg(feature = "deloxide")]
 #[test]
 fn deloxide_remote_ack_sweeps() {
-    let directory =
-        std::env::var_os("NERVIX_DEADLOCK_EVIDENCE").map(nervix_deadlock::EvidenceDirectory::new);
+    let directory = std::env::var_os("NERVIX_DEADLOCK_EVIDENCE_DIRECTORY")
+        .map(nervix_deadlock::EvidenceDirectory::new);
     nervix_deadlock::DiagnosticRun::start(directory)
         .assured("the acknowledgement sweep diagnostic process starts its detector once");
     crate::runtime::remote_ack_owner::policy_tests::policy_epochs();
