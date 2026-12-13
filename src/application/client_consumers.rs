@@ -1068,6 +1068,10 @@ async fn serve_forwarded(
 }
 
 #[cfg(test)]
+#[path = "client_consumers_tests.rs"]
+mod tests;
+
+#[cfg(test)]
 #[path = "client_consumers_properties.rs"]
 mod properties;
 

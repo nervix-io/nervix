@@ -7,7 +7,7 @@
 //!   that the client reads every delivery the stream brought whole, once and in order; and that a
 //!   client that stops reading or a stream that ends never shows the relay a broken contract.
 //! - **Depends on.** The production delivery relay, the place it reserves for the next delivery
-//!   and the selected channels and atomics.
+//!   and the selected channels.
 //! - **Must not know.** The duplex transport, the session's frames or the emitter behind the
 //!   executing node.
 //!
@@ -18,7 +18,6 @@
 use std::num::NonZeroU32;
 
 use nervix_model_harness::shuttle::check_random_and_pct;
-use nervix_primitives::sync::atomic::AtomicUsize;
 
 use super::*;
 
@@ -51,7 +50,9 @@ fn head(index: u8) -> DeliveryHead {
 }
 
 /// The relay's owner: it asks for the next delivery once the relay has a place for it, and puts
-/// together what the stream brings, until the stream ends (`None`) or the relay does.
+/// together what the stream brings, until the stream ends (`None`) or the relay does. Each time it
+/// asks, the client must have taken every delivery the relay handed it: the one place in use in the
+/// client's queue is the place this ask holds.
 async fn relay_owner(
     mut relay: DeliveryRelay,
     asks: mpsc::UnboundedSender<()>,
@@ -72,6 +73,15 @@ async fn relay_owner(
             }
             place = relay.place(), if relay.waits_to_ask() => match place {
                 Ok(place) => {
+                    let in_use = relay
+                        .session
+                        .max_capacity()
+                        .checked_sub(relay.session.capacity())
+                        .assured("a channel never has more free places than its bound");
+                    assert_eq!(
+                        in_use, 1,
+                        "the relay asked for a delivery before its client took the last one"
+                    );
                     if asks.send(()).is_err() {
                         return None;
                     }
@@ -84,18 +94,16 @@ async fn relay_owner(
 }
 
 /// The executing node: it sends delivery `0`, `1`, … up to `deliveries`, each only once it is
-/// asked for, counting every ask in `asked`, then ends the stream.
+/// asked for, then ends the stream.
 async fn executing_node(
     mut asks: mpsc::UnboundedReceiver<()>,
     stream: mpsc::UnboundedSender<Sent>,
     deliveries: u8,
-    asked: Arc<AtomicUsize>,
 ) {
     for index in 0..deliveries {
         if asks.recv().await.is_none() {
             return;
         }
-        asked.fetch_add(1, Ordering::SeqCst);
         let half = usize::try_from(DELIVERY_BYTES / 2).assured("two bytes fit usize");
         let parts = [
             Sent::Head(head(index)),
@@ -116,13 +124,9 @@ async fn executing_node(
     }
 }
 
-/// The client: it reads up to `reads` deliveries, checking each one's bytes and that the relay had
-/// asked for no more than the one after it, and returns which deliveries it read.
-async fn client(
-    mut session: mpsc::Receiver<ConsumerDelivery>,
-    reads: usize,
-    asked: Arc<AtomicUsize>,
-) -> Vec<u8> {
+/// The client: it reads up to `reads` deliveries, checking each one's bytes, and returns which
+/// deliveries it read.
+async fn client(mut session: mpsc::Receiver<ConsumerDelivery>, reads: usize) -> Vec<u8> {
     let mut read = Vec::new();
     while read.len() < reads {
         let Some(delivery) = session.recv().await else {
@@ -136,14 +140,6 @@ async fn client(
             "a delivery reaches its client whole"
         );
         read.push(index);
-        let ahead = read
-            .len()
-            .checked_add(DELIVERIES_AHEAD)
-            .assured("a handful of reads plus one fits usize");
-        assert!(
-            asked.load(Ordering::SeqCst) <= ahead,
-            "the relay asked for a delivery before its client took the last one"
-        );
     }
     read
 }
@@ -158,14 +154,8 @@ async fn relay(deliveries: u8, reads: usize) -> Relayed {
     let (session, received) = mpsc::channel(DELIVERIES_AHEAD);
     let (asks, asked_for) = mpsc::unbounded_channel();
     let (stream, brought) = mpsc::unbounded_channel();
-    let asked = Arc::new(AtomicUsize::new(0));
-    let node = nervix_primitives::task::spawn(executing_node(
-        asked_for,
-        stream,
-        deliveries,
-        asked.clone(),
-    ));
-    let reader = nervix_primitives::task::spawn(client(received, reads, asked));
+    let node = nervix_primitives::task::spawn(executing_node(asked_for, stream, deliveries));
+    let reader = nervix_primitives::task::spawn(client(received, reads));
     let owner = nervix_primitives::task::spawn(relay_owner(
         DeliveryRelay::new(session, bounds()),
         asks,
