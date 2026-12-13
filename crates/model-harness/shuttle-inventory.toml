@@ -165,6 +165,9 @@ name = "nervix-connector-rabbitmq"
 
 [[package]]
 checks = [
+  "application::client_consumers::shuttle_tests::shuttle_a_client_that_stops_reading_ends_the_relay_however_far_its_next_delivery_came",
+  "application::client_consumers::shuttle_tests::shuttle_a_relay_asks_for_the_next_delivery_only_once_its_client_took_the_last_one",
+  "application::client_consumers::shuttle_tests::shuttle_a_stream_that_ends_leaves_its_client_every_delivery_it_brought_whole",
   "application::client_producers::link::shuttle_tests::shuttle_the_link_opening_precedes_a_heartbeat_racing_receiver_close",
   "application::session::producers::shuttle_tests::shuttle_a_credit_waiting_for_room_racing_its_producers_release_hands_its_pump_one_outcome",
   "application::session::producers::shuttle_tests::shuttle_a_credit_whose_pump_stops_returns_its_memory_whichever_comes_first",
