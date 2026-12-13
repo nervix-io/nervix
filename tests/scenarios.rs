@@ -138,14 +138,15 @@ use crate::common::{
     cluster::{
         AcknowledgedHttpPublisher, BrokerMessage, BrokerObserver, BrokerRecordTime, Cluster,
         CommandHold, DOMAIN_CLOCK_AUTHORITY_OBSERVATION_TIMEOUT, HttpsPublishLoopOutcome,
-        InterconnectCredentialFault, JoinAttempt, PulsarMessageTimes, RedisDenial, RejoinAttempt,
-        TEST_AUTH_PASSWORD, TEST_AUTH_USERNAME, TestClusterConfig, TestSession, TypedBrokerHeader,
-        WebsocketExchangeAction, assert_kafka_consumer_group_next_offset_through,
-        bind_rabbitmq_queue, client_connect_options, client_domain, command_connect_options,
-        create_redis_user, delete_rabbitmq_queue, delete_sqs_queue, dev_tls_ca_path,
-        ensure_rabbitmq_exchange, ensure_rabbitmq_queue, ensure_sqs_queue, observe_kafka_through,
-        observe_sqs, observe_sqs_fifo_without_content_deduplication, publish_kafka_record_through,
-        publish_sqs, wait_for_redis_channel_subscribers,
+        InterconnectCredentialFault, InterconnectCredentialShape, JoinAttempt, PulsarMessageTimes,
+        RedisDenial, RejoinAttempt, TEST_AUTH_PASSWORD, TEST_AUTH_USERNAME, TestClusterConfig,
+        TestSession, TypedBrokerHeader, WebsocketExchangeAction,
+        assert_kafka_consumer_group_next_offset_through, bind_rabbitmq_queue,
+        client_connect_options, client_domain, command_connect_options, create_redis_user,
+        delete_rabbitmq_queue, delete_sqs_queue, dev_tls_ca_path, ensure_rabbitmq_exchange,
+        ensure_rabbitmq_queue, ensure_sqs_queue, observe_kafka_through, observe_sqs,
+        observe_sqs_fifo_without_content_deduplication, publish_kafka_record_through, publish_sqs,
+        wait_for_redis_channel_subscribers,
     },
     cluster_teardown::CLUSTER_TEARDOWN_BUDGET,
     command_probe::{CommandPause, CommandProbe, CommandProbes, ProbeReply},
@@ -14744,6 +14745,89 @@ fn then_interconnect_peer_is_rejected(world: &mut ScenarioWorld) {
         world.last_interconnect_attempt_error.is_some(),
         "the invalid interconnect peer unexpectedly connected"
     );
+}
+
+#[given(expr = "interconnect credentials are issued through {string}")]
+fn given_interconnect_credentials_are_issued_through(world: &mut ScenarioWorld, shape: String) {
+    world.cluster_config.interconnect_credential_shape = match shape.as_str() {
+        "an intermediate authority" => InterconnectCredentialShape::Intermediate,
+        "one of several trust anchors" => InterconnectCredentialShape::SeveralAnchors,
+        other => panic!("unknown interconnect credential shape '{other}'"),
+    };
+}
+
+#[when(
+    expr = "a {int} node Nervix cluster attempts to start with interconnect credentials its \
+            certificate authority file did not issue"
+)]
+async fn when_cluster_starts_with_credentials_its_ca_file_did_not_issue(
+    world: &mut ScenarioWorld,
+    node_count: usize,
+) {
+    initialize_scenario_identity(world);
+    let mut config = world.cluster_config.clone();
+    config.interconnect_credential_shape = InterconnectCredentialShape::UnrelatedAnchor;
+    let attempt = Cluster::start_with_config(
+        node_count,
+        world.fault_injection.clone(),
+        config,
+        world.scenario_identity(),
+    )
+    .await;
+    match attempt {
+        Ok(cluster) => world.cluster = Some(cluster),
+        Err(error) => world.last_interconnect_attempt_error = Some(error.to_string()),
+    }
+}
+
+#[then(
+    "the start is refused because the node certificate does not chain to the certificate \
+     authority file"
+)]
+fn then_start_is_refused_for_a_certificate_its_ca_file_did_not_issue(world: &mut ScenarioWorld) {
+    assert!(
+        world.cluster.is_none(),
+        "a node started with a certificate its CA file did not issue"
+    );
+    let error = world
+        .last_interconnect_attempt_error
+        .as_deref()
+        .unwrap_or_default();
+    assert!(
+        error.contains("cannot authenticate this node as a TLS client"),
+        "the start must name the certificate path its CA file does not complete: {error}"
+    );
+}
+
+#[when(
+    "the interconnect certificate authority file is replaced by an unrelated certificate authority"
+)]
+async fn when_interconnect_ca_file_is_replaced_by_an_unrelated_authority(
+    world: &mut ScenarioWorld,
+) {
+    world
+        .cluster_mut()
+        .replace_interconnect_trust_with_unrelated_authority()
+        .await
+        .expect("failed to replace the interconnect CA file");
+}
+
+#[then(
+    expr = "an interconnect peer with credentials from the original certificate authority \
+            connects to node {string}"
+)]
+async fn then_peer_with_original_credentials_connects(world: &mut ScenarioWorld, node_id: String) {
+    let node_id = expand_placeholders(world, &node_id);
+    world
+        .cluster()
+        .attempt_interconnect_with_valid_credentials(&node_id)
+        .await
+        .unwrap_or_else(|error| {
+            panic!(
+                "node '{node_id}' refused credentials from the authority it trusted before: \
+                 {error}"
+            )
+        });
 }
 
 #[when(expr = "a silent peer starts an interconnect handshake with node {string}")]

@@ -1774,6 +1774,44 @@ pub enum TlsPemFailureKind {
     Unclassified,
 }
 
+/// The side of a TLS session a node certificate serves. Every interconnect connection
+/// authenticates both of its ends, so a node certificate must serve both.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, strum::Display)]
+pub enum TlsRole {
+    #[strum(serialize = "client")]
+    Client,
+    #[strum(serialize = "server")]
+    Server,
+}
+
+/// Why a node certificate's path to its trust anchors does not verify, by category and never with
+/// the certificates' contents.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+pub enum CertificatePathFailure {
+    #[error(
+        "no trust anchor in the cluster CA certificate file issued it or an intermediate that \
+         follows it in the node certificate file"
+    )]
+    UnknownIssuer,
+    #[error("a certificate on its path has expired")]
+    Expired,
+    #[error("a certificate on its path is not valid yet")]
+    NotValidYet,
+    #[error("its extended key usage does not permit this role")]
+    InvalidPurpose,
+    #[error(
+        "a signature on its path does not verify, as when the cluster CA certificate file holds \
+         another key under its issuer's name"
+    )]
+    BadSignature,
+    #[error(
+        "a certificate on its path uses a signature algorithm the interconnect does not permit"
+    )]
+    UnsupportedSignatureAlgorithm,
+    #[error("a certificate on its path is malformed or breaks its constraints")]
+    Invalid,
+}
+
 #[derive(Debug, Error)]
 pub enum TlsConfigError {
     #[error("interconnect TLS algorithm policy is invalid")]
@@ -1781,15 +1819,13 @@ pub enum TlsConfigError {
     #[error("every certificate in {file} must use ML-DSA-65 for its key and signature")]
     FipsCertificateAlgorithm { file: TlsPemFileKind },
     #[error(
-        "the provisioned FIPS interconnect certificate path is invalid for TLS client \
-         authentication"
+        "the node certificate cannot authenticate this node as a TLS {role} to peers that trust \
+         the cluster CA certificate file: {failure}"
     )]
-    FipsClientCertificatePath,
-    #[error(
-        "the provisioned FIPS interconnect certificate path is invalid for TLS server \
-         authentication"
-    )]
-    FipsServerCertificatePath,
+    LocalCertificatePath {
+        role: TlsRole,
+        failure: CertificatePathFailure,
+    },
     #[error("io error: {0}")]
     Io(#[from] io::Error),
     #[error("tls error: {0}")]

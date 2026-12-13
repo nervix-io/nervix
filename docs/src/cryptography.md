@@ -135,9 +135,13 @@ of one, is a defect, and [the gate](#the-check-and-the-count) refuses it.
 The interconnect uses TLS 1.3 with `TLS_AES_256_GCM_SHA384` and `TLS_AES_128_GCM_SHA256`. The
 ordinary build offers `secp256r1`, `secp384r1` and `X25519MLKEM768` in the pinned AWS-LC
 provider's order. The FIPS build offers only `X25519MLKEM768` and uses ML-DSA-65 for the
-certificate path and both peers' handshake signatures. The bundle checks the provisioned chain
-and its permitted purposes before installation. Both sides verify peer certificates with the
-bundle's certificate clock.
+certificate path and both peers' handshake signatures. In both builds a node checks its own
+credentials before it installs them, at startup and before every replacement. The chain must
+reach one of the bundle's own anchors with the build's permitted signature algorithms, carry both
+TLS purposes and be valid by the bundle's certificate clock. The identity checks and typed refusals
+are listed under [Peer Identity And
+Authentication](interconnect.md#peer-identity-and-authentication). Both sides verify peer
+certificates with the bundle's certificate clock.
 
 The exchange has TLS supported-group value `0x11EC` ([RFC 10024](https://www.rfc-editor.org/rfc/rfc10024.html)).
 The pinned rustls provider classifies this hybrid through the ML-KEM component, which contributes
@@ -961,6 +965,9 @@ The preparation and the FIPS build guarantee:
   recorded non-security purpose.
 - The interconnect speaks only TLS 1.3 with mutual certificate authentication and the fixed
   approved set, which every client and server bundle checks when it is built.
+- A node adopts interconnect credentials only after its own certificate verifies, against the
+  bundle's own anchors, for both TLS roles and by the bundle's clock, exactly as its peers verify
+  it.
 - Outward TLS on the governed paths follows the committed resolved policy: validated as a pair
   before commit, installed on every node without a restart, captured once by each new connection,
   and never changing a connection already open.
@@ -1013,6 +1020,7 @@ Its evidence:
 | The algorithm catalog, aliases and typed selections | `just test-crypto-policy` and the `tls-algorithm-selections` and `tls-algorithm-unknown-names` properties |
 | Outward policy publication and capture | `just test-tls-policy` and the production-owner Shuttle check `just test-outward-tls-publication` runs ([Data-Plane Concurrency](data-plane-concurrency.md#outward-tls-snapshot-capture)) |
 | Public behavior | `just test-outward-tls-policy`, the outward TLS policy scenarios on one and three nodes; `just test-crypto-scenarios`, the hashing, authentication and internal TLS scenarios; `tests/features/cluster/password_credentials.feature` |
+| Interconnect credential validation | The ordinary build's owner tests, `just test-interconnect local_credentials`, and the FIPS build's, `just test-interconnect-openssl`. The Turmoil checks `local_credentials_follow_the_simulated_certificate_clock` and `a_refused_replacement_leaves_peers_authenticating_the_working_credentials` in `just test-turmoil`. The startup, replacement and chain-shape scenarios of `tests/features/cluster/internal_tls.feature` on one and three nodes, through `just test-interconnect-scenarios` and `just test-interconnect-scenarios fips` |
 | FIPS interconnect authentication | `just test-signature-vectors fips` for the fixed provider, `just test-interconnect-scenarios fips` for one- and three-node admission and credential rotation, and `just test-interconnect-openssl` for independent TLS peers, intermediate certificates and certificate purposes. The OpenSSL check requires version 3.5 or later. See [FIPS interconnect credentials](interconnect.md#fips-interconnect-credentials) for provisioning and preflight. |
 | Kafka sign-in on the product's AWS-LC | `just test-kafka-sign-in`, and `just test-kafka-sign-in fips` on the FIPS module: a Kafka ingestor and emitter read and write over librdkafka's TLS with a certificate authority alone, with a SCRAM-SHA-512 password, and with an OAUTHBEARER token librdkafka fetches over HTTPS through libcurl, on one and three nodes; a wrong password, a client secret the token endpoint refuses and a token issued for another audience each report an authentication failure and deliver nothing |
 | Password credentials | the `password-credentials` and `password-credentials-malformed` properties |

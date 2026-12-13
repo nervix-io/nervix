@@ -540,8 +540,14 @@ impl Application {
             .await
             .change_context(AppError::LoadInterconnectTls)?;
         let interconnect_tls_fingerprint = interconnect_tls_material.fingerprint();
+        let interconnect_identity = TransportIdentity {
+            cluster_id: cluster_id.clone(),
+            node_id: node_id.clone(),
+            advertised_host: interconnect_advertise_addr.host().to_string(),
+            join_terms: settings.join_terms(),
+        };
         let interconnect_tls = interconnect_tls_material
-            .tls_bundle()
+            .tls_bundle(&interconnect_identity)
             .change_context(AppError::LoadInterconnectTls)?;
         if let Some(tracing) = tracing {
             tracing.install_dns(&dns);
@@ -670,12 +676,7 @@ impl Application {
 
         let interconnect_result = Transport::bind(
             interconnect_listen_addr,
-            TransportIdentity {
-                cluster_id: cluster_id.clone(),
-                node_id: node_id.clone(),
-                advertised_host: interconnect_advertise_addr.host().to_string(),
-                join_terms: settings.join_terms(),
-            },
+            interconnect_identity.clone(),
             interconnect_tls,
             nervix_interconnect::TransportOptions {
                 accept_retry_delay: settings.listeners.accept_retry_delay,
@@ -992,6 +993,7 @@ impl Application {
             reload_interconnect_tls(
                 interconnect_tls_transport,
                 interconnect_tls_cluster,
+                interconnect_identity,
                 interconnect_tls_paths,
                 interconnect_tls_fingerprint,
                 interconnect_tls_shutdown,
