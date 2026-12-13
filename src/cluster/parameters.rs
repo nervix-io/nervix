@@ -54,11 +54,16 @@ impl ClusterHandle {
         match next {
             Ok(next) => {
                 if let Some(applied) = next.running() {
-                    install_observation_freshness(
-                        &self.node_unavailability_timeout,
-                        &self.peer_health_state,
-                        applied.values.node_unavailability_timeout(),
-                    );
+                    let timeout = applied.values.node_unavailability_timeout();
+                    if timeout != self.node_unavailability_timeout() {
+                        install_observation_freshness(
+                            &self.node_unavailability_timeout,
+                            &self.peer_health_state,
+                            timeout,
+                        );
+                        // The loss judge also has to recompute its next silence transition.
+                        self.run_probes.send_modify(|_| {});
+                    }
                 }
                 state.set(
                     KEY_CLUSTER_PARAMETERS,
