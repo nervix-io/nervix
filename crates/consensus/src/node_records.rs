@@ -294,10 +294,10 @@ impl Proposer {
         record: NodeRecord,
     ) -> error_stack::Result<openraft::raft::ClientWriteResponse<TypeConfig>, ConsensusError> {
         let mut progress = self.subscribe_placement_proposal_progress();
-        let tenure = self
-            .current_leader_tenure()
-            .filter(|tenure| tenure.leader_id() == self.local_node_id())
-            .ok_or(ConsensusError::NodeRecordAnnouncementPending)?;
+        let tenure = match self.current_leader_tenure() {
+            Some(tenure) if tenure.leader_id() == self.local_node_id() => tenure,
+            _ => return Err(Report::new(ConsensusError::NodeRecordAnnouncementPending)),
+        };
         let command = ConsensusCommand::AnnounceNodeRecord {
             record: Box::new(record),
         };

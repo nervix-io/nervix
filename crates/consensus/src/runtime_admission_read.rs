@@ -148,10 +148,10 @@ impl ProtocolReceiver {
             inner: self.inner.clone(),
         };
         let mut topology = observer.subscribe_topology();
-        let tenure = observer
-            .current_leader_tenure()
-            .filter(|tenure| tenure.leader_id() == observer.local_node_id())
-            .ok_or(RuntimeAdmissionReadError::LeadershipChanged)?;
+        let tenure = match observer.current_leader_tenure() {
+            Some(tenure) if tenure.leader_id() == observer.local_node_id() => tenure,
+            _ => return Err(Report::new(RuntimeAdmissionReadError::LeadershipChanged)),
+        };
         observer
             .confirm_runtime_admission_read(&tenure, &mut topology)
             .await

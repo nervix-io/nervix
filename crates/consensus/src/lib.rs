@@ -3553,9 +3553,10 @@ impl Consensus {
                     }
                     #[cfg(not(feature = "testing"))]
                     let _ = context;
-                    reply
-                        .map(|read_log_id| read_log_id.log_id().clone().into())
-                        .map_err(wire::ConsensusRequestError::raft)
+                    match reply {
+                        Ok(read_log_id) => Ok(read_log_id.log_id().clone().into()),
+                        Err(error) => Err(wire::ConsensusRequestError::raft(error)),
+                    }
                 }
             })?;
 

@@ -1915,13 +1915,9 @@ impl Transport {
     {
         loop {
             nervix_primitives::task::consume_budget().await;
-            let result = self.request(node, message.clone()).await;
-            if !result
-                .as_ref()
-                .err()
-                .is_some_and(|error| error.downcast_ref::<RemoteCapacityReady>().is_some())
-            {
-                return result;
+            match self.request(node, message.clone()).await {
+                Err(error) if error.contains::<RemoteCapacityReady>() => {}
+                result => return result,
             }
         }
     }
