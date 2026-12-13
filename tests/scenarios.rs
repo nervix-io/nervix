@@ -37065,6 +37065,70 @@ async fn then_node_eventually_accepts_http_traffic(
     }
 }
 
+/// Start with the announcement held so the runtime has to wait for a new committed record.
+/// Observe admission through the restarted server's persisted HTTP endpoint.
+#[when(
+    expr = "node {string} restarts and resumes HTTP intake within {string} for host {string} path \
+            {string}"
+)]
+async fn when_node_restarts_and_resumes_intake(
+    world: &mut ScenarioWorld,
+    node_id: String,
+    limit: String,
+    host: String,
+    path: String,
+    #[step] step: &Step,
+) {
+    let node_id = expand_placeholders(world, &node_id);
+    let host = expand_placeholders(world, &host);
+    let path = expand_placeholders(world, &path);
+    let payload = expand_placeholders(world, docstring(step));
+    let limit = parse_duration_text(&limit).expect("step duration must be valid");
+    let started = Instant::now();
+    world
+        .cluster_mut()
+        .start_node_until_observable(&node_id)
+        .await
+        .expect("failed to restart observable node");
+    assert!(
+        world
+            .cluster()
+            .publish_http(&node_id, &host, &path, &payload)
+            .await
+            .is_err(),
+        "the held record must keep the restarted HTTP intake closed"
+    );
+    world
+        .fault_injection
+        .release_node_record_announcement(&crate::common::cluster::node_name(&node_id));
+    let released = Instant::now();
+    let admitted = nervix_primitives::time::timeout_at(started + limit, async {
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            if world
+                .cluster()
+                .publish_http(&node_id, &host, &path, &payload)
+                .await
+                .is_ok()
+            {
+                return;
+            }
+            nervix_primitives::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await;
+    append_cucumber_log_line(&format!(
+        "node '{node_id}' HTTP intake after {:?} from restart, {:?} from announcement release: {}",
+        started.elapsed(),
+        released.elapsed(),
+        admitted.is_ok(),
+    ));
+    assert!(
+        admitted.is_ok(),
+        "node '{node_id}' did not resume HTTP intake within {limit:?} after restart"
+    );
+}
+
 #[then(
     expr = "within {string} repeatedly posting http payload to host {string} path {string} yields \
             a relay subscription payload"

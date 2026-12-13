@@ -405,6 +405,9 @@ pub trait InterconnectRequest: RkyvMessage {
     /// Discovery requests are permitted before the first live-membership view exists.
     const REQUIRES_LIVE_TARGET: bool = true;
 
+    /// Asks the receiving connection to hold a capacity refusal open until it has a free slot.
+    const CAPACITY_NOTICE: bool = false;
+
     /// Coordination requests name their issuer so the transport can bind the identity to the
     /// authenticated connection before application code sees the request.
     fn coordination_identity(&self) -> Option<&CoordinationIdentity> {
@@ -806,6 +809,13 @@ impl StreamingResponse {
         }
     }
 }
+
+/// The peer refused an exchange and its response completed once it had a free slot. The
+/// capacity error carries this frame so the opted-in sender can distinguish the notice from an
+/// ordinary local refusal.
+#[derive(Debug, Error)]
+#[error("a peer request slot became available after the refusal")]
+pub(crate) struct RemoteCapacityReady;
 
 #[derive(Debug, Error)]
 pub enum RequestError {
@@ -1893,6 +1903,29 @@ impl Transport {
         self.request_with_fence(node, message, None, ()).await
     }
 
+    /// Send a control request again only when the peer that refused admission signals that a
+    /// stream slot opened. A lost connection is still reported to the caller.
+    pub async fn request_with_capacity_notice<M>(
+        &self,
+        node: &ClusterNodeName,
+        message: M,
+    ) -> Result<M::Response, Report<RequestError>>
+    where
+        M: InterconnectRequest + Clone,
+    {
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            let result = self.request(node, message.clone()).await;
+            if !result
+                .as_ref()
+                .err()
+                .is_some_and(|error| error.downcast_ref::<RemoteCapacityReady>().is_some())
+            {
+                return result;
+            }
+        }
+    }
+
     /// Refuses `message` when one typed request of its kind could not carry it on this node: its
     /// archive above the class's payload limit, or that archive inside the request envelope a send
     /// writes above the class's control body limit. It measures both encodings without sending
@@ -2143,7 +2176,7 @@ impl Transport {
             });
             let response = self
                 .inner
-                .exchange_control(&lease, request, deadline)
+                .exchange_control(&lease, request, deadline, M::CAPACITY_NOTICE)
                 .await
                 .map_err(|error| RequestError::control_with_cause(error, node, M::NAME))?;
             // The stream bounds the answer's copy, so it is kept while that answer decodes.
