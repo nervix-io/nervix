@@ -120,9 +120,7 @@ impl TestCertificateAuthority {
         }
     }
 
-    /// The PEM certificate and key this authority issues to `node` of `cluster`, valid for both
-    /// TLS roles at `localhost`.
-    pub(crate) fn issue_pem(&self, cluster: &str, node: &ClusterNodeName) -> (String, String) {
+    pub(crate) fn issue(&self, cluster: &str, node: &ClusterNodeName) -> TlsConfigBundle {
         let mut params = CertificateParams::new(vec!["localhost".to_string()])
             .expect("test endpoint SAN should be valid");
         params.subject_alt_names.push(SanType::URI(
@@ -139,19 +137,14 @@ impl TestCertificateAuthority {
         let certificate = params
             .signed_by(&key, &self.certificate, &self.key)
             .expect("test node certificate should be signed");
-        (certificate.pem(), key.serialize_pem())
-    }
-
-    pub(crate) fn issue(&self, cluster: &str, node: &ClusterNodeName) -> TlsConfigBundle {
-        let (certificate, key) = self.issue_pem(cluster, node);
         let certificate_path = self
             ._directory
             .path()
             .join(format!("{node}-certificate.pem"));
         let key_path = self._directory.path().join(format!("{node}-key.pem"));
-        std::fs::write(&certificate_path, certificate)
+        std::fs::write(&certificate_path, certificate.pem())
             .expect("test node certificate should be written");
-        std::fs::write(&key_path, key).expect("test node key should be written");
+        std::fs::write(&key_path, key.serialize_pem()).expect("test node key should be written");
         TlsConfigBundle::from_pem_files(
             &self.path,
             certificate_path,

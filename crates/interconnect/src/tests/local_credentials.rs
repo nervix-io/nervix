@@ -102,24 +102,11 @@ impl Authority {
 
     /// A node certificate for [`NODE`] of [`CLUSTER`] at `localhost`, with `purposes`.
     fn issue(&self, purposes: &[ExtendedKeyUsagePurpose], validity: Validity) -> NodeCredentials {
-        let mut params = CertificateParams::new(vec!["localhost".to_string()])
-            .assured("localhost is a valid subject alternative name");
-        params.subject_alt_names.push(SanType::URI(
-            format!("nervix://cluster/{CLUSTER}/node/{NODE}")
-                .try_into()
-                .assured("the identity URI is valid IA5 text"),
-        ));
-        params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
-        params.extended_key_usages = purposes.to_vec();
-        validity.apply(&mut params);
-        let key = KeyPair::generate().assured("rcgen generates a P-256 node key");
-        let certificate = params
-            .signed_by(&key, &self.certificate, &self.key)
-            .assured("the authority signs the node certificate");
-        NodeCredentials {
-            certificate: certificate.pem(),
-            key: key.serialize_pem(),
-        }
+        let issuer = Issuer {
+            certificate: &self.certificate,
+            key: &self.key,
+        };
+        issuer.issue(CLUSTER, NODE, purposes, validity)
     }
 
     fn issue_for_both_roles(&self) -> NodeCredentials {
@@ -136,6 +123,44 @@ const BOTH_ROLES: &[ExtendedKeyUsagePurpose] = &[
 struct NodeCredentials {
     certificate: String,
     key: String,
+}
+
+/// An authority's certificate and the key it signs with, borrowed so that node certificates come
+/// from this module's authorities or from the one the connected transports trust.
+#[derive(Clone, Copy)]
+struct Issuer<'a> {
+    certificate: &'a Certificate,
+    key: &'a KeyPair,
+}
+
+impl Issuer<'_> {
+    /// A node certificate for `node` of `cluster` at `localhost`, with `purposes`.
+    fn issue(
+        self,
+        cluster: &str,
+        node: &str,
+        purposes: &[ExtendedKeyUsagePurpose],
+        validity: Validity,
+    ) -> NodeCredentials {
+        let mut params = CertificateParams::new(vec!["localhost".to_string()])
+            .assured("localhost is a valid subject alternative name");
+        params.subject_alt_names.push(SanType::URI(
+            format!("nervix://cluster/{cluster}/node/{node}")
+                .try_into()
+                .assured("the identity URI is valid IA5 text"),
+        ));
+        params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+        params.extended_key_usages = purposes.to_vec();
+        validity.apply(&mut params);
+        let key = KeyPair::generate().assured("rcgen generates a P-256 node key");
+        let certificate = params
+            .signed_by(&key, self.certificate, self.key)
+            .assured("the authority signs the node certificate");
+        NodeCredentials {
+            certificate: certificate.pem(),
+            key: key.serialize_pem(),
+        }
+    }
 }
 
 /// The three files of one candidate, exactly as a node reads them.
@@ -401,17 +426,23 @@ fn a_refusal_names_no_credential_bytes() {
     }
 }
 
-/// A candidate for `node` with its authority's certificate and key under an unrelated anchor.
+/// A candidate for `node` with a certificate and key from the transports' own authority, under an
+/// unrelated anchor.
 fn unrelated_anchor_candidate(
     authority: &TestCertificateAuthority,
     node: &ClusterNodeName,
 ) -> TlsConfigBundle {
-    let (certificate, key) = authority.issue_pem("test-cluster", node);
+    let transports_issuer = Issuer {
+        certificate: &authority.certificate,
+        key: &authority.key,
+    };
+    let issued =
+        transports_issuer.issue("test-cluster", node.as_ref(), BOTH_ROLES, Validity::Current);
     let unrelated = Authority::root("unrelated root");
     TlsConfigBundle::from_pem(
         unrelated.pem().as_bytes(),
-        certificate.as_bytes(),
-        key.as_bytes(),
+        issued.certificate.as_bytes(),
+        issued.key.as_bytes(),
         TransportClock::system(),
     )
     .assured("the key matches the certificate, so the candidate builds")
