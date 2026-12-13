@@ -65,6 +65,14 @@ struct NatsPublicationObservations {
     discarded: watch::Sender<u64>,
 }
 
+/// What each connection the endpoint forwards follows from the scenario and reports back to it.
+struct NatsConnectionChannels {
+    mode: watch::Receiver<NatsEndpointMode>,
+    held: watch::Sender<u64>,
+    publication: NatsPublicationObservations,
+    sent_messages: watch::Sender<Option<usize>>,
+}
+
 /// A listener that forwards every client connection to one NATS server unless the scenario holds
 /// what clients send or takes the endpoint down.
 #[derive(Debug)]
@@ -113,14 +121,16 @@ impl NatsEndpoint {
         let listener = nervix_primitives::task::spawn(Self::accept(
             listener,
             server,
-            observed,
-            refused.clone(),
-            held.clone(),
-            NatsPublicationObservations {
-                forwarded: forwarded.clone(),
-                discarded: discarded.clone(),
+            NatsConnectionChannels {
+                mode: observed,
+                held: held.clone(),
+                publication: NatsPublicationObservations {
+                    forwarded: forwarded.clone(),
+                    discarded: discarded.clone(),
+                },
+                sent_messages: sent_messages.clone(),
             },
-            sent_messages.clone(),
+            refused.clone(),
             connections.clone(),
         ));
         Ok(Self {
@@ -245,13 +255,16 @@ impl NatsEndpoint {
     async fn accept(
         listener: TcpListener,
         server: SocketAddr,
-        mode: watch::Receiver<NatsEndpointMode>,
+        channels: NatsConnectionChannels,
         refused: watch::Sender<u64>,
-        held: watch::Sender<u64>,
-        publication: NatsPublicationObservations,
-        sent_messages: watch::Sender<Option<usize>>,
         connections: CancellationToken,
     ) {
+        let NatsConnectionChannels {
+            mode,
+            held,
+            publication,
+            sent_messages,
+        } = channels;
         loop {
             nervix_primitives::task::consume_budget().await;
             let Ok((client, _)) = listener.accept().await else {
