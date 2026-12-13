@@ -1130,6 +1130,20 @@ impl FaultInjection {
         state.test_probe.restore_connectivity();
     }
 
+    /// The simulated network may cut the exchange after the leader proved the admission read.
+    #[cfg(feature = "turmoil")]
+    pub fn consensus_probe_for_simulation(
+        &self,
+        node: &ClusterNodeName,
+    ) -> nervix_consensus::ConsensusTestProbe {
+        self.inner
+            .consensus_probes
+            .entry(node.clone())
+            .or_default()
+            .test_probe
+            .clone()
+    }
+
     /// Makes whichever node proposes `reference`'s next `write` refuse it the way a leader whose
     /// lease lapsed refuses a write: before appending it, naming no leader, while it keeps leading
     /// its term. Only the leader proposes a command execution's writes, so every node is armed.

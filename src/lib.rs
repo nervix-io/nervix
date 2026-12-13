@@ -133,12 +133,11 @@ impl ConfiguredFaultInjection {
         true
     }
 
-    /// A node built without the test harness never holds back the announcement of its record.
-    pub(crate) const fn holds_node_record_announcement(
+    /// A node built without the test harness announces its record immediately.
+    pub(crate) async fn wait_for_node_record_announcement_release(
         &self,
         _node: &nervix_models::ClusterNodeName,
-    ) -> bool {
-        false
+    ) {
     }
 
     /// A node built without the test harness always has the product's largest membership.

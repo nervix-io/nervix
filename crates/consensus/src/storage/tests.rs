@@ -7,6 +7,7 @@ mod keyspace_name_tests;
 mod licensing_tests;
 mod log_read_charge_tests;
 mod management_working_set_tests;
+mod placement_tests;
 mod schedule_record_tests;
 
 use std::{

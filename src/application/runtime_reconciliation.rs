@@ -17,10 +17,54 @@
 
 use std::{future::Future, time::Duration};
 
+use nervix_consensus::{Observer, RaftTopologyWatcher};
 use nervix_primitives::sync::{CancellationToken, watch};
 use tracing::warn;
 
-use crate::runtime::RuntimeError;
+use crate::{
+    cluster::{ClusterHandle, ClusterStateWatcher},
+    runtime::RuntimeError,
+};
+
+struct RetryInputs<'a> {
+    topology: RaftTopologyWatcher,
+    availability: ClusterStateWatcher<'a>,
+    resources: watch::Receiver<u64>,
+}
+
+impl<'a> RetryInputs<'a> {
+    async fn subscribe(consensus: &Observer, cluster: &'a ClusterHandle) -> Self {
+        Self {
+            topology: consensus.subscribe_topology(),
+            availability: cluster.subscribe_state_changes().await,
+            resources: consensus.subscribe_resources(),
+        }
+    }
+
+    async fn changed(&mut self, cause: &RuntimeError) -> bool {
+        if matches!(
+            cause,
+            RuntimeError::RuntimeRevisionPreparation { .. }
+                | RuntimeError::RuntimeRevisionReadiness { .. }
+                | RuntimeError::RuntimeRevisionFailed { .. }
+        ) {
+            return nervix_primitives::select! {
+                changed = self.topology.changed() => changed,
+                () = self.availability.wait_for_change_or_next_unavailability() => true,
+            };
+        }
+        if matches!(
+            cause,
+            RuntimeError::ApplyRevision { .. } | RuntimeError::StartIngestors { .. }
+        ) {
+            // A revision's local execution can need files that another node is still
+            // replicating. The resource watch publishes replica readiness as well as catalog
+            // changes.
+            return self.resources.changed().await.is_ok();
+        }
+        std::future::pending().await
+    }
+}
 
 /// The single node-local supervisor of committed runtime installation.
 pub(in crate::application) struct RuntimeReconciliation {
@@ -50,6 +94,7 @@ impl RuntimeReconciliation {
     /// attempt takes and returns its local observation state, including after a refusal.
     pub(in crate::application) async fn run<State, Apply, Applying>(
         mut self,
+        inputs: Option<(&Observer, &ClusterHandle)>,
         mut state: State,
         mut apply: Apply,
     ) where
@@ -61,22 +106,25 @@ impl RuntimeReconciliation {
             if self.shutdown.is_cancelled() {
                 return;
             }
+            let mut retry_inputs = match inputs {
+                Some((consensus, cluster)) => {
+                    Some(RetryInputs::subscribe(consensus, cluster).await)
+                }
+                None => None,
+            };
             // Consume only updates already visible before this attempt. An update arriving while
             // application is pending must still wake the next attempt, even if this one succeeds.
             drop(self.schedules.borrow_and_update());
             drop(self.domains.borrow_and_update());
             let (updated_state, outcome) = apply(state).await;
             state = updated_state;
-            let failed = match outcome {
-                Ok(()) => false,
-                Err(error) => {
-                    warn!(
-                        error = format!("{error:#}"),
-                        "failed to install committed runtime state; retrying"
-                    );
-                    true
-                }
-            };
+            let refusal = outcome.err();
+            if let Some(error) = &refusal {
+                warn!(
+                    error = format!("{error:#}"),
+                    "failed to install committed runtime state; retrying"
+                );
+            }
             nervix_primitives::select! {
                 biased;
                 _ = self.shutdown.cancelled() => return,
@@ -90,7 +138,17 @@ impl RuntimeReconciliation {
                         return;
                     }
                 }
-                _ = nervix_primitives::expect_lint!(nervix::undeclared_timer, "Retry after a failed installation of the committed runtime state. https://app.clickup.com/t/86bd9gp8d", nervix_primitives::time::sleep(self.retry_interval)), if failed => {}
+                changed = async {
+                    match (retry_inputs.as_mut(), refusal.as_ref()) {
+                        (Some(inputs), Some(error)) => inputs.changed(error.current_context()).await,
+                        _ => std::future::pending().await,
+                    }
+                } => {
+                    if !changed {
+                        return;
+                    }
+                }
+                _ = nervix_primitives::declare_timer!(retry, "Retry a failed local installation; peer preparation still uses the existing retry until it publishes progress", setting = "control-plane-runtime-state-retry-interval" => nervix_primitives::time::sleep(self.retry_interval)), if refusal.is_some() => {}
             }
         }
     }
@@ -137,7 +195,7 @@ mod tests {
                     .control_plane
                     .runtime_state_retry_interval(),
             )
-            .run(0_u8, move |count| {
+            .run(None, 0_u8, move |count| {
                 let attempts = attempts.clone();
                 async move {
                     let count = count.checked_add(1).assured(
@@ -191,7 +249,7 @@ mod tests {
                     .control_plane
                     .runtime_state_retry_interval(),
             )
-            .run((), move |()| {
+            .run(None, (), move |()| {
                 let inputs = (*current_schedule.borrow(), *current_domain.borrow());
                 let attempts = attempts.clone();
                 async move {
@@ -240,7 +298,7 @@ mod tests {
                     .control_plane
                     .runtime_state_retry_interval(),
             )
-            .run((), move |()| {
+            .run(None, (), move |()| {
                 let inputs = (*current_schedule.borrow(), *current_domain.borrow());
                 let attempts = attempts.clone();
                 let released = released.take();
@@ -295,7 +353,7 @@ mod tests {
                     .control_plane
                     .runtime_state_retry_interval(),
             )
-            .run((), move |()| {
+            .run(None, (), move |()| {
                 let attempts = attempts.clone();
                 async move {
                     attempts.send(()).await.assured(
@@ -331,7 +389,7 @@ mod tests {
                         .control_plane
                         .runtime_state_retry_interval(),
                 )
-                .run((), |()| async { ((), Ok(())) })
+                .run(None, (), |()| async { ((), Ok(())) })
                 .await;
             });
             if close_schedule {
