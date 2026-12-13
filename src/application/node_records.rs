@@ -12,12 +12,19 @@
     nervix::layer(control_plane, reason = "owns local node record announcement")
 )]
 
-use nervix_consensus::Proposer;
+use nervix_consensus::{ConsensusConflict, ConsensusError, Observer, Proposer};
+use nervix_interconnect::Transport;
 use nervix_models::{
     NodeCapabilities, NodeCapabilityRecord, NodeOperationalCapabilities, NodeProperties,
     NodeRecord, NodeTags,
 };
-use nervix_primitives::sync::StdArc;
+use nervix_primitives::{
+    sync::{Arc, CancellationToken, StdArc, watch},
+    task::{self, JoinHandle},
+};
+use nervix_recovery::Discarded as _;
+
+use crate::{ConfiguredFaultInjection, cluster::ClusterHandle};
 
 /// What this run states about itself beside who it is: resolved once at startup and announced
 /// unchanged for as long as the run lasts.
@@ -45,80 +52,179 @@ impl LocalNodeFacts {
     }
 }
 
-pub(super) async fn announce(
+async fn announce(
     consensus: &Proposer,
-    cluster: &crate::cluster::ClusterHandle,
-    facts: &LocalNodeFacts,
-    fault_injection: &crate::ConfiguredFaultInjection,
-) -> bool {
-    let identity = cluster.local_node_identity().await;
-    if fault_injection.holds_node_record_announcement(identity.node_id()) {
-        return false;
-    }
-    let record = NodeRecord {
-        claim: NodeCapabilityRecord {
-            identity,
-            capabilities: facts.capabilities,
-            operational: facts.operational.clone(),
-        },
-        properties: facts.properties.clone(),
-        tags: facts.tags.clone(),
-    };
-    let committed = consensus.node_record(record.identity().node_id());
-    if let Some(committed) = committed
-        && committed.record == record
-    {
-        return true;
-    }
-    if !consensus
-        .stored_membership_nodes()
-        .contains_key(record.identity().node_id())
-    {
-        return false;
-    }
-    match consensus.announce_node_record(record).await {
-        Ok(()) => true,
-        Err(error) => {
-            tracing::debug!(error = %format_args!("{error:#}"), "node record announcement will retry");
-            false
+    cluster: &ClusterHandle,
+    interconnect: &Transport,
+    record: NodeRecord,
+    fault_injection: &ConfiguredFaultInjection,
+) {
+    let mut topology = consensus.subscribe_topology();
+    let mut availability = cluster.subscribe_state_changes().await;
+    let mut parameters = consensus.subscribe_schedule();
+    fault_injection
+        .wait_for_node_record_announcement_release(record.identity().node_id())
+        .await;
+    loop {
+        task::consume_budget().await;
+        drop(parameters.borrow_and_update());
+        let connections = interconnect.connection_changes();
+        tokio::pin!(connections);
+        if !consensus
+            .membership_nodes()
+            .await
+            .contains_key(record.identity().node_id())
+        {
+            if !topology.changed().await {
+                return;
+            }
+            continue;
+        }
+        let result = nervix_primitives::select! {
+            changed = topology.changed() => {
+                if !changed {
+                    return;
+                }
+                continue;
+            }
+            outcome = consensus.announce_node_record(record.clone()) => outcome,
+        };
+        let Err(error) = result else {
+            // A successful reply ends sends while the local placement watch awaits application.
+            return;
+        };
+        tracing::debug!(error = %format_args!("{error:#}"), "waiting to announce the node record");
+        let waiting_for_peer = matches!(
+            error.current_context(),
+            ConsensusError::NodeRecordAnnouncementPending
+        );
+        let waiting_for_parameters = matches!(
+            error.current_context(),
+            ConsensusError::Conflict(ConsensusConflict::InvalidClusterParameter { .. })
+        );
+        // A membership refusal needs a new topology. An old run or an invalid authenticated
+        // sender cannot become this node's new run. Shutdown or a committed record ends the wait.
+        nervix_primitives::select! {
+            changed = topology.changed() => {
+                if !changed {
+                    return;
+                }
+            }
+            () = availability.wait_for_change_or_next_unavailability(), if waiting_for_peer => {}
+            () = &mut connections, if waiting_for_peer => {}
+            changed = parameters.changed(), if waiting_for_parameters => {
+                if changed.is_err() {
+                    return;
+                }
+            }
         }
     }
 }
 
+async fn publish_peer_claims(consensus: &Observer, interconnect: &Transport) {
+    follow_claim_publications(consensus.subscribe_placement_inputs(), || {
+        interconnect.publish_peer_capabilities(&consensus.node_capability_claims());
+    })
+    .await;
+}
+
+/// A burst during publication leaves one unseen version. The next pass reads the latest facts.
+async fn follow_claim_publications(mut placement: watch::Receiver<u64>, mut publish: impl FnMut()) {
+    loop {
+        task::consume_budget().await;
+        drop(placement.borrow_and_update());
+        publish();
+        if placement.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
+#[cfg(all(test, feature = "shuttle"))]
+#[cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "models publication across commits")
+)]
+mod shuttle_tests {
+    use nervix_model_harness::shuttle::check_dfs;
+    use nervix_primitives::sync::mpsc;
+
+    use super::*;
+
+    #[test]
+    fn shuttle_a_burst_of_record_commits_needs_only_one_more_publication() {
+        check_dfs(
+            || {
+                shuttle::future::block_on(async {
+                    let (committed, placement) = watch::channel(0);
+                    let (passes, mut observed) = mpsc::channel(4);
+                    let publisher = task::spawn(async move {
+                        let mut committed = Some(committed);
+                        let mut count = 0_u32;
+                        follow_claim_publications(placement, || {
+                            count = count.checked_add(1).expect("only two passes are wanted");
+                            passes
+                                .try_send(count)
+                                .expect("the test retains the observer");
+                            if count == 1 {
+                                let publisher = committed.as_ref().expect("the watch is live");
+                                for index in 1..=3 {
+                                    publisher.send_replace(index);
+                                }
+                            } else {
+                                drop(committed.take());
+                            }
+                        })
+                        .await;
+                    });
+                    assert_eq!(observed.recv().await, Some(1));
+                    assert_eq!(observed.recv().await, Some(2));
+                    publisher
+                        .await
+                        .expect("the closed watch ends the publisher");
+                    assert_eq!(observed.recv().await, None);
+                });
+            },
+            Some(1_000),
+        );
+    }
+}
+
 /// Record publication progresses independently of a leader's domain reconciliation work.
+/// Peer claims can still reach the transport while this node's own record is waiting to commit.
 pub(super) fn spawn(
     consensus: Proposer,
-    cluster: nervix_primitives::sync::Arc<crate::cluster::ClusterHandle>,
-    interconnect: nervix_interconnect::Transport,
+    cluster: Arc<ClusterHandle>,
+    interconnect: Transport,
     facts: LocalNodeFacts,
-    fault_injection: crate::ConfiguredFaultInjection,
-    shutdown: nervix_primitives::sync::CancellationToken,
-) -> nervix_primitives::task::JoinHandle<()> {
-    let retry_interval = facts
-        .operational
-        .control_plane
-        .runtime_state_retry_interval();
-    nervix_primitives::task::spawn(async move {
-        let mut announced = false;
-        let mut cadence = nervix_primitives::expect_lint!(nervix::undeclared_timer, "500 ms tick republishes committed capability claims forever and retries this run's record. https://app.clickup.com/t/86bd9gp8d", nervix_primitives::time::interval(retry_interval));
-        loop {
+    fault_injection: ConfiguredFaultInjection,
+    shutdown: CancellationToken,
+) -> JoinHandle<()> {
+    task::spawn(async move {
+        let publish = publish_peer_claims(&consensus, &interconnect);
+        let announce = async {
+            let identity = cluster.local_node_identity().await;
+            let record = NodeRecord {
+                claim: NodeCapabilityRecord {
+                    identity: identity.clone(),
+                    capabilities: facts.capabilities,
+                    operational: facts.operational,
+                },
+                properties: facts.properties,
+                tags: facts.tags,
+            };
+            let recorded = consensus.wait_for_node_record(&identity);
+            tokio::pin!(recorded);
             nervix_primitives::select! {
-                biased;
-                _ = shutdown.cancelled() => return,
-                _ = cadence.tick() => {},
+                _ = &mut recorded => {}
+                () = announce(&consensus, &cluster, &interconnect, record, &fault_injection) => {
+                    recorded.await;
+                }
             }
-            interconnect.publish_peer_capabilities(&consensus.node_capability_claims());
-            if !announced {
-                let Some(committed) = shutdown
-                    .run_until_cancelled(announce(&consensus, &cluster, &facts, &fault_injection))
-                    .await
-                else {
-                    return;
-                };
-                // A successful reply already confirms Raft's durable commit even while this
-                // follower's applied view is catching up; this run's immutable record is done.
-                announced = committed;
-            }
-        }
+        };
+        shutdown
+            .run_until_cancelled(futures_util::future::join(publish, announce))
+            .await
+            .discarded("shutdown also ends both publication and announcement");
     })
 }

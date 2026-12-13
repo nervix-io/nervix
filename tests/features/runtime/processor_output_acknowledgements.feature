@@ -87,6 +87,10 @@ Feature: A failed output route answers only the rows it could not forward
       {"event_id":"b-last","branch_name":"b","lane":"last"}
       """
     Then the forward from processor "output_ack_split" to relay "output_ack_failed" in domain "{{domain}}" was refused
+    And within "30s" the active session observes a server error containing
+      """
+      junction 'output_ack_split' internal error in domain '{{domain}}': failed to forward output to relay 'output_ack_failed': the fault injector refused the forward
+      """
     And within "45s" Kafka consumer group "output_ack_healthy_group_{{test_id}}" next offset for topic "output_ack_healthy_input_{{test_id}}" partition 0 is "at least 4"
     And within "45s" the observed broker receives exactly these payloads
       """

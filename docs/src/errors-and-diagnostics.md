@@ -503,7 +503,7 @@ subsections after the boundary table follow this order.
 | Language | `ParseFromSourceError` for the lexer and parser, `FormatError` for the formatter | A report whose context holds the stage, the rejected text and every diagnostic's byte span |
 | Engines and infrastructure | The VM's `CompileError`, `RuntimeError` and row errors; `UdfError`; `JaqProgramError` and `JaqFormatError`; `CodecError`; the WASM `ProtocolError`, `GuestError` and `WasmGuestError`; the connector contract's `IngestorError`, `EmitterOpenError`, `EmitterWriteError` and `EmitterFinishError` above each connector's own errors; `ConsensusError` and `StorageFailure`; the interconnect's `TransportError`, `RequestError` and `RemoteOperationFailure`; `DnsConfigurationError` and `DnsLookupError`; `AdmissionError`, `BufferGrowthError` and `ExecutionError`; `ArchiveWriteError` and `ArchiveReadError` | A report, a typed per-row or per-record outcome, or a typed class of a remote result. An engine decides nothing about the graph, so its errors name no node policy |
 | Decisions | `RegistryError`, `RelocationPlanError`, `RestorePlanError` and `TransactionPlanningError` | A report that names the node, route, operation and fields of the refused model or plan |
-| Data plane | `RuntimeError` above `ExecutionBuildError`; `IngestorStartError`, `EmitterStartError` and `GeneratorError`; `PlannedGeneralError`, `RouteOutputError`, `RelayProcessorError` and the other node contexts; `RuntimePersistenceError`; the domain clock's `DomainClockAccessError` and `DomainClockWaitError` | A report for the node's policy, with the acknowledgements of the work that failed, or a structured message error for a route |
+| Data plane | `RuntimeError` above `ExecutionBuildError`; `IngestorStartError`, `EmitterStartError` and `GeneratorError`; `PlannedGeneralError`, `RouteOutputError`, `RelayProcessorError` and the other node contexts; `RelayRefusal` beneath a forward a relay refused; `RuntimePersistenceError`; the domain clock's `DomainClockAccessError` and `DomainClockWaitError` | A report for the node's policy, with the acknowledgements of the work that failed, or a structured message error for a route |
 | Control plane | `AppError`, `DomainAlterError`, `BackupError`, `RestoreRefusal` and the transaction and lifecycle errors | A report the session edge turns into a command result |
 | Edges | The session service's `GrpcAuthenticationError`, `SessionTransactionBindingError` and `SnapshotEncodingError`; `ClientError` and the Rust client's `DomainClockReadError`; the CLI's and the benchmark command's own contexts | A command disposition, a status, an `NX_ERROR_*` kind, or the rendered chain |
 
@@ -2990,6 +2990,16 @@ Each failure reports its owner's typed context above the cause it kept:
   parametrized entrypoint on the node, and a relay that refused the forwarded output. A clock that
   cannot be read while output is released fails the output of every route the node holds, as one
   report.
+- `RelayRefusal` beneath a refused forward, a correlator's included: a relay that does not take a
+  batch hands back the rows it did not take with the reason, and the node keeps it beneath its own
+  context; a generator whose flush a relay refused renders it after its reported flush failure. The reason is the relay's producer, channel or service lifetime that ended, its owner or
+  owner buffer that is unavailable, a routing change before the owner's fan-out or a routed
+  delivery, an attached delivery no consumer can take, a batch whose relay partition cannot be
+  resolved, a domain time the relay cannot read, a branch that holds no part of the relay, or a
+  delivery to another node whose acknowledgements could not be stored, whose body could not be
+  encoded or that was not admitted, with that failure beneath. A refusal that answers the rows'
+  acknowledgements answers them with the same reason. A forward handed to a branch task or branch
+  sender that has already ended reaches no relay, so it keeps no reason beneath.
 - `RelayProcessorError` for a relay processor's input and its own operation: collected input that
   cannot be inspected or concatenated, an unprepared `FROM WHERE` or `FILTER WHERE` program, an
   execution time that cannot be read, a `DEDUPLICATE ON` or reorderer `BY` key program whose input

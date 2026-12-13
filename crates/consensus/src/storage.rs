@@ -716,6 +716,7 @@ impl StateMachineChanges {
         self.domains_changed |= applied.domains_changed;
         self.resources_changed |= applied.resources_changed;
         self.transactions_changed |= applied.transactions_changed;
+        self.placement_changed |= applied.placement_changed;
     }
 }
 
@@ -849,6 +850,7 @@ pub(super) struct StoreState {
     pub(super) domain_tx: watch::Sender<u64>,
     pub(super) resource_tx: watch::Sender<u64>,
     pub(super) transaction_tx: watch::Sender<u64>,
+    pub(super) placement_tx: watch::Sender<u64>,
 }
 
 #[derive(Clone)]
@@ -1144,6 +1146,9 @@ impl StoreInner {
         }
         if changes.transactions_changed {
             self.transaction_tx.send_replace(revision);
+        }
+        if changes.placement_changed {
+            self.placement_tx.send_replace(revision);
         }
     }
 
@@ -1684,6 +1689,7 @@ impl FjallStore {
                                 domain_tx: watch::channel(0).0,
                                 resource_tx: watch::channel(0).0,
                                 transaction_tx: watch::channel(0).0,
+                                placement_tx: watch::channel(0).0,
                             }),
                         },
                     },
@@ -1703,6 +1709,7 @@ impl FjallStore {
                 domains_changed: true,
                 resources_changed: true,
                 transactions_changed: true,
+                placement_changed: true,
             },
         );
         Ok(store)
@@ -2314,6 +2321,7 @@ impl RaftStateMachine<TypeConfig> for FjallStore {
                 domains_changed: true,
                 resources_changed: true,
                 transactions_changed: true,
+                placement_changed: true,
             },
         );
         Ok(())

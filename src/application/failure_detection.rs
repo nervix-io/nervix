@@ -46,9 +46,7 @@ pub(super) struct FailureDetection {
     /// Whether this node still waits to reach a bootstrap peer, until which a round publishes no
     /// live set and no outbound targets.
     pub(super) awaiting_initial_bootstrap_peer: bool,
-    /// How long the first round waits after the node starts.
-    pub(super) startup_delay: Duration,
-    /// How long the next round waits after one ends, unless gossip changes first.
+    /// How long the next round waits, unless gossip or committed placement changes first.
     pub(super) cadence: Duration,
     /// Ends the rounds once the runtime has stopped.
     pub(super) shutdown: CancellationToken,
@@ -73,19 +71,8 @@ impl FailureDetection {
     }
 
     async fn run(mut self) {
-        let mut topology = self.cluster.subscribe_live_node_states().await;
-        if self
-            .shutdown
-            .run_until_cancelled(nervix_primitives::expect_lint!(
-                nervix::undeclared_timer,
-                "Delays the first pass by one gossip interval. https://app.clickup.com/t/86bd9gp8d",
-                sleep(self.startup_delay)
-            ))
-            .await
-            .is_none()
-        {
-            return;
-        }
+        let mut gossip = self.cluster.subscribe_live_node_states().await;
+        let mut placement = self.consensus.subscribe_placement_inputs();
         loop {
             task::consume_budget().await;
             if self.shutdown.is_cancelled() {
@@ -102,19 +89,25 @@ impl FailureDetection {
             {
                 break;
             }
-            drop(topology.borrow_and_update());
+            drop(gossip.borrow_and_update());
+            drop(placement.borrow_and_update());
             let round = self.publish_round().await;
             if self.record_probes(round).await.is_break() {
                 return;
             }
             nervix_primitives::select! {
                 _ = self.shutdown.cancelled() => break,
-                changed = topology.changed() => {
+                changed = gossip.changed() => {
                     changed.assured(
                         "the cluster handle retains its Chitchat state sender for the server lifetime",
                     );
                 }
-                _ = nervix_primitives::declare_timer!(silence, "Sends peer health probes on the heartbeat schedule or when gossip reports a membership change", sleep(self.cadence)) => {}
+                changed = placement.changed() => {
+                    if changed.is_err() {
+                        break;
+                    }
+                }
+                _ = nervix_primitives::declare_timer!(silence, "Sends peer health probes on the heartbeat schedule", sleep(self.cadence)) => {}
             }
         }
     }

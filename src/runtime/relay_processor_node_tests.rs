@@ -769,7 +769,7 @@ async fn a_route_its_branch_cannot_deliver_to_fails_the_batch_as_an_internal_err
     node.hand(value_batch(acks)).await;
 
     let expected = "junction 'node' internal error in domain 'default': failed to forward output \
-                    to relay 'outgoing'";
+                    to relay 'outgoing': this branch holds no part of the relay";
     assert_eq!(node.reported().await, expected);
     assert_eq!(
         completion.wait().await,
@@ -807,7 +807,7 @@ async fn a_buffered_route_refused_during_force_flush_answers_its_input() {
     node.branch.force_flush(&snapshot).await;
 
     let expected = "junction 'node' internal error in domain 'default': failed to forward output \
-                    to relay 'outgoing'";
+                    to relay 'outgoing': this branch holds no part of the relay";
     assert_eq!(node.reported().await, expected);
     assert_eq!(
         completion.wait().await,
@@ -1111,7 +1111,7 @@ async fn a_correlator_timeout_its_branch_cannot_deliver_fails_as_an_internal_err
     node.branch.tick(&snapshot).await;
 
     let expected = "correlator 'node' internal error in domain 'default': failed to forward the \
-                    timeout message to relay 'expired'";
+                    timeout message to relay 'expired': this branch holds no part of the relay";
     assert_eq!(node.reported().await, expected);
     assert_eq!(
         completion.wait().await,
