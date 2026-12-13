@@ -847,6 +847,7 @@ never cited as durability evidence.
 | --- | --- | --- | --- |
 | `whole_nodes_run_the_graph_through_client_sessions` | 41 | 300 s / 30,000 / 45 s | Three nodes elect a leader. A native client creates the graph and publishes an Arrow batch. Each node answers cluster status and an inspection of the deduplicator's key. The session listener dates its HTTP response in simulated time |
 | `whole_nodes_replay_partition_restart_and_leader_loss_during_relocation` | 41 | 300 s / 30,000 / 45 s | The majority commits with a peer isolated. That peer restarts using its files. A leader crash during a relocation triggers an election, and the surviving nodes move the deduplicator with its key |
+| `whole_nodes_resume_placement_work_after_a_partition_and_election` | 41 | 300 s / 30,000 / 45 s | A joining node announces its record after a partition heals. It retries a lost admission read when it can reach the leader again. After leadership moves during a pause in probe results, the new leader withdraws an existing loss verdict using the evidence it already has |
 
 Each test's semantic trace records the actual leader, placement, command outcomes and fault
 steps. The runner compares two fresh processes for each committed seed.
