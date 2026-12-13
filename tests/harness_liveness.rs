@@ -5047,7 +5047,9 @@ mod tests {
         );
         assert!(rendered.contains("attempt 1/3 [transient]"), "{rendered}");
         assert!(
-            rendered.contains("failed to bind HTTP listen address"),
+            rendered.contains(
+                "failed to bind the endpoint HTTP listen address --endpoint-http-listen-addr"
+            ),
             "{rendered}"
         );
         assert!(rendered.contains("attempt 2/3 [transient]"), "{rendered}");

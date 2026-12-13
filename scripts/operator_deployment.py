@@ -211,6 +211,25 @@ class DeploymentCheck:
         (self.output / "cluster-status.txt").write_text(status.stdout + status.stderr)
         return status.returncode == 0 and cluster_ready(status.stdout)
 
+    def check_endpoint_listeners(self) -> None:
+        # This deployment creates a cluster with no graph or VHOST. HTTP can answer an unbound
+        # request. The HTTPS listener accepts TCP, and needs a VHOST before it can present TLS.
+        observations = {}
+        for ordinal in range(3):
+            pod = f"pod/nervix-{ordinal}"
+            http = self.kubectl(
+                "-n", "nervix", "exec", pod, "--", "curl", "--max-time", "5",
+                "--noproxy", "*", "--silent", "--show-error", "--output", "/dev/null",
+                "--write-out", "%{http_code}", "http://127.0.0.1:8080/operator-endpoint-probe",
+                timeout=15,
+            )
+            if http.stdout.strip() not in {"404", "503"}:
+                raise ValueError(f"{pod} returned unexpected HTTP endpoint status {http.stdout!r}")
+            self.kubectl("-n", "nervix", "exec", pod, "--", "bash", "-c",
+                         "exec 3<>/dev/tcp/127.0.0.1/8443", timeout=15)
+            observations[pod] = {"http_8080": int(http.stdout), "https_8443_tcp": "connected"}
+        self.save("endpoint-listeners.json", observations)
+
     def public_policy(self, image: str, endpoint: str, phase: str) -> bool:
         description = self.command(
             "docker", "run", "--rm", "--name", self.cli_container, "--network", "host",
@@ -288,6 +307,7 @@ class DeploymentCheck:
         address = self.command("minikube", "-p", self.profile, "ip").stdout.strip()
         endpoint = f"http://{address}:31390"
         self.wait("public three-voter cluster status", lambda: self.public_status(image, endpoint), 120)
+        self.check_endpoint_listeners()
         self.wait("replica count 2 committed and running on every node",
                   lambda: self.public_policy(image, endpoint, "before-restart"), 120)
         self.wait("every live node has the example's committed tags",

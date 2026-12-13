@@ -1325,15 +1325,15 @@ A connector that refuses a request it cannot hold declares which refusal it give
 pool refuses the request for its sender to retry. A request above its size limit is refused as too
 large, and that refusal is final: the same request sent again is refused again. An `HTTP ENDPOINT`
 request passes the node's [Listener Bounds](node-settings.md#listener-bounds) before the endpoint
-dispatches it, so the endpoint's declaration names node settings. `http-body-bytes` refuses a larger
+dispatches it, so the endpoint's declaration names node settings. `endpoint-http-max-request-body-bytes` refuses a larger
 request body as too large. The `execution-intake-memory-bytes` pool, which every HTTP endpoint
 connection on the node shares, refuses request input it cannot back, for its sender to retry.
-`listener-header-timeout` closes a connection whose request head is unfinished, without an answer,
-and `http-body-timeout` refuses a request whose body does not arrive in time.
+`public-listener-http1-request-head-timeout` closes a connection whose request head is unfinished, without an answer,
+and `endpoint-http-request-body-timeout` refuses a request whose body does not arrive in time.
 
 A wait ends at a client deadline key, a statement clause such as `ACK TIMEOUT`, a protocol interval
 another client key sets, such as MQTT's `keep_alive_ms`, a node setting such as a listener's
-`listener-header-timeout`, a fixed bound Nervix sets, or the driver's own default. A protocol
+`public-listener-http1-request-head-timeout`, a fixed bound Nervix sets, or the driver's own default. A protocol
 interval is not a deadline key: it keeps its protocol's meaning, and the entity declares how its
 wait follows from the key and what applies where the client leaves the key out. A node setting is
 not one either: it belongs to the node, an operator chooses it when the node starts, no statement or
