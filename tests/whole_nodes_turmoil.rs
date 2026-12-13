@@ -132,7 +132,7 @@ fn whole_nodes_resume_placement_work_after_a_partition_and_election() {
     Scenario {
         name: "committed placement facts wake a joining run and a new leader",
         fault_plan: "hold the joining node's record, partition it as it tries to announce, repair \
-                     +                     the link, then transfer leadership with a recorded \
+                     the link, then transfer leadership with a recorded \
                      loss and no new probe",
         seeds: &[41],
     }
