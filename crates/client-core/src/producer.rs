@@ -926,8 +926,7 @@ impl ProducerInner {
             }
             nervix_models::ClientProducerRefusal::EndpointUnavailable
             | nervix_models::ClientProducerRefusal::TooManyProducers
-            | nervix_models::ClientProducerRefusal::SessionCapacityExhausted
-            | nervix_models::ClientProducerRefusal::NodeCapacityExhausted => None,
+            | nervix_models::ClientProducerRefusal::SessionCapacityExhausted => None,
         };
         if let Some(reason) = terminal {
             *phase = ProducerPhase::ReopenRequired(reason);

@@ -316,7 +316,6 @@ pub enum EmitterOpenRefusal {
     SchemaMismatch,
     TooManyConsumers,
     SessionCapacityExhausted,
-    NodeCapacityExhausted,
     InvalidLimits,
     InTransaction,
 }
@@ -324,7 +323,7 @@ pub enum EmitterOpenRefusal {
 wire_enum!(ALL_EMITTER_OPEN_REFUSALS: EmitterOpenRefusal => wire::EmitterOpenRefusal {
     DomainNotFound, DomainStopped, EmitterNotFound, NotClientEmitter,
     EndpointUnavailable, SchemaMismatch, TooManyConsumers,
-    SessionCapacityExhausted, NodeCapacityExhausted, InvalidLimits, InTransaction,
+    SessionCapacityExhausted, InvalidLimits, InTransaction,
 });
 
 #[derive(Debug, Clone, PartialEq, Eq)]

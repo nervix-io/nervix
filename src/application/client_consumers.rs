@@ -3,7 +3,8 @@
 //! Layer: edges.
 //! - **Owns.** The local attachment or authenticated interconnect stream for one consumer,
 //!   forwarding its Arrow attempts in chunks one frame within both nodes' relay bounds carries,
-//!   its settlement, and detaching it when either peer disappears.
+//!   which each node's startup preflight checked carry a chunk, its settlement, and detaching it
+//!   when either peer disappears.
 //! - **Depends on.** The node's volatile emitter endpoint and the interconnect duplex contract.
 //! - **Must not know.** Session request frames, Plexus text, or graph processing.
 
@@ -42,6 +43,7 @@ use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use tracing::debug;
 use uuid::Uuid;
 
+use super::client_link_bounds::ClientLinkBounds;
 use crate::runtime::{
     ClientEmitterAnswer, ClientEmitterDelivery, ClientEmitterDescription, ClientEmitterRefusal,
     ClientEmitterResponder, Runtime,
@@ -146,6 +148,30 @@ impl ConsumerEvent {
         let chunk = u32::try_from(room.min(most)).assured("a chunk of at most one MiB fits u32");
         NonZeroU32::new(chunk)
     }
+
+    /// The smallest frame bound that carries a chunk: a `DeliveryChunk` frame's envelope and one
+    /// byte beside it.
+    fn smallest_chunk_frame() -> NonZeroU64 {
+        let envelope: u64 = Self::CHUNK_ENVELOPE_BYTES.arch_into();
+        NonZeroU64::MIN
+            .checked_add(envelope)
+            .assured("a frame's envelope is the size of one archived frame, far below u64::MAX")
+    }
+}
+
+/// The largest delivery chunk one `DeliveryChunk` frame carries within a frame bound of
+/// `frame_bytes`, never more than one MiB, or `None` when the bound cannot hold the frame's
+/// envelope and a byte beside it.
+pub(in crate::application) fn largest_delivery_chunk_within(
+    frame_bytes: u64,
+) -> Option<NonZeroU32> {
+    ConsumerEvent::largest_chunk_within(frame_bytes)
+}
+
+/// The smallest frame bound that carries a delivery chunk: a `DeliveryChunk` frame's envelope and
+/// one byte beside it.
+pub(in crate::application) fn smallest_delivery_chunk_frame() -> NonZeroU64 {
+    ConsumerEvent::smallest_chunk_frame()
 }
 
 pub(in crate::application) struct ConsumerDelivery {
@@ -205,20 +231,25 @@ pub(in crate::application) struct ClientConsumerRouter {
     runtime: Runtime,
     interconnect: Transport,
     local_node: ClusterNodeName,
+    /// What delivery chunk frames carry within this node's relay bounds.
+    bounds: ClientLinkBounds,
 }
 
 impl ClientConsumerRouter {
+    /// The router of a node whose stream frames carry what `bounds` says within its relay bounds.
     pub(in crate::application) fn new(
         runtime: Runtime,
         interconnect: Transport,
         local_node: ClusterNodeName,
         settings: ClientLinkCapabilities,
+        bounds: ClientLinkBounds,
     ) -> Self {
         Self {
             settings,
             runtime,
             interconnect,
             local_node,
+            bounds,
         }
     }
 
@@ -228,6 +259,8 @@ impl ClientConsumerRouter {
     ) -> error_stack::Result<(), HandlerRegistrationError> {
         let runtime = self.runtime.clone();
         let settings = self.settings;
+        // This node encodes every chunk it sends within its relay encoded limit.
+        let largest_sent = self.bounds.largest_sent_chunk();
         interconnect.register_duplex_handler::<OpenConsumerStream, _, _>(
             move |context, request, items| {
                 let runtime = runtime.clone();
@@ -243,7 +276,12 @@ impl ClientConsumerRouter {
                             .assured("validated native channel capacity"),
                     );
                     nervix_primitives::task::spawn(serve_owner(
-                        runtime, request, items, answers, settings,
+                        runtime,
+                        request,
+                        items,
+                        answers,
+                        settings,
+                        largest_sent,
                     ));
                     Ok(DuplexResponses::new(ReceiverStream::new(received).map(Ok)))
                 }
@@ -307,17 +345,7 @@ impl ClientConsumerRouter {
         }
         // Peers rely on this node's committed relay batch bound, so the executing node splits a
         // delivery into chunks that a frame within it carries.
-        let committed_bound = self
-            .interconnect
-            .local_receive_bounds()
-            .relay_batch_bytes
-            .get();
-        let Some(largest_chunk) = ConsumerEvent::largest_chunk_within(committed_bound) else {
-            debug!(%owner, "this node's relay batch bound cannot carry a delivery chunk");
-            return Err(ConsumerOpenFailure::Refused(
-                EmitterOpenRefusal::NodeCapacityExhausted,
-            ));
-        };
+        let largest_chunk = self.bounds.largest_received_chunk();
         // Taken before the stream opens, while this open holds nothing else, and waiting for room
         // rather than refusing the consumer. The wait is a point of rest: when the session that
         // asked ends, the open is put down there, leaves the pool's line and holds nothing, so the
@@ -484,7 +512,6 @@ fn refusal_for(refusal: ClientEmitterRefusal) -> EmitterOpenRefusal {
     match refusal {
         ClientEmitterRefusal::SchemaMismatch => EmitterOpenRefusal::SchemaMismatch,
         ClientEmitterRefusal::InvalidWindow => EmitterOpenRefusal::InvalidLimits,
-        ClientEmitterRefusal::RelayBoundTooSmall => EmitterOpenRefusal::NodeCapacityExhausted,
         _ => EmitterOpenRefusal::EndpointUnavailable,
     }
 }
@@ -553,32 +580,17 @@ impl ForwardedResponder {
     }
 }
 
+/// Serves one consumer another node forwarded. This node sends chunks of at most `largest_sent`
+/// bytes, what a frame within its relay encoded limit carries, and the serving node announced the
+/// largest chunk a frame within its committed relay batch bound carries.
 async fn serve_owner(
     runtime: Runtime,
     request: OpenConsumerStream,
     mut items: DuplexItems<ConsumerItem>,
     answers: mpsc::Sender<ConsumerEvent>,
     settings: ClientLinkCapabilities,
+    largest_sent: NonZeroU32,
 ) {
-    // This node encodes every chunk within its relay encoded limit, and the serving node announced
-    // the largest chunk a frame within its committed relay batch bound carries.
-    let relay_encoded_bytes = PoolClass::Relay.payload_limit(runtime.executor());
-    let Some(largest_sent) = ConsumerEvent::largest_chunk_within(relay_encoded_bytes) else {
-        debug!(
-            domain = request.domain.as_str(),
-            emitter = request.emitter.as_str(),
-            serving_node = %request.serving_node,
-            "refused a consumer another node forwarded: this node's relay encoded limit cannot \
-             carry a delivery chunk"
-        );
-        answers
-            .send(ConsumerEvent::Refused(
-                ClientEmitterRefusal::RelayBoundTooSmall,
-            ))
-            .await
-            .means_peer_left("consumer stream opener");
-        return;
-    };
     let largest_chunk = request.largest_chunk.min(largest_sent);
     // The window reserves nothing here: each delivery is charged to this node's bulk pool when the
     // emitter prepares it, until the application settles it.

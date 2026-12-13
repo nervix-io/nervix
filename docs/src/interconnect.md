@@ -2703,8 +2703,13 @@ largest batch a forwarded producer may submit never exceeds either bound less th
 - The serving node answers a batch above the grant at once as `NotAdmitted` with
   `InvalidBatch(TooLarge)`, the answer the owning node gives a batch above a grant it receives,
   and never forwards it. The producer stays open, and so does the link.
-- A node whose bound cannot carry the envelope and one byte of batch beside it refuses the open as
-  `NodeCapacityExhausted`.
+
+Neither bound is ever too small for one batch. A node whose relay encoded limit or committed
+relay batch bound cannot carry a `Submit` frame's envelope and one byte of batch beside it, or a
+consumer stream's `DeliveryChunk` envelope and one byte, refuses to start
+([The Startup Preflight](node-settings.md#the-startup-preflight)). A link between two running
+nodes therefore carries at least one byte of batch, and no forwarded producer or consumer is
+refused for its nodes' bounds.
 
 A producer on the node that executes its ingestor crosses no link, so neither bound limits its
 batches: its session's frame and its window do, and decoding holds a batch to the node's relay
@@ -2786,9 +2791,8 @@ both nodes carry, as a producer link's frames do. A chunk is at most 1 MiB, neve
 serving node announced, and never more than the owner's own relay encoded limit carries beside a
 `DeliveryChunk` frame's envelope, which the frame's archived layout fixes. The serving node
 announces 1 MiB, or less when its committed relay batch bound carries less beside that envelope.
-A serving node whose bound cannot carry the envelope and one byte refuses the consumer as
-`NodeCapacityExhausted` without opening a stream. An owner whose limit cannot answers `Refused`
-with `RelayBoundTooSmall`, which the client also sees as `NodeCapacityExhausted`.
+Both bounds carry at least one byte beside that envelope, since a node whose bounds cannot
+refuses to start, as [Client Producer Links](#client-producer-links) describes.
 The serving node checks the announced length against the grant, refuses a chunk larger than it
 announced as a break of the stream contract, and reassembles one delivery before answering a
 client read. It sends `Settle` frames with a stream-local correlation key and receives

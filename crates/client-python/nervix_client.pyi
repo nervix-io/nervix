@@ -237,7 +237,6 @@ class OpenRefusal:
     SCHEMA_MISMATCH: ClassVar[OpenRefusal]
     TOO_MANY_ENDPOINTS: ClassVar[OpenRefusal]
     SESSION_CAPACITY_EXHAUSTED: ClassVar[OpenRefusal]
-    NODE_CAPACITY_EXHAUSTED: ClassVar[OpenRefusal]
     INVALID_LIMITS: ClassVar[OpenRefusal]
     IN_TRANSACTION: ClassVar[OpenRefusal]
     def __int__(self) -> int: ...
