@@ -28,7 +28,8 @@ use openraft::{
 use super::*;
 use crate::{
     ConsensusCommand, LicensingEnvironment, LicensingWrite, Node, RaftOperationSettings,
-    StorageFault, VoteOf, application_hold::ApplicationHold, lease_refusal::NamedWrite,
+    RaftRetentionSettings, StorageFault, VoteOf, application_hold::ApplicationHold,
+    lease_refusal::NamedWrite,
 };
 
 /// How long a test waits for a step Raft takes on its own, such as an election.
@@ -297,6 +298,7 @@ impl HeldNode {
             StorageFault::default(),
             hold.clone(),
             RaftOperationSettings::default(),
+            RaftRetentionSettings::default(),
             LicensingEnvironment::default(),
         )
         .await?;

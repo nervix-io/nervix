@@ -519,13 +519,28 @@ A node starts one snapshot after either of these thresholds is crossed:
 Only a completed snapshot permits covered log entries to be purged. By default the node retains the
 newest 1,000 covered entries or 64 MiB of covered suffix, whichever bound is reached first. Entries
 newer than the snapshot remain regardless of those settings. A failed or unfinished build therefore
-does not remove the log needed to recover. On every retention pass, the retention boundary scan
-walks back from the snapshot index until it reaches either bound, reading each covered entry it
-passes, as Commands work ([Storage Working Sets](#storage-working-sets)).
+does not remove the log needed to recover. The retention boundary scan walks back from the snapshot
+index until it reaches either bound, reading each covered entry it passes, as Commands work
+([Storage Working Sets](#storage-working-sets)).
+
+Retention acts when the log changes and never on a schedule. The ordered storage operation that
+changes a counter announces the change: the append whose bytes take the count since the completed
+snapshot from below the byte threshold to it announces the crossing, and every purge and truncation
+that removes entries announces the removal once it has recorded the bytes the log retains. Other
+appends announce nothing and take no lock. The retention task waits for the crossing, for a removal
+and for Raft's snapshot progress, which changes only when a snapshot completes, and ends when Raft
+stops. It asks for a snapshot once the byte threshold is reached, at most once per completed
+snapshot, and runs the boundary scan only after a snapshot completed or a removal finished, because
+nothing else changes the covered suffix; an idle node runs none. Announcements that arrive while a
+pass runs cost one more pass. A snapshot or purge request fails only once Raft has stopped, and Raft
+defers a purge that a replication stream still reads and performs it itself. A scan that cannot read
+the log, which only a device error or corrupt data causes, is reported and runs again at the next
+snapshot or removal.
 
 When `retained_bytes` is already above the 1 GiB admission cap, a new control-plane mutation waits
-up to 30 seconds for snapshotting and purge to reclaim space. If it remains above the cap, the write
-fails with:
+up to 30 seconds for snapshotting and purge to reclaim space. It subscribes to the store's removal
+announcements before it reads the retained bytes, and proposes as soon as a removal leaves them at
+or under the cap. If it remains above the cap, the write fails with:
 
 ```text
 the retained raft log holds <retained> bytes against a <cap>-byte cap and did not reclaim within 30s
@@ -642,8 +657,8 @@ or a write to an unrelated record does not notify this watch.
 
 The current emitter Models carry explicit key expressions, source-partition routing and
 expression-only SQS FIFO groups. The dedicated database owns exactly four current keyspaces:
-`raft_8865733be273c2b6_logs`, `raft_8865733be273c2b6_meta`, `raft_8865733be273c2b6_state` and
-`raft_8865733be273c2b6_snapshots`, named by the stored-shape marker `8865733be273c2b6` ([Keyspace
+`raft_5e5305d9dae31db7_logs`, `raft_5e5305d9dae31db7_meta`, `raft_5e5305d9dae31db7_state` and
+`raft_5e5305d9dae31db7_snapshots`, named by the stored-shape marker `5e5305d9dae31db7` ([Keyspace
 Names And The Stored-Shape Marker](#keyspace-names-and-the-stored-shape-marker)). Opening it
 validates the complete keyspace namespace before reading any records. The committed
 cluster-parameter record stores ordered typed TLS cipher suites and key-exchange groups. Recovery
@@ -689,7 +704,7 @@ the record of each of its units](#domain-schedule-records). Record-family tag `M
 MQTT session retirements a write of its Models left owed: each owing ingestor instance with the
 generation of the Models write the debt arose at, which a `PayMqttSessionRetirement` command naming
 that generation clears. Its state metadata
-requires the current `ClusterState` encoding, 86. The state carries the outcome a `CANCEL` or
+requires the current `ClusterState` encoding, 87. The state carries the outcome a `CANCEL` or
 `ENFORCE` by id records with its command and the withdrawal a `STOP` records with its own, the runtime publication
 revision and effective targets of a completed drop step, the drop report and the stop report a
 command's stored result keeps, the endpoint pause response
@@ -942,7 +957,8 @@ follower's applied log and the public catch-up samples to distinguish repeated c
 from a stream that stalled. Invalid or foreign batches appear at `debug`; a stalled generation
 reports that the stream neither answered nor accepted bytes for its idle bound, five seconds by
 default. Snapshot requests
-caused by the byte threshold appear at `info`, and byte-retention purge requests appear at `debug`.
+caused by the byte threshold appear at `info`, byte-retention purge requests appear at `debug`, and
+a covered-suffix scan that cannot read the log appears at `warn`.
 
 ## Tuning
 

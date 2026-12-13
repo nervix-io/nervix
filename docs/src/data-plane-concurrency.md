@@ -3337,10 +3337,10 @@ therefore only retains bounded identity vectors, submits to its lock-free `Repor
 reports, counts refusals, and unparks the findings thread. Each queued active report retains at
 most 64 threads/waits; an order report retains at most 65 identities to describe a 64-edge prefix.
 The findings thread correlates source context and calls the emitter serially. Missing order payloads
-are loss, not a clean run. Emitter panic aborts. Installation failure closes the handoff. The
-findings thread also wakes every 100 ms without being unparked: a lost history record wakes no
-thread, so that period bounds how late history overload that produced no upstream cycle reaches
-the emitter.
+are loss, not a clean run. Emitter panic aborts. Installation failure closes the handoff. A lost
+history record unparks the findings thread when the loss count leaves zero, so history overload that
+produced no upstream cycle reaches the emitter at once. The findings thread has no periodic wake: a
+report, a loss or the handoff's closing unparks it.
 
 The history, handoff, output and artifact limits are Nervix retention limits. They do not bound the
 vendor graph, its cache, its pre-callback allocation or its dispatcher backlog. No exact upstream

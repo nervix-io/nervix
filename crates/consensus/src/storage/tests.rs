@@ -347,6 +347,7 @@ impl Harness {
             Database::builder(directory.path()).open()?,
             executor.clone(),
             crate::RaftOperationSettings::default(),
+            crate::RaftRetentionSettings::default(),
             licensing.clone(),
         )
         .await?;
@@ -369,6 +370,7 @@ impl Harness {
             Database::builder(directory.path()).open()?,
             executor.clone(),
             crate::RaftOperationSettings::default(),
+            crate::RaftRetentionSettings::default(),
             licensing.clone(),
         )
         .await?;
@@ -1891,7 +1893,7 @@ async fn a_generation_larger_than_bulk_memory_seals_one_budgeted_section_at_a_ti
             .await?;
     }
     source.append(RECORDS).await?;
-    let log_bytes_at_open = source.store.log_bytes_since_snapshot();
+    let log_bytes_at_open = source.store.snapshot_threshold().since_snapshot();
 
     let pause = source
         .store
@@ -1987,7 +1989,8 @@ async fn a_generation_larger_than_bulk_memory_seals_one_budgeted_section_at_a_ti
         .map_err(|_| "the snapshot did not reach its following section within 10 seconds")?;
     let concurrent_log_bytes = source
         .store
-        .log_bytes_since_snapshot()
+        .snapshot_threshold()
+        .since_snapshot()
         .checked_sub(log_bytes_at_open)
         .ok_or("the appended-byte counter must include its value at snapshot open")?;
     assert_eq!(
@@ -2016,7 +2019,7 @@ async fn a_generation_larger_than_bulk_memory_seals_one_budgeted_section_at_a_ti
         "the complete generation must exceed the memory available to one node"
     );
     assert_eq!(
-        source.store.log_bytes_since_snapshot(),
+        source.store.snapshot_threshold().since_snapshot(),
         concurrent_log_bytes,
         "entries appended while the generation seals must count toward the next snapshot"
     );
@@ -2918,6 +2921,7 @@ async fn current_record_storage_requires_its_metadata() -> TestResult {
         Database::builder(directory.path()).open()?,
         executor,
         crate::RaftOperationSettings::default(),
+        crate::RaftRetentionSettings::default(),
         crate::LicensingEnvironment::default(),
     )
     .await;
@@ -2934,6 +2938,7 @@ async fn current_consensus_storage_rejects_an_unknown_keyspace() -> TestResult {
         database,
         Executor::default(),
         crate::RaftOperationSettings::default(),
+        crate::RaftRetentionSettings::default(),
         crate::LicensingEnvironment::default(),
     )
     .await;

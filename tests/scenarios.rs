@@ -785,7 +785,9 @@ struct ScenarioWorld {
     command_probes: CommandProbes,
     consensus_commit_delays: BTreeMap<String, Duration>,
     burst_raft_retention_peak: Option<nervix_consensus::RaftLogRetention>,
+    refused_domain_creation: Option<RefusedDomainCreation>,
     saved_raft_log_heads: BTreeMap<String, Option<u64>>,
+    saved_raft_log_retentions: BTreeMap<String, nervix_consensus::RaftLogRetention>,
     saved_resource_revisions: BTreeMap<String, u64>,
     saved_resource_states: BTreeMap<String, nervix_models::ResourceVersionStatus>,
     saved_resource_passes: BTreeMap<String, (u64, Instant)>,
@@ -994,7 +996,9 @@ impl fmt::Debug for ScenarioWorld {
             )
             .field("avro_http_field_types", &self.avro_http_field_types)
             .field("burst_raft_retention_peak", &self.burst_raft_retention_peak)
+            .field("refused_domain_creation", &self.refused_domain_creation)
             .field("saved_raft_log_heads", &self.saved_raft_log_heads)
+            .field("saved_raft_log_retentions", &self.saved_raft_log_retentions)
             .field("saved_resource_revisions", &self.saved_resource_revisions)
             .field("transaction_qualification", &self.transaction_qualification)
             .field("temp_root_initialized", &self.temp_root.is_some())
@@ -8992,28 +8996,60 @@ async fn when_domains_are_created_in_a_burst(
     count: usize,
     prefix: String,
 ) {
+    create_domain_burst(world, count, &prefix, None).await;
+}
+
+/// Create the burst with every command answered within `bound`. A command that finds the leader's
+/// retained log above its cap waits for a purge to make room, and that wait counts against the
+/// bound as well.
+#[when(expr = "{int} domains named {string} are created on the leader node, each within {string}")]
+async fn when_domains_are_created_each_within(
+    world: &mut ScenarioWorld,
+    count: usize,
+    prefix: String,
+    bound: String,
+) {
+    let limit = parse_duration_text(&bound).unwrap_or_else(|error| {
+        panic!("the per-command bound {bound:?} must be a duration: {error:#}")
+    });
+    create_domain_burst(
+        world,
+        count,
+        &prefix,
+        Some(CommandBound { limit, text: bound }),
+    )
+    .await;
+}
+
+/// The longest a command of a domain burst may take to be answered, as the scenario wrote it.
+struct CommandBound {
+    limit: Duration,
+    text: String,
+}
+
+/// Create `count` domains through one session on the leader and record the leader's retained-log
+/// peak along the way.
+async fn create_domain_burst(
+    world: &mut ScenarioWorld,
+    count: usize,
+    prefix: &str,
+    bound: Option<CommandBound>,
+) {
     let leader = running_leader_node(world).await;
     let observer = world
         .fault_injection
         .consensus_observer(&crate::common::cluster::node_name(&leader));
     let mut retention_peak = observer.raft_log_retention();
-    let leader_uri = world
-        .cluster()
-        .grpc_uri(&leader)
-        .unwrap_or_else(|error| panic!("failed to resolve burst leader '{leader}': {error}"));
-    let connect_options = client_connect_options(&leader_uri)
-        .unwrap_or_else(|error| panic!("failed to configure burst client: {error}"));
-    let client =
-        Client::connect_with_options(&leader_uri, client_domain(&world.domain), connect_options)
-            .await
-            .unwrap_or_else(|error| panic!("failed to open burst client session: {error:#}"));
+    let client = connect_burst_client(world, &leader).await;
     for index in 0..count {
         nervix_primitives::task::consume_budget().await;
-        let name = burst_domain_name(&prefix, index);
+        let name = burst_domain_name(prefix, index);
+        let started = Instant::now();
         let outcome = client
             .execute(format!("CREATE DOMAIN {name};"))
             .await
             .unwrap_or_else(|error| panic!("creating domain '{name}' failed: {error:#}"));
+        let answered_after = started.elapsed();
         assert!(
             outcome.succeeded(),
             "creating domain '{name}' failed with {:?}: {}; diagnostics: {:?}",
@@ -9021,12 +9057,143 @@ async fn when_domains_are_created_in_a_burst(
             outcome.message,
             outcome.diagnostics,
         );
+        if let Some(bound) = &bound {
+            assert!(
+                answered_after <= bound.limit,
+                "creating domain '{name}' was answered after {answered_after:?}, beyond the {} \
+                 each command of the burst is allowed; leader retention: {:?}",
+                bound.text,
+                observer.raft_log_retention(),
+            );
+        }
         let retention = observer.raft_log_retention();
         if retention.retained_bytes > retention_peak.retained_bytes {
             retention_peak = retention;
         }
     }
     world.burst_raft_retention_peak = Some(retention_peak);
+}
+
+/// Open the session a domain burst runs its commands through, on `leader`.
+async fn connect_burst_client(world: &ScenarioWorld, leader: &str) -> Client {
+    let leader_uri = world
+        .cluster()
+        .grpc_uri(leader)
+        .unwrap_or_else(|error| panic!("failed to resolve burst leader '{leader}': {error}"));
+    let connect_options = client_connect_options(&leader_uri)
+        .unwrap_or_else(|error| panic!("failed to configure burst client: {error}"));
+    Client::connect_with_options(&leader_uri, client_domain(&world.domain), connect_options)
+        .await
+        .unwrap_or_else(|error| panic!("failed to open burst client session: {error:#}"))
+}
+
+/// A domain creation the leader refused, and how long its command waited for that answer.
+#[derive(Debug)]
+struct RefusedDomainCreation {
+    domain: String,
+    message: String,
+    answered_after: Duration,
+}
+
+/// Create domains through one session on the leader, one at a time, until the leader refuses one,
+/// and record that refusal. A scenario whose leader cannot reclaim its retained log uses it: once
+/// the log reaches its cap, the next command waits for the admission timeout and is refused.
+#[when(
+    expr = "at most {int} domains named {string} are created on the leader node until one is \
+            refused"
+)]
+async fn when_domains_are_created_until_one_is_refused(
+    world: &mut ScenarioWorld,
+    limit: usize,
+    prefix: String,
+) {
+    let leader = running_leader_node(world).await;
+    let observer = world
+        .fault_injection
+        .consensus_observer(&crate::common::cluster::node_name(&leader));
+    let client = connect_burst_client(world, &leader).await;
+    for index in 0..limit {
+        nervix_primitives::task::consume_budget().await;
+        let domain = burst_domain_name(&prefix, index);
+        let started = Instant::now();
+        let outcome = client
+            .execute(format!("CREATE DOMAIN {domain};"))
+            .await
+            .unwrap_or_else(|error| panic!("creating domain '{domain}' failed: {error:#}"));
+        let answered_after = started.elapsed();
+        if outcome.succeeded() {
+            continue;
+        }
+        world.refused_domain_creation = Some(RefusedDomainCreation {
+            domain,
+            message: outcome.message,
+            answered_after,
+        });
+        return;
+    }
+    panic!(
+        "the leader created all {limit} domains named '{prefix}' without refusing one; leader \
+         retention: {:?}",
+        observer.raft_log_retention(),
+    );
+}
+
+/// Check that the recorded refusal is the leader's retained raft log staying above `cap` bytes for
+/// the admission timeout `waited`.
+#[then(
+    expr = "the refused domain creation found the retained raft log above its {int}-byte cap for \
+            {string}"
+)]
+async fn then_the_refused_domain_creation_found_the_log_saturated(
+    world: &mut ScenarioWorld,
+    cap: u64,
+    waited: String,
+) {
+    let Some(refusal) = &world.refused_domain_creation else {
+        panic!("no domain creation was refused");
+    };
+    let saturated = format!("against a {cap}-byte cap and did not reclaim within {waited}");
+    assert!(
+        refusal.message.contains("the retained raft log holds")
+            && refusal.message.contains(&saturated),
+        "creating domain '{}' was refused with {:?}, not for a retained raft log above its \
+         {cap}-byte cap for {waited}",
+        refusal.domain,
+        refusal.message,
+    );
+}
+
+/// Check that the recorded refusal came no sooner than `minimum` after its command was sent, and
+/// within `bound`.
+#[then(
+    expr = "the refused domain creation was answered after at least {string} and within {string}"
+)]
+async fn then_the_refused_domain_creation_was_answered_within(
+    world: &mut ScenarioWorld,
+    minimum: String,
+    bound: String,
+) {
+    let earliest = parse_duration_text(&minimum).unwrap_or_else(|error| {
+        panic!("the earliest answer {minimum:?} must be a duration: {error:#}")
+    });
+    let latest = parse_duration_text(&bound)
+        .unwrap_or_else(|error| panic!("the bound {bound:?} must be a duration: {error:#}"));
+    let Some(refusal) = &world.refused_domain_creation else {
+        panic!("no domain creation was refused");
+    };
+    assert!(
+        refusal.answered_after >= earliest,
+        "creating domain '{}' was refused after {:?}, sooner than the {minimum} its command must \
+         wait for room",
+        refusal.domain,
+        refusal.answered_after,
+    );
+    assert!(
+        refusal.answered_after <= latest,
+        "creating domain '{}' was refused after {:?}, beyond {bound}",
+        refusal.domain,
+        refusal.answered_after,
+    );
 }
 
 fn burst_domain_name(prefix: &str, index: usize) -> String {
@@ -9450,6 +9617,99 @@ async fn given_node_raft_log_head_is_saved_before_stop(world: &mut ScenarioWorld
     );
 }
 
+#[given(expr = "node {string} raft log retention is saved")]
+fn given_node_raft_log_retention_is_saved(world: &mut ScenarioWorld, node_id: String) {
+    let node_id = expand_placeholders(world, &node_id);
+    let observer = world
+        .fault_injection
+        .consensus_observer(&crate::common::cluster::node_name(&node_id));
+    let retention = observer.raft_log_retention();
+    world.saved_raft_log_retentions.insert(node_id, retention);
+}
+
+/// Wait until the node both covers more of its log with a snapshot and has purged more of it than
+/// it had when its retention was saved.
+#[then(
+    expr = "within {string} node {string} has snapshotted and purged its raft log beyond its \
+            saved retention"
+)]
+async fn then_node_snapshotted_and_purged_beyond_saved_retention(
+    world: &mut ScenarioWorld,
+    duration: String,
+    node_id: String,
+) {
+    let node_id = expand_placeholders(world, &node_id);
+    let saved = world
+        .saved_raft_log_retentions
+        .get(&node_id)
+        .copied()
+        .verified("the scenario saved this node's raft log retention before the writes");
+    let observer = world
+        .fault_injection
+        .consensus_observer(&crate::common::cluster::node_name(&node_id));
+    let deadline = Instant::now()
+        + parse_duration_text(&duration).expect("step duration must be a valid duration");
+    loop {
+        nervix_primitives::task::consume_budget().await;
+        let retention = observer.raft_log_retention();
+        assert!(
+            retention.snapshot_index >= retention.purged_index,
+            "node '{node_id}' purged entries its snapshot does not cover: {retention:?}"
+        );
+        let snapshotted = retention.snapshot_index > saved.snapshot_index;
+        let purged = retention.purged_index > saved.purged_index;
+        if snapshotted && purged {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "within {duration} node '{node_id}' did not both take a new snapshot ({snapshotted}) \
+             and purge its covered log ({purged}): saved={saved:?} last={retention:?}"
+        );
+        nervix_primitives::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// Watch the node's log retention through an idle window: with no change to its log, snapshot or
+/// purge, nothing wakes its retention and it measures nothing. A window in which the log changed
+/// was not idle, and the next window is watched instead.
+#[then(expr = "node {string} wakes its raft log retention no more over {string} of idle")]
+async fn then_node_retention_stays_idle(
+    world: &mut ScenarioWorld,
+    node_id: String,
+    window: String,
+) {
+    let node_id = expand_placeholders(world, &node_id);
+    let node = crate::common::cluster::node_name(&node_id);
+    let idle = parse_duration_text(&window).expect("the idle window must be a valid duration");
+    let observer = world.fault_injection.consensus_observer(&node);
+    for _ in 0..IDLE_RETENTION_WINDOWS {
+        nervix_primitives::task::consume_budget().await;
+        let log_before = observer.raft_log_retention();
+        let counted_before = world.fault_injection.consensus_retention_counts(&node);
+        nervix_primitives::time::sleep(idle).await;
+        let counted_after = world.fault_injection.consensus_retention_counts(&node);
+        let log_after = observer.raft_log_retention();
+        if log_after != log_before {
+            continue;
+        }
+        assert_eq!(
+            counted_after, counted_before,
+            "node '{node_id}' woke or measured its raft log retention over {window} in which its \
+             log stayed {log_after:?}"
+        );
+        return;
+    }
+    panic!(
+        "node '{node_id}''s raft log changed in each of {IDLE_RETENTION_WINDOWS} windows of \
+         {window}, so none of them was idle"
+    );
+}
+
+/// How many windows the idle retention check watches before it gives up on finding one in which
+/// the node's log stayed unchanged.
+const IDLE_RETENTION_WINDOWS: usize = 5;
+
 #[then(
     expr = "within {string} the leader node has purged its covered raft log beyond stopped node \
             {string}"
@@ -9704,6 +9964,7 @@ async fn given_cluster_is_started(world: &mut ScenarioWorld, node_count: usize) 
     world.last_broker_typed_headers.clear();
     world.last_pulsar_times = None;
     world.burst_raft_retention_peak = None;
+    world.refused_domain_creation = None;
     append_cucumber_log_line(&format!(
         "cluster start requested: nodes={node_count} domain={} test_id={}",
         world.domain, world.test_id

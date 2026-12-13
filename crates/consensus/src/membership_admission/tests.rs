@@ -21,7 +21,8 @@ use openraft::{
 
 use crate::{
     ClusterNodeName, CommittedLeaderIdOf, Config, FjallStore, LicensingEnvironment, NervixRaft,
-    Node, RaftOperationSettings, SealedSnapshot, Snapshot, TypeConfig, VoteOf,
+    Node, RaftOperationSettings, RaftRetentionSettings, SealedSnapshot, Snapshot, TypeConfig,
+    VoteOf,
 };
 
 #[derive(Clone)]
@@ -103,6 +104,7 @@ async fn an_unconfirmed_learner_never_completes_catch_up_on_a_short_log()
         crate::tests::temp_database(),
         nervix_execution::Executor::default(),
         RaftOperationSettings::default(),
+        RaftRetentionSettings::default(),
         LicensingEnvironment::default(),
     )
     .await?;
@@ -184,6 +186,7 @@ async fn a_confirmed_prefix_keeps_the_existing_catch_up_lag_allowance()
         crate::tests::temp_database(),
         nervix_execution::Executor::default(),
         RaftOperationSettings::default(),
+        RaftRetentionSettings::default(),
         LicensingEnvironment::default(),
     )
     .await?;
@@ -244,6 +247,7 @@ async fn log_growth_while_confirmation_waits_keeps_the_current_lag_gate()
         crate::tests::temp_database(),
         nervix_execution::Executor::default(),
         RaftOperationSettings::default(),
+        RaftRetentionSettings::default(),
         LicensingEnvironment::default(),
     )
     .await?;

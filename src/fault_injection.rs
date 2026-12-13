@@ -1187,6 +1187,21 @@ impl FaultInjection {
             .collect()
     }
 
+    /// What `node`'s log retention has done since the node started: its wakes after the first pass,
+    /// and its measurements of the covered log.
+    pub fn consensus_retention_counts(
+        &self,
+        node: &ClusterNodeName,
+    ) -> nervix_consensus::RetentionCounts {
+        use meticulous::OptionExt as _;
+        let state = self
+            .inner
+            .consensus_probes
+            .get(node)
+            .verified("the harness registered this node before observing its retention");
+        state.test_probe.retention_counts()
+    }
+
     pub fn consensus_observer(&self, node: &ClusterNodeName) -> nervix_consensus::Observer {
         use meticulous::OptionExt as _;
         let state = self
