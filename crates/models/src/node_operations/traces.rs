@@ -76,7 +76,7 @@ impl SettingDefinition for TraceSampleRatio {
     type Value = SampleRatio;
     type Context = ();
     type Error = NodeOperationalError;
-    const NAME: &'static str = "otel-trace-sample-ratio";
+    const NAME: &'static str = "node-trace-export-sample-ratio";
     const DERIVATION: Option<&'static str> = None;
 
     fn default_value(_: &()) -> SampleRatio {
@@ -96,17 +96,22 @@ impl SettingDefinition for TraceSampleRatio {
 
 capability_definition!(
     TraceExportTimeout,
-    "otel-trace-export-timeout",
+    "node-trace-export-timeout",
     Duration,
     Duration::from_secs(10)
 );
 capability_definition!(
     TraceExportInterval,
-    "otel-trace-export-interval",
+    "node-trace-export-interval",
     Duration,
     Duration::from_secs(5)
 );
-capability_definition!(TraceQueueCapacity, "otel-trace-queue-capacity", Count, 2048);
+capability_definition!(
+    TraceQueueCapacity,
+    "node-trace-export-queue-capacity",
+    Count,
+    2048
+);
 
 /// The most spans one export request carries. It cannot exceed the span queue, because the queue
 /// holds every span a batch takes.
@@ -128,8 +133,9 @@ impl SettingDefinition for TraceExportBatchSpans {
     type Value = NonZeroU64;
     type Context = Setting<TraceQueueCapacity>;
     type Error = NodeOperationalError;
-    const NAME: &'static str = "otel-trace-export-batch-spans";
-    const DERIVATION: Option<&'static str> = Some("at most the resolved otel-trace-queue-capacity");
+    const NAME: &'static str = "node-trace-export-batch-spans";
+    const DERIVATION: Option<&'static str> =
+        Some("at most the resolved node-trace-export-queue-capacity");
 
     fn default_value(queue: &Self::Context) -> NonZeroU64 {
         NonZeroU64::new(Self::DEFAULT)
@@ -308,11 +314,11 @@ mod tests {
         assert_eq!(
             capabilities.described(),
             vec![
-                ("otel-trace-sample-ratio", "1".to_owned()),
-                ("otel-trace-export-timeout", "10s".to_owned()),
-                ("otel-trace-export-interval", "5s".to_owned()),
-                ("otel-trace-queue-capacity", "2048".to_owned()),
-                ("otel-trace-export-batch-spans", "512".to_owned()),
+                ("node-trace-export-sample-ratio", "1".to_owned()),
+                ("node-trace-export-timeout", "10s".to_owned()),
+                ("node-trace-export-interval", "5s".to_owned()),
+                ("node-trace-export-queue-capacity", "2048".to_owned()),
+                ("node-trace-export-batch-spans", "512".to_owned()),
             ]
         );
     }
@@ -337,15 +343,16 @@ mod tests {
         assert_eq!(
             refused.current_context(),
             &NodeOperationalError::TraceExportBatch {
-                batch_setting: "otel-trace-export-batch-spans",
+                batch_setting: "node-trace-export-batch-spans",
                 batch: 4096,
-                queue_setting: "otel-trace-queue-capacity",
+                queue_setting: "node-trace-export-queue-capacity",
                 queue: 2048,
             }
         );
         assert_eq!(
             refused.current_context().to_string(),
-            "otel-trace-export-batch-spans (4096) must not exceed otel-trace-queue-capacity (2048)"
+            "node-trace-export-batch-spans (4096) must not exceed \
+             node-trace-export-queue-capacity (2048)"
         );
     }
 
@@ -360,7 +367,7 @@ mod tests {
             assert!(matches!(
                 refused.current_context(),
                 NodeOperationalError::SampleRatio {
-                    setting: "otel-trace-sample-ratio",
+                    setting: "node-trace-export-sample-ratio",
                     ..
                 }
             ));

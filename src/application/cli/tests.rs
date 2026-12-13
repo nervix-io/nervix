@@ -8,7 +8,11 @@
 //!   connector declarations' bounds.
 //! - **Must not know.** Production ownership beyond the module under test.
 
-use std::{collections::BTreeSet, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    net::SocketAddr,
+    time::Duration,
+};
 
 use nervix_consensus::RaftTimingError;
 use ubyte::ByteUnit;
@@ -16,6 +20,7 @@ use ubyte::ByteUnit;
 use super::*;
 use crate::application::{
     cli_values::{HumanBytes, HumanDuration},
+    node_identity::NodeIdentity,
     test_fixtures::test_args,
 };
 
@@ -46,22 +51,22 @@ const SETTINGS_HEADINGS: [&str; 22] = [
 ];
 
 /// Every setting the settings groups declare, by the name its definition gives it.
-const SETTING_NAMES: [&str; 252] = [
+const SETTING_NAMES: [&str; 249] = [
     "runtime-delivery-capacity",
     "runtime-ingest-group-max-rows",
     "runtime-ingest-group-idle-flush",
     "runtime-unacknowledged-poll-batch",
-    "runtime-reconnect-initial",
-    "runtime-reconnect-max",
+    "connector-reconnect-initial-delay",
+    "connector-reconnect-max-delay",
     "runtime-branch-expiration-scan",
     "runtime-replication-poll",
     "runtime-relay-memory-recheck",
     "runtime-checkpoint-announcement-retry",
     "runtime-replica-confirmation-recheck",
     "runtime-stop-report-after",
-    "runtime-catch-up-concurrency",
-    "runtime-catch-up-pages",
-    "runtime-retained-removals",
+    "state-replica-catch-up-concurrency",
+    "state-replica-catch-up-pages-per-pass",
+    "state-replica-retained-catalog-removals",
     "runtime-snapshot-staging-bytes",
     "runtime-event-capacity",
     "runtime-wasm-recovery-capacity",
@@ -73,10 +78,9 @@ const SETTING_NAMES: [&str; 252] = [
     "connector-retry-multiplier",
     "connector-retry-jitter-percent",
     "kafka-domain-assignment-retry",
-    "partition-topology-poll-interval",
+    "connector-partition-topology-poll-interval",
     "syslog-intake-queue-capacity",
     "syslog-read-chunk-bytes",
-    "mqtt-read-ahead-headroom",
     "wasm-stack-bytes",
     "wasm-memory-reservation-bytes",
     "wasm-memory-guard-bytes",
@@ -86,10 +90,10 @@ const SETTING_NAMES: [&str; 252] = [
     "vm-dynamic-pattern-cache-capacity",
     "vm-pattern-sets-per-batch",
     "udf-watchdog",
-    "database-cache-bytes",
-    "database-journal-bytes",
-    "database-workers",
-    "database-max-open-files",
+    "node-database-cache-bytes",
+    "node-database-journal-bytes",
+    "node-database-workers",
+    "node-database-max-open-files",
     "raft-database-cache-bytes",
     "raft-database-journal-bytes",
     "raft-database-workers",
@@ -137,16 +141,16 @@ const SETTING_NAMES: [&str; 252] = [
     "clock-skew-tolerance",
     "gossip-receive-queue-capacity",
     "gossip-tombstone-grace-period",
-    "replica-count",
-    "state-snapshot-interval",
-    "inspection-max-rows",
-    "inspection-max-sections",
-    "inspection-read-timeout",
+    "runtime-state-replica-count",
+    "runtime-state-snapshot-interval",
+    "state-inspection-max-rows",
+    "state-inspection-max-sections",
+    "state-inspection-read-timeout",
     "restore-staging-max-bytes",
     "transaction-idle-timeout",
     "transaction-tombstone-retention",
     "command-retry-validity",
-    "command-execution-capacity",
+    "command-outcome-retention-capacity",
     "transaction-max-statements",
     "transaction-max-source-bytes",
     "transaction-max-open",
@@ -155,7 +159,7 @@ const SETTING_NAMES: [&str; 252] = [
     "memory-pressure-check-interval",
     "memory-pressure-resume-jitter",
     "shutdown-timeout",
-    "task-grace-period",
+    "shutdown-task-grace-period",
     "resource-max-archive-bytes",
     "resource-max-extracted-bytes",
     "resource-max-file-count",
@@ -163,9 +167,9 @@ const SETTING_NAMES: [&str; 252] = [
     "interconnect-relay-decoded-bytes",
     "interconnect-bulk-chunk-bytes",
     "interconnect-bulk-receive-window",
-    "cpu-count",
-    "memory-limit",
-    "node-detection-timeout",
+    "node-cpu-count",
+    "node-memory-limit",
+    "node-property-detection-timeout",
     "execution-data-path-permits",
     "execution-password-permits",
     "execution-control-permits",
@@ -185,48 +189,46 @@ const SETTING_NAMES: [&str; 252] = [
     "execution-relay-scratch-bytes",
     "execution-resident-replication-batches",
     "execution-bulk-chunk-bytes",
-    "runtime-worker-threads",
-    "runtime-thread-stack-size",
-    "client-producer-node-bytes",
-    "client-consumer-node-bytes",
-    "listener-max-connections",
-    "listener-header-bytes",
-    "listener-max-headers",
-    "listener-buffer-bytes",
-    "listener-header-timeout",
-    "listener-tls-timeout",
-    "listener-idle-timeout",
+    "execution-async-worker-threads",
+    "execution-thread-stack-bytes",
+    "public-listener-max-connections",
+    "public-listener-http1-max-header-bytes",
+    "public-listener-http1-max-headers",
+    "public-listener-http1-buffer-bytes",
+    "public-listener-http1-request-head-timeout",
+    "public-listener-tls-handshake-timeout",
+    "public-listener-io-idle-timeout",
     "listener-accept-retry-delay",
-    "listener-http-keepalive",
-    "http-body-bytes",
-    "http-body-copy-bytes",
-    "http-body-timeout",
-    "http-refusal-drain-timeout",
-    "websocket-message-bytes",
-    "websocket-frame-bytes",
-    "websocket-write-buffer-bytes",
-    "grpc-header-bytes",
-    "grpc-concurrency",
-    "grpc-request-timeout",
-    "grpc-max-streams",
-    "grpc-stream-window-bytes",
-    "grpc-connection-window-bytes",
-    "grpc-send-buffer-bytes",
-    "grpc-max-pending-reset-streams",
-    "grpc-max-error-reset-streams",
-    "grpc-keepalive-interval",
-    "grpc-keepalive-timeout",
-    "listener-tcp-keepalive-time",
-    "listener-tcp-keepalive-interval",
-    "listener-tcp-keepalive-retries",
-    "forced-recovery-budget",
+    "public-listener-http1-keepalive",
+    "endpoint-http-max-request-body-bytes",
+    "endpoint-http-request-body-copy-unit-bytes",
+    "endpoint-http-request-body-timeout",
+    "public-listener-http1-refusal-drain-timeout",
+    "endpoint-websocket-max-message-bytes",
+    "endpoint-websocket-max-frame-bytes",
+    "public-listener-websocket-write-buffer-bytes",
+    "client-session-grpc-server-max-header-list-bytes",
+    "client-session-grpc-server-max-handlers-per-connection",
+    "client-session-grpc-server-request-handler-timeout",
+    "client-session-grpc-server-max-streams-per-connection",
+    "client-session-grpc-server-stream-receive-window-bytes",
+    "client-session-grpc-server-connection-receive-window-bytes",
+    "client-session-grpc-server-stream-send-buffer-bytes",
+    "client-session-grpc-server-max-pending-reset-streams",
+    "client-session-grpc-server-max-error-reset-streams",
+    "client-session-grpc-server-keepalive-ping-interval",
+    "client-session-grpc-server-keepalive-ping-timeout",
+    "public-listener-tcp-keepalive-idle-time",
+    "public-listener-tcp-keepalive-probe-interval",
+    "public-listener-tcp-keepalive-probe-count",
+    "ownership-forced-recovery-budget",
     "ownership-handoff-poll-interval",
     "entity-gate-poll-interval",
     "domain-drain-poll-interval",
     "runtime-readiness-propagation-bound",
-    "tls-cipher-suites",
-    "tls-key-exchange-groups",
-    "password-iterations",
+    "outward-tls-cipher-suites",
+    "outward-tls-key-exchange-groups",
+    "user-password-pbkdf2-iterations",
     "licensing-request-timeout",
     "licensing-retry-backoff-max",
     "licensing-stream-idle-timeout",
@@ -235,7 +237,7 @@ const SETTING_NAMES: [&str; 252] = [
     "remote-ack-alive-interval",
     "remote-ack-sweep-interval",
     "remote-relay-total-timeout",
-    "max-batch-messages",
+    "emitter-batch-max-messages",
     "client-producer-session-bytes",
     "client-consumer-session-bytes",
     "udf-code-bytes",
@@ -244,12 +246,12 @@ const SETTING_NAMES: [&str; 252] = [
     "entity-labels-max-key-bytes",
     "entity-labels-max-value-bytes",
     "entity-labels-max-bytes",
-    "http-header-bytes",
-    "http-header-fields",
+    "connector-http-request-max-header-bytes",
+    "connector-http-request-max-header-fields",
     "client-batch-rows",
     "control-plane-membership-interval",
     "control-plane-scheduling-interval",
-    "control-plane-resource-replication-interval",
+    "control-plane-resource-replication-retry-interval",
     "control-plane-health-probe-interval",
     "control-plane-leadership-sync-retry",
     "control-plane-runtime-state-retry-interval",
@@ -288,11 +290,11 @@ const SETTING_NAMES: [&str; 252] = [
     "client-link-producer-answer-capacity",
     "client-link-consumer-answer-capacity",
     "client-link-consumer-writer-capacity",
-    "otel-trace-sample-ratio",
-    "otel-trace-export-timeout",
-    "otel-trace-export-interval",
-    "otel-trace-queue-capacity",
-    "otel-trace-export-batch-spans",
+    "node-trace-export-sample-ratio",
+    "node-trace-export-timeout",
+    "node-trace-export-interval",
+    "node-trace-export-queue-capacity",
+    "node-trace-export-batch-spans",
     "web-console-request-timeout",
     "web-console-connect-timeout",
     "web-console-retry-backoff",
@@ -468,7 +470,10 @@ fn a_command_line_without_settings_runs_every_definition_default() {
 
 #[test]
 fn tls_algorithm_seeds_resolve_aliases_and_round_trip_as_explicit_selections() {
-    for name in ["tls-cipher-suites", "tls-key-exchange-groups"] {
+    for name in [
+        "outward-tls-cipher-suites",
+        "outward-tls-key-exchange-groups",
+    ] {
         let command = Args::command();
         let argument = command
             .get_arguments()
@@ -481,8 +486,11 @@ fn tls_algorithm_seeds_resolve_aliases_and_round_trip_as_explicit_selections() {
     }
     let settings = NodeSettings::default()
         .with_overrides(&[
-            override_of("tls-cipher-suites", "FiPs,TLS13_CHACHA20_POLY1305_SHA256"),
-            override_of("tls-key-exchange-groups", "fips,X25519,X25519"),
+            override_of(
+                "outward-tls-cipher-suites",
+                "FiPs,TLS13_CHACHA20_POLY1305_SHA256",
+            ),
+            override_of("outward-tls-key-exchange-groups", "fips,X25519,X25519"),
         ])
         .assured("both explicit TLS selections form a valid policy");
     let values = nervix_models::ClusterParameterValues::resolve(settings.parameter_seeds)
@@ -505,9 +513,9 @@ fn tls_algorithm_seeds_resolve_aliases_and_round_trip_as_explicit_selections() {
 #[test]
 fn tls_seed_pairs_are_validated_before_the_node_starts() {
     for overrides in [
-        vec![override_of("tls-key-exchange-groups", "MLKEM768")],
+        vec![override_of("outward-tls-key-exchange-groups", "MLKEM768")],
         vec![override_of(
-            "tls-cipher-suites",
+            "outward-tls-cipher-suites",
             "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256",
         )],
     ] {
@@ -522,7 +530,7 @@ fn tls_seed_pairs_are_validated_before_the_node_starts() {
     }
     for value in ["", "TLS13_NOT_A_SUITE"] {
         let refused = NodeSettings::default()
-            .with_overrides(&[override_of("tls-cipher-suites", value)])
+            .with_overrides(&[override_of("outward-tls-cipher-suites", value)])
             .expect_err("an empty or unknown algorithm selection is refused");
         assert!(matches!(refused.current_context(), AppError::ReadSettings));
     }
@@ -551,6 +559,195 @@ fn every_settings_option_is_named_by_its_definition_and_read_from_its_environmen
     }
 
     assert_eq!(names, SETTING_NAMES.into_iter().collect::<BTreeSet<_>>());
+}
+
+#[test]
+fn native_session_server_options_have_named_environment_twins_and_help() {
+    let mut command = Args::command();
+    let help = command.render_long_help().to_string();
+    assert!(
+        help.contains(
+            "Nervix node serving native client sessions, HTTP endpoints, and cluster peers"
+        )
+    );
+    assert!(help.contains("Transport used by the native client-session gRPC server"));
+    let options = command
+        .get_arguments()
+        .filter_map(|argument| {
+            Some((
+                argument.get_long()?,
+                argument.get_env().and_then(|value| value.to_str()),
+            ))
+        })
+        .collect::<BTreeMap<_, _>>();
+
+    for name in [
+        "client-session-grpc-server-http-listen-addr",
+        "client-session-grpc-server-http-advertise-addr",
+        "client-session-grpc-server-transport-mode",
+        "client-session-grpc-server-https-listen-addr",
+        "client-session-grpc-server-https-advertise-addr",
+        "client-session-grpc-server-tls-cert",
+        "client-session-grpc-server-tls-key",
+        "client-session-grpc-server-max-handlers-per-connection",
+        "client-session-grpc-server-max-header-list-bytes",
+        "client-session-grpc-server-request-handler-timeout",
+        "client-session-grpc-server-max-streams-per-connection",
+        "client-session-grpc-server-stream-receive-window-bytes",
+        "client-session-grpc-server-connection-receive-window-bytes",
+        "client-session-grpc-server-stream-send-buffer-bytes",
+        "client-session-grpc-server-max-pending-reset-streams",
+        "client-session-grpc-server-max-error-reset-streams",
+        "client-session-grpc-server-keepalive-ping-interval",
+        "client-session-grpc-server-keepalive-ping-timeout",
+    ] {
+        let environment = format!("NERVIX_{}", name.to_uppercase().replace('-', "_"));
+        assert_eq!(
+            options.get(name),
+            Some(&Some(environment.as_str())),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn every_server_option_reads_the_environment_variable_its_name_gives() {
+    let command = Args::command();
+    let mut checked = 0_usize;
+    for argument in command.get_arguments() {
+        let Some(name) = argument.get_long() else {
+            continue;
+        };
+        if name == "help" {
+            continue;
+        }
+        let expected = format!("NERVIX_{}", name.to_uppercase().replace('-', "_"));
+        assert_eq!(
+            argument.get_env().and_then(|value| value.to_str()),
+            Some(expected.as_str()),
+            "{name}"
+        );
+        checked = checked
+            .checked_add(1)
+            .assured("the server command has far fewer options than usize counts");
+    }
+    assert!(
+        checked > SETTING_NAMES.len(),
+        "the provisioning options are checked beside the settings"
+    );
+}
+
+#[test]
+fn endpoint_addresses_keep_their_defaults_and_accept_distinct_overrides() {
+    let defaults = NodeIdentity::try_from(test_args(&[]).node)
+        .assured("the default endpoint addresses are valid");
+    assert_eq!(
+        defaults.http_listen_addr,
+        SocketAddr::from(([0, 0, 0, 0], 8080))
+    );
+    assert_eq!(
+        defaults.https_listen_addr,
+        SocketAddr::from(([0, 0, 0, 0], 8443))
+    );
+
+    let args = test_args(&[
+        "--endpoint-http-listen-addr",
+        "127.0.0.1:47400",
+        "--endpoint-https-listen-addr",
+        "[::1]:47401",
+    ]);
+    let identity = NodeIdentity::try_from(args.node)
+        .assured("the endpoint addresses use valid socket address syntax");
+    assert_eq!(
+        identity.http_listen_addr,
+        SocketAddr::from(([127, 0, 0, 1], 47400))
+    );
+    assert_eq!(
+        identity.https_listen_addr,
+        SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], 47401))
+    );
+}
+
+#[test]
+fn shared_listener_help_identifies_the_services_each_setting_reaches() {
+    let command = Args::command();
+    for (name, scopes) in [
+        (
+            "public-listener-http1-refusal-drain-timeout",
+            &["HTTP endpoint", "web console", "observability"][..],
+        ),
+        (
+            "public-listener-websocket-write-buffer-bytes",
+            &["graph endpoint", "web console"],
+        ),
+        (
+            "listener-accept-retry-delay",
+            &["public and interconnect listeners"],
+        ),
+    ] {
+        let argument = command
+            .get_arguments()
+            .find(|arg| arg.get_long() == Some(name))
+            .assured("every named setting is a server option");
+        let help = argument
+            .get_help()
+            .assured("each shared setting explains its scope")
+            .to_string();
+        for scope in scopes {
+            assert!(help.contains(scope), "{name} help names {scope}");
+        }
+    }
+}
+
+#[test]
+fn node_provisioning_options_name_the_node_its_initial_user_and_its_trace_export() {
+    let args = test_args(&[
+        "--node-data-directory",
+        "/var/lib/nervix/data",
+        "--node-temp-directory",
+        "/var/tmp/nervix",
+        "--initial-user-name",
+        "operator",
+        "--initial-user-password",
+        "an initial password",
+        "--node-trace-export-otlp-endpoint",
+        "http://collector:4317",
+        "--node-trace-export-service-name",
+        "nervix-east",
+        "--dns-name-server",
+        "10.0.0.53:53",
+    ]);
+
+    assert_eq!(args.node.db_path, "/var/lib/nervix/data");
+    assert_eq!(args.node.temp_dir, std::path::Path::new("/var/tmp/nervix"));
+    assert_eq!(args.node.default_user, "operator");
+    assert_eq!(
+        args.node.init_default_user_password.as_deref(),
+        Some("an initial password")
+    );
+    assert_eq!(
+        args.node.otel_otlp_endpoint.as_deref(),
+        Some("http://collector:4317")
+    );
+    assert_eq!(args.node.otel_service_name, "nervix-east");
+    assert_eq!(
+        args.node.dns_name_servers,
+        vec![std::net::SocketAddr::from(([10, 0, 0, 53], 53))]
+    );
+    let help = Args::command().render_long_help().to_string();
+    for fragment in [
+        "--node-data-directory",
+        "NERVIX_NODE_DATA_DIRECTORY",
+        "--initial-user-name",
+        "NERVIX_INITIAL_USER_NAME",
+        "--initial-user-password",
+        "NERVIX_INITIAL_USER_PASSWORD",
+        "--node-trace-export-otlp-endpoint",
+        "--node-trace-export-service-name",
+        "NERVIX_DNS_NAME_SERVER",
+    ] {
+        assert!(help.contains(fragment), "help names {fragment}");
+    }
 }
 
 #[test]
@@ -599,7 +796,7 @@ fn infrastructure_overrides_preserve_derived_inputs_and_refuse_invalid_bounds() 
         .with_overrides(&[
             override_of("dns-concurrent-lookups", "16"),
             override_of("interconnect-connection-setup-timeout", "2s"),
-            override_of("database-workers", "2"),
+            override_of("node-database-workers", "2"),
             override_of("raft-database-max-open-files", "64"),
             override_of("dns-address-family-policy", "ipv4"),
             override_of("dns-trust-negative-answers", "false"),
@@ -623,9 +820,9 @@ fn infrastructure_overrides_preserve_derived_inputs_and_refuse_invalid_bounds() 
         ("interconnect-connection-setup-timeout", "0s"),
         ("interconnect-stream-receive-window", "2GiB"),
         ("interconnect-reconnect-jitter-permille", "1001"),
-        ("database-journal-bytes", "1MiB"),
+        ("node-database-journal-bytes", "1MiB"),
         ("raft-database-workers", "0"),
-        ("database-max-open-files", "9"),
+        ("node-database-max-open-files", "9"),
         ("raft-database-max-open-files", "0"),
         ("dns-cache-entries", "0"),
         ("dns-hook-lookup-budget", "0s"),
@@ -648,15 +845,15 @@ fn rendered_settings_read_back_as_the_same_settings() {
         .with_overrides(&[
             override_of("raft-heartbeat-interval", "100ms"),
             override_of("raft-covered-log-bytes-retained", "3MiB"),
-            override_of("replica-count", "2"),
+            override_of("runtime-state-replica-count", "2"),
             override_of("restore-staging-max-bytes", "5GiB"),
             override_of("transaction-max-source-bytes", "77"),
             override_of("memory-high-watermark", "2MiB"),
             override_of("memory-low-watermark", "1MiB"),
             override_of("resource-max-file-count", "9"),
-            override_of("inspection-max-rows", "7"),
-            override_of("inspection-max-sections", "2"),
-            override_of("inspection-read-timeout", "3s"),
+            override_of("state-inspection-max-rows", "7"),
+            override_of("state-inspection-max-sections", "2"),
+            override_of("state-inspection-read-timeout", "3s"),
         ])
         .assured("the overrides are valid settings");
 
@@ -678,7 +875,7 @@ fn rendered_settings_read_back_as_the_same_settings() {
 fn a_named_setting_replaces_only_its_own_value() {
     let defaults = NodeSettings::default();
     let settings = defaults
-        .with_overrides(&[override_of("replica-count", "2")])
+        .with_overrides(&[override_of("runtime-state-replica-count", "2")])
         .assured("two replicas are a valid replica count");
 
     assert_eq!(settings.scheduling.replica_count(), 2);
@@ -696,8 +893,8 @@ fn a_named_setting_replaces_only_its_own_value() {
 fn a_later_setting_of_the_same_name_replaces_an_earlier_one() {
     let settings = NodeSettings::default()
         .with_overrides(&[
-            override_of("replica-count", "2"),
-            override_of("replica-count", "3"),
+            override_of("runtime-state-replica-count", "2"),
+            override_of("runtime-state-replica-count", "3"),
         ])
         .assured("three replicas are a valid replica count");
 
@@ -753,12 +950,11 @@ fn a_gossip_interval_below_one_millisecond_refuses_the_node() {
 }
 
 #[test]
-fn gossip_and_mqtt_read_ahead_capabilities_read_back_as_configured() {
+fn gossip_capabilities_read_back_as_configured() {
     let settings = NodeSettings::default()
         .with_overrides(&[
             override_of("gossip-receive-queue-capacity", "512"),
             override_of("gossip-tombstone-grace-period", "90s"),
-            override_of("mqtt-read-ahead-headroom", "32"),
         ])
         .assured("positive capacities within their channel bounds and a positive grace are valid");
 
@@ -775,7 +971,6 @@ fn gossip_and_mqtt_read_ahead_capabilities_read_back_as_configured() {
         settings.membership.gossip_tombstone_grace_period(),
         Duration::from_secs(90)
     );
-    assert_eq!(settings.runtime.connector_host.mqtt.headroom().get(), 32);
     let defaults = NodeSettings::default();
     assert_eq!(
         defaults.membership.gossip_receive_queue_capacity().get(),
@@ -785,93 +980,52 @@ fn gossip_and_mqtt_read_ahead_capabilities_read_back_as_configured() {
         defaults.membership.gossip_tombstone_grace_period(),
         Duration::from_secs(60)
     );
-    assert_eq!(defaults.runtime.connector_host.mqtt.headroom().get(), 64);
 }
 
 #[test]
-fn gossip_and_mqtt_read_ahead_capabilities_outside_their_bounds_refuse_the_node() {
-    struct Refusal {
-        name: &'static str,
-        value: String,
-        membership: bool,
-    }
-
+fn gossip_capabilities_outside_their_bounds_refuse_the_node() {
     let beyond_channel = nervix_primitives::sync::Semaphore::MAX_PERMITS
         .checked_add(1)
         .assured("the channel bound leaves its three high bits free")
         .to_string();
     let refusals = [
-        Refusal {
-            name: "gossip-receive-queue-capacity",
-            value: beyond_channel.clone(),
-            membership: true,
-        },
-        Refusal {
-            name: "gossip-tombstone-grace-period",
-            value: "0s".to_string(),
-            membership: true,
-        },
-        Refusal {
-            name: "gossip-tombstone-grace-period",
-            value: "4294967296s".to_string(),
-            membership: true,
-        },
-        Refusal {
-            name: "mqtt-read-ahead-headroom",
-            value: beyond_channel,
-            membership: false,
-        },
+        ("gossip-receive-queue-capacity", beyond_channel.as_str()),
+        ("gossip-tombstone-grace-period", "0s"),
+        ("gossip-tombstone-grace-period", "4294967296s"),
     ];
-    for refusal in refusals {
+    for (name, value) in refusals {
         let refused = NodeSettings::default()
-            .with_overrides(&[override_of(refusal.name, &refusal.value)])
+            .with_overrides(&[override_of(name, value)])
             .err()
             .assured("a value outside the capability's bounds is refused before startup");
-        if refusal.membership {
-            assert!(
-                matches!(
-                    refused.current_context(),
-                    AppError::InvalidMembershipSettings
-                ),
-                "{}={}: {refused:#}",
-                refusal.name,
-                refusal.value
-            );
-            assert!(refused.contains::<crate::cluster::MembershipSettingsError>());
-        } else {
-            assert!(
-                matches!(
-                    refused.current_context(),
-                    AppError::InvalidConnectorHostSettings
-                ),
-                "{}={}: {refused:#}",
-                refusal.name,
-                refusal.value
-            );
-            assert!(refused.contains::<nervix_connector_mqtt::MqttReadAheadSettingsError>());
-        }
         assert!(
-            format!("{refused:#}").contains(refusal.name),
-            "the refusal names {}: {refused:#}",
-            refusal.name
+            matches!(
+                refused.current_context(),
+                AppError::InvalidMembershipSettings
+            ),
+            "{name}={value}: {refused:#}"
+        );
+        assert!(refused.contains::<crate::cluster::MembershipSettingsError>());
+        assert!(
+            format!("{refused:#}").contains(name),
+            "the refusal names {name}: {refused:#}"
         );
     }
 }
 
 #[test]
-fn a_zero_gossip_queue_or_mqtt_headroom_cannot_be_read() {
-    for name in ["gossip-receive-queue-capacity", "mqtt-read-ahead-headroom"] {
-        let refused = NodeSettings::default()
-            .with_overrides(&[override_of(name, "0")])
-            .err()
-            .assured("a capacity of no items is refused before startup");
-        assert!(matches!(refused.current_context(), AppError::ReadSettings));
-        let kind = refused
-            .downcast_ref::<clap::Error>()
-            .assured("the command line refuses the value it cannot read")
-            .kind();
-        assert_eq!(kind, clap::error::ErrorKind::ValueValidation, "{name}");
-    }
+fn a_zero_gossip_queue_capacity_cannot_be_read() {
+    let name = "gossip-receive-queue-capacity";
+    let refused = NodeSettings::default()
+        .with_overrides(&[override_of(name, "0")])
+        .err()
+        .assured("a capacity of no items is refused before startup");
+    assert!(matches!(refused.current_context(), AppError::ReadSettings));
+    let kind = refused
+        .downcast_ref::<clap::Error>()
+        .assured("the command line refuses the value it cannot read")
+        .kind();
+    assert_eq!(kind, clap::error::ErrorKind::ValueValidation, "{name}");
 }
 
 #[test]
@@ -959,11 +1113,11 @@ fn a_udf_compile_budget_seed_reads_back_and_refuses_a_zero_budget() {
 fn trace_export_capabilities_render_and_read_back_and_refuse_a_batch_beyond_the_queue() {
     let settings = NodeSettings::default()
         .with_overrides(&[
-            override_of("otel-trace-sample-ratio", "0.125"),
-            override_of("otel-trace-export-timeout", "7s"),
-            override_of("otel-trace-export-interval", "250ms"),
-            override_of("otel-trace-queue-capacity", "4096"),
-            override_of("otel-trace-export-batch-spans", "4096"),
+            override_of("node-trace-export-sample-ratio", "0.125"),
+            override_of("node-trace-export-timeout", "7s"),
+            override_of("node-trace-export-interval", "250ms"),
+            override_of("node-trace-export-queue-capacity", "4096"),
+            override_of("node-trace-export-batch-spans", "4096"),
         ])
         .assured("the overrides are valid trace export capabilities");
     let traces = settings.operational.traces;
@@ -981,7 +1135,7 @@ fn trace_export_capabilities_render_and_read_back_and_refuse_a_batch_beyond_the_
     assert_eq!(read, settings);
 
     let refused = settings
-        .with_overrides(&[override_of("otel-trace-queue-capacity", "2048")])
+        .with_overrides(&[override_of("node-trace-export-queue-capacity", "2048")])
         .err()
         .assured("a 4096-span batch does not fit a 2048-span queue");
     assert!(matches!(
@@ -991,9 +1145,9 @@ fn trace_export_capabilities_render_and_read_back_and_refuse_a_batch_beyond_the_
     assert_eq!(
         refused.downcast_ref::<nervix_models::NodeOperationalError>(),
         Some(&nervix_models::NodeOperationalError::TraceExportBatch {
-            batch_setting: "otel-trace-export-batch-spans",
+            batch_setting: "node-trace-export-batch-spans",
             batch: 4096,
-            queue_setting: "otel-trace-queue-capacity",
+            queue_setting: "node-trace-export-queue-capacity",
             queue: 2048,
         })
     );

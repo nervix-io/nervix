@@ -50,6 +50,7 @@ answers each request with one terminal `Reply`, possibly delivered as transfer p
 | `AttachDomainClockRequest` | Ordered lane | Any node | `DomainClockAttachOutcome` |
 | `DetachDomainClockRequest` | Ordered lane | The session's node | `DomainClockDetachOutcome` |
 | `OpenIngestorRequest` | Ordered lane | Any node | `OpenIngestorOutcome` |
+| `ProducerCreditRequest` | Concurrently | The session's node | `ProducerCreditOutcome` |
 | `SubmitBatchRequest` | The producer's task | The session's node | `SubmissionOutcome` |
 | `CloseIngestorRequest` | The producer's task | The session's node | `CloseIngestorOutcome` |
 | `OpenEmitterRequest` | Ordered lane | Any node | `OpenEmitterOutcome` |
@@ -276,7 +277,7 @@ archive; see [Restore Streams](#restore-streams).
   recovered by its execution reference.
 - **C-11.** A reply that names a request still waiting for its reply MUST be of a kind that answers
   that request: its own outcome, `RequestRejected`, or `RequestCancelled` for any request but
-  `CancelRequest` and `SubmitBatchRequest`, as
+  `CancelRequest`, `ProducerCreditRequest` and `SubmitBatchRequest`, as
   [Which Replies Answer A Request](./client-session-protocol.md#which-replies-answer-a-request)
   lists. A client MUST check the kind before it applies anything the reply carries, and MUST treat
   a reply of any other kind as a protocol violation under F-8. It MUST NOT adopt the subscription,
@@ -720,7 +721,7 @@ remain the schema the ingestor declares; a payload field cannot replace the auth
 
 - **P-1.** A client MUST open a producer with `OpenIngestorRequest`, naming the domain, the
   ingestor, the exact fields it expects, including each field's optionality and sensitivity, and
-  positive credit no larger than 1,024 batches and the committed producer session-byte cap
+  a positive window no larger than 1,024 batches and the committed producer session-byte cap
   (32 MiB by default). It MUST handle both dispositions:
   `Opened` with the producer's description, and `Refused` with a `ClientProducerRefusal`. It MUST
   NOT open a producer while its session holds a transaction.
@@ -733,15 +734,28 @@ remain the schema the ingestor declares; a payload field cannot replace the auth
   with exactly the fields of the producer's description in Nervix's Arrow representation and
   without field metadata. It MUST carry at most `max_batch_rows` rows and `max_batch_bytes` bytes of
   the grant.
-- **P-4.** A client MUST track the credit its batches hold: each takes one of the granted batches and
-  its size of the granted bytes from the moment it is sent until its outcome is read. It MUST NOT
-  send a batch that does not fit; the server refuses it as `CreditExceeded` and ends the producer
-  as `ProtocolViolated`.
+- **P-4.** A client MUST ask for credit with `ProducerCreditRequest`, naming the producer and the
+  exact bytes of the batch it is about to send, and MUST send that batch only after the reply is
+  `ProducerCreditGranted`, naming the credit request's identity in `SubmitBatchRequest.credit`. One
+  credit carries one batch of at most its bytes. A credit reply may take as long as the server's
+  memory stays short, so a client MUST keep reading frames and serving its other requests while one
+  waits, and MAY ask ahead for the batches it holds. `ProducerCreditNotGranted` holds nothing, and
+  the batch is never sent: a client MUST report it as not admitted with `ProducerEnded` when the
+  refusal is `ProducerEnded`, because the producer is not open, and with `InvalidBatch(TooLarge)`
+  when the refusal is `BatchTooLarge`, because the batch is larger than `max_batch_bytes`; the
+  producer then stays open. A client MUST track the window its producer holds: each credit request
+  takes one of the granted batches and its bytes of the granted bytes from the moment it is sent,
+  and keeps them through its batch until the batch's outcome is read, or until the credit is not
+  granted. It MUST NOT ask for credit beyond the window, or send a batch without granted credit or
+  larger than its credit; the server answers the credit request `ProducerCreditNotGranted` with
+  `ProducerEnded`, or refuses the batch as `CreditExceeded`, and ends the producer as
+  `ProtocolViolated`.
 - **P-5.** A client MUST expect exactly one `SubmissionOutcome` per batch and MUST NOT report
   completion before `Completed` arrives; transport receipt is not an outcome. It MAY send a batch
   again only when its outcome is `NotAdmitted` with `Suspended` or `Busy`, only while admission is
   open, and only after the ingestor's declared backoff, which starts at `retry_backoff` and doubles
-  up to `retry_max_backoff`. It MUST NOT send again, by itself, a batch whose outcome is
+  up to `retry_max_backoff`; that outcome released the batch's credit, so it MUST ask for credit
+  again before it sends the batch again. It MUST NOT send again, by itself, a batch whose outcome is
   `ProcessingFailed` or `OutcomeUnknown`, or one refused for any other reason. A batch sent again
   follows every batch sent since, so a client that needs submission order MUST NOT have more than
   one batch outstanding.
@@ -754,7 +768,11 @@ remain the schema the ingestor declares; a payload field cannot replace the auth
   suspension and a failed alteration do not authorize replay or a replacement producer.
 - **P-7.** A client MUST NOT send `CancelRequest` for a submitted batch; the server refuses it with
   `InvalidRequest`, and the batch's outcome still follows. A caller that stops waiting MUST leave the
-  outcome retrievable, so it is never lost.
+  outcome retrievable, so it is never lost. It MUST NOT send `CancelRequest` for a credit request
+  either; the server refuses it the same way, and the credit's reply still follows. Closing the
+  producer answers every credit request still waiting `ProducerCreditNotGranted` with
+  `ProducerEnded`, and a granted credit stays held until a batch uses it or the producer is
+  released.
 - **P-8.** A client MUST close a producer with `CloseIngestorRequest`, and MUST expect every batch's
   outcome before the close's reply. When its session is lost, it MUST report every batch sent without
   an outcome as of unknown outcome and MUST NOT resend any such batch. A client retaining a desired
@@ -773,10 +791,19 @@ remain the schema the ingestor declares; a payload field cannot replace the auth
   emitter and exact ordered output fields, including optionality and sensitivity. It MUST supply
   nonzero batch and byte limits, a batch limit no larger than 1,024; the requested byte limit MUST
   hold one maximum-sized IPC batch.
-  An open inside a transaction is refused. The open's `request_id` becomes its `ConsumerId`.
+  An open inside a transaction is refused. The open's `request_id` becomes its `ConsumerId`. An
+  open served through another node than the emitter's waits while that node's `bulk` pool has no
+  room for the window, so its reply can take as long as that lasts; C-10 and C-12 apply to a client
+  that bounds its wait. The open waits on the session's ordered lane, so every request the client
+  writes after it on that lane waits as well, commands included
+  ([Two Lanes](./client-session-protocol.md#two-lanes)). A `CancelRequest` after admission and a
+  client that stops waiting (C-10) leave that wait in place; ending the session withdraws the open.
+  A client whose commands must stay answered SHOULD open consumers that may wait on a session of
+  their own. This lasts until [Client consumers: Relay a forwarded consumer's deliveries as its
+  client reads them](https://app.clickup.com/t/86bd91e5q) removes the window's reservation.
 - **E-2.** A client MUST continue reading transport frames while an application waits for
-  consumer credit or processes an output batch. A pending `ReadEmitterBatchRequest` does not
-  acknowledge delivery and MUST NOT block command replies, producer outcomes, domain clock
+  room in its consumer window or processes an output batch. A pending `ReadEmitterBatchRequest`
+  does not acknowledge delivery and MUST NOT block command replies, producer outcomes, domain clock
   frames, or `SettleEmitterBatchRequest` replies. A client whose caller stops waiting for a read
   SHOULD keep the read and hand its reply to the next read of the same attachment: the server may
   already have assigned an attempt to it, and a reply nobody reads leaves that attempt unsettled
@@ -1045,7 +1072,7 @@ examples, including explicit C cleanup and C++ custom-deleter ownership:
   builder call returns. A host submitting its own Arrow IPC MUST write one canonical stream of the
   producer's schema, P-3's, and MAY reuse the buffer once `nx_producer_submit_ipc` returns.
 - **B-14.** A host MUST take every submission's outcome with `nx_producer_rejoin`, or let it go
-  with `nx_producer_release`, since a submission holds its credit until then. A
+  with `nx_producer_release`, since a submission holds its share of the window until then. A
   `nx_producer_submit` that ends with `NX_ERROR_CANCELLED` or `NX_ERROR_DEADLINE` submitted
   nothing, and the host MAY submit the batch again. A `nx_producer_rejoin` that ends either way
   leaves the submission with the producer, and the host MUST NOT submit its batch again. It MUST
@@ -1232,7 +1259,8 @@ Consumers](./client-session-protocol.md#restoration-and-bounded-consumers) shows
 client keeps for each subscription across sessions.
 
 **A producer and its batches.** A producer handle retains its desired endpoint across sessions;
-each wire attachment lives on one session, and each batch holds its credit until its outcome is read:
+each wire attachment lives on one session, and each batch holds its share of the window from its
+credit request until its outcome is read:
 
 ```mermaid
 stateDiagram-v2
@@ -1260,14 +1288,16 @@ stateDiagram-v2
 
 ```mermaid
 stateDiagram-v2
-    [*] --> AwaitingCredit
-    AwaitingCredit --> Sent: credit taken, frame written
+    [*] --> AwaitingWindow
+    AwaitingWindow --> AwaitingCredit: window share taken, ProducerCreditRequest sent
+    AwaitingCredit --> Sent: ProducerCreditGranted, frame written naming the credit
+    AwaitingCredit --> Resolved: ProducerCreditNotGranted, or session lost; the batch was not sent
     Sent --> Retrying: NotAdmitted Suspended or Busy
-    Retrying --> Sent: backoff elapsed, admission open
+    Retrying --> AwaitingCredit: backoff elapsed, admission open, credit asked again
     Sent --> Resolved: any other outcome
     Sent --> Unknown: session lost
-    Resolved --> [*]: outcome read, credit returned
-    Unknown --> [*]: reported unknown, credit returned
+    Resolved --> [*]: outcome read, window share returned
+    Unknown --> [*]: reported unknown, window share returned
 ```
 
 ## Conformance Evidence
@@ -1403,7 +1433,7 @@ beside it does the same with the Rust client.
 Both drivers explicitly reopen changed contracts within the current START generation, retaining
 the original producer object for outstanding producer outcomes. Only `domain_stopped` and
 `generation_changed` wait for a later generation. Removed endpoints, incompatible fields, and
-unusable consumer credit produce configuration errors; no unknown submission is resent.
+unusable consumer windows produce configuration errors; no unknown submission is resent.
 
 `just test-client-conformance` builds every probe and runs it against one- and three-node clusters;
 [`tests/client-conformance-ledger.md`](https://github.com/nervix-io/nervix/blob/main/tests/client-conformance-ledger.md)

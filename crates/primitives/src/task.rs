@@ -41,15 +41,25 @@ pub use shuttle_tokio_util::task::TaskTracker;
 pub use shuttle_tokio_util::task::task_tracker::TaskTrackerToken;
 #[cfg(not(feature = "shuttle"))]
 pub use tokio::task::coop::unconstrained;
+#[cfg(not(any(feature = "shuttle", feature = "turmoil")))]
+pub use tokio::task::spawn_blocking;
 #[cfg(not(feature = "shuttle"))]
 pub use tokio::task::{
-    AbortHandle, JoinError, JoinHandle, JoinSet, block_in_place, consume_budget, spawn,
-    spawn_blocking, yield_now,
+    AbortHandle, JoinError, JoinHandle, JoinSet, block_in_place, consume_budget, spawn, yield_now,
 };
 #[cfg(not(feature = "shuttle"))]
 pub use tokio_util::task::task_tracker::TaskTrackerToken;
 #[cfg(not(feature = "shuttle"))]
 pub use tokio_util::task::{AbortOnDropHandle, TaskTracker};
+
+/// Run one synchronous job on the simulated host. Its real filesystem operations finish at
+/// this scheduler step. Host I/O completion on a separate thread cannot advance simulated time.
+#[cfg(all(feature = "turmoil", not(feature = "shuttle")))]
+pub fn spawn_blocking<T: Send + 'static>(
+    job: impl FnOnce() -> T + Send + 'static,
+) -> JoinHandle<T> {
+    spawn(async move { job() })
+}
 
 /// Dispatch work on an executor-owned native blocking runtime, entering the submitting runtime
 /// while it runs so a job sees the same timers and services as its caller.
@@ -104,8 +114,8 @@ impl<T> std::future::Future for AbortOnDropHandle<T> {
     }
 }
 
-/// Run the bounded executor's CPU worker, calling `run_next` once per admitted job until it
-/// returns false. The callback owns the queue's empty-to-idle transition.
+/// Run the executor's callback once per admitted job until it returns false. A callback that
+/// drains a lane also owns that lane's empty-to-idle transition.
 ///
 /// Ordinary and Shuttle builds retain one blocking-pool dispatch for the worker's whole backlog.
 /// Turmoil keeps each callback on the simulated host and yields between callbacks, so each bounded
@@ -115,7 +125,7 @@ pub fn spawn_cpu(mut run_next: impl FnMut() -> bool + Send + 'static) -> JoinHan
     spawn_blocking(move || while run_next() {})
 }
 
-/// Run an admitted CPU worker on the simulated host, yielding between its bounded jobs.
+/// Run admitted jobs on the simulated host, yielding between callbacks that have more work.
 #[cfg(all(feature = "turmoil", not(feature = "shuttle")))]
 pub fn spawn_cpu(mut run_next: impl FnMut() -> bool + Send + 'static) -> JoinHandle<()> {
     spawn(async move {

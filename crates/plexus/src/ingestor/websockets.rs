@@ -55,15 +55,16 @@ pub(super) fn connection_body<'src>()
         .then(upgrade_headers().or_not())
         .then_ignore(kw(Identifier::Mode))
         .then(no_ack().to(WebsocketsIngestMode::NoAck))
-        .then_ignore(rate_limits_in::<WebsocketsConnectionIngestor>(
+        .then(rate_limits_in::<WebsocketsConnectionIngestor>(
             IngestDeliveryKind::NoAck,
         ))
         .then(push_quiesce_clause())
         .map(
-            |(((client, headers), mode), quiesce)| WebsocketsConnectionIngestor {
+            |((((client, headers), mode), rate_limits), quiesce)| WebsocketsConnectionIngestor {
                 client,
                 headers: headers.unwrap_or_default(),
                 mode,
+                rate_limits,
                 quiesce,
             },
         )

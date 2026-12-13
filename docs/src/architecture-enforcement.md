@@ -62,6 +62,7 @@ contract and a violated contract require different corrections.
 | Family | Purpose and owning fact | Allowed example | Rejected example | Enforcement and qualification |
 | --- | --- | --- | --- | --- |
 | `hidden_tunables` | Numeric policy belongs to a class-typed setting, a derivation from typed input or an explicitly fixed constant, and no time limit is a ratio of another setting or duration. [Node Settings](node-settings.md) owns the classification. | One definition default; a constant with its fixed-format reason; a capacity or duration derived from typed input. | A numeric constant, literal policy call or literal ratio of a duration outside that boundary, however its type or callee is spelled. | Compiler `hidden_tunable`; governed and ungoverned types, aliases, glob imports, reexported renames and associated types, policy calls and same-named lookalikes, setting, group and fixed-contract exclusions, exact sorted spans, and fulfilled, unfulfilled, widened and invalid expectation fixtures. |
+| `declared_timers` | Every product wait on a clock declares why time matters. | A timer with a reviewed kind and reason, or one pinned expectation naming the task that removes the poll. | A resolved timer operation without a declaration or expectation, or a contract with the wrong scope. | Compiler `undeclared_timer` and `invalid_contract` with resolved call, callback, macro, browser and metadata fixtures, plus the checked compiler-matrix ratchet. |
 | `data_plane_lock_acquisitions` | Resolve synchronization APIs and the execution contract of their callers. [Concurrency](data-plane-concurrency.md#source-contracts) owns contexts, effects and bounds. | A task-local `HashMap::entry`; a registry acquisition with a lifecycle contract. | A recurring callback reaching a DashMap shard or a lifecycle-only helper. | Compiler `sync_acquisition`, `lifecycle_call`, `unknown_effect`; resolved receiver, helper, callback, trait, foreign item, macro and expectation fixtures. |
 | `bare_error_signatures` | A Nervix failure contract carries its complete contextual report. [Errors](errors-and-diagnostics.md) owns outcome, library and foreign-interface classifications. | `Result<T, Report<DomainError>>`; an exact reason-bearing outcome contract. | An owned failure in an alias, inferred future or stream without its report. | Compiler `bare_error_signature`; associated-output, alias, inference, metadata and report-carrier fixtures. |
 | `discarded_results` | Preserve a failure or classify recovery at its consuming operation; a replacement retains an informative cause. | A propagated failure, contextualized cause or the recovery owner's explicit `Discarded` operation. | A failed outcome discarded through a binding, projection or `drop`, or replaced with a fresh error that loses its cause. | Compiler `discarded_outcome` and `replaced_error`; complete and partial-discard, replacement, outcome, alias, macro and metadata fixtures. |
@@ -120,6 +121,8 @@ kind its annotation does not accept fails as `nervix::invalid_contract`.
 | `state(installed\|mutable)` | field | An installation-only field, or a genuinely replaceable one with its lifetime | [Typed States](typed-states.md#source-owned-identity-and-installation-contracts) |
 | `error_boundary(outcome\|library)` | exact error type or function return contract | An ordinary outcome or a modeled library error contract | [Errors And Diagnostics](errors-and-diagnostics.md) |
 | `constant(fixed)` | `const` item | A constant fixed by a wire format, RFC, persisted layout, ABI or invariant | [Hidden Tunables](#hidden-tunables) and [Node Settings](node-settings.md) |
+| `timer(<kind>)` | one timer operation or its binding | Why time is an input to the wait, and the operation's retry setting when needed | [Declared timers](#declared-timers) |
+| `timer(caller)` | callable or timer trait method | The caller supplies the interval or deadline and declares the purpose at each call | [Declared timers](#declared-timers) |
 
 The host-service contracts name services from the finite list in the rule catalog
 (`report/src/rules.rs`): `batch_failures`, `cancellation`, `dns`, `domain_offsets`, `executor`,
@@ -350,6 +353,57 @@ cases a spelling cannot follow, the setting, group and fixed-contract exclusions
 discriminant constants beside a `macro_rules!` constant its caller names, and the fulfilled,
 unfulfilled, widened and invalid expectations. [Node Settings](node-settings.md) owns the
 classification a site takes: a setting of its class, a derivation, or a fixed value.
+
+## Declared timers
+
+`nervix::undeclared_timer` checks each operation that creates or performs a timed wait.
+It follows compiler definitions through re-exports, renamed imports, qualified calls and
+function references. It diagnoses the authored operation, including operations inside
+`select!` and authored macros. Merely reading a clock, computing a duration or calling a
+similarly named method on a different owner creates no timer site.
+
+The finite catalog in `tools/nervix-lint/report/src/rules.rs` covers the following APIs:
+
+- The async primitive families `sleep`, `sleep_until`, `interval`, `interval_at`, `timeout` and
+  `timeout_at` on the ordinary and model timer backends. The interval's creation owns its
+  purpose. Reading a tick from that interval uses the schedule it already declared.
+- The thread families `sleep` and `park_timeout`, timed channel receives and timed condition
+  waits, including their timeout and absolute-deadline forms.
+- Browser `Window::set_timeout_*` and `Window::set_interval_*` methods and Leptos
+  `set_interval_with_handle`.
+- Driver operations that receive a timeout from their caller. These include Kafka and terminal
+  event polls, SQS long-poll receives and JetStream pull requests. A library's internal timer
+  belongs to its owner when Nervix invokes an untimed interface.
+- `RuntimeWake::after` schedules the next wake of a relay or processor. Its caller declares why
+  the runtime needs to wake, even when other input can interrupt the wait.
+
+Use `#[cfg_attr(nervix_lint, nervix::timer(deadline, reason = "..."))]` on the operation or
+on the binding that owns it. `nervix_primitives::declare_timer!` supplies the same binding in
+an expression position and expands to the original expression in ordinary builds. The kinds
+are `silence`, `deadline`, `cadence`, `measurement`, `outside`, `pacing` and `retry`. Supply
+`setting = "..."` for `retry`. The reason names the event or operation whose timing the timer
+serves. Put the attribute on the original binding where its expression borrows a temporary
+that must survive until the end of the statement.
+
+A helper may declare one kind on its internal operation when all callers share that purpose.
+A helper with different purposes declares `timer(caller, reason = "...")`. Its callers
+classify each resolved use. The contract crosses crate metadata and may be declared on a trait
+method to reach callers through the trait. A callable implementation with a `timer(caller)`
+contract owns exactly one timer operation. Ordinary builds strip the attributes before code
+generation.
+
+For an existing poll, keep one `expect(nervix::undeclared_timer, reason = "...")` on the
+operation or use `expect_lint!` in an expression. Explain what the poll observes and
+name its ClickUp repair task. The compiler refuses an invalid, empty, duplicate or misplaced
+contract, an expectation that covers multiple operations, and an expectation with no timer.
+The `timer_expectations` ratchet pins the count and each reviewed site's source file, owner,
+resolved operation and reason across configurations. `just ratchet --show timer_expectations`
+lists the remaining sites. Removing a poll also removes its expectation and updates the
+baseline.
+
+The check runs for each declared compiler configuration, including the browser and `testing`.
+Test targets, `cfg(test)` modules and harness packages are outside the rule. A fault delay
+compiled with `testing` in a product owner declares what it simulates.
 
 ## Host Memory Admission
 

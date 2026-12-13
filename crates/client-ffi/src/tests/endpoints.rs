@@ -22,8 +22,9 @@ use nervix_client_core::{
         ClientRequest, CloseEmitterOutcome, CloseIngestorDisposition, CloseIngestorOutcome,
         EmitterBatchDecision, EmitterBatchReceived, EmitterCloseDisposition, EmitterOpenRefusal,
         EmitterOpened, EmitterSettlement, OpenEmitterDisposition, OpenEmitterOutcome,
-        OpenIngestorDisposition, OpenIngestorOutcome, ProducerOpened, ReadEmitterBatchOutcome,
-        ReadEmitterDisposition, Reply, ReplyBody, RequestId, SettleEmitterBatchOutcome,
+        OpenIngestorDisposition, OpenIngestorOutcome, ProducerCreditDisposition,
+        ProducerCreditOutcome, ProducerOpened, ReadEmitterBatchOutcome, ReadEmitterDisposition,
+        Reply, ReplyBody, RequestId, SettleEmitterBatchOutcome,
         SubmissionOutcome as WireSubmissionOutcome,
     },
 };
@@ -195,10 +196,24 @@ impl ServerExchange {
     }
 }
 
-/// The next request the session sends on `exchange`.
+/// The next request the session sends on `exchange`, after granting every credit a producer asks
+/// for before it sends a batch.
 fn next(server: &TestServer, exchange: &mut ServerExchange) -> (RequestId, ClientRequest) {
-    let message = server.runtime.block_on(exchange.next_request());
-    (message.request_id, message.request)
+    loop {
+        let message = server.runtime.block_on(exchange.next_request());
+        let ClientRequest::ProducerCredit(_) = message.request else {
+            return (message.request_id, message.request);
+        };
+        let granted = ProducerCreditOutcome {
+            disposition: ProducerCreditDisposition::Granted,
+            message: String::new(),
+        };
+        exchange.answer(
+            server,
+            message.request_id,
+            ReplyBody::ProducerCredit(granted),
+        );
+    }
 }
 
 /// A producer shared with the threads that block in it, as the binding allows.
@@ -1480,11 +1495,6 @@ fn every_endpoint_state_refusal_and_reopen_reason_reads_as_its_binding_value() {
             producer: ClientProducerRefusal::SessionCapacityExhausted,
             consumer: EmitterOpenRefusal::SessionCapacityExhausted,
             refusal: OpenRefusal::SessionCapacityExhausted,
-        },
-        Refusals {
-            producer: ClientProducerRefusal::NodeCapacityExhausted,
-            consumer: EmitterOpenRefusal::NodeCapacityExhausted,
-            refusal: OpenRefusal::NodeCapacityExhausted,
         },
         Refusals {
             producer: ClientProducerRefusal::InvalidLimits,

@@ -4,8 +4,8 @@
 //! Layer: vocabulary.
 //!
 //! - **Owns.** The `RATE LIMIT` clause as a body writes it, the ordered clauses of one body, the
-//!   declaration of whether an entity's ingestors can hold their source back in each delivery mode,
-//!   and the refusal a statement meets where they cannot.
+//!   declaration of whether each delivery mode holds its source or throttles excess payloads,
+//!   and the refusal a statement meets where neither is available.
 //! - **Depends on.** The structured expression Model, the ingestor entity and delivery kinds, and
 //!   the shared duration and byte-size text rules.
 //! - **Must not know.** The allowance engine, its clock, or how a host holds a source back.
@@ -188,42 +188,60 @@ impl From<Vec<RateLimit>> for RateLimits {
     }
 }
 
-/// Whether an entity's ingestors can hold their source back, which a `RATE LIMIT` needs: a held
-/// source stops taking payloads while an allowance is spent and loses none of them.
+/// What an ingestor does when a payload cannot pay for every `RATE LIMIT` clause now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RateLimitHandling {
+    /// Its source keeps payloads while the unit waits for room.
+    Hold,
+    /// The unit consumes the payload as a `THROTTLED` message error.
+    Throttle,
+}
+
+impl RateLimitHandling {
+    /// The action named beside each clause in `DESCRIBE INGESTOR`.
+    pub const fn description(self) -> &'static str {
+        match self {
+            Self::Hold => "holds source",
+            Self::Throttle => "throttles excess payloads",
+        }
+    }
+}
+
+/// How an entity's delivery modes honor a `RATE LIMIT` allowance.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RateLimitDeclaration {
     /// Its transport keeps what the host has not taken, in every delivery mode it declares.
     Held,
-    /// Its transport keeps what the host has not taken only in these delivery modes. In the
-    /// others it pushes every message the moment it arrives.
+    /// These modes hold their source; every other declared mode throttles excess payloads.
     HeldIn(&'static [IngestDeliveryKind]),
-    /// Its transport, or its peers, push every message the moment it arrives, in every mode.
+    /// Every declared mode consumes excess payloads as `THROTTLED` errors.
+    Throttled,
+    /// The transport or its peers push every message, but this entity has no rate-limit intake.
     Unheld,
     /// It reads on its `EVERY` cadence, which already decides how often it reads.
     Paced,
 }
 
 impl RateLimitDeclaration {
-    /// Whether an ingestor of the entity in the delivery mode `delivery` can hold its source back.
-    pub fn holds(self, delivery: IngestDeliveryKind) -> bool {
+    /// How a declared delivery mode handles an allowance with no room, when it accepts one.
+    pub fn handling(self, delivery: IngestDeliveryKind) -> Option<RateLimitHandling> {
         match self {
-            Self::Held => true,
-            Self::HeldIn(modes) => modes.contains(&delivery),
+            Self::Held => Some(RateLimitHandling::Hold),
+            Self::HeldIn(modes) if modes.contains(&delivery) => Some(RateLimitHandling::Hold),
+            Self::HeldIn(_) | Self::Throttled => Some(RateLimitHandling::Throttle),
+            Self::Unheld | Self::Paced => None,
+        }
+    }
+
+    /// Whether some delivery mode accepts `RATE LIMIT` in creation and alteration.
+    pub fn accepts_in_some_mode(self) -> bool {
+        match self {
+            Self::Held | Self::HeldIn(_) | Self::Throttled => true,
             Self::Unheld | Self::Paced => false,
         }
     }
 
-    /// Whether some delivery mode of the entity holds its source back, so that a statement of it
-    /// may write a `RATE LIMIT` and an alteration may set one.
-    pub fn holds_in_some_mode(self) -> bool {
-        match self {
-            Self::Held | Self::HeldIn(_) => true,
-            Self::Unheld | Self::Paced => false,
-        }
-    }
-
-    /// The refusal of a `RATE LIMIT` an ingestor of `entity` writes in the delivery mode
-    /// `delivery`, where that mode cannot hold its source back.
+    /// The refusal of a `RATE LIMIT` where the entity and mode cannot honor one.
     pub fn refusal(
         self,
         entity: IngestorEntityKind,
@@ -231,8 +249,8 @@ impl RateLimitDeclaration {
     ) -> Option<RateLimitRefusal> {
         match self {
             Self::Paced => Some(RateLimitRefusal::Paced { entity }),
-            Self::Held | Self::HeldIn(_) | Self::Unheld => {
-                if self.holds(delivery) {
+            Self::Held | Self::HeldIn(_) | Self::Throttled | Self::Unheld => {
+                if self.handling(delivery).is_some() {
                     None
                 } else {
                     Some(RateLimitRefusal::Unheld { entity, delivery })

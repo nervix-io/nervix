@@ -24,7 +24,7 @@ use nervix_models::{
     IngestorReferenceKind, LocatorDeclaration, LocatorName, LostInFlightAction,
     LostInFlightDeclaration, LostInFlightTransports, OmittedDeadline, OptionDeclaration,
     OptionForm, OptionPresence, OptionValue, OtelEmitterEntity, OtelValueField, PollIntakeBatch,
-    RateLimitDeclaration, SYSLOG_FRAME_LIMITS, SyslogEmitterEntity, WaitBound,
+    RateLimitDeclaration, RateLimitHandling, SYSLOG_FRAME_LIMITS, SyslogEmitterEntity, WaitBound,
 };
 use serde_json::{Value, json};
 use strum::IntoEnumIterator as _;
@@ -193,18 +193,27 @@ fn ingestor(kind: IngestorEntityKind) -> Value {
         .map(|field| format!("metadata.{}: {} OPTIONAL", field.name(), field.ty()))
         .collect();
     let options: Vec<_> = declared_options.iter().map(option).collect();
-    let (held, refused): (Vec<_>, Vec<_>) = delivery
-        .iter()
-        .map(|declared| declared.kind)
-        .partition(|mode| rate_limit.holds(*mode));
+    let mut held = Vec::new();
+    let mut throttled = Vec::new();
+    let mut refused = Vec::new();
+    for declared in delivery {
+        match rate_limit.handling(declared.kind) {
+            Some(RateLimitHandling::Hold) => held.push(declared.kind.phrase()),
+            Some(RateLimitHandling::Throttle) => throttled.push(declared.kind.phrase()),
+            None => refused.push(declared.kind.phrase()),
+        }
+    }
     let rate_limit = json!({
         "class": match rate_limit {
-            RateLimitDeclaration::Held | RateLimitDeclaration::HeldIn(_) => "held",
+            RateLimitDeclaration::Held => "held",
+            RateLimitDeclaration::HeldIn(_) => "held_or_throttled",
+            RateLimitDeclaration::Throttled => "throttled",
             RateLimitDeclaration::Unheld => "unheld",
             RateLimitDeclaration::Paced => "paced",
         },
-        "held": held.iter().map(|mode| mode.phrase()).collect::<Vec<_>>(),
-        "refused": refused.iter().map(|mode| mode.phrase()).collect::<Vec<_>>(),
+        "held": held,
+        "throttled": throttled,
+        "refused": refused,
     });
     let mut payload_facts = Vec::new();
     for field in payload.fields() {

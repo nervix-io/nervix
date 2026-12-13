@@ -25,10 +25,9 @@ pub enum ConnectorHostSettingsError {
     Kafka,
     #[error("invalid {connector} intake capability", connector = ConnectorKind::Syslog)]
     Syslog,
-    #[error("invalid {connector} read-ahead capability", connector = ConnectorKind::Mqtt)]
-    Mqtt,
     #[error(
-        "partition-topology-poll-interval must be positive and no longer than u32::MAX seconds"
+        "connector-partition-topology-poll-interval must be positive and no longer than u32::MAX \
+         seconds"
     )]
     TopologyPoll,
 }
@@ -39,7 +38,7 @@ impl SettingDefinition for PartitionTopologyPollInterval {
     type Value = Duration;
     type Context = ();
     type Error = ConnectorHostSettingsError;
-    const NAME: &'static str = "partition-topology-poll-interval";
+    const NAME: &'static str = "connector-partition-topology-poll-interval";
     const DERIVATION: Option<&'static str> = None;
     fn default_value(_: &()) -> Duration {
         Duration::from_secs(1)
@@ -58,7 +57,6 @@ pub struct ConnectorHostSettings {
     pub retry: nervix_connector::RetryBackoffSettings,
     pub kafka: nervix_connector_kafka::KafkaTopicIngestorSettings,
     pub syslog: nervix_connector_syslog::SyslogListenerSettings,
-    pub mqtt: nervix_connector_mqtt::MqttReadAheadSettings,
     topology_poll: Setting<PartitionTopologyPollInterval>,
 }
 
@@ -70,7 +68,6 @@ pub struct ConnectorHostSettingOverrides {
     pub partition_topology_poll_interval: Option<Duration>,
     pub syslog_queue_capacity: Option<std::num::NonZeroUsize>,
     pub syslog_read_chunk_bytes: Option<u64>,
-    pub mqtt_read_ahead_headroom: Option<std::num::NonZeroUsize>,
 }
 
 impl ConnectorHostSettings {
@@ -92,10 +89,6 @@ impl ConnectorHostSettings {
                 values.syslog_read_chunk_bytes,
             )
             .change_context(ConnectorHostSettingsError::Syslog)?,
-            mqtt: nervix_connector_mqtt::MqttReadAheadSettings::resolve(
-                values.mqtt_read_ahead_headroom,
-            )
-            .change_context(ConnectorHostSettingsError::Mqtt)?,
             topology_poll: Setting::resolve(values.partition_topology_poll_interval, &())?,
         })
     }
@@ -111,7 +104,6 @@ impl ConnectorHostSettings {
             partition_topology_poll_interval: self.partition_topology_poll_interval(),
             syslog_intake_queue_capacity: positive(self.syslog.queue_capacity()),
             syslog_read_chunk_bytes: positive(self.syslog.read_chunk_bytes()),
-            mqtt_read_ahead_headroom: positive(self.mqtt.headroom().get()),
         }
     }
 
@@ -151,44 +143,9 @@ mod tests {
                 ConnectorHostSettingsError::Syslog,
                 "invalid SYSLOG intake capability",
             ),
-            (
-                ConnectorHostSettingsError::Mqtt,
-                "invalid MQTT read-ahead capability",
-            ),
         ] {
             assert_eq!(error.to_string(), expected);
         }
-    }
-
-    #[test]
-    fn the_mqtt_read_ahead_headroom_reaches_the_claim_and_refuses_its_bound() {
-        assert_eq!(
-            ConnectorHostSettings::default()
-                .capabilities()
-                .mqtt_read_ahead_headroom
-                .get(),
-            64
-        );
-        let settings = ConnectorHostSettings::resolve(ConnectorHostSettingOverrides {
-            mqtt_read_ahead_headroom: std::num::NonZeroUsize::new(32),
-            ..Default::default()
-        })
-        .assured("a headroom of 32 publishes fits the native channel");
-        assert_eq!(settings.mqtt.headroom().get(), 32);
-        assert_eq!(settings.capabilities().mqtt_read_ahead_headroom.get(), 32);
-        let error = ConnectorHostSettings::resolve(ConnectorHostSettingOverrides {
-            mqtt_read_ahead_headroom: std::num::NonZeroUsize::new(
-                nervix_primitives::sync::Semaphore::MAX_PERMITS,
-            ),
-            ..Default::default()
-        })
-        .err()
-        .assured("a headroom that leaves no room for MQTT's widest Receive Maximum is refused");
-        assert!(matches!(
-            error.current_context(),
-            ConnectorHostSettingsError::Mqtt
-        ));
-        assert!(error.contains::<nervix_connector_mqtt::MqttReadAheadSettingsError>());
     }
 
     #[test]

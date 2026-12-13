@@ -87,7 +87,7 @@ where
             }
         }
         _ = host.wait_for_quiesce_change() => DeferredPoll::Restart,
-        () = sleep(remaining) => DeferredPoll::Poll(due_at),
+        () = nervix_primitives::declare_timer!(pacing, "Defer the next paced poll", sleep(remaining)) => DeferredPoll::Poll(due_at),
         next = cadence.next(cancellation) => match next {
             Ok(next) => DeferredPoll::Poll(next),
             Err(error) => {
@@ -98,6 +98,13 @@ where
     }
 }
 
+#[cfg_attr(
+    nervix_lint,
+    nervix::timer(
+        caller,
+        reason = "The paced ingestor caller supplies why it will resume or retry"
+    )
+)]
 pub(super) async fn wait_for_paced_retry<H>(
     host: &mut H,
     shutdown: &mut watch::Receiver<bool>,

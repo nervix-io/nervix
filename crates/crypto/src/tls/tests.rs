@@ -31,14 +31,72 @@ fn interconnect_keeps_exactly_the_approved_algorithms_in_provider_order() {
     }
     let mut expected_groups = Vec::new();
     for group in &outward.kx_groups {
-        if INTERCONNECT_GROUPS.contains(&group.name()) {
+        if interconnect_group_allowed(group.name()) {
             expected_groups.push(group.name());
         }
     }
     assert_eq!(suites, expected_suites);
     assert_eq!(groups, expected_groups);
     assert_eq!(suites.len(), INTERCONNECT_SUITES.len());
-    assert_eq!(groups.len(), INTERCONNECT_GROUPS.len());
+    if !interconnect_requires_post_quantum_credentials() {
+        assert_eq!(groups.len(), INTERCONNECT_GROUPS.len());
+    }
+}
+
+#[cfg(feature = "fips")]
+#[test]
+fn fips_interconnect_offers_only_hybrid_exchange_and_mldsa65() {
+    let provider = interconnect_provider().assured("the FIPS interconnect policy is valid");
+    let groups: Vec<_> = provider
+        .kx_groups
+        .iter()
+        .map(|group| group.name())
+        .collect();
+    assert_eq!(groups, [NamedGroup::X25519MLKEM768]);
+    assert_eq!(
+        provider
+            .signature_verification_algorithms
+            .supported_schemes(),
+        [rustls::SignatureScheme::ML_DSA_65]
+    );
+    assert_eq!(provider.signature_verification_algorithms.all.len(), 1);
+}
+
+#[cfg(feature = "fips")]
+#[test]
+fn fips_interconnect_refuses_wider_handshake_schemes_or_certificate_algorithms() {
+    let opened = outward_tls_provider()
+        .rustls()
+        .signature_verification_algorithms;
+    let mut provider = interconnect_provider()
+        .assured("the FIPS interconnect policy is valid")
+        .as_ref()
+        .clone();
+    let required = provider.signature_verification_algorithms;
+
+    provider.signature_verification_algorithms = WebPkiSupportedAlgorithms {
+        all: required.all,
+        mapping: opened.mapping,
+    };
+    let Err(error) = validate_interconnect_algorithms(&provider) else {
+        panic!("classical handshake signatures are outside the FIPS interconnect policy");
+    };
+    assert_eq!(
+        error.current_context(),
+        &InterconnectAlgorithmError::FipsSignatureAlgorithms
+    );
+
+    provider.signature_verification_algorithms = WebPkiSupportedAlgorithms {
+        all: opened.all,
+        mapping: required.mapping,
+    };
+    let Err(error) = validate_interconnect_algorithms(&provider) else {
+        panic!("classical certificate signatures are outside the FIPS interconnect policy");
+    };
+    assert_eq!(
+        error.current_context(),
+        &InterconnectAlgorithmError::FipsSignatureAlgorithms
+    );
 }
 
 #[test]

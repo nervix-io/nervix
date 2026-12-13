@@ -443,7 +443,13 @@ impl Runtime {
             parked_capacity,
         } = spec;
         let branch_ttl = retention.map(|policy| policy.ttl);
-        let branch_capacity = retention.map(|policy| policy.max_branches);
+        // The unit keeps the share of the count that schedules it, current or, while keys move,
+        // previous.
+        let previous = transition.as_ref().map(|transition| transition.previous);
+        let branch_capacity = match retention {
+            None => None,
+            Some(policy) => partitioning.unit_branch_share(previous, policy.max_branches, unit),
+        };
         let runtime = self.clone();
         let domain = domain.clone();
         let expiration_scan_interval = self.inner.branch_expiration_scan_interval;
@@ -579,7 +585,11 @@ impl Runtime {
                 }
                 let mut wake = RuntimeWake::never();
                 if let Some(sleep) = sleep {
-                    match RuntimeWake::after(sleep) {
+                    match nervix_primitives::expect_lint!(
+                        nervix::undeclared_timer,
+                        "Rechecks partition claims and persisted revisions alongside the branch expiry scan. https://app.clickup.com/t/86bd9guq8",
+                        RuntimeWake::after(sleep)
+                    ) {
                         Ok(scheduled) => wake = scheduled,
                         Err(error) => {
                             warn!(

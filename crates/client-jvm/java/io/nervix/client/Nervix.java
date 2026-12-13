@@ -232,7 +232,7 @@ public final class Nervix {
         static Settlement of(int code) { return decode(values(), code); }
     }
     public enum OpenRefusal implements Coded {
-        DOMAIN_NOT_FOUND(1), DOMAIN_STOPPED(2), ENDPOINT_NOT_FOUND(3), NOT_CLIENT_ENDPOINT(4), ENDPOINT_UNAVAILABLE(5), SCHEMA_MISMATCH(6), TOO_MANY_ENDPOINTS(7), SESSION_CAPACITY_EXHAUSTED(8), NODE_CAPACITY_EXHAUSTED(9), INVALID_LIMITS(10), IN_TRANSACTION(11);
+        DOMAIN_NOT_FOUND(1), DOMAIN_STOPPED(2), ENDPOINT_NOT_FOUND(3), NOT_CLIENT_ENDPOINT(4), ENDPOINT_UNAVAILABLE(5), SCHEMA_MISMATCH(6), TOO_MANY_ENDPOINTS(7), SESSION_CAPACITY_EXHAUSTED(8), INVALID_LIMITS(9), IN_TRANSACTION(10);
         private final int code;
         OpenRefusal(int code) { this.code = code; }
         public int code() { return code; }

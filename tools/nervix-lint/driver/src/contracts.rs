@@ -45,6 +45,7 @@ impl<'a> Diagnostic<'a> for Message {
 
 #[derive(Default)]
 pub struct Flow {
+    pub timers: crate::timers::TimerContracts,
     nodes: HashSet<LocalDefId>,
     edges: HashMap<LocalDefId, HashSet<LocalDefId>>,
     calls: Vec<Call>,
@@ -376,7 +377,28 @@ fn validate_level(cx: &LateContext<'_>, node: HirId, written: &LevelAttribute<'_
     let allow = match written.kind {
         LintCheckKind::Allow => true,
         LintCheckKind::Expect => false,
-        LintCheckKind::Warn | LintCheckKind::Deny | LintCheckKind::Forbid => return,
+        LintCheckKind::Warn => {
+            if written.checks.iter().any(|check| {
+                let lint = &check.lint_name;
+                match lint.tool {
+                    Some(tool) => {
+                        tool.as_str() == "nervix" && lint.name.as_str() == "undeclared_timer"
+                    }
+                    None => matches!(lint.name.as_str(), "warnings" | "nervix"),
+                }
+            }) {
+                cx.tcx.emit_node_span_lint(
+                    INVALID_CONTRACT,
+                    node,
+                    written.span,
+                    Message {
+                        message: "a source lint level cannot downgrade an undeclared timer".into(),
+                    },
+                );
+            }
+            return;
+        }
+        LintCheckKind::Deny | LintCheckKind::Forbid => return,
     };
     let mut warnings = false;
     let mut governed = false;
@@ -535,6 +557,7 @@ impl Flow {
                                     | "constant"
                                     | "host_service"
                                     | "host_services"
+                                    | "timer"
                             ))
                     {
                         cx.tcx.emit_node_span_lint(
@@ -568,6 +591,9 @@ impl Flow {
                     }
                     if is_contract(item, "error_boundary") {
                         crate::errors::validate_boundary(cx, node, item);
+                    }
+                    if is_contract(item, "timer") {
+                        self.timers.declare(cx, node, item);
                     }
                     if is_contract(item, "context") {
                         contexts += 1;

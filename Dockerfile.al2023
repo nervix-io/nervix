@@ -621,7 +621,7 @@ RUN groupadd --system --gid 10001 nervix \
     && mkdir -p /var/lib/nervix \
     && chown -R nervix:nervix /var/lib/nervix
 VOLUME ["/var/lib/nervix"]
-ENV NERVIX_DB_PATH=/var/lib/nervix/db
+ENV NERVIX_NODE_DATA_DIRECTORY=/var/lib/nervix/db
 ENV ORT_DYLIB_PATH=/usr/local/lib/libonnxruntime.so
 
 COPY --from=onnxruntime-cpu /onnxruntime/ /usr/local/lib/
@@ -642,7 +642,7 @@ RUN groupadd --system --gid 10001 nervix \
     && mkdir -p /var/lib/nervix \
     && chown -R nervix:nervix /var/lib/nervix
 VOLUME ["/var/lib/nervix"]
-ENV NERVIX_DB_PATH=/var/lib/nervix/db
+ENV NERVIX_NODE_DATA_DIRECTORY=/var/lib/nervix/db
 ENV ORT_DYLIB_PATH=/usr/local/lib/libonnxruntime.so
 
 COPY --from=onnxruntime-cuda /onnxruntime/ /usr/local/lib/

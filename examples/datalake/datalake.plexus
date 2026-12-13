@@ -491,7 +491,8 @@ CREATE MQTT CLIENT mqtt_devices
 
 CREATE NATS CLIENT nats_edge
   CONFIG {
-    'addr' = 'nats://127.0.0.1:4222'
+    'addr' = 'nats://127.0.0.1:4222',
+    'max_message_size' = '1048576'
   };
 
 CREATE REDIS CLIENT redis_security_alerts

@@ -53,8 +53,8 @@ alteration operations that the owning chapter supports.
 For MQTT ingestors, read [Ingestors → MQTT](../../../docs/src/ingestors.md#mqtt) for the session/QoS/mode
 pairings and the broker's shared-subscription requirement, including with one instance. Read its
 session and identity rules before sharing a client between entities or promising recovery after an
-owner change. Its acknowledgement section distinguishes QoS 0 overflow, acknowledged capacity,
-keep-alive during downstream stalls and the refusal of a broker grant below the declared QoS.
+owner change. Its acknowledgement section explains the MQTT Receive Maximum, keep-alive during a slow graph,
+and the broker policies that govern unread QoS 0 publishes.
 For MQTT retained publication, typed publish properties and user-property headers, read
 [Emitters → MQTT](../../../docs/src/emitters.md#mqtt) for their exact types, limits and retry contract.
 For an MQTT broker refusal, check the outcome tables in the MQTT sections for the affected ingestor or
@@ -167,8 +167,8 @@ commits, read [Signing In](../../../docs/src/client-tools-web-console.md#signing
 Read [Layout](../../../docs/src/client-tools-web-console.md#layout) before interpreting footer totals.
 Listener certificates are node provisioning, configured outside Plexus statements.
 For TLS algorithm choices, read [Cryptography](../../../docs/src/cryptography.md#outward-tls-policy):
-use ordered string lists with `ALTER CLUSTER SET TLS_CIPHER_SUITES = ('fips'),
-TLS_KEY_EXCHANGE_GROUPS = ('fips');`. Read that chapter before choosing exact names or aliases,
+use ordered string lists with `ALTER CLUSTER SET OUTWARD_TLS_CIPHER_SUITES = ('fips'),
+OUTWARD_TLS_KEY_EXCHANGE_GROUPS = ('fips');`. Read that chapter before choosing exact names or aliases,
 changing both lists, or promising which connector handshakes are governed. The interconnect keeps
 its fixed provider; existing connections retain their negotiation and connector trust/identity
 remain with their declared client keys.
@@ -263,7 +263,8 @@ the graph; otherwise use conspicuous placeholders and state the assumptions.
   ordering, and offsets.
 - Isolation: decide which routes are unparametrized and which use a parametrizer. For each
   parametrizer, use the Parametrization chapter to choose the key fields, TTL, branch limit and
-  partition policy. For external partition
+  partition policy. `MAX BRANCHES` is the total its partitions share, at least the partition count,
+  and `ALTER PARAMETRIZER ... SET MAX BRANCHES <n>` changes it. For external partition
   inheritance and producer eligibility, read [Inherited Partitions](../../../docs/src/partitioning.md).
   Check `DESCRIBE PARAMETRIZER` before another recount. During a repartition, it shows each owner's
   progress as it answers and finishes with the totals. Ctrl-C stops the read. Decide an ingestor's
@@ -320,7 +321,8 @@ routes before setting a count or following parametrizer partitions. Use `DESCRIB
 verify the planned instance placement.
 To cap how fast an ingestor takes from its source, read [Ingestors → Rate
 Limits](../../../docs/src/ingestors.md#rate-limits) first: write `RATE LIMIT` clauses between `MODE`
-and `ON QUIESCE` only for an entity and mode its table says holds the source back, remember that
+and `ON QUIESCE` only for an entity and mode its table says holds the source back or throttles
+excess payloads, remember that
 each instance keeps its own allowance, and give an `OF` measure an exact, required `U64` over
 payload facts, metadata and headers.
 For payload sizes, client batch row counts or peer-address keys, read [Ingestors → Payload
@@ -448,7 +450,7 @@ For detected CPU/memory claims, capability rolls, peer receive bounds and placem
 [Node Settings](../../../docs/src/node-settings.md#committed-node-capabilities) and
 [Placement](../../../docs/src/placement.md#capacity-at-the-load-tier). Verify the committed
 incarnation with `DESCRIBE CLUSTER` before attributing a distribution to an override.
-For control-plane cadence, session-bound or client-link changes, read
+For control-plane cadence, retries of resource copies, session-bound or client-link changes, read
 [Node Settings → Control-Plane And Session Capabilities](../../../docs/src/node-settings.md#control-plane-and-session-capabilities)
 and [Client Session Protocol → Session Limits](../../../docs/src/client-session-protocol.md#session-limits).
 Check each incarnation's committed values and reconnect clients to adopt the contacted node's
@@ -540,7 +542,7 @@ requirement can relocate the corresponding unit groups.
 
 During node startup, `SHOW CLUSTER STATUS;` and `DESCRIBE CLUSTER;` remain available while live cluster policy is discovered. Status reports `node.initialization=initializing` until initialization finishes; wait for `ready` before policy-dependent commands or transfers.
 
-Use `ALTER CLUSTER SET NODE_UNAVAILABILITY_TIMEOUT = 15s, STATE_SNAPSHOT_INTERVAL = 250ms;`
+Use `ALTER CLUSTER SET NODE_UNAVAILABILITY_TIMEOUT = 15s, RUNTIME_STATE_SNAPSHOT_INTERVAL = 250ms;`
 for committed Nervix cluster policy changes. Keep it outside domain transactions; it needs no
 selected domain. Read `Domains And Time` → `Duration Literals` for duration spelling, and
 `Node Settings` for the complete parameter set, one assignment per parameter, positive duration
@@ -552,7 +554,7 @@ A resource byte quota above any admitted node's committed `database-volume-bytes
 raise the timeout before lengthening a node's interval.
 Seed flags belong only to the first bootstrap, including when their value equals the default.
 Later starts, including the returning bootstrap node, omit them.
-`HTTP_HEADER_FIELDS` ranges from 1 to 16,384, leaving capacity for client and transport headers. Committed header byte and field caps also protect
+`CONNECTOR_HTTP_REQUEST_MAX_HEADER_FIELDS` ranges from 1 to 16,384, leaving capacity for client and transport headers. Committed header byte and field caps also protect
 literal HTTP polling headers, at model creation and when a later cap is lowered.
 
 ## Preserve Plexus semantics
@@ -889,6 +891,9 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   PUSH sends one payload frame without a receiver receipt. TCP hostnames use the ZeroMQ driver's
   system resolver. Read [Ingestors](../../../docs/src/ingestors.md#zeromq) and
   [Emitters](../../../docs/src/emitters.md#zeromq) before setting bind direction and deadlines.
+- Set the required `max_message_size` in every `NATS CLIENT` before creating its ingestors or
+  emitters. Read [NATS client configuration](../../../docs/src/ingestors.md#nats) for what counts
+  towards this limit and how to recover a client that stops.
 - Client deadline keys mean the same thing everywhere: `timeout_ms` bounds a whole request,
   name resolution, connection and TLS included, `connect_timeout_ms` bounds establishing a
   connection, the protocol handshake included, and `idle_timeout_ms` bounds how long a connection
@@ -1228,7 +1233,7 @@ For password creation policy, read [Node Settings → Password Creation Policy](
 and [Cryptography → Password Credentials](../../../docs/src/cryptography.md#password-credentials).
 Use the committed cluster setting for creation cost; preserve the documented startup, replay and restore rules.
 
-For node CPU semaphore permits, memory ceilings, native runtime threads, client byte credit and derived
+For node CPU semaphore permits, memory ceilings, native runtime threads and derived
 watermarks, read [Node Settings → Execution Capabilities](../../../docs/src/node-settings.md#execution-capabilities)
 before suggesting local overrides or interpreting DESCRIBE CLUSTER capacity lines.
 
@@ -1240,8 +1245,9 @@ Use its class and live-change rules before suggesting server options or an `ALTE
 statement. Related remote acknowledgement timings must form one valid committed group.
 Preserve the distinction between omitted disk-quota defaults and explicit capacity requests.
 
-For Nervix public listener connection, HTTP body and header-count, WebSocket frame and write
-buffer, TLS/header/idle, and gRPC keepalive, receive window, send buffer and reset limits, read
+For Nervix listener addresses and bounds, distinguish graph endpoint input limits from the controls
+shared by public listeners. Before suggesting server flags for HTTP bodies or headers, WebSocket
+input or writes, TLS or idle deadlines, or native gRPC, read
 [Node Settings → Listener Bounds](../../../docs/src/node-settings.md#listener-bounds)
 and the HTTP endpoint section of Ingestors. Consult the committed per-node capability claims
 before suggesting local tuning or diagnosing a 413, 408, 431 or 503 response.

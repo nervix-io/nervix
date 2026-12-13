@@ -199,15 +199,18 @@ impl RuntimeWake {
             }
             (Some(logical), None) => logical.wait().await,
             (None, Some(physical)) => {
-                PhysicalDeadlineCapability::operational()
-                    .wait_until(physical)
-                    .await;
+                nervix_primitives::declare_timer!(
+                    deadline,
+                    "The buffered output is due at this physical deadline",
+                    PhysicalDeadlineCapability::operational().wait_until(physical)
+                )
+                .await;
                 Ok(())
             }
             (Some(logical), Some(physical)) => {
                 nervix_primitives::select! {
                     result = logical.wait() => result,
-                    () = PhysicalDeadlineCapability::operational().wait_until(physical) => Ok(()),
+                    () = nervix_primitives::declare_timer!(deadline, "The buffered output is due at this physical deadline", PhysicalDeadlineCapability::operational().wait_until(physical)) => Ok(()),
                 }
             }
         }
@@ -445,9 +448,12 @@ pub(super) async fn wait_for_branch_buffer_deadline(
                 .change_context(BranchBufferTimingError::LogicalDeadline)?;
         }
         BranchBufferDeadline::Physical(deadline) => {
-            PhysicalDeadlineCapability::operational()
-                .wait_until(deadline)
-                .await;
+            nervix_primitives::declare_timer!(
+                deadline,
+                "The buffered output is due at this physical deadline",
+                PhysicalDeadlineCapability::operational().wait_until(deadline)
+            )
+            .await;
         }
     }
     Ok(())

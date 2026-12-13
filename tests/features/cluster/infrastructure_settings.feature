@@ -10,12 +10,12 @@ Feature: Declared infrastructure settings
 
   Scenario Outline: A configured handshake capacity is visible on a cluster of <cluster_size>
     Given node-1 starts with interconnect-concurrent-handshakes = 8
-    And node-1 starts with partition-topology-poll-interval = 250ms
+    And node-1 starts with connector-partition-topology-poll-interval = 250ms
     And a <cluster_size> node nervix cluster is started
     Then node "node-<cluster_size>" eventually describes node "node-1" with "interconnect: handshakes=8 queue=1024 stream-window=65536 connection-window=262144 setup=5s backoff=200ms max-backoff=5s jitter-permille=0"
     And the last command output contains
       """
-      partition-topology-poll-interval=250ms
+      connector-partition-topology-poll-interval=250ms
       """
     When 4 domains named "configured_infrastructure" are created on the leader node
     Then within "60s" every node has applied 4 domains named "configured_infrastructure"
@@ -25,16 +25,11 @@ Feature: Declared infrastructure settings
       | 1            |
       | 3            |
 
-  Scenario Outline: Configured gossip and MQTT read-ahead capacities are visible on a cluster of <cluster_size>
+  Scenario Outline: Configured gossip capacities are visible on a cluster of <cluster_size>
     Given node-1 starts with gossip-receive-queue-capacity = 512
     And node-1 starts with gossip-tombstone-grace-period = 90s
-    And node-1 starts with mqtt-read-ahead-headroom = 32
     And a <cluster_size> node nervix cluster is started
     Then node "node-<cluster_size>" eventually describes node "node-1" with "membership: gossip-receive-queue-capacity=512 gossip-tombstone-grace-period=1m 30s"
-    And the last command output contains
-      """
-      mqtt-read-ahead-headroom=32
-      """
     When 2 domains named "configured_membership" are created on the leader node
     Then within "60s" every node has applied 2 domains named "configured_membership"
 
@@ -94,10 +89,10 @@ Feature: Declared infrastructure settings
     And within "6s" node "node-1" reports no scheduled work on "node-2"
 
   Scenario Outline: Local database and resolver capacities are visible on a cluster of <cluster_size>
-    Given node-1 starts with database-cache-bytes = 1MiB
-    And node-1 starts with database-journal-bytes = 64MiB
-    And node-1 starts with database-workers = 1
-    And node-1 starts with database-max-open-files = 64
+    Given node-1 starts with node-database-cache-bytes = 1MiB
+    And node-1 starts with node-database-journal-bytes = 64MiB
+    And node-1 starts with node-database-workers = 1
+    And node-1 starts with node-database-max-open-files = 64
     And node-1 starts with raft-database-cache-bytes = 2MiB
     And node-1 starts with raft-database-journal-bytes = 64MiB
     And node-1 starts with raft-database-workers = 1
@@ -107,7 +102,7 @@ Feature: Declared infrastructure settings
     And node-1 starts with dns-negative-max-ttl = 1s
     And node-1 starts with dns-concurrent-lookups = 8
     And a <cluster_size> node nervix cluster is started
-    Then node "node-<cluster_size>" eventually describes node "node-1" with "database: cache-bytes=1048576 journal-bytes=67108864 workers=1 max-open-files=64"
+    Then node "node-<cluster_size>" eventually describes node "node-1" with "node database: cache-bytes=1048576 journal-bytes=67108864 workers=1 max-open-files=64"
     And node "node-<cluster_size>" eventually describes node "node-1" with "raft database: cache-bytes=2097152 journal-bytes=67108864 workers=1 max-open-files=32"
     And node "node-<cluster_size>" eventually describes node "node-1" with "dns: cache-entries=16 positive-max-ttl=2s negative-max-ttl=1s hook-budget=30s families=dual-stack trust-negative=true concurrent-lookups=8"
     When 2 domains named "configured_stores" are created on the leader node

@@ -79,7 +79,13 @@ impl TransportState {
             nervix_primitives::task::consume_budget().await;
             let addr = attempt.address;
             let share = attempt.budget;
-            match timeout(share, TcpStream::connect(addr)).await {
+            match nervix_primitives::declare_timer!(
+                deadline,
+                "Bounds the wait by the operation's deadline",
+                timeout(share, TcpStream::connect(addr))
+            )
+            .await
+            {
                 Ok(Ok(stream)) => {
                     return Ok(DialedStream { stream, addr });
                 }

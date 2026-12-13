@@ -275,13 +275,7 @@ impl Fixture {
         limits: ClientProducerLimits,
     ) -> (Producer, mpsc::UnboundedReceiver<ClientSubmissionId>) {
         let (clearance_requests, clearances) = mpsc::unbounded_channel();
-        let reservation = ClientProducerBudget::default()
-            .try_reserve(limits.bytes)
-            .assured("an empty node budget holds one producer's bytes");
-        let serving = ProducerServing::Forwarded {
-            _reservation: reservation,
-            clearance_requests,
-        };
+        let serving = ProducerServing::Forwarded { clearance_requests };
         let producer = self
             .attach_serving(fields(&["id"]), limits, serving)
             .await
@@ -880,19 +874,6 @@ async fn an_acknowledgement_without_progress_times_out() {
         outcome,
         ClientSubmissionOutcome::ProcessingFailed(ClientProcessingFailure::AckTimedOut)
     );
-}
-
-#[test]
-fn the_node_budget_refuses_what_it_cannot_hold_and_takes_back_what_it_gave() {
-    let budget = ClientProducerBudget::default();
-    let half = NonZeroU64::new(budget.capacity() / 2).assured("a non-zero half");
-    let first = budget.try_reserve(half).assured("half the budget fits");
-    let second = budget.try_reserve(half).assured("the other half fits");
-    assert!(budget.try_reserve(NonZeroU64::MIN).is_none());
-    drop(first);
-    assert_eq!(budget.reserved(), half.get());
-    drop(second);
-    assert_eq!(budget.reserved(), 0);
 }
 
 #[test]

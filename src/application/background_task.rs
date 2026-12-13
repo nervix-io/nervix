@@ -90,7 +90,12 @@ pub(in crate::application) async fn join_public_listeners(
     shutdown: &ShutdownCoordinator,
 ) -> JoinedListeners {
     let grace_period = shutdown.task_grace_period();
-    let closed_within_grace = nervix_primitives::time::timeout(grace_period, &mut listeners).await;
+    let closed_within_grace = nervix_primitives::declare_timer!(
+        deadline,
+        "Bounds the wait by the operation's deadline",
+        nervix_primitives::time::timeout(grace_period, &mut listeners)
+    )
+    .await;
     let joined = match closed_within_grace {
         Ok(joined) => joined,
         Err(_) => {
@@ -100,8 +105,12 @@ pub(in crate::application) async fn join_public_listeners(
                  them"
             );
             shutdown.cut_connections();
-            let closed_after_cut =
-                nervix_primitives::time::timeout(grace_period, &mut listeners).await;
+            let closed_after_cut = nervix_primitives::declare_timer!(
+                deadline,
+                "Bounds the wait by the operation's deadline",
+                nervix_primitives::time::timeout(grace_period, &mut listeners)
+            )
+            .await;
             match closed_after_cut {
                 Ok(joined) => joined,
                 Err(_) => {
@@ -143,7 +152,12 @@ pub(in crate::application) async fn await_background_task_shutdown(
     task_kind: &'static str,
     grace_period: Duration,
 ) -> ShutdownPhaseOutcome {
-    let joined = nervix_primitives::time::timeout(grace_period, &mut task).await;
+    let joined = nervix_primitives::declare_timer!(
+        deadline,
+        "Bounds the wait by the operation's deadline",
+        nervix_primitives::time::timeout(grace_period, &mut task)
+    )
+    .await;
     match joined {
         Ok(Ok(())) => ShutdownPhaseOutcome::Completed,
         Ok(Err(error)) => {

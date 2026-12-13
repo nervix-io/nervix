@@ -206,8 +206,8 @@ impl IngestorInput {
         }
     }
 
-    /// The refusal of the `RATE LIMIT` this input's body writes, where its entity cannot hold its
-    /// source back in the delivery mode it names. A body that writes none meets no refusal.
+    /// The refusal of the `RATE LIMIT` this input's body writes, where its entity cannot hold or
+    /// throttle a source in the delivery mode it names. A body that writes none meets no refusal.
     pub fn rate_limit_refusal(&self) -> Option<RateLimitRefusal> {
         if self.rate_limits().is_empty() {
             return None;

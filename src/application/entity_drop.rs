@@ -185,7 +185,7 @@ impl SessionServiceImpl {
                 break;
             }
             waiting = still_waiting;
-            sleep(self.cluster_parameters().domain_drain_poll_interval()).await;
+            nervix_primitives::expect_lint!(nervix::undeclared_timer, "The leader asks every node what it discarded until none answers Pending. https://app.clickup.com/t/86bd9gnh3", sleep(self.cluster_parameters().domain_drain_poll_interval())).await;
         }
         for (relay, mut spans) in relay_messages {
             RelayMessageSpan::coalesce(&mut spans);

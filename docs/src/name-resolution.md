@@ -107,7 +107,7 @@ shared C binding always loads the host's `/etc/resolv.conf` and `/etc/hosts`.
 
 ## Node Trace Export
 
-A node provisioned with a collector through `--otel-otlp-endpoint` installs its subscriber and
+A node provisioned with a collector through `--node-trace-export-otlp-endpoint` installs its subscriber and
 batch span exporter before node startup; [Trace Export](node-settings.md#trace-export) lists the
 options. The lazy Tonic 0.14 connector waits for startup to publish the node's resolver. Creating
 the channel performs no lookup or dial. The startup preflight loads DNS before the node binds a
@@ -118,7 +118,7 @@ No second resolver is constructed, and a DNS configuration failure remains a nod
 Every new collector connection uses the node's configuration, hosts snapshot, cache and concurrency
 bound. The endpoint retains its hostname and authority. Waiting for resolver installation stays
 outside the connection timeout so slow startup retains its early spans. Once installed,
-`--otel-trace-export-timeout` bounds DNS and TCP address attempts together, and the request uses
+`--node-trace-export-timeout` bounds DNS and TCP address attempts together, and the request uses
 the same timeout. It defaults to ten seconds. The exporter is the OpenTelemetry protocol crate's
 generated gRPC client: it sends no request metadata, compresses nothing and reads no `OTEL_*`
 variable, so the environment changes neither the timeout nor where the node connects.
@@ -147,7 +147,7 @@ options and environment variables for its own resolver, as
 | --- | --- | --- | --- |
 | `--dns-resolver-config` | `NERVIX_DNS_RESOLVER_CONFIG` | `/etc/resolv.conf` | A `resolv.conf`-format file: its `nameserver` lines, its last `search` or `domain` line, and the `ndots`, `timeout`, `attempts`, and `edns0` options |
 | `--dns-hosts-file` | `NERVIX_DNS_HOSTS_FILE` | `/etc/hosts` | A hosts-format file consulted before DNS |
-| `--dns-name-server` | `NERVIX_DNS_NAME_SERVERS` | none | A name server address with its port, repeatable or comma-separated, that replaces the resolver configuration's `nameserver` lines while the rest of that file still applies |
+| `--dns-name-server` | `NERVIX_DNS_NAME_SERVER` | none | A name server address with its port, repeatable or comma-separated, that replaces the resolver configuration's `nameserver` lines while the rest of that file still applies |
 
 The resolver configuration is read with the C library's grammar:
 
@@ -574,18 +574,16 @@ servers consume the whole budget before a third is asked.
 | Build | Peer names | Connector and client names |
 | --- | --- | --- |
 | Normal | The node's resolver through `PeerResolver::new` | The node's resolver, or the client's own |
-| `turmoil` | `PeerResolver::simulated`, which answers from the simulated host's DNS table through the lookup the primitive boundary offers only in this build | Not part of the simulation |
+| `turmoil` | The node resolver reads the simulated host's DNS table through the primitive boundary | Native sessions and the modeled socket paths use the same simulated resolver |
 | `shuttle` | The production `PeerResolver`, but sockets are Tokio's and outside every model, and a Shuttle execution has no Tokio reactor, so no Shuttle check opens a socket or resolves a name | The same: no Shuttle check opens a connector or a session |
 | `loom` | Not modeled | Not modeled |
 | Browser | The web console runs no interconnect | The browser resolves; `nervix-dns` and Hickory are absent from the web console's dependency graph |
 
-The Turmoil build still compiles `nervix-dns` for its typed failures and its connection budget,
-but it never constructs a resolver, reads a resolver configuration or hosts file, or sends a DNS
-packet, so a simulated host cannot reach the real network and shares no resolver state with another
-host. A simulated name that the table does not hold fails as a name that does not exist, and a
-simulated lookup does not wait on the caller's budget. The simulation therefore exercises the
-production transport over names, while Hickory's protocol, cache and failure handling are checked
-against local DNS authorities outside it, as [Evidence](#evidence) describes.
+The Turmoil build supplies the simulated table as the resolver's configuration and answers
+immediately. A name absent from that table returns the typed name-not-found failure. This covers
+resolution for transport peers and native client sessions on the simulated network. Hickory's
+protocol, cache and failure handling are checked against local DNS authorities outside the
+simulation, as [Evidence](#evidence) describes.
 [Deterministic Interconnect Simulation](./interconnect-simulation.md#sockets-and-dns) owns that
 build.
 

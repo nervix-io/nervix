@@ -215,6 +215,10 @@ impl EmitterTaskEnd for EmitterConnectorContext {
     fn cancellation(&self) -> CancellationToken {
         self.task_end.clone()
     }
+
+    fn client_receive_stop(&self) -> nervix_connector::ClientReceiveStop {
+        self.client_stop.clone()
+    }
 }
 
 impl EmitterBatchFailureHandler for EmitterConnectorContext {

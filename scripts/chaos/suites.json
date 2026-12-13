@@ -698,6 +698,19 @@
           "budget_minutes": 10,
           "note": "budget estimated before the first CI measurement",
           "run": ["prerequisite-refusal"]
+        },
+        {
+          "id": "acknowledgements",
+          "shard": 18,
+          "budget_minutes": 15,
+          "note": "independent source acknowledgements across an oversized relay refusal",
+          "run": ["acknowledgements", "--nodes", "3"]
+        },
+        {
+          "id": "inferencer-errors",
+          "shard": 18,
+          "budget_minutes": 8,
+          "run": ["inferencer-errors", "--nodes", "3"]
         }
       ]
     }

@@ -957,7 +957,7 @@ mod tests {
             partitions,
             retention: partitions.map(|_| PlannedRelayRetention {
                 ttl: std::time::Duration::from_secs(300),
-                max_branches: nonzero!(1024usize),
+                max_branches: nonzero!(1024u64),
             }),
         }
     }

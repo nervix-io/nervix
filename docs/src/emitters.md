@@ -134,7 +134,8 @@ exact-branch compatible with every source. Consequently, an emitter whose inputs
 parametrizers cannot configure one branch-bound dependency or error relay across those inputs.
 
 Nervix applies each source's declared branch TTL and `MAX BRANCHES ... EVICT LRU` to the work
-this emitter still holds for that source, with the branch limit applied per source partition.
+this emitter still holds for that source, each source partition within its share of the branch
+limit.
 Equal keys from different source relays remain separate. An unparametrized source has no branches
 to expire. An upstream relay and another emitter keep their own branch lifetimes. See
 [TTL](relay.md#ttl).
@@ -703,7 +704,7 @@ names the transport owns, `host`, `content-length`, `transfer-encoding`, `connec
 a string literal or `CLIENT SECRET '<key>'`, and what it sends is UTF-8 text with no control
 character but a tab and no space or tab at either end, carried as its exact bytes, non-ASCII
 characters included; an empty value is sent empty. The declared headers use the committed
-`HTTP_HEADER_FIELDS` and `HTTP_HEADER_BYTES` caps, 128 fields and 32 KiB by default, which
+`CONNECTOR_HTTP_REQUEST_MAX_HEADER_FIELDS` and `CONNECTOR_HTTP_REQUEST_MAX_HEADER_BYTES` caps, 128 fields and 32 KiB by default, which
 `CREATE`, `ALTER` and `ALTER CLUSTER SET` hold them to. A refusal names the emitter and the header
 and never quotes a value, such as
 `emitter 'deliver_event' in domain 'shop' cannot use its HEADERS: header 'X-Event' is set more than once`.
@@ -1032,7 +1033,7 @@ BATCH MAX MESSAGES <n> MAX SIZE <bytes>
 ```
 
 `MAX MESSAGES` is the most source records one batch carries, from 1 through the committed
-`MAX_BATCH_MESSAGES` cap (65,536 by default), within the unsigned 32-bit representation. `MAX SIZE` is the
+`EMITTER_BATCH_MAX_MESSAGES` cap (65,536 by default), within the unsigned 32-bit representation. `MAX SIZE` is the
 most bytes its encoded payload may occupy: a positive whole number followed by `B`, `KB`, `KiB`,
 `MB`, `MiB`, `GB`, `GiB`, `TB` or `TiB`. Neither limit has a default, neither may be omitted, and
 neither is derived from the other or from `FLUSH ... MAX BATCH SIZE`, which measures Arrow memory
@@ -2807,6 +2808,12 @@ answer, and a subscription receives what a `NATS STREAM` emitter publishes to it
 either [NATS ingestor](ingestors.md#nats) reads what either emitter publishes to a subject it
 reads.
 
+Both emitters use the client's required [`max_message_size` receive limit](ingestors.md#nats).
+It covers handshake frames, server notices and JetStream replies. If a server sends an incoming
+frame above that limit, the client closes its connection and the emitter stops with a client
+error that reports the two sizes. The JetStream stream's separate rules still govern a publish
+the broker refuses as a record.
+
 Both emitters use `ordered_repeats` with exact names. If `write_header` writes `Trace=one`,
 `Route=blue`, then `Trace=two`, those three headers travel in that order. A name such as `trace`
 is distinct from `Trace`. The stream emitter also writes its JetStream headers as described below.
@@ -2845,7 +2852,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | External code (`error.external_code`) | Not offered: Core NATS answers no publish with a code: the server's notice that it refused a publish carries text only, and a record the client refuses itself carries no code. |
 | ON LOST IN FLIGHT | Required in `MODE NO ACK`, refused elsewhere; the transfer unit is the records one Core NATS write handed to its client before its connection changed or its timeout_ms expired, with no completed flush; actions `RESEND`, `ASSUME DELIVERED`, `FAIL`. |
 | External outcomes | `Authorization Violation`: misconfigured<br>`text containing Permissions Violation for Publish to`: misconfigured<br>`max_payload exceeded`: record rejection |
-| Buffers | commands queued for the connection: driver default, 2048 commands; when full, holds back what fills it |
+| Buffers | one incoming NATS protocol frame, including its line, headers and terminators: set by max_message_size; when exceeded, closes only that peer's session<br>commands queued for the connection: driver default, 2048 commands; when full, holds back what fills it |
 | Network waits | name resolution: unbounded<br>connection: driver default, 5 s per address<br>a core publish and its flush to the client's socket, not a server round trip: `timeout_ms`; unbounded when omitted |
 | Driver limits | Messages above the server's max_payload are rejected. |
 | Stalled-peer checks | `STALLED PEER timeout_ms` |
@@ -2937,7 +2944,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | External code (`error.external_code`) | JetStream API error code: a decimal number, the err_code of the server's JetStream error; for example `10060` |
 | ON LOST IN FLIGHT | Not taken: its statements write no `ON LOST IN FLIGHT`. |
 | External outcomes | `Authorization Violation`: misconfigured<br>`text containing Permissions Violation for Publish to`: misconfigured<br>`text containing Permissions Violation for Subscription to`: misconfigured<br>`10059`: misconfigured<br>`no responders`: misconfigured<br>`10060`: misconfigured<br>`10054`: record rejection<br>`max_payload exceeded`: record rejection |
-| Buffers | commands queued for the connection: driver default, 2048 commands; when full, holds back what fills it<br>PubAck answers awaiting settlement: set by ACK PARALLEL MAX, 1 under ACK SEQUENTIAL; when full, holds back what fills it |
+| Buffers | one incoming NATS protocol frame, including its line, headers and terminators: set by max_message_size; when exceeded, closes only that peer's session<br>commands queued for the connection: driver default, 2048 commands; when full, holds back what fills it<br>PubAck answers awaiting settlement: set by ACK PARALLEL MAX, 1 under ACK SEQUENTIAL; when full, holds back what fills it |
 | Network waits | name resolution: unbounded<br>connection: driver default, 5 s per address<br>the stream lookup: `ACK TIMEOUT`<br>a JetStream acknowledgement: `ACK TIMEOUT` |
 | Driver limits | Messages above the server's max_payload are rejected. |
 | Stalled-peer checks | None: no client deadline key bounds a wait. |
@@ -5051,7 +5058,7 @@ that commit without moving it, so a row waits at most `FLUSH EACH` in memory and
 durations are domain-logical, so a paced domain's `TIME RATE` moves the flush and commit boundaries
 together; the maximum batch and commit sizes, the commit retry backoff, and a drain remain
 independent of domain pace. The temporary-file root defaults to `/tmp` and can be changed with
-`--temp-dir` or `NERVIX_TEMP_DIR`.
+`--node-temp-directory` or `NERVIX_NODE_TEMP_DIRECTORY`.
 
 With `BATCH MAX MESSAGES <n> MAX SIZE <bytes>`, the emitter measures the complete Parquet encoding
 of each candidate file, including its footer, against the table schema it has loaded. It stages

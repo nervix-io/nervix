@@ -251,7 +251,12 @@ impl AdmissionWait {
                 waited: self.policy.wait,
             }));
         }
-        nervix_primitives::time::sleep(self.policy.retry).await;
+        nervix_primitives::expect_lint!(
+            nervix::undeclared_timer,
+            "Converts again what the staging quota refused. https://app.clickup.com/t/86bd5y0r2",
+            nervix_primitives::time::sleep(self.policy.retry)
+        )
+        .await;
         Ok(())
     }
 }
