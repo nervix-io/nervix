@@ -18678,6 +18678,56 @@ async fn given_next_domain_clock_authority_proposal_is_rejected(
         ));
 }
 
+#[when(expr = "node {string} records a departed clock owner for domain {string}")]
+async fn when_a_departed_clock_owner_is_recorded(
+    world: &mut ScenarioWorld,
+    node: String,
+    domain: String,
+) {
+    let node = crate::common::cluster::node_name(&expand_placeholders(world, &node));
+    let domain = nervix_models::DomainName::parse(&expand_placeholders(world, &domain))
+        .assured("the scenario domain is a valid name");
+    world
+        .fault_injection
+        .assign_clock_to_departed_node(&node, domain)
+        .await
+        .unwrap_or_else(|error| panic!("could not record the departed clock owner: {error:#}"));
+}
+
+#[then(
+    expr = "within {string} node {string} records a live clock owner for domain {string} after \
+            its refused proposal"
+)]
+async fn then_refused_clock_owner_is_replaced(
+    world: &mut ScenarioWorld,
+    duration: String,
+    node: String,
+    domain: String,
+) {
+    let limit = parse_duration_text(&duration).assured("the scenario duration is valid");
+    let node = crate::common::cluster::node_name(&expand_placeholders(world, &node));
+    let domain = nervix_models::DomainName::parse(&expand_placeholders(world, &domain))
+        .assured("the scenario domain is a valid name");
+    let replacement = nervix_primitives::time::timeout(
+        limit,
+        world
+            .fault_injection
+            .wait_for_live_clock_owner(&node, &domain),
+    )
+    .await;
+    assert!(
+        !world
+            .fault_injection
+            .domain_clock_authority_proposal_rejection_is_armed(&node),
+        "the clock move did not exercise its armed refusal"
+    );
+    assert!(
+        replacement.is_ok(),
+        "node '{node}' did not commit a live clock owner for '{domain}' within {limit:?} after \
+         the refusal"
+    );
+}
+
 #[then(
     expr = "within {string} domain clock progress for domain {string} reaches the delivery pause"
 )]

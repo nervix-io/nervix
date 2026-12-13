@@ -827,7 +827,7 @@ Choose checks relevant to the configured graph:
   `DESCRIBE EMITTER` inspect runtime state and edge metrics. `SHOW INGESTORS;` lists every ingestor
   with the connector and entity it reads (`from=<CONNECTOR> <ENTITY>`), its owner and state, and a
   client ingestor's admission, producers, outstanding batches and bytes, and admitted batches. A
-  client emitter's description also counts active consumers, forwarded credit and retained output,
+  client emitter's description also counts active and forwarded consumers and retained output,
   incomplete application batches, retries, ACKs and rejections.
 - Read `Ingestors` and `Emitters` for the `SHOW INGESTORS`, `SHOW EMITTERS` and `DESCRIBE`
   inspection contracts, including effective options versus canonical `SHOW CREATE` configuration.
@@ -935,6 +935,9 @@ Choose checks relevant to the configured graph:
   `does not exist` refusal means the cluster has no such domain, not that the node restarted.
 - `nervix-cli --domain <domain> domain-clock` follows that clock from a shell until Ctrl-C, or until
   the server ends the attachment, printing the attach reply, state changes, and tick lines.
+- When a clock loses its owner, first check cluster leadership and the domain's status. A refused
+  clock move waits for the event that lets the leader try again. See
+  [Domain Clock](../../../../docs/src/domain-clock.md) for authority recovery and progress delivery.
 - A host using the shared C binding executes attach and detach through `nx_session_execute`, reads
   the clock the attach reported, generation and paced mapping included, with
   `nx_session_domain_clock` before it uses a tick, and reads later states and ticks with
