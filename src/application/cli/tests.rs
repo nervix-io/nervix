@@ -10,6 +10,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
+    net::SocketAddr,
     time::Duration,
 };
 
@@ -19,6 +20,7 @@ use ubyte::ByteUnit;
 use super::*;
 use crate::application::{
     cli_values::{HumanBytes, HumanDuration},
+    node_identity::NodeIdentity,
     test_fixtures::test_args,
 };
 
@@ -189,22 +191,22 @@ const SETTING_NAMES: [&str; 249] = [
     "execution-bulk-chunk-bytes",
     "execution-async-worker-threads",
     "execution-thread-stack-bytes",
-    "listener-max-connections",
-    "listener-header-bytes",
-    "listener-max-headers",
-    "listener-buffer-bytes",
-    "listener-header-timeout",
-    "listener-tls-timeout",
-    "listener-idle-timeout",
+    "public-listener-max-connections",
+    "public-listener-http1-max-header-bytes",
+    "public-listener-http1-max-headers",
+    "public-listener-http1-buffer-bytes",
+    "public-listener-http1-request-head-timeout",
+    "public-listener-tls-handshake-timeout",
+    "public-listener-io-idle-timeout",
     "listener-accept-retry-delay",
-    "listener-http-keepalive",
-    "http-body-bytes",
-    "http-body-copy-bytes",
-    "http-body-timeout",
-    "http-refusal-drain-timeout",
-    "websocket-message-bytes",
-    "websocket-frame-bytes",
-    "websocket-write-buffer-bytes",
+    "public-listener-http1-keepalive",
+    "endpoint-http-max-request-body-bytes",
+    "endpoint-http-request-body-copy-unit-bytes",
+    "endpoint-http-request-body-timeout",
+    "public-listener-http1-refusal-drain-timeout",
+    "endpoint-websocket-max-message-bytes",
+    "endpoint-websocket-max-frame-bytes",
+    "public-listener-websocket-write-buffer-bytes",
     "client-session-grpc-server-max-header-list-bytes",
     "client-session-grpc-server-max-handlers-per-connection",
     "client-session-grpc-server-request-handler-timeout",
@@ -216,9 +218,9 @@ const SETTING_NAMES: [&str; 249] = [
     "client-session-grpc-server-max-error-reset-streams",
     "client-session-grpc-server-keepalive-ping-interval",
     "client-session-grpc-server-keepalive-ping-timeout",
-    "listener-tcp-keepalive-time",
-    "listener-tcp-keepalive-interval",
-    "listener-tcp-keepalive-retries",
+    "public-listener-tcp-keepalive-idle-time",
+    "public-listener-tcp-keepalive-probe-interval",
+    "public-listener-tcp-keepalive-probe-count",
     "ownership-forced-recovery-budget",
     "ownership-handoff-poll-interval",
     "entity-gate-poll-interval",
@@ -633,6 +635,68 @@ fn every_server_option_reads_the_environment_variable_its_name_gives() {
         checked > SETTING_NAMES.len(),
         "the provisioning options are checked beside the settings"
     );
+}
+
+#[test]
+fn endpoint_addresses_keep_their_defaults_and_accept_distinct_overrides() {
+    let defaults = NodeIdentity::try_from(test_args(&[]).node)
+        .assured("the default endpoint addresses are valid");
+    assert_eq!(
+        defaults.http_listen_addr,
+        SocketAddr::from(([0, 0, 0, 0], 8080))
+    );
+    assert_eq!(
+        defaults.https_listen_addr,
+        SocketAddr::from(([0, 0, 0, 0], 8443))
+    );
+
+    let args = test_args(&[
+        "--endpoint-http-listen-addr",
+        "127.0.0.1:47400",
+        "--endpoint-https-listen-addr",
+        "[::1]:47401",
+    ]);
+    let identity = NodeIdentity::try_from(args.node)
+        .assured("the endpoint addresses use valid socket address syntax");
+    assert_eq!(
+        identity.http_listen_addr,
+        SocketAddr::from(([127, 0, 0, 1], 47400))
+    );
+    assert_eq!(
+        identity.https_listen_addr,
+        SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], 47401))
+    );
+}
+
+#[test]
+fn shared_listener_help_identifies_the_services_each_setting_reaches() {
+    let command = Args::command();
+    for (name, scopes) in [
+        (
+            "public-listener-http1-refusal-drain-timeout",
+            &["HTTP endpoint", "web console", "observability"][..],
+        ),
+        (
+            "public-listener-websocket-write-buffer-bytes",
+            &["graph endpoint", "web console"],
+        ),
+        (
+            "listener-accept-retry-delay",
+            &["public and interconnect listeners"],
+        ),
+    ] {
+        let argument = command
+            .get_arguments()
+            .find(|arg| arg.get_long() == Some(name))
+            .assured("every named setting is a server option");
+        let help = argument
+            .get_help()
+            .assured("each shared setting explains its scope")
+            .to_string();
+        for scope in scopes {
+            assert!(help.contains(scope), "{name} help names {scope}");
+        }
+    }
 }
 
 #[test]

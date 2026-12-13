@@ -305,10 +305,12 @@ workflow can update `al2023-latest`. They run for image-building pull requests f
 and manual builds; a pull request marked `no-docker` builds no image and runs no deployment check.
 
 Each check resolves the server image built by that run and the published operator image to registry
-digests, records the chart and example's `main` revision, and changes only the example's server
+digests, records the chart and example's revision, and changes only the example's server
 image. It waits for user initialization, all three pods running that exact image, and a leader with
 three Raft voters reported by `SHOW CLUSTER STATUS` through the bootstrap NodePort. The CLI comes
-from the tested server image. Through `DESCRIBE CLUSTER`, the check requires the example's replica
+from the tested server image. It checks that each pod answers HTTP on endpoint port 8080 and accepts
+TCP on endpoint port 8443. A graph must configure a TLS virtual host before port 8443 can complete
+a TLS handshake. Through `DESCRIBE CLUSTER`, the check requires the example's replica
 count of 2 to be committed and running at its committed revision on all three nodes. It then
 reads `SHOW NODES FORMAT JSON;` and compares every live node's committed tags with the merged
 common and per-node tags in the example. It deletes the bootstrap pod and waits for a new pod
@@ -316,7 +318,7 @@ identity on the same persistent volume claim and all three pods ready on the tes
 checks three-voter membership, the same replica policy revision and the same tags again. A missing
 node, missing or different tag, unapplied parameter value or changed policy revision fails the check.
 
-The workflow retains image identities, Kubernetes observations, policy descriptions and node tag
+The workflow retains image identities, Kubernetes observations, endpoint port checks, policy descriptions and node tag
 reports before and after the restart, the expected tags, the recorded revision and pod and volume
 claim identities, command output, and current and previous pod logs. The check deletes its
 minikube profile after success, failure or cancellation.
