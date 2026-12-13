@@ -23,7 +23,8 @@ Feature: Pulsar ingestion
         CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_pulsar_notifications;
         CREATE PULSAR CLIENT pulsar_main
         CONFIG {
-          'addr' = '{{pulsar_addr}}'
+          'addr' = '{{pulsar_addr}}',
+          'max_message_size' = 1048576
         };
         CREATE PULSAR TOPIC INGESTOR pulsar_notifications
         FROM pulsar_main TOPIC 'notifications_{{test_id}}' SUBSCRIPTION 'nervix_cucumber_{{test_id}}' OWNED BY INGESTOR START AT EARLIEST TYPE SHARED INSTANCES <instances> MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 5s
@@ -77,7 +78,8 @@ Feature: Pulsar ingestion
       CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE PULSAR CLIENT pulsar_main
       CONFIG {
-        'addr' = '{{pulsar_addr}}'
+        'addr' = '{{pulsar_addr}}',
+        'max_message_size' = 1048576
       };
       CREATE PULSAR TOPIC INGESTOR pulsar_notifications
       FROM pulsar_main TOPIC 'notifications_modes_{{test_id}}' SUBSCRIPTION 'nervix_cucumber_modes_{{test_id}}' OWNED BY INGESTOR START AT EARLIEST TYPE SHARED MODE <mode>
@@ -140,7 +142,8 @@ Feature: Pulsar ingestion
         CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_pulsar_notifications;
         CREATE PULSAR CLIENT pulsar_main
         CONFIG {
-          'addr' = '{{pulsar_addr}}'
+          'addr' = '{{pulsar_addr}}',
+          'max_message_size' = 1048576
         };
         CREATE PULSAR TOPIC INGESTOR pulsar_notifications
         FROM pulsar_main TOPIC 'notifications_reconnect_{{test_id}}' SUBSCRIPTION 'nervix_cucumber_reconnect_{{test_id}}' OWNED BY INGESTOR START AT EARLIEST TYPE SHARED MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 5s
@@ -192,7 +195,7 @@ Feature: Pulsar ingestion
       CREATE WIRE JSON SCHEMA notification_wire MODE STRICT (user_id integer);
       CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
       CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
-      CREATE PULSAR CLIENT pulsar_ingress CONFIG {'addr' = '{{pulsar_stallable_addr}}'};
+      CREATE PULSAR CLIENT pulsar_ingress CONFIG {'addr' = '{{pulsar_stallable_addr}}', 'max_message_size' = 1048576};
       CREATE SUBSCRIPTION notifications_subscription TO notifications;
       START;
       """
@@ -253,10 +256,12 @@ Feature: Pulsar ingestion
         TO SCHEMA notification;
       CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE PULSAR CLIENT pulsar_ingress CONFIG {
-        'addr' = '{{pulsar_stallable_addr}}'
+        'addr' = '{{pulsar_stallable_addr}}',
+        'max_message_size' = 1048576
       };
       CREATE PULSAR CLIENT pulsar_egress CONFIG {
-        'addr' = '{{pulsar_addr}}'
+        'addr' = '{{pulsar_addr}}',
+        'max_message_size' = 1048576
       };
       CREATE PULSAR TOPIC INGESTOR confirmed_notifications
         FROM pulsar_ingress TOPIC 'confirmed_acks_in_{{test_id}}'
@@ -338,10 +343,12 @@ Feature: Pulsar ingestion
         TO SCHEMA notification;
       CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE PULSAR CLIENT pulsar_ingress CONFIG {
-        'addr' = '{{pulsar_stallable_addr}}'
+        'addr' = '{{pulsar_stallable_addr}}',
+        'max_message_size' = 1048576
       };
       CREATE PULSAR CLIENT pulsar_egress CONFIG {
-        'addr' = '{{pulsar_addr}}'
+        'addr' = '{{pulsar_addr}}',
+        'max_message_size' = 1048576
       };
       CREATE PULSAR TOPIC INGESTOR rejected_notifications
         FROM pulsar_ingress TOPIC 'unsent_redeliveries_in_{{test_id}}'

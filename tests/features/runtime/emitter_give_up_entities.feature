@@ -33,7 +33,7 @@ Feature: Every emitter entity gives up its rows once GIVE UP AFTER passes
       CREATE KAFKA CLIENT kafka_down CONFIG {
         'bootstrap.servers' = '127.0.0.1:1', 'socket.timeout.ms' = '1000'
       };
-      CREATE PULSAR CLIENT pulsar_down CONFIG { 'addr' = 'pulsar://127.0.0.1:1' };
+      CREATE PULSAR CLIENT pulsar_down CONFIG { 'addr' = 'pulsar://127.0.0.1:1', 'max_message_size' = 1048576 };
       CREATE RABBITMQ CLIENT rabbitmq_down CONFIG {
         'addr' = 'amqp://127.0.0.1:1', 'connect_timeout_ms' = '1000'
       };

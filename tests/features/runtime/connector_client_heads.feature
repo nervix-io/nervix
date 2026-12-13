@@ -23,8 +23,8 @@ Feature: Connector names head client definitions
       | cluster_size | connector    | pool                  | config                                                                                                                                  |
       | 1            | KAFKA        |                       | 'bootstrap.servers' = '127.0.0.1:9092'                                                                                                  |
       | 3            | KAFKA        |                       | 'bootstrap.servers' = '127.0.0.1:9092'                                                                                                  |
-      | 1            | PULSAR       |                       | 'addr' = 'pulsar://127.0.0.1:6650'                                                                                                      |
-      | 3            | PULSAR       |                       | 'addr' = 'pulsar://127.0.0.1:6650'                                                                                                      |
+      | 1            | PULSAR       |                       | 'addr' = 'pulsar://127.0.0.1:6650', 'max_message_size' = 1048576                                                                        |
+      | 3            | PULSAR       |                       | 'addr' = 'pulsar://127.0.0.1:6650', 'max_message_size' = 1048576                                                                        |
       | 1            | HTTP         |                       | 'endpoint' = 'http://127.0.0.1:19080', 'timeout_ms' = 5000                                                                              |
       | 3            | HTTP         |                       | 'endpoint' = 'http://127.0.0.1:19080', 'timeout_ms' = 5000                                                                              |
       | 1            | SENTRY       |                       | 'dsn' = 'http://public@127.0.0.1:8000/1', 'timeout_ms' = 5000                                                                           |

@@ -708,10 +708,16 @@ mod tests {
             labels: Default::default(),
             name: client_name.clone(),
             mount: None,
-            config: vec![nervix_models::ClientConfigEntry {
-                key: "addr".to_string(),
-                value: addr.to_string(),
-            }]
+            config: vec![
+                nervix_models::ClientConfigEntry {
+                    key: "addr".to_string(),
+                    value: addr.to_string(),
+                },
+                nervix_models::ClientConfigEntry {
+                    key: nervix_models::PULSAR_MAX_MESSAGE_SIZE_KEY.to_string(),
+                    value: "5242880".to_string(),
+                },
+            ]
             .into(),
         });
         let entity = IngestorEntity::Pulsar(PulsarIngestor::Topic(PulsarTopicIngestor {

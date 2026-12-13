@@ -291,6 +291,7 @@ mod process_cluster;
 mod processor_state_inspection;
 mod pulsar_delivery;
 mod pulsar_emission;
+mod pulsar_frame_limit;
 mod pulsar_metadata;
 mod pulsar_outcomes;
 mod pulsar_producers;
@@ -299,6 +300,7 @@ mod pulsar_subscription_types;
 mod pulsar_subscriptions;
 mod rabbitmq_access;
 mod rabbitmq_envelope;
+mod rabbitmq_no_ack_window;
 mod rabbitmq_properties;
 mod redis_tls;
 mod relay_partitions;
@@ -1595,6 +1597,20 @@ async fn configure_stallable_tcp_endpoint(
     endpoint_key: &str,
     placeholder: &str,
 ) {
+    configure_stallable_tcp_endpoint_sending_through(world, name, endpoint_key, placeholder, None)
+        .await;
+}
+
+/// A stallable endpoint named `name` in front of `endpoint_key`, whose address replaces the
+/// dependency's in `placeholder`. With `send_buffer`, its connections to its clients send through
+/// a socket buffer of that many bytes.
+async fn configure_stallable_tcp_endpoint_sending_through(
+    world: &mut ScenarioWorld,
+    name: &str,
+    endpoint_key: &str,
+    placeholder: &str,
+    send_buffer: Option<u32>,
+) {
     let endpoint = world
         .dependencies
         .endpoints()
@@ -1609,9 +1625,12 @@ async fn configure_stallable_tcp_endpoint(
     let target_port = endpoint_url
         .port()
         .unwrap_or_else(|| panic!("{name} endpoint '{endpoint}' has no explicit port"));
-    let proxy = match name {
-        "pulsar" => StallableTcpProxy::start_pulsar(target_host, target_port).await,
-        _ => StallableTcpProxy::start(target_host, target_port).await,
+    let proxy = match (name, send_buffer) {
+        ("pulsar", _) => StallableTcpProxy::start_pulsar(target_host, target_port).await,
+        (_, Some(bytes)) => {
+            StallableTcpProxy::start_with_send_buffer(target_host, target_port, bytes).await
+        }
+        (_, None) => StallableTcpProxy::start(target_host, target_port).await,
     }
     .unwrap_or_else(|error| panic!("failed to start {name} stallable TCP endpoint: {error}"));
     endpoint_url
@@ -2086,6 +2105,24 @@ async fn then_the_stallable_endpoint_accepted_connection_after(
         humantime::format_duration(measured),
         humantime::format_duration(minimum)
     );
+}
+
+/// A client that stopped opens no other connection through the endpoint: the step holds the
+/// endpoint to the connections it accepted so far. That connection must never arrive, so the window
+/// only strengthens the assertion.
+#[then(expr = "the stallable endpoint {string} accepts no further connection within {string}")]
+async fn then_the_stallable_endpoint_accepts_no_further_connection(
+    world: &mut ScenarioWorld,
+    name: String,
+    window: String,
+) {
+    let accepted = world
+        .stallable_tcp_proxies
+        .get(&name)
+        .unwrap_or_else(|| panic!("no endpoint '{name}' was stood"))
+        .accepted_connections()
+        .len();
+    then_the_stallable_endpoint_accepts_no_connection_beyond(world, name, accepted, window).await;
 }
 
 /// A client that keeps a fixed number of connections to the endpoint opens no other one. That
@@ -25402,7 +25439,7 @@ impl UnacknowledgedSourceFixture {
             Self::Pulsar => {
                 r#"
       CREATE PULSAR CLIENT unacknowledged_client CONFIG {
-        'addr' = '{{pulsar_addr}}'
+        'addr' = '{{pulsar_addr}}', 'max_message_size' = 1048576
       };"#
             }
             Self::RabbitMq => {

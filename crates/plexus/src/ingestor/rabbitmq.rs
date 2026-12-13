@@ -73,7 +73,7 @@ impl NamedDelivery for RabbitMqIngestMode {
 }
 
 /// `FROM <client> QUEUE '<queue>' [INSTANCES <n>] MODE … [RATE LIMIT …] ON QUIESCE SUSPEND`, whose
-/// `RATE LIMIT` an acknowledging mode alone takes.
+/// `RATE LIMIT` every mode takes.
 pub(super) fn queue_body<'src>()
 -> impl Parser<'src, &'src [Token], RabbitMqQueueIngestor, extra::Err<ParseError<'src>>> + Clone {
     client_ref()
