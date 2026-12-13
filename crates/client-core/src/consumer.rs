@@ -570,8 +570,7 @@ impl ConsumerHandle {
             }
             EmitterOpenRefusal::EndpointUnavailable
             | EmitterOpenRefusal::TooManyConsumers
-            | EmitterOpenRefusal::SessionCapacityExhausted
-            | EmitterOpenRefusal::NodeCapacityExhausted => None,
+            | EmitterOpenRefusal::SessionCapacityExhausted => None,
         };
         if let Some(reason) = terminal {
             state.phase = ConsumerPhase::ReopenRequired(reason);

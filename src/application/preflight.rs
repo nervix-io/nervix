@@ -3,13 +3,14 @@
 //! Layer: edges.
 //!
 //! - **Owns.** The startup preflight: building the executor from limits validated together, the
-//!   node's memory limit against its memory budgets and its memory-pressure watermark, its database
-//!   and temporary directories, the quotas their volume must hold and the restore staging quota it
-//!   resolves against that volume, loading its resolver, and, once every check passed, detecting
-//!   the node's properties, which never refuses the start; then the checks of the selected
-//!   bootstrap or committed policy against this run's claim and health-probe interval.
-//! - **Depends on.** The executor's configuration, the settings groups it checks, the capacity
-//!   detection, the node's detection input, and the resolver's loader.
+//!   node's relay bounds against the smallest client link frame, its memory limit against its
+//!   memory budgets and its memory-pressure watermark, its database and temporary directories, the
+//!   quotas their volume must hold and the restore staging quota it resolves against that volume,
+//!   loading its resolver, and, once every check passed, detecting the node's properties, which
+//!   never refuses the start; then the checks of the selected bootstrap or committed policy
+//!   against this run's claim and health-probe interval.
+//! - **Depends on.** The executor's configuration, the settings groups it checks, the client link
+//!   bounds, the capacity detection, the node's detection input, and the resolver's loader.
 //! - **Must not know.** What the node runs once it has started.
 
 #![cfg_attr(
@@ -33,7 +34,10 @@ use thiserror::Error;
 use tracing::{Instrument as _, info};
 use ubyte::ByteUnit;
 
-use super::{NodeDetection, NodeSettings, startup::STORAGE_JOB_RESERVATION_BYTES};
+use super::{
+    NodeDetection, NodeSettings, client_link_bounds::ClientLinkBounds,
+    startup::STORAGE_JOB_RESERVATION_BYTES,
+};
 use crate::{
     capacity::{DetectedMemory, MemoryLimit, NodeMemory, VolumeCapacityError, volume_capacity},
     memory_pressure::MemoryHighWatermark,
@@ -70,6 +74,8 @@ pub enum PreflightError {
     ListenerLimits,
     #[error("the peer receive bounds do not fit the resolved executor")]
     PeerReceiveLimits,
+    #[error("the relay bounds cannot carry the frames of a forwarded producer or consumer")]
+    ClientLinkFrames,
     #[error("the native runtime capacities do not fit the node")]
     RuntimeCapacity,
     #[error("the committed runtime deadlines exceed this node’s shutdown timeout")]
@@ -143,6 +149,8 @@ pub(in crate::application) struct PreflightOutcome {
     pub(in crate::application) data_plane: nervix_models::DataPlaneSettings,
     pub(in crate::application) properties: nervix_models::NodeProperties,
     pub(in crate::application) peer_receive: nervix_interconnect::PeerReceiveSettings,
+    /// What the node's client link frames carry within its relay bounds.
+    pub(in crate::application) client_links: ClientLinkBounds,
     pub(in crate::application) memory_pressure: crate::memory_pressure::MemoryPressureSettings,
     /// The restore staging the node's state store may hold, resolved against the database volume.
     pub(in crate::application) restore_staging_max_bytes: ByteUnit,
@@ -276,6 +284,11 @@ impl Preflight<'_> {
             .peer_receive
             .resolve(executor.limits())
             .change_context(PreflightError::PeerReceiveLimits)?;
+        let client_links = ClientLinkBounds::new(
+            executor.limits().relay_encoded_bytes,
+            *peer_receive.relay_batch_bytes.value(),
+        )
+        .change_context(PreflightError::ClientLinkFrames)?;
         let node_database = self.settings.node_database.capabilities(cpu_count);
         let consensus_database = self.settings.consensus_database.capabilities(cpu_count);
         let mut budget_bytes = budgets.as_u64();
@@ -388,6 +401,7 @@ impl Preflight<'_> {
             data_plane,
             properties,
             peer_receive,
+            client_links,
             memory_pressure,
             restore_staging_max_bytes,
         })

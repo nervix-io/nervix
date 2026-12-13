@@ -356,12 +356,11 @@ Feature: Client ingestors
       | WebSocket session "app" | 1            |
 
   # A node limited to 1 GiB of memory once allowed its producers 32 MiB of windows in total, and
-  # refused every producer beyond that with "node capacity exhausted". A window reserves nothing
-  # now: each batch is granted credit once the node has reserved memory for it in Data, as new work
-  # from a source, here a small Data of 192 MiB, just above the two largest relay operations Data
-  # must hold. The scenario sets Data rather than the node's memory, whose memory-pressure watermark
-  # in-process nodes would compare with the whole test process, and would then suspend the
-  # ingestor.
+  # refused every producer beyond that. A window reserves nothing now: each batch is granted
+  # credit once the node has reserved memory for it in Data, as new work from a source, here a
+  # small Data of 192 MiB, just above the two largest relay operations Data must hold. The scenario
+  # sets Data rather than the node's memory, whose memory-pressure watermark in-process nodes would
+  # compare with the whole test process, and would then suspend the ingestor.
   @client_ingestor
   Scenario Outline: Producers whose windows together exceed what a small node once allowed all open and deliver
     Given HTTP receiver "emitter" is running

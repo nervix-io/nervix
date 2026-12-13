@@ -149,6 +149,7 @@ mod cli_completions;
 mod cli_values;
 mod client_consumers;
 mod client_description;
+mod client_link_bounds;
 mod client_producers;
 mod client_traffic;
 mod cluster_description;
@@ -482,6 +483,7 @@ impl Application {
             data_plane,
             properties,
             peer_receive,
+            client_links,
             memory_pressure,
             restore_staging_max_bytes,
         } = match preflight {
@@ -1087,12 +1089,14 @@ impl Application {
                     interconnect.clone(),
                     consensus.proposer().local_node_id().clone(),
                     settings.operational.links,
+                    client_links,
                 ),
                 client_consumers: ClientConsumerRouter::new(
                     runtime.clone(),
                     interconnect.clone(),
                     consensus.proposer().local_node_id().clone(),
                     settings.operational.links,
+                    client_links,
                 ),
                 service_tasks: ServiceTasks::default(),
                 authentication_pacing: SessionServiceImpl::new_authentication_pacing(

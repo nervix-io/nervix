@@ -158,7 +158,10 @@ watermarks follow from the same memory:
 | Largest bulk chunk the node accepts from a peer | `--interconnect-bulk-chunk-bytes` | The node's own bulk chunk |
 | Memory-pressure high and low watermarks | `--memory-high-watermark`, `--memory-low-watermark` | 7/8 and 3/4 of memory |
 
-A peer receive bound given explicitly cannot exceed the node's own operation limit. The watermarks
+A peer receive bound given explicitly cannot exceed the node's own operation limit. The relay
+encoded limit and the relay batch bound must each carry one frame of a producer or consumer
+forwarded between nodes, at least 144 bytes, or the node refuses to start
+([The Startup Preflight](node-settings.md#the-startup-preflight)). The watermarks
 are given together or not at all, the low one below the high one, and the high one within known memory; an explicit pair keeps its exact values.
 They govern the bytes the node's allocator reports allocated, pausing every ingestor at the high
 watermark until allocation falls to the low one, and reserve nothing.
