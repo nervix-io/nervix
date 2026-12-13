@@ -500,11 +500,12 @@ again. The initial membership, scheduling, health and resource pass delays deriv
 round. Derived values have no independent flag.
 
 Local transaction-application and gate release/engagement retries, clock-progress delivery,
-clock authority reassignment, backup retries and restore conversion admission have their own
+backup retries and restore conversion admission have their own
 `--control-plane-*` capabilities. Their defaults are 100ms for transaction application and for
-gate release and engagement, 200ms for clock progress and for clock authority reassignment
-(`--control-plane-domain-clock-authority-retry-interval`), 50ms for backups, and a 30s restore
+gate release and engagement, 200ms for clock progress, 50ms for backups, and a 30s restore
 conversion wait retried every 50ms. A change to the Raft heartbeat changes none of them.
+Clock authority reassignment wakes on changes in consensus, membership and committed domain
+state. See [Domain Clock](./domain-clock.md) for clock moves and progress delivery.
 `--control-plane-runtime-state-retry-interval` keeps runtime admission, installation and node
 capability publication retries at 500ms by default, independently of the Raft heartbeat. A node
 may tune that retry without changing the cluster's consensus prerequisite.

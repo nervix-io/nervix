@@ -152,6 +152,7 @@ mod retention;
 mod schedule_records;
 mod settings;
 mod snapshot;
+mod write_readiness;
 pub use command_execution::{
     CommandExecution, CommandExecutionAdmissionError, CommandExecutionAdmissionPolicy,
     CommandExecutionDiagnostic, CommandExecutionDisposition, CommandExecutionEffect,
@@ -198,6 +199,7 @@ pub use settings::{
     RetentionInterval, SnapshotTransferTimeout, StateMachineChannelCapacity,
 };
 pub use snapshot::{SealedSnapshot, SnapshotRetention};
+pub use write_readiness::WritableTenure;
 mod storage;
 mod storage_fault;
 mod transaction_plan;
@@ -2709,6 +2711,21 @@ pub struct RaftTopologyWatcher {
 }
 
 impl RaftTopologyWatcher {
+    /// The current leader and term once this node has durably recorded its election.
+    pub fn leader_tenure(&self) -> Option<LeaderTenure> {
+        let observed = self.state.borrow_watched();
+        let elected = observed.vote.leader_id();
+        if !observed.vote.is_committed()
+            || observed.current_leader.as_ref() != Some(&elected.node_id)
+        {
+            return None;
+        }
+        Some(LeaderTenure {
+            leader_id: elected.node_id.clone(),
+            term: elected.term,
+        })
+    }
+
     /// Wait for a server-state change, returning `false` after the Raft core has stopped.
     pub async fn changed(&mut self) -> bool {
         match self.state.changed().await {
@@ -2795,6 +2812,8 @@ pub struct Administrator {
 
 struct ConsensusState {
     raft: NervixRaft,
+    /// Wakes proposal waiters for a change in the local leader's quorum evidence.
+    write_lease_updates: watch::Receiver<()>,
     #[cfg(feature = "turmoil")]
     simulation_seed: u64,
     // The Raft runtime independently owns the store as both log storage and state machine.
@@ -3416,10 +3435,13 @@ impl Consensus {
             .await
             .map_err(|error| Report::new(error).change_context(ConsensusError::Startup))?;
         let events = ConsensusEvents::new(*settings.operations.event_capacity.value());
-        let metrics_raft = raft.clone();
+        let mut rx = raft.metrics();
+        let metrics_node = settings.node_id.clone();
+        let mut write_lease =
+            write_readiness::WriteLeaseSignal::observed(&rx.borrow_watched(), &metrics_node);
+        let (write_lease_wake, write_lease_updates) = watch::channel(());
         let metrics_events = events.clone();
         let metrics_task = nervix_primitives::task::spawn(async move {
-            let mut rx = metrics_raft.metrics();
             let mut last_transition = None;
             loop {
                 nervix_primitives::task::consume_budget().await;
@@ -3427,6 +3449,8 @@ impl Consensus {
                     break;
                 }
                 let metrics = rx.borrow_watched().clone();
+                write_readiness::WriteLeaseSignal::observed(&metrics, &metrics_node)
+                    .publish(&mut write_lease, &write_lease_wake);
                 let transition = RaftTransition {
                     state: format!("{:?}", metrics.state),
                     term: metrics.current_term,
@@ -3460,6 +3484,7 @@ impl Consensus {
         let consensus = Self {
             inner: Arc::new(ConsensusState {
                 raft,
+                write_lease_updates,
                 #[cfg(feature = "turmoil")]
                 simulation_seed: settings.simulation_seed,
                 store,
@@ -4371,6 +4396,15 @@ impl Observer {
 }
 
 impl Proposer {
+    /// After a full-log refusal, wait for durable reclamation to make another attempt useful.
+    pub async fn wait_for_log_room(&self) {
+        self.inner
+            .store
+            .retained_log_size()
+            .wait_for_room(self.inner.raft_retention.retained_log_cap_bytes)
+            .await;
+    }
+
     fn applied_response(response: ConsensusResponse) -> error_stack::Result<(), ConsensusError> {
         match response {
             ConsensusResponse::Applied => Ok(()),

@@ -67,6 +67,9 @@ use crate::{
     storage_fault::{StorageBoundary, StorageFault},
 };
 
+mod log_size;
+use log_size::RetainedLogSize;
+
 /// Consensus storage as opening it found the database, before anything it holds is published.
 struct OpenedStore {
     store: FjallStore,
@@ -110,7 +113,7 @@ const KEY_LAST_PURGED: &[u8] = b"last_purged";
 /// And Replication chapter states the convention.
 macro_rules! consensus_keyspace_name {
     ($role:literal) => {
-        concat!("raft_", "a436156830e0641c", "_", $role)
+        concat!("raft_", "8865733be273c2b6", "_", $role)
     };
 }
 
@@ -286,7 +289,7 @@ fn keyspace_options() -> KeyspaceCreateOptions {
 #[derive(Debug, Clone, Archive, Serialize, Deserialize)]
 #[repr(u8)]
 enum StateEncoding {
-    ClusterState = 85,
+    ClusterState = 86,
 }
 
 #[derive(Debug)]
@@ -843,7 +846,7 @@ pub(super) struct StoreState {
     log_bytes_since_snapshot: AtomicU64,
     /// Encoded value bytes held by the current Raft log. The ordered storage worker updates this
     /// with each append, purge and truncation; opening the store rebuilds it from the log.
-    retained_log_bytes: AtomicU64,
+    retained_log: RetainedLogSize,
     pub(super) applied_tx: watch::Sender<u64>,
     pub(super) schedule_tx: watch::Sender<u64>,
     pub(super) domain_tx: watch::Sender<u64>,
@@ -1076,13 +1079,12 @@ impl StoreInner {
 
     fn commit_append_batch(&self, batch: DurableBatch<'_>, encoded_bytes: u64) -> io::Result<()> {
         let retained_log_bytes = self
-            .retained_log_bytes
-            .load(Ordering::Relaxed)
+            .retained_log
+            .bytes()
             .checked_add(encoded_bytes)
             .ok_or_else(|| io::Error::other(StorageFailure::Capacity))?;
         self.commit("append", batch)?;
-        self.retained_log_bytes
-            .store(retained_log_bytes, Ordering::Relaxed);
+        self.retained_log.append_committed(retained_log_bytes);
         self.log_bytes_since_snapshot
             .fetch_add(encoded_bytes, Ordering::Relaxed);
         Ok(())
@@ -1114,13 +1116,13 @@ impl StoreInner {
         removed_bytes: u64,
     ) -> io::Result<()> {
         let retained_log_bytes = self
-            .retained_log_bytes
-            .load(Ordering::Relaxed)
+            .retained_log
+            .bytes()
             .checked_sub(removed_bytes)
             .ok_or_else(|| io::Error::other(StorageFailure::InvalidState))?;
         self.commit(operation, batch)?;
-        self.retained_log_bytes
-            .store(retained_log_bytes, Ordering::Relaxed);
+        self.retained_log
+            .removal_committed(retained_log_bytes, removed_bytes);
         Ok(())
     }
 
@@ -1678,7 +1680,7 @@ impl FjallStore {
                                 state_machine: RwLock::new(empty_state),
                                 snapshots: generations,
                                 log_bytes_since_snapshot: AtomicU64::new(0),
-                                retained_log_bytes: AtomicU64::new(retained_log_bytes),
+                                retained_log: RetainedLogSize::new(retained_log_bytes),
                                 applied_tx: watch::channel(0).0,
                                 schedule_tx: watch::channel(0).0,
                                 domain_tx: watch::channel(0).0,
@@ -1767,7 +1769,11 @@ impl FjallStore {
 
     /// Encoded value bytes held by the current Raft log.
     pub(super) fn retained_log_bytes(&self) -> u64 {
-        self.inner.retained_log_bytes.load(Ordering::Relaxed)
+        self.retained_log_size().bytes()
+    }
+
+    pub(super) fn retained_log_size(&self) -> &RetainedLogSize {
+        &self.inner.retained_log
     }
 
     /// What this node is keeping in snapshot storage.

@@ -115,6 +115,7 @@ tests = [
 name = "whole-nodes"
 tests = [
   "whole_nodes_join_after_resource_upload_fetches_the_committed_version",
+  "whole_nodes_reassign_a_clock_when_a_lease_recovers_or_a_new_leader_wins",
   "whole_nodes_replay_partition_restart_and_leader_loss_during_relocation",
   "whole_nodes_replicate_a_resource_after_source_loss_leader_change_and_rejoin",
   "whole_nodes_run_the_graph_through_client_sessions",
