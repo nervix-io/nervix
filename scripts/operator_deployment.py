@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from pathlib import Path
 import re
 import shlex
@@ -45,6 +46,14 @@ def server_identity(images: list[dict], revision: str, architecture: str, reques
     return image_reference(image, requested, pull_output)
 
 
+def operator_identity(images: list[dict], revision: str, requested: str, pull_output: str,
+                      paired: bool) -> str:
+    image, = images
+    if paired and image.get("Config", {}).get("Labels", {}).get("org.opencontainers.image.revision") != revision:
+        raise ValueError("paired operator image does not match the checked-out source revision")
+    return image_reference(image, requested, pull_output)
+
+
 def with_server_image(documents: str, image: str) -> dict:
     # kubectl's client dry run prints each resource as its own JSON document. Construct a List
     # only after consuming that complete stream; every original resource and field stays intact.
@@ -58,9 +67,9 @@ def with_server_image(documents: str, image: str) -> dict:
     clusters = [item for item in items if item["kind"] == "NervixCluster"]
     if len(clusters) != 1:
         raise ValueError("the shipped example must contain exactly one NervixCluster")
-    replica_count = clusters[0]["spec"].get("initialClusterParameters", {}).get("replicaCount")
+    replica_count = clusters[0]["spec"].get("initialClusterParameters", {}).get("runtimeStateReplicaCount")
     if type(replica_count) is not int or replica_count != 2:
-        raise ValueError("the shipped three-node example must request initialClusterParameters.replicaCount: 2")
+        raise ValueError("the shipped three-node example must request initialClusterParameters.runtimeStateReplicaCount: 2")
     clusters[0]["spec"]["image"] = image
     return {"apiVersion": "v1", "kind": "List", "items": items}
 
@@ -124,12 +133,12 @@ def cluster_ready(status: str) -> bool:
 
 
 def replica_policy_revision(description: str, replica_count: int) -> int | None:
-    committed = re.findall(r"^replica-count committed=([0-9]+) revision=([0-9]+)$", description, re.M)
+    committed = re.findall(r"^runtime-state-replica-count committed=([0-9]+) revision=([0-9]+)$", description, re.M)
     if len(committed) != 1 or int(committed[0][0]) != replica_count:
         return None
     revision = int(committed[0][1])
     running = list(re.finditer(
-        r"^node=(?P<node>\S+) replica-count running=(?P<value>[0-9]+) revision=(?P<revision>[0-9]+)$",
+        r"^node=(?P<node>\S+) runtime-state-replica-count running=(?P<value>[0-9]+) revision=(?P<revision>[0-9]+)$",
         description, re.M,
     ))
     if len(running) != 3 or {entry["node"] for entry in running} != {"node-1", "node-2", "node-3"}:
@@ -243,12 +252,14 @@ class DeploymentCheck:
         server_pull = self.command("docker", "pull", self.image, timeout=600)
         server = json.loads(self.command("docker", "image", "inspect", self.image).stdout)
         image = server_identity(server, self.revision, self.architecture, self.image, server_pull.stdout)
-        operator = "ghcr.io/nervix-io/nervix-k8s-operator:latest"
+        paired_operator = os.environ.get("NERVIX_OPERATOR_IMAGE")
+        operator = paired_operator or "ghcr.io/nervix-io/nervix-k8s-operator:latest"
         operator_pull = self.command("docker", "pull", operator, timeout=600)
         operator_metadata = json.loads(self.command("docker", "image", "inspect", operator).stdout)
-        operator_digest = image_reference(operator_metadata[0], operator, operator_pull.stdout)
-        repository, digest = operator_digest.split("@")
         source_revision = self.command("git", "-C", str(self.source), "rev-parse", "HEAD").stdout.strip()
+        operator_digest = operator_identity(operator_metadata, source_revision, operator,
+                                            operator_pull.stdout, bool(paired_operator))
+        repository, digest = operator_digest.split("@")
         self.save("images.json", {
             "server": image, "server_revision": self.revision, "architecture": self.architecture,
             "operator": operator_digest, "operator_source_revision": source_revision,

@@ -76,6 +76,7 @@ pub(super) enum CommandPausePoint {
     ResponseDelivery(ClusterNodeName),
     SubscriptionResponseDelivery(ClusterNodeName),
     ResourceInstallation(ClusterNodeName),
+    ResourceFetchChunk(ClusterNodeName),
     ResourceSourceDiscovery(ClusterNodeName),
     RestoreStep {
         node_id: ClusterNodeName,

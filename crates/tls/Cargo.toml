@@ -13,7 +13,7 @@ default = []
 deloxide = ["nervix-primitives/deloxide"]
 loom = ["nervix-primitives/loom", "nervix-model-harness/loom"]
 shuttle = ["nervix-primitives/shuttle", "nervix-model-harness/shuttle"]
-turmoil = ["nervix-primitives/turmoil"]
+turmoil = ["nervix-model-harness/turmoil", "nervix-primitives/turmoil"]
 
 [dependencies]
 meticulous = { workspace = true }

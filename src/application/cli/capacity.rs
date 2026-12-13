@@ -34,18 +34,18 @@ pub struct CapacityArgs {
     pub bulk_chunk_bytes: Option<HumanBytes>,
     #[arg(long = nervix_interconnect::BulkReceiveWindow::NAME, env = "NERVIX_INTERCONNECT_BULK_RECEIVE_WINDOW", help = super::settings::capability_help::<nervix_interconnect::BulkReceiveWindow>("The HTTP/2 receive window reserved by each bulk stream", HumanBytes(<nervix_interconnect::BulkReceiveWindow as nervix_models::SettingDefinition>::default_value(&()))))]
     pub bulk_window_bytes: Option<HumanBytes>,
-    #[arg(long = CpuCount::NAME, env = "NERVIX_CPU_COUNT", help = "The CPU capacity of this node; defaults to the process's cgroup-aware available parallelism")]
+    #[arg(long = CpuCount::NAME, env = "NERVIX_NODE_CPU_COUNT", help = "The CPU capacity of this node; defaults to the process's cgroup-aware available parallelism")]
     pub cpu_count: Option<u64>,
     #[arg(
         long = MemoryLimit::NAME,
-        env = "NERVIX_MEMORY_LIMIT",
+        env = "NERVIX_NODE_MEMORY_LIMIT",
         help = "The memory this node may use; without it the node detects its control group's \
                 memory limit, or its physical memory when no limit is smaller"
     )]
     pub memory_limit: Option<HumanBytes>,
     #[arg(
         long = NodeDetectionTimeout::NAME,
-        env = "NERVIX_NODE_DETECTION_TIMEOUT",
+        env = "NERVIX_NODE_PROPERTY_DETECTION_TIMEOUT",
         default_value_t = HumanDuration(NodeDetectionTimeout::default_value(&())),
         help = "How long startup waits for the node to detect its CPU model, GPUs and ONNX \
                 Runtime; a probe still running then leaves its properties undetected"

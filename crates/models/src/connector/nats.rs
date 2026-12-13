@@ -54,6 +54,9 @@ use crate::{
 
 configured_client!(Nats: unpooled, config CLIENT_CONFIG, CreateClientNats => NatsConfigEntry);
 
+/// The required byte limit of one incoming NATS protocol frame, set on the client.
+pub const NATS_MAX_MESSAGE_SIZE_KEY: &str = "max_message_size";
+
 /// The required byte limit of a NATS STREAM pull.
 pub const NATS_MAX_PULL_BYTES_KEY: &str = "max_pull_bytes";
 
@@ -67,6 +70,7 @@ const CLIENT_CONFIG: crate::ClientConfigSchema = {
         &[
             K::required("addr", V::DriverAddress),
             K::optional("credentials_file", V::File(F::MountedFile)).secret(),
+            K::required(NATS_MAX_MESSAGE_SIZE_KEY, V::PositiveInteger),
             K::required(NATS_MAX_PULL_BYTES_KEY, V::PositiveInteger).in_block(
                 ClientConfigBlock::Ingestor,
                 ClientConfigReaders::Only(&[ClientConfigEntity::Ingestor(
@@ -180,17 +184,23 @@ pub struct NatsSubjectIngestor {
     pub queue_group: NatsQueueGroupName,
     pub instances: crate::IngestorInstances,
     pub mode: NatsIngestMode,
+    pub rate_limits: crate::RateLimits,
     pub quiesce: IngestQuiesceMode,
 }
+
+/// The same receive buffer serves subscriptions, emitter replies and the connection handshake.
+const NATS_CONNECTION_RECEIVE_BUFFER: DeclaredBuffer = DeclaredBuffer {
+    holds: "one incoming NATS protocol frame, including its line, headers and terminators",
+    bound: BufferBound::Bounded {
+        capacity: BufferCapacity::Setting(NATS_MAX_MESSAGE_SIZE_KEY),
+        overflow: BufferOverflow::CloseSession,
+    },
+};
 
 /// What the connector of a NATS SUBJECT ingestor holds and how long it waits.
 const NATS_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
     buffers: &[
-        DeclaredBuffer {
-            holds: "the connection's read buffer, grown to hold a whole message; only the \
-                    server's max_payload bounds it",
-            bound: BufferBound::Unbounded,
-        },
+        NATS_CONNECTION_RECEIVE_BUFFER,
         DeclaredBuffer {
             holds: "messages the subscription holds ahead of the host",
             bound: BufferBound::Bounded {
@@ -224,13 +234,16 @@ const NATS_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
 
 /// What the connector of a NATS SUBJECT emitter holds and how long it waits.
 const NATS_SUBJECT_EMITTER_BOUNDS: DeclaredBounds = DeclaredBounds {
-    buffers: &[DeclaredBuffer {
-        holds: "commands queued for the connection",
-        bound: BufferBound::Bounded {
-            capacity: BufferCapacity::Driver("2048 commands"),
-            overflow: BufferOverflow::Backpressure,
+    buffers: &[
+        NATS_CONNECTION_RECEIVE_BUFFER,
+        DeclaredBuffer {
+            holds: "commands queued for the connection",
+            bound: BufferBound::Bounded {
+                capacity: BufferCapacity::Driver("2048 commands"),
+                overflow: BufferOverflow::Backpressure,
+            },
         },
-    }],
+    ],
     waits: &[
         DeclaredWait {
             wait: "name resolution",
@@ -254,6 +267,7 @@ const NATS_SUBJECT_EMITTER_BOUNDS: DeclaredBounds = DeclaredBounds {
 /// What a JetStream emitter holds while it awaits publication acknowledgements.
 const NATS_STREAM_EMITTER_BOUNDS: DeclaredBounds = DeclaredBounds {
     buffers: &[
+        NATS_CONNECTION_RECEIVE_BUFFER,
         DeclaredBuffer {
             holds: "commands queued for the connection",
             bound: BufferBound::Bounded {
@@ -320,7 +334,7 @@ impl IngestorDeclaration for NatsSubjectIngestor {
         quiesce: &[DeclaredQuiesce::BUFFER, DeclaredQuiesce::DROP],
         // Core NATS sends every message to its subscribers the moment it is published and keeps
         // none for a subscriber that has not read it.
-        rate_limit: crate::RateLimitDeclaration::Unheld,
+        rate_limit: crate::RateLimitDeclaration::Throttled,
         locator: Some(LocatorDeclaration {
             keywords: "SUBJECT",
             name: LocatorName::External(NatsSubjectName::DECLARATION),
@@ -362,6 +376,14 @@ impl IngestorEntityBody for NatsSubjectIngestor {
 
     fn quiesce_mut(&mut self) -> &mut IngestQuiesceMode {
         &mut self.quiesce
+    }
+
+    fn rate_limits(&self) -> &crate::RateLimits {
+        &self.rate_limits
+    }
+
+    fn rate_limits_mut(&mut self) -> Option<&mut crate::RateLimits> {
+        Some(&mut self.rate_limits)
     }
 
     fn acknowledgement(&self) -> IngestAcknowledgement<'_> {
@@ -451,12 +473,7 @@ const NATS_STREAM_RELEASE_BOUND: WaitBound = WaitBound::Key {
 /// What the connector of a NATS STREAM ingestor holds and how long it waits.
 const NATS_STREAM_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
     buffers: &[
-        DeclaredBuffer {
-            holds: "the shared connection read buffer; the driver discards an oversized JetStream \
-                    body as it arrives while control responses use the connection's ordinary \
-                    reader",
-            bound: BufferBound::Unbounded,
-        },
+        NATS_CONNECTION_RECEIVE_BUFFER,
         DeclaredBuffer {
             holds: "deliveries a pull request brought ahead of the host, including the original \
                     subject, acknowledgement subject, serialized headers and payload",

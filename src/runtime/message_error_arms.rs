@@ -539,16 +539,27 @@ impl Runtime {
             ),
             error.reported(),
         );
-        warn!(
-            domain = domain.as_str(),
-            node_kind = error.node.kind.as_str(),
-            node = error.node.identifier.as_str(),
-            error_reference = %error.reference,
-            error_class = error.class.as_str(),
-            error_operation = error.operation.as_ref(),
-            reason = %error.message,
-            "runtime node handled message error"
-        );
+        if error.class == MessageErrorClass::THROTTLED {
+            debug!(
+                domain = domain.as_str(),
+                node_kind = error.node.kind.as_str(),
+                node = error.node.identifier.as_str(),
+                error_reference = %error.reference,
+                error_operation = error.operation.as_ref(),
+                "runtime node reported throttled message error"
+            );
+        } else {
+            warn!(
+                domain = domain.as_str(),
+                node_kind = error.node.kind.as_str(),
+                node = error.node.identifier.as_str(),
+                error_reference = %error.reference,
+                error_class = error.class.as_str(),
+                error_operation = error.operation.as_ref(),
+                reason = %error.message,
+                "runtime node handled message error"
+            );
+        }
     }
 
     /// Reports an arm that failed while it handled the row's error and refuses `shares`, the part

@@ -51,9 +51,9 @@ Public command projections render the invalid key and client identity without dr
 including through transaction planning and commit wrappers. Resource resolution, file inspection,
 execution admission and cancellation have distinct contexts. Admission failure never claims that a
 key failed validation. Rendered WebSockets and Prometheus values retain their owning configuration
-errors; the public projection uses their value-free key contexts. Redis's capacity refusal keeps
-the ingestor's typed range error beneath `OfflineClientConfigError` for
-`subscription_buffer_messages`. See [Connector Contract](connector-contract.md) for the offline boundary.
+errors; the public projection uses their value-free key contexts. Redis's message size refusal
+keeps the ingestor's typed range error beneath `OfflineClientConfigError` for `max_message_size`.
+See [Connector Contract](connector-contract.md) for the offline boundary.
 
 Kafka's offline check retains `rdkafka::error::KafkaError` beneath `OfflineClientConfigError`.
 A native property with an invalid value and an unknown native property both project as
@@ -1273,11 +1273,15 @@ name check or failed Redis protocol setup is a connection failure, or a misconfi
 refused the login, the database selection or the `PING`: none rejects an input message or changes Redis Pub/Sub's server-acceptance
 boundary for `PUBLISH`.
 
-A Redis ingestor client must declare `subscription_buffer_messages` and `idle_timeout_ms`.
-A missing key is `RedisPubSubIngestorError::MissingConfiguration`, naming only that key; a capacity
-outside the bounded channel's range is `InvalidBufferCapacity`, and an invalid idle deadline keeps
-`ClientConfigError::InvalidDeadline` beneath `InvalidIdleTimeout`. These are ingestor configuration
-failures beneath `IngestorError::Open`, before a subscription is established, not record rejections.
+A Redis ingestor client must declare `max_message_size` and `idle_timeout_ms`.
+A missing key is `RedisPubSubIngestorError::MissingConfiguration`, naming only that key; a message
+size that is not a positive whole number one allocation can hold is `InvalidMaxMessageSize`, and an
+invalid idle deadline keeps `ClientConfigError::InvalidDeadline` beneath `InvalidIdleTimeout`. These
+are ingestor configuration failures beneath `IngestorError::Open`, before a subscription is
+established, not record rejections. A message above `max_message_size` is no error: the ingestor
+counts it in `nervix_ingestor_oversized_payloads_total` and reads on. A reply above it while the
+subscription is being set up, such as a `HELLO` answer, is `OversizedReply`, naming the command and
+the size, a transient failure of that connection.
 
 A Redis client's command-pool lifetimes, `pool_idle_timeout_ms` and `pool_max_lifetime_ms`, are
 refused at `CREATE CLIENT` unless they are positive, schedulable whole milliseconds. The pool reads
@@ -1401,10 +1405,8 @@ those beneath `IngestorError`, so `DESCRIBE INGESTOR` shows the deepest cause: t
 error or the driver's description. The task that drives an ingestor's connection hands the lost
 connection to the ingestor's next read, or to an acknowledgement that finds the connection ended,
 which keeps it beneath `MqttTopicIngestorError::Acknowledge`; a task that fails without a report keeps its
-`JoinError` beneath `MqttTopicIngestorError::Driver`. An acknowledgement that meets the task holding a
-publish for room in a full read-ahead fails as `MqttTopicIngestorError::ReadAheadFull`, naming the
-read-ahead's capacity, because nothing would write it before the host reads again, and one whose
-connection wrote nothing for a keep-alive interval fails as
+`JoinError` beneath `MqttTopicIngestorError::Driver`. An acknowledgement whose connection wrote
+nothing for one keep-alive interval fails as
 `MqttTopicIngestorError::AcknowledgementDeadline`, naming the keep-alive. The same causes apply when an
 ingestor read acknowledges an oversized publish: they remain beneath `IngestorError::Read`, and the
 ingestor drops the connection. A successfully acknowledged oversized publish is an ordinary
@@ -2094,6 +2096,16 @@ moves its exact hard group; an unqualified member selects all its declared units
 [Control Plane](./control-plane.md) for activation and [Typed States And Validation
 Boundaries](./typed-states.md) for required state.
 
+A parametrizer whose `MAX BRANCHES` is smaller than its declared partition count, direct or
+grouped inherited, is refused before anything is committed with
+`RegistryError::BranchMaximumBelowPartitions`, which names the domain, the parametrizer and both
+numbers, such as `parametrizer 'by_tenant' in domain 'payments' declares MAX BRANCHES 3 for 4
+partitions; every partition needs room for at least one branch`. `CREATE PARAMETRIZER`,
+`ALTER PARAMETRIZER ... SET PARTITIONS` and `ALTER PARAMETRIZER ... SET MAX BRANCHES` meet it alike,
+since registry validation reads the declaration they leave. An automatic inherited count is
+observed after the commit and is never refused; see
+[Inherited Partitions](./partitioning.md#the-branch-maximum-of-an-observed-count).
+
 `ALTER PARAMETRIZER <parametrizer> SET PARTITIONS <n>` to a count other than the current one, while the
 parametrizer's previous partition count still has keys to move, is refused before anything is
 committed with `TransactionPlanningError::ParametrizerPartitionsStillMoving`, which names the
@@ -2172,21 +2184,19 @@ that reads fields, is nondeterministic, or has the wrong type, shape or nullabil
 validation checks both ports of each state pair and requires complete input and output coverage.
 These are configuration refusals before activation.
 
-Every inferencer runs its model at admission. A message that fails alone, because its `INPUTS`
-evaluation fails, its mapped values do not form the declared tensors, the model refuses it, its
-outputs do not match their declaration, or its outputs exceed the relay operation limit, is offered
-to each route's error arms with the original input and captured materialized-state snapshot. Its
-error is value-free: a model refusal keeps only ONNX Runtime's status (`the ONNX model refused this
-row with status ...`), and no native message text or tensor value is copied into the error, the log,
-an event or an acknowledgement reason. It does not advance the branch's tensors or discard other
-rows of the input batch. A batched call the model refuses fails its messages as an internal error
-of the inferencer with `InferencerError::Refused { status }` beneath
-`InferencerAdmissionError::Execute`, again without the native text. A message whose working set
-exceeds the relay operation limit fails as an internal error with `InferencerError::WorkingSet`. An
-execution refusal that evaluated nothing remains an execution failure, with its typed cause;
-it is not a model rejection. A route construction error occurs after the model's successful
-invocation and does not undo that invocation; its error record carries the admitted input message as
-`input`. A later flush dispatches its buffered outputs without running the model again.
+Every inferencer runs its model at admission. It offers its own failures to its own error arms,
+once per affected row with the original input and captured materialized-state snapshot. The
+[inference execution contract](./processors.md#execution) lists the classes. A model refusal keeps
+only ONNX Runtime's status. Native refusal text and tensor values are excluded from the error,
+log, event and acknowledgement reason. A batched call the model refuses produces one `REFUSED`
+error per row of that call, with `InferencerError::Refused { status }` beneath
+`InferencerAdmissionError::Execute`. A load or execution failure before the first row produces
+one `INTERNAL` error per row of the batch. The diagnostic keeps the typed operation and cause.
+Rows the model refused do not advance the branch's tensors.
+
+A route construction error occurs after a successful model invocation. The route's error arms
+receive the admitted input message as `input`. A later flush dispatches its buffered outputs
+without running the model again.
 
 Inference inspection uses the shared typed state-inspection refusals. A stateless inferencer is
 `NOT_MATERIALIZED`; missing installed state or an unavailable owner is refused rather than replaced
@@ -2512,6 +2522,9 @@ own arms, which receive the failures before any route, read no `partial_output`.
 refused (the value that failed, for a payload read value by value) or of a payload its `RATE LIMIT`
 refused, and is null for every other error; only an ingestor's own arms
 receive such a payload, and the ingestor copies the bytes only while one of them reads the field.
+The optional `error.retry_after` is a `DURATION` when the failure says how long to wait before
+trying again. A `THROTTLED` rate-limit error fills it from the allowance engine's next admission
+time; other rate-limit errors leave it null. It is available in error-arm conditions and actions.
 An error handler whose own construction fails does not recursively invoke itself.
 
 A failed window result counts as one error with operation `window`. The output route's arms
@@ -2745,13 +2758,15 @@ ingestor could not decode one message it read: invalid Prometheus sample value: 
 same arms, the same counters and the same last decode rejection as a codec's refusal, with a null
 `error.payload`. Such a message has no row, so no route's error arms can receive it.
 
-A payload an ingestor's [`RATE LIMIT`](./ingestors.md#rate-limits) can never admit, because it
-costs more than a clause's `BURST`, or whose measure fails, is consumed the same way as a
-`RateLimitRejection`: a UUIDv7 reference, the class `limit` for a payload above the burst or
-`evaluation` for a failed measure, the operation `rate_limit`, the
-position of the clause from 1, the instant the host rejected it, the transport position its ingest
+A payload an ingestor's [`RATE LIMIT`](./ingestors.md#rate-limits) cannot admit is consumed as a
+`RateLimitRejection`: a UUIDv7 reference, the class `limit` for a payload above the burst,
+`evaluation` for a failed measure, or `throttled` when a source that cannot be held back has no
+allowance at arrival, and the operation `rate_limit`. A throttle names its clause from 1 in
+`error.operation_index`; other rate-limit rejections name it in their message. The rejection keeps
+the instant the host rejected it and the transport position its ingest
 metadata row names, and its cause, either the cost and the burst it exceeds or the measure's typed
-failure rendered once. The cause carries `nervix::error_boundary(outcome, ...)`, since the
+failure rendered once, or the remaining duration for a throttle. The cause carries
+`nervix::error_boundary(outcome, ...)`, since the
 rejection is a record outcome the host performs. The host offers it to the ingestor's own error
 arms as it offers a decode rejection, with the payload's bytes as `error.payload` only while an arm
 reads that field. A `LOG` action, or an arm list that does not handle it, publishes `ingestor
@@ -2761,7 +2776,8 @@ costing 40 exceeds the burst 16 of RATE LIMIT clause 1 from Kafka topic 'orders'
 operation as fields. The payload is never presented again, whatever the arms do: its
 acknowledgement root resolves with the rest of its batch once what the arms send is accepted, and
 `nervix_ingestor_rate_limit_rejected_total` or `nervix_ingestor_rate_limit_program_rejections_total`
-counts it. A `CLIENT PRODUCER` batch rejected this way is answered `processing_failed` with cause
+counts a permanent rejection; `nervix_ingestor_rate_limit_throttled_total` counts a throttle.
+A `CLIENT PRODUCER` batch rejected this way is answered `processing_failed` with cause
 `rejected` and the same record as its detail, while the ingestor's own arms run beside that answer
 with a null `error.payload`. A measure that could not run at all, as opposed to failing for one
 payload, ends the intake of its batch as `IngestorIntakeError::RateLimit`, which the host reports as
@@ -2941,9 +2957,12 @@ a WASM processor's input that cannot be encoded for its guest, is a batch failur
 processor failure, every reingestor failure and a branch dispatch task that fails are internal
 errors; both always fail the acknowledgements of the work. A WASM processor whose guest instance
 cannot be created, or whose guest callback fails, offers that failure to its own error arms for
-each input instead, as [Guest Failures](./wasm-processor-guests.md#guest-failures) states. The
-report's whole chain is rendered once. The runtime event and every negative acknowledgement carry
-that chain after the node's kind, its name, what failed and its domain, such as
+each input, as [Guest Failures](./wasm-processor-guests.md#guest-failures) states. An inferencer
+offers an input preparation or model failure to its own arms once per affected row. The
+[inferencer execution contract](./processors.md#execution) lists its error classes. For a failure
+that ends a node's work as a whole, the report's whole chain is rendered once. The runtime event
+and every negative acknowledgement carry that chain after the node's kind, its name, what failed
+and its domain, such as
 `junction 'enrich' internal error in domain 'orders': ...` or
 `emitter 'lake' batch failure in domain 'orders': ...`, and the log entry records the chain beside
 the node and domain fields. No owner formats a reason string for the report, and the context an
@@ -4333,7 +4352,7 @@ An archive reader or a worker that stops before the protocol projects its fixed 
 or download refusal keeps a diagnostic witness: read and feeder failures are reported before the
 stream ends, and the backup-file worker's join error stays inside the I/O carrier. Completion
 probes report request failures before retaining their pending state. Formatter UTF-8 failures
-render the decoding cause at stderr, and throttled default-user warnings render their whole chain.
+render the decoding cause at stderr, and throttled initial-user warnings render their whole chain.
 
 ### Tooling And Diagnostic Runs
 

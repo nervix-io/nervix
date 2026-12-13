@@ -109,6 +109,7 @@ mod resource_discovery;
 mod resource_publication;
 #[cfg(test)]
 mod resource_publication_tests;
+mod resource_replication;
 mod resource_upload_reply;
 #[cfg(test)]
 mod resource_upload_reply_tests;
@@ -344,6 +345,18 @@ struct FaultInjectionState {
     materialized_snapshot_fetch_holds: DashMap<ClusterNodeName, Arc<TestPause>, RandomState>,
     /// One-shot installation failures, consumed by the next resource version a node installs.
     failed_resource_installations: DashMap<ClusterNodeName, (), RandomState>,
+    /// A reachable source's fetch is refused until a scenario releases the fault.
+    blocked_resource_fetches: DashMap<ClusterNodeName, (), RandomState>,
+    /// The test-only source visibility gate announces its release to a resource owner.
+    resource_source_discovery_changes: watch::Sender<u64>,
+    /// Testing-only observations of resource owner passes, including idle passes that write no
+    /// status and therefore cannot be counted through the committed resource revision.
+    resource_reconciliation_passes: DashMap<ClusterNodeName, u64, RandomState>,
+    /// Count actual archive fetch attempts so scenarios can distinguish a failed copy's retry
+    /// from unnecessary work on copies that already reached Ready.
+    resource_fetch_attempts: DashMap<ClusterNodeName, u64, RandomState>,
+    /// Failed archive fetches observed by whole-node simulations before repairing a cut source.
+    resource_fetch_failures: DashMap<ClusterNodeName, u64, RandomState>,
     /// Refusals of a node's next uploaded-version publication, each keeping whether a publication
     /// met it and whether the node's reconciliation took the refused upload up.
     refused_resource_publications:
@@ -687,6 +700,11 @@ impl Default for FaultInjection {
                 wasm_state_page_faults: DashMap::default(),
                 materialized_snapshot_fetch_holds: DashMap::default(),
                 failed_resource_installations: DashMap::default(),
+                blocked_resource_fetches: DashMap::default(),
+                resource_source_discovery_changes: watch::channel(0).0,
+                resource_reconciliation_passes: DashMap::default(),
+                resource_fetch_attempts: DashMap::default(),
+                resource_fetch_failures: DashMap::default(),
                 refused_resource_publications: DashMap::default(),
                 lost_resource_upload_replies: DashMap::default(),
                 refused_resource_upload_starts: DashMap::default(),
@@ -1407,13 +1425,6 @@ impl FaultInjection {
         self.inner.delayed_stopped_state_writes.insert(node, delay);
     }
 
-    /// Fails the next resource version `node_id` installs, after the node installed and published
-    /// the version and before the upload is promoted, so a scenario can produce a failed version
-    /// whose archive is present.
-    pub fn fail_next_resource_installation_on(&self, node_id: ClusterNodeName) {
-        self.inner.failed_resource_installations.insert(node_id, ());
-    }
-
     /// Fails the next HTTPS listener configuration `node_id` installs, after it loaded the
     /// certificates and before it replaces the configuration its listener serves.
     pub fn fail_next_https_listener_installation_on(&self, node_id: ClusterNodeName) {
@@ -1516,19 +1527,6 @@ impl FaultInjection {
             pause.release();
         }
         self.inner.command_pauses.clear();
-    }
-
-    pub fn pause_resource_installation_on(&self, node_id: ClusterNodeName) {
-        self.arm_command_pause(CommandPausePoint::ResourceInstallation(node_id));
-    }
-
-    pub async fn wait_for_resource_installation_pause(&self, node_id: &ClusterNodeName) {
-        self.wait_for_command_pause(&CommandPausePoint::ResourceInstallation(node_id.clone()))
-            .await;
-    }
-
-    pub fn release_resource_installation_pause(&self, node_id: &ClusterNodeName) {
-        self.release_command_pause(&CommandPausePoint::ResourceInstallation(node_id.clone()));
     }
 
     /// Holds the next restore on `node_id` just before it applies `step`, once.
@@ -2254,17 +2252,6 @@ impl FaultInjection {
             .is_some()
     }
 
-    /// Consumes an armed installation failure for `node_id` at its next installation.
-    pub(crate) fn take_armed_resource_installation_failure(
-        &self,
-        node_id: &ClusterNodeName,
-    ) -> bool {
-        self.inner
-            .failed_resource_installations
-            .remove(node_id)
-            .is_some()
-    }
-
     /// Consumes an armed listener failure for `node_id` at its next HTTPS listener installation.
     pub(crate) fn take_armed_https_listener_installation_failure(
         &self,
@@ -2370,11 +2357,6 @@ impl FaultInjection {
 
     pub(crate) async fn pause_relocation_publication_if_armed(&self, domain: &DomainName) {
         self.pause_command_if_armed(CommandPausePoint::RelocationPublication(domain.clone()))
-            .await;
-    }
-
-    pub(crate) async fn pause_resource_installation_if_armed(&self, node_id: &ClusterNodeName) {
-        self.pause_command_if_armed(CommandPausePoint::ResourceInstallation(node_id.clone()))
             .await;
     }
 
@@ -2671,7 +2653,12 @@ impl FaultInjection {
             .get(&key)
             .map(|delay| *delay.value());
         if let Some(delay) = delay {
-            nervix_primitives::time::sleep(delay).await;
+            nervix_primitives::declare_timer!(
+                pacing,
+                "Makes the injected delay last for the duration supplied by the test",
+                nervix_primitives::time::sleep(delay)
+            )
+            .await;
         }
         let Some(pause) = self
             .inner

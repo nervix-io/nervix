@@ -28,9 +28,13 @@ impl Runtime {
         expected: [u8; 32],
         deadline: Instant,
     ) -> OwnershipHandoffResult<ExecutionNode> {
-        let installation = nervix_primitives::time::timeout_at(
+        let installation = nervix_primitives::declare_timer!(
             deadline,
-            self.installed_forced_recovery_node(domain, unit, expected),
+            "Bounds the wait by the operation's deadline",
+            nervix_primitives::time::timeout_at(
+                deadline,
+                self.installed_forced_recovery_node(domain, unit, expected),
+            )
         )
         .await;
         match installation {

@@ -20,6 +20,7 @@ use nervix_client_wire::{
 use nervix_models::{
     ClusterNodeName, CommandExecutionReference, DomainName, DomainPace, DomainStatus,
 };
+use nervix_primitives::time::uuid_v7;
 
 use super::{CommandPausePoint, FaultInjection};
 
@@ -110,7 +111,7 @@ impl FaultInjection {
     /// another execution's reference, a fresh UUIDv7. Execution and its stored outcome are left
     /// intact, so the command's own outcome answers it when it is sent again.
     pub fn answer_command_with_foreign_execution(&self, domain: DomainName, query: String) {
-        let foreign = CommandExecutionReference::parse(uuid::Uuid::now_v7().to_string())
+        let foreign = CommandExecutionReference::parse(uuid_v7().to_string())
             .assured("a hyphenated UUID is within the execution reference grammar");
         self.inner.command_reply_scripts.insert(
             domain,

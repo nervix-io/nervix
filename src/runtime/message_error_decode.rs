@@ -20,6 +20,7 @@ use std::{fmt, net::SocketAddr};
 
 use nervix_connector::{IngestMetadataRow, IngestTransportPosition};
 use nervix_models::ConnectorKind;
+use nervix_primitives::time::uuid_v7;
 use uuid::Uuid;
 
 use super::{
@@ -149,7 +150,7 @@ impl DecodeRejection {
         let mut fields = Vec::new();
         collect_refused_fields(report, &mut fields);
         Self {
-            reference: Uuid::now_v7(),
+            reference: uuid_v7(),
             refused_by: DecodeRefuser::Codec(CodecName::from(&codec.name)),
             position: metadata.position.map(TransportPosition::retain),
             fields: SortedSet::from_unsorted(fields),
@@ -167,7 +168,7 @@ impl DecodeRejection {
         occurred_at: Timestamp,
     ) -> Self {
         Self {
-            reference: Uuid::now_v7(),
+            reference: uuid_v7(),
             refused_by: DecodeRefuser::Connector(connector),
             position: None,
             fields: SortedSet::new(),
@@ -190,6 +191,7 @@ impl DecodeRejection {
             fields: self.fields.clone(),
             occurred_at: self.occurred_at,
             external_code: None,
+            retry_after: None,
         }
     }
 }

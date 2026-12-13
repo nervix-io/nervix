@@ -22,8 +22,8 @@ OPERATOR_IMAGE = "ghcr.io/nervix-io/nervix-k8s-operator@sha256:" + "b" * 64
 
 
 def policy_description(revision: int = 7) -> str:
-    return f"replica-count committed=2 revision={revision}\n" + "\n".join(
-        f"node=node-{i} replica-count running=2 revision={revision}" for i in range(1, 4)
+    return f"runtime-state-replica-count committed=2 revision={revision}\n" + "\n".join(
+        f"node=node-{i} runtime-state-replica-count running=2 revision={revision}" for i in range(1, 4)
     ) + "\n"
 
 
@@ -35,13 +35,13 @@ class ObservationTests(unittest.TestCase):
         description = policy_description()
         changes = [
             description.replace("committed=2", "committed=0"),
-            description.replace("node=node-3 replica-count running=2 revision=7\n", ""),
+            description.replace("node=node-3 runtime-state-replica-count running=2 revision=7\n", ""),
             description.replace("node=node-3", "node=node-4"),
-            description.replace("node=node-3 replica-count running=2", "node=node-3 replica-count running=0"),
-            description.replace("node=node-3 replica-count running=2 revision=7", "node=node-3 replica-count running=2 revision=6"),
-            description + "replica-count committed=2 revision=7\n",
-            description + "node=node-3 replica-count running=2 revision=7\n",
-            description + "node=node-4 replica-count running=2 revision=7\n",
+            description.replace("node=node-3 runtime-state-replica-count running=2", "node=node-3 runtime-state-replica-count running=0"),
+            description.replace("node=node-3 runtime-state-replica-count running=2 revision=7", "node=node-3 runtime-state-replica-count running=2 revision=6"),
+            description + "runtime-state-replica-count committed=2 revision=7\n",
+            description + "node=node-3 runtime-state-replica-count running=2 revision=7\n",
+            description + "node=node-4 runtime-state-replica-count running=2 revision=7\n",
             "node=node-1 cluster parameters running=not installed\n",
             "error: DESCRIBE CLUSTER failed\n",
         ]
@@ -64,6 +64,19 @@ class ObservationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "digest"):
             deployment.server_identity([image], REVISION, "amd64", SERVER_TAG, pull_output)
 
+    def test_paired_operator_image_must_match_its_checked_out_source(self) -> None:
+        tag = "ghcr.io/nervix-io/nervix-k8s-operator:cu-example-amd64"
+        image = {
+            "RepoDigests": [OPERATOR_IMAGE],
+            "Config": {"Labels": {"org.opencontainers.image.revision": REVISION}},
+        }
+        pull_output = "Digest: " + OPERATOR_IMAGE.partition("@")[2] + "\n"
+        self.assertEqual(deployment.operator_identity([image], REVISION, tag, pull_output, True), OPERATOR_IMAGE)
+        with self.assertRaisesRegex(ValueError, "checked-out source revision"):
+            deployment.operator_identity([image], "b" * 40, tag, pull_output, True)
+        image["Config"]["Labels"] = {}
+        self.assertEqual(deployment.operator_identity([image], REVISION, tag, pull_output, False), OPERATOR_IMAGE)
+
     def test_the_pull_selects_its_registry_digest_among_cached_references(self) -> None:
         metadata = {"RepoDigests": ["ghcr.io/nervix-io/nervix@sha256:" + "c" * 64, IMAGE]}
         pull_output = "Digest: " + IMAGE.partition("@")[2] + "\n"
@@ -84,7 +97,7 @@ class ObservationTests(unittest.TestCase):
             {"kind": "Secret", "stringData": {"password": "nervix"}},
             {"kind": "NervixCluster", "spec": {
                 "image": "ghcr.io/nervix-io/nervix:al2023-latest", "replicas": 3,
-                "initialClusterParameters": {"replicaCount": 2},
+                "initialClusterParameters": {"runtimeStateReplicaCount": 2},
                 "nodeTags": {"pool": "general", "zone": "local"},
                 "nodes": [{"name": "node-2", "tags": {"pool": "analytics", "role": "data jobs"}}],
                 "storage": "20Gi", "resources": {"memoryLimit": "3Gi"},
@@ -103,7 +116,7 @@ class ObservationTests(unittest.TestCase):
 
     def test_expected_tags_follow_the_shipped_example_and_preserve_other_common_tags(self) -> None:
         cluster = {"kind": "NervixCluster", "spec": {
-            "replicas": 3, "initialClusterParameters": {"replicaCount": 2},
+            "replicas": 3, "initialClusterParameters": {"runtimeStateReplicaCount": 2},
             "nodeTags": {"pool": "general", "zone": "local"},
             "nodes": [{"name": "node-2", "tags": {"pool": "analytics", "role": "data jobs"}}],
         }}
@@ -146,9 +159,9 @@ class ObservationTests(unittest.TestCase):
         self.assertFalse(deployment.node_tags_match("command failed", expected))
 
     def test_the_shipped_example_must_request_two_state_replicas(self) -> None:
-        for parameters in ({}, {"replicaCount": 0}, {"replicaCount": True}, {"replicaCount": "2"}):
+        for parameters in ({}, {"runtimeStateReplicaCount": 0}, {"runtimeStateReplicaCount": True}, {"runtimeStateReplicaCount": "2"}):
             manifest = {"kind": "NervixCluster", "spec": {"initialClusterParameters": parameters}}
-            with self.subTest(parameters=parameters), self.assertRaisesRegex(ValueError, "replicaCount: 2"):
+            with self.subTest(parameters=parameters), self.assertRaisesRegex(ValueError, "runtimeStateReplicaCount: 2"):
                 deployment.with_server_image(json.dumps(manifest), IMAGE)
 
     def test_all_three_pods_must_be_ready_on_the_exact_image(self) -> None:
@@ -206,7 +219,10 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn("needs: [meta, build-arch]", check)
         self.assertIn("ghcr.io/nervix-io/nervix:${{ needs.meta.outputs.build_id }}-al2023-${{ matrix.arch }}", check)
         self.assertIn("nervix-io/nervix-k8s-operator", check)
-        self.assertIn("ref: main", check)
+        self.assertIn("ref: ${{ steps.operator-source.outputs.ref }}", check)
+        self.assertIn("ref=main", check)
+        self.assertIn("git ls-remote --exit-code --heads", check)
+        self.assertIn("NERVIX_OPERATOR_IMAGE", check)
         self.assertIn("just operator-deployment-check", check)
         version = re.search(r"^\s+minikube-version: (\S+)$", check, re.M)
         self.assertIsNotNone(version)
@@ -304,7 +320,7 @@ class ControllerTests(unittest.TestCase):
                     output = "c" * 40
                 elif "--dry-run=client" in args:
                     output = json.dumps({"kind": "NervixCluster", "spec": {
-                        "image": "server:current", "replicas": 3, "initialClusterParameters": {"replicaCount": 2},
+                        "image": "server:current", "replicas": 3, "initialClusterParameters": {"runtimeStateReplicaCount": 2},
                         "nodeTags": common_tags, "nodes": [{"name": "node-2", "tags": second_node_tags}],
                     }})
                 elif "nervixcluster/nervix" in args:

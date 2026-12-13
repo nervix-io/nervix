@@ -453,8 +453,12 @@ impl AckCompletion {
     pub async fn wait_while_alive(&mut self, silence: Duration) -> AckWaitOutcome {
         loop {
             nervix_primitives::task::consume_budget().await;
-            let progress =
-                nervix_primitives::time::timeout(silence, self.wait_for_progress()).await;
+            let progress = nervix_primitives::declare_timer!(
+                silence,
+                "Silence bound on an acknowledgement root",
+                nervix_primitives::time::timeout(silence, self.wait_for_progress())
+            )
+            .await;
             match progress {
                 Ok(AckProgress::Alive) => {}
                 Ok(AckProgress::Complete(outcome)) => return AckWaitOutcome::Resolved(outcome),

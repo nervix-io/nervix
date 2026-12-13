@@ -34,7 +34,8 @@ fn publication_problem(
         .then(|| {
             format!(
                 "over-cap ingestor '{}' was strongly published in domain '{}' while committed \
-                 http-header-fields=1 revision={revision} and runtime installation is held",
+                 connector-http-request-max-header-fields=1 revision={revision} and runtime \
+                 installation is held",
                 ingestor.identifier, domain,
             )
         })
@@ -113,7 +114,9 @@ async fn then_restore_lower_header_cap_refuses_before_publication(
                     if report.failed_step() != Some(&expected_step) {
                         return Err(format!("the restore failed at another step: {report:?}"));
                     }
-                    if !result.message.contains("http-header-fields")
+                    if !result
+                        .message
+                        .contains("connector-http-request-max-header-fields")
                         || !result.message.contains(&ingestor)
                     {
                         return Err(format!(

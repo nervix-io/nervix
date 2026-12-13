@@ -1,12 +1,13 @@
 //! How an ingestor host admits each payload through its unit's `RATE LIMIT` allowance: the
 //! charges a payload costs, admitting it or consuming it as a rate-limit rejection, and holding
-//! the intake back until the allowance has room.
+//! an on-demand intake back until the allowance has room.
 //!
 //! Layer: data plane.
 //!
 //! - **Owns.** Turning a payload's cost into charges, asking the unit's allowance to admit them,
-//!   consuming a rejected payload through the ingestor's own error arms, and the hold that waits
-//!   for room while the transport stays serviced and the open group is flushed when due.
+//!   consuming a rejected or throttled payload through the ingestor's own error arms, and the hold
+//!   that waits for room while an on-demand transport stays serviced and the open group is flushed
+//!   when due.
 //! - **Depends on.** The unit's bound rate limit and its counters, the ingestor host's transport
 //!   maintenance, flush and acknowledgement roots.
 //! - **Must not know.** A connector driver, how a clause measures a payload, or the graph past the
@@ -16,6 +17,8 @@
     nervix_lint,
     nervix::layer(data_plane, reason = "owns the data plane boundary declared above")
 )]
+
+use nervix_models::RateLimitHandling;
 
 use super::*;
 
@@ -62,7 +65,18 @@ impl RuntimeIngestorHost {
             .change_context(IngestorIntakeError::RateLimit)?;
         match decision {
             AllowanceDecision::Admitted => Ok(PayloadAdmission::Admitted),
-            AllowanceDecision::WaitUntil(until) => Ok(PayloadAdmission::HoldUntil(until)),
+            AllowanceDecision::WaitUntil {
+                clause,
+                until,
+                retry_after,
+            } => {
+                match allowance.handling() {
+                    RateLimitHandling::Hold => Ok(PayloadAdmission::HoldUntil(until)),
+                    RateLimitHandling::Throttle => Ok(PayloadAdmission::Rejected(
+                        allowance.throttled(clause, retry_after, metadata, actual_utc_now()),
+                    )),
+                }
+            }
             AllowanceDecision::AboveBurst {
                 clause,
                 cost,
@@ -143,7 +157,12 @@ impl RuntimeIngestorHost {
             let transport = reborrow_maintenance(&mut maintenance);
             let mut servicing = pin!(async move {
                 if let Some(delay) = retry_after {
-                    sleep(delay).await;
+                    nervix_primitives::declare_timer!(
+                        retry,
+                        "Retries transport maintenance after a failed attempt while an ingestor holds input",
+                        setting = "ingestor RETRY POLICY" => sleep(delay)
+                    )
+                    .await;
                 }
                 maintain_held_transport(transport, Some(until)).await
             });
@@ -170,7 +189,13 @@ impl RuntimeIngestorHost {
                 };
                 // The deadline is the boundary's timer. Once it passes, the caller asks the
                 // allowance again.
-                let Ok(wake) = timeout_at(until, interrupted).await else {
+                let Ok(wake) = nervix_primitives::declare_timer!(
+                    pacing,
+                    "Returns to intake when the rate allowance can be checked again",
+                    timeout_at(until, interrupted)
+                )
+                .await
+                else {
                     break 'hold Ok(());
                 };
                 match wake {

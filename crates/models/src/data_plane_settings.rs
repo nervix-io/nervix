@@ -27,7 +27,7 @@ pub enum DataPlaneSettingsError {
     Duration { setting: &'static str },
     #[error("{setting} must be positive and fit a signed 64-bit byte count")]
     Bytes { setting: &'static str },
-    #[error("runtime-reconnect-initial must not exceed runtime-reconnect-max")]
+    #[error("connector-reconnect-initial-delay must not exceed connector-reconnect-max-delay")]
     ReconnectOrder,
     #[error("{setting} ({quota} bytes) exceeds the temporary volume capacity ({capacity} bytes)")]
     SnapshotVolume {
@@ -160,10 +160,10 @@ macro_rules! setting_name {
         "runtime-unacknowledged-poll-batch"
     };
     (reconnect_initial) => {
-        "runtime-reconnect-initial"
+        "connector-reconnect-initial-delay"
     };
     (reconnect_max) => {
-        "runtime-reconnect-max"
+        "connector-reconnect-max-delay"
     };
     (branch_expiration_scan) => {
         "runtime-branch-expiration-scan"
@@ -184,13 +184,13 @@ macro_rules! setting_name {
         "runtime-stop-report-after"
     };
     (catch_up_concurrency) => {
-        "runtime-catch-up-concurrency"
+        "state-replica-catch-up-concurrency"
     };
     (catch_up_pages) => {
-        "runtime-catch-up-pages"
+        "state-replica-catch-up-pages-per-pass"
     };
     (retained_removals) => {
-        "runtime-retained-removals"
+        "state-replica-retained-catalog-removals"
     };
     (snapshot_staging_bytes) => {
         "runtime-snapshot-staging-bytes"

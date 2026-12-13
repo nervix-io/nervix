@@ -38,13 +38,14 @@ use nervix_plexus::{
 use nervix_primitives::{
     collections::DashMap,
     sync::{Arc, CancellationToken, Mutex as AsyncMutex, StdArc, broadcast},
+    time::uuid_v7,
 };
 use nervix_recovery::Discarded;
 use nervix_vm::program::{FunctionName, WindowAggregateFunction};
 use tracing::warn;
 
 use super::{
-    authentication::AuthenticationPacing,
+    authentication::{AuthenticationPacing, AuthenticationSalts},
     backup::{CaptureSectionKey, CapturedSectionStage, ServerRetainedBackups},
     client_consumers::ClientConsumerRouter,
     client_producers::ClientProducerRouter,
@@ -238,6 +239,7 @@ pub(in crate::application) struct SessionServiceInner {
     pub(in crate::application) client_consumers: ClientConsumerRouter,
     pub(in crate::application) service_tasks: ServiceTasks,
     pub(in crate::application) authentication_pacing: AuthenticationPacing,
+    pub(in crate::application) authentication_salts: AuthenticationSalts,
     /// The series the traffic of this node's client listeners is recorded into.
     pub(in crate::application) traffic: ClientTraffic,
     pub(in crate::application) transaction_bindings: DashMap<String, String, RandomState>,
@@ -1832,7 +1834,7 @@ impl SessionServiceImpl {
                 Some(SessionCommandOperation::Begin { .. })
             ) {
                 CommandExecutionTransactionTarget::New {
-                    id: uuid::Uuid::now_v7().to_string(),
+                    id: uuid_v7().to_string(),
                     activity: self.transaction_activity(),
                 }
             } else {

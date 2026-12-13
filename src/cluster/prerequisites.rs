@@ -24,7 +24,7 @@
 use std::{
     collections::BTreeMap,
     fmt,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, UNIX_EPOCH},
 };
 
 use chitchat::{ChitchatId, NodeState};
@@ -256,7 +256,7 @@ pub enum ClockProbeError {
 
 /// This node's physical clock as time since the Unix epoch.
 fn time_since_unix_epoch() -> Result<Duration, Report<ClockProbeError>> {
-    SystemTime::now()
+    nervix_primitives::time::system_time()
         .duration_since(UNIX_EPOCH)
         .map_err(|error| Report::new(error).change_context(ClockProbeError::LocalClockBeforeEpoch))
 }

@@ -39,8 +39,9 @@
     nervix_lint,
     nervix::host_services(
         executor,
+        cancellation,
         reason = "the NATS stream emitter runs its client's credential work on its node's bounded \
-                  executor"
+                  executor and stops its instance on a receive-limit failure"
     )
 )]
 
@@ -181,6 +182,7 @@ impl NatsStreamEmitter {
             &config.config,
             config.retry_policy,
             refusals,
+            host.client_receive_stop(),
         )
         .await?;
         Ok(Self {
@@ -649,10 +651,16 @@ mod tests {
 
     /// An emitter of stream `orders` and subject `orders.created` that has not connected yet.
     async fn unconnected(addr: &str, max_in_flight: usize) -> NatsStreamEmitter {
-        let config = [ClientConfigEntry {
-            key: "addr".to_owned(),
-            value: addr.to_owned(),
-        }];
+        let config = [
+            ClientConfigEntry {
+                key: "addr".to_owned(),
+                value: addr.to_owned(),
+            },
+            ClientConfigEntry {
+                key: "max_message_size".into(),
+                value: "1048576".into(),
+            },
+        ];
         let (refusals, refused) =
             NatsRefusals::channel(NatsStreamEmitter::KIND.external_outcomes());
         let prepared = NatsSubjectEmitter::prepare_client(
@@ -660,6 +668,7 @@ mod tests {
             &config,
             retry_policy(),
             refusals,
+            nervix_connector::ClientReceiveStop::default(),
         )
         .await
         .expect("the emitter prepares its client for the scripted server");

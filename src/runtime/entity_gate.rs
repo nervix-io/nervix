@@ -78,7 +78,14 @@ impl TaskStopWait {
         tokio::pin!(stopping);
         let limit_passes = async move {
             match limit {
-                Some(limit) => nervix_primitives::time::sleep_until(limit).await,
+                Some(limit) => {
+                    nervix_primitives::declare_timer!(
+                        deadline,
+                        "Bounds the wait by the operation's deadline",
+                        nervix_primitives::time::sleep_until(limit)
+                    )
+                    .await
+                }
                 None => std::future::pending::<()>().await,
             }
         };
@@ -87,7 +94,7 @@ impl TaskStopWait {
             biased;
             output = &mut stopping => return TaskStopOutcome::Finished(output),
             () = &mut limit_passes => return TaskStopOutcome::LimitPassed,
-            () = nervix_primitives::time::sleep(report_after) => on_slow(report_after),
+            () = nervix_primitives::declare_timer!(measurement, "One-time report of a slow stop", nervix_primitives::time::sleep(report_after)) => on_slow(report_after),
         }
         nervix_primitives::select! {
             biased;
@@ -327,7 +334,7 @@ impl EntityGateOperation {
             match until {
                 Some(until) => {
                     nervix_primitives::select! {
-                        _ = nervix_primitives::time::sleep_until(until) => {}
+                        _ = nervix_primitives::declare_timer!(deadline, "Bounds the wait by the operation's deadline", nervix_primitives::time::sleep_until(until)) => {}
                         _ = changed => {}
                     }
                 }

@@ -21,6 +21,8 @@
     )
 )]
 
+use nervix_primitives::time::uuid_v7;
+
 use super::{
     relay_channel::{RelayAudience, RelayConsumerSelection, RelayPublication, RelayTryBroadcast},
     relay_held_messages::RelayHeldMessages,
@@ -321,7 +323,7 @@ impl RelayOutboundSequence {
     fn opened_at(now: Instant) -> Self {
         Self {
             idle_rotation: Duration::MAX,
-            channel_incarnation: uuid::Uuid::now_v7().into_bytes(),
+            channel_incarnation: uuid_v7().into_bytes(),
             next_sequence: 0,
             last_active_at: now,
         }
@@ -2718,7 +2720,19 @@ impl Runtime {
         let domain = domain.clone();
         let relay = relay.clone();
         let branch_ttl = retention.map(|policy| policy.ttl);
-        let branch_capacity = retention.map(|policy| policy.max_branches);
+        // The owner of one partition keeps its partition's share of the parametrizer's total.
+        let branch_capacity = match retention {
+            None => None,
+            Some(policy) => {
+                let total = policy.max_branches;
+                let Some(share) = services.partitioning.branch_share(total, unit) else {
+                    let relay = relay.clone();
+                    let refusal = ExecutionBuildError::RelayUnitNotScheduled { relay, unit };
+                    return Err(Report::new(refusal));
+                };
+                Some(share)
+            }
+        };
         let expiration_scan_interval = self.inner.branch_expiration_scan_interval;
         // Claiming before the task starts makes this owner the presence's only publisher from here
         // on: a predecessor that is still ending can no longer change what observers read.
@@ -2781,7 +2795,7 @@ impl Runtime {
                     }
                     _ = async {
                         if branch_ttl.is_some() {
-                            sleep_until(next_expiration_scan).await;
+                            nervix_primitives::declare_timer!(deadline, "The relay owner checks the branches whose time to live can now have expired", sleep_until(next_expiration_scan)).await;
                         } else {
                             std::future::pending::<()>().await;
                         }

@@ -15,12 +15,20 @@
     )
 )]
 
+mod fetch_error;
 mod upload_executions;
+#[cfg(all(test, feature = "shuttle"))]
+mod wake_shuttle_tests;
 
-use std::{collections::BTreeMap, path::Path};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+    time::Duration,
+};
 
-use ahash::HashMap;
+use ahash::{HashMap, HashSet};
 use error_stack::{Report, ResultExt};
+use fetch_error::ResourceFetchError;
 use futures_util::{StreamExt, stream};
 use meticulous::ResultExt as _;
 use nervix_consensus::ConsensusError;
@@ -28,9 +36,12 @@ use nervix_interconnect::Transport;
 use nervix_models::{
     ClusterNodeIdentity, CreateResource, CreateStatement, DomainName, ModelName, ResourceId,
     ResourceName, ResourceNodeState, ResourceNodeStatus, ResourceReplicaKey, ResourceUpload,
-    ResourceUploadKey, ResourceUploadState, UploadResource,
+    ResourceUploadKey, ResourceUploadState, ResourceVersion, UploadResource,
 };
-use nervix_primitives::sync::{Mutex as AsyncMutex, StdArc};
+use nervix_primitives::{
+    sync::{Mutex as AsyncMutex, StdArc, watch},
+    time::Instant,
+};
 use thiserror::Error;
 use upload_executions::ResourceUploadExecution;
 pub(in crate::application) use upload_executions::ResourceUploadExecutions;
@@ -42,42 +53,11 @@ use super::{
     session_service::SessionServiceImpl,
 };
 use crate::{
-    resource::{ResourceStore, ResourceStoreError, StagedResourceArchive},
+    resource::{ResourceManifest, ResourceStore, ResourceStoreError, StagedResourceArchive},
     resource_interconnect::{
         FetchResourceArchive, PublishResourceReplica, ResourceInterconnectError,
     },
 };
-
-#[derive(Debug, Error)]
-enum ResourceFetchError {
-    #[error("resource '{}@{}' archive exceeds the configured limit", .id.identifier, .id.version)]
-    ArchiveQuota { id: ResourceId },
-    #[error("resource '{}@{}' fetch request to node '{node}' failed", .id.identifier, .id.version)]
-    Request {
-        id: ResourceId,
-        node: ClusterNodeIdentity,
-    },
-    #[error("resource archive size mismatch: expected {expected}, source declared {actual}")]
-    SourceSize { expected: u64, actual: u64 },
-    #[error("failed to create temporary resource archive")]
-    Stage,
-    #[error("resource fetch failed")]
-    Read,
-    #[error("resource chunk length is invalid")]
-    ChunkLength,
-    #[error("resource archive offset overflowed")]
-    OffsetOverflow,
-    #[error("resource archive size exceeds published size {published}")]
-    ExceedsPublishedSize { published: u64 },
-    #[error("failed to write temporary resource archive")]
-    Write,
-    #[error("resource archive size mismatch: expected {expected}, received {received}")]
-    Incomplete { expected: u64, received: u64 },
-    #[error("failed to flush temporary resource archive")]
-    Finish,
-    #[error("resource archive staging size mismatch: received {received}, wrote {written}")]
-    StagingSize { received: u64, written: u64 },
-}
 
 #[derive(Debug, Error)]
 enum ResourceReplicaPublishError {
@@ -236,6 +216,208 @@ struct ResourceReplication {
     resource: nervix_models::ResourceVersion,
     source_node: ClusterNodeIdentity,
     local_key: ResourceReplicaKey,
+    previous_retries: Vec<ResourceRetry>,
+}
+
+/// Retains committed-resource changes across the reconciliation pass. The owner subscribes
+/// before its first read, so a publication racing that read remains visible to its next wait.
+pub(in crate::application) struct ResourceChanges(watch::Receiver<u64>);
+
+impl ResourceChanges {
+    pub(in crate::application) fn new(receiver: watch::Receiver<u64>) -> Self {
+        Self(receiver)
+    }
+
+    pub(in crate::application) async fn changed(&mut self) -> bool {
+        self.0.changed().await.is_ok()
+    }
+}
+
+/// Failures belong to the node's replication owner, not to the committed replica status. A
+/// status publication wakes this owner too, but cannot by itself clear the cause it reported.
+#[derive(Default)]
+pub(in crate::application) struct ResourceReconciliation {
+    /// Several ready sources can fail for the same version. Retain each source's cause so an
+    /// owner write cannot bounce immediately between them and start another failed attempt.
+    failures: HashMap<ResourceId, HashMap<ClusterNodeIdentity, ResourceRetry>>,
+    next_retry: Option<Instant>,
+    waiting_on_upload_execution: bool,
+}
+
+#[derive(Clone, Copy)]
+enum ResourceRetry {
+    /// The source still reports itself available, but fetching from it failed.
+    SourceAt(Instant),
+    /// Installing the fetched archive failed locally; no cluster event announces its repair.
+    LocalAt(Instant),
+    /// The source served bytes that cannot match this immutable version.
+    AnotherSource,
+    /// A refused status publication waits until a leader or network route changes.
+    Publication,
+}
+
+enum ResourceReplicationOutcome {
+    Ready,
+    FetchFailed,
+    InstallFailed,
+    ChecksumMismatch,
+    PublicationFailed,
+}
+
+struct ResourceReplicationResult {
+    id: ResourceId,
+    source_node: ClusterNodeIdentity,
+    outcome: ResourceReplicationOutcome,
+}
+
+impl ResourceReconciliation {
+    pub(in crate::application) fn next_retry(&self) -> Option<Instant> {
+        self.next_retry
+    }
+
+    pub(in crate::application) fn waiting_on_upload_execution(&self) -> bool {
+        self.waiting_on_upload_execution
+    }
+
+    pub(in crate::application) fn publication_conditions_changed(&mut self) {
+        self.failures.retain(|_, failures| {
+            failures.retain(|_, retry| !matches!(retry, ResourceRetry::Publication));
+            !failures.is_empty()
+        });
+    }
+
+    fn begin_pass(&mut self) {
+        self.next_retry = None;
+        self.waiting_on_upload_execution = false;
+    }
+
+    fn wait_until(&mut self, deadline: Instant) {
+        self.next_retry = Some(match self.next_retry {
+            Some(next) => next.min(deadline),
+            None => deadline,
+        });
+    }
+
+    fn forget_unavailable_fetch_source(
+        &mut self,
+        id: &ResourceId,
+        live_nodes: &BTreeSet<ClusterNodeIdentity>,
+    ) {
+        let mut empty = false;
+        if let Some(failures) = self.failures.get_mut(id) {
+            failures.retain(|source, retry| {
+                !matches!(retry, ResourceRetry::SourceAt(_)) || live_nodes.contains(source)
+            });
+            empty = failures.is_empty();
+        }
+        if empty {
+            self.failures.remove(id);
+        }
+    }
+
+    fn record(&mut self, result: ResourceReplicationResult, retry_interval: Duration) {
+        let ResourceReplicationResult {
+            id,
+            source_node,
+            outcome,
+        } = result;
+        let retry = match outcome {
+            ResourceReplicationOutcome::Ready => {
+                self.failures.remove(&id);
+                if self.failures.is_empty() {
+                    self.next_retry = None;
+                }
+                return;
+            }
+            ResourceReplicationOutcome::FetchFailed => {
+                ResourceRetry::SourceAt(Instant::now() + retry_interval)
+            }
+            ResourceReplicationOutcome::InstallFailed => {
+                ResourceRetry::LocalAt(Instant::now() + retry_interval)
+            }
+            ResourceReplicationOutcome::ChecksumMismatch => ResourceRetry::AnotherSource,
+            ResourceReplicationOutcome::PublicationFailed => ResourceRetry::Publication,
+        };
+        if let ResourceRetry::SourceAt(deadline) | ResourceRetry::LocalAt(deadline) = &retry {
+            self.wait_until(*deadline);
+        }
+        self.failures
+            .entry(id)
+            .or_default()
+            .insert(source_node, retry);
+    }
+}
+
+struct ResourceSourceChoice {
+    source_node: Option<ClusterNodeIdentity>,
+    blocked_source: bool,
+    retry_at: Option<Instant>,
+}
+
+/// Prefer a new ready source, then the retry owed longest. Preserve every other source's
+/// deadline so a persistently broken first source cannot starve a second one that recovers.
+fn choose_resource_source(
+    local_node: &ClusterNodeIdentity,
+    resource: &ResourceVersion,
+    replicas: Option<&BTreeMap<ClusterNodeIdentity, ResourceNodeStatus>>,
+    live_nodes: &BTreeSet<ClusterNodeIdentity>,
+    failures: Option<&HashMap<ClusterNodeIdentity, ResourceRetry>>,
+) -> ResourceSourceChoice {
+    let mut blocked_source = false;
+    let mut retry_at: Option<Instant> = None;
+    let mut candidates: Vec<(ClusterNodeIdentity, Option<Instant>)> = Vec::new();
+    let now = Instant::now();
+    if let Some(replicas) = replicas {
+        for (node, replica) in replicas {
+            let eligible = node != local_node
+                && live_nodes.contains(node)
+                && replica.state == ResourceNodeState::Ready
+                && replica.root_checksum.as_deref() == Some(resource.root_checksum.as_str());
+            if !eligible {
+                continue;
+            }
+            match failures.and_then(|failures| failures.get(node)) {
+                Some(ResourceRetry::SourceAt(deadline)) if *deadline > now => {
+                    retry_at = Some(match retry_at {
+                        Some(current) => current.min(*deadline),
+                        None => *deadline,
+                    });
+                    blocked_source = true;
+                }
+                Some(ResourceRetry::AnotherSource) => blocked_source = true,
+                Some(ResourceRetry::SourceAt(deadline)) => {
+                    candidates.push((node.clone(), Some(*deadline)));
+                }
+                _ => candidates.push((node.clone(), None)),
+            }
+        }
+    }
+    let selected = candidates
+        .iter()
+        .position(|(_, deadline)| deadline.is_none())
+        .or_else(|| {
+            candidates
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, (_, deadline))| *deadline)
+                .map(|(index, _)| index)
+        });
+    let source_node = selected.map(|index| candidates[index].0.clone());
+    for (index, (_, deadline)) in candidates.iter().enumerate() {
+        if Some(index) != selected
+            && let Some(deadline) = deadline
+        {
+            retry_at = Some(match retry_at {
+                Some(current) => current.min(*deadline),
+                None => *deadline,
+            });
+        }
+    }
+    ResourceSourceChoice {
+        source_node,
+        blocked_source,
+        retry_at,
+    }
 }
 
 async fn fetch_resource_archive(
@@ -243,7 +425,17 @@ async fn fetch_resource_archive(
     resource_store: &ResourceStore,
     source_node: &ClusterNodeIdentity,
     resource: &nervix_models::ResourceVersion,
+    #[cfg(feature = "testing")] fault_injection: &crate::fault_injection::FaultInjection,
+    #[cfg(feature = "testing")] local_node_id: &nervix_models::ClusterNodeName,
 ) -> error_stack::Result<StagedResourceArchive, ResourceFetchError> {
+    #[cfg(feature = "testing")]
+    fault_injection.record_resource_fetch_attempt(local_node_id);
+    #[cfg(feature = "testing")]
+    if fault_injection.resource_fetch_is_blocked(local_node_id) {
+        return Err(Report::new(ResourceFetchError::Injected {
+            id: resource.id.clone(),
+        }));
+    }
     resource_store
         .validate_archive_bytes(resource.archive_bytes)
         .change_context(ResourceFetchError::ArchiveQuota {
@@ -272,6 +464,8 @@ async fn fetch_resource_archive(
         .await
         .change_context(ResourceFetchError::Stage)?;
     let mut received = 0_u64;
+    #[cfg(feature = "testing")]
+    let mut first_chunk_seen = false;
     while let Some(chunk) = archive
         .next_chunk()
         .await
@@ -298,6 +492,13 @@ async fn fetch_resource_archive(
             .await
             .change_context(ResourceFetchError::Write)?;
         received = next_received;
+        #[cfg(feature = "testing")]
+        if !first_chunk_seen {
+            first_chunk_seen = true;
+            fault_injection
+                .pause_resource_fetch_chunk_if_armed(local_node_id)
+                .await;
+        }
     }
     if received != resource.archive_bytes {
         return Err(Report::new(ResourceFetchError::Incomplete {
@@ -415,13 +616,128 @@ impl SessionServiceImpl {
             .map_err(|source| Report::new(ResourceReplicaPublishError::Remote { source }))
     }
 
-    pub(in crate::application) async fn reconcile_resources_once(&self) {
+    async fn publish_resource_replica_if_changed(
+        &self,
+        replica: ResourceNodeStatus,
+    ) -> error_stack::Result<(), ResourceReplicaPublishError> {
+        if self
+            .inner
+            .consensus
+            .current_resources()
+            .await
+            .replicas
+            .iter()
+            .any(|committed| committed == &replica)
+        {
+            return Ok(());
+        }
+        self.publish_resource_replica(replica).await
+    }
+
+    async fn report_no_resource_source(
+        &self,
+        resource: &ResourceVersion,
+        local_node: &ClusterNodeIdentity,
+        local_key: ResourceReplicaKey,
+        resource_replicas: Option<&BTreeMap<ClusterNodeIdentity, ResourceNodeStatus>>,
+        local_manifest: Result<Option<ResourceManifest>, Report<ResourceStoreError>>,
+        reconciliation: &mut ResourceReconciliation,
+    ) {
+        let (local_error, retry_local_read) = match local_manifest {
+            Ok(None) => (None, false),
+            Ok(Some(manifest)) => (
+                Some(format!(
+                    "installed manifest for resource '{}@{}' does not match its durable version; \
+                     found root checksum {}",
+                    resource.id.identifier.as_str(),
+                    resource.id.version,
+                    manifest.resource.root_checksum,
+                )),
+                false,
+            ),
+            Err(error) => (
+                Some(format!(
+                    "failed to read the installed manifest for resource '{}@{}': {error:#}",
+                    resource.id.identifier.as_str(),
+                    resource.id.version,
+                )),
+                true,
+            ),
+        };
+        let state = match &local_error {
+            Some(_) => ResourceNodeState::Failed,
+            None => ResourceNodeState::Pending,
+        };
+        let no_local_error = local_error.is_none();
+        let local_status = ResourceNodeStatus {
+            key: local_key,
+            state,
+            root_checksum: None,
+            last_verified_at: None,
+            source_node: None,
+            error: local_error,
+        };
+        let already_reported = match resource_replicas {
+            Some(replicas) => match replicas.get(local_node) {
+                Some(replica) => {
+                    replica == &local_status
+                        || (no_local_error && replica.state == ResourceNodeState::Failed)
+                }
+                None => false,
+            },
+            None => false,
+        };
+        if !already_reported
+            && let Err(error) = self.publish_resource_replica_if_changed(local_status).await
+        {
+            self.broadcast_error(format!("{error:#}"));
+            reconciliation.record(
+                ResourceReplicationResult {
+                    id: resource.id.clone(),
+                    source_node: local_node.clone(),
+                    outcome: ResourceReplicationOutcome::PublicationFailed,
+                },
+                self.inner
+                    .operational
+                    .control_plane
+                    .resource_replication_retry_interval(),
+            );
+            return;
+        }
+        if retry_local_read {
+            reconciliation.record(
+                ResourceReplicationResult {
+                    id: resource.id.clone(),
+                    source_node: local_node.clone(),
+                    outcome: ResourceReplicationOutcome::InstallFailed,
+                },
+                self.inner
+                    .operational
+                    .control_plane
+                    .resource_replication_retry_interval(),
+            );
+        }
+    }
+
+    pub(in crate::application) async fn reconcile_resources_once(
+        &self,
+        reconciliation: &mut ResourceReconciliation,
+    ) {
+        reconciliation.begin_pass();
         let local_node_id = self.inner.consensus.local_node_id().clone();
         let local_node = ClusterNodeIdentity::new(
             local_node_id.clone(),
             self.inner.cluster.local_incarnation(),
         );
         let resources = self.inner.consensus.current_resources().await;
+        let active_versions: HashSet<_> = resources
+            .versions
+            .iter()
+            .map(|version| version.id.clone())
+            .collect();
+        reconciliation
+            .failures
+            .retain(|id, _| active_versions.contains(id));
         let gossip = self.inner.cluster.availability_state().await;
         let live_nodes = gossip.live_identities();
 
@@ -459,6 +775,41 @@ impl SessionServiceImpl {
                 })
             };
             if holds_current_resource(&local_node) {
+                reconciliation.failures.remove(&resource.id);
+                continue;
+            }
+            // Losing the source ends a fetch failure's timed wait. Its return or replacement is
+            // announced by cluster availability, so that event can start the next attempt at once.
+            reconciliation.forget_unavailable_fetch_source(&resource.id, &live_nodes);
+            // A local failure cannot be announced as repaired. Its own Failed status may wake
+            // this pass, but the installed copy is examined only when its retry becomes due.
+            let local_retry = reconciliation
+                .failures
+                .get(&resource.id)
+                .and_then(|failures| {
+                    failures
+                        .values()
+                        .filter_map(|retry| match retry {
+                            ResourceRetry::LocalAt(deadline) if *deadline > Instant::now() => {
+                                Some(*deadline)
+                            }
+                            _ => None,
+                        })
+                        .min()
+                });
+            if let Some(deadline) = local_retry {
+                reconciliation.wait_until(deadline);
+                continue;
+            }
+            if reconciliation
+                .failures
+                .get(&resource.id)
+                .is_some_and(|failures| {
+                    failures
+                        .values()
+                        .any(|retry| matches!(retry, ResourceRetry::Publication))
+                })
+            {
                 continue;
             }
             let local_manifest = self.inner.resource_store.read_manifest(&resource.id).await;
@@ -473,21 +824,38 @@ impl SessionServiceImpl {
                     source_node: Some(local_node.clone()),
                     error: None,
                 };
-                if let Err(error) = self.publish_resource_replica(replica).await {
-                    self.broadcast_error(format!("{error:#}"));
+                match self.publish_resource_replica_if_changed(replica).await {
+                    Ok(()) => {
+                        reconciliation.failures.remove(&resource.id);
+                    }
+                    Err(error) => {
+                        self.broadcast_error(format!("{error:#}"));
+                        reconciliation.record(
+                            ResourceReplicationResult {
+                                id: resource.id.clone(),
+                                source_node: local_node.clone(),
+                                outcome: ResourceReplicationOutcome::PublicationFailed,
+                            },
+                            self.inner
+                                .operational
+                                .control_plane
+                                .resource_replication_retry_interval(),
+                        );
+                    }
                 }
                 continue;
             }
-            let source_node = resource_replicas.and_then(|replicas| {
-                replicas.iter().find_map(|(node, replica)| {
-                    (node != &local_node
-                        && live_nodes.contains(node)
-                        && replica.state == ResourceNodeState::Ready
-                        && replica.root_checksum.as_deref()
-                            == Some(resource.root_checksum.as_str()))
-                    .then(|| node.clone())
-                })
-            });
+            let ResourceSourceChoice {
+                source_node,
+                blocked_source,
+                retry_at: source_retry,
+            } = choose_resource_source(
+                &local_node,
+                &resource,
+                resource_replicas,
+                &live_nodes,
+                reconciliation.failures.get(&resource.id),
+            );
             #[cfg(feature = "testing")]
             let source_node = if source_node.is_some()
                 && self
@@ -499,57 +867,47 @@ impl SessionServiceImpl {
             } else {
                 source_node
             };
+            if let Some(deadline) = source_retry {
+                reconciliation.wait_until(deadline);
+            }
             let Some(source_node) = source_node else {
-                let local_error = match local_manifest {
-                    Ok(None) => None,
-                    Ok(Some(manifest)) => Some(format!(
-                        "installed manifest for resource '{}@{}' does not match its durable \
-                         version; found root checksum {}",
-                        resource.id.identifier.as_str(),
-                        resource.id.version,
-                        manifest.resource.root_checksum,
-                    )),
-                    Err(error) => Some(format!(
-                        "failed to read the installed manifest for resource '{}@{}': {error:#}",
-                        resource.id.identifier.as_str(),
-                        resource.id.version,
-                    )),
-                };
-                let state = match &local_error {
-                    Some(_) => ResourceNodeState::Failed,
-                    None => ResourceNodeState::Pending,
-                };
-                let local_status = ResourceNodeStatus {
-                    key: local_key,
-                    state,
-                    root_checksum: None,
-                    last_verified_at: None,
-                    source_node: None,
-                    error: local_error,
-                };
-                let already_reported = match resource_replicas {
-                    Some(replicas) => match replicas.get(&local_node) {
-                        Some(replica) => replica == &local_status,
-                        None => false,
-                    },
-                    None => false,
-                };
-                if !already_reported
-                    && let Err(error) = self.publish_resource_replica(local_status).await
-                {
-                    self.broadcast_error(format!("{error:#}"));
+                if !blocked_source {
+                    self.report_no_resource_source(
+                        &resource,
+                        &local_node,
+                        local_key,
+                        resource_replicas,
+                        local_manifest,
+                        reconciliation,
+                    )
+                    .await;
                 }
                 continue;
+            };
+            let previous_retries = match reconciliation.failures.get(&resource.id) {
+                Some(failures) => failures.values().copied().collect(),
+                None => Vec::new(),
             };
             missing.push(ResourceReplication {
                 resource,
                 source_node,
                 local_key,
+                previous_retries,
             });
         }
 
-        stream::iter(missing)
-            .for_each_concurrent(
+        let results = stream::iter(missing)
+            .map(|replication| async move {
+                let id = replication.resource.id.clone();
+                let source_node = replication.source_node.clone();
+                let outcome = self.replicate_resource(replication).await;
+                ResourceReplicationResult {
+                    id,
+                    source_node,
+                    outcome,
+                }
+            })
+            .buffer_unordered(
                 usize::try_from(
                     self.inner
                         .operational
@@ -558,11 +916,17 @@ impl SessionServiceImpl {
                         .get(),
                 )
                 .assured("validated native replication concurrency"),
-                |replication| async move {
-                    self.replicate_resource(replication).await;
-                },
             )
+            .collect::<Vec<_>>()
             .await;
+        let retry_interval = self
+            .inner
+            .operational
+            .control_plane
+            .resource_replication_retry_interval();
+        for result in results {
+            reconciliation.record(result, retry_interval);
+        }
 
         if self.inner.consensus.current_leader().await.as_ref()
             == Some(self.inner.consensus.local_node_id())
@@ -575,6 +939,7 @@ impl SessionServiceImpl {
                 let Some(execution_guard) =
                     self.inner.resource_upload_executions.try_lock(&upload.key)
                 else {
+                    reconciliation.waiting_on_upload_execution = true;
                     continue;
                 };
                 let service = self.clone();
@@ -709,11 +1074,15 @@ impl SessionServiceImpl {
         }
     }
 
-    async fn replicate_resource(&self, replication: ResourceReplication) {
+    async fn replicate_resource(
+        &self,
+        replication: ResourceReplication,
+    ) -> ResourceReplicationOutcome {
         let ResourceReplication {
             resource,
             source_node,
             local_key,
+            previous_retries,
         } = replication;
         let execution = self
             .inner
@@ -728,7 +1097,7 @@ impl SessionServiceImpl {
                 && replica.state == ResourceNodeState::Ready
                 && replica.root_checksum.as_deref() == Some(resource.root_checksum.as_str())
         }) {
-            return;
+            return ResourceReplicationOutcome::Ready;
         }
         let failed_replica = |root_checksum: Option<String>, error: String| ResourceNodeStatus {
             key: local_key.clone(),
@@ -739,19 +1108,27 @@ impl SessionServiceImpl {
             error: Some(error),
         };
 
-        if let Err(error) = self
-            .publish_resource_replica(ResourceNodeStatus {
-                key: local_key.clone(),
-                state: ResourceNodeState::Pending,
-                root_checksum: None,
-                last_verified_at: None,
-                source_node: Some(source_node.clone()),
-                error: None,
-            })
-            .await
+        // A retry of an already failed copy stays Failed until its outcome changes. Publishing
+        // Pending on every attempt would make this owner's own resources watch cause another
+        // immediate attempt and would create two consensus writes on every timed failure.
+        let already_failed = current
+            .replicas
+            .iter()
+            .any(|replica| replica.key == local_key && replica.state == ResourceNodeState::Failed);
+        if !already_failed
+            && let Err(error) = self
+                .publish_resource_replica_if_changed(ResourceNodeStatus {
+                    key: local_key.clone(),
+                    state: ResourceNodeState::Pending,
+                    root_checksum: None,
+                    last_verified_at: None,
+                    source_node: Some(source_node.clone()),
+                    error: None,
+                })
+                .await
         {
             self.broadcast_error(format!("{error:#}"));
-            return;
+            return ResourceReplicationOutcome::PublicationFailed;
         }
 
         let archive = match fetch_resource_archive(
@@ -759,36 +1136,58 @@ impl SessionServiceImpl {
             &self.inner.resource_store,
             &source_node,
             &resource,
+            #[cfg(feature = "testing")]
+            self.inner.runtime.fault_injection(),
+            #[cfg(feature = "testing")]
+            self.inner.consensus.local_node_id(),
         )
         .await
         {
             Ok(archive) => archive,
             Err(error) => {
-                if let Err(publish_error) = self
-                    .publish_resource_replica(failed_replica(None, format!("{error:#}")))
-                    .await
+                #[cfg(feature = "testing")]
+                self.inner
+                    .runtime
+                    .fault_injection()
+                    .record_resource_fetch_failure(self.inner.consensus.local_node_id());
+                if !(already_failed
+                    && previous_retries
+                        .iter()
+                        .any(|retry| matches!(retry, ResourceRetry::SourceAt(_))))
+                    && let Err(publish_error) = self
+                        .publish_resource_replica_if_changed(failed_replica(
+                            None,
+                            format!("{error:#}"),
+                        ))
+                        .await
                 {
                     self.broadcast_error(format!("{publish_error:#}"));
+                    return ResourceReplicationOutcome::PublicationFailed;
                 }
-                return;
+                return ResourceReplicationOutcome::FetchFailed;
             }
         };
 
         if archive.root_checksum() != resource.root_checksum {
-            if let Err(error) = self
-                .publish_resource_replica(failed_replica(
-                    Some(archive.root_checksum().to_string()),
-                    format!(
-                        "resource checksum mismatch: expected {}, got {}",
-                        resource.root_checksum,
-                        archive.root_checksum()
-                    ),
-                ))
-                .await
+            if !(already_failed
+                && previous_retries
+                    .iter()
+                    .any(|retry| matches!(retry, ResourceRetry::AnotherSource)))
+                && let Err(error) = self
+                    .publish_resource_replica_if_changed(failed_replica(
+                        Some(archive.root_checksum().to_string()),
+                        format!(
+                            "resource checksum mismatch: expected {}, got {}",
+                            resource.root_checksum,
+                            archive.root_checksum()
+                        ),
+                    ))
+                    .await
             {
                 self.broadcast_error(format!("{error:#}"));
+                return ResourceReplicationOutcome::PublicationFailed;
             }
-            return;
+            return ResourceReplicationOutcome::ChecksumMismatch;
         }
 
         #[cfg(feature = "testing")]
@@ -805,13 +1204,21 @@ impl SessionServiceImpl {
         {
             Ok(manifest) => manifest,
             Err(error) => {
-                if let Err(publish_error) = self
-                    .publish_resource_replica(failed_replica(None, format!("{error:#}")))
-                    .await
+                if !(already_failed
+                    && previous_retries
+                        .iter()
+                        .any(|retry| matches!(retry, ResourceRetry::LocalAt(_))))
+                    && let Err(publish_error) = self
+                        .publish_resource_replica_if_changed(failed_replica(
+                            None,
+                            format!("{error:#}"),
+                        ))
+                        .await
                 {
                     self.broadcast_error(format!("{publish_error:#}"));
+                    return ResourceReplicationOutcome::PublicationFailed;
                 }
-                return;
+                return ResourceReplicationOutcome::InstallFailed;
             }
         };
 
@@ -821,20 +1228,25 @@ impl SessionServiceImpl {
             .runtime
             .take_armed_resource_installation_failure(self.inner.consensus.local_node_id())
         {
-            if let Err(publish_error) = self
-                .publish_resource_replica(failed_replica(
-                    Some(manifest.resource.root_checksum),
-                    INJECTED_RESOURCE_INSTALLATION_FAILURE.to_string(),
-                ))
-                .await
+            if !(already_failed
+                && previous_retries
+                    .iter()
+                    .any(|retry| matches!(retry, ResourceRetry::LocalAt(_))))
+                && let Err(publish_error) = self
+                    .publish_resource_replica_if_changed(failed_replica(
+                        Some(manifest.resource.root_checksum),
+                        INJECTED_RESOURCE_INSTALLATION_FAILURE.to_string(),
+                    ))
+                    .await
             {
                 self.broadcast_error(format!("{publish_error:#}"));
+                return ResourceReplicationOutcome::PublicationFailed;
             }
-            return;
+            return ResourceReplicationOutcome::InstallFailed;
         }
 
-        if let Err(error) = self
-            .publish_resource_replica(ResourceNodeStatus {
+        match self
+            .publish_resource_replica_if_changed(ResourceNodeStatus {
                 key: local_key,
                 state: ResourceNodeState::Ready,
                 root_checksum: Some(manifest.resource.root_checksum),
@@ -844,7 +1256,11 @@ impl SessionServiceImpl {
             })
             .await
         {
-            self.broadcast_error(format!("{error:#}"));
+            Ok(()) => ResourceReplicationOutcome::Ready,
+            Err(error) => {
+                self.broadcast_error(format!("{error:#}"));
+                ResourceReplicationOutcome::PublicationFailed
+            }
         }
     }
 
@@ -1392,6 +1808,107 @@ mod tests {
         super::test_fixtures::{TestService, build_test_service, create_test_domain, named},
         *,
     };
+
+    #[test]
+    fn a_fetch_failure_waits_for_its_source_only_while_that_source_stays_available() {
+        let id = ResourceId::new(
+            DomainName::parse("default").assured("the domain name is valid"),
+            named("archive"),
+            1,
+        );
+        let source = ClusterNodeIdentity::new(
+            ClusterNodeName::parse("source").assured("the node name is valid"),
+            ClusterNodeIncarnation::new(1),
+        );
+        let other = ClusterNodeIdentity::new(
+            ClusterNodeName::parse("other").assured("the node name is valid"),
+            ClusterNodeIncarnation::new(1),
+        );
+        let mut reconciliation = ResourceReconciliation::default();
+        reconciliation.record(
+            ResourceReplicationResult {
+                id: id.clone(),
+                source_node: source.clone(),
+                outcome: ResourceReplicationOutcome::FetchFailed,
+            },
+            Duration::from_secs(30),
+        );
+        reconciliation.record(
+            ResourceReplicationResult {
+                id: id.clone(),
+                source_node: other.clone(),
+                outcome: ResourceReplicationOutcome::FetchFailed,
+            },
+            Duration::from_secs(30),
+        );
+        assert!(reconciliation.next_retry().is_some());
+        assert_eq!(reconciliation.failures[&id].len(), 2);
+        reconciliation.forget_unavailable_fetch_source(&id, &BTreeSet::from([other.clone()]));
+        assert_eq!(reconciliation.failures[&id].len(), 1);
+        assert!(reconciliation.failures[&id].contains_key(&other));
+        reconciliation.forget_unavailable_fetch_source(&id, &BTreeSet::new());
+        assert!(!reconciliation.failures.contains_key(&id));
+    }
+
+    #[test]
+    fn a_due_alternative_and_a_new_ready_source_are_not_starved() {
+        let domain = DomainName::parse("default").assured("the domain name is valid");
+        let source_one = ClusterNodeIdentity::new(
+            ClusterNodeName::parse("node-1").assured("the node name is valid"),
+            ClusterNodeIncarnation::new(1),
+        );
+        let source_two = ClusterNodeIdentity::new(
+            ClusterNodeName::parse("node-2").assured("the node name is valid"),
+            ClusterNodeIncarnation::new(1),
+        );
+        let local = ClusterNodeIdentity::new(
+            ClusterNodeName::parse("node-3").assured("the node name is valid"),
+            ClusterNodeIncarnation::new(1),
+        );
+        let key = resource_upload_key(&domain, "archive", "retry-choice");
+        let resource = resource_version(&key, 1, &source_one, "digest");
+        let mut replicas = BTreeMap::from([
+            (
+                source_one.clone(),
+                ready_replica(&resource, source_one.clone()),
+            ),
+            (
+                source_two.clone(),
+                ready_replica(&resource, source_two.clone()),
+            ),
+        ]);
+        let mut live = BTreeSet::from([source_one.clone(), source_two.clone()]);
+        let mut failures = HashMap::default();
+        let first_due = Instant::now();
+        failures.insert(source_one.clone(), ResourceRetry::SourceAt(first_due));
+        failures.insert(source_two.clone(), ResourceRetry::SourceAt(first_due));
+        let choice =
+            choose_resource_source(&local, &resource, Some(&replicas), &live, Some(&failures));
+        assert_eq!(choice.source_node, Some(source_one.clone()));
+        assert!(
+            choice
+                .retry_at
+                .is_some_and(|deadline| deadline <= Instant::now())
+        );
+
+        failures.insert(
+            source_one.clone(),
+            ResourceRetry::SourceAt(Instant::now() + Duration::from_secs(30)),
+        );
+        let choice =
+            choose_resource_source(&local, &resource, Some(&replicas), &live, Some(&failures));
+        assert_eq!(choice.source_node, Some(source_two.clone()));
+
+        let fresh = ClusterNodeIdentity::new(
+            ClusterNodeName::parse("node-4").assured("the node name is valid"),
+            ClusterNodeIncarnation::new(1),
+        );
+        replicas.insert(fresh.clone(), ready_replica(&resource, fresh.clone()));
+        live.insert(fresh.clone());
+        let choice =
+            choose_resource_source(&local, &resource, Some(&replicas), &live, Some(&failures));
+        assert_eq!(choice.source_node, Some(fresh));
+    }
 
     #[test]
     fn a_replica_the_leader_rejects_names_the_rejection_once() {
@@ -2295,8 +2812,9 @@ mod tests {
             }
         }
 
-        service.reconcile_resources_once().await;
-        service.reconcile_resources_once().await;
+        let mut reconciliation = ResourceReconciliation::default();
+        service.reconcile_resources_once(&mut reconciliation).await;
+        service.reconcile_resources_once(&mut reconciliation).await;
 
         let resources = service.inner.consensus.current_resources().await;
         let replica_index = resources

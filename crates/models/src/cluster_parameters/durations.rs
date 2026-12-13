@@ -174,7 +174,7 @@ impl SettingDefinition for StateSnapshotInterval {
     type Context = ();
     type Error = ClusterParameterError;
 
-    const NAME: &'static str = "state-snapshot-interval";
+    const NAME: &'static str = "runtime-state-snapshot-interval";
     const DERIVATION: Option<&'static str> = None;
 
     fn default_value(_: &()) -> Duration {
@@ -335,7 +335,7 @@ macro_rules! coordination_duration {
 }
 coordination_duration!(
     ForcedRecoveryBudget,
-    "forced-recovery-budget",
+    "ownership-forced-recovery-budget",
     Duration::from_secs(5)
 );
 coordination_duration!(

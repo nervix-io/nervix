@@ -784,7 +784,12 @@ impl PulsarSubscriptionRemoval {
             deadline: Instant::now() + budget,
         };
         let connection = PulsarClientConnection::new(&settings.config, None, tls_policy);
-        let connected = timeout_at(time.deadline, connection.open()).await;
+        let connected = nervix_primitives::declare_timer!(
+            deadline,
+            "Bounds the wait by the operation's deadline",
+            timeout_at(time.deadline, connection.open())
+        )
+        .await;
         let Ok(connected) = connected else {
             return Err(time.deadline_passed());
         };
@@ -857,9 +862,13 @@ impl PulsarSubscriptionRemoval {
     /// Joins the subscription with a durable consumer and unsubscribes it, within what is left of
     /// this removal's time.
     async fn attempt(self) -> PulsarTopicIngestorResult<RemovalAttempt> {
-        let attempted = timeout_at(
-            self.time.deadline,
-            self.subscription.unsubscribe(&self.client),
+        let attempted = nervix_primitives::declare_timer!(
+            deadline,
+            "Bounds the wait by the operation's deadline",
+            timeout_at(
+                self.time.deadline,
+                self.subscription.unsubscribe(&self.client),
+            )
         )
         .await;
         let Ok(attempted) = attempted else {
@@ -1449,11 +1458,11 @@ impl BrokerIngestorConnector for PulsarTopicIngestor {
         if let PulsarIngestorConnection::Idle = self.connection {
             return Ok(
                 match cancellation
-                    .unless_cancelled(nervix_primitives::time::sleep(
+                    .unless_cancelled(nervix_primitives::expect_lint!(nervix::undeclared_timer, "An unassigned unit wakes to return an empty batch. The host can announce a partition assignment. https://app.clickup.com/t/86bd9gv0y", nervix_primitives::time::sleep(
                         request.batch_timeout.unwrap_or_else(|| {
                             pulsar::OperationRetryOptions::default().operation_timeout
                         }),
-                    ))
+                    )))
                     .await
                 {
                     Some(()) => IngestorBatch::Messages(Vec::new()),
@@ -1515,7 +1524,7 @@ impl BrokerIngestorConnector for PulsarTopicIngestor {
         while messages.len() < request.max_messages.get() {
             nervix_primitives::task::consume_budget().await;
             nervix_primitives::select! {
-                _ = sleep_until(deadline) => break,
+                _ = nervix_primitives::declare_timer!(cadence, "Batch gather window", sleep_until(deadline)) => break,
                 next = consumer.next() => {
                     match next {
                         Some(Ok(message)) => match PulsarTopicIngestorMessage::try_from(message) {

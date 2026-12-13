@@ -45,14 +45,15 @@ def physical_time_sources() -> list[Path]:
 def product_sources() -> list[Path]:
     """Return every product Rust source in the workspace, without tests, benchmarks or harnesses."""
 
-    excluded_components = {"benchmark", "test-environment", "tests"}
+    excluded_components = {"benches", "benchmark", "test-environment", "tests"}
     sources: list[Path] = []
     for source_root in (ROOT / "src", ROOT / "crates"):
         for path in sorted(source_root.rglob("*.rs")):
             relative = path.relative_to(ROOT)
             if excluded_components.intersection(relative.parts):
                 continue
-            if path.name.startswith("test_") or path.name.endswith("_tests.rs"):
+            if (path.name == "tests.rs" or path.name.startswith("test_")
+                    or path.name.endswith("_tests.rs")):
                 continue
             sources.append(path)
     return sources
@@ -84,6 +85,7 @@ def main() -> int:
     violations: list[str] = []
 
     wall_time_owners = {
+        ROOT / "crates/primitives/src/time.rs",
         ROOT / "crates/models/src/timestamp.rs",
         ROOT / "src/application/domain_clock.rs",
         ROOT / "src/application/licensing/clock.rs",
@@ -106,17 +108,41 @@ def main() -> int:
         "OffsetDateTime::now_utc(",
         "Local::now(",
     )
+    selected_wall_time_owners = wall_time_owners | {
+        ROOT / "crates/interconnect/src/authentication.rs",
+        # Simulated public listeners date HTTP responses with the simulated host clock.
+        ROOT / "src/application/listener_io.rs",
+    }
+    uuid_wall_clock_owners = {
+        ROOT / "crates/primitives/src/time.rs",
+        ROOT / "crates/web-console/src/main.rs",
+    }
     for path in product_sources():
-        if path in wall_time_owners:
-            continue
         source = product_source(path)
-        for needle in wall_time_needles:
+        if path not in wall_time_owners:
+            for needle in wall_time_needles:
+                reject(
+                    violations,
+                    path,
+                    source,
+                    needle,
+                    "direct actual-UTC reads are limited to declared operational and external owners",
+                )
+        if path not in selected_wall_time_owners:
             reject(
                 violations,
                 path,
                 source,
-                needle,
-                "direct actual-UTC reads are limited to declared operational and external owners",
+                "system_time()",
+                "selected wall time is limited to the declared UTC owners",
+            )
+        if path not in uuid_wall_clock_owners:
+            reject(
+                violations,
+                path,
+                source,
+                "Uuid::now_v7",
+                "native time-ordered UUIDs use the primitive boundary's selected clock",
             )
 
     engine_sources = [

@@ -683,7 +683,13 @@ impl ClickHouseTableEmitter {
             }
             Ok(())
         };
-        let result = match nervix_primitives::time::timeout(request_timeout, send).await {
+        let result = match nervix_primitives::declare_timer!(
+            deadline,
+            "Bounds the wait by the operation's deadline",
+            nervix_primitives::time::timeout(request_timeout, send)
+        )
+        .await
+        {
             Ok(Ok(())) => insert.end().await,
             Ok(Err(error)) => Err(error),
             Err(_elapsed) => Err(ClickHouseError::TimedOut),
@@ -749,7 +755,11 @@ impl ClickHouseTableEmitter {
         };
         // The wait for a place under MAX REQUESTS precedes the lookup's timeout_ms.
         match self
-            .in_client_place(nervix_primitives::time::timeout(self.request_timeout, read))
+            .in_client_place(nervix_primitives::declare_timer!(
+                deadline,
+                "Bounds the wait by the operation's deadline",
+                nervix_primitives::time::timeout(self.request_timeout, read)
+            ))
             .await
         {
             Ok(result) => result,

@@ -100,7 +100,7 @@ pub(super) fn spawn(
         .runtime_state_retry_interval();
     nervix_primitives::task::spawn(async move {
         let mut announced = false;
-        let mut cadence = nervix_primitives::time::interval(retry_interval);
+        let mut cadence = nervix_primitives::expect_lint!(nervix::undeclared_timer, "500 ms tick republishes committed capability claims forever and retries this run's record. https://app.clickup.com/t/86bd9gp8d", nervix_primitives::time::interval(retry_interval));
         loop {
             nervix_primitives::select! {
                 biased;

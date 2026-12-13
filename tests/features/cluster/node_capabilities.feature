@@ -13,13 +13,13 @@ Feature: Committed node capabilities
       | 3            |
 
   Scenario Outline: Restarting a node replaces its committed CPU and memory claim on a cluster of <cluster_size>
-    Given node-1 starts with cpu-count = 2
-    And node-1 starts with memory-limit = 8GiB
+    Given node-1 starts with node-cpu-count = 2
+    And node-1 starts with node-memory-limit = 8GiB
     And a <cluster_size> node nervix cluster is started
     Then node "node-<cluster_size>" eventually describes node "node-1" with CPU count 2 and memory "8GiB"
     When node "node-1" is stopped
-    Given node-1 starts with cpu-count = 4
-    And node-1 starts with memory-limit = 16GiB
+    Given node-1 starts with node-cpu-count = 4
+    And node-1 starts with node-memory-limit = 16GiB
     When node "node-1" is started
     Then node "node-<cluster_size>" eventually describes node "node-1" with CPU count 4 and memory "16GiB"
 
@@ -29,8 +29,8 @@ Feature: Committed node capabilities
       | 3            |
 
   Scenario: A departed node keeps its last committed capabilities until it is dropped
-    Given node-3 starts with cpu-count = 3
-    And node-3 starts with memory-limit = 8GiB
+    Given node-3 starts with node-cpu-count = 3
+    And node-3 starts with node-memory-limit = 8GiB
     And a 3 node nervix cluster is started
     Then node "node-1" eventually describes node "node-3" with CPU count 3 and memory "8GiB"
     When node "node-3" is stopped
@@ -39,12 +39,12 @@ Feature: Committed node capabilities
   Scenario: Placement gives a node twice the CPU and memory twice the independent partitions
     Given the production sticky scheduler is configured
     And runtime replication is configured with replica count 0 and snapshot interval "100ms"
-    And node-1 starts with cpu-count = 2
-    And node-1 starts with memory-limit = 8GiB
-    And node-2 starts with cpu-count = 4
-    And node-2 starts with memory-limit = 16GiB
-    And node-3 starts with cpu-count = 2
-    And node-3 starts with memory-limit = 8GiB
+    And node-1 starts with node-cpu-count = 2
+    And node-1 starts with node-memory-limit = 8GiB
+    And node-2 starts with node-cpu-count = 4
+    And node-2 starts with node-memory-limit = 16GiB
+    And node-3 starts with node-cpu-count = 2
+    And node-3 starts with node-memory-limit = 8GiB
     And a 3 node nervix cluster is started
     And the leader node is configured with these Plexus commands
       """

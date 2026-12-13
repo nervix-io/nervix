@@ -78,7 +78,7 @@ impl<'a> PeerHealthStateWatcher<'a> {
                 }
                 _ = async {
                     match next_transition {
-                        Some(deadline) => nervix_primitives::time::sleep_until(deadline).await,
+                        Some(deadline) => nervix_primitives::declare_timer!(silence, "Peer health takes effect by silence", nervix_primitives::time::sleep_until(deadline)).await,
                         None => std::future::pending::<()>().await,
                     }
                 } => return,

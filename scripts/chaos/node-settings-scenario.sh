@@ -43,9 +43,9 @@ prerequisite_refusal_heartbeat=1s
 prerequisite_refusal_mismatch="raft-heartbeat-interval is ${prerequisite_refusal_heartbeat} on this node and ${prerequisite_refusal_deployed_heartbeat} on the peer, not within a factor of 2"
 # The change committed while a follower is down, the values the record holds before it, and the
 # interconnect liveness the new unavailability timeout derives: a half, a quarter and a tenth of it.
-parameter_return_statement='ALTER CLUSTER SET NODE_UNAVAILABILITY_TIMEOUT = 15s, STATE_SNAPSHOT_INTERVAL = 20s;'
-parameter_return_assignments=(node-unavailability-timeout=15s state-snapshot-interval=20s)
-parameter_return_previous=(node-unavailability-timeout=10s state-snapshot-interval=30s)
+parameter_return_statement='ALTER CLUSTER SET NODE_UNAVAILABILITY_TIMEOUT = 15s, RUNTIME_STATE_SNAPSHOT_INTERVAL = 20s;'
+parameter_return_assignments=(node-unavailability-timeout=15s runtime-state-snapshot-interval=20s)
+parameter_return_previous=(node-unavailability-timeout=10s runtime-state-snapshot-interval=30s)
 parameter_return_liveness='ping-interval=7s 500ms ping-timeout=3s 750ms probe-timeout=1s 500ms'
 # The returning follower's first start names the previous unavailability timeout as its own setting,
 # the environment form of the parameter's first-bootstrap seed option.

@@ -179,10 +179,6 @@ async fn an_ingestor_keeps_the_handle_it_was_opened_with_and_reaches_every_servi
     fixture.end_instance();
     assert!(instance_end.is_cancelled());
 
-    let overflow = host.read_ahead_overflow();
-    overflow.record_dropped_payload();
-    overflow.clone().record_dropped_payload();
-    assert_eq!(fixture.observations().dropped_payloads, 2);
     host.event_counter(DECLARED)
         .assured("the entity declares the event")
         .increment();

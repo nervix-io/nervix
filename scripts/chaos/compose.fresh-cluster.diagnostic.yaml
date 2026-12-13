@@ -3,7 +3,7 @@
 # node records its deadlock evidence in a directory of the run's own, which the controller
 # qualifies before it removes anything.
 x-deadlock-environment: &deadlock-environment
-  NERVIX_DEADLOCK_EVIDENCE: /var/lib/nervix-deadlock
+  NERVIX_DEADLOCK_EVIDENCE_DIRECTORY: /var/lib/nervix-deadlock
 
 services:
   nervix-fresh-1:

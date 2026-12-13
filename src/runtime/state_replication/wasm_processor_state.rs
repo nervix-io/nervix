@@ -172,7 +172,7 @@ impl Runtime {
             let recheck = *self.inner.replica_confirmation_recheck.value();
             nervix_primitives::select! {
                 _ = &mut progressed => {}
-                _ = sleep(recheck) => {}
+                _ = nervix_primitives::expect_lint!(nervix::undeclared_timer, "Wait for replicas to hold a branch lifecycle (hybrid). https://app.clickup.com/t/86bd9gucu", sleep(recheck)) => {}
             }
         }
     }
@@ -434,7 +434,7 @@ impl Runtime {
             let recheck = *self.inner.replica_confirmation_recheck.value();
             nervix_primitives::select! {
                 _ = &mut progressed => {}
-                _ = sleep(recheck) => {}
+                _ = nervix_primitives::expect_lint!(nervix::undeclared_timer, "Wait for replicas to hold a WASM checkpoint (hybrid). https://app.clickup.com/t/86bd9gucu", sleep(recheck)) => {}
             }
         }
     }

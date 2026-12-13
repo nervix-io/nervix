@@ -55,6 +55,13 @@ impl PulsarTopicPartitionInspector {
         host: &PartitionInspectorHost,
     ) -> Result<Self, Report<PulsarPartitionObservationError>> {
         let budget = OperationRetryOptions::default().operation_timeout;
+        #[cfg_attr(
+            nervix_lint,
+            nervix::timer(
+                deadline,
+                reason = "Bounds the Pulsar partition inspector's connection and handshakes"
+            )
+        )]
         let client = timeout(
             budget,
             PulsarClientConnection::new(config, None, host.tls_policy()).open(),
@@ -72,10 +79,14 @@ impl PulsarTopicPartitionInspector {
     pub async fn partitions(
         &self,
     ) -> Result<ExternalPartitionSet, Report<PulsarPartitionObservationError>> {
-        let count = timeout(
-            self.budget,
-            self.client
-                .lookup_partitioned_topic_number(self.topic.clone()),
+        let count = nervix_primitives::declare_timer!(
+            deadline,
+            "Bounds the wait by the operation's deadline",
+            timeout(
+                self.budget,
+                self.client
+                    .lookup_partitioned_topic_number(self.topic.clone()),
+            )
         )
         .await
         .change_context(PulsarPartitionObservationError::Deadline {

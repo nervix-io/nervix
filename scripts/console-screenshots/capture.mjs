@@ -116,7 +116,7 @@ async function startServer(serverBinary, ports, dbPath) {
     env: {
       ...process.env,
       NERVIX_NODE_ID: NODE_ID,
-      NERVIX_ADDR: `127.0.0.1:${ports.grpc}`,
+      NERVIX_CLIENT_SESSION_GRPC_SERVER_HTTP_LISTEN_ADDR: `127.0.0.1:${ports.grpc}`,
       NERVIX_HTTP_LISTEN_ADDR: `127.0.0.1:${ports.http}`,
       NERVIX_HTTPS_LISTEN_ADDR: `127.0.0.1:${ports.https}`,
       NERVIX_OBSERVABILITY_LISTEN_ADDR: `127.0.0.1:${ports.observability}`,
@@ -126,8 +126,8 @@ async function startServer(serverBinary, ports, dbPath) {
       NERVIX_INTERCONNECT_TLS_CA: join(REPO_ROOT, "tls/dev/ca.pem"),
       NERVIX_INTERCONNECT_TLS_CERT: join(REPO_ROOT, "tls/dev/node.pem"),
       NERVIX_INTERCONNECT_TLS_KEY: join(REPO_ROOT, "tls/dev/node-key.pem"),
-      NERVIX_DB_PATH: dbPath,
-      NERVIX_INIT_DEFAULT_USER_PASSWORD: PASSWORD,
+      NERVIX_NODE_DATA_DIRECTORY: dbPath,
+      NERVIX_INITIAL_USER_PASSWORD: PASSWORD,
     },
   });
 

@@ -9,7 +9,7 @@ use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_models::Timestamp;
 
 pub(super) fn observe(fault: &crate::ConfiguredFaultInjection) -> Timestamp {
-    let physical = chrono::Utc::now();
+    let physical = chrono::DateTime::<chrono::Utc>::from(nervix_primitives::time::system_time());
     let offset = chrono::TimeDelta::from_std(fault.licensing_clock_offset())
         .assured("the configured test offset fits UTC delta");
     Timestamp::try_from(

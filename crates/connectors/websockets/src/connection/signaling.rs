@@ -823,9 +823,13 @@ impl WebsocketSignalingSession {
             state: JsonValue::Object(serde_json::Map::new()),
             accepting: self.protocol.accept_data,
         };
-        let outcome = time::timeout(
-            self.protocol.timeout,
-            self.run_steps(websocket, &mut pending, &mut session, connector),
+        let outcome = nervix_primitives::declare_timer!(
+            deadline,
+            "Bounds the wait by the operation's deadline",
+            time::timeout(
+                self.protocol.timeout,
+                self.run_steps(websocket, &mut pending, &mut session, connector),
+            )
         )
         .await;
 

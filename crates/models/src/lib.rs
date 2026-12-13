@@ -144,8 +144,6 @@ pub use completion::{
     BuiltinFunctionScope, CodecDirection, RelayQuestion, RelayRule, SemanticReference,
     WindowRouteValue,
 };
-/// The required byte limit of a NATS STREAM pull.
-pub use connector::NATS_MAX_PULL_BYTES_KEY;
 pub use connector::{
     AcknowledgementConfirmation, AlterClient, AlterClientError, AlterClientOperation,
     AzureBlobConfigEntry, BufferBound, BufferCapacity, BufferOverflow, CLICKHOUSE_EXCEPTION_NAMES,
@@ -271,13 +269,13 @@ pub use connector::{
     RabbitMqIngestorEntity, RabbitMqQueueEmitter, RabbitMqQueueEmitterChange,
     RabbitMqQueueIngestor, RabbitMqQueueIngestorAlteration, RabbitMqQueueIngestorChange,
     RabbitMqQueueName, RabbitMqQueuePublishingMode, RateLimit, RateLimitDeclaration,
-    RateLimitRefusal, RateLimits, RatePeriodError, RateQuantity, RateQuantityError,
-    RedisChannelName, RedisChannelPattern, RedisConfigEntry, RedisEmitter, RedisEmitterChange,
-    RedisEmitterEntity, RedisIngestor, RedisIngestorAlteration, RedisIngestorEntity,
-    RedisPubSubEmitter, RedisPubSubEmitterChange, RedisPubSubEmitterMode, RedisPubSubIngestMode,
-    RedisPubSubIngestor, RedisPubSubIngestorChange, RedisPubSubPublishingMode,
-    RedisSubscriptionTarget, ReplacedHeaderWrite, RuntimeCapability, S3ConfigEntry,
-    SENTRY_DEFAULT_PLATFORM, SENTRY_EVENT_STATUS_CODES, SENTRY_MAX_EVENT_BYTES,
+    RateLimitHandling, RateLimitRefusal, RateLimits, RatePeriodError, RateQuantity,
+    RateQuantityError, RedisChannelName, RedisChannelPattern, RedisConfigEntry, RedisEmitter,
+    RedisEmitterChange, RedisEmitterEntity, RedisIngestor, RedisIngestorAlteration,
+    RedisIngestorEntity, RedisPubSubEmitter, RedisPubSubEmitterChange, RedisPubSubEmitterMode,
+    RedisPubSubIngestMode, RedisPubSubIngestor, RedisPubSubIngestorChange,
+    RedisPubSubPublishingMode, RedisSubscriptionTarget, ReplacedHeaderWrite, RuntimeCapability,
+    S3ConfigEntry, SENTRY_DEFAULT_PLATFORM, SENTRY_EVENT_STATUS_CODES, SENTRY_MAX_EVENT_BYTES,
     SQS_ATTRIBUTE_VALUES, SQS_DELAY_MAXIMUM, SQS_EMITTER_OUTCOMES, SQS_MESSAGE_SIZE_MAXIMUM,
     SQS_MESSAGE_TOO_LONG_CODE, SQS_NON_EXISTENT_QUEUE_CODE, SQS_QUEUE_DOES_NOT_EXIST_CODE,
     SYSLOG_FRAME_LIMITS, ScalarEncoding, SentryConfigEntry, SentryEmitter, SentryEmitterChange,
@@ -305,6 +303,8 @@ pub use connector::{
     ZeroMqPushEmitterChange, ZeroMqPushEmitterMode, ZeroMqPushPublishingMode,
     validate_clickhouse_client_config, validate_syslog_client_config,
 };
+/// The required byte limit of a NATS STREAM pull.
+pub use connector::{NATS_MAX_MESSAGE_SIZE_KEY, NATS_MAX_PULL_BYTES_KEY};
 pub use construction_alteration::{ConstructionAlteration, ConstructionAlterationError};
 pub use domain_clock::{
     DomainAdmissionWindow, DomainClockAdvancement, DomainClockAuthority,
@@ -397,7 +397,9 @@ pub use node_ref::{DomainNodeRef, NodeRef};
 pub use operation::{
     OperationResolution, ResolveOperation, ShowOperations, WaitingOperation, WaitingOperationKind,
 };
-pub use parametrizer_partitions::{ParametrizerPartitions, ResolvedParametrizerPartitions};
+pub use parametrizer_partitions::{
+    BranchShareGroup, BranchShares, ParametrizerPartitions, ResolvedParametrizerPartitions,
+};
 pub use partition_epoch::{ParametrizerPartitionEpoch, PartitionEpochNumber, PartitionTransition};
 pub use partition_topology::{
     ExternalPartition, ExternalPartitionAssignment, ExternalPartitionRead, ExternalPartitionSet,

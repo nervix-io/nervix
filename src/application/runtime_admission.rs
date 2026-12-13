@@ -206,7 +206,7 @@ impl RuntimeAdmission {
             nervix_primitives::select! {
                 biased;
                 _ = shutdown.cancelled() => return None,
-                _ = nervix_primitives::time::sleep(self.retry_interval) => {},
+                _ = nervix_primitives::expect_lint!(nervix::undeclared_timer, "Polls consensus for this run's own committed node record. https://app.clickup.com/t/86bd9gp8d", nervix_primitives::time::sleep(self.retry_interval)) => {},
             }
         }
         if self.committed_log_index.get().is_some() {
@@ -258,7 +258,7 @@ impl RuntimeAdmission {
                     nervix_primitives::select! {
                         biased;
                         _ = shutdown.cancelled() => return None,
-                        _ = nervix_primitives::time::sleep(self.retry_interval) => {}
+                        _ = nervix_primitives::expect_lint!(nervix::undeclared_timer, "Retry of the linearizable catch-up read. https://app.clickup.com/t/86bd9gp8d", nervix_primitives::time::sleep(self.retry_interval)) => {}
                     }
                 }
             }

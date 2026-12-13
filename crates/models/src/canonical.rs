@@ -1549,6 +1549,9 @@ impl AlterParametrizer {
                 AlterParametrizerOperation::SetPartitions { partitions } => {
                     format!("SET PARTITIONS {partitions}")
                 }
+                AlterParametrizerOperation::SetMaxBranches { max_branches } => {
+                    format!("SET MAX BRANCHES {max_branches}")
+                }
             })
             .collect::<Vec<_>>()
             .join(", ");
@@ -5825,6 +5828,7 @@ mod tests {
                         queue_group: named("Orders-Workers"),
                         instances: crate::IngestorInstances::Count(nonzero!(2u64)),
                         mode: NatsIngestMode::NoAck,
+                        rate_limits: crate::RateLimits::NONE,
                         quiesce: crate::IngestQuiesceMode::Drop,
                     }),
                 ),
@@ -5858,6 +5862,7 @@ mod tests {
                         client: named("redis_main"),
                         subscription: crate::RedisSubscriptionTarget::Channel(named("orders:*")),
                         mode: RedisPubSubIngestMode::NoAck,
+                        rate_limits: crate::RateLimits::NONE,
                         quiesce: crate::IngestQuiesceMode::Drop,
                     }),
                 ),
@@ -5937,6 +5942,7 @@ mod tests {
                         client: named("ws_main"),
                         headers: Vec::new(),
                         mode: WebsocketsIngestMode::NoAck,
+                        rate_limits: crate::RateLimits::NONE,
                         quiesce: crate::IngestQuiesceMode::Drop,
                     }),
                 ),
