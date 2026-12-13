@@ -28,8 +28,9 @@
     nervix_lint,
     nervix::host_services(
         tls_policy,
+        cancellation,
         reason = "the Pulsar topic emitter prepares its client's TLS handshakes under its node's \
-                  outward TLS policy"
+                  outward TLS policy and stops its instance on a receive-limit refusal"
     )
 )]
 
@@ -48,6 +49,8 @@ impl nervix_connector::EmitterConnector for PulsarTopicEmitter {
 }
 
 #[cfg(test)]
+mod frame_limit_tests;
+#[cfg(test)]
 mod message_times_tests;
 #[cfg(test)]
 mod outcome_tests;
@@ -62,7 +65,9 @@ use arch_into::ArchInto as _;
 use async_trait::async_trait;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use connection::PulsarClientConnection;
-pub use connection::{PulsarClientError, PulsarRefusal};
+pub use connection::{
+    PulsarClientError, PulsarReceiveSizeError, PulsarRefusal, validate_client_configuration,
+};
 use error_stack::Report;
 use futures_util::{FutureExt, StreamExt as _, stream::FuturesUnordered};
 pub use ingestor::{
@@ -739,10 +744,14 @@ impl PulsarTopicEmitter {
             BrokerPublishingMode::NoAck => None,
             BrokerPublishingMode::Ack(settings) => Some(settings.timeout),
         };
-        let connection =
-            PulsarClientConnection::new(&config.config, operation_timeout, &tls_policy)
-                .prepare()
-                .map_err(Self::client_error)?;
+        let connection = PulsarClientConnection::new(
+            &config.config,
+            operation_timeout,
+            &tls_policy,
+            host.client_receive_stop(),
+        )
+        .prepare()
+        .map_err(Self::client_error)?;
         let topic_name = qualified_topic(&config.config, &config.topic);
         let publishing = match (config.mode, selected) {
             (mode, None) => mode.into(),
@@ -1606,7 +1615,7 @@ mod tests {
                         return;
                     };
                     nervix_primitives::task::spawn(Self::serve(
-                        Framed::new(stream, PulsarCodec),
+                        Framed::new(stream, PulsarCodec::default()),
                         lookup_url.clone(),
                         max_message_size,
                         order.clone(),
@@ -1842,7 +1851,10 @@ mod tests {
     async fn connector(broker: &FakeBroker, mode: BrokerPublishingMode) -> PulsarTopicEmitter {
         let config = PulsarTopicEmitterConfig {
             partition_from_branch: false,
-            config: vec![entry("addr", &broker.service_url)],
+            config: vec![
+                entry("addr", &broker.service_url),
+                entry("max_message_size", "5242880"),
+            ],
             topic: PulsarTopicName::parse("limited").expect("the test topic is a valid topic name"),
             mode,
         };
@@ -2014,7 +2026,10 @@ mod tests {
         let broker = FakeBroker::start(None, AnswerOrder::OnArrival).await;
         let config = PulsarTopicEmitterConfig {
             partition_from_branch: false,
-            config: vec![entry("addr", &broker.service_url)],
+            config: vec![
+                entry("addr", &broker.service_url),
+                entry("max_message_size", "5242880"),
+            ],
             topic: PulsarTopicName::parse("limited").assured("the fixture topic is a valid name"),
             mode: BrokerPublishingMode::Ack(AckConfirmation {
                 max_in_flight: NonZeroUsize::new(1).assured("one is nonzero"),

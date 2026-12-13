@@ -24,7 +24,9 @@ CREATE SCHEMA chaos_alter_branch_key (
   branch_name STRING
 );
 
-CREATE PARAMETRIZER chaos_alter_branch SCHEMA chaos_alter_branch_key TTL 1h MAX BRANCHES 1024 EVICT LRU;
+// The two 3,000-record backlogs use distinct keys. Keep all of their branches alive so this
+// reproduction measures the alteration handoff, rather than capacity eviction during START.
+CREATE PARAMETRIZER chaos_alter_branch SCHEMA chaos_alter_branch_key TTL 1h MAX BRANCHES 8192 EVICT LRU;
 
 CREATE RELAY chaos_alter_incoming SCHEMA chaos_alter_record PARAMETRIZED BY chaos_alter_branch CAPACITY 64;
 CREATE RELAY chaos_alter_unique SCHEMA chaos_alter_record PARAMETRIZED BY chaos_alter_branch CAPACITY 64;

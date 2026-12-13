@@ -1486,7 +1486,7 @@ corpus = "crates/models/src/__fuzz__/schedule__tests__bolero_scheduled_units_rou
 domain_version = 40
 features = []
 id = "scheduled-units"
-invariant = "The current Models of a domain with the partition epochs of its parametrizers keep every identity, epoch number, count and transition, and the committed record of each unit their declaration names keeps its generation and every independent placement and state lifetime, through archive encoding."
+invariant = "The current Models of a domain, including schedulable parametrizer partition units and parametrizer partition epochs, keep every identity, epoch number, count and transition; each committed unit record keeps its generation, placement and state lifetime through archive encoding."
 manifest = "Cargo.toml"
 max_input_bytes = 128
 package = "nervix-models"
@@ -1568,6 +1568,21 @@ package = "nervix-interconnect"
 random_iterations = 256
 source = "crates/interconnect/src/partition_transition.rs"
 test = "partition_transition::properties::bolero_partition_transition_messages_round_trip"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
+corpus = "crates/interconnect/src/__fuzz__/branch_ownership__properties__bolero_branch_ownership_messages_round_trip/corpus"
+domain_version = 2
+features = []
+id = "branch-ownership-wire"
+invariant = "Every branch ownership request and answer retains its complete value through the production wire codec: both place modes, withdrawal, every activity source and decision kind, follower progress, table publication and replacement, a page query on a reserved Commands stream, and a refusal."
+manifest = "Cargo.toml"
+max_input_bytes = 256
+package = "nervix-interconnect"
+random_iterations = 256
+source = "crates/interconnect/src/branch_ownership.rs"
+test = "branch_ownership::properties::bolero_branch_ownership_messages_round_trip"
 test_target = "lib"
 
 [[target]]
@@ -4558,10 +4573,10 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "src/runtime/ingestors/__fuzz__/runtime__ingestors__rabbitmq__properties__bolero_rabbitmq_ingestor_plan/corpus"
-domain_version = 1
+domain_version = 2
 features = []
 id = "rabbitmq-ingestor-plan"
-invariant = "A RabbitMQ queue ingestor keeps every part of the host acknowledgement policy and delivers the exact AMQP prefetch. NO ACK, sequential, and parallel delivery retain their behavior through planning and composition."
+invariant = "A RabbitMQ queue ingestor keeps every part of the host acknowledgement policy and delivers the exact AMQP prefetch, and under NO ACK the exact window its client's INGESTOR block sets. NO ACK, sequential, and parallel delivery retain their behavior through planning and composition."
 manifest = "Cargo.toml"
 max_input_bytes = 1024
 package = "nervix-server"
@@ -4718,6 +4733,21 @@ package = "nervix-connector-pulsar"
 random_iterations = 256
 source = "crates/connectors/pulsar/src/topic/receipt_tests.rs"
 test = "topic::receipt_tests::bolero_receipts_keep_exact_unanswered_counts_and_the_first_failure"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
+corpus = "crates/connectors/pulsar/src/topic/__fuzz__/topic__frame_limit_tests__bolero_a_frame_is_read_only_within_its_connections_maximum_message_size/corpus"
+domain_version = 1
+features = []
+id = "pulsar-frame-limit"
+invariant = "The driver's decoder, which every Pulsar connection reads with, takes a frame only within the connection's maximum message size, the client's own whatever its broker announced, plus the 10 KiB a frame's command and metadata may add: it refuses a larger frame from its four-byte size alone, naming that size and the limit, however much of the frame has arrived; it takes nothing while it holds less than a frame within the limit; it takes exactly one whole frame at a time; and whatever bytes a broken or tampered link sends, it never refuses a frame within the limit for its size and never panics."
+manifest = "Cargo.toml"
+max_input_bytes = 512
+package = "nervix-connector-pulsar"
+random_iterations = 256
+source = "crates/connectors/pulsar/src/topic/frame_limit_tests.rs"
+test = "topic::frame_limit_tests::bolero_a_frame_is_read_only_within_its_connections_maximum_message_size"
 test_target = "lib"
 
 [[target]]

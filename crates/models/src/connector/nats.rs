@@ -193,7 +193,7 @@ const NATS_CONNECTION_RECEIVE_BUFFER: DeclaredBuffer = DeclaredBuffer {
     holds: "one incoming NATS protocol frame, including its line, headers and terminators",
     bound: BufferBound::Bounded {
         capacity: BufferCapacity::Setting(NATS_MAX_MESSAGE_SIZE_KEY),
-        overflow: BufferOverflow::CloseSession,
+        overflow: BufferOverflow::StopClient,
     },
 };
 

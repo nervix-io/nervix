@@ -25,7 +25,8 @@ Feature: Pulsar emission
         CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_pulsar_ingress;
         CREATE PULSAR CLIENT pulsar_main
         CONFIG {
-          'addr' = '{{pulsar_addr}}'
+          'addr' = '{{pulsar_addr}}',
+          'max_message_size' = 1048576
         };
         CREATE PULSAR TOPIC INGESTOR pulsar_ingress
         FROM pulsar_main TOPIC 'notifications_in_{{test_id}}' SUBSCRIPTION 'nervix_pulsar_emission_{{test_id}}' OWNED BY INGESTOR START AT EARLIEST TYPE SHARED INSTANCES 1 MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 5s
@@ -103,7 +104,8 @@ Feature: Pulsar emission
           SET user_id = message.user_id
           FLUSH IMMEDIATE;
       CREATE PULSAR CLIENT pulsar_sink CONFIG {
-        'addr' = '{{pulsar_stallable_addr}}'
+        'addr' = '{{pulsar_stallable_addr}}',
+        'max_message_size' = 1048576
       };
       CREATE PULSAR TOPIC EMITTER pulsar_boundary FROM notifications
         ATTACHED
@@ -179,7 +181,7 @@ Feature: Pulsar emission
         INHERIT ALL
         UNPARAMETRIZED
         FLUSH IMMEDIATE;
-      CREATE PULSAR CLIENT pulsar_main CONFIG { 'addr' = '{{pulsar_addr}}' };
+      CREATE PULSAR CLIENT pulsar_main CONFIG { 'addr' = '{{pulsar_addr}}', 'max_message_size' = 1048576 };
       CREATE PULSAR TOPIC EMITTER timestamped FROM events
         TO pulsar_main TOPIC 'event_time_{{test_id}}'
           MODE <mode>
@@ -276,7 +278,7 @@ Feature: Pulsar emission
         INHERIT ALL
         UNPARAMETRIZED
         FLUSH IMMEDIATE;
-      CREATE PULSAR CLIENT pulsar_main CONFIG { 'addr' = '{{pulsar_addr}}' };
+      CREATE PULSAR CLIENT pulsar_main CONFIG { 'addr' = '{{pulsar_addr}}', 'max_message_size' = 1048576 };
       CREATE PULSAR TOPIC EMITTER delayed FROM events
         TO pulsar_main TOPIC 'delayed_{{test_id}}'
           MODE <mode>
@@ -349,7 +351,7 @@ Feature: Pulsar emission
         INHERIT ALL
         UNPARAMETRIZED
         FLUSH IMMEDIATE;
-      CREATE PULSAR CLIENT pulsar_sink CONFIG { 'addr' = '{{pulsar_stallable_addr}}' };
+      CREATE PULSAR CLIENT pulsar_sink CONFIG { 'addr' = '{{pulsar_stallable_addr}}', 'max_message_size' = 1048576 };
       CREATE PULSAR TOPIC EMITTER resent FROM events
         TO pulsar_sink TOPIC 'resent_{{test_id}}'
           MODE ACK SEQUENTIAL ACK TIMEOUT 1s RETRY POLICY BACKOFF 2s MAX 2s
@@ -406,7 +408,7 @@ Feature: Pulsar emission
         INHERIT ALL
         UNPARAMETRIZED
         FLUSH IMMEDIATE;
-      CREATE PULSAR CLIENT pulsar_main CONFIG { 'addr' = '{{pulsar_addr}}' };
+      CREATE PULSAR CLIENT pulsar_main CONFIG { 'addr' = '{{pulsar_addr}}', 'max_message_size' = 1048576 };
       CREATE PULSAR TOPIC EMITTER altered FROM events
         TO pulsar_main TOPIC 'altered_{{test_id}}'
           MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 50ms MAX 1s
@@ -507,7 +509,7 @@ Feature: Pulsar emission
         INHERIT ALL
         UNPARAMETRIZED
         FLUSH IMMEDIATE;
-      CREATE PULSAR CLIENT pulsar_main CONFIG { 'addr' = '{{pulsar_addr}}' };
+      CREATE PULSAR CLIENT pulsar_main CONFIG { 'addr' = '{{pulsar_addr}}', 'max_message_size' = 1048576 };
       CREATE PULSAR TOPIC EMITTER delayed FROM events
         TO pulsar_main TOPIC 'delay_limit_{{test_id}}'
           MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 50ms MAX 1s
@@ -575,7 +577,7 @@ Feature: Pulsar emission
         INHERIT ALL
         UNPARAMETRIZED
         FLUSH IMMEDIATE;
-      CREATE PULSAR CLIENT pulsar_main CONFIG { 'addr' = '{{pulsar_addr}}' };
+      CREATE PULSAR CLIENT pulsar_main CONFIG { 'addr' = '{{pulsar_addr}}', 'max_message_size' = 1048576 };
       CREATE PULSAR TOPIC EMITTER delayed FROM events
         TO pulsar_main TOPIC 'last_time_{{test_id}}'
           MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 50ms MAX 1s
@@ -634,7 +636,7 @@ Feature: Pulsar emission
         INHERIT ALL
         UNPARAMETRIZED
         FLUSH IMMEDIATE;
-      CREATE PULSAR CLIENT pulsar_sink CONFIG { 'addr' = '{{owned_pulsar_addr}}' };
+      CREATE PULSAR CLIENT pulsar_sink CONFIG { 'addr' = '{{owned_pulsar_addr}}', 'max_message_size' = 5242880 };
       CREATE PULSAR TOPIC EMITTER restarted FROM events
         TO pulsar_sink TOPIC 'restarted_{{test_id}}'
           MODE <mode>
@@ -711,7 +713,7 @@ Feature: Pulsar emission
         INHERIT ALL
         UNPARAMETRIZED
         FLUSH IMMEDIATE;
-      CREATE PULSAR CLIENT pulsar_sink CONFIG { 'addr' = '{{pulsar_stallable_addr}}' };
+      CREATE PULSAR CLIENT pulsar_sink CONFIG { 'addr' = '{{pulsar_stallable_addr}}', 'max_message_size' = 1048576 };
       CREATE PULSAR TOPIC EMITTER refused FROM events
         TO pulsar_sink TOPIC 'refused_{{test_id}}'
           MODE <mode>
@@ -791,7 +793,7 @@ Feature: Pulsar emission
         INHERIT ALL
         UNPARAMETRIZED
         FLUSH IMMEDIATE;
-      CREATE PULSAR CLIENT pulsar_sink CONFIG { 'addr' = '{{pulsar_stallable_addr}}' };
+      CREATE PULSAR CLIENT pulsar_sink CONFIG { 'addr' = '{{pulsar_stallable_addr}}', 'max_message_size' = 1048576 };
       CREATE PULSAR TOPIC EMITTER given_up FROM events
         TO pulsar_sink TOPIC 'given_up_{{test_id}}'
           MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 500ms GIVE UP AFTER 3s
@@ -870,7 +872,7 @@ Feature: Pulsar emission
         INHERIT ALL
         UNPARAMETRIZED
         FLUSH IMMEDIATE;
-      CREATE PULSAR CLIENT pulsar_sink CONFIG { 'addr' = '{{pulsar_stallable_addr}}' };
+      CREATE PULSAR CLIENT pulsar_sink CONFIG { 'addr' = '{{pulsar_stallable_addr}}', 'max_message_size' = 1048576 };
       CREATE PULSAR TOPIC EMITTER closed FROM events
         TO pulsar_sink TOPIC 'closed_{{test_id}}'
           MODE <mode>
@@ -941,7 +943,7 @@ Feature: Pulsar emission
         INHERIT ALL
         UNPARAMETRIZED
         FLUSH IMMEDIATE;
-      CREATE PULSAR CLIENT pulsar_sink CONFIG { 'addr' = '{{pulsar_stallable_addr}}' };
+      CREATE PULSAR CLIENT pulsar_sink CONFIG { 'addr' = '{{pulsar_stallable_addr}}', 'max_message_size' = 1048576 };
       CREATE PULSAR TOPIC EMITTER stalled FROM events
         TO pulsar_sink TOPIC 'stalled_{{test_id}}'
           MODE ACK SEQUENTIAL ACK TIMEOUT 20s RETRY POLICY BACKOFF 50ms MAX 1s

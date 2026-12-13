@@ -291,6 +291,7 @@ mod process_cluster;
 mod processor_state_inspection;
 mod pulsar_delivery;
 mod pulsar_emission;
+mod pulsar_frame_limit;
 mod pulsar_metadata;
 mod pulsar_outcomes;
 mod pulsar_producers;
@@ -299,6 +300,7 @@ mod pulsar_subscription_types;
 mod pulsar_subscriptions;
 mod rabbitmq_access;
 mod rabbitmq_envelope;
+mod rabbitmq_no_ack_window;
 mod rabbitmq_properties;
 mod redis_tls;
 mod relay_partitions;
@@ -1595,6 +1597,20 @@ async fn configure_stallable_tcp_endpoint(
     endpoint_key: &str,
     placeholder: &str,
 ) {
+    configure_stallable_tcp_endpoint_sending_through(world, name, endpoint_key, placeholder, None)
+        .await;
+}
+
+/// A stallable endpoint named `name` in front of `endpoint_key`, whose address replaces the
+/// dependency's in `placeholder`. With `send_buffer`, its connections to its clients send through
+/// a socket buffer of that many bytes.
+async fn configure_stallable_tcp_endpoint_sending_through(
+    world: &mut ScenarioWorld,
+    name: &str,
+    endpoint_key: &str,
+    placeholder: &str,
+    send_buffer: Option<u32>,
+) {
     let endpoint = world
         .dependencies
         .endpoints()
@@ -1609,9 +1625,12 @@ async fn configure_stallable_tcp_endpoint(
     let target_port = endpoint_url
         .port()
         .unwrap_or_else(|| panic!("{name} endpoint '{endpoint}' has no explicit port"));
-    let proxy = match name {
-        "pulsar" => StallableTcpProxy::start_pulsar(target_host, target_port).await,
-        _ => StallableTcpProxy::start(target_host, target_port).await,
+    let proxy = match (name, send_buffer) {
+        ("pulsar", _) => StallableTcpProxy::start_pulsar(target_host, target_port).await,
+        (_, Some(bytes)) => {
+            StallableTcpProxy::start_with_send_buffer(target_host, target_port, bytes).await
+        }
+        (_, None) => StallableTcpProxy::start(target_host, target_port).await,
     }
     .unwrap_or_else(|error| panic!("failed to start {name} stallable TCP endpoint: {error}"));
     endpoint_url
@@ -1725,6 +1744,13 @@ fn when_controlled_nats_endpoint_advertises_maximum(world: &mut ScenarioWorld, b
 #[when(expr = "the controlled NATS endpoint holds what each client sends after {int} publishes")]
 fn when_controlled_nats_endpoint_holds_after(world: &mut ScenarioWorld, publishes: usize) {
     controlled_nats_endpoint(world).hold_after(publishes);
+}
+
+/// Each client connected through the endpoint receives one message of `bytes` bytes beside what
+/// the server sends, as a server whose message is larger than the client takes.
+#[when(expr = "the controlled NATS endpoint sends each connected client a message of {int} bytes")]
+fn when_controlled_nats_endpoint_sends_message(world: &mut ScenarioWorld, bytes: usize) {
+    controlled_nats_endpoint(world).send_each_client_a_message(bytes);
 }
 
 #[when("the controlled NATS endpoint drops replies after its next publish")]
@@ -2079,6 +2105,24 @@ async fn then_the_stallable_endpoint_accepted_connection_after(
         humantime::format_duration(measured),
         humantime::format_duration(minimum)
     );
+}
+
+/// A client that stopped opens no other connection through the endpoint: the step holds the
+/// endpoint to the connections it accepted so far. That connection must never arrive, so the window
+/// only strengthens the assertion.
+#[then(expr = "the stallable endpoint {string} accepts no further connection within {string}")]
+async fn then_the_stallable_endpoint_accepts_no_further_connection(
+    world: &mut ScenarioWorld,
+    name: String,
+    window: String,
+) {
+    let accepted = world
+        .stallable_tcp_proxies
+        .get(&name)
+        .unwrap_or_else(|| panic!("no endpoint '{name}' was stood"))
+        .accepted_connections()
+        .len();
+    then_the_stallable_endpoint_accepts_no_connection_beyond(world, name, accepted, window).await;
 }
 
 /// A client that keeps a fixed number of connections to the endpoint opens no other one. That
@@ -10003,7 +10047,7 @@ async fn when_wasm_processor_state_is_reset_for_branch(
     let branch = wasm_state_reset_branch(step);
     reset_wasm_processor_branch(world, processor, branch)
         .await
-        .unwrap_or_else(|error| panic!("WASM processor state reset failed: {error}"));
+        .unwrap_or_else(|error| panic!("WASM processor state reset failed: {error:#}"));
 }
 
 #[when(expr = "WASM processor {string} state reset for branch fails")]
@@ -25395,7 +25439,7 @@ impl UnacknowledgedSourceFixture {
             Self::Pulsar => {
                 r#"
       CREATE PULSAR CLIENT unacknowledged_client CONFIG {
-        'addr' = '{{pulsar_addr}}'
+        'addr' = '{{pulsar_addr}}', 'max_message_size' = 1048576
       };"#
             }
             Self::RabbitMq => {
@@ -31481,6 +31525,70 @@ async fn then_cluster_observability_metric_eventually_totals(
         outcome.is_ok(),
         "metric '{metric_name}' with labels {labels:?} did not total {expected} (a node without \
          the family shows None): {observed:?}"
+    );
+}
+
+/// Count a branch owner's existing metric without requiring a public way to name that owner.
+/// A stopped node is excluded because its metrics endpoint has closed.
+#[then(
+    expr = "cluster observability metric {string} across nodes except {string} with labels \
+            eventually totals {int}"
+)]
+async fn then_surviving_cluster_observability_metric_eventually_totals(
+    world: &mut ScenarioWorld,
+    metric_name: String,
+    excluded_node: String,
+    expected: i64,
+    #[step] step: &Step,
+) {
+    let excluded_node = expand_placeholders(world, &excluded_node);
+    let expanded = expand_placeholders(world, docstring(step));
+    let labels = expanded
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    let expected: f64 = expected.approx_into();
+    let mut observed = BTreeMap::new();
+    let outcome =
+        nervix_primitives::time::timeout(common::status_request::STATUS_WAIT_BUDGET, async {
+            loop {
+                nervix_primitives::task::consume_budget().await;
+                observed.clear();
+                let mut total = 0.0;
+                let mut exposed = false;
+                for node in world
+                    .cluster()
+                    .node_ids()
+                    .into_iter()
+                    .filter(|node| node != &excluded_node)
+                {
+                    nervix_primitives::task::consume_budget().await;
+                    let value = world
+                        .cluster()
+                        .sum_declared_observability_metric(&node, &metric_name, &labels)
+                        .await
+                        .unwrap_or_else(|error| {
+                            panic!("node '{node}' did not report '{metric_name}': {error}")
+                        });
+                    if let Some(value) = value {
+                        exposed = true;
+                        total += value;
+                    }
+                    observed.insert(node, value);
+                }
+                if exposed && total == expected {
+                    break;
+                }
+                nervix_primitives::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await;
+    assert!(
+        outcome.is_ok(),
+        "metric '{metric_name}' with labels {labels:?} across nodes except '{excluded_node}' did \
+         not total {expected}: {observed:?}"
     );
 }
 

@@ -40,9 +40,9 @@ use crate::{application::restore::steps::remote_branch_key, runtime::BranchKey};
 
 /// The parametrizations the archived branch keys of one restored entity may belong to.
 ///
-/// A processor runs every branch under its one declaration and a relay carries one. An ingestor
-/// or a reingestor keeps one branch lifecycle for all its routes, so a key it archived belongs to
-/// the parametrization of the relay one of its routes writes. A resolution that finds no declaration is
+/// A parametrizer, processor or relay keeps keys under its one declaration. An ingestor or a
+/// reingestor keeps one branch lifecycle for all its routes, so a key it archived belongs to the
+/// parametrization of a relay one of its routes writes. A resolution that finds no declaration is
 /// refused, so a value always admits an unparametrized key, a concrete one, or both.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::application) struct RestoredParametrizations {
@@ -121,8 +121,8 @@ impl fmt::Display for ArchivedKeyPlace {
 }
 
 impl RestoredParametrizations {
-    /// The declarations of `entity` in `schedule`: the parametrization a processor runs in or a relay
-    /// carries, or the parametrization of every relay the routes of an ingestor or reingestor write.
+    /// The declarations of `entity` in `schedule`: the parametrization a partition owns, a
+    /// processor runs in or a relay carries, or those of the relays an entry point writes.
     pub(in crate::application) fn of(
         schedule: &DomainSchedule,
         entity: &NodeRef,
@@ -138,6 +138,9 @@ impl RestoredParametrizations {
             }
             Model::Reingestor(reingestor) => {
                 declarations.add_routes(schedule, reingestor.output_routes.outputs())?;
+            }
+            Model::Parametrizer(_) => {
+                declarations.add(entity, node)?;
             }
             _ if entity.kind == ModelKind::Relay || entity.kind.is_processor() => {
                 declarations.add(entity, node)?;

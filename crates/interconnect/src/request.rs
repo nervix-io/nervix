@@ -343,6 +343,8 @@ pub enum RequestSubquota {
     Admission,
     Cancellation,
     Terminal,
+    /// A branch-table page needed to answer a placement that holds a command stream.
+    BranchTable,
 }
 
 impl RequestSubquota {
@@ -359,6 +361,7 @@ impl RequestSubquota {
             Self::Admission => 7,
             Self::Cancellation => 8,
             Self::Terminal => 9,
+            Self::BranchTable => 10,
         }
     }
 }
@@ -1074,6 +1077,7 @@ fn subquota_belongs_to_class(subquota: RequestSubquota, class: PoolClass) -> boo
         RequestSubquota::Shared => true,
         RequestSubquota::Append => class == PoolClass::Replication,
         RequestSubquota::Resource | RequestSubquota::Snapshot => class == PoolClass::Bulk,
+        RequestSubquota::BranchTable => class == PoolClass::Commands,
         RequestSubquota::Discovery
         | RequestSubquota::Liveness
         | RequestSubquota::Progress

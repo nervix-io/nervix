@@ -468,6 +468,10 @@ impl SessionServiceImpl {
             .change_context(crate::runtime::RuntimeError::StartIngestors {
                 revision: state.revision,
             })?;
+        inner
+            .runtime
+            .retire_previous_parametrizer_partitions(None)
+            .await;
         debug!(
             %local_node_id,
             revision = state.revision,

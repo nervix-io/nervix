@@ -899,6 +899,42 @@ impl Runtime {
                                 .or_default()
                                 .push(row);
                         }
+                        if let Some(parametrizer) = source_parametrization.parametrizer() {
+                            // The source map remains stable while each missing owner's view is
+                            // refreshed. A second list of branch keys would duplicate lifetime
+                            // bookkeeping outside the partition owner.
+                            for key in source_state_by_branch.keys().filter_map(Option::as_ref) {
+                                if runtime
+                                    .entrypoint_branch_incarnation(&task_domain, parametrizer, key)
+                                    .is_ok_and(|incarnation| incarnation.is_some())
+                                {
+                                    continue;
+                                }
+                                if let Err(error) = runtime
+                                    .refresh_branch_partition_view(&task_domain, parametrizer, key)
+                                    .await
+                                {
+                                    runtime.events().report_error(format!(
+                                        "generator branch table refresh in domain '{}' will \
+                                         retry: {error:#}",
+                                        task_domain.as_str(),
+                                    ));
+                                }
+                            }
+                            source_state_by_branch.retain(|branch_key, _| {
+                                let Some(key) = branch_key.as_ref() else {
+                                    return false;
+                                };
+                                !matches!(
+                                    runtime.entrypoint_branch_incarnation(
+                                        &task_domain,
+                                        parametrizer,
+                                        key,
+                                    ),
+                                    Ok(None)
+                                )
+                            });
+                        }
                     }
 
                     if !state_load_failed {

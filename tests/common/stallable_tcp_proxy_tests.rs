@@ -19,7 +19,7 @@ use std::{
 use futures_util::SinkExt as _;
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_primitives::{
-    net::{TcpListener, TcpStream},
+    net::{TcpListener, TcpSocket, TcpStream},
     stream::StreamExt as _,
     sync::mpsc,
     task::JoinHandle,
@@ -28,8 +28,9 @@ use nervix_primitives::{
 use pulsar::message::{
     Codec as PulsarCodec, Message as PulsarFrame,
     proto::{
-        BaseCommand, CommandCloseProducer, CommandLookupTopic, CommandLookupTopicResponse,
-        CommandPing, CommandProducerSuccess, base_command::Type as CommandType,
+        BaseCommand, CommandCloseProducer, CommandConnected, CommandLookupTopic,
+        CommandLookupTopicResponse, CommandPing, CommandProducerSuccess,
+        base_command::Type as CommandType,
         command_lookup_topic_response::LookupType as TopicLookupType,
     },
 };
@@ -323,10 +324,10 @@ async fn a_pulsar_stall_holds_only_the_connection_its_producer_was_created_on() 
         .accept()
         .await
         .assured("the proxy connects the producer upstream");
-    let mut lookups = Framed::new(lookups, PulsarCodec);
-    let mut lookups_upstream = Framed::new(lookups_upstream, PulsarCodec);
-    let mut producing = Framed::new(producing, PulsarCodec);
-    let mut producing_upstream = Framed::new(producing_upstream, PulsarCodec);
+    let mut lookups = Framed::new(lookups, PulsarCodec::default());
+    let mut lookups_upstream = Framed::new(lookups_upstream, PulsarCodec::default());
+    let mut producing = Framed::new(producing, PulsarCodec::default());
+    let mut producing_upstream = Framed::new(producing_upstream, PulsarCodec::default());
     producing_upstream
         .send(PulsarFrame {
             command: BaseCommand {
@@ -386,8 +387,8 @@ async fn a_pulsar_stall_holds_only_the_connection_its_producer_was_created_on() 
         .accept()
         .await
         .assured("the proxy connects the later connection upstream");
-    let mut later = Framed::new(later, PulsarCodec);
-    let mut later_upstream = Framed::new(later_upstream, PulsarCodec);
+    let mut later = Framed::new(later, PulsarCodec::default());
+    let mut later_upstream = Framed::new(later_upstream, PulsarCodec::default());
     later.send(ping()).await.assured("the client writes a ping");
     let carried = timeout(OUTCOME_BOUND, later_upstream.next())
         .await
@@ -586,7 +587,7 @@ async fn answer_one_lookup(broker: TcpListener, broker_url: String) {
         .accept()
         .await
         .assured("the proxy connects to the broker on the client's behalf");
-    let mut frames = Framed::new(stream, PulsarCodec);
+    let mut frames = Framed::new(stream, PulsarCodec::default());
     let request = timeout(OUTCOME_BOUND, frames.next())
         .await
         .assured("the client's lookup reaches the broker within the bound")
@@ -640,7 +641,7 @@ async fn a_pulsar_proxy_advertises_itself_in_topic_lookup_answers() {
     .await
     .assured("a loopback listener accepts a connection within the bound")
     .assured("the proxy listens on its port");
-    let mut client = Framed::new(stream, PulsarCodec);
+    let mut client = Framed::new(stream, PulsarCodec::default());
 
     let lookup = PulsarFrame {
         command: BaseCommand {
@@ -717,8 +718,8 @@ impl PulsarConnection {
         let (upstream, _) = broker.accept().await.assured("the proxy connects upstream");
         Self {
             proxy,
-            broker: Framed::new(upstream, PulsarCodec),
-            client: Framed::new(client, PulsarCodec),
+            broker: Framed::new(upstream, PulsarCodec::default()),
+            client: Framed::new(client, PulsarCodec::default()),
             _port: port,
         }
     }
@@ -954,4 +955,176 @@ async fn a_waiting_proxy_holds_a_client_until_its_dependency_listens() {
         .assured("the dependency finishes within the bound")
         .assured("the dependency task does not panic");
     release_test_ports(&[port]);
+}
+
+/// The maximum message size the scripted broker announces on every connection.
+const BROKER_MAX_MESSAGE_SIZE: i32 = 5 * 1024 * 1024;
+
+/// A broker that greets every connection with its handshake answer, announcing
+/// [`BROKER_MAX_MESSAGE_SIZE`], and then holds it.
+async fn greet_every_connection(broker: TcpListener) {
+    loop {
+        nervix_primitives::task::consume_budget().await;
+        let Ok((stream, _)) = broker.accept().await else {
+            return;
+        };
+        nervix_primitives::task::spawn(async move {
+            let mut frames = Framed::new(stream, PulsarCodec::default());
+            let connected = PulsarFrame {
+                command: BaseCommand {
+                    r#type: i32::from(CommandType::Connected),
+                    connected: Some(CommandConnected {
+                        server_version: "scripted".to_string(),
+                        protocol_version: Some(12),
+                        max_message_size: Some(BROKER_MAX_MESSAGE_SIZE),
+                    }),
+                    ..Default::default()
+                },
+                payload: None,
+            };
+            if frames.send(connected).await.is_err() {
+                return;
+            }
+            while let Some(Ok(_)) = frames.next().await {
+                nervix_primitives::task::consume_budget().await;
+            }
+        });
+    }
+}
+
+/// The maximum message size the handshake answer a new client connection receives announces.
+async fn announced_max_message_size(proxy: &StallableTcpProxy) -> Option<i32> {
+    let stream = timeout(
+        OUTCOME_BOUND,
+        TcpStream::connect((Ipv4Addr::LOCALHOST, proxy.local_port())),
+    )
+    .await
+    .assured("a loopback listener accepts a connection within the bound")
+    .assured("the proxy listens on its port");
+    let mut client = Framed::new(stream, PulsarCodec::default());
+    let connected = timeout(OUTCOME_BOUND, client.next())
+        .await
+        .assured("the broker's handshake answer reaches the client within the bound")
+        .assured("the proxy forwards the broker's answer before it closes")
+        .assured("the proxy carries the broker's frame whole");
+    connected
+        .command
+        .connected
+        .assured("the broker answers with its handshake")
+        .max_message_size
+}
+
+#[nervix_primitives::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pulsar_proxy_announces_the_maximum_message_size_its_scenario_sets() {
+    let broker = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+        .await
+        .assured("loopback has a free ephemeral port");
+    let broker_address = broker
+        .local_addr()
+        .assured("a bound listener knows its address");
+    let greeting = nervix_primitives::task::spawn(greet_every_connection(broker));
+    let proxy =
+        StallableTcpProxy::start_pulsar(broker_address.ip().to_string(), broker_address.port())
+            .await
+            .assured("loopback has a free ephemeral port for the proxy");
+
+    assert_eq!(
+        announced_max_message_size(&proxy).await,
+        Some(BROKER_MAX_MESSAGE_SIZE)
+    );
+    proxy.announce_pulsar_max_message_size(Some(1024));
+    assert_eq!(announced_max_message_size(&proxy).await, Some(1024));
+    proxy.announce_pulsar_max_message_size(None);
+    assert_eq!(
+        announced_max_message_size(&proxy).await,
+        Some(BROKER_MAX_MESSAGE_SIZE)
+    );
+    greeting.abort();
+}
+
+/// What the dependency sends each connection it accepts.
+const SENT: usize = 8 * 1024 * 1024;
+
+/// The most the proxy may deliver to a client that reads nothing: well above the two 64 KiB
+/// buffers, which the kernel doubles, and an eighth of what the dependency sends.
+const HELD_AT_MOST: u64 = 1024 * 1024;
+
+/// Waits until the proxy counted at least `bytes` delivered to its clients. The proxy counts a
+/// write once it returns, so the count can trail what a client already read.
+async fn delivered_at_least(proxy: &StallableTcpProxy, bytes: u64) {
+    loop {
+        nervix_primitives::task::consume_budget().await;
+        if proxy.delivered_bytes() >= bytes {
+            return;
+        }
+        nervix_primitives::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// The socket buffer both the proxy's connections to its client and the client itself use.
+const SMALL_BUFFER: u32 = 64 * 1024;
+
+#[nervix_primitives::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_proxy_that_sends_through_a_small_buffer_delivers_only_what_its_client_takes() {
+    let dependency = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+        .await
+        .assured("loopback has a free ephemeral port");
+    let dependency_address = dependency
+        .local_addr()
+        .assured("a bound listener knows its address");
+    let sending = nervix_primitives::task::spawn(async move {
+        let (mut stream, _) = dependency
+            .accept()
+            .await
+            .assured("the proxy connects to its dependency for its client");
+        stream
+            .write_all(&vec![7_u8; SENT])
+            .await
+            .assured("the client takes every byte once it reads");
+        // The connection stays open until the test ends, so the client's reads end with the
+        // bytes, not with a close.
+        std::future::pending::<()>().await;
+    });
+    let proxy = StallableTcpProxy::start_with_send_buffer(
+        dependency_address.ip().to_string(),
+        dependency_address.port(),
+        SMALL_BUFFER,
+    )
+    .await
+    .assured("loopback has a free ephemeral port for the proxy");
+    let socket = TcpSocket::new_v4().assured("the host opens a loopback socket");
+    socket
+        .set_recv_buffer_size(SMALL_BUFFER)
+        .assured("a loopback socket takes a small receive buffer");
+    let mut client = timeout(OUTCOME_BOUND, socket.connect(proxy.local_addr()))
+        .await
+        .assured("a loopback listener accepts a connection within the bound")
+        .assured("the proxy listens on its address");
+
+    // The client reads nothing: what reaches it stops at its buffer and the proxy's.
+    timeout(OUTCOME_BOUND, delivered_at_least(&proxy, 1))
+        .await
+        .assured("the proxy delivers to a connected client within the bound");
+    let sampled = Instant::now();
+    while sampled.elapsed() < Duration::from_millis(500) {
+        nervix_primitives::task::consume_budget().await;
+        let delivered = proxy.delivered_bytes();
+        assert!(
+            delivered <= HELD_AT_MOST,
+            "the proxy delivered {delivered} bytes to a client that reads nothing"
+        );
+        nervix_primitives::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let mut received = vec![0_u8; SENT];
+    timeout(OUTCOME_BOUND, client.read_exact(&mut received))
+        .await
+        .assured("the client reads every byte within the bound")
+        .assured("the proxy forwards every byte the dependency sent");
+    let sent = u64::try_from(SENT).assured("8 MiB fits u64");
+    timeout(OUTCOME_BOUND, delivered_at_least(&proxy, sent))
+        .await
+        .assured("the proxy counts every byte it delivered within the bound");
+    assert_eq!(proxy.delivered_bytes(), sent);
+    sending.abort();
 }

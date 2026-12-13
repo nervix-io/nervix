@@ -48,8 +48,9 @@ CREATE RELAY orders_by_tenant SCHEMA order_record PARAMETRIZED BY by_tenant;
   It is the parametrizer's total across all its partitions, and each partition holds its share of
   it: partition `i` of `P` holds `floor(n / P)` branches, plus one when `i < n mod P`. A count of
   100 with four partitions allows up to 100 live branches in all, 25 in each partition. Each
-  partition starts with zero branches. When a partition needs room for another key, it evicts its
-  own least recently used branch, never a branch of another partition.
+  partition starts with zero branches. Its scheduled owner decides when it needs room for another
+  key and evicts its own least recently used branch, never a branch of another partition. Entry
+  points, processors and generators follow that decision.
   [The Branch Maximum](relay.md#the-branch-maximum) covers an inherited count that outgrows `n`.
   The [relay](relay.md#ttl), [processor](processors.md#partitioned-processing) and
   [emitter](emitters.md#branch-semantics) contracts describe their handling of held work.
