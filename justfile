@@ -2541,6 +2541,17 @@ test-crypto-scenarios *args: build-deps build-plexus-format build-test-cli build
         --name 'Binary values survive conversion and hashing across the public data path|Encoding and hashing sensitive bytes keeps subscription values masked|Client authentication requires a valid user password|Resources replicate over the authenticated interconnect|Interconnect peers connect with certificate identities|Interconnect certificate authority rotates without restarting the cluster' \
         --concurrency 2 --retry 0 {{ quote(args) }}
 
+# Exercise password credentials, the password profile and sign-in through the public listeners on
+# one AWS-LC build: `ordinary`, or `fips`, the server's FIPS build, which refuses a password
+# calculation its module does not approve.
+test-password-scenarios build="ordinary" *args: build-deps build-plexus-format build-test-cli build-deadlock-report
+    #!/usr/bin/env bash
+    set -euo pipefail
+    export ORT_DYLIB_PATH="$(bash scripts/download_onnxruntime.sh --print-path)"
+    cargo test --package nervix-scenarios --test scenarios {{ server_build_features(build) }} -- \
+        --input {{ quote(justfile_directory() / "tests/features/{cluster/password_credentials,cluster/password_profile,cluster/authentication,runtime/client_traffic}.feature") }} \
+        {{ quote(args) }}
+
 # Run the node transport's production owners and their protocol fixtures.
 test-interconnect *args:
     cargo test --package nervix-interconnect --lib -- {{ args }}
@@ -6347,7 +6358,7 @@ cluster-dashboard: build-all
     #!/usr/bin/env bash
     set -euo pipefail
     mkdir -p .nervix-db/node1 .nervix-db/node2 .nervix-db/node3
-    dashboard_password="${NERVIX_PASSWORD:-${NERVIX_INITIAL_USER_PASSWORD:-nervix}}"
+    dashboard_password="${NERVIX_PASSWORD:-${NERVIX_INITIAL_USER_PASSWORD:-nervix-local-password}}"
     export NERVIX_PASSWORD="${dashboard_password}"
     export NERVIX_INITIAL_USER_PASSWORD="${NERVIX_INITIAL_USER_PASSWORD:-${dashboard_password}}"
     target_dir="${CARGO_TARGET_DIR:-target}"

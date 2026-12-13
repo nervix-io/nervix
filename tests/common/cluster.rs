@@ -846,10 +846,14 @@ pub(crate) enum DefaultUserPasswordSeed {
 
 impl DefaultUserPasswordSeed {
     /// The initial password a node starts with, given whether it bootstraps the cluster.
-    fn initial_password(self, bootstraps: bool) -> Option<String> {
+    fn initial_password(self, bootstraps: bool) -> Option<nervix_models::UserPassword> {
+        let password = || {
+            nervix_models::UserPassword::try_from(TEST_AUTH_PASSWORD.to_string())
+                .assured("the test password is inside the password profile")
+        };
         match self {
-            Self::EveryNode => Some(TEST_AUTH_PASSWORD.to_string()),
-            Self::BootstrapNodeOnly if bootstraps => Some(TEST_AUTH_PASSWORD.to_string()),
+            Self::EveryNode => Some(password()),
+            Self::BootstrapNodeOnly if bootstraps => Some(password()),
             Self::BootstrapNodeOnly => None,
         }
     }
@@ -5451,9 +5455,11 @@ impl NodeHandle {
             && !db_path.join("consensus").exists()
             && settings.parameter_seeds.password_iterations.is_none()
         {
-            // The fixture explicitly seeds cheap credentials; product builds keep the definition's
-            // default. Returning nodes read the committed value rather than reseeding it.
-            settings.parameter_seeds.password_iterations = Some(1);
+            // The fixture explicitly seeds the cheapest credentials the module approves; product
+            // builds keep the definition's default. Returning nodes read the committed value
+            // rather than reseeding it.
+            settings.parameter_seeds.password_iterations =
+                Some(nervix_models::PasswordIterations::MINIMUM);
         }
         let grpc_transport = match self.config.grpc_mode {
             InternalTransportMode::Http => GrpcTransport::Http,

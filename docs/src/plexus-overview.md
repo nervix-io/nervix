@@ -71,6 +71,9 @@ The `<avro_type>` in a declared AVRO wire schema is one of `boolean`, `int`, `lo
 or CBOR `array` is bare; the codec's `ENCODE <field> AS ...` rule on a list field governs its
 innermost elements.
 
+A `CREATE USER` password needs at least 15 characters, each Unicode code point counted once, and at
+most 128 bytes ([The Password Profile](cryptography.md#the-password-profile)).
+
 The `<cbor_type>` in a declared CBOR wire schema is one of `integer`, `float`, `boolean`, `text`,
 `bytes`, or `array`. `DATETIME` uses `text` with an `RFC3339` codec rule, and `BYTES` uses native
 CBOR byte strings. A `DURATION` uses `text` with an `ISO8601` rule, or `integer` or `float` with a

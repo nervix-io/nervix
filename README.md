@@ -26,4 +26,4 @@ Run the dashboard:
 just cluster-dashboard
 ```
 
-The local dashboard uses the `default` user with password `nervix`.
+The local dashboard uses the `default` user with password `nervix-local-password`.
