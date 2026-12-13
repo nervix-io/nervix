@@ -246,7 +246,7 @@ mod endpoint_intake;
 mod engine_settings;
 mod entity_label_descriptions;
 mod entity_swap_failure;
-mod generated_http_payloads;
+mod generated_payloads;
 mod held_memory;
 mod http_transport;
 mod iceberg_delivery;
@@ -895,7 +895,7 @@ struct ScenarioWorld {
     /// Native and console consumers and the Arrow attempts they received.
     consumers: client_consumers::ScenarioConsumers,
     /// The distinct-tenant payloads the last generating step posted and no assertion has received.
-    generated_payloads: generated_http_payloads::GeneratedPayloads,
+    generated_payloads: generated_payloads::GeneratedPayloads,
     /// The authentication counts one node exported before a scenario's attempts, which its
     /// assertions compare the node's later counts with.
     client_authentication_baseline: client_traffic::AuthenticationBaseline,

@@ -887,6 +887,10 @@ impl WasmRouteDispatchContext<'_> {
         {
             Ok(()) => Some(forwarded.acks),
             Err(rejected) => {
+                let RelayRejection {
+                    rows: rejected,
+                    cause,
+                } = *rejected;
                 let admitted_rows = forwarded
                     .acks
                     .len()
@@ -899,7 +903,7 @@ impl WasmRouteDispatchContext<'_> {
                         self.node_kind,
                         self.processor,
                         rejected.acks.iter(),
-                        &Report::new(RouteOutputError::Forward {
+                        &cause.change_context(RouteOutputError::Forward {
                             relay: output.relay.clone(),
                         }),
                     );
