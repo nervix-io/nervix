@@ -493,8 +493,10 @@ the typed ratchet and the script tests. CI runs the shards on separate Boat runn
 one recipe at a time after four overlapping server Clippy builds exceeded the runner's 32 GB in
 checks 48887704333 and 48894234906. Shard 2 runs up to four recipes at a time. Within each shard,
 the sizing owner measures free CPU for each Cargo command, including when several recipes run
-side by side. The ratchet's server analyses use their own queue after the lints because running
-them beside the lints caused an out-of-memory kill in check 41066649586.
+side by side. A cold run with one recipe per CPU also exceeded 32 GB in check 41126961308.
+[How much runs at once](#how-much-runs-at-once) lists the current controls and how they change.
+The ratchet's server analyses use their own queue after the lints because running them beside the
+lints caused an out-of-memory kill in check 41066649586.
 `just test-ratchet-units` fails when the shards stop being every check or the gate stops running
 after the second shard's lints, as [the debt ratchet's CI contract](architecture-enforcement.md)
 describes.
@@ -619,6 +621,40 @@ format-only graph, `just test-nkeys-signing <checkout>` for the default/XKey API
 `just fmt-nkeys-codec <checkout>` formats that dependency without changing this repository's
 package selection. Ordinary Nervix connector tests exercise the immutable dependency pins.
 
+### How much runs at once
+
+How much work runs at once is policy that only the human directing the session decides, for every
+local and CI run. It covers the recipe bodies `just` starts together, the compiler jobs of each
+Cargo invocation, the concurrency of tests, scenarios and runners, the typed ratchet's
+configurations and the compiler cache's scheduler settings. As `AGENTS.md` requires, an agent never
+changes or adds such a value or derivation in a workflow, action, Dockerfile, recipe, script,
+harness default or cache setting on its own initiative, and never inside a change made for another
+purpose. When a run appears to need different parallelism, it stops, brings the evidence to the
+human (durations, memory peaks, runner-load records, the out-of-memory kill or timeout) and proposes
+a change to the policy for every run. It goes ahead only once the human agrees to that global
+adjustment: agreement to a temporary, per-job or per-change alignment does not count, and is not
+asked for. A concurrency that a test's own contract fixes, such as a model checker's serial run, a
+Turmoil simulation, a Deloxide inventory's declared load or a benchmark's measurement settings, is
+part of that test, not of this policy.
+
+Validation and linting share an owner that measures the machine before each step starts. The
+[Build Parallelism epic](https://app.clickup.com/t/86bd9jm18) tracks the remaining local and CI
+controls.
+
+| What runs at once | Where it is decided | Value today |
+| --- | --- | --- |
+| Recipe bodies, such as the lint lanes of the `[parallel]` groups | `scripts/build_parallelism.py` for validation and linting. Just applies an explicit recipe `jobs` argument, `--jobs` or `JUST_JOBS`. | Validation and linting use measured sizing by default. The first `checks` shard passes 1 and the second 4. `test-scenarios-coverage-build` fixes 6. |
+| Compiler processes of one Cargo invocation | `scripts/build_parallelism.py` for validation and linting. Cargo honors explicit `--jobs` and `CARGO_BUILD_JOBS`. | Validation and linting use measured sizing by default. Other recipes use Cargo's usual CPU allowance unless a count is set. The `loom` job sets 8 and Bolero shard harness preparation sets 1. |
+| Scenarios | `TestParallelism` in `crates/test-environment`: the CPUs it detects times `--concurrency-factor` | A factor of 1 locally; `NERVIX_TEST_CONCURRENCY_FACTOR` sets 3 in the `scenarios` job and 2 in `client-conformance`; focused recipes pass `--concurrency` 1, 2 or 4 |
+| Shuttle checks | `--jobs` of `scripts/shuttle_checks.py` | One per CPU the process may run on |
+| Typed ratchet configurations | `--jobs` or `NERVIX_TYPED_RATCHET_JOBS` | 4, beside the ratchet's own host memory queue |
+| Unit test threads | libtest's default under `scripts/unit_test_archive.py run` | Every CPU |
+| Docker image builds | `cargo build` and `make -j"$(nproc)"` in `Dockerfile.al2023` | Every CPU BuildKit's container sees |
+| Test contracts | `--test-threads=1` of the Loom, Turmoil and Shuttle checks, and `concurrency` in `tests/deloxide-inventory.toml` | Fixed by the test, not by the machine |
+
+The repository sets nothing for the compiler cache's scheduler: CI's kache configuration holds only
+its local store's budget and its remote, so kache's own defaults decide.
+
 ### CI runners
 
 Each CI job's `runs-on` label picks one of three kinds of machine.
@@ -694,6 +730,11 @@ runs from that physical path.
 A kache-backed job uses the cache bucket in its runner's region: the EU bucket on Boat's European
 machines, and the US bucket on GitHub's hosted runners and on Blacksmith's US runners.
 [What Runs Where](integration-test-lifecycle.md#what-runs-where) names their settings.
+
+How much a job runs at once on its runner, such as the `loom` job's eight compilers above, is not
+part of the runner's choice: only the human directing the session changes it, as a change to the
+policy for every run and never inside a change made for another purpose. [How much runs at
+once](#how-much-runs-at-once) lists what each job sets today.
 
 ### CI artifacts
 
