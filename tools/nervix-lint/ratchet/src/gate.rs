@@ -58,6 +58,9 @@ struct Baseline {
     /// The previous-baseline check applies them; see `branches::renamed`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     branch_inversion_renames: BTreeMap<String, String>,
+    /// Existing timer expectations moved with their owning code. Each old site is replaced once.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    timer_expectation_renames: BTreeMap<String, String>,
 }
 
 #[derive(Clone, Debug, clap::Args)]
@@ -342,6 +345,25 @@ fn read_baseline(path: &Path) -> Result<Baseline> {
             "the debt baseline renames {old}, which it still pins"
         );
     }
+    let mut renamed_timers = BTreeSet::new();
+    for (old, new) in &baseline.timer_expectation_renames {
+        ensure!(
+            old != new,
+            "the debt baseline renames timer {old} to itself"
+        );
+        ensure!(
+            renamed_timers.insert(new),
+            "the debt baseline renames two timer expectations to {new}"
+        );
+        ensure!(
+            !baseline.timer_expectation_sites.contains(old),
+            "the debt baseline renames timer {old}, which it still pins"
+        );
+        ensure!(
+            baseline.timer_expectation_sites.contains(new),
+            "the debt baseline renames timer {old} to {new}, which it does not pin"
+        );
+    }
     Ok(baseline)
 }
 
@@ -439,6 +461,12 @@ fn report(
             .filter(|(_, new)| branch_declarations.contains(*new))
             .map(|(old, new)| (old.clone(), new.clone()))
             .collect();
+        let timer_expectation_renames = baseline
+            .timer_expectation_renames
+            .iter()
+            .filter(|(_, new)| timer_declarations.contains(*new))
+            .map(|(old, new)| (old.clone(), new.clone()))
+            .collect();
         crate::io::atomic_pretty_json(
             path,
             &Baseline {
@@ -446,6 +474,7 @@ fn report(
                 branch_inversion_sites: branch_declarations,
                 timer_expectation_sites: timer_declarations,
                 branch_inversion_renames,
+                timer_expectation_renames,
             },
         )
         .map_err(|error| anyhow::anyhow!("cannot write the debt baseline: {error:?}"))?;
@@ -473,7 +502,11 @@ impl Options {
                         &baseline.branch_inversion_renames,
                         &accepted,
                     )?;
-                    timers::verify_accepted(&baseline.timer_expectation_sites, &accepted)?;
+                    timers::verify_accepted(
+                        &baseline.timer_expectation_sites,
+                        &baseline.timer_expectation_renames,
+                        &accepted,
+                    )?;
                 }
                 let problems = source::provenance::check(&root)?;
                 ensure!(
@@ -615,6 +648,7 @@ mod tests {
                 .map(|index| format!("owner::wait_{index}"))
                 .collect(),
             branch_inversion_renames: BTreeMap::new(),
+            timer_expectation_renames: BTreeMap::new(),
         }
     }
 
@@ -1058,6 +1092,7 @@ mod tests {
                     .map(|index| format!("owner::wait_{index}_{}", seed[16 + index]))
                     .collect(),
                 branch_inversion_renames: BTreeMap::new(),
+                timer_expectation_renames: BTreeMap::new(),
             };
             fs::write(
                 &path,

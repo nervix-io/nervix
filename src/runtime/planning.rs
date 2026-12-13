@@ -10,7 +10,7 @@ use nervix_models::{ModelName, parse_duration_text};
 #[cfg(test)]
 use nervix_models::{ProcessorInputWhere, ProcessorInputs};
 
-use super::{branch_key::RelayPartitioning, route_branch_shares::RouteBranchLimit, *};
+use super::{branch_key::RelayPartitioning, *};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::runtime) enum WindowDurationSetting {
@@ -643,20 +643,14 @@ pub(in crate::runtime) fn materialize_ingestor_route_template(
         wasm_state_reset: None,
         partition_transition: None,
     };
-    let mut branch_limit = None;
     if let Some(retention) = route.parametrization.retention() {
         branch.parametrizer = Some(retention.parametrizer.clone());
         branch.branch_ttl = Some(retention.ttl);
-        branch_limit = Some(RouteBranchLimit::new(
-            retention.max_branches,
-            RelayPartitioning::of_layout(retention.partitions),
-        ));
     }
     Ok(IngestorRouteTemplate {
         branch,
         ack_boundary: route.ack_boundary,
         flush_policy,
-        branch_limit,
     })
 }
 

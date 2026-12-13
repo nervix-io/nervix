@@ -15,7 +15,12 @@
     nervix::layer(decisions, reason = "owns the decisions boundary declared above")
 )]
 
+mod branch_ownership_decision;
 mod branch_state_schemas;
+pub(crate) use branch_ownership_decision::{
+    BranchLifetimeDecision, BranchLifetimeIntent, BranchPlacementDecision, decide_branch_lifetime,
+    decide_branch_placement,
+};
 mod cluster_parameters;
 pub(crate) use cluster_parameters::{validate_model_parameters, validate_resource_parameters};
 mod creation_order;
