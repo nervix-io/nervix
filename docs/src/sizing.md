@@ -164,9 +164,9 @@ Client producers and consumers add nothing to these budgets. A producer's credit
 `intake` pool for each batch it is about to send, and a consumer's deliveries in the `bulk` pool
 until the application settles them, so they wait for room there rather than being refused
 ([Client Session Protocol](client-session-protocol.md)). A consumer attached through another node
-holds its whole window in that node's `bulk` pool while it is open, so a node serves at most as many
-such consumers at once as its `bulk` pool holds windows, fewer while backups or state copies use the
-pool: four default 8 MiB windows on a 1 GiB node. The next one's open waits for room.
+holds no window on that node: the node holds at most one delivery the client has not read, at most
+the emitter's batch maximum (`BATCH … MAX SIZE`), outside every pool, so it serves any number of
+such consumers, and their deliveries wait on the emitter's node until each client reads.
 
 These are ceilings that admission charges work against, not memory allocated at startup. Graph
 state, engines and thread stacks need memory beside them; the 8 MiB `--execution-thread-stack-bytes`

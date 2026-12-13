@@ -826,7 +826,7 @@ Choose checks relevant to the configured graph:
   `DESCRIBE EMITTER` inspect runtime state and edge metrics. `SHOW INGESTORS;` lists every ingestor
   with the connector and entity it reads (`from=<CONNECTOR> <ENTITY>`), its owner and state, and a
   client ingestor's admission, producers, outstanding batches and bytes, and admitted batches. A
-  client emitter's description also counts active consumers, forwarded credit and retained output,
+  client emitter's description also counts active and forwarded consumers and retained output,
   incomplete application batches, retries, ACKs and rejections.
 - Read `Ingestors` and `Emitters` for the `SHOW INGESTORS`, `SHOW EMITTERS` and `DESCRIBE`
   inspection contracts, including effective options versus canonical `SHOW CREATE` configuration.
