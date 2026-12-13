@@ -117,6 +117,7 @@ tests = [
 [[invocation]]
 name = "whole-nodes"
 tests = [
+  "whole_nodes_forward_consumers_both_ways_between_two_full_nodes",
   "whole_nodes_join_after_resource_upload_fetches_the_committed_version",
   "whole_nodes_reassign_a_clock_when_a_lease_recovers_or_a_new_leader_wins",
   "whole_nodes_replay_partition_restart_and_leader_loss_during_relocation",

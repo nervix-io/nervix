@@ -244,7 +244,9 @@ OpenRaft's seeded runtime supplies election draws and derives child task streams
 
 `SimulationConfig::run` builds one Turmoil simulation from one configuration, lets a setup closure
 add hosts and clients, and steps it on a dedicated scheduler thread until every client has finished
-or a bound expires.
+or a bound expires. That one thread polls every simulated host's tasks, so it gets the stack a node
+gives each of its runtime workers, the default of `--execution-thread-stack-bytes`: a task that fits
+a real node's worker fits the simulation, a client emitter's publishing included.
 
 ### Configuration
 
