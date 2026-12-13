@@ -635,10 +635,12 @@ mod tests {
     use rustls_pki_types::pem::Error as PemError;
 
     use super::{
-        ClusterIdError, MAX_CLUSTER_ID_BYTES, TlsConfigBundle, map_pem_error, parse_identity_uri,
-        trust_root_fingerprint, validate_cluster_id,
+        ClusterIdError, MAX_CLUSTER_ID_BYTES, TlsConfigBundle, certificate_path_failure,
+        map_pem_error, parse_identity_uri, trust_root_fingerprint, validate_cluster_id,
     };
-    use crate::{TlsConfigError, TlsPemFailureKind, TlsPemFileKind, TransportClock};
+    use crate::{
+        CertificatePathFailure, TlsConfigError, TlsPemFailureKind, TlsPemFileKind, TransportClock,
+    };
 
     #[test]
     fn trust_fingerprints_match_fixed_vectors_and_treat_anchors_as_a_set() {
@@ -690,6 +692,61 @@ mod tests {
                 max: MAX_CLUSTER_ID_BYTES,
                 actual: MAX_CLUSTER_ID_BYTES + 2,
             })
+        );
+    }
+
+    #[test]
+    fn each_verifier_refusal_takes_its_path_failure_category() {
+        use rustls::{CertificateError, Error as RustlsError};
+
+        // The owner tests reach the categories webpki reports with their context; these are the
+        // variants without it, the unsupported algorithms and the refusals no category names.
+        let cases = [
+            (
+                CertificateError::UnknownIssuer,
+                CertificatePathFailure::UnknownIssuer,
+            ),
+            (CertificateError::Expired, CertificatePathFailure::Expired),
+            (
+                CertificateError::NotValidYet,
+                CertificatePathFailure::NotValidYet,
+            ),
+            (
+                CertificateError::InvalidPurpose,
+                CertificatePathFailure::InvalidPurpose,
+            ),
+            (
+                CertificateError::BadSignature,
+                CertificatePathFailure::BadSignature,
+            ),
+            (
+                CertificateError::UnsupportedSignatureAlgorithmContext {
+                    signature_algorithm_id: Vec::new(),
+                    supported_algorithms: Vec::new(),
+                },
+                CertificatePathFailure::UnsupportedSignatureAlgorithm,
+            ),
+            (
+                CertificateError::UnsupportedSignatureAlgorithmForPublicKeyContext {
+                    signature_algorithm_id: Vec::new(),
+                    public_key_algorithm_id: Vec::new(),
+                },
+                CertificatePathFailure::UnsupportedSignatureAlgorithm,
+            ),
+            (
+                CertificateError::BadEncoding,
+                CertificatePathFailure::Invalid,
+            ),
+            (CertificateError::Revoked, CertificatePathFailure::Invalid),
+        ];
+        for (refusal, expected) in cases {
+            let error = RustlsError::InvalidCertificate(refusal);
+            assert_eq!(certificate_path_failure(&error), expected, "{error:?}");
+        }
+        let general = RustlsError::General("the verifier failed".to_string());
+        assert_eq!(
+            certificate_path_failure(&general),
+            CertificatePathFailure::Invalid
         );
     }
 
