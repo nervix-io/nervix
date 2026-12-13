@@ -10,7 +10,7 @@ from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from scripts import fips_services
+from scripts import fips_module, fips_services
 from scripts.tests.test_fips_module import CUDA_IMAGE, IMAGE, MANIFEST, REVISION, ROOT
 
 TARGETS = ("cpu-linux-amd64", "cpu-linux-arm64", "cuda-linux-amd64")
@@ -306,6 +306,26 @@ evidence = "artifacts/readelf.txt#crypto-symbols"
             problems, {target: [f"login: qualification pending. {reason}"] for target in TARGETS}
         )
 
+    def test_an_operation_resting_on_a_named_assumption_qualifies_every_candidate(self) -> None:
+        self.inventory.write_text(
+            INVENTORY.replace('id = "login"\n', 'id = "login"\nassumptions = ["crate-build"]\n'), encoding="utf-8",
+        )
+        for target in TARGETS:
+            self.review(target)
+        status, problems, errors = self.run_release()
+        self.assertEqual(status, 0, errors)
+        self.assertEqual(problems, {target: [] for target in TARGETS})
+
+    def test_the_check_refuses_an_operation_resting_on_an_undeclared_assumption(self) -> None:
+        self.inventory.write_text(
+            INVENTORY.replace('id = "login"\n', 'id = "login"\nassumptions = ["nothing"]\n'), encoding="utf-8",
+        )
+        errors = io.StringIO()
+        with redirect_stderr(errors):
+            status = fips_services.main(["--root", str(self.root), "check"])
+        self.assertEqual(status, 2)
+        self.assertIn("login: rests on assumption 'nothing', which the module manifest does not declare", errors.getvalue())
+
     def test_the_review_recipe_prints_the_exact_candidate_fingerprints(self) -> None:
         output = io.StringIO()
         with redirect_stdout(output):
@@ -409,6 +429,30 @@ evidence = "artifacts/readelf.txt#crypto-symbols"
         fips_services.check_sources(inventory, ROOT)
         with self.assertRaisesRegex(fips_services.FipsError, "lacks reason"):
             fips_services.parse_inventory(INVENTORY.replace('reason = "Decline it before reading keys."\n', ""))
+
+    def test_an_operation_rests_only_on_an_assumption_every_claim_names(self) -> None:
+        manifest = fips_module.parse_manifest(MANIFEST)
+        resting = fips_services.parse_inventory(
+            INVENTORY.replace('id = "login"\n', 'id = "login"\nassumptions = ["crate-build"]\n')
+        )
+        fips_services.check_assumptions(resting, manifest)
+        self.assertEqual(resting["login"].assumptions, ("crate-build",))
+        unnamed = fips_module.parse_manifest(MANIFEST.replace('assumptions = ["crate-build"]', "assumptions = []"))
+        with self.assertRaisesRegex(fips_services.FipsError, "login: rests on assumption 'crate-build', which the module's claims do not name"):
+            fips_services.check_assumptions(resting, unnamed)
+        with self.assertRaisesRegex(fips_services.FipsError, "assumptions is empty"):
+            fips_services.parse_inventory(INVENTORY.replace('id = "login"\n', 'id = "login"\nassumptions = []\n'))
+
+    def test_real_password_sign_in_rests_on_the_password_verifier_assumption_without_a_blocker(self) -> None:
+        inventory = fips_services.parse_inventory((ROOT / fips_services.INVENTORY).read_text(encoding="utf-8"))
+        manifest = fips_module.parse_manifest((ROOT / fips_module.MANIFEST).read_text(encoding="utf-8"))
+        fips_services.check_assumptions(inventory, manifest)
+        sign_in = inventory["password-login"]
+        self.assertIsNone(sign_in.qualification_blocker)
+        self.assertEqual(sign_in.assumptions, ("password-verifier",))
+        self.assertEqual(manifest.assumption("password-verifier").status, "assumed")
+        self.assertIn("password-verifier", manifest.module.assumptions)
+        self.assertEqual(inventory["password-unsupported-profile"].outcome, "refused")
 
     def test_real_inventory_discloses_customer_connector_uses_and_requires_licensing_tls(self) -> None:
         inventory = fips_services.parse_inventory((ROOT / fips_services.INVENTORY).read_text(encoding="utf-8"))

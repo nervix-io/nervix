@@ -43,10 +43,10 @@ Feature: Bounded execution and transient memory
     Given a <cluster_size> node nervix cluster is started
     When these Plexus commands are executed through the client on the leader node
       """
-      CREATE USER busy_user WITH PASSWORD 'busy-password';
+      CREATE USER busy_user WITH PASSWORD 'busy-sign-in-password';
       """
     And credential verification on the leader node is saturated
-    And the client begins connecting to the saturated node as user "busy_user" with password "busy-password"
+    And the client begins connecting to the saturated node as user "busy_user" with password "busy-sign-in-password"
     Then the pending client connection has not completed within "2s"
     When the saturated credential verification is released
     Then the pending client connection completes

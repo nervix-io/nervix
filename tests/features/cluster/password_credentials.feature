@@ -35,11 +35,11 @@ Feature: Bounded password credentials
     When these Plexus commands are executed through the client on the leader node
       """
       ALTER CLUSTER SET PASSWORD_ITERATIONS = 210001;
-      ALTER CLUSTER SET PASSWORD_ITERATIONS = 1;
-      CREATE USER changed_policy_user WITH PASSWORD 'x';
+      ALTER CLUSTER SET PASSWORD_ITERATIONS = 1000;
+      CREATE USER changed_policy_user WITH PASSWORD 'fifteen-chars-x';
       CREATE USER long_password_user WITH PASSWORD 'test-password-0123456789-0123456789-0123456789-0123456789-0123456789-0123456789';
       """
-    When the client connects to the leader node as user "changed_policy_user" with password "x"
+    When the client connects to the leader node as user "changed_policy_user" with password "fifteen-chars-x"
     Then the last command output contains
       """
       raft.current_leader:
@@ -54,7 +54,7 @@ Feature: Bounded password credentials
       """
       raft.current_leader:
       """
-    And user "credential_user" and missing user "missing_user" are refused alike with password "wrong-password" on every node
+    And user "credential_user" and missing user "missing_user" are refused alike with password "wrong-sign-in-password" on every node
     When the cluster is restarted
     And the client connects to the leader node as user "credential_user" with password "created-password"
     Then the last command output contains
@@ -62,7 +62,7 @@ Feature: Bounded password credentials
       raft.current_leader:
       """
     And user "credential_user" with password "created-password" is accepted by the HTTP and WebSocket listeners
-    And user "changed_policy_user" and missing user "missing_user" are refused alike with password "wrong-password" on every node
+    And user "changed_policy_user" and missing user "missing_user" are refused alike with password "wrong-sign-in-password" on every node
     When the web console is opened as user "credential_user" with password "created-password"
     Then selector ".topbar-status .pill.ok" contains "CONNECTED"
 

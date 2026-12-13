@@ -24,13 +24,13 @@ Feature: Web console visual creation
     And selector ".create-menu [data-create-kind='user']" is pressed with "Enter"
     Then selector ".create-dialog" contains "Create user"
     When selector ".create-name" is filled with "visual_user"
-    And selector ".create-password" is filled with "visual-secret"
+    And selector ".create-password" is filled with "visual-sign-in-secret"
     Then selector ".create-preview" contains "CREATE USER visual_user WITH PASSWORD '********';"
-    And selector ".create-preview" does not contain "visual-secret"
+    And selector ".create-preview" does not contain "visual-sign-in-secret"
     When selector ".create-submit" is pressed with "Enter"
     Then selector ".create-status" contains "Completed"
     And selector ".terminal" contains "CREATE USER visual_user WITH PASSWORD '********';"
-    And selector ".terminal" does not contain "visual-secret"
+    And selector ".terminal" does not contain "visual-sign-in-secret"
     And selector ".transaction-indicator" does not exist
     When selector ".create-close" is pressed with "Enter"
 

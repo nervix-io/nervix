@@ -254,12 +254,13 @@ The server crate and executable are both named `nervix-server`. The `just server
 development CA and a `default`/`node-1` identity, then runs that dedicated server binary.
 
 ```bash
-NERVIX_INIT_DEFAULT_USER_PASSWORD='nervix' just server
+NERVIX_INIT_DEFAULT_USER_PASSWORD='nervix-local-password' just server
 ```
 
 Fresh clusters require an initial password for the `default` user. Set
 `NERVIX_INIT_DEFAULT_USER_PASSWORD` or pass `--init-default-user-password <password>` on the first
-startup. The leader stores the `default` user's typed PBKDF2-HMAC-SHA-512 credential in the strongly consistent
+startup. Every password needs at least 15 characters and at most 128 bytes, the
+[password profile](cryptography.md#the-password-profile). The leader stores the `default` user's typed PBKDF2-HMAC-SHA-512 credential in the strongly consistent
 control plane only when that user does not already exist. After the default user has been created,
 remove the environment variable or flag from normal startup. Later users can be created through Plexus:
 
@@ -343,7 +344,7 @@ identity. Started from inside a zellij session, the dashboard opens a zellij ses
 the current pane, because the panes of the outer session would not see the binaries and passwords
 it exports.
 
-The zellij dashboard seeds the `default` user once with the local password `nervix` and exports the
+The zellij dashboard seeds the `default` user once with the local password `nervix-local-password` and exports the
 same password for the interactive client pane. Override it by setting `NERVIX_PASSWORD` or
 `NERVIX_INIT_DEFAULT_USER_PASSWORD` before running the dashboard. If the local dashboard state was
 already initialized with a different password, run `just reset-local-dashboard-state` before starting

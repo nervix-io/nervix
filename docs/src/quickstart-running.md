@@ -20,7 +20,7 @@ nervix-server \
   --interconnect-tls-cert tls/dev/node.pem \
   --interconnect-tls-key tls/dev/node-key.pem \
   --allow-bootstrap \
-  --init-default-user-password nervix
+  --init-default-user-password nervix-local-password
 ```
 
 - `--node-id` names this node inside the cluster.
@@ -28,7 +28,8 @@ nervix-server \
   single local node points its listener and advertised address at the same local port.
 - `--allow-bootstrap` lets this node form a brand-new cluster instead of joining an existing one.
 - `--init-default-user-password` seeds the `default` user's password on the very first startup.
-  Once the user exists, remove the flag from normal startup.
+  A password needs at least 15 characters and at most 128 bytes. Once the user exists, remove the
+  flag from normal startup.
 
 Every flag has a `NERVIX_*` environment variable twin, such as `NERVIX_NODE_ID`.
 `nervix-server --help` lists every option by area, with its default and environment variable, and

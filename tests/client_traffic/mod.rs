@@ -77,6 +77,11 @@ enum RefusedCredentials<'a> {
     Missing,
     /// A scenario-selected name with a password that is not its own.
     NamedUser(&'a str),
+    /// The test user's name with a password shorter than the password profile's 15 characters.
+    OutsideProfile,
+    /// A name no user of the cluster has, with a password shorter than the password profile's 15
+    /// characters.
+    UnknownUserOutsideProfile,
 }
 
 impl RefusedCredentials<'_> {
@@ -86,6 +91,8 @@ impl RefusedCredentials<'_> {
             Self::UnknownUser => basic_authorization_as("nobody", "not-the-password"),
             Self::Missing => String::new(),
             Self::NamedUser(username) => basic_authorization_as(username, "not-the-password"),
+            Self::OutsideProfile => test_basic_authorization_for_password("short-password"),
+            Self::UnknownUserOutsideProfile => basic_authorization_as("nobody", "short-password"),
         }
     }
 }
@@ -275,6 +282,72 @@ async fn credentials_figure(world: &ScenarioWorld, node: &str, metric: &str, lab
         .unwrap_or_else(|| panic!("{metric}{{{label}}} on node '{node}' is not a count: {value}"))
 }
 
+/// The credentials work one node's executor counted: the jobs that gave back a permit of its
+/// password semaphore and the reservations its credentials memory granted.
+#[derive(Debug, Clone, Copy)]
+struct CredentialsWork {
+    jobs: i64,
+    reservations: i64,
+}
+
+impl CredentialsWork {
+    async fn of(world: &ScenarioWorld, node: &str) -> Self {
+        Self {
+            jobs: credentials_figure(world, node, PASSWORD_JOBS, PASSWORD_JOBS_SEMAPHORE).await,
+            reservations: credentials_figure(
+                world,
+                node,
+                CREDENTIALS_RESERVATIONS,
+                CREDENTIALS_RESERVATIONS_CLASS,
+            )
+            .await,
+        }
+    }
+
+    /// The work counted after one more credentials verification.
+    fn after_one_verification(self) -> Self {
+        Self {
+            jobs: self
+                .jobs
+                .checked_add(1)
+                .assured("a node completes far fewer than i64::MAX password jobs"),
+            reservations: self
+                .reservations
+                .checked_add(1)
+                .assured("a node grants far fewer than i64::MAX credentials reservations"),
+        }
+    }
+
+    /// Waits until `node` counts exactly this work. Both counts only grow, so a node that did more
+    /// work never matches.
+    async fn wait_until_counted(self, world: &ScenarioWorld, node: &str, cost: &str) {
+        world
+            .cluster()
+            .wait_for_observability_metric_value(
+                node,
+                PASSWORD_JOBS,
+                &[PASSWORD_JOBS_SEMAPHORE.to_string()],
+                self.jobs,
+                None,
+            )
+            .await
+            .unwrap_or_else(|error| panic!("{cost} on node '{node}', in password jobs: {error}"));
+        world
+            .cluster()
+            .wait_for_observability_metric_value(
+                node,
+                CREDENTIALS_RESERVATIONS,
+                &[CREDENTIALS_RESERVATIONS_CLASS.to_string()],
+                self.reservations,
+                None,
+            )
+            .await
+            .unwrap_or_else(|error| {
+                panic!("{cost} on node '{node}', in credentials memory reservations: {error}")
+            });
+    }
+}
+
 /// Opens a native session on `node` with `credentials`, asserts it was refused, and asserts the
 /// refusal cost the node exactly one password job and one credentials memory reservation.
 async fn assert_refused_after_one_verification(
@@ -283,52 +356,75 @@ async fn assert_refused_after_one_verification(
     credentials: RefusedCredentials<'_>,
 ) {
     let node = expand_placeholders(world, node);
-    let jobs = credentials_figure(world, &node, PASSWORD_JOBS, PASSWORD_JOBS_SEMAPHORE).await;
-    let reservations = credentials_figure(
+    let before = CredentialsWork::of(world, &node).await;
+    assert_session_refused(world, &node, credentials, "Unauthenticated").await;
+    before
+        .after_one_verification()
+        .wait_until_counted(
+            world,
+            &node,
+            &format!("a session with {credentials:?} must cost one verification"),
+        )
+        .await;
+}
+
+/// Opens a native session on `node` with `credentials`, asserts it was refused, and asserts the
+/// refusal cost the node no password job and no credentials memory reservation: a session with a
+/// wrong password opened after it brings the counts exactly one verification above what they were
+/// before both.
+async fn assert_refused_without_verification(
+    world: &ScenarioWorld,
+    node: &str,
+    credentials: RefusedCredentials<'_>,
+) {
+    let node = expand_placeholders(world, node);
+    let before = CredentialsWork::of(world, &node).await;
+    assert_session_refused(world, &node, credentials, "Unauthenticated").await;
+    assert_session_refused(
         world,
         &node,
-        CREDENTIALS_RESERVATIONS,
-        CREDENTIALS_RESERVATIONS_CLASS,
+        RefusedCredentials::WrongPassword,
+        "Unauthenticated",
     )
     .await;
-    assert_session_refused(world, &node, credentials, "Unauthenticated").await;
-    let expected_jobs = jobs
-        .checked_add(1)
-        .assured("a node completes far fewer than i64::MAX password jobs");
-    let expected_reservations = reservations
-        .checked_add(1)
-        .assured("a node grants far fewer than i64::MAX credentials reservations");
-    world
-        .cluster()
-        .wait_for_observability_metric_value(
+    before
+        .after_one_verification()
+        .wait_until_counted(
+            world,
             &node,
-            PASSWORD_JOBS,
-            &[PASSWORD_JOBS_SEMAPHORE.to_string()],
-            expected_jobs,
-            None,
+            &format!(
+                "a session with {credentials:?} must cost no verification, and the wrong password \
+                 after it one"
+            ),
         )
-        .await
-        .unwrap_or_else(|error| {
-            panic!(
-                "a session with {credentials:?} must cost node '{node}' one password job: {error}"
-            )
-        });
-    world
-        .cluster()
-        .wait_for_observability_metric_value(
-            &node,
-            CREDENTIALS_RESERVATIONS,
-            &[CREDENTIALS_RESERVATIONS_CLASS.to_string()],
-            expected_reservations,
-            None,
-        )
-        .await
-        .unwrap_or_else(|error| {
-            panic!(
-                "a session with {credentials:?} must cost node '{node}' one credentials memory \
-                 reservation: {error}"
-            )
-        });
+        .await;
+}
+
+#[then(
+    expr = "a native session opened on node {string} with a password outside the password \
+            profile is refused without a credentials verification"
+)]
+async fn password_outside_profile_is_refused_without_verification(
+    world: &mut ScenarioWorld,
+    node: String,
+) {
+    assert_refused_without_verification(world, &node, RefusedCredentials::OutsideProfile).await;
+}
+
+#[then(
+    expr = "a native session opened on node {string} as an unknown user with a password outside \
+            the password profile is refused without a credentials verification"
+)]
+async fn unknown_user_outside_profile_is_refused_without_verification(
+    world: &mut ScenarioWorld,
+    node: String,
+) {
+    assert_refused_without_verification(
+        world,
+        &node,
+        RefusedCredentials::UnknownUserOutsideProfile,
+    )
+    .await;
 }
 
 #[then(

@@ -2046,8 +2046,12 @@ before opening the database or binding listeners.
 ### Password Creation Policy
 
 `ALTER CLUSTER SET PASSWORD_ITERATIONS = 210000;` changes the cost of newly created user
-credentials. The setting defaults to 210,000 and accepts positive counts through 1,000,000.
-`--password-iterations` (`NERVIX_PASSWORD_ITERATIONS`) seeds it only at first bootstrap.
+credentials. The setting defaults to 210,000 and accepts 1,000 through 1,000,000: AWS-LC's FIPS
+module approves PBKDF2 from 1,000 iterations, and every build keeps to its bounds.
+`--password-iterations` (`NERVIX_PASSWORD_ITERATIONS`) seeds it only at first bootstrap. The
+default user's `--init-default-user-password` must be inside the
+[password profile](cryptography.md#the-password-profile), at least 15 characters and at most 128
+bytes, or the node refuses to start.
 The value is cluster policy, because every node must honor the same creation promise.
 Existing users and admitted CREATE USER command executions retain their exact credential.
 Verification uses a persisted common work count that never falls below any cost the cluster has
