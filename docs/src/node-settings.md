@@ -244,8 +244,12 @@ budget behind it before listening. These options govern inter-node delivery inde
 public client admission, with one link to it: a client producer or consumer attached through
 another node crosses the interconnect, so the relay batch bound also caps the batches a producer
 forwarded to this node is granted and the delivery chunks this node receives for a consumer it
-serves ([Client Producer Links](interconnect.md#client-producer-links)). Change a claim by
-restarting the node with new overrides.
+serves ([Client Producer Links](interconnect.md#client-producer-links)). The bound, and the
+`--execution-relay-encoded-bytes` it never exceeds, must each carry one such frame: at least
+144 bytes, the larger of a forwarded batch's `Submit` envelope and a delivery chunk's
+`DeliveryChunk` envelope, and one byte beside it. A node whose bound is smaller refuses to start
+([The Startup Preflight](#the-startup-preflight)). Change a claim by restarting the node with new
+overrides.
 
 `DESCRIBE CLUSTER` shows each live incarnation's committed CPU count, memory bytes, database volume
 bytes, four receive bounds and its engine/connector host capabilities, pending claims, and retained
@@ -1171,10 +1175,11 @@ It refuses to start at the first check that fails, exiting with status `1` and
    hierarchy, or its physical memory when no group limit is smaller. It derives the execution
    settings, omitted receive limits and memory-pressure watermarks from these capacities, and
    checks the listener body limits against the intake pool, the runtime threads against the CPU
-   claim, and the consensus append window against the largest replication batch. Every memory pool
-   counts once, including independent active state reads and retained state-read cache. Their total
-   plus the configured node and consensus database caches must fit known memory. The databases'
-   memtables are not part of this total.
+   claim, the consensus append window against the largest replication batch, and its relay encoded
+   limit and then its relay batch bound against the smallest relay bound that carries one frame of
+   a forwarded producer or consumer. Every memory pool counts once, including independent active
+   state reads and retained state-read cache. Their total plus the configured node and consensus
+   database caches must fit known memory. The databases' memtables are not part of this total.
    A failed detector leaves capacity unknown and uses the declared capacity-independent defaults.
 4. It creates its database directory and its temporary directory when they are absent, proves each
    writable with a probe file it removes again, and measures the total size of the volume each
@@ -1198,6 +1203,7 @@ Each refusal names the setting or directory it judged, with the values involved:
 | AWS-LC module, in a FIPS server | `the AWS-LC module of this FIPS server failed its start-up verification`, above `the linked AWS-LC module does not run in approved mode`, `the linked AWS-LC module failed its integrity test`, `the linked AWS-LC module failed a self-test` or `the linked AWS-LC module reports version "…", not "AWS-LC FIPS 4.2.0"` |
 | Memory budgets | `the execution memory budgets of 229.27MiB exceed node memory 32MiB`, for the executor pools alone, or `node-memory-limit (384MiB) cannot hold the node's memory budgets of 406MiB`, for the complete total |
 | Memory watermark | `memory-high-watermark (4GiB) exceeds node-memory-limit (3GiB)` |
+| Client link frames | `interconnect-relay-batch-bytes (143B) cannot carry one client link frame; the smallest value that does is 144B`, or the same naming `execution-relay-encoded-bytes`, above `the relay bounds cannot carry the frames of a forwarded producer or consumer` |
 | Directories | `the database directory <path> cannot be created`, `the temporary directory <path> is not writable` |
 | Volumes | `the capacity of the volume holding the database directory <path> cannot be read` |
 | Quotas | `restore-staging-max-bytes (128GiB) exceeds the 64GiB capacity of the volume holding the database directory <path>`, for a quota the operator gave, or `resource-max-extracted-bytes (16GiB) exceeds the 5GiB capacity of the volume holding the database directory <path>` |

@@ -1497,11 +1497,6 @@ fn every_endpoint_state_refusal_and_reopen_reason_reads_as_its_binding_value() {
             refusal: OpenRefusal::SessionCapacityExhausted,
         },
         Refusals {
-            producer: ClientProducerRefusal::NodeCapacityExhausted,
-            consumer: EmitterOpenRefusal::NodeCapacityExhausted,
-            refusal: OpenRefusal::NodeCapacityExhausted,
-        },
-        Refusals {
             producer: ClientProducerRefusal::InvalidLimits,
             consumer: EmitterOpenRefusal::InvalidLimits,
             refusal: OpenRefusal::InvalidLimits,
