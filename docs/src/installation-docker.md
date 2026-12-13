@@ -89,7 +89,7 @@ to drain it under its node certificate.
 
 ```bash
 export NERVIX_IMAGE=ghcr.io/nervix-io/nervix:al2023-latest
-export NERVIX_INIT_DEFAULT_USER_PASSWORD='replace-with-a-password'
+export NERVIX_INITIAL_USER_PASSWORD='replace-with-a-password'
 
 docker network create nervix
 docker pull "$NERVIX_IMAGE"
@@ -142,7 +142,7 @@ docker run --detach \
   --env NERVIX_INTERCONNECT_TLS_CERT=/etc/nervix/interconnect/node.pem \
   --env NERVIX_INTERCONNECT_TLS_KEY=/etc/nervix/interconnect/node-key.pem \
   --env NERVIX_ALLOW_BOOTSTRAP=true \
-  --env NERVIX_INIT_DEFAULT_USER_PASSWORD \
+  --env NERVIX_INITIAL_USER_PASSWORD \
   "$NERVIX_IMAGE"
 ```
 
@@ -239,12 +239,12 @@ From the same session, ask for two replicas of each piece of runtime state, so t
 replicated to both other nodes:
 
 ```text
-ALTER CLUSTER SET REPLICA_COUNT = 2;
+ALTER CLUSTER SET RUNTIME_STATE_REPLICA_COUNT = 2;
 ```
 
-`REPLICA_COUNT` is a cluster parameter: the whole cluster holds one committed value of it, which
+`RUNTIME_STATE_REPLICA_COUNT` is a cluster parameter: the whole cluster holds one committed value of it, which
 `DESCRIBE CLUSTER` reports with the value each node runs. The containers deliberately carry no
-cluster parameter option such as `NERVIX_REPLICA_COUNT`. Such an option seeds a parameter only on
+cluster parameter option such as `NERVIX_RUNTIME_STATE_REPLICA_COUNT`. Such an option seeds a parameter only on
 the very first start of the bootstrapping node and refuses every other start, so the joining nodes
 would not start and `nervix-1` could not restart. [Sizing A Node](sizing.md#cluster-parameters)
 lists every parameter.
@@ -308,7 +308,7 @@ services:
       NERVIX_WEB_CONSOLE_ADVERTISE_ADDR: 127.0.0.1:47421
       NERVIX_INTERCONNECT_ADVERTISE_ADDR: nervix-1:47395
       NERVIX_ALLOW_BOOTSTRAP: "true"
-      NERVIX_INIT_DEFAULT_USER_PASSWORD: ${NERVIX_INIT_DEFAULT_USER_PASSWORD:?set NERVIX_INIT_DEFAULT_USER_PASSWORD}
+      NERVIX_INITIAL_USER_PASSWORD: ${NERVIX_INITIAL_USER_PASSWORD:?set NERVIX_INITIAL_USER_PASSWORD}
     ports:
       - "47391:47391"
       - "47421:47420"
@@ -377,13 +377,13 @@ volumes:
 Set the required initial password and start the cluster from the directory containing that file:
 
 ```bash
-export NERVIX_INIT_DEFAULT_USER_PASSWORD='replace-with-a-password'
+export NERVIX_INITIAL_USER_PASSWORD='replace-with-a-password'
 docker compose up --detach
 ```
 
 Set `NERVIX_IMAGE` before `docker compose up` to use a pinned tag or digest instead of
 `al2023-latest`. Once the nodes have joined, set the replica count once with
-`ALTER CLUSTER SET REPLICA_COUNT = 2;`, as for the `docker run` cluster above.
+`ALTER CLUSTER SET RUNTIME_STATE_REPLICA_COUNT = 2;`, as for the `docker run` cluster above.
 
 Inspect the containers and follow their logs:
 
@@ -416,8 +416,8 @@ each Compose service. With 2 GiB, a node derives 963 MiB of execution budgets, 1
 credit and 64 MiB of database caches, and pauses its ingestors at 1,792 MiB of allocated memory. A
 memory limit that cannot hold a node's budgets refuses its start.
 
-To size a node for a capacity its limits do not express, set `NERVIX_CPU_COUNT` and
-`NERVIX_MEMORY_LIMIT`, such as `--env NERVIX_MEMORY_LIMIT=2GiB`. They change what the node sizes
+To size a node for a capacity its limits do not express, set `NERVIX_NODE_CPU_COUNT` and
+`NERVIX_NODE_MEMORY_LIMIT`, such as `--env NERVIX_NODE_MEMORY_LIMIT=2GiB`. They change what the node sizes
 itself from and the claim it announces, and limit nothing: the container's limits still apply.
 Every other node setting takes its environment variable the same way, and the
 [nervix-server Reference](nervix-server-reference.md) lists them.
@@ -432,7 +432,7 @@ capabilities are committed for its new incarnation and that every node runs the 
 revision; [Reading DESCRIBE CLUSTER During A Roll](sizing.md#reading-describe-cluster-during-a-roll)
 explains the lines.
 
-- A node capability, such as `NERVIX_MEMORY_LIMIT` or an execution pool, may differ between nodes.
+- A node capability, such as `NERVIX_NODE_MEMORY_LIMIT` or an execution pool, may differ between nodes.
 - A prerequisite timing, `NERVIX_RAFT_HEARTBEAT_INTERVAL`, `NERVIX_GOSSIP_INTERVAL` or
   `NERVIX_CLOCK_SKEW_TOLERANCE`, moves by less than a factor of two in each round of restarts.
 - The image's build fixes the node-to-node wire contract, the consensus floors and the durability

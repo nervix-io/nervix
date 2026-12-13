@@ -186,6 +186,12 @@ impl RabbitMqDestination {
 
     /// `record` as the message its destination publishes: under its queue's name for the default
     /// exchange, or under the routing key the host evaluated for it for an exchange.
+    #[expect(
+        clippy::result_large_err,
+        reason = "the success value is at least as large as the typed rejection, as asserted \
+                  below; boxing the rejection would add an allocation without shrinking this \
+                  Result"
+    )]
     fn message(&self, record: EmitterRecord) -> Result<RabbitMqMessage, Unaddressed> {
         let key = match self {
             Self::Queue(queue) => queue.as_str(),
@@ -562,6 +568,11 @@ enum Unaddressed {
     /// computes, which no write of the emitter can then be trusted with.
     Missing(Report<EmitterWriteError>),
 }
+
+const _: () = assert!(
+    std::mem::size_of::<RabbitMqMessage>() >= std::mem::size_of::<Unaddressed>(),
+    "RabbitMQ message results must not grow when they carry an inline rejection"
+);
 
 /// A message a confirmed write had on its channel when the channel was lost, with the broker's
 /// answer for it when the broker answered first.

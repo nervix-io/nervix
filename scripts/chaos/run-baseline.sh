@@ -128,6 +128,8 @@ declare -A scenario_verdict_symptoms=(
     [window-result]='window-totals window-ratios window-error-records
         negative-acknowledgements emitter-failures source-replay source-unread'
     [window-terminal]='window-results negative-acknowledgements emitter-failures'
+    [inferencer-errors]='inferencer-scores inferencer-audit inferencer-error-duplicates
+        inferencer-error-records negative-acknowledgements emitter-failures'
 )
 
 # Prints the symptoms the verdict of SCENARIO can name, one per line, or nothing.
@@ -244,7 +246,7 @@ while [[ "$#" -gt 0 ]]; do
                 || "${scenario}" == key-failures || "${scenario}" == correlator-comparison ]]; then
                 record_count=1000
                 overall_timeout=1800
-            elif [[ "${scenario}" == window-result ]]; then
+            elif [[ "${scenario}" == window-result || "${scenario}" == inferencer-errors ]]; then
                 record_count=180
                 overall_timeout=600
             elif [[ "${scenario}" == window-terminal ]]; then
@@ -518,7 +520,7 @@ if [[ "${scenario}" == binding-endpoints && -z "${binding_image_ref}" ]]; then
 fi
 case "${scenario}" in
     baseline | rolling-restart | leader-crash | follower-crash | ingestor-owner-crash | ingestor-instances-owner-crash | emitter-owner-crash | pause-resume | partition-recovery | degraded-links | backup | backup-cycles | backup-fault | restore-fresh-cluster | restore-fault | restore-volume | stale-follower | former-owner-restart | cluster-restart | stateful | endpoints | binding-endpoints | lifetimes | domain-time | mixed-instability | graceful-stop | alteration-handover | key-failures) ;;
-    correlator-comparison | window-result | window-terminal) ;;
+    correlator-comparison | window-result | window-terminal | inferencer-errors) ;;
     capability-roll | parameter-return | parameter-live | prerequisite-refusal) ;;
     *) setup_error "unknown scenario: ${scenario}" ;;
 esac
@@ -569,7 +571,7 @@ case "${stateful_partitions}" in
 esac
 case "${scenario}" in
     stale-follower | former-owner-restart | cluster-restart | stateful | endpoints | binding-endpoints | lifetimes | domain-time | mixed-instability | backup-fault | restore-fresh-cluster | restore-fault | restore-volume | graceful-stop | alteration-handover | key-failures) recovery_scenario=true ;;
-    correlator-comparison | window-result | window-terminal) recovery_scenario=true ;;
+    correlator-comparison | window-result | window-terminal | inferencer-errors) recovery_scenario=true ;;
 esac
 if [[ "${node_settings_scenario}" == true ]]; then
     recovery_scenario=true
@@ -599,7 +601,7 @@ esac
 # Every scenario that injects a fault drives Pumba through the local Docker daemon.
 uses_pumba=true
 case "${scenario}" in
-    baseline | backup | backup-cycles | restore-fresh-cluster | restore-volume | alteration-handover | key-failures | correlator-comparison | window-result | parameter-live) uses_pumba=false ;;
+    baseline | backup | backup-cycles | restore-fresh-cluster | restore-volume | alteration-handover | key-failures | correlator-comparison | window-result | parameter-live | inferencer-errors) uses_pumba=false ;;
 esac
 if [[ "${scenario}" != baseline && "${scenario}" != backup && "${scenario}" != backup-cycles && "${scenario}" != rolling-restart && "${scenario}" != leader-crash && "${scenario}" != cluster-restart && "${scenario}" != stateful && "${scenario}" != endpoints && "${scenario}" != binding-endpoints && "${scenario}" != lifetimes && "${scenario}" != domain-time && "${scenario}" != alteration-handover && "${scenario}" != correlator-comparison && "${node_count}" != 3 ]]; then
     setup_error "${scenario} requires --nodes 3"
@@ -886,7 +888,7 @@ case "${scenario}" in
         # One record every two seconds keeps the bounded fixture flowing through all four cases.
         load_interval_ms=2000
         ;;
-    pause-resume | stale-follower | former-owner-restart | cluster-restart | stateful | endpoints | binding-endpoints | lifetimes | domain-time | backup-fault | restore-fresh-cluster | restore-fault | restore-volume | graceful-stop | alteration-handover | key-failures | correlator-comparison | window-result | window-terminal | capability-roll | parameter-return | parameter-live | prerequisite-refusal)
+    pause-resume | stale-follower | former-owner-restart | cluster-restart | stateful | endpoints | binding-endpoints | lifetimes | domain-time | backup-fault | restore-fresh-cluster | restore-fault | restore-volume | graceful-stop | alteration-handover | key-failures | correlator-comparison | window-result | window-terminal | inferencer-errors | capability-roll | parameter-return | parameter-live | prerequisite-refusal)
         # One record a second keeps the bounded fixture flowing through the slowest case.
         load_interval_ms=1000
         ;;
@@ -1734,7 +1736,8 @@ finish() {
             if [[ "${inspect_state}" == true ]]; then
                 reproducer+=' --inspect-state'
             fi
-        elif [[ "${scenario}" == alteration-handover || "${scenario}" == correlator-comparison || "${scenario}" == window-result || "${scenario}" == window-terminal ]]; then
+        elif [[ "${scenario}" == alteration-handover || "${scenario}" == correlator-comparison \
+            || "${scenario}" == window-result || "${scenario}" == window-terminal || "${scenario}" == inferencer-errors ]]; then
             # These runs take no option beyond their records; window-terminal's restart is part of
             # the scenario. An expected failure is part of their reproduction.
             reproducer="$(printf 'just chaos run %q --image %q --nodes %q --records %q' \
@@ -1914,7 +1917,7 @@ finish() {
             done
             local case_directory
             for case_directory in stale former-owner restart stateful endpoints lifetimes domain-time mixed graceful-stop \
-                alteration-handover key-failures correlator-comparison window-result window-terminal capability-roll parameter-return \
+                alteration-handover key-failures correlator-comparison window-result window-terminal inferencer-errors capability-roll parameter-return \
                 parameter-live prerequisite-refusal; do
                 [[ -d "${artifact_dir}/${case_directory}" ]] || continue
                 while IFS= read -r evidence_path; do
@@ -2713,6 +2716,9 @@ elif [[ "${scenario}" == window-result ]]; then
         chaos_window_ratios chaos_window_failures)
 elif [[ "${scenario}" == window-terminal ]]; then
     scenario_topics=(chaos_terminal_ack_input chaos_terminal_no_ack_input chaos_terminal_totals)
+elif [[ "${scenario}" == inferencer-errors ]]; then
+    scenario_topics=(chaos_inferencer_ack_input chaos_inferencer_no_ack_input
+        chaos_inferencer_score chaos_inferencer_audit chaos_inferencer_errors)
 elif [[ "${backup_state_graph}" == true ]]; then
     scenario_topics=(chaos_unique_output chaos_window_output)
     if [[ -n "${restore_guest_bytes}" ]]; then
@@ -3099,6 +3105,10 @@ if [[ "${scenario}" != "baseline" ]]; then
         # shellcheck source=window-terminal-scenario.sh
         source "${script_dir}/window-terminal-scenario.sh"
         run_window_terminal
+    elif [[ "${scenario}" == inferencer-errors ]]; then
+        # shellcheck source=inferencer-errors-scenario.sh
+        source "${script_dir}/inferencer-errors-scenario.sh"
+        run_inferencer_errors
     elif [[ "${node_settings_scenario}" == true ]]; then
         # shellcheck source=node-settings-scenario.sh
         source "${script_dir}/node-settings-scenario.sh"
@@ -3206,13 +3216,14 @@ observed_count="$(wc -l <"${artifact_dir}/traffic/observed-output.ndjson")"
 
 phase "external ledger verification"
 ledger_args=()
-# The graceful stop, alteration handover, key failures, correlator comparison and window result
-# scenarios use their own domains, so their separate baseline paths keep a strict ledger. The
+# The graceful stop, alteration handover, key failures, correlator comparison, inferencer errors
+# and window result scenarios use their own domains, so their baseline paths keep a strict ledger. The
 # node-settings scenarios crash no node. Their graceful stops or parameter changes retain
 # every accepted payload, so their ledger is strict too.
 if [[ "${scenario}" == *-crash || "${scenario}" == pause-resume || "${scenario}" == partition-recovery || "${scenario}" == degraded-links || "${backup_graph}" == true || "${recovery_scenario}" == true ]] \
     && [[ "${scenario}" != graceful-stop && "${scenario}" != alteration-handover && "${scenario}" != key-failures \
-        && "${scenario}" != correlator-comparison && "${scenario}" != window-result && "${node_settings_scenario}" != true ]]; then
+        && "${scenario}" != correlator-comparison && "${scenario}" != window-result \
+        && "${scenario}" != inferencer-errors && "${node_settings_scenario}" != true ]]; then
     ledger_args+=(--allow-replay-duplicates)
 fi
 # A live parameter change also takes the strict verdict of the baseline path, with the counters and

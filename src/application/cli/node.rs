@@ -91,10 +91,17 @@ pub struct NodeArgs {
     pub observability_listen_addr: String,
     /// The OpenTelemetry collector the node exports its own traces to over OTLP gRPC, such as
     /// `http://collector:4317`. Without it the node exports no traces.
-    #[arg(long, env = "NERVIX_OTEL_OTLP_ENDPOINT")]
+    #[arg(
+        long = "node-trace-export-otlp-endpoint",
+        env = "NERVIX_NODE_TRACE_EXPORT_OTLP_ENDPOINT"
+    )]
     pub otel_otlp_endpoint: Option<String>,
     /// The OpenTelemetry service name the node's exported traces carry.
-    #[arg(long, env = "NERVIX_OTEL_SERVICE_NAME", default_value = "nervix")]
+    #[arg(
+        long = "node-trace-export-service-name",
+        env = "NERVIX_NODE_TRACE_EXPORT_SERVICE_NAME",
+        default_value = "nervix"
+    )]
     pub otel_service_name: String,
     #[arg(
         long,
@@ -144,11 +151,17 @@ pub struct NodeArgs {
     pub interconnect_tls_key: PathBuf,
     #[arg(long, env = "NERVIX_ALLOW_BOOTSTRAP", default_value_t = false)]
     pub allow_bootstrap: bool,
-    #[arg(long, env = "NERVIX_DEFAULT_USER", default_value = DEFAULT_USER)]
-    pub default_user: String,
+    /// The user this node creates with `--initial-user-password` when no user of that name exists.
     #[arg(
-        long,
-        env = "NERVIX_INIT_DEFAULT_USER_PASSWORD",
+        long = "initial-user-name",
+        env = "NERVIX_INITIAL_USER_NAME",
+        default_value = DEFAULT_USER
+    )]
+    pub default_user: String,
+    /// The password of the initial user, which this node creates while that user does not exist.
+    #[arg(
+        long = "initial-user-password",
+        env = "NERVIX_INITIAL_USER_PASSWORD",
         hide_env_values = true
     )]
     pub init_default_user_password: Option<String>,
@@ -189,17 +202,23 @@ pub struct NodeArgs {
     pub dns_hosts_file: PathBuf,
     #[arg(
         long = "dns-name-server",
-        env = "NERVIX_DNS_NAME_SERVERS",
+        env = "NERVIX_DNS_NAME_SERVER",
         value_delimiter = ',',
         help = "A name server address with its port, replacing the resolver configuration's name \
                 servers; repeatable or comma-separated"
     )]
     pub dns_name_servers: Vec<SocketAddr>,
-    #[arg(long, env = "NERVIX_DB_PATH", default_value = "./.nervix-db")]
+    /// The directory of this node's stores and resources: its node database, the consensus
+    /// database beneath it and its resource versions.
+    #[arg(
+        long = "node-data-directory",
+        env = "NERVIX_NODE_DATA_DIRECTORY",
+        default_value = "./.nervix-db"
+    )]
     pub db_path: String,
     #[arg(
-        long,
-        env = "NERVIX_TEMP_DIR",
+        long = "node-temp-directory",
+        env = "NERVIX_NODE_TEMP_DIRECTORY",
         default_value = crate::runtime::DEFAULT_TEMP_DIR,
         help = "Directory used for local temporary files such as Iceberg emitter staging"
     )]

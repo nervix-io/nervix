@@ -4,8 +4,8 @@ Feature: Capability-derived execution capacity
   defaults.
 
   Scenario Outline: A one-GiB node starts with execution capacity derived from its claim on a cluster of <cluster_size>
-    Given node-1 starts with cpu-count = 8
-    And node-1 starts with memory-limit = 1GiB
+    Given node-1 starts with node-cpu-count = 8
+    And node-1 starts with node-memory-limit = 1GiB
     And a <cluster_size> node nervix cluster is started
     Then node "node-1" eventually observes a stable leader
     And node "node-<cluster_size>" eventually describes node "node-1" with CPU count 8 and memory "1GiB"
@@ -32,7 +32,7 @@ Feature: Capability-derived execution capacity
       | 3            |
 
   Scenario Outline: Explicit data-path, password and control permits size their semaphores on a cluster of <cluster_size>
-    Given node-1 starts with cpu-count = 8
+    Given node-1 starts with node-cpu-count = 8
     And node-1 starts with execution-data-path-permits = 3
     And node-1 starts with execution-password-permits = 2
     And node-1 starts with execution-control-permits = 2
@@ -65,7 +65,7 @@ Feature: Capability-derived execution capacity
       | 3            |
 
   Scenario Outline: An explicit connector limit grows blocking capacity on a cluster of <cluster_size>
-    Given node-1 starts with cpu-count = 8
+    Given node-1 starts with node-cpu-count = 8
     And node-1 starts with execution-connector-blocking-permits = 400
     And a <cluster_size> node nervix cluster is started
     Then node "node-1" eventually observes a stable leader

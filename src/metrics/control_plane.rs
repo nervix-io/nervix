@@ -42,10 +42,6 @@ impl ControlPlaneCadences {
         for (operation, duration) in [
             ("membership", capabilities.membership_interval()),
             ("scheduling", capabilities.scheduling_interval()),
-            (
-                "resource_replication",
-                capabilities.resource_replication_interval(),
-            ),
             ("health", capabilities.health_probe_interval()),
             (
                 "leadership_sync_retry",

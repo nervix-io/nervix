@@ -211,12 +211,12 @@ mod tests {
     }
 
     #[test]
-    fn completion_composes_consumer_modes_without_another_entitys_clauses() {
+    fn completion_composes_queue_modes_and_rate_limits() {
         let prefix = "CREATE RABBITMQ QUEUE INGESTOR events FROM broker QUEUE 'orders' MODE ";
         assert_offers_exactly(prefix, &["NO ACK", "ACK SEQUENTIAL", "ACK PARALLEL"]);
         assert_offers_exactly(&format!("{prefix}ACK "), &["SEQUENTIAL", "PARALLEL"]);
         assert_offers_exactly(&format!("{prefix}ACK PARALLEL "), &["MAX"]);
-        assert_offers_exactly(&format!("{prefix}NO ACK "), &["ON QUIESCE"]);
+        assert_offers_exactly(&format!("{prefix}NO ACK "), &["RATE LIMIT", "ON QUIESCE"]);
     }
 
     fn queue_statement(queue: &str, instances: &str) -> String {

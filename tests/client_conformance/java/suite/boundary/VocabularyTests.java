@@ -219,7 +219,7 @@ public final class VocabularyTests {
         assertEquals(5, Nervix.Settlement.CONSUMER_ENDED.code());
 
         assertArrayEquals(new Nervix.OpenRefusal[] {
-            Nervix.OpenRefusal.DOMAIN_NOT_FOUND, Nervix.OpenRefusal.DOMAIN_STOPPED, Nervix.OpenRefusal.ENDPOINT_NOT_FOUND, Nervix.OpenRefusal.NOT_CLIENT_ENDPOINT, Nervix.OpenRefusal.ENDPOINT_UNAVAILABLE, Nervix.OpenRefusal.SCHEMA_MISMATCH, Nervix.OpenRefusal.TOO_MANY_ENDPOINTS, Nervix.OpenRefusal.SESSION_CAPACITY_EXHAUSTED, Nervix.OpenRefusal.NODE_CAPACITY_EXHAUSTED, Nervix.OpenRefusal.INVALID_LIMITS, Nervix.OpenRefusal.IN_TRANSACTION
+            Nervix.OpenRefusal.DOMAIN_NOT_FOUND, Nervix.OpenRefusal.DOMAIN_STOPPED, Nervix.OpenRefusal.ENDPOINT_NOT_FOUND, Nervix.OpenRefusal.NOT_CLIENT_ENDPOINT, Nervix.OpenRefusal.ENDPOINT_UNAVAILABLE, Nervix.OpenRefusal.SCHEMA_MISMATCH, Nervix.OpenRefusal.TOO_MANY_ENDPOINTS, Nervix.OpenRefusal.SESSION_CAPACITY_EXHAUSTED, Nervix.OpenRefusal.INVALID_LIMITS, Nervix.OpenRefusal.IN_TRANSACTION
         }, Nervix.OpenRefusal.values());
         assertEquals(1, Nervix.OpenRefusal.DOMAIN_NOT_FOUND.code());
         assertEquals(2, Nervix.OpenRefusal.DOMAIN_STOPPED.code());
@@ -229,9 +229,8 @@ public final class VocabularyTests {
         assertEquals(6, Nervix.OpenRefusal.SCHEMA_MISMATCH.code());
         assertEquals(7, Nervix.OpenRefusal.TOO_MANY_ENDPOINTS.code());
         assertEquals(8, Nervix.OpenRefusal.SESSION_CAPACITY_EXHAUSTED.code());
-        assertEquals(9, Nervix.OpenRefusal.NODE_CAPACITY_EXHAUSTED.code());
-        assertEquals(10, Nervix.OpenRefusal.INVALID_LIMITS.code());
-        assertEquals(11, Nervix.OpenRefusal.IN_TRANSACTION.code());
+        assertEquals(9, Nervix.OpenRefusal.INVALID_LIMITS.code());
+        assertEquals(10, Nervix.OpenRefusal.IN_TRANSACTION.code());
 
         assertArrayEquals(new Nervix.ReopenReason[] {
             Nervix.ReopenReason.DOMAIN_STOPPED, Nervix.ReopenReason.ENDPOINT_REMOVED, Nervix.ReopenReason.SCHEMA_CHANGED, Nervix.ReopenReason.CONTRACT_CHANGED, Nervix.ReopenReason.GENERATION_CHANGED, Nervix.ReopenReason.PROTOCOL_VIOLATED, Nervix.ReopenReason.REFUSED

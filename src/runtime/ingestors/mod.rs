@@ -967,6 +967,7 @@ mod tests {
                     client: client_name.clone(),
                     subscription: nervix_models::RedisSubscriptionTarget::Channel(named("events")),
                     mode: RedisPubSubIngestMode::NoAck,
+                    rate_limits: nervix_models::RateLimits::NONE,
                     quiesce: IngestQuiesceMode::Drop,
                 })),
                 Model::ClientRedis(CreateClientRedis {
@@ -1003,6 +1004,7 @@ mod tests {
                         client: client_name.clone(),
                         headers: Vec::new(),
                         mode: WebsocketsIngestMode::NoAck,
+                        rate_limits: nervix_models::RateLimits::NONE,
                         quiesce: IngestQuiesceMode::Drop,
                     },
                 )),

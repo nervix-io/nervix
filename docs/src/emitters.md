@@ -704,7 +704,7 @@ names the transport owns, `host`, `content-length`, `transfer-encoding`, `connec
 a string literal or `CLIENT SECRET '<key>'`, and what it sends is UTF-8 text with no control
 character but a tab and no space or tab at either end, carried as its exact bytes, non-ASCII
 characters included; an empty value is sent empty. The declared headers use the committed
-`HTTP_HEADER_FIELDS` and `HTTP_HEADER_BYTES` caps, 128 fields and 32 KiB by default, which
+`CONNECTOR_HTTP_REQUEST_MAX_HEADER_FIELDS` and `CONNECTOR_HTTP_REQUEST_MAX_HEADER_BYTES` caps, 128 fields and 32 KiB by default, which
 `CREATE`, `ALTER` and `ALTER CLUSTER SET` hold them to. A refusal names the emitter and the header
 and never quotes a value, such as
 `emitter 'deliver_event' in domain 'shop' cannot use its HEADERS: header 'X-Event' is set more than once`.
@@ -1033,7 +1033,7 @@ BATCH MAX MESSAGES <n> MAX SIZE <bytes>
 ```
 
 `MAX MESSAGES` is the most source records one batch carries, from 1 through the committed
-`MAX_BATCH_MESSAGES` cap (65,536 by default), within the unsigned 32-bit representation. `MAX SIZE` is the
+`EMITTER_BATCH_MAX_MESSAGES` cap (65,536 by default), within the unsigned 32-bit representation. `MAX SIZE` is the
 most bytes its encoded payload may occupy: a positive whole number followed by `B`, `KB`, `KiB`,
 `MB`, `MiB`, `GB`, `GiB`, `TB` or `TiB`. Neither limit has a default, neither may be omitted, and
 neither is derived from the other or from `FLUSH ... MAX BATCH SIZE`, which measures Arrow memory
@@ -5058,7 +5058,7 @@ that commit without moving it, so a row waits at most `FLUSH EACH` in memory and
 durations are domain-logical, so a paced domain's `TIME RATE` moves the flush and commit boundaries
 together; the maximum batch and commit sizes, the commit retry backoff, and a drain remain
 independent of domain pace. The temporary-file root defaults to `/tmp` and can be changed with
-`--temp-dir` or `NERVIX_TEMP_DIR`.
+`--node-temp-directory` or `NERVIX_NODE_TEMP_DIRECTORY`.
 
 With `BATCH MAX MESSAGES <n> MAX SIZE <bytes>`, the emitter measures the complete Parquet encoding
 of each candidate file, including its footer, against the table schema it has loaded. It stages

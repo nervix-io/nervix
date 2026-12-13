@@ -1255,7 +1255,7 @@ mod tests {
     fn run_metadata_inspection(inspection: impl Future<Output = ()>) {
         #[cfg(feature = "deloxide")]
         {
-            let directory = std::env::var_os("NERVIX_DEADLOCK_EVIDENCE")
+            let directory = std::env::var_os("NERVIX_DEADLOCK_EVIDENCE_DIRECTORY")
                 .map(nervix_deadlock::EvidenceDirectory::new);
             nervix_deadlock::DiagnosticRun::start_selected(
                 directory,
