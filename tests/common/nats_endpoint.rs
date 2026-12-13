@@ -3,8 +3,8 @@
 //! Outside the layer order: a harness. It may name any layer, and no product code may name it.
 //!
 //! - **Owns.** One loopback listener, the connections it forwards to the server, the NATS protocol
-//!   framing of what a client sends through it, whether it forwards, holds or refuses them, and how
-//!   many it refused.
+//!   framing of what a client sends through it, whether it forwards, holds or refuses them, how
+//!   many it refused, and the message it sends a client on the scenario's request.
 //! - **Depends on.** Tokio's TCP sockets and I/O traits, and the boundary's tasks, timers,
 //!   cancellation and watch channel.
 //! - **Must not know.** Nervix, or what a client sends beyond its protocol operation and its size.
@@ -16,6 +16,11 @@
 //! publishes, as a server that stopped reading, while everything the server sends still reaches the
 //! client: the client keeps the answers to what was forwarded, and what it sends after them backs
 //! up in its own buffers.
+//!
+//! The endpoint can also send each client connected through it one message larger than the client
+//! takes, as a server whose message exceeds the client's receive limit. It writes that message
+//! between two of the server's reads, so it is used only while the server sends nothing, as when
+//! every publish the endpoint forwarded has its answer.
 
 use std::{future::Future, io, net::SocketAddr, time::Duration};
 
@@ -74,6 +79,9 @@ pub(crate) struct NatsEndpoint {
     forwarded: watch::Sender<u64>,
     /// Server response chunks discarded after a data publish.
     discarded: watch::Sender<u64>,
+    /// The size of the message the endpoint last asked each connected client's connection to send
+    /// its client; every request reaches the connections open at that moment.
+    sent_messages: watch::Sender<Option<usize>>,
     /// Cancelled to end every connection the endpoint forwards, when the endpoint stops.
     connections: CancellationToken,
     listener: JoinHandle<()>,
@@ -100,6 +108,7 @@ impl NatsEndpoint {
         let (held, _) = watch::channel(0_u64);
         let (forwarded, _) = watch::channel(0_u64);
         let (discarded, _) = watch::channel(0_u64);
+        let (sent_messages, _) = watch::channel(None);
         let connections = CancellationToken::new();
         let listener = nervix_primitives::task::spawn(Self::accept(
             listener,
@@ -111,6 +120,7 @@ impl NatsEndpoint {
                 forwarded: forwarded.clone(),
                 discarded: discarded.clone(),
             },
+            sent_messages.clone(),
             connections.clone(),
         ));
         Ok(Self {
@@ -120,6 +130,7 @@ impl NatsEndpoint {
             held,
             forwarded,
             discarded,
+            sent_messages,
             connections,
             listener,
         })
@@ -168,6 +179,13 @@ impl NatsEndpoint {
             .wait_for(|discarded| *discarded > 0)
             .await
             .discarded("the endpoint retains its discarded-reply observation sender");
+    }
+
+    /// Sends each client connected now one message of `bytes` bytes on a subject it does not
+    /// subscribe to, beside what the server sends it, so a client that takes fewer bytes in one
+    /// message refuses it.
+    pub(crate) fn send_each_client_a_message(&self, bytes: usize) {
+        self.sent_messages.send_replace(Some(bytes));
     }
 
     /// Ends every connection the endpoint forwards and refuses new ones until it forwards again.
@@ -231,6 +249,7 @@ impl NatsEndpoint {
         refused: watch::Sender<u64>,
         held: watch::Sender<u64>,
         publication: NatsPublicationObservations,
+        sent_messages: watch::Sender<Option<usize>>,
         connections: CancellationToken,
     ) {
         loop {
@@ -254,8 +273,8 @@ impl NatsEndpoint {
                 server,
                 mode.clone(),
                 held.clone(),
-                publication.forwarded.clone(),
-                publication.discarded.clone(),
+                publication.clone(),
+                sent_messages.subscribe(),
                 connections.clone(),
             ));
         }
@@ -269,10 +288,14 @@ impl NatsEndpoint {
         server: SocketAddr,
         mode: watch::Receiver<NatsEndpointMode>,
         held: watch::Sender<u64>,
-        forwarded: watch::Sender<u64>,
-        discarded: watch::Sender<u64>,
+        publication: NatsPublicationObservations,
+        sent_messages: watch::Receiver<Option<usize>>,
         stopped: CancellationToken,
     ) {
+        let NatsPublicationObservations {
+            forwarded,
+            discarded,
+        } = publication;
         let Ok(server) = TcpStream::connect(server).await else {
             return;
         };
@@ -285,7 +308,7 @@ impl NatsEndpoint {
             _ = stopped.cancelled() => {}
             _ = down.wait_for(|mode| *mode == NatsEndpointMode::Down) => {}
             _ = Self::forward_client_frames(&mut client_read, &mut server_write, mode.clone(), held, forwarded, drop_replies) => {}
-            _ = Self::forward_server_bytes(&mut server_read, &mut client_write, mode, dropping, discarded) => {}
+            _ = Self::forward_server_bytes(&mut server_read, &mut client_write, mode, dropping, discarded, sent_messages) => {}
         }
     }
 
@@ -296,6 +319,7 @@ impl NatsEndpoint {
         mode: watch::Receiver<NatsEndpointMode>,
         dropping: watch::Receiver<bool>,
         discarded: watch::Sender<u64>,
+        mut sent_messages: watch::Receiver<Option<usize>>,
     ) -> io::Result<()> {
         let mut server = BufReader::new(server);
         let greeting_mode = *mode.borrow();
@@ -304,7 +328,18 @@ impl NatsEndpoint {
         }
         let mut bytes = [0_u8; 16 * 1024];
         loop {
-            let read = server.read(&mut bytes).await?;
+            nervix_primitives::task::consume_budget().await;
+            let read = nervix_primitives::select! {
+                read = server.read(&mut bytes) => read?,
+                sent = sent_messages.changed() => {
+                    sent.map_err(io::Error::other)?;
+                    let size = *sent_messages.borrow_and_update();
+                    if let Some(size) = size {
+                        Self::send_message(client, size).await?;
+                    }
+                    continue;
+                }
+            };
             if read == 0 {
                 return client.shutdown().await;
             }
@@ -320,6 +355,19 @@ impl NatsEndpoint {
             }
             client.write_all(&bytes[..read]).await?;
         }
+    }
+
+    /// Writes one whole `MSG` frame of `size` payload bytes on a subject no client subscribes to.
+    async fn send_message(client: &mut (impl AsyncWrite + Unpin), size: usize) -> io::Result<()> {
+        let mut frame = format!("MSG _ENDPOINT.unsubscribed 1 {size}\r\n").into_bytes();
+        frame.resize(
+            frame.len().checked_add(size).ok_or_else(|| {
+                io::Error::other("a scenario's message is longer than memory can hold")
+            })?,
+            b'x',
+        );
+        frame.extend_from_slice(b"\r\n");
+        client.write_all(&frame).await
     }
 
     /// Changes the broker's advertisement while letting it send ordinary messages at its real limit.
