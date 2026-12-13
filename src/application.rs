@@ -1430,20 +1430,20 @@ impl Application {
                                             {
                                                 warn!(
                                                     error = %format_args!("{error:#}"),
-                                                    "failed to create configured default user"
+                                                    "failed to create the configured initial user"
                                                 );
                                             } else {
                                                 default_user_resolved = true;
                                                 info!(
                                                     user = user_name.as_str(),
-                                                    "created configured default user"
+                                                    "created the configured initial user"
                                                 );
                                             }
                                         }
                                         Err(error) => {
                                             warn!(
                                                 error = %format_args!("{error:#}"),
-                                                "failed to prepare configured default user"
+                                                "failed to prepare the configured initial user"
                                             );
                                             default_user_resolved = true;
                                         }
@@ -1451,9 +1451,9 @@ impl Application {
                                 } else if !missing_init_default_user_password_warned {
                                     warn!(
                                         user = default_user.as_str(),
-                                        "default user is not configured; set \
-                                         --init-default-user-password or \
-                                         NERVIX_INIT_DEFAULT_USER_PASSWORD before first startup"
+                                        "the initial user is not configured; set \
+                                         --initial-user-password or \
+                                         NERVIX_INITIAL_USER_PASSWORD before first startup"
                                     );
                                     missing_init_default_user_password_warned = true;
                                 }
@@ -1466,7 +1466,7 @@ impl Application {
                                     warn!(
                                         user = default_user.as_str(),
                                         error = %format_args!("{error:#}"),
-                                        "configured default user name is invalid"
+                                        "the configured initial user name is invalid"
                                     );
                                     missing_init_default_user_password_warned = true;
                                 }

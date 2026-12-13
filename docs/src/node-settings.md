@@ -206,8 +206,8 @@ while its owner reaps another completed connection.
 
 ## Committed Node Capabilities
 
-`--cpu-count` (`NERVIX_CPU_COUNT`) overrides the process's cgroup-aware available parallelism.
-`--memory-limit` (`NERVIX_MEMORY_LIMIT`) overrides the cgroup/physical-memory detector.
+`--node-cpu-count` (`NERVIX_NODE_CPU_COUNT`) overrides the process's cgroup-aware available parallelism.
+`--node-memory-limit` (`NERVIX_NODE_MEMORY_LIMIT`) overrides the cgroup/physical-memory detector.
 Both overrides must be positive. A failed host query remains `unknown`; memory preflight, the
 derived execution settings and the committed claim use the same resolved measurement. The startup
 log includes these resolved values and the receive bounds. Semaphore permits, budgets and
@@ -291,10 +291,10 @@ without adding a prerequisite or changing graph acceptance.
 | `--dns-address-family-policy` | `dual-stack` | DNS queries: `dual-stack`, `ipv4` or `ipv6` |
 | `--dns-trust-negative-answers` | `true` | Trust a name server's negative response without asking the next server |
 | `--dns-concurrent-lookups` | 64 | DNS lookups in flight at once; a lookup waits for a slot within its caller's budget |
-| `--database-cache-bytes` | 32 MiB | Node database cache |
-| `--database-journal-bytes` | 512 MiB | Node database journal capacity, at least 64 MiB |
-| `--database-workers` | Derived | Available CPU count capped at four; one when unknown |
-| `--database-max-open-files` | Derived | Table files the node database keeps open, at least 10: 900, or 400 on Windows and 150 on macOS |
+| `--node-database-cache-bytes` | 32 MiB | Node database cache |
+| `--node-database-journal-bytes` | 512 MiB | Node database journal capacity, at least 64 MiB |
+| `--node-database-workers` | Derived | Available CPU count capped at four; one when unknown |
+| `--node-database-max-open-files` | Derived | Table files the node database keeps open, at least 10: 900, or 400 on Windows and 150 on macOS |
 | `--raft-database-cache-bytes` | 32 MiB | Dedicated consensus database cache |
 | `--raft-database-journal-bytes` | 512 MiB | Consensus database journal capacity, at least 64 MiB |
 | `--raft-database-workers` | Derived | Same CPU derivation, independently overridable |
@@ -345,7 +345,7 @@ The transport has no request or progress timeout. A typed request, a stream and 
 wait for their peer for as long as the liveness below keeps the peer and its connection, and end
 earlier only at a deadline their caller names: the ceiling of the whole operation they belong to,
 such as `ENTITY_GATE_DEADLINE` or `REMOTE_RELAY_TOTAL_TIMEOUT`, the deadline of a caller waiting for
-the answer, such as `--inspection-read-timeout`, or a protocol's own timer, such as Raft's.
+the answer, such as `--state-inspection-read-timeout`, or a protocol's own timer, such as Raft's.
 [Liveness And Deadlines](interconnect.md#liveness-and-deadlines) owns the rule. The
 application-health probe follows the running cluster liveness policy below.
 
@@ -450,7 +450,7 @@ The `--control-plane-*`, `--session-*`, `--client-link-*`,
 lists each option. [Storage Keys](storage-keys.md#bounds) describes the storage key capabilities. The leader's partition
 topology observer polls a domain's Kafka partition sources every
 `--control-plane-kafka-partition-watch-interval` and its other sources every
-`--partition-topology-poll-interval`. `--control-plane-model-inspection-timeout` bounds the
+`--connector-partition-topology-poll-interval`. `--control-plane-model-inspection-timeout` bounds the
 inspection of an inferencer's model while its binding is validated. Values and relationships
 are validated before I/O. The application-health round must also fit the committed
 `NODE_UNAVAILABILITY_TIMEOUT`, which a node checks against its bootstrap seeds or the live
@@ -498,7 +498,7 @@ Completion probes use one Raft heartbeat. A stopping node's cordon release keeps
 and its leader observation uses one tenth of a heartbeat. Those two ratios are hidden tunables
 that [Desired Placement 06](https://app.clickup.com/t/86bd72dnh) deletes along with the
 stopping node's drain request, its cordon and the cordon's release.
-`--task-grace-period` controls cooperative listener and background-task stop grace, two seconds by
+`--shutdown-task-grace-period` controls cooperative listener and background-task stop grace, two seconds by
 default. `--shutdown-timeout` bounds only the moves of a stopping node's work to other nodes, ten
 minutes by default, counted from the end of its save, which has no limit of its own; [Shutdown And
 Recovery](shutdown.md#the-shutdown-timeout) describes both.
@@ -517,8 +517,8 @@ the owning definition before publishing the complete policy.
 ### Trace Export
 
 A node exports its own traces to an OpenTelemetry collector over OTLP gRPC once it is provisioned
-with one. `--otel-otlp-endpoint` (`NERVIX_OTEL_OTLP_ENDPOINT`) names the collector, such as
-`http://collector:4317`, and `--otel-service-name` (`NERVIX_OTEL_SERVICE_NAME`, `nervix` by
+with one. `--node-trace-export-otlp-endpoint` (`NERVIX_NODE_TRACE_EXPORT_OTLP_ENDPOINT`) names the collector, such as
+`http://collector:4317`, and `--node-trace-export-service-name` (`NERVIX_NODE_TRACE_EXPORT_SERVICE_NAME`, `nervix` by
 default) names the service its spans carry. Both are provisioning, like the node's addresses, not
 settings. A node without an endpoint exports no traces. An endpoint that is not a URI, the empty
 text included, refuses the node before it opens a store. The option outranks its environment twin.
@@ -529,11 +529,11 @@ capability line, and changing one requires restarting that node.
 
 | Option | Default | Meaning |
 | --- | --- | --- |
-| `--otel-trace-sample-ratio` | 1 | share of root traces the node exports, from 0 through 1; a span follows its parent's sampling decision |
-| `--otel-trace-export-timeout` | 10s | limit on reaching the collector, the name lookup and TCP attempts together, and on each export request |
-| `--otel-trace-export-interval` | 5s | longest a span waits in the queue before its batch exports; a full batch exports at once |
-| `--otel-trace-queue-capacity` | 2048 spans | spans the node holds for export; a span that finds the queue full is dropped |
-| `--otel-trace-export-batch-spans` | 512 spans, at most the queue | most spans one export request carries |
+| `--node-trace-export-sample-ratio` | 1 | share of root traces the node exports, from 0 through 1; a span follows its parent's sampling decision |
+| `--node-trace-export-timeout` | 10s | limit on reaching the collector, the name lookup and TCP attempts together, and on each export request |
+| `--node-trace-export-interval` | 5s | longest a span waits in the queue before its batch exports; a full batch exports at once |
+| `--node-trace-export-queue-capacity` | 2048 spans | spans the node holds for export; a span that finds the queue full is dropped |
+| `--node-trace-export-batch-spans` | 512 spans, at most the queue | most spans one export request carries |
 
 No `OTEL_*` environment variable applies to a node's trace export. The OpenTelemetry SDK reads
 some of them while it builds its own defaults, and the node replaces each of those defaults with a
@@ -615,7 +615,7 @@ not copy them.
 The node detects its properties once, in the [startup preflight](#the-startup-preflight), after
 every check that can refuse it: the CPU model, the GPUs and the ONNX Runtime each in their own
 probe, side by side, each a plain blocking call that holds no CPU permit, because a probe uses
-little CPU and may never return. `--node-detection-timeout` (`NERVIX_NODE_DETECTION_TIMEOUT`,
+little CPU and may never return. `--node-property-detection-timeout` (`NERVIX_NODE_PROPERTY_DETECTION_TIMEOUT`,
 a node capability, `30s` by default) bounds how long the preflight waits for them. A probe that has
 not answered by then is recorded as `undetected (detection did not finish within the node detection
 timeout)`, and a probe that never returns keeps only its own blocking thread until the process
@@ -1092,17 +1092,17 @@ environment variable, formed by uppercasing the option and replacing hyphens wit
 | `--runtime-ingest-group-max-rows` | 1024 | Decoded rows that close an ingest group |
 | `--runtime-ingest-group-idle-flush` | 5ms | Idle deadline of a partial ingest group |
 | `--runtime-unacknowledged-poll-batch` | 1 | Messages requested per unacknowledged broker poll |
-| `--runtime-reconnect-initial` | 250ms | First wait of host-owned retry: of an ingestor whose mode declares no `RETRY POLICY`, on its [retry cadence](ingestors.md#retry-cadence) |
-| `--runtime-reconnect-max` | 30s | Longest wait of host-owned retry, at least the first |
+| `--connector-reconnect-initial-delay` | 250ms | First wait of host-owned retry: of an ingestor whose mode declares no `RETRY POLICY`, on its [retry cadence](ingestors.md#retry-cadence) |
+| `--connector-reconnect-max-delay` | 30s | Longest wait of host-owned retry, at least the first |
 | `--runtime-branch-expiration-scan` | 30s | Cadence of branch lifetime expiration scans |
 | `--runtime-replication-poll` | 1s | Cadence of state replication polls |
 | `--runtime-relay-memory-recheck` | 10ms | Delay before a held relay delivery checks for room again |
 | `--runtime-checkpoint-announcement-retry` | 100ms | Delay before a checkpoint owner repeats an offer to lagging replicas |
 | `--runtime-replica-confirmation-recheck` | 100ms | Delay before a WASM checkpoint or reset checks its replica assignment again |
 | `--runtime-stop-report-after` | 2s | How long a stop waits for a part of the graph before it reports, once, that the part is still finishing its work; it never ends the stop |
-| `--runtime-catch-up-concurrency` | 16 | Checkpoint fetches admitted in one catch-up round |
-| `--runtime-catch-up-pages` | 64 | Catalog pages visited in one catch-up round |
-| `--runtime-retained-removals` | 1024 | Catalog removals retained for incremental replication |
+| `--state-replica-catch-up-concurrency` | 16 | Checkpoint fetches admitted in one catch-up round |
+| `--state-replica-catch-up-pages-per-pass` | 64 | Catalog pages visited in one catch-up round |
+| `--state-replica-retained-catalog-removals` | 1024 | Catalog removals retained for incremental replication |
 | `--runtime-snapshot-staging-bytes` | smaller of 128GiB and temporary volume capacity | Concurrent temporary snapshot staging quota |
 | `--runtime-event-capacity` | 256 | Runtime events retained for a lagging observer |
 | `--runtime-wasm-recovery-capacity` | 32 | Guest-state recovery requests awaiting a decision |
@@ -1171,7 +1171,7 @@ It refuses to start at the first check that fails, exiting with status `1` and
    such check and reads its module's mode and version for the log.
 2. It validates explicit execution and receive bounds before detection. The native process resolves
    CPU capacity once before constructing its runtime; in-process starts resolve it during preflight.
-3. It resolves its memory limit: `--memory-limit` when given, otherwise the smallest memory limit
+3. It resolves its memory limit: `--node-memory-limit` when given, otherwise the smallest memory limit
    of its control group and the groups above it, in the unified hierarchy or the version 1 memory
    hierarchy, or its physical memory when no group limit is smaller. It derives the execution
    settings, omitted receive limits and memory-pressure watermarks from these capacities, and
@@ -1195,15 +1195,15 @@ It refuses to start at the first check that fails, exiting with status `1` and
 6. It loads its name resolver, as [Name Resolution](name-resolution.md#resolver-lifetime)
    describes.
 7. Once every check passed, it detects its [properties](#detected-properties), waiting at most its
-   `--node-detection-timeout`. Detection never refuses the start.
+   `--node-property-detection-timeout`. Detection never refuses the start.
 
 Each refusal names the setting or directory it judged, with the values involved:
 
 | Check | Refusal |
 | --- | --- |
 | AWS-LC module, in a FIPS server | `the AWS-LC module of this FIPS server failed its start-up verification`, above `the linked AWS-LC module does not run in approved mode`, `the linked AWS-LC module failed its integrity test`, `the linked AWS-LC module failed a self-test` or `the linked AWS-LC module reports version "…", not "AWS-LC FIPS 4.2.0"` |
-| Memory budgets | `the execution memory budgets of 229.27MiB exceed node memory 32MiB`, for the executor pools alone, or `memory-limit (384MiB) cannot hold the node's memory budgets of 406MiB`, for the complete total |
-| Memory watermark | `memory-high-watermark (4GiB) exceeds memory-limit (3GiB)` |
+| Memory budgets | `the execution memory budgets of 229.27MiB exceed node memory 32MiB`, for the executor pools alone, or `node-memory-limit (384MiB) cannot hold the node's memory budgets of 406MiB`, for the complete total |
+| Memory watermark | `memory-high-watermark (4GiB) exceeds node-memory-limit (3GiB)` |
 | Client link frames | `interconnect-relay-batch-bytes (143B) cannot carry one client link frame; the smallest value that does is 144B`, or the same naming `execution-relay-encoded-bytes`, above `the relay bounds cannot carry the frames of a forwarded producer or consumer` |
 | Directories | `the database directory <path> cannot be created`, `the temporary directory <path> is not writable` |
 | Volumes | `the capacity of the volume holding the database directory <path> cannot be read` |
@@ -1295,7 +1295,7 @@ Each pool has `--execution-<pool>-memory-bytes`. With known memory, defaults are
 Derived pools are capped at the 32-bit byte-permit representation. Explicit values are never
 silently reduced. With unknown memory, defaults are respectively 128, 8, 24, 192, 192, 192, 32, 16,
 2,048 and 19 MiB. Credentials keeps room for mounted NATS files; PBKDF2's operation charge stays
-64 bytes and its creation policy remains the committed `PASSWORD_ITERATIONS` parameter.
+64 bytes and its creation policy remains the committed `USER_PASSWORD_PBKDF2_ITERATIONS` parameter.
 
 The management pool must hold its largest operation, one consensus vote or metadata write. The
 consensus store reserves four management events for each, 272 KiB with the fixed 68 KiB event (see
@@ -1327,8 +1327,8 @@ buffers; graph state, engines and thread stacks need additional headroom. Explic
 exceed known memory refuse startup. [Sizing A Node](sizing.md#what-memory-sizes) shows how the
 totals scale with memory.
 
-The native process uses `--runtime-worker-threads` (default: resolved CPU count, or one) and
-`--runtime-thread-stack-size` (default: 8 MiB). Runtime workers cannot exceed the CPU claim.
+The native process uses `--execution-async-worker-threads` (default: resolved CPU count, or one) and
+`--execution-thread-stack-bytes` (default: 8 MiB). Async workers cannot exceed the CPU claim.
 Stack size must be positive, addressable and no larger than known memory. Both the combined
 thread count and that count times the stack size must be addressable.
 
@@ -1502,10 +1502,10 @@ server's command-line edge and printed under its own heading by `--help`. One gr
 node's identity, its tags, listen and advertised addresses, the session transport mode
 (`--client-session-grpc-server-transport-mode`), TLS files, name resolution files, storage paths, the collector it exports its own
 traces to, how it bootstraps or joins the cluster (`--allow-bootstrap`, `--cluster-bootstrap-host`),
-its initial administrator (`--default-user`, `--init-default-user-password`) and its storage key
+its initial administrator (`--initial-user-name`, `--initial-user-password`) and its storage key
 document (`--storage-keys-file` or `--storage-keys`, [Storage Keys](storage-keys.md)). Those are
-what a node is provisioned with, not settings. A diagnostic build adds `--deadlock-evidence` and
-`--deadlock-active-only`, with `NERVIX_DEADLOCK_EVIDENCE` and `NERVIX_DEADLOCK_ACTIVE_ONLY`, under
+what a node is provisioned with, not settings. A diagnostic build adds `--deadlock-evidence-directory` and
+`--deadlock-active-only`, with `NERVIX_DEADLOCK_EVIDENCE_DIRECTORY` and `NERVIX_DEADLOCK_ACTIVE_ONLY`, under
 their own heading; they choose what the deadlock detector records and checks, and are not settings
 either. Every other group is the command-line form of one owner's class-typed group: each option is
 named by its definition's
@@ -1534,34 +1534,34 @@ describes, defaults included.
 | `--gossip-receive-queue-capacity`, `--gossip-tombstone-grace-period` | node capability | [membership](#membership-capabilities) |
 | `--raft-snapshot-entry-threshold`, `--raft-snapshot-byte-threshold`, `--raft-covered-log-entries-retained`, `--raft-covered-log-bytes-retained`, `--raft-retained-log-cap` | node capability | Raft retention |
 | `--raft-append-batch-entries` and the other [consensus capacities](#consensus-capacities) | node capability | consensus operations |
-| `--database-cache-bytes`, `--database-journal-bytes`, `--database-workers`, `--raft-database-cache-bytes`, `--raft-database-journal-bytes`, `--raft-database-workers` | node capability | node and consensus databases |
+| `--node-database-cache-bytes`, `--node-database-journal-bytes`, `--node-database-workers`, `--raft-database-cache-bytes`, `--raft-database-journal-bytes`, `--raft-database-workers` | node capability | node and consensus databases |
 | `--dns-cache-entries`, `--dns-positive-max-ttl`, `--dns-negative-max-ttl`, `--dns-hook-lookup-budget`, `--dns-address-family-policy`, `--dns-trust-negative-answers`, `--dns-concurrent-lookups` | node capability | name resolution |
 | `--interconnect-concurrent-handshakes` and the other [transport capacities](#transport-resolver-and-database-capacities) | node capability | interconnect transport |
 | `--interconnect-relay-batch-bytes`, `--interconnect-relay-decoded-bytes`, `--interconnect-bulk-chunk-bytes`, `--interconnect-bulk-receive-window` | node capability | peer receive bounds |
 | `--listener-*`, `--http-body-bytes`, `--http-body-copy-bytes`, `--http-body-timeout`, `--http-refusal-drain-timeout`, `--websocket-message-bytes`, `--websocket-frame-bytes`, `--client-session-grpc-server-max-header-list-bytes`, `--client-session-grpc-server-max-handlers-per-connection`, `--client-session-grpc-server-request-handler-timeout`, `--client-session-grpc-server-max-streams-per-connection`, `--client-session-grpc-server-keepalive-ping-interval`, `--client-session-grpc-server-keepalive-ping-timeout` | node capability | [listener bounds](#listener-bounds) |
-| `--vm-*`, `--wasm-stack-bytes`, `--wasm-memory-reservation-bytes`, `--udf-watchdog`, `--connector-retry-multiplier`, `--connector-retry-jitter-percent`, `--kafka-domain-assignment-retry`, `--partition-topology-poll-interval`, `--syslog-intake-queue-capacity`, `--syslog-read-chunk-bytes` | node capability | [engine and connector host](#engine-and-connector-host-capabilities) |
-| `--inspection-max-rows`, `--inspection-max-sections`, `--inspection-read-timeout` | node capability | [state inspection](#state-inspection-capabilities) |
+| `--vm-*`, `--wasm-stack-bytes`, `--wasm-memory-reservation-bytes`, `--udf-watchdog`, `--connector-retry-multiplier`, `--connector-retry-jitter-percent`, `--kafka-domain-assignment-retry`, `--connector-partition-topology-poll-interval`, `--syslog-intake-queue-capacity`, `--syslog-read-chunk-bytes` | node capability | [engine and connector host](#engine-and-connector-host-capabilities) |
+| `--state-inspection-max-rows`, `--state-inspection-max-sections`, `--state-inspection-read-timeout` | node capability | [state inspection](#state-inspection-capabilities) |
 | `--entity-labels-max-count`, `--entity-labels-max-key-bytes`, `--entity-labels-max-value-bytes`, `--entity-labels-max-bytes` | cluster parameter | [entity label limits](#entity-label-limits) |
 | `--node-unavailability-timeout` | cluster parameter | membership |
-| `--replica-count` | cluster parameter | scheduling |
-| `--tls-cipher-suites`, `--tls-key-exchange-groups` | cluster parameter | outward TLS algorithm policy |
-| `--password-iterations` | cluster parameter | password creation policy |
+| `--runtime-state-replica-count` | cluster parameter | scheduling |
+| `--outward-tls-cipher-suites`, `--outward-tls-key-exchange-groups` | cluster parameter | outward TLS algorithm policy |
+| `--user-password-pbkdf2-iterations` | cluster parameter | password creation policy |
 | `--licensing-request-timeout`, `--licensing-retry-backoff-max`, `--licensing-stream-idle-timeout` | cluster parameter | licensing coordination |
-| `--state-snapshot-interval` | cluster parameter | runtime |
+| `--runtime-state-snapshot-interval` | cluster parameter | runtime |
 | `--domain-drain-timeout`, `--entity-gate-deadline`, `--remote-ack-*`, `--remote-relay-*` | cluster parameter | cluster policy |
 | `--runtime-delivery-capacity` and the data-plane runtime options above | node capability | data-plane capacity |
-| `--forced-recovery-budget`, `--ownership-handoff-poll-interval`, `--entity-gate-poll-interval`, `--domain-drain-poll-interval`, `--runtime-readiness-propagation-bound` | cluster parameter | coordination guarantees |
-| `--max-batch-messages`, `--client-producer-session-bytes`, `--client-consumer-session-bytes`, `--udf-code-bytes`, `--udf-compile-budget`, `--http-header-bytes`, `--http-header-fields`, `--client-batch-rows` | cluster parameter | model and session policy |
+| `--ownership-forced-recovery-budget`, `--ownership-handoff-poll-interval`, `--entity-gate-poll-interval`, `--domain-drain-poll-interval`, `--runtime-readiness-propagation-bound` | cluster parameter | coordination guarantees |
+| `--emitter-batch-max-messages`, `--client-producer-session-bytes`, `--client-consumer-session-bytes`, `--udf-code-bytes`, `--udf-compile-budget`, `--connector-http-request-max-header-bytes`, `--connector-http-request-max-header-fields`, `--client-batch-rows` | cluster parameter | model and session policy |
 | `--restore-staging-max-bytes` | node capability | runtime |
 | `--transaction-idle-timeout`, `--transaction-tombstone-retention`, `--transaction-max-statements`, `--transaction-max-source-bytes`, `--transaction-max-open` | cluster parameter | transaction limits |
-| `--command-retry-validity`, `--command-execution-capacity` | cluster parameter | command execution |
+| `--command-retry-validity`, `--command-outcome-retention-capacity` | cluster parameter | command execution |
 | `--memory-high-watermark`, `--memory-low-watermark`, `--memory-pressure-check-interval`, `--memory-pressure-resume-jitter` | node capability | memory pressure |
-| `--shutdown-timeout`, `--task-grace-period` | node capability | shutdown |
+| `--shutdown-timeout`, `--shutdown-task-grace-period` | node capability | shutdown |
 | `--resource-max-archive-bytes`, `--resource-max-extracted-bytes`, `--resource-max-file-count` | cluster parameter | resources |
-| `--otel-trace-sample-ratio`, `--otel-trace-export-timeout`, `--otel-trace-export-interval`, `--otel-trace-queue-capacity`, `--otel-trace-export-batch-spans` | node capability | trace export |
+| `--node-trace-export-sample-ratio`, `--node-trace-export-timeout`, `--node-trace-export-interval`, `--node-trace-export-queue-capacity`, `--node-trace-export-batch-spans` | node capability | trace export |
 | `--web-console-request-timeout`, `--web-console-connect-timeout`, `--web-console-retry-backoff`, `--web-console-retry-max-backoff`, `--web-console-restoration-backoff`, `--web-console-restore-frame-capacity` | node capability | [web console pacing](#web-console-pacing) |
-| `--cpu-count`, `--memory-limit`, `--node-detection-timeout` | node capability | capacity |
-| `--execution-*`, `--runtime-worker-threads`, `--runtime-thread-stack-size` | node capability | execution |
+| `--node-cpu-count`, `--node-memory-limit`, `--node-property-detection-timeout` | node capability | capacity |
+| `--execution-*`, `--execution-async-worker-threads`, `--execution-thread-stack-bytes` | node capability | execution |
 | `--control-plane-*` | node capability | local maintenance and recovery |
 | `--session-*` | node capability | session verification, queues and observations |
 | `--client-link-*` | node capability | producer and consumer forwarding |
@@ -1574,7 +1574,7 @@ is not bootstrapping a new cluster, later starts of the bootstrapping node inclu
 The help text names the definition's default without supplying an implicit seed option. With known
 memory, omitted memory watermarks derive as [Execution Capabilities](#execution-capabilities)
 describes. With unknown memory and no explicit pair, the node runs no memory-pressure supervisor.
-`--memory-limit` has no default value either: without it the node detects its memory limit.
+`--node-memory-limit` has no default value either: without it the node detects its memory limit.
 `--restore-staging-max-bytes` defaults to 128 GiB, and an omitted quota is held to the volume that
 holds the node database while a quota the operator gives is never reduced, as
 [The Startup Preflight](#the-startup-preflight) describes.
@@ -1599,7 +1599,7 @@ not alter a graph's stored execution contract. Each flag has an environment twin
 | `--connector-retry-multiplier` | 2 | positive multiplier applied to the wait of a retry cadence after each failure |
 | `--connector-retry-jitter-percent` | 0 | 0 through 100 percent added to the next multiplied delay, within the declared cap |
 | `--kafka-domain-assignment-retry` | 100 ms | positive retry cadence while a domain-offset assignment is unavailable |
-| `--partition-topology-poll-interval` | 1 s | positive Pulsar partition inspection and topology observer reconciliation cadence; Kafka inspection follows `--control-plane-kafka-partition-watch-interval` |
+| `--connector-partition-topology-poll-interval` | 1 s | positive Pulsar partition inspection and topology observer reconciliation cadence; Kafka inspection follows `--control-plane-kafka-partition-watch-interval` |
 | `--syslog-intake-queue-capacity` | 64 frames | positive, within the native channel permit bound; stream intake backpressures when full |
 | `--syslog-read-chunk-bytes` | 8 KiB | positive, addressable bytes per stream read, further limited by the frame bound |
 
@@ -1740,7 +1740,7 @@ are refused at startup, including on a returning bootstrap node. Change the reco
 Plexus, the Nervix graph definition language:
 
 ```plexus
-ALTER CLUSTER SET NODE_UNAVAILABILITY_TIMEOUT = 15s, STATE_SNAPSHOT_INTERVAL = 250ms;
+ALTER CLUSTER SET NODE_UNAVAILABILITY_TIMEOUT = 15s, RUNTIME_STATE_SNAPSHOT_INTERVAL = 250ms;
 ```
 
 Duration assignments accept [multi-span duration literals](domains-and-time.md#duration-literals),
@@ -1758,7 +1758,7 @@ An invalid value, or a cap that an existing model exceeds, refuses the transitio
 parameter and owning model identified. Timings that drive repeated work or retained validity
 must be greater than zero and no longer than `u32::MAX` whole seconds, with nanosecond precision
 within that range. Counts used by a wire or native count fit its current representation. HTTP
-application headers default to 128 distinct fields; `HTTP_HEADER_FIELDS` changes that count up to
+application headers default to 128 distinct fields; `CONNECTOR_HTTP_REQUEST_MAX_HEADER_FIELDS` changes that count up to
 16,384. This limit leaves 8,192 distinct-field slots in the native request map for client and
 transport headers. A prerequisite cannot be assigned through this statement.
 
@@ -1867,9 +1867,9 @@ cannot move them backward.
 
 
 Outward TLS algorithms are ordered-list cluster parameters. Both bootstrap defaults are `fips`:
-`--tls-cipher-suites` (`NERVIX_TLS_CIPHER_SUITES`) and `--tls-key-exchange-groups`
-(`NERVIX_TLS_KEY_EXCHANGE_GROUPS`) take comma-separated exact names or aliases. After bootstrap use
-`ALTER CLUSTER SET TLS_CIPHER_SUITES = ('fips'), TLS_KEY_EXCHANGE_GROUPS = ('fips');`.
+`--outward-tls-cipher-suites` (`NERVIX_OUTWARD_TLS_CIPHER_SUITES`) and `--outward-tls-key-exchange-groups`
+(`NERVIX_OUTWARD_TLS_KEY_EXCHANGE_GROUPS`) take comma-separated exact names or aliases. After bootstrap use
+`ALTER CLUSTER SET OUTWARD_TLS_CIPHER_SUITES = ('fips'), OUTWARD_TLS_KEY_EXCHANGE_GROUPS = ('fips');`.
 Aliases resolve in place and duplicate algorithms keep their first position. The complete resolved
 pair validates at commit and is installed live for new handshakes; established connections keep
 their negotiation. `DESCRIBE CLUSTER` and the settings log show resolved committed/running lists.
@@ -2055,9 +2055,9 @@ before opening the database or binding listeners.
 
 ### Password Creation Policy
 
-`ALTER CLUSTER SET PASSWORD_ITERATIONS = 210000;` changes the cost of newly created user
+`ALTER CLUSTER SET USER_PASSWORD_PBKDF2_ITERATIONS = 210000;` changes the cost of newly created user
 credentials. The setting defaults to 210,000 and accepts positive counts through 1,000,000.
-`--password-iterations` (`NERVIX_PASSWORD_ITERATIONS`) seeds it only at first bootstrap.
+`--user-password-pbkdf2-iterations` (`NERVIX_USER_PASSWORD_PBKDF2_ITERATIONS`) seeds it only at first bootstrap.
 The value is cluster policy, because every node must honor the same creation promise.
 Existing users and admitted CREATE USER command executions retain their exact credential.
 Verification uses a persisted common work count that never falls below any cost the cluster has
@@ -2073,9 +2073,9 @@ The runtime declares three local `NodeCapabilities` through `SettingDefinition`,
 
 | Setting / CLI flag | Environment | Default | Validation |
 | --- | --- | --- | --- |
-| `inspection-max-rows` | `NERVIX_INSPECTION_MAX_ROWS` | 1024 | Nonzero, at most the 32-bit collection bound |
-| `inspection-max-sections` | `NERVIX_INSPECTION_MAX_SECTIONS` | 128 | Nonzero, at most the 32-bit collection bound |
-| `inspection-read-timeout` | `NERVIX_INSPECTION_READ_TIMEOUT` | 10s | Positive duration, at most an unsigned 32-bit seconds value |
+| `state-inspection-max-rows` | `NERVIX_STATE_INSPECTION_MAX_ROWS` | 1024 | Nonzero, at most the 32-bit collection bound |
+| `state-inspection-max-sections` | `NERVIX_STATE_INSPECTION_MAX_SECTIONS` | 128 | Nonzero, at most the 32-bit collection bound |
+| `state-inspection-read-timeout` | `NERVIX_STATE_INSPECTION_READ_TIMEOUT` | 10s | Positive duration, at most an unsigned 32-bit seconds value |
 
 Defaults and validation belong only to their definitions. CLI values resolve before runtime
 construction and round-trip through the runtime argument projection. Each serving node enforces

@@ -207,7 +207,7 @@ A node checks its memory and its database volume against its configuration befor
 its [startup preflight](node-settings.md#the-startup-preflight), and refuses to start when they
 cannot hold it:
 
-- **Memory.** The node's memory limit is `--memory-limit` (`NERVIX_MEMORY_LIMIT`) when given, and
+- **Memory.** The node's memory limit is `--node-memory-limit` (`NERVIX_NODE_MEMORY_LIMIT`) when given, and
   otherwise the smallest memory limit of its control group and the groups above it, or its
   physical memory when no group limit is smaller. It must hold all nine derived executor pools
   and both node client-credit capacities once each, plus the configured node and consensus database
@@ -253,7 +253,7 @@ memory limit, its budgets, the size of its volumes, the restore-staging quota it
 
 ## Sizing Knobs
 
-CPU and memory claims also weight independent placement units. Set `--cpu-count` or `--memory-limit`
+CPU and memory claims also weight independent placement units. Set `--node-cpu-count` or `--node-memory-limit`
 only when the operating system's detected capacity is not the intended claim. Inspect the committed
 values with `DESCRIBE CLUSTER`; peers and placement adopt the new incarnation's record after a
 restart. [Node Settings](node-settings.md#committed-node-capabilities) lists the receive-bound

@@ -630,7 +630,7 @@ Placement policies do not provide:
 - hard separation or workload isolation;
 - grouping for runtime nodes with no directed path between them;
 - per-branch placement; or
-- replica-count control, or replica placement beyond the node rules a replica's node must satisfy.
+- runtime-state-replica-count control, or replica placement beyond the node rules a replica's node must satisfy.
 
 `RELOCATE` moves work onto a named cluster node once. It is not pinning: nothing keeps the moved
 runtime node there, and a later failover, drain, or hard-group consolidation may move it again. To

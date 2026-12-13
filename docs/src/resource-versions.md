@@ -34,7 +34,7 @@ The catalog is domain-owned like every other entity. The same resource name in t
 resources with independent version sequences, stored content, and replica records, and a model
 resolves a resource only in its own domain.
 
-The resource store keeps each version under `<db-path>/resources`, in one directory per domain,
+The resource store keeps each version under `<node-data-directory>/resources`, in one directory per domain,
 resource, and version number. It installs bytes and reports what it holds. It does not know how a
 version was uploaded, which node sent it, or which models use it.
 

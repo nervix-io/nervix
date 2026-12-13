@@ -2184,21 +2184,19 @@ that reads fields, is nondeterministic, or has the wrong type, shape or nullabil
 validation checks both ports of each state pair and requires complete input and output coverage.
 These are configuration refusals before activation.
 
-Every inferencer runs its model at admission. A message that fails alone, because its `INPUTS`
-evaluation fails, its mapped values do not form the declared tensors, the model refuses it, its
-outputs do not match their declaration, or its outputs exceed the relay operation limit, is offered
-to each route's error arms with the original input and captured materialized-state snapshot. Its
-error is value-free: a model refusal keeps only ONNX Runtime's status (`the ONNX model refused this
-row with status ...`), and no native message text or tensor value is copied into the error, the log,
-an event or an acknowledgement reason. It does not advance the branch's tensors or discard other
-rows of the input batch. A batched call the model refuses fails its messages as an internal error
-of the inferencer with `InferencerError::Refused { status }` beneath
-`InferencerAdmissionError::Execute`, again without the native text. A message whose working set
-exceeds the relay operation limit fails as an internal error with `InferencerError::WorkingSet`. An
-execution refusal that evaluated nothing remains an execution failure, with its typed cause;
-it is not a model rejection. A route construction error occurs after the model's successful
-invocation and does not undo that invocation; its error record carries the admitted input message as
-`input`. A later flush dispatches its buffered outputs without running the model again.
+Every inferencer runs its model at admission. It offers its own failures to its own error arms,
+once per affected row with the original input and captured materialized-state snapshot. The
+[inference execution contract](./processors.md#execution) lists the classes. A model refusal keeps
+only ONNX Runtime's status. Native refusal text and tensor values are excluded from the error,
+log, event and acknowledgement reason. A batched call the model refuses produces one `REFUSED`
+error per row of that call, with `InferencerError::Refused { status }` beneath
+`InferencerAdmissionError::Execute`. A load or execution failure before the first row produces
+one `INTERNAL` error per row of the batch. The diagnostic keeps the typed operation and cause.
+Rows the model refused do not advance the branch's tensors.
+
+A route construction error occurs after a successful model invocation. The route's error arms
+receive the admitted input message as `input`. A later flush dispatches its buffered outputs
+without running the model again.
 
 Inference inspection uses the shared typed state-inspection refusals. A stateless inferencer is
 `NOT_MATERIALIZED`; missing installed state or an unavailable owner is refused rather than replaced
@@ -2959,9 +2957,12 @@ a WASM processor's input that cannot be encoded for its guest, is a batch failur
 processor failure, every reingestor failure and a branch dispatch task that fails are internal
 errors; both always fail the acknowledgements of the work. A WASM processor whose guest instance
 cannot be created, or whose guest callback fails, offers that failure to its own error arms for
-each input instead, as [Guest Failures](./wasm-processor-guests.md#guest-failures) states. The
-report's whole chain is rendered once. The runtime event and every negative acknowledgement carry
-that chain after the node's kind, its name, what failed and its domain, such as
+each input, as [Guest Failures](./wasm-processor-guests.md#guest-failures) states. An inferencer
+offers an input preparation or model failure to its own arms once per affected row. The
+[inferencer execution contract](./processors.md#execution) lists its error classes. For a failure
+that ends a node's work as a whole, the report's whole chain is rendered once. The runtime event
+and every negative acknowledgement carry that chain after the node's kind, its name, what failed
+and its domain, such as
 `junction 'enrich' internal error in domain 'orders': ...` or
 `emitter 'lake' batch failure in domain 'orders': ...`, and the log entry records the chain beside
 the node and domain fields. No owner formats a reason string for the report, and the context an
@@ -4351,7 +4352,7 @@ An archive reader or a worker that stops before the protocol projects its fixed 
 or download refusal keeps a diagnostic witness: read and feeder failures are reported before the
 stream ends, and the backup-file worker's join error stays inside the I/O carrier. Completion
 probes report request failures before retaining their pending state. Formatter UTF-8 failures
-render the decoding cause at stderr, and throttled default-user warnings render their whole chain.
+render the decoding cause at stderr, and throttled initial-user warnings render their whole chain.
 
 ### Tooling And Diagnostic Runs
 

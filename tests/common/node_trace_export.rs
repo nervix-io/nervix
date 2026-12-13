@@ -78,10 +78,10 @@ fn opentelemetry_environment(collector: &str) -> Vec<(&'static str, String)> {
 /// How a scenario names the collector its processes export to.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum CollectorProvisioning<'a> {
-    /// `--otel-otlp-endpoint` names the collector. A `twin` collector, when one is given, is
+    /// `--node-trace-export-otlp-endpoint` names the collector. A `twin` collector, when one is given, is
     /// named by the option's environment twin beside it.
     Option { twin: Option<&'a GrpcReceiver> },
-    /// Only the option's environment twin, `NERVIX_OTEL_OTLP_ENDPOINT`, names the collector.
+    /// Only the option's environment twin, `NERVIX_NODE_TRACE_EXPORT_OTLP_ENDPOINT`, names the collector.
     EnvironmentTwin,
 }
 
@@ -96,7 +96,7 @@ pub(crate) struct TraceExportLaunch<'a> {
 }
 
 impl<'a> TraceExportLaunch<'a> {
-    /// The collector `--otel-otlp-endpoint` names, with nothing else in the environment.
+    /// The collector `--node-trace-export-otlp-endpoint` names, with nothing else in the environment.
     pub(crate) fn option(collector: &'a GrpcReceiver) -> Self {
         Self {
             collector,
@@ -142,7 +142,7 @@ impl NodeTraceExport {
         ];
         if let CollectorProvisioning::Option { twin: Some(twin) } = launch.provisioning {
             options.push(ServerProcessOption::Environment {
-                variable: "NERVIX_OTEL_OTLP_ENDPOINT".to_owned(),
+                variable: "NERVIX_NODE_TRACE_EXPORT_OTLP_ENDPOINT".to_owned(),
                 value: Self::endpoint(twin),
             });
         }
