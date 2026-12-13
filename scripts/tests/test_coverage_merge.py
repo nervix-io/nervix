@@ -195,6 +195,27 @@ class MergeTests(unittest.TestCase):
     def setUp(self) -> None:
         self.workspace = Workspace(self)
 
+    def test_cached_workspace_paths_join_the_producers_checkout_paths(self) -> None:
+        tests = self.workspace.export("tests", TESTS_ROOT, {
+            f"{TESTS_ROOT}/src/lib.rs": {1: 2},
+            "/src/crates/alpha/src/lib.rs": {1: 3},
+            "/src-other/crates/alpha/src/lib.rs": {1: 5},
+        })
+        merge, report = self.workspace.merge(tests)
+        self.assertEqual(sources(report), ["crates/alpha/src/lib.rs", "src/lib.rs"])
+        self.assertEqual(counters(report, "crates/alpha/src/lib.rs"), {1: 3})
+        self.assertEqual(counters(report, "src/lib.rs"), {1: 2})
+        self.assertEqual(merge.describe()["dropped_files"], {"outside": 1})
+
+    def test_cached_workspace_path_does_not_relabel_python_tooling(self) -> None:
+        tests = self.workspace.export("tests", TESTS_ROOT, {
+            f"{TESTS_ROOT}/src/lib.rs": {1: 1},
+            f"{TESTS_ROOT}/crates/alpha/src/lib.rs": {1: 1},
+        })
+        (tests / "python.lcov").write_text(lcov({"/src/scripts/tool.py": {1: 7}}))
+        with self.assertRaisesRegex(MergeError, "python.lcov: none of its 1 records lies below"):
+            self.workspace.merge(tests)
+
     def test_ordinary_producers_merge_into_one_repository_relative_report(self) -> None:
         tests = self.workspace.export("tests", TESTS_ROOT, {
             f"{TESTS_ROOT}/src/lib.rs": {1: 2, 2: 0},

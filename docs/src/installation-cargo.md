@@ -46,7 +46,7 @@ Provision a PEM certificate chain and matching private key for each node. Its le
 must cover the host in the advertised address, and clients need the issuing CA. Add these options
 to the node's normal identity, storage and interconnect configuration:
 
-On a fresh node, set `NERVIX_INIT_DEFAULT_USER_PASSWORD` to provision the `default` user. The CLI
+On a fresh node, set `NERVIX_INITIAL_USER_PASSWORD` to provision the `default` user. The CLI
 prompts for this password when connecting.
 
 ```bash

@@ -661,7 +661,7 @@ Emitter statements exchanged through the control plane use explicit `KEY` expres
 `WIRE_CONTRACT` fingerprint identifies the replicated changes of a domain's schedule, each with
 [what it depends on and the Models and unit records it
 writes](./consensus-storage-and-replication.md#domain-schedule-records), and that archived Model
-layout, including the `parametrizer` Model with a required positive branch maximum, the error arms of each route and emitter with the changes an `ALTER` makes to them, an
+layout, including the `parametrizer` Model with a required positive branch maximum, rate-limit clauses on NATS subject, Redis pub/sub and WebSocket connection ingestors, the error arms of each route and emitter with the changes an `ALTER` makes to them, an
 inferencer's required `WORKING MEMORY` policy, a WASM processor's required `MAX TABLE ELEMENTS`, a
 codec's `ISO8601`, `NANOS`, `MICROS`, `MILLIS` and `SECONDS` rules with their rounding words, the
 typed `payload` expression scope,
@@ -2317,7 +2317,7 @@ to finish installing within the recovery's budget. It still validates the reques
 ownership fingerprint and unit against that installed revision. A startup installation wait does not
 classify the replica's checkpoints as absent; expiry is an installation deadline failure carrying
 the domain and entity. The required request carries the coordinator's captured
-`forced-recovery-budget`; the destination validates it and uses that budget while waiting for
+`ownership-forced-recovery-budget`; the destination validates it and uses that budget while waiting for
 installation and for the checkpoints of the other live nodes the unit is assigned to, without
 requiring its local policy to be ready first. The coordinator sends the preparation with that
 budget as its operation ceiling and bounds the entire preparation by the same captured deadline.
@@ -2673,7 +2673,7 @@ largest batch a forwarded producer may submit never exceeds either bound less th
 - The serving node asks in `Open` for the largest batch its session's frame admits, or what its
   own relay encoded limit carries if that is less.
 - The owning node grants at most what its committed relay batch bound carries, and never more
-  than the producer's credit.
+  than the producer's window.
 - The serving node answers a batch above the grant at once as `NotAdmitted` with
   `InvalidBatch(TooLarge)`, the answer the owning node gives a batch above a grant it receives,
   and never forwards it. The producer stays open, and so does the link.
@@ -2681,7 +2681,7 @@ largest batch a forwarded producer may submit never exceeds either bound less th
   `NodeCapacityExhausted`.
 
 A producer on the node that executes its ingestor crosses no link, so neither bound limits its
-batches: its session's frame and its credit do, and decoding holds a batch to the node's relay
+batches: its session's frame and its window do, and decoding holds a batch to the node's relay
 decoded limit.
 
 Two registered properties hold the link's frames to the stream's codec.
@@ -2722,22 +2722,36 @@ batches continue through the graph with nobody left to answer them, and the batc
 was clearing are dropped unadmitted, releasing their slots of the window. A later producer opens a
 new link.
 
-Each end reserves the producer's granted bytes in its own resolved producer node budget: the serving node
-for the batches its session holds, and the owning node again for the batches it retains for another
-node. The link adds no reservation of its own beyond the transport's per-frame charge.
-[Client Session Protocol](./client-session-protocol.md#producers) describes what the client sees;
-[Execution Capabilities](node-settings.md#execution-capabilities) owns the local capacity derivation.
+Opening a forwarded producer reserves no memory on either node. Each batch's bytes are reserved on
+both before the client may send it. When the client asks the serving node for credit, the two
+nodes reserve the bytes in their own `intake` pools one after the other, the node with the lower
+name first: a serving node with the lower name reserves its own and then sends `Credit` naming the
+producer, the credit and its bytes; one with the higher name sends `Credit` first and reserves its
+own once the owning node answered. Taking the two pools in one order everywhere means that
+producers forwarded in both directions between two nodes never each hold one node's memory while
+waiting for the other's. The owning node reserves its share on a task of its own, so a wait for
+memory never holds up the link's other frames, and answers `CreditGranted`, or `CreditNotGranted`
+when the producer is no longer attached there and nothing is held. Only once both nodes hold the
+bytes does the serving node grant the client. `Submit` names the credit its batch uses; the owning
+node retains the batch under that credit's reservation until the batch's outcome, and drops an unused
+credit's reservation when the producer is released. The link adds no reservation of its own
+beyond the transport's per-frame charge.
+[Client Session Protocol](./client-session-protocol.md#producers) describes what the client sees.
 
 ## Client Consumer Streams
 
 When a session opens a consumer of a `TO CLIENT` emitter executing on another node, the serving
 node opens one `client_consumer_stream` duplex stream for that attachment on the relay pool and
 shared subquota. The opening request names the authenticated serving node, domain, emitter, exact
-schema fields, granted credit and the largest delivery chunk the serving node takes in one frame.
-The owner checks the peer identity, reserves the grant in its own resolved consumer node budget
-and attaches to its local emitter endpoint before replying `Opened` with the endpoint description
-or `Refused` with a typed cause. The serving node has already reserved the same grant against its
-session and node budgets.
+schema fields, granted window and the largest delivery chunk the serving node takes in one frame.
+The owner checks the peer identity and attaches to its local emitter endpoint before replying
+`Opened` with the endpoint description or `Refused` with a typed cause. The owner reserves nothing
+for the window: it charges each delivery to its `bulk` pool when its emitter prepares it, until the
+application settles it. The serving node has reserved the window in its own `bulk` pool before it
+opened the stream, waiting for room rather than refusing, and every delivery it relays is counted
+against that reservation, so relaying never waits for memory. A relay that waited could deadlock
+two nodes whose consumers read through each other: each pool full of deliveries that wait for the
+other node to relay them.
 
 The owner sends each attempt's identity, fresh ACK reference, source relay, opaque branch
 fingerprint, member count, execution snapshot and total byte count before its Arrow IPC bytes,
@@ -2748,7 +2762,7 @@ serving node announced, and never more than the owner's own relay encoded limit 
 announces 1 MiB, or less when its committed relay batch bound carries less beside that envelope.
 A serving node whose bound cannot carry the envelope and one byte refuses the consumer as
 `NodeCapacityExhausted` without opening a stream. An owner whose limit cannot answers `Refused`
-with `NodeBudgetFull`, which the client also sees as `NodeCapacityExhausted`.
+with `RelayBoundTooSmall`, which the client also sees as `NodeCapacityExhausted`.
 The serving node checks the announced length against the grant, refuses a chunk larger than it
 announced as a break of the stream contract, and reassembles one delivery before answering a
 client read. It sends `Settle` frames with a stream-local correlation key and receives
@@ -3154,7 +3168,7 @@ Only once the moves have ended does terminal teardown call transport shutdown. T
 and retires every pool connection the node opened: each stops leasing and closes once its leased
 streams return. Connections that peers opened to the node close at once, together with the handlers
 still serving their streams, so a peer's request the node has not answered fails instead of
-completing. Whatever remains when the node's task grace period, `--task-grace-period`, passes is
+completing. Whatever remains when the node's task grace period, `--shutdown-task-grace-period`, passes is
 then closed. Connection setup, including the name resolution it performs, and incomplete TLS
 handshakes remain inside this bound. A repeated `SIGINT` or `SIGTERM` ends the process without running the rest of its shutdown,
 so its peers observe its connections ending exactly as they do when the process crashes.
@@ -3382,12 +3396,12 @@ and obey the ordinary Bulk chunk bound. No operator payload crosses the intercon
 or row maps; the coordinator uses the shared Arrow-to-Row writer at the session reporting boundary.
 
 A `SHOW ... STATE` read opens each page's stream under the read's own deadline, its
-`--inspection-read-timeout` (ten seconds by default) counted from when the read began, which the
+`--state-inspection-read-timeout` (ten seconds by default) counted from when the read began, which the
 exchange carries as its caller's deadline: it bounds stream admission, setup and the owner's answer,
 and an opening that does not complete within it, or that liveness ends, is refused as
 `owner_unavailable`. A processor or materialized page request also carries the time that remains
 of that deadline, and the owner ends its page when that time has passed; it never bounds a page by
-its own `--inspection-read-timeout`. A `DESCRIBE` summary's count request carries no remaining time
+its own `--state-inspection-read-timeout`. A `DESCRIBE` summary's count request carries no remaining time
 and opens with no deadline: it waits for its owner for as long as liveness holds. Other typed requests
 carry no deadline of their own, as [Liveness And Deadlines](#liveness-and-deadlines) states.
 The complete frontend inspection also has that elapsed-time bound. Failed or cancelled reads retain
@@ -3544,7 +3558,7 @@ whether entries remain after the last one. A refusal carries the inspection's ty
 caps the entries at what one Commands payload holds: every archived entry fits 512 bytes, and room
 for two entries is left for the unit's own facts. A coordinator refuses a page that returned no
 entry while entries remained and it allowed some, instead of issuing a continuation that cannot
-advance. The coordinator applies `--inspection-read-timeout` once for the whole read and drops
+advance. The coordinator applies `--state-inspection-read-timeout` once for the whole read and drops
 the owner stream at that cutoff. The owner uses the carried duration on its own clock to bound
 revision waits and scratch renders. Each completed entry can keep flowing to the client while the
 owner renders the next. Branches cross the interconnect only as fingerprints. Guest state values

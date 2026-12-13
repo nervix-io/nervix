@@ -31,15 +31,16 @@ pub(super) fn pubsub_body<'src>()
         .then(subscription())
         .then_ignore(kw(Identifier::Mode))
         .then(no_ack().to(RedisPubSubIngestMode::NoAck))
-        .then_ignore(rate_limits_in::<RedisPubSubIngestor>(
+        .then(rate_limits_in::<RedisPubSubIngestor>(
             IngestDeliveryKind::NoAck,
         ))
         .then(push_quiesce_clause())
         .map(
-            |(((client, subscription), mode), quiesce)| RedisPubSubIngestor {
+            |((((client, subscription), mode), rate_limits), quiesce)| RedisPubSubIngestor {
                 client,
                 subscription,
                 mode,
+                rate_limits,
                 quiesce,
             },
         )

@@ -1255,9 +1255,14 @@ table DomainClockObservation {
 // uncompressed and carries no dictionary. The server validates the whole batch before any row of
 // it enters the graph, so a batch is admitted whole or not at all.
 //
-// A producer submits within the credit its open was granted: a batch holds one of the granted
-// batches and its payload bytes from the moment it is sent until its terminal reply is sent back.
-// A batch beyond that credit is refused and ends the producer.
+// A producer's open settles its window: the most batches and bytes it may hold at once. Opening
+// reserves no memory. Before sending a batch, the client asks for credit for its bytes with a
+// ProducerCreditRequest, and the server grants it only once it has reserved that memory on every
+// node the batch will reach. One credit carries one batch of at most its bytes. A credit request
+// holds one of the window's batches and its bytes from the moment it is sent until the terminal
+// reply of the batch that used it is sent back, or until it is answered as not granted. A batch
+// without granted credit, a credit request beyond the window, or a batch larger than its credit is
+// refused and ends the producer.
 
 /// Every client ingestor's batches share one acknowledgement window across its producers.
 table SequentialProducerWindow {}
@@ -1549,12 +1554,27 @@ table OpenIngestorRequest {
   /// The fields every batch carries, in order, with their types, nullability and sensitivity.
   /// Never empty. The open is refused unless they are exactly the ingestor's input schema.
   expected_fields: [RowField] (required);
-  /// The most batches the producer may have without a terminal reply. Non-zero. An open asking
-  /// for more than 1024 is refused with InvalidLimits.
+  /// The window: the most batches the producer may hold at once, counting its credit requests and
+  /// the batches they carry until their terminal replies. Non-zero. An open asking for more than
+  /// 1024 is refused with InvalidLimits.
   max_outstanding_batches: uint;
-  /// The most Arrow IPC bytes those batches may carry together. Non-zero. An open asking for more
-  /// than 32 MiB is refused with InvalidLimits.
+  /// The most Arrow IPC bytes those may hold together. Non-zero. An open asking for more than the
+  /// committed producer session cap, 32 MiB by default, is refused with InvalidLimits.
   max_outstanding_bytes: ulong;
+}
+
+/// Asks for credit to send one batch of an open producer. Its terminal reply is a
+/// ProducerCreditOutcome, granted once the server holds `bytes` of memory on every node the batch
+/// will reach, which may wait while memory is short. It always follows: a CancelRequest cannot
+/// withdraw a credit request, and closing the producer answers every one still waiting as not
+/// granted.
+table ProducerCreditRequest {
+  /// The request_id of the OpenIngestorRequest that opened the producer. Non-zero.
+  producer: ulong;
+  /// The Arrow IPC bytes of the batch the credit is for. Non-zero. A request beyond the producer's
+  /// window ends the producer. A request within the window but above the producer's
+  /// max_batch_bytes is not granted, as BatchTooLarge, and the producer stays open.
+  bytes: ulong;
 }
 
 /// Submits one batch of an open producer. Its terminal reply is a SubmissionOutcome, which always
@@ -1562,6 +1582,9 @@ table OpenIngestorRequest {
 table SubmitBatchRequest {
   /// The request_id of the OpenIngestorRequest that opened the producer. Non-zero.
   producer: ulong;
+  /// The request_id of the granted ProducerCreditRequest this batch uses. Non-zero. A credit
+  /// carries one batch of at most its bytes.
+  credit: ulong;
   /// One canonical Arrow IPC stream. Never empty.
   batch: [ubyte] (required);
 }
@@ -1625,7 +1648,8 @@ union ClientRequest {
   OpenEmitterRequest,
   ReadEmitterBatchRequest,
   SettleEmitterBatchRequest,
-  CloseEmitterRequest
+  CloseEmitterRequest,
+  ProducerCreditRequest
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -2528,11 +2552,13 @@ table ProducerOpened {
   retry_backoff_nanos: ulong;
   /// The longest such delay, in nanoseconds. At least retry_backoff_nanos.
   retry_max_backoff_nanos: ulong;
-  /// The batches the producer may have without a terminal reply. Non-zero.
+  /// The window: the most batches the producer may hold at once, counting its credit requests and
+  /// the batches they carry until their terminal replies. Non-zero.
   granted_batches: uint;
-  /// The Arrow IPC bytes those batches may carry together. Non-zero.
+  /// The Arrow IPC bytes those may hold together. Non-zero.
   granted_bytes: ulong;
-  /// The largest batch one submission carries, in bytes. Non-zero, and at most granted_bytes.
+  /// The largest batch one submission carries, and so the most one credit request may be granted, in
+  /// bytes. Non-zero, and at most granted_bytes.
   max_batch_bytes: ulong;
   /// The most rows one batch carries. Non-zero.
   max_batch_rows: uint;
@@ -2557,8 +2583,9 @@ enum ProducerRefusal : ubyte {
   TooManyProducers,
   /// The session's 32 MiB producer budget cannot hold the requested bytes.
   SessionCapacityExhausted,
-  /// The producer budget of the serving node, or of the node the producer is forwarded to, cannot
-  /// hold the requested bytes.
+  /// The serving node, or the node the producer is forwarded to, cannot carry one batch between
+  /// them: its relay bound holds less than a forwarded batch frame's envelope and one byte of batch.
+  /// It stays so until that node runs with another bound.
   NodeCapacityExhausted,
   /// The requested limits exceed what one producer may ask for.
   InvalidLimits,
@@ -2609,7 +2636,8 @@ enum SubmissionRefusal : ubyte {
   Draining,
   /// The producer was closing, closed or ended, or this session never opened it.
   ProducerEnded,
-  /// The batch exceeded the producer's granted credit. The producer ends.
+  /// The batch named no granted credit of its producer, a credit already used, or a credit smaller
+  /// than the batch. The producer ends.
   CreditExceeded
 }
 
@@ -2661,6 +2689,37 @@ union SubmissionDisposition {
 table SubmissionOutcome {
   disposition: SubmissionDisposition (required);
   /// A non-sensitive description, empty for a completed batch.
+  message: string (required);
+}
+
+/// The server holds the requested memory on every node the batch will reach. A SubmitBatchRequest
+/// naming this request's request_id may now send one batch of at most the requested bytes.
+table ProducerCreditGranted {}
+
+/// Why a ProducerCreditRequest was not granted.
+enum ProducerCreditRefusal : ubyte {
+  /// The producer was closing, closed or ended, or this session never opened it.
+  ProducerEnded,
+  /// The request asks for more than the producer's max_batch_bytes, so no batch could use the
+  /// credit. The producer stays open.
+  BatchTooLarge
+}
+
+/// No credit was granted and nothing is held.
+table ProducerCreditNotGranted {
+  /// Required.
+  refusal: ProducerCreditRefusal = null;
+}
+
+union ProducerCreditDisposition {
+  ProducerCreditGranted,
+  ProducerCreditNotGranted
+}
+
+/// The terminal reply to a ProducerCreditRequest.
+table ProducerCreditOutcome {
+  disposition: ProducerCreditDisposition (required);
+  /// A non-sensitive description, empty for granted credit.
   message: string (required);
 }
 
@@ -2786,7 +2845,8 @@ union ReplyBody {
   CloseEmitterOutcome,
   RequestProgress,
   WasmStateRecord,
-  DescribeRecord
+  DescribeRecord,
+  ProducerCreditOutcome
 }
 
 table Reply {
@@ -3045,7 +3105,8 @@ enum ProducerEndReason : ubyte {
   ShuttingDown,
   /// The node executing the ingestor, or the connection to it, was lost.
   OwnerLost,
-  /// The producer submitted a batch beyond its granted credit.
+  /// The producer submitted a batch without granted credit or larger than its credit, or asked for
+  /// credit beyond its window.
   ProtocolViolated
 }
 

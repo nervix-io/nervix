@@ -186,7 +186,7 @@ where
                 return if nervix_primitives::declare_timer!(
                     retry,
                     "Spaces resume attempts after a paced ingestor failure",
-                    setting = "RETRY POLICY BACKOFF, MAX or runtime-reconnect-initial, runtime-reconnect-max" => wait_for_paced_retry(host, shutdown, delay)
+                    setting = "RETRY POLICY BACKOFF, MAX or connector-reconnect-initial-delay, connector-reconnect-max-delay" => wait_for_paced_retry(host, shutdown, delay)
                 )
                 .await
                 {
@@ -340,7 +340,7 @@ pub(super) async fn run_paced_ingestor<C, H, D>(
                     if !nervix_primitives::declare_timer!(
                         retry,
                         "Spaces attempts after a paced ingestor reports a misconfiguration",
-                        setting = "RETRY POLICY BACKOFF, MAX or runtime-reconnect-initial, runtime-reconnect-max" => wait_for_paced_retry(&mut host, &mut shutdown, delay)
+                        setting = "RETRY POLICY BACKOFF, MAX or connector-reconnect-initial-delay, connector-reconnect-max-delay" => wait_for_paced_retry(&mut host, &mut shutdown, delay)
                     )
                     .await
                     {

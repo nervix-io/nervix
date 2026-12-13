@@ -37,7 +37,7 @@ pub enum AppError {
     ParseHttpsListenAddress,
     #[error("failed to parse observability listen address")]
     ParseObservabilityListenAddress,
-    #[error("failed to parse the trace collector endpoint --otel-otlp-endpoint")]
+    #[error("failed to parse the trace collector endpoint --node-trace-export-otlp-endpoint")]
     ParseTraceCollectorEndpoint,
     #[error("failed to parse web console listen address")]
     ParseWebConsoleListenAddress,
@@ -138,8 +138,6 @@ pub enum AppError {
     InvalidDnsSettings,
     #[error("invalid interconnect settings")]
     InvalidTransportSettings,
-    #[error("invalid client endpoint byte capacity")]
-    InvalidClientEndpointCapacity,
     #[error("invalid execution capacity")]
     InvalidExecutionSettings,
     #[error("invalid operational node capabilities")]

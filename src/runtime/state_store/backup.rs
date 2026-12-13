@@ -536,7 +536,7 @@ mod tests {
     #[cfg(feature = "deloxide")]
     #[test]
     fn deloxide_restore_storage() {
-        let directory = std::env::var_os("NERVIX_DEADLOCK_EVIDENCE")
+        let directory = std::env::var_os("NERVIX_DEADLOCK_EVIDENCE_DIRECTORY")
             .map(nervix_deadlock::EvidenceDirectory::new);
         nervix_deadlock::DiagnosticRun::start(directory)
             .assured("the diagnostic storage process starts its detector once");

@@ -3,24 +3,33 @@
 //! Layer: edges.
 //!
 //! - **Owns.** Opening a producer for the session and answering the open, the session's producer
-//!   count and byte budget together with the node's, each producer's credit, handing its batches
-//!   to its endpoint without the receive loop waiting on them, answering every batch with its
-//!   terminal outcome, reporting the producer's admission changes and end, and closing it.
+//!   count and byte budget, each producer's window and the credits it holds, reserving each
+//!   credit's memory without the receive loop or the pump waiting on it, handing its batches to its
+//!   endpoint without the receive loop waiting on them, answering every credit request and every
+//!   batch with its terminal reply, reporting the producer's admission changes and end, and closing
+//!   it.
 //! - **Depends on.** The client producer router, the committed schedule and domain states, the
 //!   session's control lane and in-flight registry, and the client wire contract.
 //! - **Must not know.** How a batch is decoded or admitted, an endpoint's window, the interconnect,
 //!   or how a transport carries frames.
 //!
-//! Each open producer has one pump task. It owns the producer's route and the batches the producer
-//! has outstanding, and it is the only writer of their replies, so a batch's outcome, the producer's
-//! admission changes and its end reach the client in the order the endpoint produced them. The
-//! receive loop only checks a batch against the producer's credit and hands it to the pump.
+//! Each open producer has one pump task. It owns the producer's route, the credit requests it has
+//! not answered and the batches the producer has outstanding, and it is the only writer of their
+//! replies, so a credit, a batch's outcome, the producer's admission changes and its end reach the
+//! client in the order they were decided. The receive loop only checks a request against the
+//! producer's window and credits and hands it to the pump.
 //!
-//! A batch holds one of the producer's granted batches and its bytes from the moment the receive
-//! loop takes it until the pump returns them, which it does before it queues the batch's reply. A
-//! client that sends a batch only once an earlier reply has freed room for it therefore never
-//! exceeds its credit. A batch beyond the credit is refused, and the producer is closed and ended as
-//! a protocol violation; the batches it already submitted still receive their outcomes.
+//! A credit request holds one of the window's batches and its bytes from the moment the receive
+//! loop takes it until the pump returns them: when its credit is not granted, or when the batch
+//! that used it has its reply. The credit's memory is reserved by a task of its own, in this node's
+//! intake pool and, for a producer forwarded to another node, in that node's pool too, taking the
+//! two in the order of the nodes' names so that producers forwarded both ways between two nodes
+//! never wait for each other's memory. The pump grants the credit once the memory is held, and the
+//! batch that uses it keeps that memory until its reply is queued. A batch without granted credit,
+//! or larger than its credit, and a credit request beyond the window are refused, and the producer
+//! is closed and ended as a protocol violation; the batches it already submitted still receive
+//! their outcomes. A credit request within the window but above the largest batch is not granted
+//! and holds nothing, and the producer stays open.
 
 #![cfg_attr(
     nervix_lint,
@@ -35,24 +44,27 @@ use bytes::Bytes;
 use meticulous::OptionExt as _;
 use nervix_client_wire::{
     CloseIngestorDisposition, CloseIngestorOutcome, CloseIngestorRequest, OpenIngestorDisposition,
-    OpenIngestorOutcome, OpenIngestorRequest, ProducerAdmissionChanged, ProducerEnded, ProducerId,
-    ProducerOpened, ProgressInterval, ReplyBody, RequestId, SubmissionOutcome, SubmitBatchRequest,
+    OpenIngestorOutcome, OpenIngestorRequest, ProducerAdmissionChanged, ProducerCreditDisposition,
+    ProducerCreditId, ProducerCreditOutcome, ProducerCreditRefusal, ProducerCreditRequest,
+    ProducerEnded, ProducerId, ProducerOpened, ProgressInterval, ReplyBody, RequestId,
+    SubmissionOutcome, SubmitBatchRequest,
 };
+use nervix_execution::{Executor, MemoryClass, Reservation};
 use nervix_models::{
     ClientOutcomeUncertainty, ClientProducerEndReason, ClientProducerGrant, ClientProducerRefusal,
-    ClientSubmissionOutcome, ClientSubmissionRefusal, DomainStatus, IngestorInput,
+    ClientSubmissionOutcome, ClientSubmissionRefusal, ClusterNodeName, DomainStatus, IngestorInput,
     MAX_CLIENT_PRODUCERS_PER_SESSION, UserName,
 };
-use nervix_primitives::sync::{Arc, blocking::Mutex, mpsc};
-use nervix_recovery::Discarded as _;
+use nervix_primitives::sync::{Arc, CancellationToken, blocking::Mutex, mpsc};
+use nervix_recovery::{Discarded as _, NoReceiver as _};
 use tracing::debug;
 
 use super::{InFlightKind, QueuedReply, SessionShared};
 use crate::{
-    application::client_producers::{OpenedRoute, ProducerOpen, ProducerRoute, RouteEnded},
-    runtime::{
-        ClientProducerEvent, ClientProducerEvents, ClientProducerReservation, ClientSubmissionId,
+    application::client_producers::{
+        CreditRoute, OpenedRoute, OwnerShare, ProducerOpen, ProducerRoute, RouteEnded,
     },
+    runtime::{ClientProducerEvent, ClientProducerEvents, ClientSubmissionId},
 };
 
 /// The producers of one session, shared by its receive loop, its ordered lane and each producer's
@@ -77,16 +89,42 @@ struct ProducersState {
 struct OpenProducer {
     credit: Arc<ProducerCredit>,
     commands: mpsc::UnboundedSender<PumpCommand>,
+    /// Where the producer's credits need memory besides this node's own share.
+    route: CreditRoute,
 }
 
-/// What the receive loop hands a producer's pump.
+/// What the receive loop and the producer's credit reservations hand its pump.
 enum PumpCommand {
+    /// A credit request the receive loop counted against the window, whose memory is being
+    /// reserved.
+    CreditRequested {
+        request: RequestId,
+        share: u64,
+    },
+    /// The credit's memory is held on every node the batch will reach.
+    CreditHeld {
+        request: RequestId,
+        charge: Reservation,
+    },
+    /// The credit's memory could not be held: the owning node holds nothing for it, or a node is
+    /// stopping.
+    CreditNotHeld {
+        request: RequestId,
+    },
+    /// A credit request beyond the producer's window, which ends the producer.
+    CreditViolation {
+        request: RequestId,
+    },
     Submit {
         submission: RequestId,
+        /// The credit the batch uses, which the node that executes the ingestor holds its own share
+        /// of when the producer is forwarded.
+        credit: NonZeroU64,
         batch: Bytes,
+        granted: GrantedCredit,
     },
-    /// A batch beyond the producer's credit, which ends the producer.
-    Violation {
+    /// A batch without granted credit or larger than its credit, which ends the producer.
+    BatchViolation {
         submission: RequestId,
     },
     Close {
@@ -94,30 +132,50 @@ enum PumpCommand {
     },
 }
 
-/// The credit one producer was granted and what its outstanding batches hold of it.
+/// The window one producer was granted, what its credit requests and batches hold of it, and the
+/// credits it holds memory for that no batch has used yet.
 pub(super) struct ProducerCredit {
     grant: ClientProducerGrant,
-    held: Mutex<HeldCredit>,
+    ledger: Mutex<CreditLedger>,
+    /// Cancelled once the producer's pump stops, which ends every reservation still waiting for one
+    /// of its credits.
+    released: CancellationToken,
 }
 
-/// The batches and bytes a producer's outstanding batches hold of its credit.
+#[derive(Default)]
+struct CreditLedger {
+    held: HeldCredit,
+    /// The credits the pump granted that no batch used yet, by the request that asked for each.
+    granted: HashMap<ProducerCreditId, GrantedCredit>,
+}
+
+/// The batches and bytes a producer's credit requests and batches hold of its window.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(super) struct HeldCredit {
     pub(super) batches: u32,
     pub(super) bytes: u64,
 }
 
+/// A granted credit: the window share it took, and this node's memory for its batch. A forwarded
+/// producer's owning node holds its own share until the batch is answered there.
+pub(super) struct GrantedCredit {
+    share: u64,
+    _charge: Reservation,
+}
+
 impl ProducerCredit {
     pub(super) fn new(grant: ClientProducerGrant) -> Self {
         Self {
             grant,
-            held: Mutex::new(HeldCredit::default()),
+            ledger: Mutex::new(CreditLedger::default()),
+            released: CancellationToken::new(),
         }
     }
 
-    /// Takes one batch of `bytes` from the credit, or `false` when that would exceed it.
+    /// Takes one batch of `bytes` from the window, or `false` when that would exceed it.
     pub(super) fn take(&self, bytes: u64) -> bool {
-        let mut held = self.held.lock();
+        let mut ledger = self.ledger.lock();
+        let held = ledger.held;
         let Some(batches) = held.batches.checked_add(1) else {
             return false;
         };
@@ -127,21 +185,55 @@ impl ProducerCredit {
         if batches > self.grant.batches.get() || bytes > self.grant.bytes.get() {
             return false;
         }
-        *held = HeldCredit { batches, bytes };
+        ledger.held = HeldCredit { batches, bytes };
         true
     }
 
     /// Returns one batch of `bytes` that `take` gave out.
     pub(super) fn release(&self, bytes: u64) {
-        let mut held = self.held.lock();
-        held.batches = held
+        let mut ledger = self.ledger.lock();
+        ledger.held.batches = ledger
+            .held
             .batches
             .checked_sub(1)
             .verified("a batch is released once, after `take` counted it");
-        held.bytes = held
+        ledger.held.bytes = ledger
+            .held
             .bytes
             .checked_sub(bytes)
             .verified("a batch releases exactly the bytes `take` counted for it");
+    }
+
+    /// Keeps a credit the pump grants until a batch uses it.
+    fn grant(&self, credit: ProducerCreditId, granted: GrantedCredit) {
+        self.ledger
+            .lock()
+            .granted
+            .insert(credit, granted)
+            .discarded("a credit is granted once, to the request that asked for it");
+    }
+
+    /// Takes the credit a batch names, or `None` when no such credit is granted.
+    fn take_granted(&self, credit: ProducerCreditId) -> Option<GrantedCredit> {
+        self.ledger.lock().granted.remove(&credit)
+    }
+
+    /// Returns the window share and the memory of every credit no batch used.
+    fn release_unused(&self) {
+        let unused = std::mem::take(&mut self.ledger.lock().granted);
+        for granted in unused.into_values() {
+            self.release(granted.share);
+        }
+    }
+}
+
+/// Stops every reservation still waiting for one of a producer's credits once its pump stops,
+/// however the pump stops.
+struct CreditRelease(Arc<ProducerCredit>);
+
+impl Drop for CreditRelease {
+    fn drop(&mut self) {
+        self.0.released.cancel();
     }
 }
 
@@ -151,6 +243,101 @@ enum SubmissionRouting {
     Routed,
     /// No producer took it; the receive loop answers it with this refusal.
     Refused(ClientSubmissionRefusal),
+}
+
+/// How the receive loop routed a credit request.
+enum CreditRouting {
+    /// The request took its window share, and its memory is to be reserved. The pump answers it.
+    Reserving(ReservingCredit),
+    /// The request broke the producer's window, which ends the producer. The pump answers it.
+    Violated,
+    /// The request fits the window but asks for more than the producer's largest batch, so no
+    /// batch could use it. Nothing is held, the producer stays open, and the receive loop answers
+    /// it as not granted.
+    TooLarge { largest: NonZeroU64 },
+    /// No producer took it; the receive loop answers it as not granted.
+    NotOpen,
+}
+
+/// What reserving one credit's memory needs, away from the receive loop and the pump.
+struct ReservingCredit {
+    route: CreditRoute,
+    commands: mpsc::UnboundedSender<PumpCommand>,
+    released: CancellationToken,
+}
+
+impl ReservingCredit {
+    /// Reserves the credit's memory on every node its batch will reach, waiting while memory is
+    /// short, and hands the outcome to the producer's pump. The wait ends when the pump stops.
+    async fn hold(
+        self,
+        executor: Executor,
+        local_node: ClusterNodeName,
+        request: RequestId,
+        bytes: NonZeroU64,
+    ) {
+        let ReservingCredit {
+            route,
+            commands,
+            released,
+        } = self;
+        let credit = request.get();
+        let charge = nervix_primitives::select! {
+            charge = hold_credit(&executor, &local_node, &route, credit, bytes) => charge,
+            () = released.cancelled() => None,
+        };
+        let command = match charge {
+            Some(charge) => PumpCommand::CreditHeld { request, charge },
+            None => PumpCommand::CreditNotHeld { request },
+        };
+        // A pump that stopped answered the request already, and the charge goes with the command.
+        commands
+            .send(command)
+            .means_peer_left("client producer pump");
+    }
+}
+
+/// Holds one credit's memory on every node its batch will reach: this node's intake pool, and for
+/// a forwarded producer the owning node's too. The two nodes' shares are taken in the order of
+/// their names, so that producers forwarded both ways between two nodes never each hold one node's
+/// memory while waiting for the other's. `None` when a share could not be held.
+async fn hold_credit(
+    executor: &Executor,
+    local_node: &ClusterNodeName,
+    route: &CreditRoute,
+    credit: NonZeroU64,
+    bytes: NonZeroU64,
+) -> Option<Reservation> {
+    let shares = match route {
+        CreditRoute::Local => return reserve_intake(executor, bytes).await,
+        CreditRoute::Forwarded(shares) => shares,
+    };
+    if local_node < shares.owner() {
+        let charge = reserve_intake(executor, bytes).await?;
+        match shares.hold(credit, bytes).await {
+            OwnerShare::Held => Some(charge),
+            OwnerShare::NotHeld => None,
+        }
+    } else {
+        match shares.hold(credit, bytes).await {
+            OwnerShare::Held => reserve_intake(executor, bytes).await,
+            OwnerShare::NotHeld => None,
+        }
+    }
+}
+
+/// This node's share of a credit, waiting for room in the intake pool while holding nothing.
+async fn reserve_intake(executor: &Executor, bytes: NonZeroU64) -> Option<Reservation> {
+    match executor.reserve(MemoryClass::Intake, bytes.get()).await {
+        Ok(charge) => Some(charge),
+        Err(error) => {
+            debug!(
+                error = %format_args!("{error:#}"),
+                "a producer's credit could not be held on this node"
+            );
+            None
+        }
+    }
 }
 
 impl SessionProducers {
@@ -197,12 +384,14 @@ impl SessionProducers {
         self.state.lock().open.remove(&producer);
     }
 
-    /// Takes the batch's credit and hands it to its producer's pump. A batch beyond the credit
-    /// ends the producer, whose pump answers the batch.
+    /// Takes the granted credit the batch names and hands both to its producer's pump. A batch
+    /// without granted credit, or larger than its credit, ends the producer, whose pump answers the
+    /// batch.
     fn route_submission(
         &self,
         producer: ProducerId,
         submission: RequestId,
+        credit: ProducerCreditId,
         batch: Bytes,
     ) -> SubmissionRouting {
         let bytes: u64 = batch.len().arch_into();
@@ -210,14 +399,24 @@ impl SessionProducers {
         let Some(open) = state.open.get(&producer) else {
             return SubmissionRouting::Refused(ClientSubmissionRefusal::ProducerEnded);
         };
-        if open.credit.take(bytes) {
-            let command = PumpCommand::Submit { submission, batch };
-            if open.commands.send(command).is_ok() {
-                return SubmissionRouting::Routed;
+        if let Some(granted) = open.credit.take_granted(credit) {
+            if bytes <= granted.share {
+                let share = granted.share;
+                let command = PumpCommand::Submit {
+                    submission,
+                    credit: credit.request().get(),
+                    batch,
+                    granted,
+                };
+                if open.commands.send(command).is_ok() {
+                    return SubmissionRouting::Routed;
+                }
+                // The pump stopped, which only happens once the session ended.
+                open.credit.release(share);
+                return SubmissionRouting::Refused(ClientSubmissionRefusal::ProducerEnded);
             }
-            // The pump stopped, which only happens once the session ended.
-            open.credit.release(bytes);
-            return SubmissionRouting::Refused(ClientSubmissionRefusal::ProducerEnded);
+            // The batch is larger than its credit, which goes back with the producer's end.
+            open.credit.release(granted.share);
         }
         let open = state
             .open
@@ -225,12 +424,62 @@ impl SessionProducers {
             .verified("the producer was found above under the same lock");
         if open
             .commands
-            .send(PumpCommand::Violation { submission })
+            .send(PumpCommand::BatchViolation { submission })
             .is_ok()
         {
             return SubmissionRouting::Routed;
         }
         SubmissionRouting::Refused(ClientSubmissionRefusal::CreditExceeded)
+    }
+
+    /// Counts a credit request against its producer's window and hands it to the pump, which
+    /// answers it once the credit's memory is held or cannot be. A request beyond the window ends
+    /// the producer, whose pump answers the request, as a batch beyond its credit always did. A
+    /// request within the window but above the largest batch is refused without ending the
+    /// producer, as such a batch always was.
+    fn route_credit(
+        &self,
+        producer: ProducerId,
+        request: RequestId,
+        bytes: NonZeroU64,
+    ) -> CreditRouting {
+        let mut state = self.state.lock();
+        let Some(open) = state.open.get(&producer) else {
+            return CreditRouting::NotOpen;
+        };
+        if open.credit.take(bytes.get()) {
+            let largest = open.credit.grant.max_batch_bytes;
+            if bytes > largest {
+                open.credit.release(bytes.get());
+                return CreditRouting::TooLarge { largest };
+            }
+            let command = PumpCommand::CreditRequested {
+                request,
+                share: bytes.get(),
+            };
+            if open.commands.send(command).is_ok() {
+                return CreditRouting::Reserving(ReservingCredit {
+                    route: open.route.clone(),
+                    commands: open.commands.clone(),
+                    released: open.credit.released.clone(),
+                });
+            }
+            // The pump stopped, which only happens once the session ended.
+            open.credit.release(bytes.get());
+            return CreditRouting::NotOpen;
+        }
+        let open = state
+            .open
+            .remove(&producer)
+            .verified("the producer was found above under the same lock");
+        if open
+            .commands
+            .send(PumpCommand::CreditViolation { request })
+            .is_ok()
+        {
+            return CreditRouting::Violated;
+        }
+        CreditRouting::NotOpen
     }
 
     /// Hands a close to the producer's pump, which answers it once the producer is released.
@@ -255,12 +504,11 @@ impl OpenRefusal {
     }
 }
 
-/// The room one producer holds of its session's limits and its node's budget, returned when the
-/// producer's pump has answered everything.
+/// The room one producer holds of its session's limits, returned when the producer's pump has
+/// answered everything.
 struct ProducerHold {
     shared: Arc<SessionShared>,
     bytes: u64,
-    _node: ClientProducerReservation,
 }
 
 impl Drop for ProducerHold {
@@ -310,13 +558,15 @@ impl SessionProducers {
         } = route;
         let credit = Arc::new(ProducerCredit::new(description.grant));
         let (commands, received) = mpsc::unbounded_channel();
-        // The producer accepts batches before its reply is queued: a client sends the first one
-        // only after reading that reply, which the transport takes after it is queued.
+        // The producer accepts credit requests and batches before its reply is queued: a client
+        // sends the first one only after reading that reply, which the transport takes after it is
+        // queued.
         self.insert(
             producer,
             OpenProducer {
                 credit: credit.clone(),
                 commands,
+                route: route.credit_route(),
             },
         );
         let message = format!(
@@ -350,7 +600,9 @@ impl SessionProducers {
             commands: received,
             commands_open: true,
             admission_open: true,
+            _release: CreditRelease(credit.clone()),
             credit,
+            credits: BTreeMap::new(),
             outstanding: BTreeMap::new(),
             closers: Vec::new(),
             violated: false,
@@ -470,27 +722,24 @@ impl SessionProducers {
             };
             return Err(OpenRefusal::new(refusal, message));
         }
-        let Some(node) = service
-            .inner
-            .runtime
-            .client_producer_budget()
-            .try_reserve(limits.bytes)
-        else {
-            self.release(bytes);
-            return Err(OpenRefusal::new(
-                ClientProducerRefusal::NodeCapacityExhausted,
-                format!("the serving node's producer budget cannot hold {bytes} more bytes"),
-            ));
-        };
         let hold = ProducerHold {
             shared: shared.clone(),
             bytes,
-            _node: node,
         };
         let max_batch_bytes = shared.limits().max_submitted_batch_bytes();
         let max_batch_bytes: u64 = max_batch_bytes.arch_into();
-        let max_batch_bytes = NonZeroU64::new(max_batch_bytes)
-            .assured("a frame limit leaves room for a batch beside the submission envelope");
+        // One credit carries one batch, and a credit larger than this node's whole intake pool
+        // could never be held.
+        let intake = service
+            .inner
+            .runtime
+            .executor()
+            .memory(MemoryClass::Intake)
+            .capacity_bytes;
+        let max_batch_bytes = NonZeroU64::new(max_batch_bytes.min(intake)).assured(
+            "a frame limit leaves room for a batch beside the submission envelope, and the intake \
+             pool is never empty",
+        );
         let request = ProducerOpen {
             user,
             domain: domain.clone(),
@@ -513,7 +762,8 @@ impl SessionProducers {
                         ingestor.as_str()
                     ),
                     ClientProducerRefusal::NodeCapacityExhausted => format!(
-                        "the producer budget of node '{owner}' cannot hold {bytes} more bytes"
+                        "a frame between this node and node '{owner}' cannot carry one batch \
+                         beside its envelope within their relay bounds"
                     ),
                     other => format!("ingestor '{}': {}", ingestor.as_str(), other.as_ref()),
                 };
@@ -537,15 +787,21 @@ impl SessionShared {
             self.reject(request_id, rejection).await;
             return;
         }
-        let SubmitBatchRequest { producer, batch } = submit;
-        let routing = self.producers.route_submission(producer, request_id, batch);
+        let SubmitBatchRequest {
+            producer,
+            credit,
+            batch,
+        } = submit;
+        let routing = self
+            .producers
+            .route_submission(producer, request_id, credit, batch);
         let SubmissionRouting::Refused(refusal) = routing else {
             return;
         };
         let message = match refusal {
-            ClientSubmissionRefusal::CreditExceeded => {
-                format!("the batch exceeds the credit granted to producer {producer}")
-            }
+            ClientSubmissionRefusal::CreditExceeded => format!(
+                "the batch names no granted credit of producer {producer} or exceeds its credit"
+            ),
             _ => format!("this session holds no open producer {producer}"),
         };
         let outcome = SubmissionOutcome {
@@ -554,6 +810,54 @@ impl SessionShared {
         };
         self.finish_with(request_id, ReplyBody::Submission(outcome))
             .await;
+    }
+
+    /// Takes one credit request from the client. It never waits for the credit's memory, which a
+    /// task of its own reserves while the producer's pump answers the request.
+    pub(super) async fn request_producer_credit(
+        &self,
+        request_id: RequestId,
+        request: ProducerCreditRequest,
+        progress: Option<ProgressInterval>,
+    ) {
+        if let Err(rejection) = self.register(request_id, InFlightKind::Credit, progress, None) {
+            self.reject(request_id, rejection).await;
+            return;
+        }
+        let ProducerCreditRequest { producer, bytes } = request;
+        match self.producers.route_credit(producer, request_id, bytes) {
+            CreditRouting::Reserving(reserving) => {
+                let executor = self.service.inner.runtime.executor().clone();
+                let local_node = self.service.inner.consensus.local_node_id().clone();
+                self.service
+                    .inner
+                    .service_tasks
+                    .spawn(reserving.hold(executor, local_node, request_id, bytes));
+            }
+            CreditRouting::Violated => {}
+            CreditRouting::TooLarge { largest } => {
+                let outcome = ProducerCreditOutcome {
+                    disposition: ProducerCreditDisposition::NotGranted(
+                        ProducerCreditRefusal::BatchTooLarge,
+                    ),
+                    message: format!(
+                        "a batch of producer {producer} carries at most {largest} bytes"
+                    ),
+                };
+                self.finish_with(request_id, ReplyBody::ProducerCredit(outcome))
+                    .await;
+            }
+            CreditRouting::NotOpen => {
+                let outcome = ProducerCreditOutcome {
+                    disposition: ProducerCreditDisposition::NotGranted(
+                        ProducerCreditRefusal::ProducerEnded,
+                    ),
+                    message: format!("this session holds no open producer {producer}"),
+                };
+                self.finish_with(request_id, ReplyBody::ProducerCredit(outcome))
+                    .await;
+            }
+        }
     }
 
     /// Closes a producer. Its pump answers once every batch it submitted has its outcome.
@@ -587,11 +891,15 @@ struct ProducerPump {
     commands_open: bool,
     admission_open: bool,
     credit: Arc<ProducerCredit>,
-    /// The batches handed to the endpoint and not answered yet, with their bytes.
-    outstanding: BTreeMap<RequestId, u64>,
+    /// Ends the reservations of the producer's credits however the pump stops.
+    _release: CreditRelease,
+    /// The credit requests whose memory is being reserved, with their window shares.
+    credits: BTreeMap<RequestId, u64>,
+    /// The batches handed to the endpoint and not answered yet, with their credits.
+    outstanding: BTreeMap<RequestId, GrantedCredit>,
     /// Closes to answer once the producer is released.
     closers: Vec<RequestId>,
-    /// Whether the producer broke its credit, which its end reports.
+    /// Whether the producer broke its window or a credit, which its end reports.
     violated: bool,
     _hold: ProducerHold,
 }
@@ -658,28 +966,77 @@ impl ProducerPump {
 
     async fn command(&mut self, command: PumpCommand) {
         match command {
-            PumpCommand::Submit { submission, batch } => {
-                let bytes: u64 = batch.len().arch_into();
+            PumpCommand::CreditRequested { request, share } => {
+                self.credits
+                    .insert(request, share)
+                    .discarded("a request identity is asked for credit once");
+            }
+            PumpCommand::CreditHeld { request, charge } => {
+                let Some(share) = self.credits.remove(&request) else {
+                    return;
+                };
+                if self.route.is_none() {
+                    // The producer closed or broke its window: it takes no more batches.
+                    self.credit.release(share);
+                    self.not_granted(request).await;
+                    return;
+                }
+                let granted = GrantedCredit {
+                    share,
+                    _charge: charge,
+                };
+                // Kept before the reply is queued: the client sends the batch only after reading
+                // it.
+                self.credit
+                    .grant(ProducerCreditId::requested_by(request), granted);
+                let outcome = ProducerCreditOutcome {
+                    disposition: ProducerCreditDisposition::Granted,
+                    message: String::new(),
+                };
+                self.shared
+                    .finish_with(request, ReplyBody::ProducerCredit(outcome))
+                    .await;
+            }
+            PumpCommand::CreditNotHeld { request } => {
+                let Some(share) = self.credits.remove(&request) else {
+                    return;
+                };
+                self.credit.release(share);
+                self.not_granted(request).await;
+            }
+            PumpCommand::CreditViolation { request } => {
+                self.violated = true;
+                self.not_granted(request).await;
+                if let Some(route) = self.route.take() {
+                    route.close();
+                }
+            }
+            PumpCommand::Submit {
+                submission,
+                credit,
+                batch,
+                granted,
+            } => {
                 let Some(route) = &self.route else {
                     // A batch the receive loop routed before the close that follows it in the
                     // queue: the close already stopped admission, so it is not admitted.
-                    self.credit.release(bytes);
+                    self.credit.release(granted.share);
                     self.refuse(submission, ClientSubmissionRefusal::ProducerEnded)
                         .await;
                     return;
                 };
-                let routed = route.submit(ClientSubmissionId::new(submission.get()), batch);
+                let routed = route.submit(ClientSubmissionId::new(submission.get()), credit, batch);
                 if let Err(RouteEnded) = routed {
                     // The link to the executing node ended before it took the batch, so the batch
                     // never left this node; the link's end follows among the producer's events.
-                    self.credit.release(bytes);
+                    self.credit.release(granted.share);
                     self.refuse(submission, ClientSubmissionRefusal::ProducerEnded)
                         .await;
                     return;
                 }
-                self.outstanding.insert(submission, bytes);
+                self.outstanding.insert(submission, granted);
             }
-            PumpCommand::Violation { submission } => {
+            PumpCommand::BatchViolation { submission } => {
                 self.violated = true;
                 self.refuse(submission, ClientSubmissionRefusal::CreditExceeded)
                     .await;
@@ -696,6 +1053,19 @@ impl ProducerPump {
         }
     }
 
+    /// Answers a credit request whose producer takes no more batches. Nothing is held for it.
+    async fn not_granted(&self, request: RequestId) {
+        let outcome = ProducerCreditOutcome {
+            disposition: ProducerCreditDisposition::NotGranted(
+                ProducerCreditRefusal::ProducerEnded,
+            ),
+            message: format!("producer {} takes no more batches", self.producer),
+        };
+        self.shared
+            .finish_with(request, ReplyBody::ProducerCredit(outcome))
+            .await;
+    }
+
     /// Answers a batch the endpoint answered, returning its credit first.
     async fn answer(
         &mut self,
@@ -703,10 +1073,11 @@ impl ProducerPump {
         outcome: ClientSubmissionOutcome,
         detail: Option<String>,
     ) {
-        let Some(bytes) = self.outstanding.remove(&submission) else {
+        let Some(granted) = self.outstanding.remove(&submission) else {
             return;
         };
-        self.credit.release(bytes);
+        self.credit.release(granted.share);
+        drop(granted);
         let outcome = SubmissionOutcome {
             outcome,
             message: detail.unwrap_or_default(),
@@ -720,7 +1091,8 @@ impl ProducerPump {
     async fn refuse(&self, submission: RequestId, refusal: ClientSubmissionRefusal) {
         let message = match refusal {
             ClientSubmissionRefusal::CreditExceeded => format!(
-                "the batch exceeds the credit granted to producer {}, which ends it",
+                "the batch names no granted credit of producer {} or exceeds its credit, which \
+                 ends the producer",
                 self.producer
             ),
             _ => format!("producer {} takes no more batches", self.producer),
@@ -739,17 +1111,32 @@ impl ProducerPump {
         self.shared.producers.remove(self.producer);
         self.route = None;
         self.commands.close();
-        // Batches the receive loop routed before the producer left the session's table never
-        // reached the endpoint.
+        // Requests the receive loop routed before the producer left the session's table never
+        // reached the endpoint, and credits still being reserved stop waiting.
+        self.credit.released.cancel();
         while let Ok(command) = self.commands.try_recv() {
             match command {
-                PumpCommand::Submit { submission, batch } => {
-                    let bytes: u64 = batch.len().arch_into();
-                    self.credit.release(bytes);
+                PumpCommand::CreditRequested { request, share } => {
+                    self.credits
+                        .insert(request, share)
+                        .discarded("a request identity is asked for credit once");
+                }
+                // Answered with the other credits still waiting, below; the charge goes now.
+                PumpCommand::CreditHeld { .. } | PumpCommand::CreditNotHeld { .. } => {}
+                PumpCommand::CreditViolation { request } => {
+                    self.violated = true;
+                    self.not_granted(request).await;
+                }
+                PumpCommand::Submit {
+                    submission,
+                    granted,
+                    ..
+                } => {
+                    self.credit.release(granted.share);
                     self.refuse(submission, ClientSubmissionRefusal::ProducerEnded)
                         .await;
                 }
-                PumpCommand::Violation { submission } => {
+                PumpCommand::BatchViolation { submission } => {
                     self.violated = true;
                     self.refuse(submission, ClientSubmissionRefusal::CreditExceeded)
                         .await;
@@ -757,6 +1144,13 @@ impl ProducerPump {
                 PumpCommand::Close { request } => self.closers.push(request),
             }
         }
+        let waiting = std::mem::take(&mut self.credits);
+        for (request, share) in waiting {
+            nervix_primitives::task::consume_budget().await;
+            self.credit.release(share);
+            self.not_granted(request).await;
+        }
+        self.credit.release_unused();
         let (reason, cause) = match end {
             PumpEnd::Ended(reason) => {
                 let cause = match reason {
@@ -780,9 +1174,10 @@ impl ProducerPump {
             PumpEnd::Released => (None, ClientOutcomeUncertainty::Interrupted),
         };
         let outstanding = std::mem::take(&mut self.outstanding);
-        for (submission, bytes) in outstanding {
+        for (submission, granted) in outstanding {
             nervix_primitives::task::consume_budget().await;
-            self.credit.release(bytes);
+            self.credit.release(granted.share);
+            drop(granted);
             let outcome = SubmissionOutcome {
                 outcome: ClientSubmissionOutcome::OutcomeUnknown(cause),
                 message: format!(
@@ -830,3 +1225,14 @@ impl ProducerPump {
         }
     }
 }
+
+#[cfg(all(test, feature = "shuttle"))]
+#[cfg_attr(
+    nervix_lint,
+    nervix::layer(
+        harness,
+        reason = "checks the production credit reservation against its release"
+    )
+)]
+#[path = "producers_shuttle_tests.rs"]
+mod shuttle_tests;

@@ -1,9 +1,10 @@
-//! Consumer credit races under Shuttle.
+//! Retained delivery races under Shuttle.
 //!
 //! Layer: test harness.
-//! - **Owns.** The node consumer credit invariant while competing sessions attach and release, and
-//!   the wakeup a reservation waiting for a full node budget takes from a released reservation.
-//! - **Depends on.** The production consumer budget and the server's Shuttle runner.
+//! - **Owns.** The release of each retained delivery, and of the bulk charge it holds, exactly once
+//!   while consumers acknowledge, detach and publishers cancel.
+//! - **Depends on.** The production delivery owner, the executor's bulk pool and the server's
+//!   Shuttle runner.
 //! - **Must not know.** Session frames, scheduling decisions, or an emitter's Arrow contents.
 
 #![cfg_attr(
@@ -14,17 +15,18 @@
 use std::{num::NonZeroU64, time::Duration};
 
 use bytes::Bytes;
-use meticulous::{OptionExt as _, ResultExt as _};
+use meticulous::OptionExt as _;
+use nervix_execution::{Executor, MemoryClass};
 use nervix_model_harness::shuttle::check_interleavings;
 use nervix_models::{
     AckWindow, DomainName, EmitterName, FieldName, ParseAsType, RelayName, SchemaField, Timestamp,
 };
-use nervix_primitives::sync::{Arc, atomic::Ordering};
+use nervix_primitives::sync::Arc;
 use uuid::Uuid;
 
 use super::{
-    super::test_domain_clock, ClientEmitterAnswer, ClientEmitterBudget, ClientEmitterDescription,
-    ClientEmitterEndpoint, ClientEmitterPayload, ClientEmitterRefusal, ClientEmitterResult,
+    super::test_domain_clock, ClientEmitterAnswer, ClientEmitterDescription, ClientEmitterEndpoint,
+    ClientEmitterPayload, ClientEmitterRefusal, ClientEmitterResult,
 };
 use crate::metrics::RuntimeMetrics;
 
@@ -39,69 +41,6 @@ fn description(fields: Vec<SchemaField>) -> ClientEmitterDescription {
         retry_max_backoff: Duration::ZERO,
         give_up_after: None,
     }
-}
-
-#[test]
-fn shuttle_competing_consumer_grants_never_exceed_the_node_budget() {
-    check_interleavings(|| {
-        shuttle::future::block_on(async {
-            let budget = ClientEmitterBudget::new(
-                nervix_models::Setting::new(ubyte::ByteUnit::Byte(17), &None)
-                    .assured("the configured credit is positive"),
-            );
-            let bytes = NonZeroU64::new(budget.capacity() / 2 + 1)
-                .assured("more than half the node budget is nonzero");
-            let mut workers = Vec::new();
-            for _ in 0..3 {
-                let budget = budget.clone();
-                workers.push(nervix_primitives::task::spawn(async move {
-                    if let Some(grant) = budget.try_grant(bytes) {
-                        assert!(budget.inner.granted.load(Ordering::Acquire) <= budget.capacity());
-                        nervix_primitives::task::yield_now().await;
-                        assert!(budget.inner.granted.load(Ordering::Acquire) <= budget.capacity());
-                        drop(grant);
-                    }
-                }));
-            }
-            for worker in workers {
-                worker.await.expect("consumer grant task completes");
-            }
-            assert_eq!(budget.inner.granted.load(Ordering::Acquire), 0);
-        });
-    });
-}
-
-/// A reservation that finds the node budget full waits for the budget to change. It registers for
-/// that change before it reads the budget, so a reservation released between its read and its wait
-/// still wakes it, and it takes the released bytes.
-#[test]
-fn shuttle_a_reservation_waiting_for_a_full_budget_takes_the_bytes_a_release_returns() {
-    check_interleavings(|| {
-        shuttle::future::block_on(async {
-            let budget = ClientEmitterBudget::new(
-                nervix_models::Setting::new(ubyte::ByteUnit::Byte(17), &None)
-                    .assured("the configured credit is positive"),
-            );
-            let whole_budget =
-                NonZeroU64::new(budget.capacity()).assured("the node budget is nonzero");
-            let held = budget
-                .reserve(whole_budget)
-                .await
-                .assured("an unused budget admits the whole node budget");
-            let waiting_budget = budget.clone();
-            let waiting = nervix_primitives::task::spawn(async move {
-                waiting_budget.reserve(NonZeroU64::MIN).await
-            });
-            drop(held);
-            let reservation = waiting
-                .await
-                .assured("the waiting side only reserves one byte")
-                .assured("one byte fits once the whole-budget reservation is released");
-            assert_eq!(budget.used(), NonZeroU64::MIN.get());
-            drop(reservation);
-            assert_eq!(budget.used(), 0);
-        });
-    });
 }
 
 #[test]
@@ -121,7 +60,7 @@ fn shuttle_consumer_loss_and_ack_race_release_one_retained_delivery() {
             let mut next_reference = 1_u128;
             let endpoint = Arc::new(ClientEmitterEndpoint::new_with_references(
                 description(fields.clone()),
-                ClientEmitterBudget::default(),
+                Executor::default(),
                 series.clone(),
                 move || {
                     next_reference += 1;
@@ -216,11 +155,11 @@ fn shuttle_publish_cancellation_and_ack_race_release_one_reservation() {
                 &DomainName::parse("test").expect("literal domain"),
                 &EmitterName::parse("output").expect("literal emitter"),
             );
-            let budget = ClientEmitterBudget::default();
+            let executor = Executor::default();
             let mut next_reference = 1_u128;
             let endpoint = Arc::new(ClientEmitterEndpoint::new_with_references(
                 description(fields.clone()),
-                budget.clone(),
+                executor.clone(),
                 series.clone(),
                 move || {
                     next_reference += 1;
@@ -275,9 +214,9 @@ fn shuttle_publish_cancellation_and_ack_race_release_one_reservation() {
                 .expect("owner processes cancellation before the next attach");
             drop(barrier);
             assert_eq!(
-                budget.used(),
+                executor.memory(MemoryClass::Bulk).reserved_bytes,
                 0,
-                "cancellation releases retained byte credit"
+                "cancellation releases the retained delivery's bulk charge"
             );
             assert_eq!(
                 series
