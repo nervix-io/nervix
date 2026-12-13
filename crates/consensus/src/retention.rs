@@ -4,11 +4,19 @@
 //!
 //! - **Owns.** The snapshot cadence, the covered-log retention bounds, and the retained-byte cap
 //!   that holds new mutations back when reclamation cannot keep up.
-//! - **Depends on.** OpenRaft's snapshot and purge triggers and the consensus store's log state.
+//! - **Depends on.** OpenRaft's snapshot and purge triggers and its snapshot progress, and the
+//!   consensus store's log size and its announcements.
 //! - **Must not know.** What a replicated command means, or which node should lead.
 //!
 //! Only entries a durable snapshot already covers are ever purged, so a failed or incomplete
 //! snapshot build leaves every entry the node still needs in place.
+//!
+//! Retention acts when the log changes, never on a schedule. The store announces when the bytes
+//! appended since the completed snapshot cross the snapshot byte threshold, and when a removal
+//! finishes; Raft announces each completed snapshot. A pass asks for a snapshot once the threshold
+//! is reached, and measures the covered suffix only after a snapshot completed or a removal
+//! finished, because nothing else changes it. Between those moments the task waits and does
+//! nothing.
 
 #![cfg_attr(
     nervix_lint,
@@ -18,12 +26,17 @@
     )
 )]
 
-use std::time::Duration;
+use std::{io, time::Duration};
 
-use nervix_primitives::time::{MissedTickBehavior, interval};
-use tracing::{debug, info};
+use futures_util::{FutureExt as _, StreamExt as _, stream::BoxStream};
+use meticulous::ResultExt as _;
+use nervix_primitives::sync::watch;
+use tracing::{debug, info, warn};
 
-use crate::{NervixRaft, storage::FjallStore};
+use crate::{
+    AppendStreamOpenRecorder, NervixRaft,
+    storage::{FjallStore, LogSize},
+};
 
 /// What a node keeps of its Raft log, and when it snapshots.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -40,8 +53,6 @@ pub struct RaftRetentionPolicy {
     pub retained_log_cap_bytes: u64,
     /// How long a mutation waits for reclamation before it fails.
     pub retention_admission_timeout: Duration,
-    pub retention_interval: Duration,
-    pub retention_admission_poll: Duration,
 }
 
 impl RaftRetentionPolicy {
@@ -61,8 +72,6 @@ impl RaftRetentionPolicy {
             covered_bytes_retained,
             retained_log_cap_bytes,
             retention_admission_timeout: *operations.retention_admission_timeout.value(),
-            retention_interval: *operations.retention_interval.value(),
-            retention_admission_poll: *operations.retention_admission_poll.value(),
         }
     }
 }
@@ -102,106 +111,309 @@ impl SnapshotTrigger {
     }
 }
 
-/// Keeps one node's snapshot cadence and log retention inside the configured policy.
-pub(crate) struct RetentionTask {
-    raft: NervixRaft,
-    store: FjallStore,
-    policy: RaftRetentionPolicy,
-    /// The byte-threshold trigger this node has issued, so a build in progress is not asked for
-    /// again on every pass.
-    trigger: SnapshotTrigger,
+/// Whether Raft's core still runs after a request to it. A request is refused only once the core
+/// stopped, after a shutdown or a fatal storage error, which ends retention with it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Core {
+    Running,
+    Stopped,
 }
 
-impl RetentionTask {
-    pub(crate) fn new(raft: NervixRaft, store: FjallStore, policy: RaftRetentionPolicy) -> Self {
-        Self {
-            raft,
-            store,
-            policy,
-            trigger: SnapshotTrigger::NotRequested,
-        }
-    }
+/// What woke a retention pass. Changes that arrive while a pass runs merge into the next one.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Woken {
+    /// A removal finished since the previous pass, so the covered suffix may have changed.
+    removal: bool,
+}
 
-    pub(crate) async fn run(mut self) {
-        let mut ticks = nervix_primitives::expect_lint!(nervix::undeclared_timer, "Retention pass re-reads the log's byte counters and the completed snapshot. https://app.clickup.com/t/86bd9grvy", interval(self.policy.retention_interval));
-        ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
-        loop {
-            nervix_primitives::task::consume_budget().await;
-            ticks.tick().await;
-            if self.raft.is_initialized().await.is_err() {
+/// What retention reads of its node and waits on.
+trait RetentionObservations {
+    /// The index of the node's completed snapshot, or none before its first one.
+    fn snapshot_index(&self) -> Option<u64>;
+
+    /// Whether the bytes appended since the completed snapshot have reached the threshold.
+    fn reached_snapshot_threshold(&self) -> bool;
+
+    /// Completes once a snapshot completed, the appended bytes crossed the snapshot byte threshold
+    /// or a removal finished since the observations began or last completed. It answers `None`
+    /// once Raft stopped, so retention has nothing more to do.
+    async fn changed(&mut self) -> Option<Woken>;
+}
+
+/// What a retention pass asks of Raft and reads of the stored log.
+trait RetentionActions {
+    /// Ask Raft to build a snapshot.
+    async fn request_snapshot(&mut self) -> Core;
+
+    /// The highest index that may be purged so the covered log stays inside its bounds, read from
+    /// the stored log back from `snapshot_index`. `None` means the covered log is inside them.
+    async fn covered_boundary(&mut self, snapshot_index: u64) -> io::Result<Option<u64>>;
+
+    /// Ask Raft to purge the covered log up to and including `upto`.
+    async fn purge(&mut self, upto: u64) -> Core;
+}
+
+/// Keeps one node's snapshot cadence and covered log inside its policy until its Raft stops.
+///
+/// The observations begin before the first read, so a change between a read and the wait for the
+/// next change still wakes the task. A pass decides from what it reads, never from what woke it,
+/// and the changes that arrive while it runs cost exactly one more pass.
+async fn retain(
+    observations: &mut impl RetentionObservations,
+    actions: &mut impl RetentionActions,
+) {
+    let mut trigger = SnapshotTrigger::NotRequested;
+    // The snapshot the covered suffix was last measured against; none before the first pass.
+    let mut measured: Option<Option<u64>> = None;
+    let mut woken = Woken::default();
+    loop {
+        nervix_primitives::task::consume_budget().await;
+        let snapshot_index = observations.snapshot_index();
+        if !trigger.already_requested_for(snapshot_index)
+            && observations.reached_snapshot_threshold()
+        {
+            if actions.request_snapshot().await == Core::Stopped {
                 return;
             }
-            self.reconsider().await;
+            trigger = SnapshotTrigger::Requested {
+                completed: snapshot_index,
+            };
+        }
+        if woken.removal || measured != Some(snapshot_index) {
+            measured = Some(snapshot_index);
+            if let Some(snapshot_index) = snapshot_index
+                && purge_covered_suffix(actions, snapshot_index).await == Core::Stopped
+            {
+                return;
+            }
+        }
+        match observations.changed().await {
+            Some(next) => woken = next,
+            None => return,
         }
     }
+}
 
-    async fn reconsider(&mut self) {
-        let metrics = {
-            use openraft::type_config::async_runtime::watch::WatchReceiver as _;
-            self.raft.metrics().borrow_watched().clone()
+/// Purge the part of the covered log that exceeds the retained byte bound.
+///
+/// OpenRaft's own policy already keeps the covered entry count inside its bound. This adds the
+/// byte bound, and OpenRaft still refuses to purge anything the snapshot does not cover. A
+/// measurement that fails is reported and not retried: only a device error or corrupt data fails
+/// that read while the node runs, and the next snapshot or removal measures again.
+async fn purge_covered_suffix(actions: &mut impl RetentionActions, snapshot_index: u64) -> Core {
+    let retained = match actions.covered_boundary(snapshot_index).await {
+        Ok(retained) => retained,
+        Err(error) => {
+            warn!(%error, "raft log retention could not measure its covered suffix");
+            return Core::Running;
+        }
+    };
+    let Some(purge_upto) = retained else {
+        return Core::Running;
+    };
+    actions.purge(purge_upto).await
+}
+
+/// What a node announces to its retention: the store's announcements of its log size, and Raft's
+/// announcements of each completed snapshot.
+struct NodeObservations<'a, Recorder> {
+    log: &'a LogSize,
+    recorder: &'a Recorder,
+    /// The index of the completed snapshot as Raft last announced it.
+    snapshot_index: Option<u64>,
+    /// The index of each snapshot Raft completes from now on, ending when Raft's core stops. Raft's
+    /// snapshot progress changes only when the persisted snapshot changes, where its complete
+    /// metrics would wake the task on every report, heartbeats included.
+    snapshots: BoxStream<'a, Option<u64>>,
+    threshold_crossings: watch::Receiver<()>,
+    removals: watch::Receiver<u64>,
+}
+
+/// The index of the snapshot Raft has completed, as read once its announcements were subscribed to,
+/// and the index of each one it completes from then on, ending when Raft's core stops.
+struct SnapshotAnnouncements<'a> {
+    completed: Option<u64>,
+    following: BoxStream<'a, Option<u64>>,
+}
+
+/// Which announcement woke a waiting pass.
+enum Announced {
+    /// A snapshot completed, with its index, or Raft's core stopped.
+    Snapshot(Option<Option<u64>>),
+    ThresholdCrossing,
+    Removal,
+}
+
+impl<'a, Recorder> NodeObservations<'a, Recorder> {
+    /// Subscribe to the store's announcements, then to Raft's through `snapshots`, which reads the
+    /// completed snapshot only once it subscribed. Nothing is read before every subscription.
+    fn begin(
+        log: &'a LogSize,
+        recorder: &'a Recorder,
+        snapshots: impl FnOnce() -> SnapshotAnnouncements<'a>,
+    ) -> Self {
+        let threshold_crossings = log.threshold_crossings();
+        let removals = log.removals();
+        let SnapshotAnnouncements {
+            completed,
+            following,
+        } = snapshots();
+        Self {
+            log,
+            recorder,
+            snapshot_index: completed,
+            snapshots: following,
+            threshold_crossings,
+            removals,
+        }
+    }
+}
+
+impl SnapshotAnnouncements<'static> {
+    /// Raft's snapshot progress, which changes only when the persisted snapshot changes and closes
+    /// when Raft's core stops.
+    fn of(raft: &NervixRaft) -> Self {
+        let progress = raft.watch_snapshot_progress();
+        let completed = progress.get().map(|log_id| log_id.index);
+        let following = futures_util::stream::unfold(progress, |mut progress| async move {
+            progress.changed().await.ok()?;
+            let index = progress.get().map(|log_id| log_id.index);
+            Some((index, progress))
+        })
+        .boxed();
+        Self {
+            completed,
+            following,
+        }
+    }
+}
+
+impl<Recorder: AppendStreamOpenRecorder> RetentionObservations for NodeObservations<'_, Recorder> {
+    fn snapshot_index(&self) -> Option<u64> {
+        self.snapshot_index
+    }
+
+    fn reached_snapshot_threshold(&self) -> bool {
+        self.log.reached_snapshot_threshold()
+    }
+
+    async fn changed(&mut self) -> Option<Woken> {
+        const STORE_ANNOUNCES: &str = "the log size keeps the sender of every receiver it hands \
+                                       out, and retention borrows it for as long as it runs";
+        let announced = nervix_primitives::select! {
+            completed = self.snapshots.next() => Announced::Snapshot(completed),
+            crossed = self.threshold_crossings.changed() => {
+                crossed.assured(STORE_ANNOUNCES);
+                Announced::ThresholdCrossing
+            }
+            removed = self.removals.changed() => {
+                removed.assured(STORE_ANNOUNCES);
+                Announced::Removal
+            }
         };
-        let snapshot_index = metrics.snapshot.as_ref().map(|log_id| log_id.index);
-        self.request_snapshot_when_bytes_exceed_threshold(snapshot_index)
-            .await;
-        self.purge_covered_suffix(snapshot_index).await;
+        let removed = match announced {
+            Announced::Snapshot(completed) => {
+                self.snapshot_index = completed?;
+                false
+            }
+            Announced::ThresholdCrossing => false,
+            Announced::Removal => true,
+        };
+        // What was announced beside the change that woke the task merges into this pass instead of
+        // waking another: a snapshot completed meanwhile is read now, and a crossing or a removal is
+        // marked as seen.
+        if let Some(completed) = self.snapshots.next().now_or_never() {
+            self.snapshot_index = completed?;
+        }
+        let removed_beside = self.removals.has_changed().assured(STORE_ANNOUNCES);
+        self.removals.mark_unchanged();
+        self.threshold_crossings.mark_unchanged();
+        self.recorder.record_retention_wake();
+        Some(Woken {
+            removal: removed || removed_beside,
+        })
     }
+}
 
-    /// Start a snapshot once enough bytes have accumulated since the completed one.
-    ///
-    /// The entry-count threshold is OpenRaft's own snapshot policy; this only adds the byte bound,
-    /// and never asks twice for the same completed snapshot, so at most one build is active.
-    async fn request_snapshot_when_bytes_exceed_threshold(&mut self, snapshot_index: Option<u64>) {
-        if self.trigger.already_requested_for(snapshot_index) {
-            return;
-        }
-        if self.store.log_bytes_since_snapshot() < self.policy.snapshot_byte_threshold {
-            return;
-        }
+/// The snapshot and purge requests a running node makes, and its stored log.
+struct NodeActions<'a, Recorder> {
+    raft: &'a NervixRaft,
+    store: &'a FjallStore,
+    policy: &'a RaftRetentionPolicy,
+    recorder: &'a Recorder,
+}
+
+impl<Recorder: AppendStreamOpenRecorder> RetentionActions for NodeActions<'_, Recorder> {
+    async fn request_snapshot(&mut self) -> Core {
         if self.raft.trigger().snapshot().await.is_err() {
-            return;
+            return Core::Stopped;
         }
         info!(
-            bytes = self.store.log_bytes_since_snapshot(),
+            bytes = self.store.log_size().since_snapshot(),
             "raft snapshot requested by the retained byte threshold"
         );
-        self.trigger = SnapshotTrigger::Requested {
-            completed: snapshot_index,
-        };
+        Core::Running
     }
 
-    /// Purge the part of the covered log that exceeds the retained byte bound.
-    ///
-    /// OpenRaft's own policy already keeps the covered entry count inside its bound. This adds the
-    /// byte bound, and OpenRaft still refuses to purge anything the snapshot does not cover.
-    async fn purge_covered_suffix(&mut self, snapshot_index: Option<u64>) {
-        let Some(snapshot_index) = snapshot_index else {
-            return;
-        };
-        let retained = match self
-            .store
+    async fn covered_boundary(&mut self, snapshot_index: u64) -> io::Result<Option<u64>> {
+        self.recorder.record_retention_measurement();
+        self.store
             .covered_retention_boundary(
                 snapshot_index,
                 self.policy.covered_entries_retained,
                 self.policy.covered_bytes_retained,
             )
             .await
-        {
-            Ok(retained) => retained,
-            Err(error) => {
-                debug!(%error, "raft log retention could not measure its covered suffix");
-                return;
-            }
-        };
-        let Some(purge_upto) = retained else {
-            return;
-        };
-        if self.raft.trigger().purge_log(purge_upto).await.is_err() {
-            return;
+    }
+
+    async fn purge(&mut self, upto: u64) -> Core {
+        if self.raft.trigger().purge_log(upto).await.is_err() {
+            return Core::Stopped;
         }
         debug!(
-            purge_upto,
+            purge_upto = upto,
             "raft log purge requested by the retention bound"
         );
+        Core::Running
+    }
+}
+
+/// Keeps one node's snapshot cadence and log retention inside the configured policy.
+pub(crate) struct RetentionTask<Recorder> {
+    raft: NervixRaft,
+    store: FjallStore,
+    policy: RaftRetentionPolicy,
+    /// What a test harness counts of the task's passes; nothing outside test builds.
+    recorder: Recorder,
+}
+
+impl<Recorder: AppendStreamOpenRecorder> RetentionTask<Recorder> {
+    pub(crate) fn new(
+        raft: NervixRaft,
+        store: FjallStore,
+        policy: RaftRetentionPolicy,
+        recorder: Recorder,
+    ) -> Self {
+        Self {
+            raft,
+            store,
+            policy,
+            recorder,
+        }
+    }
+
+    pub(crate) async fn run(self) {
+        let mut observations =
+            NodeObservations::begin(self.store.log_size(), &self.recorder, || {
+                SnapshotAnnouncements::of(&self.raft)
+            });
+        let mut actions = NodeActions {
+            raft: &self.raft,
+            store: &self.store,
+            policy: &self.policy,
+            recorder: &self.recorder,
+        };
+        retain(&mut observations, &mut actions).await;
     }
 }
 
@@ -235,3 +447,12 @@ mod tests {
         assert!(!trigger.already_requested_for(Some(1)));
     }
 }
+
+#[cfg(test)]
+mod model;
+
+#[cfg(test)]
+mod pass_tests;
+
+#[cfg(all(test, feature = "shuttle"))]
+mod shuttle_tests;

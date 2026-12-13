@@ -784,6 +784,7 @@ struct ScenarioWorld {
     consensus_commit_delays: BTreeMap<String, Duration>,
     burst_raft_retention_peak: Option<nervix_consensus::RaftLogRetention>,
     saved_raft_log_heads: BTreeMap<String, Option<u64>>,
+    saved_raft_log_retentions: BTreeMap<String, nervix_consensus::RaftLogRetention>,
     saved_resource_revisions: BTreeMap<String, u64>,
     saved_resource_states: BTreeMap<String, nervix_models::ResourceVersionStatus>,
     saved_resource_passes: BTreeMap<String, (u64, Instant)>,
@@ -993,6 +994,7 @@ impl fmt::Debug for ScenarioWorld {
             .field("avro_http_field_types", &self.avro_http_field_types)
             .field("burst_raft_retention_peak", &self.burst_raft_retention_peak)
             .field("saved_raft_log_heads", &self.saved_raft_log_heads)
+            .field("saved_raft_log_retentions", &self.saved_raft_log_retentions)
             .field("saved_resource_revisions", &self.saved_resource_revisions)
             .field("transaction_qualification", &self.transaction_qualification)
             .field("temp_root_initialized", &self.temp_root.is_some())
@@ -8948,6 +8950,44 @@ async fn when_domains_are_created_in_a_burst(
     count: usize,
     prefix: String,
 ) {
+    create_domain_burst(world, count, &prefix, None).await;
+}
+
+/// Create the burst with every command answered within `bound`. A command that finds the leader's
+/// retained log above its cap waits for a purge to make room, and that wait counts against the
+/// bound as well.
+#[when(expr = "{int} domains named {string} are created on the leader node, each within {string}")]
+async fn when_domains_are_created_each_within(
+    world: &mut ScenarioWorld,
+    count: usize,
+    prefix: String,
+    bound: String,
+) {
+    let limit =
+        parse_duration_text(&bound).expect("the per-command bound must be a valid duration");
+    create_domain_burst(
+        world,
+        count,
+        &prefix,
+        Some(CommandBound { limit, text: bound }),
+    )
+    .await;
+}
+
+/// The longest a command of a domain burst may take to be answered, as the scenario wrote it.
+struct CommandBound {
+    limit: Duration,
+    text: String,
+}
+
+/// Create `count` domains through one session on the leader and record the leader's retained-log
+/// peak along the way.
+async fn create_domain_burst(
+    world: &mut ScenarioWorld,
+    count: usize,
+    prefix: &str,
+    bound: Option<CommandBound>,
+) {
     let leader = running_leader_node(world).await;
     let observer = world
         .fault_injection
@@ -8965,11 +9005,13 @@ async fn when_domains_are_created_in_a_burst(
             .unwrap_or_else(|error| panic!("failed to open burst client session: {error:#}"));
     for index in 0..count {
         nervix_primitives::task::consume_budget().await;
-        let name = burst_domain_name(&prefix, index);
+        let name = burst_domain_name(prefix, index);
+        let started = Instant::now();
         let outcome = client
             .execute(format!("CREATE DOMAIN {name};"))
             .await
             .unwrap_or_else(|error| panic!("creating domain '{name}' failed: {error:#}"));
+        let answered_after = started.elapsed();
         assert!(
             outcome.succeeded(),
             "creating domain '{name}' failed with {:?}: {}; diagnostics: {:?}",
@@ -8977,6 +9019,15 @@ async fn when_domains_are_created_in_a_burst(
             outcome.message,
             outcome.diagnostics,
         );
+        if let Some(bound) = &bound {
+            assert!(
+                answered_after <= bound.limit,
+                "creating domain '{name}' was answered after {answered_after:?}, beyond the {} \
+                 each command of the burst is allowed; leader retention: {:?}",
+                bound.text,
+                observer.raft_log_retention(),
+            );
+        }
         let retention = observer.raft_log_retention();
         if retention.retained_bytes > retention_peak.retained_bytes {
             retention_peak = retention;
@@ -9405,6 +9456,99 @@ async fn given_node_raft_log_head_is_saved_before_stop(world: &mut ScenarioWorld
         retention.last_log_index.max(retention.snapshot_index),
     );
 }
+
+#[given(expr = "node {string} raft log retention is saved")]
+fn given_node_raft_log_retention_is_saved(world: &mut ScenarioWorld, node_id: String) {
+    let node_id = expand_placeholders(world, &node_id);
+    let observer = world
+        .fault_injection
+        .consensus_observer(&crate::common::cluster::node_name(&node_id));
+    let retention = observer.raft_log_retention();
+    world.saved_raft_log_retentions.insert(node_id, retention);
+}
+
+/// Wait until the node both covers more of its log with a snapshot and has purged more of it than
+/// it had when its retention was saved.
+#[then(
+    expr = "within {string} node {string} has snapshotted and purged its raft log beyond its \
+            saved retention"
+)]
+async fn then_node_snapshotted_and_purged_beyond_saved_retention(
+    world: &mut ScenarioWorld,
+    duration: String,
+    node_id: String,
+) {
+    let node_id = expand_placeholders(world, &node_id);
+    let saved = world
+        .saved_raft_log_retentions
+        .get(&node_id)
+        .copied()
+        .verified("the scenario saved this node's raft log retention before the writes");
+    let observer = world
+        .fault_injection
+        .consensus_observer(&crate::common::cluster::node_name(&node_id));
+    let deadline = Instant::now()
+        + parse_duration_text(&duration).expect("step duration must be a valid duration");
+    loop {
+        nervix_primitives::task::consume_budget().await;
+        let retention = observer.raft_log_retention();
+        assert!(
+            retention.snapshot_index >= retention.purged_index,
+            "node '{node_id}' purged entries its snapshot does not cover: {retention:?}"
+        );
+        let snapshotted = retention.snapshot_index > saved.snapshot_index;
+        let purged = retention.purged_index > saved.purged_index;
+        if snapshotted && purged {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "within {duration} node '{node_id}' did not both take a new snapshot ({snapshotted}) \
+             and purge its covered log ({purged}): saved={saved:?} last={retention:?}"
+        );
+        nervix_primitives::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// Watch the node's log retention through an idle window: with no change to its log, snapshot or
+/// purge, nothing wakes its retention and it measures nothing. A window in which the log changed
+/// was not idle, and the next window is watched instead.
+#[then(expr = "node {string} wakes its raft log retention no more over {string} of idle")]
+async fn then_node_retention_stays_idle(
+    world: &mut ScenarioWorld,
+    node_id: String,
+    window: String,
+) {
+    let node_id = expand_placeholders(world, &node_id);
+    let node = crate::common::cluster::node_name(&node_id);
+    let idle = parse_duration_text(&window).expect("the idle window must be a valid duration");
+    let observer = world.fault_injection.consensus_observer(&node);
+    for _ in 0..IDLE_RETENTION_WINDOWS {
+        nervix_primitives::task::consume_budget().await;
+        let log_before = observer.raft_log_retention();
+        let counted_before = world.fault_injection.consensus_retention_counts(&node);
+        nervix_primitives::time::sleep(idle).await;
+        let counted_after = world.fault_injection.consensus_retention_counts(&node);
+        let log_after = observer.raft_log_retention();
+        if log_after != log_before {
+            continue;
+        }
+        assert_eq!(
+            counted_after, counted_before,
+            "node '{node_id}' woke or measured its raft log retention over {window} in which its \
+             log stayed {log_after:?}"
+        );
+        return;
+    }
+    panic!(
+        "node '{node_id}''s raft log changed in each of {IDLE_RETENTION_WINDOWS} windows of \
+         {window}, so none of them was idle"
+    );
+}
+
+/// How many windows the idle retention check watches before it gives up on finding one in which
+/// the node's log stayed unchanged.
+const IDLE_RETENTION_WINDOWS: usize = 5;
 
 #[then(
     expr = "within {string} the leader node has purged its covered raft log beyond stopped node \

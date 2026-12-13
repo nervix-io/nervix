@@ -1226,7 +1226,7 @@ node: node-1 (leader)
   node database: cache-bytes=33554432 journal-bytes=536870912 workers=4 max-open-files=900
   raft database: cache-bytes=33554432 journal-bytes=536870912 workers=4 max-open-files=900
   consensus events: capacity=256
-  consensus: append-batch-entries=256 outstanding-append-batches=16 outstanding-append-bytes=16777216 append-idle-bound=5s snapshot-transfer-timeout=30s membership-mutation-timeout=10s retention-interval=5s retention-admission-timeout=30s retention-admission-poll=50ms purge-batch-entries=1 api-channel-capacity=65536 notification-channel-capacity=65536 state-machine-channel-capacity=1024 api-batch-capacity=4096 snapshot-chunk-bytes=65536 replication-backoff=200ms replication-backoff-maximum=1s membership-step-down-delay=150ms replication-lag-threshold=20000
+  consensus: append-batch-entries=256 outstanding-append-batches=16 outstanding-append-bytes=16777216 append-idle-bound=5s snapshot-transfer-timeout=30s membership-mutation-timeout=10s retention-admission-timeout=30s purge-batch-entries=1 api-channel-capacity=65536 notification-channel-capacity=65536 state-machine-channel-capacity=1024 api-batch-capacity=4096 snapshot-chunk-bytes=65536 replication-backoff=200ms replication-backoff-maximum=1s membership-step-down-delay=150ms replication-lag-threshold=20000
   interconnect liveness: ping-interval=5s ping-timeout=2s 500ms probe-timeout=1s
   cluster identity: production
   trust root: <64 hexadecimal digits>

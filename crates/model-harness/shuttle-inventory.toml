@@ -429,6 +429,15 @@ checks = [
   "storage::chunk_shuttle_tests::shuttle_a_consumed_log_chunk_releases_its_charge_before_the_consumer_parks",
   "storage::working_set_shuttle_tests::shuttle_a_working_set_waiting_for_its_turn_leaves_room_for_source_control",
   "storage::working_set_shuttle_tests::shuttle_a_bulk_working_set_waiting_for_its_turn_leaves_room_for_snapshot_progress",
+  "storage::log_size::shuttle_tests::shuttle_a_removal_racing_the_read_of_a_waiting_mutation_ends_its_wait",
+  "storage::log_size::shuttle_tests::shuttle_one_removal_wakes_every_mutation_waiting_for_the_room_it_makes",
+  "storage::log_size::shuttle_tests::shuttle_a_removal_that_leaves_the_log_above_the_cap_keeps_its_mutation_waiting",
+  "storage::log_size::shuttle_tests::shuttle_a_waiting_mutation_its_caller_drops_leaves_no_subscription",
+  "retention::shuttle_tests::shuttle_a_crossing_racing_the_first_read_still_asks_for_a_snapshot",
+  "retention::shuttle_tests::shuttle_a_burst_of_appends_asks_for_one_snapshot_in_at_most_one_more_pass",
+  "retention::shuttle_tests::shuttle_a_snapshot_and_a_removal_during_a_pass_cost_exactly_one_more_measurement",
+  "retention::shuttle_tests::shuttle_a_snapshot_completed_racing_the_first_read_is_measured",
+  "retention::shuttle_tests::shuttle_retention_ends_when_raft_stops",
 ]
 name = "nervix-consensus"
 

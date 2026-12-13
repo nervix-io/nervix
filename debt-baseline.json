@@ -5,7 +5,7 @@
   "functions_over_complexity_30": 107,
   "non_aws_lc_crypto": 60,
   "testing_feature_struct_fields": 0,
-  "timer_expectations": 118,
+  "timer_expectations": 115,
   "branch_inversion_sites": [
     "nervix_interconnect::runtime_state::BranchCheckpointPage::removed",
     "nervix_interconnect::state_inspection::MaterializedPartitionFilter::excluded",
@@ -168,9 +168,6 @@
     "crates/connectors/kafka/src/topic/mod.rs | nervix_connector_kafka::topic::{impl}::hand_over_confirmed | async::sleep | Retries a QueueFull enqueue every millisecond because librdkafka frees the place after its callback. https://app.clickup.com/t/86bd9gmv4",
     "crates/connectors/kafka/src/topic/mod.rs | nervix_connector_kafka::topic::{impl}::hand_over_confirmed | async::timeout_at | Retries a QueueFull enqueue every millisecond because librdkafka frees the place after its callback. https://app.clickup.com/t/86bd9gmv4",
     "crates/connectors/pulsar/src/topic/ingestor.rs | nervix_connector_pulsar::topic::ingestor::{impl}::next_batch | async::sleep | An unassigned unit wakes to return an empty batch. The host can announce a partition assignment. https://app.clickup.com/t/86bd9gv0y",
-    "crates/consensus/src/lib.rs | nervix_consensus::{impl}::client_write | async::sleep | A mutation re-reads the retained log size until it is under the cap. https://app.clickup.com/t/86bd9grvy",
-    "crates/consensus/src/lib.rs | nervix_consensus::{impl}::client_write | async::timeout | A mutation re-reads the retained log size until it is under the cap. https://app.clickup.com/t/86bd9grvy",
-    "crates/consensus/src/retention.rs | nervix_consensus::retention::{impl}::run | async::interval | Retention pass re-reads the log's byte counters and the completed snapshot. https://app.clickup.com/t/86bd9grvy",
     "crates/interconnect/src/connection.rs | nervix_interconnect::connection::{impl}::run_slot | async::sleep | Waits before a pool slot dials again. The return of a kept member ends the wait early. https://app.clickup.com/t/86bd9guby",
     "crates/interconnect/src/connection/relay.rs | nervix_interconnect::connection::relay::{impl}::cancel_relay_until_resolved | async::sleep_until | A dropped delivery asks its receiver to cancel until the answer is terminal. https://app.clickup.com/t/86bd7cnbk",
     "crates/web-console/src/backup_dialog/archive_download.rs | nervix_web_console::backup_dialog::archive_download::{impl}::run | nervix_web_console::backup_dialog::browser::Browser::wait | Tries the archive download again after a refused attempt. https://app.clickup.com/t/86bd9gtxu",

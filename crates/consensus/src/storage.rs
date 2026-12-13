@@ -27,7 +27,7 @@ use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_execution::{Executor, MemoryClass, OrderedConsensusIo, Reservation};
 use nervix_primitives::sync::{
     Arc, OwnedSemaphorePermit, Semaphore, StdArc,
-    atomic::{AtomicBool, AtomicU64, Ordering},
+    atomic::{AtomicBool, Ordering},
     blocking::{Mutex, RwLock},
     watch,
 };
@@ -44,6 +44,10 @@ use openraft::{
 };
 use rkyv::{Archive, Deserialize, Serialize};
 use thiserror::Error;
+
+mod log_size;
+
+pub(crate) use log_size::LogSize;
 
 #[cfg(test)]
 use crate::apply_consensus_command;
@@ -110,7 +114,7 @@ const KEY_LAST_PURGED: &[u8] = b"last_purged";
 /// And Replication chapter states the convention.
 macro_rules! consensus_keyspace_name {
     ($role:literal) => {
-        concat!("raft_", "a436156830e0641c", "_", $role)
+        concat!("raft_", "ecc8e098e38ac573", "_", $role)
     };
 }
 
@@ -286,7 +290,7 @@ fn keyspace_options() -> KeyspaceCreateOptions {
 #[derive(Debug, Clone, Archive, Serialize, Deserialize)]
 #[repr(u8)]
 enum StateEncoding {
-    ClusterState = 85,
+    ClusterState = 86,
 }
 
 #[derive(Debug)]
@@ -838,12 +842,10 @@ pub(super) struct StoreState {
     snapshot: Keyspace,
     pub(super) state_machine: RwLock<StateMachineData>,
     pub(super) snapshots: SnapshotGenerations,
-    /// Appended entry bytes since the last completed snapshot, which is what the byte-based
-    /// snapshot cadence watches. Truncation leaves it high, so the cadence only ever fires early.
-    log_bytes_since_snapshot: AtomicU64,
-    /// Encoded value bytes held by the current Raft log. The ordered storage worker updates this
-    /// with each append, purge and truncation; opening the store rebuilds it from the log.
-    retained_log_bytes: AtomicU64,
+    /// The log's appended and retained bytes. The ordered storage worker counts each append,
+    /// purge and truncation there and announces what a waiter needs; opening the store rebuilds the
+    /// retained bytes from the log.
+    pub(super) log_size: LogSize,
     pub(super) applied_tx: watch::Sender<u64>,
     pub(super) schedule_tx: watch::Sender<u64>,
     pub(super) domain_tx: watch::Sender<u64>,
@@ -907,7 +909,7 @@ impl GenerationSeal {
             start: Bound::Unbounded,
             section_count: 0,
             total_bytes: 0,
-            log_bytes_at_open: inner.log_bytes_since_snapshot.load(Ordering::Relaxed),
+            log_bytes_at_open: inner.log_size.since_snapshot(),
             complete: false,
         })
     }
@@ -1076,15 +1078,11 @@ impl StoreInner {
 
     fn commit_append_batch(&self, batch: DurableBatch<'_>, encoded_bytes: u64) -> io::Result<()> {
         let retained_log_bytes = self
-            .retained_log_bytes
-            .load(Ordering::Relaxed)
-            .checked_add(encoded_bytes)
+            .log_size
+            .retained_after_append(encoded_bytes)
             .ok_or_else(|| io::Error::other(StorageFailure::Capacity))?;
         self.commit("append", batch)?;
-        self.retained_log_bytes
-            .store(retained_log_bytes, Ordering::Relaxed);
-        self.log_bytes_since_snapshot
-            .fetch_add(encoded_bytes, Ordering::Relaxed);
+        self.log_size.appended(retained_log_bytes, encoded_bytes);
         Ok(())
     }
 
@@ -1106,7 +1104,7 @@ impl StoreInner {
         Ok(removed_bytes)
     }
 
-    /// Commit one log removal and publish the resulting retained byte count.
+    /// Commit one log removal, then count and announce the resulting retained byte count.
     fn commit_log_removal(
         &self,
         operation: &str,
@@ -1114,13 +1112,11 @@ impl StoreInner {
         removed_bytes: u64,
     ) -> io::Result<()> {
         let retained_log_bytes = self
-            .retained_log_bytes
-            .load(Ordering::Relaxed)
-            .checked_sub(removed_bytes)
+            .log_size
+            .retained_after_removal(removed_bytes)
             .ok_or_else(|| io::Error::other(StorageFailure::InvalidState))?;
         self.commit(operation, batch)?;
-        self.retained_log_bytes
-            .store(retained_log_bytes, Ordering::Relaxed);
+        self.log_size.removed(retained_log_bytes);
         Ok(())
     }
 
@@ -1210,7 +1206,6 @@ impl StoreInner {
     /// The view is opened on the ordered consensus storage worker, so its records, applied index
     /// and membership belong to one committed revision. Each worker turn seals and synchronizes
     /// one section from that view, releasing its bulk reservation before the next turn.
-    #[allow(deprecated)] // until try_update is stabilized
     async fn seal_generation(&self) -> io::Result<SnapshotManifest> {
         let section_limit = self.executor.limits().snapshot_section_bytes.as_u64();
         let generation = self.snapshots.claim_generation();
@@ -1225,15 +1220,7 @@ impl StoreInner {
             let log_bytes_at_open = seal.log_bytes_at_open;
             let manifest = seal.into_manifest(generation);
             self.publish_manifest(manifest.clone(), None).await?;
-            #[allow(deprecated)] // until try_update is stabilized
-            self.log_bytes_since_snapshot
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
-                    current.checked_sub(log_bytes_at_open)
-                })
-                .assured(
-                    "one snapshot build runs at a time and appended-byte accounting only grows \
-                     while it seals",
-                );
+            self.log_size.sealed(log_bytes_at_open);
             Ok(manifest)
         }
         .await;
@@ -1558,6 +1545,7 @@ impl FjallStore {
         db: Database,
         executor: Executor,
         operations: crate::RaftOperationSettings,
+        retention: crate::RaftRetentionSettings,
         licensing: crate::LicensingEnvironment,
     ) -> io::Result<Self> {
         Self::open(
@@ -1566,6 +1554,7 @@ impl FjallStore {
             StorageFault::default(),
             ApplicationHold::default(),
             operations,
+            retention,
             licensing,
         )
         .await
@@ -1578,9 +1567,19 @@ impl FjallStore {
         fault: StorageFault,
         application_hold: ApplicationHold,
         operations: crate::RaftOperationSettings,
+        retention: crate::RaftRetentionSettings,
         licensing: crate::LicensingEnvironment,
     ) -> io::Result<Self> {
-        Self::open(db, executor, fault, application_hold, operations, licensing).await
+        Self::open(
+            db,
+            executor,
+            fault,
+            application_hold,
+            operations,
+            retention,
+            licensing,
+        )
+        .await
     }
 
     async fn open(
@@ -1589,8 +1588,10 @@ impl FjallStore {
         fault: StorageFault,
         application_hold: ApplicationHold,
         operations: crate::RaftOperationSettings,
+        retention: crate::RaftRetentionSettings,
         licensing: crate::LicensingEnvironment,
     ) -> io::Result<Self> {
+        let snapshot_byte_threshold = retention.snapshot_byte_threshold.value().as_u64();
         let licensing_environment = Arc::new(licensing);
         let admission = WorkingSetAdmission::new(&executor)?;
         let WorkingSet { reservation, turn } =
@@ -1677,8 +1678,10 @@ impl FjallStore {
                                 snapshot,
                                 state_machine: RwLock::new(empty_state),
                                 snapshots: generations,
-                                log_bytes_since_snapshot: AtomicU64::new(0),
-                                retained_log_bytes: AtomicU64::new(retained_log_bytes),
+                                log_size: LogSize::opened(
+                                    retained_log_bytes,
+                                    snapshot_byte_threshold,
+                                ),
                                 applied_tx: watch::channel(0).0,
                                 schedule_tx: watch::channel(0).0,
                                 domain_tx: watch::channel(0).0,
@@ -1760,14 +1763,19 @@ impl FjallStore {
             .await
     }
 
-    /// Appended entry bytes since the last completed snapshot.
-    pub(super) fn log_bytes_since_snapshot(&self) -> u64 {
-        self.inner.log_bytes_since_snapshot.load(Ordering::Relaxed)
-    }
-
     /// Encoded value bytes held by the current Raft log.
     pub(super) fn retained_log_bytes(&self) -> u64 {
-        self.inner.retained_log_bytes.load(Ordering::Relaxed)
+        self.inner.log_size.retained()
+    }
+
+    /// The log's size, and its announcements to retention and to a mutation waiting for room.
+    pub(super) fn log_size(&self) -> &LogSize {
+        &self.inner.log_size
+    }
+
+    /// Wait until the log retains at most `cap` bytes. The wait has no limit of its own.
+    pub(super) async fn retains_at_most(&self, cap: u64) {
+        self.inner.log_size.retains_at_most(cap).await;
     }
 
     /// What this node is keeping in snapshot storage.

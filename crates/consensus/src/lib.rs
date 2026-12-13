@@ -194,8 +194,8 @@ pub use settings::{
     RaftOperationError, RaftOperationSettings, RaftOperationValues, RaftRetainedLogCap,
     RaftRetentionBounds, RaftRetentionSettings, RaftSnapshotByteThreshold,
     RaftSnapshotEntryThreshold, RaftTimingError, RaftTimings, ReplicationBackoff,
-    ReplicationBackoffMaximum, RetentionAdmissionPoll, RetentionAdmissionTimeout,
-    RetentionInterval, SnapshotTransferTimeout, StateMachineChannelCapacity,
+    ReplicationBackoffMaximum, RetentionAdmissionTimeout, SnapshotTransferTimeout,
+    StateMachineChannelCapacity,
 };
 pub use snapshot::{SealedSnapshot, SnapshotRetention};
 mod storage;
@@ -2842,6 +2842,18 @@ struct ConsensusTestProbeState {
     lease_refusal: LeaseRefusal,
     membership_interruption: MembershipInterruption,
     append_submission_fault: AppendSubmissionFaults,
+    retention: Mutex<RetentionCounts>,
+}
+
+/// What this node's log retention did, as a test harness counts it.
+#[cfg(feature = "testing")]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct RetentionCounts {
+    /// Times the retention task woke after its first pass: a completed snapshot, a crossing of the
+    /// snapshot byte threshold or a finished removal woke it.
+    pub wakes: u64,
+    /// Measurements of the covered log, each a scan back from the completed snapshot.
+    pub measurements: u64,
 }
 
 #[cfg(feature = "testing")]
@@ -2881,6 +2893,11 @@ impl ConsensusTestProbe {
 
     pub fn storage_fault(&self) -> StorageFault {
         self.inner.storage_fault.clone()
+    }
+
+    /// What this node's log retention has done since the node started.
+    pub fn retention_counts(&self) -> RetentionCounts {
+        *self.inner.retention.lock()
     }
 
     /// Delay every completed consensus storage sync; a zero duration disables the delay.
@@ -3085,6 +3102,12 @@ trait AppendStreamOpenRecorder: Clone + Send + Sync + 'static {
     fn append_submission_fault(&self, _target: &ClusterNodeName) -> AppendSubmissionFault {
         AppendSubmissionFault::default()
     }
+
+    /// Count one wake of this node's log retention after its first pass.
+    fn record_retention_wake(&self) {}
+
+    /// Count one measurement of this node's covered log.
+    fn record_retention_measurement(&self) {}
 }
 
 impl AppendStreamOpenRecorder for () {
@@ -3132,6 +3155,22 @@ impl AppendStreamOpenRecorder for ConsensusTestProbe {
 
     fn membership_interruption(&self) -> MembershipInterruption {
         self.inner.membership_interruption.clone()
+    }
+
+    fn record_retention_wake(&self) {
+        let mut counts = self.inner.retention.lock();
+        counts.wakes = counts
+            .wakes
+            .checked_add(1)
+            .assured("a scenario's retention wakes fit in u64");
+    }
+
+    fn record_retention_measurement(&self) {
+        let mut counts = self.inner.retention.lock();
+        counts.measurements = counts
+            .measurements
+            .checked_add(1)
+            .assured("a scenario's covered-log measurements fit in u64");
     }
 }
 
@@ -3214,6 +3253,7 @@ impl Consensus {
             db,
             settings.executor.clone(),
             settings.operations,
+            settings.raft_retention,
             settings.licensing.clone(),
         )
         .await
@@ -3240,6 +3280,7 @@ impl Consensus {
             test_probe.storage_fault(),
             test_probe.inner.application_hold.clone(),
             settings.operations,
+            settings.raft_retention,
             settings.licensing.clone(),
         )
         .await
@@ -3391,6 +3432,7 @@ impl Consensus {
         let connectivity = append_stream_open_recorder.connectivity_fault();
         let lease_refusal = append_stream_open_recorder.lease_refusal();
         let membership_interruption = append_stream_open_recorder.membership_interruption();
+        let retention_recorder = append_stream_open_recorder.clone();
         let network = NetworkFactory {
             local_node_id: settings.node_id.clone(),
             interconnect: settings.interconnect.clone(),
@@ -3455,7 +3497,13 @@ impl Consensus {
         });
 
         let retention_task = nervix_primitives::task::spawn(
-            retention::RetentionTask::new(raft.clone(), store.clone(), retention).run(),
+            retention::RetentionTask::new(
+                raft.clone(),
+                store.clone(),
+                retention,
+                retention_recorder,
+            )
+            .run(),
         );
         let consensus = Self {
             inner: Arc::new(ConsensusState {
@@ -5767,16 +5815,13 @@ impl ConsensusState {
         let cap = self.raft_retention.retained_log_cap_bytes;
         if self.store.retained_log_bytes() > cap {
             let deadline = self.raft_retention.retention_admission_timeout;
-            let reclaimed = nervix_primitives::expect_lint!(nervix::undeclared_timer, "A mutation re-reads the retained log size until it is under the cap. https://app.clickup.com/t/86bd9grvy", timeout(deadline, async {
-                loop {
-                    nervix_primitives::task::consume_budget().await;
-                    nervix_primitives::expect_lint!(nervix::undeclared_timer, "A mutation re-reads the retained log size until it is under the cap. https://app.clickup.com/t/86bd9grvy", nervix_primitives::time::sleep(self.raft_retention.retention_admission_poll))
-                        .await;
-                    if self.store.retained_log_bytes() <= cap {
-                        return;
-                    }
-                }
-            }))
+            // The store announces every removal, and the wait subscribes before it reads the
+            // retained size, so the mutation proposes as soon as a purge or truncation makes room.
+            let reclaimed = nervix_primitives::declare_timer!(
+                deadline,
+                "A mutation waits for reclamation within the retention admission timeout",
+                timeout(deadline, self.store.retains_at_most(cap))
+            )
             .await;
             if reclaimed.is_err() {
                 return Err(Report::new(ConsensusError::LogRetentionSaturated {
@@ -9751,6 +9796,7 @@ mod tests {
             temp_database(),
             nervix_execution::Executor::default(),
             crate::RaftOperationSettings::default(),
+            crate::RaftRetentionSettings::default(),
             crate::LicensingEnvironment::default(),
         )
         .await?;
@@ -9851,6 +9897,7 @@ mod tests {
             temp_database(),
             nervix_execution::Executor::default(),
             crate::RaftOperationSettings::default(),
+            crate::RaftRetentionSettings::default(),
             crate::LicensingEnvironment::default(),
         )
         .await?;
@@ -13744,6 +13791,7 @@ mod tests {
             temp_database(),
             nervix_execution::Executor::default(),
             crate::RaftOperationSettings::default(),
+            crate::RaftRetentionSettings::default(),
             crate::LicensingEnvironment::default(),
         )
         .await
@@ -13798,6 +13846,7 @@ mod tests {
             temp_database(),
             nervix_execution::Executor::default(),
             crate::RaftOperationSettings::default(),
+            crate::RaftRetentionSettings::default(),
             crate::LicensingEnvironment::default(),
         )
         .await
@@ -13862,6 +13911,7 @@ mod durability_tests {
             database,
             nervix_execution::Executor::default(),
             crate::RaftOperationSettings::default(),
+            crate::RaftRetentionSettings::default(),
             crate::LicensingEnvironment::default(),
         )
         .await?;
