@@ -81,8 +81,8 @@ spec:
         pool: analytics
         role: data jobs
   initialClusterParameters:
-    replicaCount: 2
-  initialDefaultUserPasswordSecretRef:
+    runtimeStateReplicaCount: 2
+  initialUserPasswordSecretRef:
     name: nervix-initial-password
     key: password
   storage: 20Gi
@@ -172,14 +172,14 @@ To start a new cluster with other values, request them in `spec.initialClusterPa
 
 ```yaml
 spec:
-  initialDefaultUserPasswordSecretRef:
+  initialUserPasswordSecretRef:
     name: nervix-initial-password
     key: password
   initialClusterParameters:
-    replicaCount: 2
+    runtimeStateReplicaCount: 2
 ```
 
-`replicaCount` is `REPLICA_COUNT`: how many nodes besides its owner hold a replica of each piece of
+`runtimeStateReplicaCount` is `RUNTIME_STATE_REPLICA_COUNT`: how many nodes besides its owner hold a replica of each piece of
 runtime state. The operator commits the request while it initializes the cluster, after the
 bootstrap pod accepts the initial password and before the operator removes it. Running the bootstrap
 pod's own `nervix-cli`, it reads the committed values with `DESCRIBE CLUSTER` and commits every
@@ -192,7 +192,7 @@ and reports any refusal. The operator's ClusterRole lets it exec into pods for t
 `InitialClusterParametersCommitted` condition reports on the request: `Pending`, or `Uncommitted`
 with the refusal, while the cluster initializes; `Committed` once the request is committed;
 `ChangedAfterInitialization` when the request changes afterwards; and `InitializationNotRequested`
-for a cluster without `initialDefaultUserPasswordSecretRef`, which the operator does not initialize.
+for a cluster without `initialUserPasswordSecretRef`, which the operator does not initialize.
 The operator never changes an initialized cluster's parameters. Change them with `ALTER CLUSTER SET`,
 which `DESCRIBE CLUSTER` then reports with each node's running values.
 [Cluster Parameters](sizing.md#cluster-parameters) lists every parameter with its default and

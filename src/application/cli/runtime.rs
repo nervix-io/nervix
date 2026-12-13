@@ -34,7 +34,7 @@ use crate::{
 pub struct RuntimeArgs {
     #[arg(
         long = StateSnapshotInterval::NAME,
-        env = "NERVIX_STATE_SNAPSHOT_INTERVAL",
+        env = "NERVIX_RUNTIME_STATE_SNAPSHOT_INTERVAL",
         help = super::settings::parameter_seed_help(nervix_models::ClusterParameterKey::StateSnapshotInterval, "How often the owner of runtime state publishes a snapshot of it to its replicas")
     )]
     pub state_snapshot_interval: Option<HumanDuration>,
@@ -47,11 +47,11 @@ pub struct RuntimeArgs {
         )
     )]
     pub restore_staging_max_bytes: Option<HumanBytes>,
-    #[arg(long = StateInspectionMaxRows::NAME, env = "NERVIX_INSPECTION_MAX_ROWS", help = super::settings::capability_help::<StateInspectionMaxRows>("Maximum rows in one state inspection reply", StateInspectionMaxRows::default_value(&())))]
+    #[arg(long = StateInspectionMaxRows::NAME, env = "NERVIX_STATE_INSPECTION_MAX_ROWS", help = super::settings::capability_help::<StateInspectionMaxRows>("Maximum rows in one state inspection reply", StateInspectionMaxRows::default_value(&())))]
     pub inspection_max_rows: Option<NonZeroUsize>,
-    #[arg(long = StateInspectionMaxSections::NAME, env = "NERVIX_INSPECTION_MAX_SECTIONS", help = super::settings::capability_help::<StateInspectionMaxSections>("Maximum named Row sections in one state inspection reply", StateInspectionMaxSections::default_value(&())))]
+    #[arg(long = StateInspectionMaxSections::NAME, env = "NERVIX_STATE_INSPECTION_MAX_SECTIONS", help = super::settings::capability_help::<StateInspectionMaxSections>("Maximum named Row sections in one state inspection reply", StateInspectionMaxSections::default_value(&())))]
     pub inspection_max_sections: Option<NonZeroUsize>,
-    #[arg(long = StateInspectionReadTimeout::NAME, env = "NERVIX_INSPECTION_READ_TIMEOUT", help = super::settings::capability_help::<StateInspectionReadTimeout>("Elapsed deadline of one complete state inspection read", HumanDuration(StateInspectionReadTimeout::default_value(&()))))]
+    #[arg(long = StateInspectionReadTimeout::NAME, env = "NERVIX_STATE_INSPECTION_READ_TIMEOUT", help = super::settings::capability_help::<StateInspectionReadTimeout>("Elapsed deadline of one complete state inspection read", HumanDuration(StateInspectionReadTimeout::default_value(&()))))]
     pub inspection_read_timeout: Option<HumanDuration>,
     #[command(flatten)]
     pub data_plane: super::data_plane::DataPlaneArgs,

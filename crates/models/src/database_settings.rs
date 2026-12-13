@@ -56,10 +56,10 @@ pub trait DatabaseNamespace: std::fmt::Debug + Clone + Copy + PartialEq + Eq {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NodeDatabase;
 impl DatabaseNamespace for NodeDatabase {
-    const CACHE: &'static str = "database-cache-bytes";
-    const JOURNAL: &'static str = "database-journal-bytes";
-    const WORKERS: &'static str = "database-workers";
-    const MAX_OPEN_FILES: &'static str = "database-max-open-files";
+    const CACHE: &'static str = "node-database-cache-bytes";
+    const JOURNAL: &'static str = "node-database-journal-bytes";
+    const WORKERS: &'static str = "node-database-workers";
+    const MAX_OPEN_FILES: &'static str = "node-database-max-open-files";
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ConsensusDatabase;
@@ -317,7 +317,7 @@ mod tests {
         assert_eq!(
             *error.current_context(),
             DatabaseSettingsError {
-                setting: "database-max-open-files"
+                setting: "node-database-max-open-files"
             }
         );
         let error = DatabaseSettings::<ConsensusDatabase>::resolve(DatabaseSettingValues {

@@ -33,7 +33,7 @@ pub struct ShutdownArgs {
     pub shutdown_timeout: HumanDuration,
     #[arg(
         long = TaskGracePeriod::NAME,
-        env = "NERVIX_TASK_GRACE_PERIOD",
+        env = "NERVIX_SHUTDOWN_TASK_GRACE_PERIOD",
         default_value_t = HumanDuration(TaskGracePeriod::default_value(&())),
         help = "Time each listener or background task has to stop cooperatively"
     )]

@@ -481,7 +481,7 @@ Failover](./control-plane.md#planned-ownership-handoffs-and-failover).
 When a unit's owner is lost, the leader publishes the new owner together with a new generation
 for every branch of that unit. Other partitions keep their generations, saved checkpoints and
 recovery state, including when the moved unit belongs to a hard colocation group. The destination
-prepares the recovery within the committed `FORCED_RECOVERY_BUDGET`, five seconds by default: for
+prepares the recovery within the committed `OWNERSHIP_FORCED_RECOVERY_BUDGET`, five seconds by default: for
 each branch it collects the checkpoints of the generation being replaced from its own storage and
 from every other node the new schedule assigns the processor, and stages the newest valid one. A
 node that liveness ended is passed over; one that lives but has not answered when the budget passes
@@ -836,7 +836,7 @@ size of the checkpoint it restores, with the scratch guest's memory and table, t
 state-read memory while it runs. It never touches the instance that
 processes input, takes its execution lane, or advances a checkpoint. A render that fails or traps
 before the deadline reports its failure within that entry. It leaves the live instance, checkpoints
-and error arms alone. A page carries at most the node's `inspection-max-sections` guest sections.
+and error arms alone. A page carries at most the node's `state-inspection-max-sections` guest sections.
 An entry whose description alone exceeds the complete reply's bounds carries a failed description.
 A page ends before an entry that exceeds its remaining room and supplies a continuation.
 
@@ -866,7 +866,7 @@ out of the read. A continuation names the processor, the selection and the commi
 revision it was issued for; a resume after any later schedule change, such as a reset or a recovery
 that starts a new lifetime, is refused as `stale_continuation` rather than mixing lifetimes. Checkpoint
 progress inside the same lifetimes does not invalidate a continuation, because entries resume by
-branch fingerprint. A read over more entries than the node's `inspection-max-rows` capability, or
+branch fingerprint. A read over more entries than the node's `state-inspection-max-rows` capability, or
 than one session reply can hold, is refused as `invalid_limit`; a read without `LIMIT` returns at
 most that many entries and a continuation.
 

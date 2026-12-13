@@ -75,7 +75,7 @@ services:
       NERVIX_WEB_CONSOLE_ADVERTISE_ADDR: nervix-1:47420
       NERVIX_INTERCONNECT_ADVERTISE_ADDR: nervix-1:47395
       NERVIX_ALLOW_BOOTSTRAP: "true"
-      NERVIX_INIT_DEFAULT_USER_PASSWORD: ${CHAOS_PASSWORD:?CHAOS_PASSWORD is required}
+      NERVIX_INITIAL_USER_PASSWORD: ${CHAOS_PASSWORD:?CHAOS_PASSWORD is required}
     volumes:
       - node-1-data:/var/lib/nervix
       - ${CHAOS_TLS_DIR:?CHAOS_TLS_DIR is required}/ca.pem:/etc/nervix/interconnect/ca.pem:ro

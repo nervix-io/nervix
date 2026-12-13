@@ -88,9 +88,9 @@ Feature: Bounded execution and transient memory
   # once and eight of them hold one together on an eight-CPU node.
   @operator_code_runs_one_job_per_cpu @slots_8
   Scenario Outline: Slow operator code on an eight-CPU node runs one job for each CPU at once on <cluster_size> nodes
-    Given node-1 starts with cpu-count = 8
-    And node-2 starts with cpu-count = 8
-    And node-3 starts with cpu-count = 8
+    Given node-1 starts with node-cpu-count = 8
+    And node-2 starts with node-cpu-count = 8
+    And node-3 starts with node-cpu-count = 8
     And a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus commands
       """
@@ -156,9 +156,9 @@ Feature: Bounded execution and transient memory
   # delivered exactly once.
   @operator_code_uses_every_cpu_beside_control_work @slots_8
   Scenario Outline: A graph that uses every CPU of an eight-CPU node leaves consensus, statements and compiles responsive on <cluster_size> nodes
-    Given node-1 starts with cpu-count = 8
-    And node-2 starts with cpu-count = 8
-    And node-3 starts with cpu-count = 8
+    Given node-1 starts with node-cpu-count = 8
+    And node-2 starts with node-cpu-count = 8
+    And node-3 starts with node-cpu-count = 8
     And a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus commands
       """
@@ -252,9 +252,9 @@ Feature: Bounded execution and transient memory
   # once and eight of them hold one together on an eight-CPU node.
   @model_runs_one_per_cpu @slots_8
   Scenario Outline: Slow model runs on an eight-CPU node run one for each CPU at once on <cluster_size> nodes
-    Given node-1 starts with cpu-count = 8
-    And node-2 starts with cpu-count = 8
-    And node-3 starts with cpu-count = 8
+    Given node-1 starts with node-cpu-count = 8
+    And node-2 starts with node-cpu-count = 8
+    And node-3 starts with node-cpu-count = 8
     And a <cluster_size> node nervix cluster is started
     And node "node-1" has ONNX fixture resource directory "slow_model" with "models/slow_score.onnx" copied from fixture "slow_score.onnx"
     And the leader node is configured with these Plexus commands

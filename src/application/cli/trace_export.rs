@@ -30,7 +30,7 @@ use crate::application::cli_values::{HumanDuration, parse_trace_sample_ratio};
 pub struct TraceExportArgs {
     #[arg(
         long = TraceSampleRatio::NAME,
-        env = "NERVIX_OTEL_TRACE_SAMPLE_RATIO",
+        env = "NERVIX_NODE_TRACE_EXPORT_SAMPLE_RATIO",
         value_parser = parse_trace_sample_ratio,
         help = capability_help::<TraceSampleRatio>(
             "Share of root traces the node exports, parent-based, from 0 through 1",
@@ -40,7 +40,7 @@ pub struct TraceExportArgs {
     pub otel_trace_sample_ratio: Option<SampleRatio>,
     #[arg(
         long = TraceExportTimeout::NAME,
-        env = "NERVIX_OTEL_TRACE_EXPORT_TIMEOUT",
+        env = "NERVIX_NODE_TRACE_EXPORT_TIMEOUT",
         help = capability_help::<TraceExportTimeout>(
             "Limit on reaching the collector and on each export request",
             HumanDuration(TraceExportTimeout::DEFAULT),
@@ -49,7 +49,7 @@ pub struct TraceExportArgs {
     pub otel_trace_export_timeout: Option<HumanDuration>,
     #[arg(
         long = TraceExportInterval::NAME,
-        env = "NERVIX_OTEL_TRACE_EXPORT_INTERVAL",
+        env = "NERVIX_NODE_TRACE_EXPORT_INTERVAL",
         help = capability_help::<TraceExportInterval>(
             "Longest a span waits for its export batch; a full batch exports at once",
             HumanDuration(TraceExportInterval::DEFAULT),
@@ -58,7 +58,7 @@ pub struct TraceExportArgs {
     pub otel_trace_export_interval: Option<HumanDuration>,
     #[arg(
         long = TraceQueueCapacity::NAME,
-        env = "NERVIX_OTEL_TRACE_QUEUE_CAPACITY",
+        env = "NERVIX_NODE_TRACE_EXPORT_QUEUE_CAPACITY",
         help = capability_help::<TraceQueueCapacity>(
             "Spans the node holds for export; a span that finds the queue full is dropped",
             TraceQueueCapacity::DEFAULT,
@@ -67,7 +67,7 @@ pub struct TraceExportArgs {
     pub otel_trace_queue_capacity: Option<NonZeroU64>,
     #[arg(
         long = TraceExportBatchSpans::NAME,
-        env = "NERVIX_OTEL_TRACE_EXPORT_BATCH_SPANS",
+        env = "NERVIX_NODE_TRACE_EXPORT_BATCH_SPANS",
         help = capability_help::<TraceExportBatchSpans>(
             "Most spans one export request carries",
             TraceExportBatchSpans::DEFAULT,

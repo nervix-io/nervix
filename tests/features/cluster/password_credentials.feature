@@ -6,7 +6,7 @@ Feature: Bounded password credentials
     Then user "default" with password "nervix-test-password" is accepted by the HTTP and WebSocket listeners
     When these Plexus commands are executed through the client on the leader node
       """
-      ALTER CLUSTER SET PASSWORD_ITERATIONS = 210000;
+      ALTER CLUSTER SET USER_PASSWORD_PBKDF2_ITERATIONS = 210000;
       CREATE USER credential_user WITH PASSWORD 'created-password';
       """
     Then the last command output contains
@@ -34,8 +34,8 @@ Feature: Bounded password credentials
     And user "credential_user" with password "created-password" is accepted by the HTTP and WebSocket listeners
     When these Plexus commands are executed through the client on the leader node
       """
-      ALTER CLUSTER SET PASSWORD_ITERATIONS = 210001;
-      ALTER CLUSTER SET PASSWORD_ITERATIONS = 1;
+      ALTER CLUSTER SET USER_PASSWORD_PBKDF2_ITERATIONS = 210001;
+      ALTER CLUSTER SET USER_PASSWORD_PBKDF2_ITERATIONS = 1;
       CREATE USER changed_policy_user WITH PASSWORD 'x';
       CREATE USER long_password_user WITH PASSWORD 'test-password-0123456789-0123456789-0123456789-0123456789-0123456789-0123456789';
       """

@@ -23,7 +23,7 @@ use crate::application::scheduling::{ReplicaCount, SchedulingSettings};
 pub struct SchedulingArgs {
     #[arg(
         long = ReplicaCount::NAME,
-        env = "NERVIX_REPLICA_COUNT",
+        env = "NERVIX_RUNTIME_STATE_REPLICA_COUNT",
         help = super::settings::parameter_seed_help(nervix_models::ClusterParameterKey::ReplicaCount, "How many nodes besides its owner hold a replica of each piece of runtime state")
     )]
     pub replica_count: Option<usize>,

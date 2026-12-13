@@ -1492,8 +1492,8 @@ committed policy admits both members. The observations are:
 
 1. Before the kill, every node refuses the probe with a `handshake_failure` alert under the
    bootstrap `fips` policy, within 60 seconds.
-2. From the kill on, the controller commits `TLS_CIPHER_SUITES = ('fips',
-   'TLS13_CHACHA20_POLY1305_SHA256')` and `TLS_KEY_EXCHANGE_GROUPS = ('fips', 'X25519')` through the
+2. From the kill on, the controller commits `OUTWARD_TLS_CIPHER_SUITES = ('fips',
+   'TLS13_CHACHA20_POLY1305_SHA256')` and `OUTWARD_TLS_KEY_EXCHANGE_GROUPS = ('fips', 'X25519')` through the
    first survivor. It retries each unacknowledged attempt for up to 90 seconds, in the background,
    so the statement crosses the election and re-placement without changing their measured times. A
    change must be acknowledged while the killed leader is still down.
@@ -1982,7 +1982,7 @@ step's incarnations and timings and the refusal counts.
 The run proceeds in order:
 
 1. On a settled cluster, every node must run one committed parameter record holding
-   `NODE_UNAVAILABILITY_TIMEOUT = 10s` and `STATE_SNAPSHOT_INTERVAL = 30s`, the harness's
+   `NODE_UNAVAILABILITY_TIMEOUT = 10s` and `RUNTIME_STATE_SNAPSHOT_INTERVAL = 30s`, the harness's
    [committed policy](#committed-parameter-policy-in-the-harness), and a control canary must be
    acknowledged.
 2. The observed follower that owns execution stops gracefully. The survivors must agree on a
@@ -1991,7 +1991,7 @@ The run proceeds in order:
 3. The survivor leader commits the change:
 
    ```plexus
-   ALTER CLUSTER SET NODE_UNAVAILABILITY_TIMEOUT = 15s, STATE_SNAPSHOT_INTERVAL = 20s;
+   ALTER CLUSTER SET NODE_UNAVAILABILITY_TIMEOUT = 15s, RUNTIME_STATE_SNAPSHOT_INTERVAL = 20s;
    ```
 
    It must be acknowledged, and within 60 seconds both survivors must describe one later revision
@@ -3752,7 +3752,7 @@ A diagnostic image declares its selection, `deloxide`, `deloxide-order` or `delo
 the selection and revision in `manifest.json`. It requires the image to package
 `nervix-deadlock-report`, and it adds `compose.diagnostic.yaml` to the deployment. Every node then
 records its evidence in `deadlock/node-N/` of the run directory, mounted at
-`/var/lib/nervix-deadlock` and named by `NERVIX_DEADLOCK_EVIDENCE`, so the evidence outlives the
+`/var/lib/nervix-deadlock` and named by `NERVIX_DEADLOCK_EVIDENCE_DIRECTORY`, so the evidence outlives the
 node's container and volume. A fresh-cluster restore adds `compose.fresh-cluster.diagnostic.yaml`
 to its second project in the same way. Its nodes record their evidence in `deadlock/fresh-N/`, and
 the verdict below counts them beside the run's own nodes. Nothing else of the deployment, the

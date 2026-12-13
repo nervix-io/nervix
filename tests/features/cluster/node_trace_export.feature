@@ -1,6 +1,6 @@
 Feature: A node's own trace export follows its declared options alone
   A node exports its own traces once its collector endpoint is provisioned, through the
-  --otel-otlp-endpoint option or its environment twin, and the option outranks the twin. The
+  --node-trace-export-otlp-endpoint option or its environment twin, and the option outranks the twin. The
   node's trace export capabilities decide how it exports, and DESCRIBE CLUSTER shows them. No
   OpenTelemetry environment variable changes where a node sends its traces, what it sends or
   whether it starts.
@@ -35,11 +35,11 @@ Feature: A node's own trace export follows its declared options alone
       | 3            |
 
   Scenario Outline: Configured trace export capabilities are visible through inspection on a cluster of <cluster_size>
-    Given node-1 starts with otel-trace-sample-ratio = 0.25
-    And node-1 starts with otel-trace-export-timeout = 7s
-    And node-1 starts with otel-trace-export-interval = 2s
-    And node-1 starts with otel-trace-queue-capacity = 4096
-    And node-1 starts with otel-trace-export-batch-spans = 256
+    Given node-1 starts with node-trace-export-sample-ratio = 0.25
+    And node-1 starts with node-trace-export-timeout = 7s
+    And node-1 starts with node-trace-export-interval = 2s
+    And node-1 starts with node-trace-export-queue-capacity = 4096
+    And node-1 starts with node-trace-export-batch-spans = 256
     And a <cluster_size> node nervix cluster is started
     When these Plexus commands are executed through the client on node "node-1"
       """
@@ -47,7 +47,7 @@ Feature: A node's own trace export follows its declared options alone
       """
     Then the last command output contains
       """
-      otel-trace-sample-ratio=0.25 otel-trace-export-timeout=7s otel-trace-export-interval=2s otel-trace-queue-capacity=4096 otel-trace-export-batch-spans=256
+      node-trace-export-sample-ratio=0.25 node-trace-export-timeout=7s node-trace-export-interval=2s node-trace-export-queue-capacity=4096 node-trace-export-batch-spans=256
       """
 
     Examples:

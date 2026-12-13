@@ -98,7 +98,7 @@ async fn a_high_watermark_above_the_memory_limit_refuses_the_node_naming_both() 
     assert_eq!(*memory, NodeMemory::Configured(ByteUnit::Gibibyte(4)));
     assert_eq!(
         refused.current_context().to_string(),
-        "memory-high-watermark (8GiB) exceeds memory-limit (4GiB)"
+        "memory-high-watermark (8GiB) exceeds node-memory-limit (4GiB)"
     );
 }
 
@@ -300,7 +300,7 @@ async fn a_memory_limit_below_the_default_total_is_refused_naming_both_values() 
     let refused = refusal(&settings, &scratch.path().join("db"), scratch.path()).await;
     assert_eq!(
         refused.current_context().to_string(),
-        "memory-limit (384MiB) cannot hold the node's memory budgets of 406MiB"
+        "node-memory-limit (384MiB) cannot hold the node's memory budgets of 406MiB"
     );
     assert!(!scratch.path().join("db").exists());
 }

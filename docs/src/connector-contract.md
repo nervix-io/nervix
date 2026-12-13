@@ -2478,7 +2478,7 @@ The host tries an ingestor's transport again on one cadence, which the ingestor'
 `IngestorRetryCadence`: after a failed resume, a failed read, a requested reconnect, a failed
 acknowledgement, a failed rejection, and a failed service of a transport it holds while a payload
 waits. The cadence is the delivery mode's declared `RETRY POLICY`, or the node's reconnect policy
-(`runtime-reconnect-initial` and `runtime-reconnect-max`) for a mode that declares none, paced
+(`connector-reconnect-initial-delay` and `connector-reconnect-max-delay`) for a mode that declares none, paced
 ingestors included. Each wait is exactly the policy's, with no floor beneath it and no fixed retry
 beside it: the first failure waits `BACKOFF`, each further one waits longer up to `MAX`, and a
 misconfiguration follows the same growing waits. A successful connection alone does not reset the
