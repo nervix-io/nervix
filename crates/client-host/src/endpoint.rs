@@ -70,9 +70,8 @@ pub enum OpenRefusal {
     SchemaMismatch = 6,
     TooManyEndpoints = 7,
     SessionCapacityExhausted = 8,
-    NodeCapacityExhausted = 9,
-    InvalidLimits = 10,
-    InTransaction = 11,
+    InvalidLimits = 9,
+    InTransaction = 10,
 }
 
 impl From<ClientProducerRefusal> for OpenRefusal {
@@ -86,7 +85,6 @@ impl From<ClientProducerRefusal> for OpenRefusal {
             ClientProducerRefusal::SchemaMismatch => Self::SchemaMismatch,
             ClientProducerRefusal::TooManyProducers => Self::TooManyEndpoints,
             ClientProducerRefusal::SessionCapacityExhausted => Self::SessionCapacityExhausted,
-            ClientProducerRefusal::NodeCapacityExhausted => Self::NodeCapacityExhausted,
             ClientProducerRefusal::InvalidLimits => Self::InvalidLimits,
             ClientProducerRefusal::InTransaction => Self::InTransaction,
         }
@@ -104,7 +102,6 @@ impl From<EmitterOpenRefusal> for OpenRefusal {
             EmitterOpenRefusal::SchemaMismatch => Self::SchemaMismatch,
             EmitterOpenRefusal::TooManyConsumers => Self::TooManyEndpoints,
             EmitterOpenRefusal::SessionCapacityExhausted => Self::SessionCapacityExhausted,
-            EmitterOpenRefusal::NodeCapacityExhausted => Self::NodeCapacityExhausted,
             EmitterOpenRefusal::InvalidLimits => Self::InvalidLimits,
             EmitterOpenRefusal::InTransaction => Self::InTransaction,
         }

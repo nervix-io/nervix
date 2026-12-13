@@ -272,8 +272,8 @@ Clustered startup example:
 ```bash
 just server -- \
   --client-session-grpc-server-http-listen-addr 127.0.0.1:47391 \
-  --http-listen-addr 0.0.0.0:8080 \
-  --https-listen-addr 0.0.0.0:8443 \
+  --endpoint-http-listen-addr 0.0.0.0:8080 \
+  --endpoint-https-listen-addr 0.0.0.0:8443 \
   --client-session-grpc-server-http-advertise-addr 10.0.0.10:47391 \
   --cluster-id production \
   --node-id node-1 \
@@ -287,8 +287,8 @@ just server -- \
 
 Nervix uses separate listener addresses for plain and TLS server-side traffic:
 
-- `--http-listen-addr` for HTTP and WS
-- `--https-listen-addr` for HTTPS and WSS
+- `--endpoint-http-listen-addr` for HTTP and WS
+- `--endpoint-https-listen-addr` for HTTPS and WSS
 
 All internal node-to-node traffic uses one authenticated HTTP/2 listener. The CA, certificate, and
 private-key options are mandatory. Each node certificate must support both TLS server and client
