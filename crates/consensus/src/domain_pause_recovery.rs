@@ -114,6 +114,7 @@ impl AppliedConsensusCommand {
             domains_changed: changes.domains_changed,
             resources_changed: changes.resources_changed,
             transactions_changed: changes.transactions_changed,
+            placement_changed: changes.placement_changed,
         }
     }
 }

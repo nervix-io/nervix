@@ -36,6 +36,12 @@ use strum::IntoStaticStr;
 use thiserror::Error;
 
 mod authentication;
+mod branch_ownership;
+pub use branch_ownership::{
+    BranchActivitySource, BranchDecisionChange, BranchDecisionKind, BranchOwnershipAnswer,
+    BranchOwnershipRequest, BranchOwnershipResponse, BranchPartitionSubject, BranchPlaceMode,
+    BranchTableEntryWire, BranchTablePageRequest, BranchTablePublication,
+};
 pub mod backup;
 mod capability_publication;
 pub mod domain_stop;
@@ -1426,6 +1432,12 @@ impl Transport {
     /// Reports whether every outbound pool except bulk is ready for node traffic.
     pub fn is_connected_to(&self, node_id: &ClusterNodeName) -> bool {
         self.inner.is_connected_to(node_id)
+    }
+
+    /// Register before sending a request. Connection changes during the attempt already count
+    /// if the request fails and its caller has to wait for a usable link again.
+    pub fn connection_changes(&self) -> impl Future<Output = ()> + '_ {
+        self.inner.connection_changes()
     }
 
     pub async fn active_outbound_connections(&self) -> usize {

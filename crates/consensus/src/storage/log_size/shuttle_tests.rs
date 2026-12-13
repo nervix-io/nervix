@@ -1,16 +1,12 @@
-//! A mutation's wait for room in the consensus log, explored under Shuttle.
+//! The production retained-log wait under racing durable removals.
 //!
 //! Layer: test harness.
 //!
-//! - **Owns.** The invariants of the wait for room, however removals and the callers interleave
-//!   with it: it subscribes to removals before it reads the retained bytes, so a removal racing its
-//!   read still ends it; one removal wakes every waiter it makes room for; and a waiter its caller
-//!   drops leaves no subscription behind.
-//! - **Depends on.** The production log size and the model harness's Shuttle runner.
-//! - **Must not know.** Raft, durable storage, or what a waiting mutation proposes.
-//!
-//! The model has no clock. A wait that missed the removal it waits for would stay blocked after the
-//! model's last step, and Shuttle reports that as a deadlock.
+//! - **Owns.** The orderings of a size check and notifications from a removal: a removal racing
+//!   the read wakes every waiter, a removal that leaves the log above the cap keeps its waiter
+//!   waiting, and a waiter its caller drops leaves no subscription behind.
+//! - **Depends on.** The production retained-log owner and Shuttle.
+//! - **Must not know.** How Fjall deletes entries and makes them durable.
 
 #![cfg_attr(
     nervix_lint,
@@ -27,22 +23,53 @@ use nervix_primitives::{
     task,
 };
 
-use super::LogSize;
+use super::RetainedLogSize;
+
+#[test]
+fn shuttle_a_log_removal_racing_the_size_read_wakes_all_waiters() {
+    check_random_and_pct(|| {
+        nervix_primitives::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .assured("the modeled runtime needs no external resources")
+            .block_on(race_removals());
+    });
+}
+
+async fn race_removals() {
+    let size = Arc::new(RetainedLogSize::new(100));
+    let first = size.clone();
+    let first_waiter = task::spawn(async move {
+        first.wait_for_room(50).await;
+        assert!(first.bytes() <= 50);
+    });
+    let second = size.clone();
+    let second_waiter = task::spawn(async move {
+        second.wait_for_room(50).await;
+        assert!(second.bytes() <= 50);
+    });
+    size.removal_committed(75, 25);
+    task::yield_now().await;
+    size.removal_committed(50, 25);
+    first_waiter
+        .await
+        .assured("the first waiter reached the cap");
+    second_waiter
+        .await
+        .assured("the second waiter reached the cap");
+}
 
 const MODEL_TASKS_JOIN: &str =
     "Shuttle fails the whole execution when a model task panics, so no join observes one";
 
-/// A threshold these checks never reach: they append nothing.
-const SNAPSHOT_THRESHOLD: u64 = 1 << 20;
-
-/// The retained bytes above which a mutation waits, and what the log holds when a check starts.
+/// The retained bytes above which a waiter waits, and what the log holds when a check starts.
 const CAP: u64 = 100;
 const FULL: u64 = 200;
 
 /// Explores `model` on the modeled runtime.
 fn explore<Model>(model: impl Fn() -> Model + Send + Sync + 'static)
 where
-    Model: Future<Output = ()>,
+    Model: std::future::Future<Output = ()>,
 {
     check_random_and_pct(move || {
         nervix_primitives::runtime::Builder::new_current_thread()
@@ -53,73 +80,39 @@ where
     });
 }
 
-/// A log that holds more than the cap.
-fn full_log() -> Arc<LogSize> {
-    Arc::new(LogSize::opened(FULL, SNAPSHOT_THRESHOLD))
-}
-
-fn waiting_for_room(size: &Arc<LogSize>) -> task::JoinHandle<()> {
-    let size = size.clone();
-    task::spawn(async move { size.retains_at_most(CAP).await })
-}
-
 #[test]
-fn shuttle_a_removal_racing_the_read_of_a_waiting_mutation_ends_its_wait() {
+fn shuttle_a_removal_that_leaves_the_log_above_the_cap_keeps_its_waiter_waiting() {
     explore(|| async {
-        let size = full_log();
-        let waiting = waiting_for_room(&size);
-        size.removed(CAP);
-        waiting.await.assured(MODEL_TASKS_JOIN);
-        assert!(size.retained() <= CAP);
-    });
-}
-
-#[test]
-fn shuttle_one_removal_wakes_every_mutation_waiting_for_the_room_it_makes() {
-    explore(|| async {
-        let size = full_log();
-        let waiters = [
-            waiting_for_room(&size),
-            waiting_for_room(&size),
-            waiting_for_room(&size),
-        ];
-        size.removed(CAP / 2);
-        for waiting in waiters {
-            waiting.await.assured(MODEL_TASKS_JOIN);
-        }
-    });
-}
-
-#[test]
-fn shuttle_a_removal_that_leaves_the_log_above_the_cap_keeps_its_mutation_waiting() {
-    explore(|| async {
-        let size = full_log();
+        let size = Arc::new(RetainedLogSize::new(FULL));
         let room = Arc::new(AtomicBool::new(false));
         let waiting = {
             let size = size.clone();
             let room = room.clone();
             task::spawn(async move {
-                size.retains_at_most(CAP).await;
+                size.wait_for_room(CAP).await;
                 room.store(true, Ordering::SeqCst);
             })
         };
-        size.removed(FULL - 10);
+        size.removal_committed(FULL - 10, 10);
         task::yield_now().await;
         assert!(
             !room.load(Ordering::SeqCst),
             "a removal that leaves the log above the cap makes no room"
         );
-        size.removed(CAP);
+        size.removal_committed(CAP, FULL - 10 - CAP);
         waiting.await.assured(MODEL_TASKS_JOIN);
         assert!(room.load(Ordering::SeqCst));
     });
 }
 
 #[test]
-fn shuttle_a_waiting_mutation_its_caller_drops_leaves_no_subscription() {
+fn shuttle_a_waiter_its_caller_drops_leaves_no_subscription() {
     explore(|| async {
-        let size = full_log();
-        let waiting = waiting_for_room(&size);
+        let size = Arc::new(RetainedLogSize::new(FULL));
+        let waiting = {
+            let size = size.clone();
+            task::spawn(async move { size.wait_for_room(CAP).await })
+        };
         task::yield_now().await;
         waiting.abort();
         assert!(

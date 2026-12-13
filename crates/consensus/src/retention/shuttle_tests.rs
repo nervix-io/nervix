@@ -44,7 +44,7 @@ fn shuttle_a_crossing_racing_the_first_read_still_asks_for_a_snapshot() {
     explore(|| async {
         let node = Node::with_snapshot(None);
         let mut running = Running::start(&node, Answers::default());
-        node.log.appended(SNAPSHOT_THRESHOLD, SNAPSHOT_THRESHOLD);
+        node.append(SNAPSHOT_THRESHOLD);
         running.until(|steps| steps.snapshot_requests == 1).await;
         let steps = running.stop(&node).await;
         assert_eq!(steps.snapshot_requests, 1);
@@ -56,10 +56,8 @@ fn shuttle_a_burst_of_appends_asks_for_one_snapshot_in_at_most_one_more_pass() {
     explore(|| async {
         let node = Node::with_snapshot(Some(1));
         let mut running = Running::start(&node, Answers::default());
-        let mut retained = 0;
         for _ in 0..5 {
-            retained += SNAPSHOT_THRESHOLD / 4;
-            node.log.appended(retained, SNAPSHOT_THRESHOLD / 4);
+            node.append(SNAPSHOT_THRESHOLD / 4);
         }
         running.until(|steps| steps.snapshot_requests == 1).await;
         let steps = running.stop(&node).await;
@@ -89,7 +87,7 @@ fn shuttle_a_snapshot_and_a_removal_during_a_pass_cost_exactly_one_more_measurem
         );
         running.until(|steps| steps.measurements == [10]).await;
         node.complete_snapshot(20);
-        node.log.removed(0);
+        node.remove(10);
         gate.send_replace(true);
         running.until(|steps| steps.measurements.len() == 2).await;
         let steps = running.stop(&node).await;

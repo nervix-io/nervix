@@ -83,6 +83,7 @@ impl InterconnectRequest for RuntimeAdmissionRead {
     const NAME: &'static str = "raft_runtime_admission_read";
     const CLASS: PoolClass = PoolClass::Management;
     const SUBQUOTA: RequestSubquota = RequestSubquota::Admission;
+    const CAPACITY_NOTICE: bool = true;
 }
 
 #[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]

@@ -42,6 +42,11 @@ owner beginning to terminate leaves that set unchanged, while its loss or replac
 still invalidates the plan. The consensus publication fence independently checks the captured
 membership, cordons, node records and loss verdicts.
 
+Consensus announces changes to committed cordons, node records and loss verdicts through the
+placement-input watch. Node-record publication, runtime admission, failure detection and the
+loss judge use it to read the new committed facts. Membership and leadership come from the
+separate Raft topology watch.
+
 In practice, the control plane covers:
 
 - domain creation and selection

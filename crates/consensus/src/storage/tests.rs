@@ -7,6 +7,7 @@ mod keyspace_name_tests;
 mod licensing_tests;
 mod log_read_charge_tests;
 mod management_working_set_tests;
+mod placement_tests;
 mod schedule_record_tests;
 
 use std::{
@@ -1604,12 +1605,24 @@ async fn purge_and_truncation_recover_with_their_position_metadata() -> TestResu
 #[nervix_primitives::test]
 async fn retained_log_bytes_follow_purge_truncation_and_reopen_without_flushing() -> TestResult {
     let mut harness = Harness::new().await?;
+    let mut removals = harness.store.retained_log_size().subscribe_removals();
     harness.append(6).await?;
     let appended_bytes = harness.store.retained_log_bytes();
     assert!(appended_bytes > 0, "the appended log must occupy bytes");
+    assert_eq!(
+        removals.has_changed().ok(),
+        Some(false),
+        "appends need no removal notification"
+    );
 
     harness.store.purge(Harness::log_id(2)).await?;
     let purged_bytes = harness.store.retained_log_bytes();
+    assert_eq!(
+        removals.has_changed().ok(),
+        Some(true),
+        "a durable purge wakes subscribers"
+    );
+    removals.mark_unchanged();
     assert!(
         purged_bytes < appended_bytes,
         "purging entries must reduce retained bytes before a memtable flush"
@@ -1620,6 +1633,11 @@ async fn retained_log_bytes_follow_purge_truncation_and_reopen_without_flushing(
         .truncate_after(Some(Harness::log_id(4)))
         .await?;
     let truncated_bytes = harness.store.retained_log_bytes();
+    assert_eq!(
+        removals.has_changed().ok(),
+        Some(true),
+        "a durable truncation wakes subscribers"
+    );
     assert!(
         truncated_bytes < purged_bytes,
         "truncating entries must reduce retained bytes before a memtable flush"
@@ -1627,6 +1645,11 @@ async fn retained_log_bytes_follow_purge_truncation_and_reopen_without_flushing(
 
     let harness = harness.reopen().await?;
     assert_eq!(harness.store.retained_log_bytes(), truncated_bytes);
+    harness
+        .store
+        .retained_log_size()
+        .wait_for_room(truncated_bytes)
+        .await;
     Ok(())
 }
 
@@ -1870,7 +1893,7 @@ async fn a_generation_larger_than_bulk_memory_seals_one_budgeted_section_at_a_ti
             .await?;
     }
     source.append(RECORDS).await?;
-    let log_bytes_at_open = source.store.log_size().since_snapshot();
+    let log_bytes_at_open = source.store.snapshot_threshold().since_snapshot();
 
     let pause = source
         .store
@@ -1966,7 +1989,7 @@ async fn a_generation_larger_than_bulk_memory_seals_one_budgeted_section_at_a_ti
         .map_err(|_| "the snapshot did not reach its following section within 10 seconds")?;
     let concurrent_log_bytes = source
         .store
-        .log_size()
+        .snapshot_threshold()
         .since_snapshot()
         .checked_sub(log_bytes_at_open)
         .ok_or("the appended-byte counter must include its value at snapshot open")?;
@@ -1996,7 +2019,7 @@ async fn a_generation_larger_than_bulk_memory_seals_one_budgeted_section_at_a_ti
         "the complete generation must exceed the memory available to one node"
     );
     assert_eq!(
-        source.store.log_size().since_snapshot(),
+        source.store.snapshot_threshold().since_snapshot(),
         concurrent_log_bytes,
         "entries appended while the generation seals must count toward the next snapshot"
     );

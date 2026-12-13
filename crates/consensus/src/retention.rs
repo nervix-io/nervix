@@ -35,7 +35,7 @@ use tracing::{debug, info, warn};
 
 use crate::{
     AppendStreamOpenRecorder, NervixRaft,
-    storage::{FjallStore, LogSize},
+    storage::{FjallStore, RetainedLogSize, SnapshotThreshold},
 };
 
 /// What a node keeps of its Raft log, and when it snapshots.
@@ -214,10 +214,11 @@ async fn purge_covered_suffix(actions: &mut impl RetentionActions, snapshot_inde
     actions.purge(purge_upto).await
 }
 
-/// What a node announces to its retention: the store's announcements of its log size, and Raft's
-/// announcements of each completed snapshot.
+/// What a node announces to its retention: the store's announcements of its appended bytes
+/// crossing the snapshot threshold and of each durable removal, and Raft's announcements of each
+/// completed snapshot.
 struct NodeObservations<'a, Recorder> {
-    log: &'a LogSize,
+    threshold: &'a SnapshotThreshold,
     recorder: &'a Recorder,
     /// The index of the completed snapshot as Raft last announced it.
     snapshot_index: Option<u64>,
@@ -226,7 +227,7 @@ struct NodeObservations<'a, Recorder> {
     /// metrics would wake the task on every report, heartbeats included.
     snapshots: BoxStream<'a, Option<u64>>,
     threshold_crossings: watch::Receiver<()>,
-    removals: watch::Receiver<u64>,
+    removals: watch::Receiver<()>,
 }
 
 /// The index of the snapshot Raft has completed, as read once its announcements were subscribed to,
@@ -248,18 +249,19 @@ impl<'a, Recorder> NodeObservations<'a, Recorder> {
     /// Subscribe to the store's announcements, then to Raft's through `snapshots`, which reads the
     /// completed snapshot only once it subscribed. Nothing is read before every subscription.
     fn begin(
-        log: &'a LogSize,
+        threshold: &'a SnapshotThreshold,
+        retained: &RetainedLogSize,
         recorder: &'a Recorder,
         snapshots: impl FnOnce() -> SnapshotAnnouncements<'a>,
     ) -> Self {
-        let threshold_crossings = log.threshold_crossings();
-        let removals = log.removals();
+        let threshold_crossings = threshold.threshold_crossings();
+        let removals = retained.subscribe_removals();
         let SnapshotAnnouncements {
             completed,
             following,
         } = snapshots();
         Self {
-            log,
+            threshold,
             recorder,
             snapshot_index: completed,
             snapshots: following,
@@ -294,12 +296,12 @@ impl<Recorder: AppendStreamOpenRecorder> RetentionObservations for NodeObservati
     }
 
     fn reached_snapshot_threshold(&self) -> bool {
-        self.log.reached_snapshot_threshold()
+        self.threshold.reached_snapshot_threshold()
     }
 
     async fn changed(&mut self) -> Option<Woken> {
-        const STORE_ANNOUNCES: &str = "the log size keeps the sender of every receiver it hands \
-                                       out, and retention borrows it for as long as it runs";
+        const STORE_ANNOUNCES: &str = "the store keeps the sender of every receiver it hands out, \
+                                       and retention borrows it for as long as it runs";
         let announced = nervix_primitives::select! {
             completed = self.snapshots.next() => Announced::Snapshot(completed),
             crossed = self.threshold_crossings.changed() => {
@@ -349,7 +351,7 @@ impl<Recorder: AppendStreamOpenRecorder> RetentionActions for NodeActions<'_, Re
             return Core::Stopped;
         }
         info!(
-            bytes = self.store.log_size().since_snapshot(),
+            bytes = self.store.snapshot_threshold().since_snapshot(),
             "raft snapshot requested by the retained byte threshold"
         );
         Core::Running
@@ -403,10 +405,12 @@ impl<Recorder: AppendStreamOpenRecorder> RetentionTask<Recorder> {
     }
 
     pub(crate) async fn run(self) {
-        let mut observations =
-            NodeObservations::begin(self.store.log_size(), &self.recorder, || {
-                SnapshotAnnouncements::of(&self.raft)
-            });
+        let mut observations = NodeObservations::begin(
+            self.store.snapshot_threshold(),
+            self.store.retained_log_size(),
+            &self.recorder,
+            || SnapshotAnnouncements::of(&self.raft),
+        );
         let mut actions = NodeActions {
             raft: &self.raft,
             store: &self.store,

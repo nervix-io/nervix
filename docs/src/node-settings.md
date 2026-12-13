@@ -20,9 +20,10 @@ its properties. Cluster parameters have one committed Raft record, seeded at the
 and changed through `ALTER CLUSTER SET`. Every admitted node announces its
 [node record](#the-node-record), which holds its resolved capability claim, through Raft.
 
-Runtime admission and failed committed-runtime installation share the configured
-`--control-plane-runtime-state-retry-interval`, 500ms by default. Committed schedule and domain
-updates can wake an installation retry sooner, and success ends that cadence.
+Runtime admission starts when the node's record commits and a quorum confirms the read of the
+cluster state. A failed local runtime installation retries at
+`--control-plane-runtime-state-retry-interval`, 500ms by default. Schedule, domain and resource
+updates can wake a failed installation sooner.
 
 Canonical Kafka start admission derives its deadline from the interconnect checkpoint-transfer
 contract. Selecting and durably adopting a start cut waits for that transfer, so it shares the
@@ -495,18 +496,20 @@ polling and readiness propagation are committed cluster parameters. Their defaul
 `ALTER CLUSTER SET`. New operations capture the current committed values at their owning
 admission boundary. An expired forced-recovery budget fails that recovery attempt: the schedule is
 not published, every replica keeps its state, and the next scheduling pass prepares the recovery
-again. The initial membership, scheduling, health and resource pass delays derive from the gossip
-round. Derived values have no independent flag.
+again. The initial membership and scheduling pass delays derive from the gossip round. Failure
+detection starts its first health round immediately. Derived values have no independent flag.
 
 Local transaction-application and gate release/engagement retries, clock-progress delivery,
-clock authority reassignment, backup retries and restore conversion admission have their own
+backup retries and restore conversion admission have their own
 `--control-plane-*` capabilities. Their defaults are 100ms for transaction application and for
-gate release and engagement, 200ms for clock progress and for clock authority reassignment
-(`--control-plane-domain-clock-authority-retry-interval`), 50ms for backups, and a 30s restore
+gate release and engagement, 200ms for clock progress, 50ms for backups, and a 30s restore
 conversion wait retried every 50ms. A change to the Raft heartbeat changes none of them.
-`--control-plane-runtime-state-retry-interval` keeps runtime admission, installation and node
-capability publication retries at 500ms by default, independently of the Raft heartbeat. A node
-may tune that retry without changing the cluster's consensus prerequisite.
+Clock authority reassignment wakes on changes in consensus, membership and committed domain
+state. See [Domain Clock](./domain-clock.md) for clock moves and progress delivery.
+`--control-plane-runtime-state-retry-interval` paces retries of a failed local runtime installation.
+The application barrier still uses half the interval while it waits for other nodes to report
+preparation and readiness. A node can tune this interval independently of the Raft heartbeat
+without changing the cluster's consensus prerequisite.
 Completion probes use one Raft heartbeat. A stopping node's cordon release keeps four heartbeats
 and its leader observation uses one tenth of a heartbeat. Those two ratios are hidden tunables
 that [Desired Placement 06](https://app.clickup.com/t/86bd72dnh) deletes along with the

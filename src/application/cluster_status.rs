@@ -141,6 +141,9 @@ fn render_cluster_schedule_lines(
         // such as a schema, has no units and one line that names no node.
         for placed in scheduled.nodes() {
             let node = placed.node;
+            if node.kind() == nervix_models::ModelKind::Parametrizer {
+                continue;
+            }
             if !node.kind().is_schedulable() {
                 lines.push(format!(
                     "- domain={} kind={} name={} owner=- replicas=-",

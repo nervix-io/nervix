@@ -143,6 +143,7 @@ mod authentication;
 mod automatic_schedule;
 mod background_task;
 mod backup;
+mod branch_ownership;
 mod cli;
 #[cfg(not(feature = "turmoil"))]
 mod cli_completions;
@@ -1691,7 +1692,6 @@ impl Application {
             NodeLossJudge {
                 proposer: consensus.proposer(),
                 cluster: cluster.clone(),
-                cadence: health_interval,
                 shutdown: shutdown.clone(),
             }
             .spawn(),
@@ -1707,7 +1707,6 @@ impl Application {
                 consensus: consensus.observer(),
                 local_node_id: node_id,
                 awaiting_initial_bootstrap_peer: has_bootstrap_candidates,
-                startup_delay,
                 cadence: health_interval,
                 shutdown: shutdown_coordinator.runtime_support_token(),
                 fault_injection: fault_injection.clone(),
@@ -1743,7 +1742,7 @@ impl Application {
                 schedule_shutdown,
                 schedule_service.inner.runtime_admission.retry_interval(),
             )
-            .run(None, |mut announced_parameters| {
+            .run(Some((&consensus_for_schedule, &cluster_for_schedule)), None, |mut announced_parameters| {
                 let events = &parameter_events;
                 let cluster = &cluster_for_schedule;
                 let consensus = &consensus_for_schedule;
@@ -2001,6 +2000,7 @@ impl Application {
         service.register_mqtt_session_retirement_service(shutdown.clone())?;
         service.register_wasm_state_recovery_interconnect_handler()?;
         service.register_partition_transition_handler()?;
+        service.register_branch_ownership_handler()?;
         service.register_stopping_node_drain_handler()?;
         service.register_wasm_state_recovery_coordinator(shutdown.clone());
         service.register_partition_transition_retirement(shutdown.clone());

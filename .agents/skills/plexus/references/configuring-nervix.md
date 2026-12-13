@@ -342,7 +342,8 @@ current connection, retry and deadline limits.
 - For Pulsar receipt deadlines and the final wait after `NO ACK` acceptance, read
   [Emitters → Pulsar](../../../../docs/src/emitters.md#pulsar) and
   [Finishing an emitter](../../../../docs/src/connector-contract.md#finishing-an-emitter).
-- For RabbitMQ consumer modes, per-instance prefetch, settlement, metadata and sorted headers, read
+- For RabbitMQ consumer modes, per-instance prefetch, the `NO ACK` window the client's `INGESTOR`
+  block sets with `no_ack_buffer_messages`, settlement, metadata and sorted headers, read
   [Ingestors → RabbitMQ](../../../../docs/src/ingestors.md#rabbitmq). For queue/default-exchange
   shorthand, named-exchange routing, `MANDATORY`, persistence, timestamp and typed properties, read
   [Emitters → RabbitMQ](../../../../docs/src/emitters.md#rabbitmq). Keep consumer acknowledgements,
@@ -934,6 +935,9 @@ Choose checks relevant to the configured graph:
   `does not exist` refusal means the cluster has no such domain, not that the node restarted.
 - `nervix-cli --domain <domain> domain-clock` follows that clock from a shell until Ctrl-C, or until
   the server ends the attachment, printing the attach reply, state changes, and tick lines.
+- When a clock loses its owner, first check cluster leadership and the domain's status. A refused
+  clock move waits for the event that lets the leader try again. See
+  [Domain Clock](../../../../docs/src/domain-clock.md) for authority recovery and progress delivery.
 - A host using the shared C binding executes attach and detach through `nx_session_execute`, reads
   the clock the attach reported, generation and paced mapping included, with
   `nx_session_domain_clock` before it uses a tick, and reads later states and ticks with

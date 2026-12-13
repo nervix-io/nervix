@@ -12,7 +12,7 @@ use super::model::{Answers, Node, Running, SNAPSHOT_THRESHOLD};
 async fn a_crossing_asks_for_one_snapshot_per_completed_snapshot_and_each_snapshot_is_measured() {
     let node = Node::with_snapshot(None);
     let mut running = Running::start(&node, Answers::default());
-    node.log.appended(SNAPSHOT_THRESHOLD, SNAPSHOT_THRESHOLD);
+    node.append(SNAPSHOT_THRESHOLD);
     running.until(|steps| steps.snapshot_requests == 1).await;
 
     // The build completed while the threshold is still reached, so the next one is asked for.
@@ -26,7 +26,7 @@ async fn a_crossing_asks_for_one_snapshot_per_completed_snapshot_and_each_snapsh
     );
 
     // A seal that left the appended bytes below the threshold asks for nothing more.
-    node.log.sealed(SNAPSHOT_THRESHOLD);
+    node.seal(SNAPSHOT_THRESHOLD);
     node.complete_snapshot(2);
     running.until(|steps| steps.measurements == [1, 2]).await;
     let steps = running.stop(&node).await;
@@ -50,7 +50,7 @@ async fn a_failed_measurement_is_not_retried_until_a_removal_or_a_snapshot_chang
         "a failed measurement purges nothing"
     );
 
-    node.log.removed(0);
+    node.remove(10);
     let steps = running
         .until(|steps| steps.measurements == [5, 5] && steps.purges == [3])
         .await;
@@ -73,7 +73,7 @@ async fn a_snapshot_and_a_removal_announced_during_a_pass_cost_one_more_measurem
     );
     running.until(|steps| steps.measurements == [10]).await;
     node.complete_snapshot(20);
-    node.log.removed(0);
+    node.remove(10);
     gate.send_replace(true);
     running.until(|steps| steps.measurements.len() == 2).await;
     let steps = running.stop(&node).await;
@@ -84,7 +84,7 @@ async fn a_snapshot_and_a_removal_announced_during_a_pass_cost_one_more_measurem
 #[nervix_primitives::test]
 async fn a_snapshot_request_a_stopped_raft_refuses_ends_retention() {
     let node = Node::with_snapshot(None);
-    node.log.appended(SNAPSHOT_THRESHOLD, SNAPSHOT_THRESHOLD);
+    node.append(SNAPSHOT_THRESHOLD);
     let running = Running::start(
         &node,
         Answers {

@@ -121,7 +121,7 @@ impl NatsClientOptions {
         self.options = self
             .options
             .max_receive_bytes(self.max_message_size, move |error| {
-                receive_stop.stop(nervix_connector::ClientReceiveLimitExceeded {
+                receive_stop.stop(nervix_connector::ClientReceiveLimitExceeded::Frame {
                     required: error.required,
                     maximum: error.maximum,
                 });

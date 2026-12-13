@@ -246,7 +246,7 @@ mod endpoint_intake;
 mod engine_settings;
 mod entity_label_descriptions;
 mod entity_swap_failure;
-mod generated_http_payloads;
+mod generated_payloads;
 mod held_memory;
 mod http_transport;
 mod iceberg_delivery;
@@ -291,6 +291,7 @@ mod process_cluster;
 mod processor_state_inspection;
 mod pulsar_delivery;
 mod pulsar_emission;
+mod pulsar_frame_limit;
 mod pulsar_metadata;
 mod pulsar_outcomes;
 mod pulsar_producers;
@@ -299,6 +300,7 @@ mod pulsar_subscription_types;
 mod pulsar_subscriptions;
 mod rabbitmq_access;
 mod rabbitmq_envelope;
+mod rabbitmq_no_ack_window;
 mod rabbitmq_properties;
 mod redis_tls;
 mod relay_partitions;
@@ -895,7 +897,7 @@ struct ScenarioWorld {
     /// Native and console consumers and the Arrow attempts they received.
     consumers: client_consumers::ScenarioConsumers,
     /// The distinct-tenant payloads the last generating step posted and no assertion has received.
-    generated_payloads: generated_http_payloads::GeneratedPayloads,
+    generated_payloads: generated_payloads::GeneratedPayloads,
     /// The authentication counts one node exported before a scenario's attempts, which its
     /// assertions compare the node's later counts with.
     client_authentication_baseline: client_traffic::AuthenticationBaseline,
@@ -1599,6 +1601,20 @@ async fn configure_stallable_tcp_endpoint(
     endpoint_key: &str,
     placeholder: &str,
 ) {
+    configure_stallable_tcp_endpoint_sending_through(world, name, endpoint_key, placeholder, None)
+        .await;
+}
+
+/// A stallable endpoint named `name` in front of `endpoint_key`, whose address replaces the
+/// dependency's in `placeholder`. With `send_buffer`, its connections to its clients send through
+/// a socket buffer of that many bytes.
+async fn configure_stallable_tcp_endpoint_sending_through(
+    world: &mut ScenarioWorld,
+    name: &str,
+    endpoint_key: &str,
+    placeholder: &str,
+    send_buffer: Option<u32>,
+) {
     let endpoint = world
         .dependencies
         .endpoints()
@@ -1613,9 +1629,12 @@ async fn configure_stallable_tcp_endpoint(
     let target_port = endpoint_url
         .port()
         .unwrap_or_else(|| panic!("{name} endpoint '{endpoint}' has no explicit port"));
-    let proxy = match name {
-        "pulsar" => StallableTcpProxy::start_pulsar(target_host, target_port).await,
-        _ => StallableTcpProxy::start(target_host, target_port).await,
+    let proxy = match (name, send_buffer) {
+        ("pulsar", _) => StallableTcpProxy::start_pulsar(target_host, target_port).await,
+        (_, Some(bytes)) => {
+            StallableTcpProxy::start_with_send_buffer(target_host, target_port, bytes).await
+        }
+        (_, None) => StallableTcpProxy::start(target_host, target_port).await,
     }
     .unwrap_or_else(|error| panic!("failed to start {name} stallable TCP endpoint: {error}"));
     endpoint_url
@@ -1729,6 +1748,13 @@ fn when_controlled_nats_endpoint_advertises_maximum(world: &mut ScenarioWorld, b
 #[when(expr = "the controlled NATS endpoint holds what each client sends after {int} publishes")]
 fn when_controlled_nats_endpoint_holds_after(world: &mut ScenarioWorld, publishes: usize) {
     controlled_nats_endpoint(world).hold_after(publishes);
+}
+
+/// Each client connected through the endpoint receives one message of `bytes` bytes beside what
+/// the server sends, as a server whose message is larger than the client takes.
+#[when(expr = "the controlled NATS endpoint sends each connected client a message of {int} bytes")]
+fn when_controlled_nats_endpoint_sends_message(world: &mut ScenarioWorld, bytes: usize) {
+    controlled_nats_endpoint(world).send_each_client_a_message(bytes);
 }
 
 #[when("the controlled NATS endpoint drops replies after its next publish")]
@@ -2083,6 +2109,24 @@ async fn then_the_stallable_endpoint_accepted_connection_after(
         humantime::format_duration(measured),
         humantime::format_duration(minimum)
     );
+}
+
+/// A client that stopped opens no other connection through the endpoint: the step holds the
+/// endpoint to the connections it accepted so far. That connection must never arrive, so the window
+/// only strengthens the assertion.
+#[then(expr = "the stallable endpoint {string} accepts no further connection within {string}")]
+async fn then_the_stallable_endpoint_accepts_no_further_connection(
+    world: &mut ScenarioWorld,
+    name: String,
+    window: String,
+) {
+    let accepted = world
+        .stallable_tcp_proxies
+        .get(&name)
+        .unwrap_or_else(|| panic!("no endpoint '{name}' was stood"))
+        .accepted_connections()
+        .len();
+    then_the_stallable_endpoint_accepts_no_connection_beyond(world, name, accepted, window).await;
 }
 
 /// A client that keeps a fixed number of connections to the endpoint opens no other one. That
@@ -10264,7 +10308,7 @@ async fn when_wasm_processor_state_is_reset_for_branch(
     let branch = wasm_state_reset_branch(step);
     reset_wasm_processor_branch(world, processor, branch)
         .await
-        .unwrap_or_else(|error| panic!("WASM processor state reset failed: {error}"));
+        .unwrap_or_else(|error| panic!("WASM processor state reset failed: {error:#}"));
 }
 
 #[when(expr = "WASM processor {string} state reset for branch fails")]
@@ -18895,6 +18939,56 @@ async fn given_next_domain_clock_authority_proposal_is_rejected(
         ));
 }
 
+#[when(expr = "node {string} records a departed clock owner for domain {string}")]
+async fn when_a_departed_clock_owner_is_recorded(
+    world: &mut ScenarioWorld,
+    node: String,
+    domain: String,
+) {
+    let node = crate::common::cluster::node_name(&expand_placeholders(world, &node));
+    let domain = nervix_models::DomainName::parse(&expand_placeholders(world, &domain))
+        .assured("the scenario domain is a valid name");
+    world
+        .fault_injection
+        .assign_clock_to_departed_node(&node, domain)
+        .await
+        .unwrap_or_else(|error| panic!("could not record the departed clock owner: {error:#}"));
+}
+
+#[then(
+    expr = "within {string} node {string} records a live clock owner for domain {string} after \
+            its refused proposal"
+)]
+async fn then_refused_clock_owner_is_replaced(
+    world: &mut ScenarioWorld,
+    duration: String,
+    node: String,
+    domain: String,
+) {
+    let limit = parse_duration_text(&duration).assured("the scenario duration is valid");
+    let node = crate::common::cluster::node_name(&expand_placeholders(world, &node));
+    let domain = nervix_models::DomainName::parse(&expand_placeholders(world, &domain))
+        .assured("the scenario domain is a valid name");
+    let replacement = nervix_primitives::time::timeout(
+        limit,
+        world
+            .fault_injection
+            .wait_for_live_clock_owner(&node, &domain),
+    )
+    .await;
+    assert!(
+        !world
+            .fault_injection
+            .domain_clock_authority_proposal_rejection_is_armed(&node),
+        "the clock move did not exercise its armed refusal"
+    );
+    assert!(
+        replacement.is_ok(),
+        "node '{node}' did not commit a live clock owner for '{domain}' within {limit:?} after \
+         the refusal"
+    );
+}
+
 #[then(
     expr = "within {string} domain clock progress for domain {string} reaches the delivery pause"
 )]
@@ -25656,7 +25750,7 @@ impl UnacknowledgedSourceFixture {
             Self::Pulsar => {
                 r#"
       CREATE PULSAR CLIENT unacknowledged_client CONFIG {
-        'addr' = '{{pulsar_addr}}'
+        'addr' = '{{pulsar_addr}}', 'max_message_size' = 1048576
       };"#
             }
             Self::RabbitMq => {
@@ -31745,6 +31839,70 @@ async fn then_cluster_observability_metric_eventually_totals(
     );
 }
 
+/// Count a branch owner's existing metric without requiring a public way to name that owner.
+/// A stopped node is excluded because its metrics endpoint has closed.
+#[then(
+    expr = "cluster observability metric {string} across nodes except {string} with labels \
+            eventually totals {int}"
+)]
+async fn then_surviving_cluster_observability_metric_eventually_totals(
+    world: &mut ScenarioWorld,
+    metric_name: String,
+    excluded_node: String,
+    expected: i64,
+    #[step] step: &Step,
+) {
+    let excluded_node = expand_placeholders(world, &excluded_node);
+    let expanded = expand_placeholders(world, docstring(step));
+    let labels = expanded
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    let expected: f64 = expected.approx_into();
+    let mut observed = BTreeMap::new();
+    let outcome =
+        nervix_primitives::time::timeout(common::status_request::STATUS_WAIT_BUDGET, async {
+            loop {
+                nervix_primitives::task::consume_budget().await;
+                observed.clear();
+                let mut total = 0.0;
+                let mut exposed = false;
+                for node in world
+                    .cluster()
+                    .node_ids()
+                    .into_iter()
+                    .filter(|node| node != &excluded_node)
+                {
+                    nervix_primitives::task::consume_budget().await;
+                    let value = world
+                        .cluster()
+                        .sum_declared_observability_metric(&node, &metric_name, &labels)
+                        .await
+                        .unwrap_or_else(|error| {
+                            panic!("node '{node}' did not report '{metric_name}': {error}")
+                        });
+                    if let Some(value) = value {
+                        exposed = true;
+                        total += value;
+                    }
+                    observed.insert(node, value);
+                }
+                if exposed && total == expected {
+                    break;
+                }
+                nervix_primitives::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await;
+    assert!(
+        outcome.is_ok(),
+        "metric '{metric_name}' with labels {labels:?} across nodes except '{excluded_node}' did \
+         not total {expected}: {observed:?}"
+    );
+}
+
 /// Like the step above, for a family whose series a node exposes only once it has counted one,
 /// such as `nervix_message_errors_total`: a node that declares no such family has counted nothing
 /// and contributes zero, while the total still has to come from the nodes that do.
@@ -37324,6 +37482,70 @@ async fn then_node_eventually_accepts_http_traffic(
             }
         }
     }
+}
+
+/// Start with the announcement held so the runtime has to wait for a new committed record.
+/// Observe admission through the restarted server's persisted HTTP endpoint.
+#[when(
+    expr = "node {string} restarts and resumes HTTP intake within {string} for host {string} path \
+            {string}"
+)]
+async fn when_node_restarts_and_resumes_intake(
+    world: &mut ScenarioWorld,
+    node_id: String,
+    limit: String,
+    host: String,
+    path: String,
+    #[step] step: &Step,
+) {
+    let node_id = expand_placeholders(world, &node_id);
+    let host = expand_placeholders(world, &host);
+    let path = expand_placeholders(world, &path);
+    let payload = expand_placeholders(world, docstring(step));
+    let limit = parse_duration_text(&limit).expect("step duration must be valid");
+    let started = Instant::now();
+    world
+        .cluster_mut()
+        .start_node_until_observable(&node_id)
+        .await
+        .expect("failed to restart observable node");
+    assert!(
+        world
+            .cluster()
+            .publish_http(&node_id, &host, &path, &payload)
+            .await
+            .is_err(),
+        "the held record must keep the restarted HTTP intake closed"
+    );
+    world
+        .fault_injection
+        .release_node_record_announcement(&crate::common::cluster::node_name(&node_id));
+    let released = Instant::now();
+    let admitted = nervix_primitives::time::timeout_at(started + limit, async {
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            if world
+                .cluster()
+                .publish_http(&node_id, &host, &path, &payload)
+                .await
+                .is_ok()
+            {
+                return;
+            }
+            nervix_primitives::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await;
+    append_cucumber_log_line(&format!(
+        "node '{node_id}' HTTP intake after {:?} from restart, {:?} from announcement release: {}",
+        started.elapsed(),
+        released.elapsed(),
+        admitted.is_ok(),
+    ));
+    assert!(
+        admitted.is_ok(),
+        "node '{node_id}' did not resume HTTP intake within {limit:?} after restart"
+    );
 }
 
 #[then(

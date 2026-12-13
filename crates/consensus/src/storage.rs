@@ -45,9 +45,9 @@ use openraft::{
 use rkyv::{Archive, Deserialize, Serialize};
 use thiserror::Error;
 
-mod log_size;
+mod snapshot_threshold;
 
-pub(crate) use log_size::LogSize;
+pub(crate) use snapshot_threshold::SnapshotThreshold;
 
 #[cfg(test)]
 use crate::apply_consensus_command;
@@ -70,6 +70,9 @@ use crate::{
     storage_decode,
     storage_fault::{StorageBoundary, StorageFault},
 };
+
+mod log_size;
+pub(crate) use log_size::RetainedLogSize;
 
 /// Consensus storage as opening it found the database, before anything it holds is published.
 struct OpenedStore {
@@ -114,7 +117,7 @@ const KEY_LAST_PURGED: &[u8] = b"last_purged";
 /// And Replication chapter states the convention.
 macro_rules! consensus_keyspace_name {
     ($role:literal) => {
-        concat!("raft_", "ecc8e098e38ac573", "_", $role)
+        concat!("raft_", "5e5305d9dae31db7", "_", $role)
     };
 }
 
@@ -290,7 +293,7 @@ fn keyspace_options() -> KeyspaceCreateOptions {
 #[derive(Debug, Clone, Archive, Serialize, Deserialize)]
 #[repr(u8)]
 enum StateEncoding {
-    ClusterState = 86,
+    ClusterState = 87,
 }
 
 #[derive(Debug)]
@@ -720,6 +723,7 @@ impl StateMachineChanges {
         self.domains_changed |= applied.domains_changed;
         self.resources_changed |= applied.resources_changed;
         self.transactions_changed |= applied.transactions_changed;
+        self.placement_changed |= applied.placement_changed;
     }
 }
 
@@ -842,15 +846,19 @@ pub(super) struct StoreState {
     snapshot: Keyspace,
     pub(super) state_machine: RwLock<StateMachineData>,
     pub(super) snapshots: SnapshotGenerations,
-    /// The log's appended and retained bytes. The ordered storage worker counts each append,
-    /// purge and truncation there and announces what a waiter needs; opening the store rebuilds the
-    /// retained bytes from the log.
-    pub(super) log_size: LogSize,
+    /// Appended entry bytes since the last completed snapshot, which the byte-based snapshot
+    /// cadence watches, and the announcement that they crossed its threshold. Truncation leaves
+    /// them high, so the cadence only ever fires early.
+    pub(super) snapshot_threshold: SnapshotThreshold,
+    /// Encoded value bytes held by the current Raft log. The ordered storage worker updates this
+    /// with each append, purge and truncation; opening the store rebuilds it from the log.
+    retained_log: RetainedLogSize,
     pub(super) applied_tx: watch::Sender<u64>,
     pub(super) schedule_tx: watch::Sender<u64>,
     pub(super) domain_tx: watch::Sender<u64>,
     pub(super) resource_tx: watch::Sender<u64>,
     pub(super) transaction_tx: watch::Sender<u64>,
+    pub(super) placement_tx: watch::Sender<u64>,
 }
 
 #[derive(Clone)]
@@ -909,7 +917,7 @@ impl GenerationSeal {
             start: Bound::Unbounded,
             section_count: 0,
             total_bytes: 0,
-            log_bytes_at_open: inner.log_size.since_snapshot(),
+            log_bytes_at_open: inner.snapshot_threshold.since_snapshot(),
             complete: false,
         })
     }
@@ -1078,11 +1086,13 @@ impl StoreInner {
 
     fn commit_append_batch(&self, batch: DurableBatch<'_>, encoded_bytes: u64) -> io::Result<()> {
         let retained_log_bytes = self
-            .log_size
-            .retained_after_append(encoded_bytes)
+            .retained_log
+            .bytes()
+            .checked_add(encoded_bytes)
             .ok_or_else(|| io::Error::other(StorageFailure::Capacity))?;
         self.commit("append", batch)?;
-        self.log_size.appended(retained_log_bytes, encoded_bytes);
+        self.retained_log.append_committed(retained_log_bytes);
+        self.snapshot_threshold.appended(encoded_bytes);
         Ok(())
     }
 
@@ -1112,11 +1122,13 @@ impl StoreInner {
         removed_bytes: u64,
     ) -> io::Result<()> {
         let retained_log_bytes = self
-            .log_size
-            .retained_after_removal(removed_bytes)
+            .retained_log
+            .bytes()
+            .checked_sub(removed_bytes)
             .ok_or_else(|| io::Error::other(StorageFailure::InvalidState))?;
         self.commit(operation, batch)?;
-        self.log_size.removed(retained_log_bytes);
+        self.retained_log
+            .removal_committed(retained_log_bytes, removed_bytes);
         Ok(())
     }
 
@@ -1140,6 +1152,9 @@ impl StoreInner {
         }
         if changes.transactions_changed {
             self.transaction_tx.send_replace(revision);
+        }
+        if changes.placement_changed {
+            self.placement_tx.send_replace(revision);
         }
     }
 
@@ -1220,7 +1235,7 @@ impl StoreInner {
             let log_bytes_at_open = seal.log_bytes_at_open;
             let manifest = seal.into_manifest(generation);
             self.publish_manifest(manifest.clone(), None).await?;
-            self.log_size.sealed(log_bytes_at_open);
+            self.snapshot_threshold.sealed(log_bytes_at_open);
             Ok(manifest)
         }
         .await;
@@ -1678,15 +1693,16 @@ impl FjallStore {
                                 snapshot,
                                 state_machine: RwLock::new(empty_state),
                                 snapshots: generations,
-                                log_size: LogSize::opened(
-                                    retained_log_bytes,
+                                snapshot_threshold: SnapshotThreshold::opened(
                                     snapshot_byte_threshold,
                                 ),
+                                retained_log: RetainedLogSize::new(retained_log_bytes),
                                 applied_tx: watch::channel(0).0,
                                 schedule_tx: watch::channel(0).0,
                                 domain_tx: watch::channel(0).0,
                                 resource_tx: watch::channel(0).0,
                                 transaction_tx: watch::channel(0).0,
+                                placement_tx: watch::channel(0).0,
                             }),
                         },
                     },
@@ -1706,6 +1722,7 @@ impl FjallStore {
                 domains_changed: true,
                 resources_changed: true,
                 transactions_changed: true,
+                placement_changed: true,
             },
         );
         Ok(store)
@@ -1765,17 +1782,17 @@ impl FjallStore {
 
     /// Encoded value bytes held by the current Raft log.
     pub(super) fn retained_log_bytes(&self) -> u64 {
-        self.inner.log_size.retained()
+        self.retained_log_size().bytes()
     }
 
-    /// The log's size, and its announcements to retention and to a mutation waiting for room.
-    pub(super) fn log_size(&self) -> &LogSize {
-        &self.inner.log_size
+    pub(super) fn retained_log_size(&self) -> &RetainedLogSize {
+        &self.inner.retained_log
     }
 
-    /// Wait until the log retains at most `cap` bytes. The wait has no limit of its own.
-    pub(super) async fn retains_at_most(&self, cap: u64) {
-        self.inner.log_size.retains_at_most(cap).await;
+    /// The appended bytes since the completed snapshot, and their announcement to retention when
+    /// they cross the snapshot byte threshold.
+    pub(super) fn snapshot_threshold(&self) -> &SnapshotThreshold {
+        &self.inner.snapshot_threshold
     }
 
     /// What this node is keeping in snapshot storage.
@@ -2322,6 +2339,7 @@ impl RaftStateMachine<TypeConfig> for FjallStore {
                 domains_changed: true,
                 resources_changed: true,
                 transactions_changed: true,
+                placement_changed: true,
             },
         );
         Ok(())

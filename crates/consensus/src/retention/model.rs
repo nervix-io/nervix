@@ -21,7 +21,7 @@
 use std::io;
 
 use futures_util::StreamExt as _;
-use meticulous::ResultExt as _;
+use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_primitives::{
     sync::{Arc, blocking::Mutex, watch},
     task,
@@ -31,7 +31,7 @@ use super::{
     Core, NodeObservations, RetentionActions, RetentionObservations, SnapshotAnnouncements, Woken,
     retain,
 };
-use crate::storage::LogSize;
+use crate::storage::{RetainedLogSize, SnapshotThreshold};
 
 pub(super) const MODEL_TASKS_JOIN: &str =
     "a model task panics only when an assertion fails, which fails the check first";
@@ -41,19 +41,44 @@ const STEPS_ANNOUNCED: &str = "the model keeps the sender of its steps for the w
 /// The bytes appended since the completed snapshot at which the model asks for a snapshot.
 pub(super) const SNAPSHOT_THRESHOLD: u64 = 100;
 
-/// What the model node announces to retention: the store's log size and Raft's completed
-/// snapshots, until Raft stops.
+/// The bytes the model log retains when a check starts, enough for every removal a check makes.
+const RETAINED_AT_START: u64 = 1 << 20;
+
+/// What the model node announces to retention: the store's appended bytes and removals, and Raft's
+/// completed snapshots, until Raft stops.
 pub(super) struct Node {
-    pub(super) log: LogSize,
+    threshold: SnapshotThreshold,
+    retained: RetainedLogSize,
     snapshots: Mutex<Option<watch::Sender<Option<u64>>>>,
 }
 
 impl Node {
     pub(super) fn with_snapshot(snapshot: Option<u64>) -> Arc<Self> {
         Arc::new(Self {
-            log: LogSize::opened(0, SNAPSHOT_THRESHOLD),
+            threshold: SnapshotThreshold::opened(SNAPSHOT_THRESHOLD),
+            retained: RetainedLogSize::modeled(RETAINED_AT_START),
             snapshots: Mutex::new(Some(watch::channel(snapshot).0)),
         })
+    }
+
+    /// A durable append of `bytes`, counted as the store counts it.
+    pub(super) fn append(&self, bytes: u64) {
+        self.threshold.appended(bytes);
+    }
+
+    /// A sealed snapshot generation that covers the first `bytes` appended since the last one.
+    pub(super) fn seal(&self, bytes: u64) {
+        self.threshold.sealed(bytes);
+    }
+
+    /// A durable removal of `bytes`, purge or truncation, announced as the store announces it.
+    pub(super) fn remove(&self, bytes: u64) {
+        let left = self
+            .retained
+            .bytes()
+            .checked_sub(bytes)
+            .assured("a check removes less than the model log retains at its start");
+        self.retained.modeled_removal(left, bytes);
     }
 
     pub(super) fn complete_snapshot(&self, index: u64) {
@@ -194,7 +219,9 @@ impl Running {
         let node = node.clone();
         let retention = task::spawn(async move {
             let mut observations = CountedObservations {
-                inner: NodeObservations::begin(&node.log, &(), || node.snapshot_announcements()),
+                inner: NodeObservations::begin(&node.threshold, &node.retained, &(), || {
+                    node.snapshot_announcements()
+                }),
                 steps,
             };
             retain(&mut observations, &mut actions).await;

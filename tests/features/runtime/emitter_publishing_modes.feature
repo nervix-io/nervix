@@ -21,7 +21,8 @@ Feature: Emitter publishing modes
         'bootstrap.servers' = '127.0.0.1:9092'
       };
       CREATE PULSAR CLIENT pulsar_main CONFIG {
-        'addr' = 'pulsar://127.0.0.1:6650'
+        'addr' = 'pulsar://127.0.0.1:6650',
+        'max_message_size' = 1048576
       };
       CREATE RABBITMQ CLIENT rabbit_main CONFIG {
         'addr' = 'amqp://guest:guest@127.0.0.1:5672/%2f'

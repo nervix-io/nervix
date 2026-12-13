@@ -5,8 +5,6 @@
 //! - **Depends on.** Typed runtime schemas, Arrow columns and acknowledgement owners.
 //! - **Must not know.** Models, placement policy, connectors or persistence.
 
-pub(in crate::runtime) type RelayDispatchResult = Result<(), Box<RelayRecordBatch>>;
-
 use arch_into::ArchInto as _;
 use error_stack::{Report, ResultExt as _};
 use meticulous::OptionExt as _;
