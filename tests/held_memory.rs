@@ -3,7 +3,8 @@
 //! Outside the layer order: a harness module.
 //! - **Owns.** Reading a node's held memory, its total or one line of its breakdown, from the node's
 //!   metrics, from `DESCRIBE CLUSTER` and from `SHOW NODES` asked of any node, and waiting until it
-//!   lies within a stated range or the total holds nothing beside the node's state.
+//!   lies within a stated range or the total holds nothing beside the relay channel watermarks the
+//!   node retains.
 //! - **Depends on.** The scenario cluster's metrics endpoints and the Plexus commands it runs on a
 //!   node.
 //! - **Must not know.** Which holder holds what, or how a node counts a buffer that batches share.
@@ -17,6 +18,7 @@ use std::{ops::RangeInclusive, time::Duration};
 
 use cucumber::then;
 use meticulous::{OptionExt as _, ResultExt as _};
+use nervix_approx_into::CheckedApproxInto as _;
 use nervix_primitives::time::{Instant, sleep};
 
 use crate::{
@@ -70,6 +72,37 @@ async fn metric_figure(
         return Ok(None);
     }
     Ok(Some(format!("{node} reports {value}")))
+}
+
+/// What `node`'s total holds for the relay channel watermarks it retains. A node keeps one for each
+/// channel its peers opened until the channel's retention passes, long after the last delivery:
+/// that bookkeeping counts in the node's total and in no holder's line.
+async fn retained_watermark_bytes(world: &ScenarioWorld, node: &str) -> Result<u64, String> {
+    let metric = "nervix_interconnect_relay_channel_watermarks";
+    let count = world
+        .cluster()
+        .read_observability_metric(node, metric, &[])
+        .await
+        .map_err(|error| format!("{metric} on {node}: {error}"))?;
+    if count.fract() != 0.0 {
+        return Err(format!("{metric} on {node} is not a count: {count}"));
+    }
+    let Some(count) = count.checked_approx_into::<u64>() else {
+        return Err(format!("{metric} on {node} is not a count: {count}"));
+    };
+    count
+        .checked_mul(nervix_interconnect::relay_channel_watermark_bytes())
+        .ok_or_else(|| format!("{count} watermarks on {node} overflow a byte count"))
+}
+
+/// Whether the total `node` reports, `bytes`, is exactly what its retained watermarks hold.
+fn only_watermarks(node: &str, bytes: u64, watermarks: u64) -> Option<String> {
+    if bytes == watermarks {
+        return None;
+    }
+    Some(format!(
+        "{node} holds {bytes} bytes, its retained relay channel watermarks {watermarks}"
+    ))
 }
 
 /// Whether `bytes` a reply shows for `node` lie in `range`, or what it shows instead.
@@ -314,6 +347,75 @@ async fn node_counts_the_pending_request(
         .assured("two copies of a request bounded by 1 MiB fit u32");
     metric_within(world, vec![node.clone()], "emitters", bytes, u32::MAX).await;
     metric_within(world, vec![node], "total", bytes, u32::MAX).await;
+}
+
+/// Waits until every node's total holds nothing but the relay channel watermarks it retains: every
+/// batch, reservation and line it held for the scenario's work is given back.
+#[then(
+    expr = "every node eventually holds nothing in its total but the relay channel watermarks it \
+            retains"
+)]
+async fn every_node_holds_only_watermarks(world: &mut ScenarioWorld) {
+    let nodes = nodes_but(world, None);
+    let world = &*world;
+    until_within(
+        "the held memory metric 'total' holding only retained watermarks",
+        &nodes,
+        |node| async move {
+            let watermarks = retained_watermark_bytes(world, &node).await?;
+            let total = world
+                .cluster()
+                .read_observability_metric(&node, "nervix_held_memory_bytes", &[])
+                .await
+                .map_err(|error| format!("nervix_held_memory_bytes on {node}: {error}"))?;
+            let Some(total) = total.checked_approx_into::<u64>() else {
+                return Err(format!(
+                    "nervix_held_memory_bytes on {node} is not a count: {total}"
+                ));
+            };
+            Ok(only_watermarks(&node, total, watermarks))
+        },
+    )
+    .await;
+}
+
+/// The same, as `DESCRIBE CLUSTER` or `SHOW NODES` asked of `reader` shows every node's total.
+#[then(
+    expr = "node {string} eventually {word} every node holding nothing in its total but the relay \
+            channel watermarks it retains"
+)]
+async fn every_node_shown_holding_only_watermarks(
+    world: &mut ScenarioWorld,
+    reader: String,
+    surface: String,
+) {
+    let reader = expand_placeholders(world, &reader);
+    let command = match surface.as_str() {
+        "describes" => "DESCRIBE CLUSTER;",
+        "shows" => "SHOW NODES;",
+        _ => panic!("a node describes or shows the cluster, not '{surface}'"),
+    };
+    let nodes = nodes_but(world, None);
+    let world = &*world;
+    let what =
+        format!("the held memory 'total' {command} shows on {reader} holding only watermarks");
+    until_within(&what, &nodes, |node| {
+        let reader = reader.clone();
+        async move {
+            let watermarks = retained_watermark_bytes(world, &node).await?;
+            let reply = run_plexus_commands_on_node(world, &reader, command)
+                .await
+                .map_err(|error| format!("{command} on {reader} failed: {error}"))?;
+            let total = if command == "SHOW NODES;" {
+                shown_figure(&reply, &node, "total")
+            } else {
+                described_figure(&reply, &node, "total")
+            }
+            .map_err(|error| format!("{error}\n{reply}"))?;
+            Ok(only_watermarks(&node, total, watermarks))
+        }
+    })
+    .await;
 }
 
 #[then(expr = "every node eventually reports held memory {string} between {int} and {int} bytes")]

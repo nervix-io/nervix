@@ -672,9 +672,9 @@ Feature: Resource-backed lookups
       DROP HASH MAP zip_codes_by_zip;
       """
     Then every node eventually reports held memory "state" between 0 and 0 bytes
-    And every node eventually reports held memory "total" between 0 and 0 bytes
+    And every node eventually holds nothing in its total but the relay channel watermarks it retains
     And node "node-1" eventually describes every node holding "state" between 0 and 0 bytes
-    And node "node-1" eventually shows every node holding "total" between 0 and 0 bytes
+    And node "node-1" eventually shows every node holding nothing in its total but the relay channel watermarks it retains
 
     Examples:
       | cluster_size |

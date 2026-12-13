@@ -76,7 +76,7 @@ pub use authentication::TransportClock;
 pub use connection::{
     ChargedItem, DuplexCodec, DuplexItems, DuplexReceiver, DuplexResponses, DuplexSendProgress,
     DuplexSender, EncodedMessage, IncomingByteStream, RelayAdmission, RelayCancellationGuard,
-    RelaySendProgress,
+    RelaySendProgress, relay_channel_watermark_bytes,
 };
 pub use entropy::TransportEntropy;
 pub use health::{

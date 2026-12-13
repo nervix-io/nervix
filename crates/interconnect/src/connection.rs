@@ -125,6 +125,13 @@ use relay_owner::{
     PeerRuns, RelayControl, RelayGrantPosition, RelayOwnersPublication, RelayPeerOwner,
 };
 pub(crate) use relay_watermarks::RelayChannelWatermarks;
+
+/// What the node's total holds for each relay channel watermark it retains: the watermarks
+/// `nervix_interconnect_relay_channel_watermarks` counts stay in the total until their retention
+/// passes or their peer ends.
+pub fn relay_channel_watermark_bytes() -> u64 {
+    RelayChannelWatermarks::watermark_charge()
+}
 pub use stream::IncomingByteStream;
 pub(crate) use stream::OutboundByteStreamRequest;
 use stream_slots::{StreamSlotQuotas, configure_client_builder, configure_server_builder};

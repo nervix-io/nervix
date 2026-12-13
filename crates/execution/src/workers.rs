@@ -765,7 +765,7 @@ mod simulation_checks {
     };
 
     use super::*;
-    use crate::{DataKind, Executor};
+    use crate::{DataKind, Executor, MemoryClass};
 
     fn one() -> NonZeroUsize {
         NonZeroUsize::MIN

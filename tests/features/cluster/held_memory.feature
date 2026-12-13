@@ -11,7 +11,12 @@ Feature: A node counts the batches its graphs hold and shows the total
   A line counts the bytes the batch's columns carry, so the relay's line lies between 32 KiB and
   36 KiB. The total counts the memory those columns were allocated in, which Arrow rounds up and
   a builder may have grown to twice what it holds, so the total lies between 32 KiB and 72 KiB.
-  A node that holds nothing of the batch holds less than 4 KiB.
+  A producer's batch also holds its credit until its outcome is decided: room in Data, reserved as
+  new work from a source, on the node its client is connected to and, for a forwarded producer, on
+  the node that runs its ingestor. On three nodes the client is connected to the emitter's node,
+  so both other nodes hold that credit, about the batch's size, while the relay holds the batch.
+  Once the domain stops, a node that received deliveries still keeps a relay channel watermark for
+  each channel until its retention passes, so each total returns to what those watermarks hold.
 
   Scenario Outline: A relay holding a batch shows it in its node's held memory on a <cluster_size> node cluster
     Given the production sticky scheduler is configured
@@ -50,8 +55,8 @@ Feature: A node counts the batches its graphs hold and shows the total
     And node "node-1" eventually describes node "<relay_node>" holding "total" between 32768 and 73728 bytes
     And node "node-1" eventually shows node "<relay_node>" holding "relays" between 32768 and 36864 bytes
     And node "node-1" eventually shows node "<relay_node>" holding "total" between 32768 and 73728 bytes
-    And node "node-1" eventually describes every node but "<relay_node>" holding "total" between 0 and 4095 bytes
-    And node "node-1" eventually shows every node but "<relay_node>" holding "total" between 0 and 4095 bytes
+    And node "node-1" eventually describes every node but "<relay_node>" holding "total" between <credit_low> and <credit_high> bytes
+    And node "node-1" eventually shows every node but "<relay_node>" holding "total" between <credit_low> and <credit_high> bytes
     When the relay owner fan-out pause for domain "{{domain}}" is released
     Then consumer "output" receives 8 interleaved rows with 4096-byte ids exactly once and acknowledges them
     And batch "held" completes
@@ -61,11 +66,11 @@ Feature: A node counts the batches its graphs hold and shows the total
       """
       STOP;
       """
-    Then every node eventually reports held memory "total" between 0 and 0 bytes
-    And node "node-1" eventually describes every node holding "total" between 0 and 0 bytes
-    And node "node-1" eventually shows every node holding "total" between 0 and 0 bytes
+    Then every node eventually holds nothing in its total but the relay channel watermarks it retains
+    And node "node-1" eventually describes every node holding nothing in its total but the relay channel watermarks it retains
+    And node "node-1" eventually shows every node holding nothing in its total but the relay channel watermarks it retains
 
     Examples:
-      | cluster_size | relay_node | emitter_node |
-      | 1            | node-1     | node-1       |
-      | 3            | node-2     | node-3       |
+      | cluster_size | relay_node | emitter_node | credit_low | credit_high |
+      | 1            | node-1     | node-1       | 0          | 4095        |
+      | 3            | node-2     | node-3       | 32768      | 73728       |
