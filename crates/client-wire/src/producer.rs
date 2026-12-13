@@ -172,7 +172,6 @@ wire_enum!(ALL_PRODUCER_REFUSALS: ClientProducerRefusal => wire::ProducerRefusal
     SchemaMismatch,
     TooManyProducers,
     SessionCapacityExhausted,
-    NodeCapacityExhausted,
     InvalidLimits,
     InTransaction,
 });

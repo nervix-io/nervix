@@ -67,7 +67,7 @@ struct OpenRefusalCase {
     consumer: EmitterOpenRefusal,
 }
 
-const OPEN_REFUSALS: [OpenRefusalCase; 11] = [
+const OPEN_REFUSALS: [OpenRefusalCase; 10] = [
     OpenRefusalCase {
         member: "nx.OpenRefusal.DOMAIN_NOT_FOUND",
         producer: ClientProducerRefusal::DomainNotFound,
@@ -107,11 +107,6 @@ const OPEN_REFUSALS: [OpenRefusalCase; 11] = [
         member: "nx.OpenRefusal.SESSION_CAPACITY_EXHAUSTED",
         producer: ClientProducerRefusal::SessionCapacityExhausted,
         consumer: EmitterOpenRefusal::SessionCapacityExhausted,
-    },
-    OpenRefusalCase {
-        member: "nx.OpenRefusal.NODE_CAPACITY_EXHAUSTED",
-        producer: ClientProducerRefusal::NodeCapacityExhausted,
-        consumer: EmitterOpenRefusal::NodeCapacityExhausted,
     },
     OpenRefusalCase {
         member: "nx.OpenRefusal.INVALID_LIMITS",

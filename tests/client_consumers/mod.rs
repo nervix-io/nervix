@@ -573,7 +573,6 @@ async fn open_refused(
         "invalid limits" => EmitterOpenRefusal::InvalidLimits,
         "domain stopped" => EmitterOpenRefusal::DomainStopped,
         "session capacity exhausted" => EmitterOpenRefusal::SessionCapacityExhausted,
-        "node capacity exhausted" => EmitterOpenRefusal::NodeCapacityExhausted,
         other => panic!("undeclared consumer refusal expectation '{other}'"),
     };
     assert_eq!(refusal, expected);
