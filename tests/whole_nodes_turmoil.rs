@@ -354,16 +354,15 @@ impl Fixture {
         };
         match check {
             Check::Start => run.simulate(setup),
-            Check::Disrupt | Check::Move(_) | Check::Resources | Check::ResourceJoin => {
-                run.simulate_with_control(setup, move |simulation| {
+            Check::Disrupt | Check::Move(_) | Check::Resources | Check::ResourceJoin => run
+                .simulate_with_control(setup, move |simulation| {
                     if let Ok(FaultRequest { fault, applied }) = requested.try_recv() {
                         fault.apply(simulation, &controls);
                         applied
                             .send(())
                             .assured("the observer waits for the controller to apply its fault");
                     }
-                })
-            }
+                }),
         }
     }
 
