@@ -783,6 +783,7 @@ struct ScenarioWorld {
     command_probes: CommandProbes,
     consensus_commit_delays: BTreeMap<String, Duration>,
     burst_raft_retention_peak: Option<nervix_consensus::RaftLogRetention>,
+    refused_domain_creation: Option<RefusedDomainCreation>,
     saved_raft_log_heads: BTreeMap<String, Option<u64>>,
     saved_raft_log_retentions: BTreeMap<String, nervix_consensus::RaftLogRetention>,
     saved_resource_revisions: BTreeMap<String, u64>,
@@ -993,6 +994,7 @@ impl fmt::Debug for ScenarioWorld {
             )
             .field("avro_http_field_types", &self.avro_http_field_types)
             .field("burst_raft_retention_peak", &self.burst_raft_retention_peak)
+            .field("refused_domain_creation", &self.refused_domain_creation)
             .field("saved_raft_log_heads", &self.saved_raft_log_heads)
             .field("saved_raft_log_retentions", &self.saved_raft_log_retentions)
             .field("saved_resource_revisions", &self.saved_resource_revisions)
@@ -8963,8 +8965,9 @@ async fn when_domains_are_created_each_within(
     prefix: String,
     bound: String,
 ) {
-    let limit =
-        parse_duration_text(&bound).expect("the per-command bound must be a valid duration");
+    let limit = parse_duration_text(&bound).unwrap_or_else(|error| {
+        panic!("the per-command bound {bound:?} must be a duration: {error:#}")
+    });
     create_domain_burst(
         world,
         count,
@@ -8993,16 +8996,7 @@ async fn create_domain_burst(
         .fault_injection
         .consensus_observer(&crate::common::cluster::node_name(&leader));
     let mut retention_peak = observer.raft_log_retention();
-    let leader_uri = world
-        .cluster()
-        .grpc_uri(&leader)
-        .unwrap_or_else(|error| panic!("failed to resolve burst leader '{leader}': {error}"));
-    let connect_options = client_connect_options(&leader_uri)
-        .unwrap_or_else(|error| panic!("failed to configure burst client: {error}"));
-    let client =
-        Client::connect_with_options(&leader_uri, client_domain(&world.domain), connect_options)
-            .await
-            .unwrap_or_else(|error| panic!("failed to open burst client session: {error:#}"));
+    let client = connect_burst_client(world, &leader).await;
     for index in 0..count {
         nervix_primitives::task::consume_budget().await;
         let name = burst_domain_name(prefix, index);
@@ -9034,6 +9028,128 @@ async fn create_domain_burst(
         }
     }
     world.burst_raft_retention_peak = Some(retention_peak);
+}
+
+/// Open the session a domain burst runs its commands through, on `leader`.
+async fn connect_burst_client(world: &ScenarioWorld, leader: &str) -> Client {
+    let leader_uri = world
+        .cluster()
+        .grpc_uri(leader)
+        .unwrap_or_else(|error| panic!("failed to resolve burst leader '{leader}': {error}"));
+    let connect_options = client_connect_options(&leader_uri)
+        .unwrap_or_else(|error| panic!("failed to configure burst client: {error}"));
+    Client::connect_with_options(&leader_uri, client_domain(&world.domain), connect_options)
+        .await
+        .unwrap_or_else(|error| panic!("failed to open burst client session: {error:#}"))
+}
+
+/// A domain creation the leader refused, and how long its command waited for that answer.
+#[derive(Debug)]
+struct RefusedDomainCreation {
+    domain: String,
+    message: String,
+    answered_after: Duration,
+}
+
+/// Create domains through one session on the leader, one at a time, until the leader refuses one,
+/// and record that refusal. A scenario whose leader cannot reclaim its retained log uses it: once
+/// the log reaches its cap, the next command waits for the admission timeout and is refused.
+#[when(
+    expr = "at most {int} domains named {string} are created on the leader node until one is \
+            refused"
+)]
+async fn when_domains_are_created_until_one_is_refused(
+    world: &mut ScenarioWorld,
+    limit: usize,
+    prefix: String,
+) {
+    let leader = running_leader_node(world).await;
+    let observer = world
+        .fault_injection
+        .consensus_observer(&crate::common::cluster::node_name(&leader));
+    let client = connect_burst_client(world, &leader).await;
+    for index in 0..limit {
+        nervix_primitives::task::consume_budget().await;
+        let domain = burst_domain_name(&prefix, index);
+        let started = Instant::now();
+        let outcome = client
+            .execute(format!("CREATE DOMAIN {domain};"))
+            .await
+            .unwrap_or_else(|error| panic!("creating domain '{domain}' failed: {error:#}"));
+        let answered_after = started.elapsed();
+        if outcome.succeeded() {
+            continue;
+        }
+        world.refused_domain_creation = Some(RefusedDomainCreation {
+            domain,
+            message: outcome.message,
+            answered_after,
+        });
+        return;
+    }
+    panic!(
+        "the leader created all {limit} domains named '{prefix}' without refusing one; leader \
+         retention: {:?}",
+        observer.raft_log_retention(),
+    );
+}
+
+/// Check that the recorded refusal is the leader's retained raft log staying above `cap` bytes for
+/// the admission timeout `waited`.
+#[then(
+    expr = "the refused domain creation found the retained raft log above its {int}-byte cap for \
+            {string}"
+)]
+async fn then_the_refused_domain_creation_found_the_log_saturated(
+    world: &mut ScenarioWorld,
+    cap: u64,
+    waited: String,
+) {
+    let Some(refusal) = &world.refused_domain_creation else {
+        panic!("no domain creation was refused");
+    };
+    let saturated = format!("against a {cap}-byte cap and did not reclaim within {waited}");
+    assert!(
+        refusal.message.contains("the retained raft log holds")
+            && refusal.message.contains(&saturated),
+        "creating domain '{}' was refused with {:?}, not for a retained raft log above its \
+         {cap}-byte cap for {waited}",
+        refusal.domain,
+        refusal.message,
+    );
+}
+
+/// Check that the recorded refusal came no sooner than `minimum` after its command was sent, and
+/// within `bound`.
+#[then(
+    expr = "the refused domain creation was answered after at least {string} and within {string}"
+)]
+async fn then_the_refused_domain_creation_was_answered_within(
+    world: &mut ScenarioWorld,
+    minimum: String,
+    bound: String,
+) {
+    let earliest = parse_duration_text(&minimum).unwrap_or_else(|error| {
+        panic!("the earliest answer {minimum:?} must be a duration: {error:#}")
+    });
+    let latest = parse_duration_text(&bound)
+        .unwrap_or_else(|error| panic!("the bound {bound:?} must be a duration: {error:#}"));
+    let Some(refusal) = &world.refused_domain_creation else {
+        panic!("no domain creation was refused");
+    };
+    assert!(
+        refusal.answered_after >= earliest,
+        "creating domain '{}' was refused after {:?}, sooner than the {minimum} its command must \
+         wait for room",
+        refusal.domain,
+        refusal.answered_after,
+    );
+    assert!(
+        refusal.answered_after <= latest,
+        "creating domain '{}' was refused after {:?}, beyond {bound}",
+        refusal.domain,
+        refusal.answered_after,
+    );
 }
 
 fn burst_domain_name(prefix: &str, index: usize) -> String {
@@ -9804,6 +9920,7 @@ async fn given_cluster_is_started(world: &mut ScenarioWorld, node_count: usize) 
     world.last_broker_typed_headers.clear();
     world.last_pulsar_times = None;
     world.burst_raft_retention_peak = None;
+    world.refused_domain_creation = None;
     append_cucumber_log_line(&format!(
         "cluster start requested: nodes={node_count} domain={} test_id={}",
         world.domain, world.test_id
