@@ -875,6 +875,11 @@ impl Runtime {
     }
 
     #[cfg(feature = "testing")]
+    pub(crate) fn take_move_end_refusal(&self, domain: &DomainName) -> bool {
+        self.inner.fault_injection.take_move_end_refusal(domain)
+    }
+
+    #[cfg(feature = "testing")]
     pub(crate) fn take_model_publication_refusal(
         &self,
         domain: &DomainName,

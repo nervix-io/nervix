@@ -124,6 +124,24 @@ the tenure and with the node's consensus. A leader cut off before its first entr
 waits until it reaches a quorum or its tenure ends. Reads through an `Observer` keep their contract:
 they return what their node applied, and wait for nothing.
 
+### A Leader's Renewed Lease
+
+A leader writes only while a majority of the voters has acknowledged it recently: its lease. When
+none has, as for a moment on a slow network, Raft refuses its proposal before appending it, and the
+node still leads. Nothing a waiter on the leadership or on the record observes changes when the
+majority answers again. So a step whose proposal was refused for an unconfirmed lease reads the
+majority acknowledgement its node's Raft reported last, and waits for the leader's renewed lease,
+the `Proposer` operation the move executor's takeover uses.
+
+Raft publishes the moment of the last majority acknowledgement with every report of its metrics,
+and a later acknowledgement renews the lease. The wait ends once its node holds an acknowledgement
+other than the one it read, which within one tenure is a later one, or at once on a node that alone
+is every voter, whose lease needs no acknowledgement. It grants nothing: a proposal made after it is
+still refused if the lease lapses again in between, and the step then waits again under the
+acknowledgement it read. A step therefore never proposes twice under one acknowledgement. The wait
+has no limit of its own. It ends with the renewal, when its caller gives up, and, as a loss of
+leadership, with the tenure and with the node's consensus.
+
 ### Storage Working Sets
 
 Every storage operation charged to the Commands class reserves the same 16 MiB working set: an

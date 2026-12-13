@@ -136,6 +136,7 @@ mod durable_batch;
 mod leader_catch_up;
 mod leadership;
 mod lease_refusal;
+mod lease_renewal;
 mod membership_admission;
 mod membership_interruption;
 #[cfg(feature = "testing")]
@@ -178,6 +179,7 @@ use lease_refusal::LeaseRefusal;
 use lease_refusal::NamedWrite;
 #[cfg(any(test, feature = "testing"))]
 pub use lease_refusal::{CommandWrite, LicensingWrite};
+pub use lease_renewal::LeaseAcknowledgement;
 pub use restore::{
     RestoreExecution, RestoreStateInstallationError, RestoreStateRetention, RestoreStepEffect,
     RestoredResource,

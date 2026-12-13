@@ -91,6 +91,7 @@ mod materialized_reads;
 mod materialized_row_boundaries;
 mod membership_limit;
 mod model_publication;
+mod move_end;
 mod node_record_announcement;
 mod orphaned_domain_pause;
 mod ownership_handoff_commit;
@@ -478,6 +479,8 @@ struct FaultInjectionState {
     held_node_record_announcements: node_record_announcement::HeldRecordAnnouncements,
     /// Nodes that lose the next copy of a domain's state a planned move prepared on them.
     lost_handoff_copies: lost_handoff_copy::LostHandoffCopies,
+    /// The refusals armed for the ends of each domain's recorded moves.
+    refused_move_ends: move_end::MoveEndRefusals,
     /// The largest membership a scenario lowered.
     lowered_membership: membership_limit::LoweredMembership,
     forced_recovery_pauses:
@@ -740,6 +743,7 @@ impl Default for FaultInjection {
                 ownership_handoff_release: watch::channel(None).0,
                 held_node_record_announcements: Default::default(),
                 lost_handoff_copies: Default::default(),
+                refused_move_ends: Default::default(),
                 lowered_membership: Default::default(),
                 forced_recovery_pauses: DashMap::default(),
                 domain_clock_progress_pauses: DashMap::default(),

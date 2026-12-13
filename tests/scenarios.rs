@@ -11756,6 +11756,50 @@ async fn then_relocation_commit_refusal_was_delivered(world: &mut ScenarioWorld,
 }
 
 #[given(
+    expr = "the leader refuses the next {int} ends of a recorded move in domain {string} as a \
+            leader whose lease lapsed"
+)]
+async fn given_leader_refuses_next_move_ends(
+    world: &mut ScenarioWorld,
+    count: u64,
+    domain: String,
+) {
+    let domain = expand_placeholders(world, &domain);
+    let domain = nervix_models::DomainName::try_from(domain.as_str())
+        .assured("the scenario uses an identifier-shaped domain name");
+    world.fault_injection.refuse_next_move_ends(domain, count);
+}
+
+#[then(
+    expr = "within {string} the leader refused {int} ends of a recorded move in domain {string}"
+)]
+async fn then_leader_refused_move_ends(
+    world: &mut ScenarioWorld,
+    duration: String,
+    expected: u64,
+    domain: String,
+) {
+    let duration = parse_duration_text(&duration).expect("step duration must be a valid duration");
+    let domain = expand_placeholders(world, &domain);
+    let domain = nervix_models::DomainName::try_from(domain.as_str())
+        .assured("the scenario uses an identifier-shaped domain name");
+    let deadline = Instant::now() + duration;
+    loop {
+        nervix_primitives::task::consume_budget().await;
+        let refused = world.fault_injection.move_end_refusals_delivered(&domain);
+        if refused == expected {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the leader refused {refused} ends of a recorded move in domain {domain}, not \
+             {expected}"
+        );
+        nervix_primitives::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[given(
     expr = "the leader refuses the next model publication in domain {string} and the pause \
             release after it with {string}"
 )]

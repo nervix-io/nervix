@@ -1178,9 +1178,13 @@ its units. No command has to run for a move to continue. The executor reads the 
 it changes, when a run ends and when leadership changes, so a node that starts to lead finds the moves
 it has to take over at once. A takeover that fails, as one whose destination cannot run its units
 yet does, keeps the move until something that can clear its failure changes, and is then tried
-again: the move's record, leadership or the voters, a participant joining, leaving, returning or
-becoming unavailable, or a participant's report that it prepared or applied another revision. No
-timer repeats a takeover.
+again: the move's record, leadership or the voters, the cluster's live state, which changes when a
+participant joins, leaves, returns or becomes unavailable and also as members gossip, or a
+participant's report that it prepared or applied another revision. A takeover whose write the leader's unconfirmed lease refused waits instead until a majority
+acknowledges the leader again ([a leader's renewed
+lease](consensus-storage-and-replication.md#a-leaders-renewed-lease)), and proposes nothing before.
+One whose write found the consensus log over its byte cap for the write's whole admission wait is
+tried again at once, its next write waiting for room in the log. No timer repeats a takeover.
 
 Every step a node is asked to take for a move (the gate and its drain, capture, preparation,
 confirmation and activation) names the move, the leadership that runs it and the revision that

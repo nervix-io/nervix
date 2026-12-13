@@ -31,7 +31,8 @@ use std::{
 use ahash::RandomState;
 use error_stack::{Report, ResultExt as _};
 use nervix_consensus::{
-    ConsensusConflict, ConsensusError, DomainWriteError, LeaderTenure, RaftTopologyWatcher,
+    ConsensusConflict, ConsensusError, DomainWriteError, LeaderTenure, LeadershipObservation,
+    RaftTopologyWatcher,
 };
 use nervix_interconnect::{
     ActivateOwnershipHandoffStateRequest as RemoteActivateOwnershipHandoffStateRequest,
@@ -46,6 +47,7 @@ use nervix_primitives::{
     collections::DashMap,
     sync::{Notify, watch},
 };
+use nervix_recovery::Discarded as _;
 use tracing::{debug, info, warn};
 
 use super::{completion::ApplicationProgressObserver, session_service::SessionServiceImpl};
@@ -81,6 +83,34 @@ enum MovedUnitActivation {
     Activated,
     /// The destination holds no copy of the unit, so it does not run it.
     CopyMissing,
+}
+
+/// How one attempt to take a move over ended, and so what can clear it when it failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TakeoverAttempt {
+    /// The move was finished or ended, or no unit holds it any more.
+    TookOver,
+    /// Consensus refused a write because this node, which still leads, could not confirm its lease.
+    /// Only a majority acknowledging it again clears that.
+    LeaseUnconfirmed,
+    /// The consensus log stayed over its byte cap for the whole admission wait of a write. The next
+    /// attempt's write waits for room in the log again.
+    LogFull,
+    /// Anything else, which one of the takeover's inputs announces clearing.
+    Failed,
+}
+
+impl TakeoverAttempt {
+    /// What the report of a failed attempt says can clear it.
+    fn of_failure<C>(error: &Report<C>) -> Self {
+        match error.downcast_ref::<ConsensusError>() {
+            Some(ConsensusError::LeadershipLost {
+                observed: LeadershipObservation::UnconfirmedLease { .. },
+            }) => Self::LeaseUnconfirmed,
+            Some(ConsensusError::LogRetentionSaturated { .. }) => Self::LogFull,
+            Some(_) | None => Self::Failed,
+        }
+    }
 }
 
 /// Why the end of a recorded move did not take effect.
@@ -154,6 +184,13 @@ impl SessionServiceImpl {
             };
             let inputs = self.inner.consensus.domain_planning_inputs(domain).await;
             let change = inputs.move_step_change(writes);
+            // A test build can make the leader refuse the end as a leader whose lease lapsed does:
+            // OpenRaft refuses the write before appending it and names no leader.
+            #[cfg(feature = "testing")]
+            if self.inner.runtime.take_move_end_refusal(domain) {
+                return Err(Report::new(self.inner.consensus.lapsed_lease_refusal())
+                    .change_context(MoveEndError::Refused { id }));
+            }
             match self.inner.consensus.record_move_step(tenure, change).await {
                 Ok(revision) => return Ok(Some(revision)),
                 // Another write of a unit the end read, such as the switch it raced, changed it
@@ -518,11 +555,12 @@ impl SessionServiceImpl {
     }
 
     /// Finishes or ends move `id`, which no run of this node carried, under `tenure`. A takeover
-    /// that fails keeps its run and tries again once an input that can clear its failure changes,
-    /// so the executor starts no second takeover of the move meanwhile: a destination that keeps
-    /// failing to prepare the move's revision answers at once, and is asked again only once
-    /// something it depends on changed. It ends once the move ends, once this node stops, or once
-    /// `tenure` ends, and the next leader then takes the move over from the record.
+    /// that fails keeps its run, so the executor starts no second takeover of the move meanwhile,
+    /// and tries again once what can clear its failure happened. A write the lease refused is
+    /// proposed again only once a majority acknowledged this node since the refusal, and one that
+    /// found the log full at once, its write waiting for room. Any other failure is tried again once
+    /// one of the takeover's inputs changed. It ends once the move ends, once this node stops, or
+    /// once `tenure` ends, and the next leader then takes the move over from the record.
     async fn take_over_move(
         &self,
         run: MoveRun,
@@ -537,12 +575,28 @@ impl SessionServiceImpl {
         let mut phase = phase;
         loop {
             nervix_primitives::task::consume_budget().await;
-            if self.attempt_takeover(&tenure, &domain, id, phase).await {
-                break;
+            // The run is kept while the takeover waits: ending it at once would have the executor
+            // try again with nothing changed.
+            match self.attempt_takeover(&tenure, &domain, id, phase).await {
+                TakeoverAttempt::TookOver => break,
+                TakeoverAttempt::LeaseUnconfirmed => {
+                    // Read after the refusal, so a write is never proposed twice under one
+                    // acknowledgement.
+                    let refused = self.inner.consensus.lease_acknowledgement();
+                    nervix_primitives::select! {
+                        _ = self.inner.drain_support_shutdown.cancelled() => {}
+                        renewed = self.inner.consensus.renewed_lease(&tenure, &refused) => {
+                            renewed.discarded(
+                                "a tenure that ended is read from the leadership right below",
+                            );
+                        }
+                    }
+                }
+                TakeoverAttempt::LogFull => {}
+                TakeoverAttempt::Failed => {
+                    self.wait_for_takeover_retry_input(&mut retry_inputs).await;
+                }
             }
-            // The run is kept while it waits: ending it at once would have the executor try again
-            // with nothing changed.
-            self.wait_for_takeover_retry_input(&mut retry_inputs).await;
             if self.inner.drain_support_shutdown.is_cancelled()
                 || self.inner.consensus.observed_end_of(&tenure).is_some()
             {
@@ -557,14 +611,14 @@ impl SessionServiceImpl {
         drop(run);
     }
 
-    /// One attempt to take over move `id` in `phase`, and whether it took the move over.
+    /// One attempt to take over move `id` in `phase`, and how it ended.
     async fn attempt_takeover(
         &self,
         tenure: &LeaderTenure,
         domain: &DomainName,
         id: MoveId,
         phase: MovePhase,
-    ) -> bool {
+    ) -> TakeoverAttempt {
         match phase {
             MovePhase::Preparing => match self
                 .end_recorded_move(tenure, domain, id, MovePhase::Preparing)
@@ -576,7 +630,7 @@ impl SessionServiceImpl {
                         move_id = %id,
                         "ended a recorded move that no run carried before it switched"
                     );
-                    true
+                    TakeoverAttempt::TookOver
                 }
                 Err(error) => {
                     debug!(
@@ -585,7 +639,7 @@ impl SessionServiceImpl {
                         error = %format_args!("{error:#}"),
                         "the takeover of a recorded move that prepared will be tried again"
                     );
-                    false
+                    TakeoverAttempt::of_failure(&error)
                 }
             },
             MovePhase::Switched => {
@@ -597,7 +651,7 @@ impl SessionServiceImpl {
                             move_id = %id,
                             "finished a recorded move that no run carried after it switched"
                         );
-                        true
+                        TakeoverAttempt::TookOver
                     }
                     Err(error) => {
                         debug!(
@@ -606,7 +660,7 @@ impl SessionServiceImpl {
                             error = %format_args!("{error:#}"),
                             "the takeover of a recorded move that switched will be tried again"
                         );
-                        false
+                        TakeoverAttempt::of_failure(&error)
                     }
                 }
             }
@@ -717,13 +771,15 @@ impl SessionServiceImpl {
     }
 }
 
-/// What can clear a takeover that failed, subscribed before the takeover reads anything:
+/// What can clear a takeover that failed for any cause but a refusal of its lease or a full log,
+/// subscribed before the takeover reads anything:
 ///
 /// - the record, when another step of the move or another move of its units is recorded;
 /// - Raft's view of the cluster, when leadership, its term or the voters change, as when a lost
 ///   quorum returns or this node stops leading;
-/// - the cluster's live members, when a participant joins, leaves, returns with another run or
-///   becomes unavailable;
+/// - the cluster's live state, when a participant joins, leaves, returns with another run or
+///   becomes unavailable; it also changes as members gossip, so a takeover that fails for another
+///   cause is tried again about once a gossip round;
 /// - the application progress this node holds, when a participant reports that it prepared or
 ///   applied another revision.
 struct TakeoverRetryInputs<'a> {
@@ -732,3 +788,7 @@ struct TakeoverRetryInputs<'a> {
     cluster: ClusterStateWatcher<'a>,
     progress: ApplicationProgressObserver,
 }
+
+#[cfg(test)]
+#[path = "recorded_move_tests.rs"]
+mod tests;
