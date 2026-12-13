@@ -126,8 +126,8 @@ async function startServer(serverBinary, ports, dbPath) {
       NERVIX_INTERCONNECT_TLS_CA: join(REPO_ROOT, "tls/dev/ca.pem"),
       NERVIX_INTERCONNECT_TLS_CERT: join(REPO_ROOT, "tls/dev/node.pem"),
       NERVIX_INTERCONNECT_TLS_KEY: join(REPO_ROOT, "tls/dev/node-key.pem"),
-      NERVIX_DB_PATH: dbPath,
-      NERVIX_INIT_DEFAULT_USER_PASSWORD: PASSWORD,
+      NERVIX_NODE_DATA_DIRECTORY: dbPath,
+      NERVIX_INITIAL_USER_PASSWORD: PASSWORD,
     },
   });
 

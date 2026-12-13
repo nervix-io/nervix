@@ -1607,6 +1607,7 @@ fn an_entity_model_converts_into_every_enum_that_holds_it() {
         client: named("cache"),
         subscription: nervix_models::RedisSubscriptionTarget::Channel(named("orders")),
         mode: RedisPubSubIngestMode::NoAck,
+        rate_limits: nervix_models::RateLimits::NONE,
         quiesce: IngestQuiesceMode::Drop,
     };
     let nested = RedisIngestor::from(source.clone());

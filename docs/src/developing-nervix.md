@@ -254,11 +254,11 @@ The server crate and executable are both named `nervix-server`. The `just server
 development CA and a `default`/`node-1` identity, then runs that dedicated server binary.
 
 ```bash
-NERVIX_INIT_DEFAULT_USER_PASSWORD='nervix-local-password' just server
+NERVIX_INITIAL_USER_PASSWORD='nervix-local-password' just server
 ```
 
 Fresh clusters require an initial password for the `default` user. Set
-`NERVIX_INIT_DEFAULT_USER_PASSWORD` or pass `--init-default-user-password <password>` on the first
+`NERVIX_INITIAL_USER_PASSWORD` or pass `--initial-user-password <password>` on the first
 startup. Every password needs at least 15 characters and at most 128 bytes, the
 [password profile](cryptography.md#the-password-profile). The leader stores the `default` user's typed PBKDF2-HMAC-SHA-512 credential in the strongly consistent
 control plane only when that user does not already exist. After the default user has been created,
@@ -308,10 +308,10 @@ Whatever it selects, the node never logs a dependency event that carries a recor
 
 OpenTelemetry trace export is optional and uses the existing `tracing` instrumentation:
 
-- `--otel-otlp-endpoint` or `NERVIX_OTEL_OTLP_ENDPOINT` names the OTLP gRPC collector; without it the node exports no traces
-- `--otel-service-name` or `NERVIX_OTEL_SERVICE_NAME` sets the OpenTelemetry service name, defaulting to `nervix`
-- `--otel-trace-sample-ratio` or `NERVIX_OTEL_TRACE_SAMPLE_RATIO` sets parent-based trace sampling from `0` through `1`
-- `--otel-trace-export-timeout`, `--otel-trace-export-interval`, `--otel-trace-queue-capacity` and `--otel-trace-export-batch-spans` bound the export, as [Trace Export](./node-settings.md#trace-export) describes
+- `--node-trace-export-otlp-endpoint` or `NERVIX_NODE_TRACE_EXPORT_OTLP_ENDPOINT` names the OTLP gRPC collector; without it the node exports no traces
+- `--node-trace-export-service-name` or `NERVIX_NODE_TRACE_EXPORT_SERVICE_NAME` sets the OpenTelemetry service name, defaulting to `nervix`
+- `--node-trace-export-sample-ratio` or `NERVIX_NODE_TRACE_EXPORT_SAMPLE_RATIO` sets parent-based trace sampling from `0` through `1`
+- `--node-trace-export-timeout`, `--node-trace-export-interval`, `--node-trace-export-queue-capacity` and `--node-trace-export-batch-spans` bound the export, as [Trace Export](./node-settings.md#trace-export) describes
 
 No `OTEL_*` environment variable changes the node's trace export.
 
@@ -346,7 +346,7 @@ it exports.
 
 The zellij dashboard seeds the `default` user once with the local password `nervix-local-password` and exports the
 same password for the interactive client pane. Override it by setting `NERVIX_PASSWORD` or
-`NERVIX_INIT_DEFAULT_USER_PASSWORD` before running the dashboard. If the local dashboard state was
+`NERVIX_INITIAL_USER_PASSWORD` before running the dashboard. If the local dashboard state was
 already initialized with a different password, run `just reset-local-dashboard-state` before starting
 fresh.
 
@@ -400,7 +400,7 @@ The compose stack also starts `fake-gcs` for GCS API emulation and `azurite` for
 
 The current Iceberg OpenDAL adapter honors custom GCS service endpoints, so `fake-gcs` can be used for local GCS tests. Azure Blob support is exposed through the adapter's ADLS/Blob URL forms (`wasb://` and `wasbs://`); the pinned adapter derives its endpoint from the storage URL and does not yet honor Azurite's path-style local endpoint, so Azurite is available in compose for blob-client work but Iceberg Azure local integration needs an adapter patch or upstream endpoint support.
 
-Iceberg emitters stage local batch files under `/tmp` by default before committing them to blob storage. Use `--temp-dir` or `NERVIX_TEMP_DIR` to place runtime temporary files elsewhere.
+Iceberg emitters stage local batch files under `/tmp` by default before committing them to blob storage. Use `--node-temp-directory` or `NERVIX_NODE_TEMP_DIRECTORY` to place runtime temporary files elsewhere.
 
 ## Prometheus Local Check
 
@@ -411,7 +411,7 @@ curl --get 'http://127.0.0.1:9090/api/v1/query' \
 
 ## OpenTelemetry Local Check
 
-Start Nervix with `--otel-otlp-endpoint http://127.0.0.1:4317` when `just deps` is running. Open `http://127.0.0.1:16686`, select the `nervix` service, and search for traces. Quickwit is also available at `http://127.0.0.1:7280`.
+Start Nervix with `--node-trace-export-otlp-endpoint http://127.0.0.1:4317` when `just deps` is running. Open `http://127.0.0.1:16686`, select the `nervix` service, and search for traces. Quickwit is also available at `http://127.0.0.1:7280`.
 
 ## Connector Crates
 
@@ -520,6 +520,33 @@ in both directions and its publication slot keys. The typed evidence reader live
 A proof establishes only its stated sequential decision; use the relay's unit, public scenario and
 concurrency checks for delivery and interleavings.
 
+Each run also writes `run.json` beside the evidence of its attempt: the revision and whether its
+working tree was clean, the inventory's digest, the pinned verifier, the discovered, selected,
+executed and completed counts, each package's discovery, each proof's outcome with its wall and
+solver time, the time per proof family and in all, and the largest peak memory of a process the
+run started. A run stops at its first failure, and its record names that failure and every proof
+it never reached.
+
+On a `boat-large` runner in Check run 49011125460, the proof packages' 90 unit tests took 52 s with
+their build, and discovery and the 24 proofs took 4 min 11 s, 2 min 3 s of it in the solver. So CI
+runs the proofs only for a pull request labeled `kani` ([CI labels](#ci-labels)), while `just
+validate-kani`'s registration checks run in every `checks (1 of 2)`. That job took 7 min 41 s in all
+and peaked at 3.4 GiB of the runner's 16 GB, and its limit is 30 minutes. The `kani` job builds the pinned verifier and
+runs `just test-kani-inventory target/kani/run.json`, the proof packages' unit tests and then
+every registered proof, and `just verify-kani-record target/kani/run.json <revision>`. That
+judgment refuses a record unless every registered proof was discovered and verified on the tested
+revision of a clean checkout, with its evidence beside the record: a missing or stale record, a
+failed assertion or unwinding check, an unreachable required witness, a timeout, a truncated run
+or an unexecuted selection fails the job. Its summary shows each family's discovery, proof and
+solver time beside the unit tests', and its `kani-results` artifact keeps the record, the typed
+evidence, raw reports, logs and counterexamples whatever the verdict. The job needs no other job,
+so a rerun of it alone is complete. `python3 scripts/kani_runner.py identity` names the pinned
+verifier, its driver and wrapper integration, the compiler that builds the proofs, the backend
+that solves them and the target, and the job's compiler cache belongs to that name and the
+runner's platform, so no other verifier shares it. [Release evidence](#release-evidence) requires
+a passing `kani` check on the qualified revision. A proof's result is no coverage: neither the
+ordinary report nor the full union reads it.
+
 To run one named scenario, quote its name or regular expression as one shell argument:
 
 ```bash
@@ -602,7 +629,8 @@ since a Boat machine has only 2 GB of memory per CPU, with 4 GB of swap beside i
   machine.
   Sixteen compilers of the instrumented Loom build exceed the machine's 32 GB, so the `loom` job
   sets `CARGO_BUILD_JOBS` to eight; its build then peaked at 21 GiB.
-- `boat-large`, with 8 CPUs, 16 GB and 111 GB, runs Turmoil.
+- `boat-large`, with 8 CPUs, 16 GB and 111 GB, runs Turmoil and the Kani proofs. A proof runs the
+  solver on one CPU, so more CPUs would only shorten the verifier's build.
 
 A Boat machine sets the `en_US.UTF-8` locale, whose collation orders `sort` output differently from
 the `C.UTF-8` of GitHub's runner image, so every workflow sets `LC_ALL=C.UTF-8`. Its Docker daemon
@@ -716,6 +744,7 @@ compares it with the workflows.
 | `shuttle` | Check | The Shuttle checks and their replay check |
 | `loom` | Check | The Loom models and their weakening qualification |
 | `turmoil` | Check | The Turmoil simulation suite and its replay check |
+| `kani` | Check | Every registered [Kani proof](#validation-and-tests) beside the proof packages' unit tests, and the judgment of the run's record for the tested revision |
 | `client-conformance` | Check | The [host-binding](client-host-bindings.md#qualification-and-observability) and independent-client probes and every host suite's cluster tier against one- and three-node clusters, gated by the prepared boundary tiers and packaging smoke. Boundary tiers and Python cluster examples also run in ordinary CI. |
 | `licensing-smoke` | Check, through Licensing Smoke | Required [release evidence](licensing-architecture.md#test-service-and-qualification) for production licensing. One- and three-node clusters activate against `licensing.nervix.io`, check the verified test capability and release it. Licensing Smoke also runs nightly on `main`. |
 | `bolero-random` | Check, through Bolero | Bolero's randomized properties and corpus replay, which a manual run of the Bolero workflow always runs |
@@ -1075,7 +1104,7 @@ directory:
 
 ```bash
 just build-diagnostic-server deloxide-order
-target/deloxide/debug/nervix-server --deadlock-evidence /var/tmp/nervix-deadlocks ...
+target/deloxide/debug/nervix-server --deadlock-evidence-directory /var/tmp/nervix-deadlocks ...
 ```
 
 The order build's `--deadlock-active-only` option disables checking at runtime but keeps compiled
@@ -1223,8 +1252,9 @@ run.
 `tests/release-evidence.toml` declares the evidence a revision needs before it qualifies for
 release: the checks every pull request runs, the release images, and each label-gated method with
 its label and checks, Bolero's randomized run and its sanitizer fuzzing, Loom and its weakening
-qualification, Shuttle, Turmoil, every Deloxide lane selection, client conformance, and the smoke
-and soak suites against both the release image and the diagnostic image of the revision.
+qualification, Shuttle, Turmoil, the Kani proofs, every Deloxide lane selection, client
+conformance, and the smoke and soak suites against both the release image and the diagnostic image
+of the revision.
 
 ```bash
 just release-evidence <pull-request>
@@ -1338,8 +1368,8 @@ request without the label still checks the book's structure and its tooling.
 
 ### Credential Storage Release Note
 
-This revision requires the `raft_4609a7c963482262_*` consensus namespace
-and `ClusterState` encoding 83. A stored state with a different namespace or encoding fails with
+This revision requires the `raft_a436156830e0641c_*` consensus namespace
+and `ClusterState` encoding 85. A stored state with a different namespace or encoding fails with
 `invalid consensus record storage; recreate the node's stored state` before user records or log
 entries are decoded. Recreate the node's stored state; no credential conversion is performed.
 User backup records require version 3 and contain the complete typed credential and the user's

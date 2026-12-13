@@ -617,7 +617,7 @@ that generation; a branch with no surviving checkpoint of the generation being r
 fresh, and `SHOW CLUSTER STATUS` reports it as a `wasm_processor` reset. A recovery whose
 preparation fails, including one whose new owner cannot restore a staged checkpoint, starts every
 branch fresh the same way, whatever `ON REJECTED STATE` declares. One that runs past its budget,
-`FORCED_RECOVERY_BUDGET`, resets nothing: the recovery is not published, every checkpoint stays
+`OWNERSHIP_FORCED_RECOVERY_BUDGET`, resets nothing: the recovery is not published, every checkpoint stays
 where it was, and the next scheduling pass prepares it again; see
 [Forced Recovery](./wasm-state.md#forced-recovery). Applying the
 same committed schedule again, after a restart or a rebuild, publishes nothing new.
@@ -936,7 +936,7 @@ These are `state description` failures:
 - rows that are not exactly one Arrow IPC batch whose columns carry exactly the declared types and
   optionality, or a null in a field that is not optional;
 - a description that does not fit one read, because it carries more sections than the node's
-  `inspection-max-sections` or more bytes than one reply holds;
+  `state-inspection-max-sections` or more bytes than one reply holds;
 - a render that the read's deadline ended.
 
 ## Timeouts

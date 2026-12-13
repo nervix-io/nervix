@@ -272,9 +272,9 @@ Feature: Prometheus samples
   @prometheus_rejected_queries
   Scenario Outline: A query the API finds invalid is shown as misconfigured by name until the statement asks a valid one
     Given Prometheus is running
-    And node-1 starts with runtime-reconnect-max = 2s
-    And node-2 starts with runtime-reconnect-max = 2s
-    And node-3 starts with runtime-reconnect-max = 2s
+    And node-1 starts with connector-reconnect-max-delay = 2s
+    And node-2 starts with connector-reconnect-max-delay = 2s
+    And node-3 starts with connector-reconnect-max-delay = 2s
     And a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus commands
       """

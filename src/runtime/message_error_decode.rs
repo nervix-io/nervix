@@ -191,6 +191,7 @@ impl DecodeRejection {
             fields: self.fields.clone(),
             occurred_at: self.occurred_at,
             external_code: None,
+            retry_after: None,
         }
     }
 }

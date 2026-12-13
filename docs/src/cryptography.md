@@ -159,16 +159,16 @@ authentication and the certificate clock.
 
 ### Outward TLS Policy
 
-Outward TLS is a committed cluster policy. `TLS_CIPHER_SUITES` and
-`TLS_KEY_EXCHANGE_GROUPS` each default to `fips`. Bootstrap flags are
-`--tls-cipher-suites` / `NERVIX_TLS_CIPHER_SUITES` and
-`--tls-key-exchange-groups` / `NERVIX_TLS_KEY_EXCHANGE_GROUPS`; their values are comma-separated
+Outward TLS is a committed cluster policy. `OUTWARD_TLS_CIPHER_SUITES` and
+`OUTWARD_TLS_KEY_EXCHANGE_GROUPS` each default to `fips`. Bootstrap flags are
+`--outward-tls-cipher-suites` / `NERVIX_OUTWARD_TLS_CIPHER_SUITES` and
+`--outward-tls-key-exchange-groups` / `NERVIX_OUTWARD_TLS_KEY_EXCHANGE_GROUPS`; their values are comma-separated
 names. After bootstrap, change them through Plexus:
 
 ```plexus
 ALTER CLUSTER SET
-  TLS_CIPHER_SUITES = ('fips', 'TLS13_CHACHA20_POLY1305_SHA256'),
-  TLS_KEY_EXCHANGE_GROUPS = ('fips', 'X25519');
+  OUTWARD_TLS_CIPHER_SUITES = ('fips', 'TLS13_CHACHA20_POLY1305_SHA256'),
+  OUTWARD_TLS_KEY_EXCHANGE_GROUPS = ('fips', 'X25519');
 ```
 
 Each list contains exact IANA/rustls names or aliases, matched case-insensitively. An alias expands
@@ -290,8 +290,8 @@ Nervix refuses input outside the profile before it has any effect:
 - `CREATE USER` names the bound the password misses, for example `a password needs at least 15
   characters`, before any password work, and no user exists afterwards. A retried CREATE USER
   command whose password is outside the profile conflicts with the command its reference admitted.
-- A node refuses to start when `--init-default-user-password` is outside the profile.
-- `ALTER CLUSTER SET PASSWORD_ITERATIONS` and the `--password-iterations` seed refuse a count below
+- A node refuses to start when `--initial-user-password` is outside the profile.
+- `ALTER CLUSTER SET USER_PASSWORD_PBKDF2_ITERATIONS` and the `--user-password-pbkdf2-iterations` seed refuse a count below
   1,000.
 - A stored, restored or archived credential whose cost is below 1,000 fails to decode. State that
   holds one fails to load.
@@ -301,7 +301,7 @@ Nervix refuses input outside the profile before it has any effect:
 Accounts created with a shorter password before the profile existed can no longer sign in and are
 created again. A cluster where every account has such a password is recreated.
 
-`PASSWORD_ITERATIONS` is a committed cluster parameter: it promises the cost used when a new
+`USER_PASSWORD_PBKDF2_ITERATIONS` is a committed cluster parameter: it promises the cost used when a new
 user is created, rather than describing one node's capacity or a prerequisite for joining.
 Its definition supplies the single default, 210,000, and accepts 1,000 through 1,000,000
 iterations.

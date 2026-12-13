@@ -26,7 +26,7 @@ Feature: Password profile
       """
     When client "admin" fails to execute these Plexus commands
       """
-      ALTER CLUSTER SET PASSWORD_ITERATIONS = 999;
+      ALTER CLUSTER SET USER_PASSWORD_PBKDF2_ITERATIONS = 999;
       """
     Then the last command error contains
       """
@@ -36,7 +36,7 @@ Feature: Password profile
       """
       CREATE USER short_user WITH PASSWORD 'short-user-fixed-password';
       CREATE USER long_user WITH PASSWORD 'ééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé';
-      ALTER CLUSTER SET PASSWORD_ITERATIONS = 1000;
+      ALTER CLUSTER SET USER_PASSWORD_PBKDF2_ITERATIONS = 1000;
       CREATE USER minimum_user WITH PASSWORD 'ééééééééééééééé';
       """
     Then the last command output contains
@@ -66,12 +66,12 @@ Feature: Password profile
       | 3            |
 
   Scenario: A server process given an initial default-user password outside the password profile refuses to start
-    When a nervix-server process is started with command-line option "--init-default-user-password" set to "fourteen-chars"
+    When a nervix-server process is started with command-line option "--initial-user-password" set to "fourteen-chars"
     Then the server process exits with status 1
-    And the server process log contains "invalid --init-default-user-password"
+    And the server process log contains "invalid --initial-user-password"
     And the server process log contains "a password needs at least 15 characters"
 
   Scenario: A server process seeded with a password cost below the module's floor refuses to bootstrap
-    When a nervix-server process is started with command-line option "--password-iterations" set to "999"
+    When a nervix-server process is started with command-line option "--user-password-pbkdf2-iterations" set to "999"
     Then the server process exits with status 1
     And the server process log contains "must be between 1000 and 1000000, found 999"

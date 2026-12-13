@@ -25,7 +25,7 @@ nervix_primitives::product_binary!("nervix-paced-simulation", diagnostic);
 fn main() -> ExitCode {
     #[cfg(feature = "deloxide")]
     {
-        let evidence = std::env::var_os("NERVIX_DEADLOCK_EVIDENCE")
+        let evidence = std::env::var_os("NERVIX_DEADLOCK_EVIDENCE_DIRECTORY")
             .map(nervix_deadlock::EvidenceDirectory::new);
         if let Err(error) = nervix_deadlock::DiagnosticRun::start(evidence) {
             eprintln!("cannot start the paced driver's deadlock diagnostics: {error:?}");

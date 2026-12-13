@@ -326,9 +326,9 @@ spec:
                 --interconnect-tls-ca /etc/nervix/interconnect/ca.pem \
                 --interconnect-tls-cert "/etc/nervix/interconnect/${node_id}/tls.crt" \
                 --interconnect-tls-key "/etc/nervix/interconnect/${node_id}/tls.key" \
-                --replica-count 3 \
+                --runtime-state-replica-count 3 \
                 --shutdown-timeout 600s \
-                --db-path /var/lib/nervix/db \
+                --node-data-directory /var/lib/nervix/db \
                 ${bootstrap_args}
           env:
             - name: POD_NAMESPACE
