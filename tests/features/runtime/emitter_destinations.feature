@@ -43,32 +43,32 @@ Feature: Explicit emitter record keys and destination partitions
       | [{"tenant":"<published_tenant>","value":7}] | <key>      |
 
     Examples:
-      | broker | connector | config                                 | cluster_size | key_clause               | key      | construction | published_tenant |
-      | Kafka  | KAFKA     | 'bootstrap.servers' = '{{kafka_addr}}' | 1            | KEY branch.tenant        | YWNtZQ== | INHERIT ALL  | acme             |
-      | Kafka  | KAFKA     | 'bootstrap.servers' = '{{kafka_addr}}' | 1            | KEY hex_decode('00ff10') | AP8Q     | INHERIT ALL  | acme             |
-      | Kafka  | KAFKA     | 'bootstrap.servers' = '{{kafka_addr}}' | 1            |                          | none     | INHERIT ALL  | acme             |
-      | Kafka  | KAFKA     | 'bootstrap.servers' = '{{kafka_addr}}' | 3            | KEY branch.tenant        | YWNtZQ== | INHERIT ALL  | acme             |
-      | Kafka  | KAFKA     | 'bootstrap.servers' = '{{kafka_addr}}' | 3            | KEY hex_decode('00ff10') | AP8Q     | INHERIT ALL  | acme             |
-      | Kafka  | KAFKA     | 'bootstrap.servers' = '{{kafka_addr}}' | 3            |                          | none     | INHERIT ALL  | acme             |
-      | Pulsar | PULSAR    | 'addr' = '{{pulsar_addr}}'             | 1            | KEY branch.tenant        | YWNtZQ== | INHERIT ALL  | acme             |
-      | Pulsar | PULSAR    | 'addr' = '{{pulsar_addr}}'             | 1            | KEY hex_decode('00ff10') | AP8Q     | INHERIT ALL  | acme             |
-      | Pulsar | PULSAR    | 'addr' = '{{pulsar_addr}}'             | 1            |                          | none     | INHERIT ALL  | acme             |
-      | Pulsar | PULSAR    | 'addr' = '{{pulsar_addr}}'             | 3            | KEY branch.tenant        | YWNtZQ== | INHERIT ALL  | acme             |
-      | Pulsar | PULSAR    | 'addr' = '{{pulsar_addr}}'             | 3            | KEY hex_decode('00ff10') | AP8Q     | INHERIT ALL  | acme             |
-      | Pulsar | PULSAR    | 'addr' = '{{pulsar_addr}}'             | 3            |                          | none     | INHERIT ALL  | acme             |
+      | broker | connector | config                                                   | cluster_size | key_clause               | key      | construction | published_tenant |
+      | Kafka  | KAFKA     | 'bootstrap.servers' = '{{kafka_addr}}'                   | 1            | KEY branch.tenant        | YWNtZQ== | INHERIT ALL  | acme             |
+      | Kafka  | KAFKA     | 'bootstrap.servers' = '{{kafka_addr}}'                   | 1            | KEY hex_decode('00ff10') | AP8Q     | INHERIT ALL  | acme             |
+      | Kafka  | KAFKA     | 'bootstrap.servers' = '{{kafka_addr}}'                   | 1            |                          | none     | INHERIT ALL  | acme             |
+      | Kafka  | KAFKA     | 'bootstrap.servers' = '{{kafka_addr}}'                   | 3            | KEY branch.tenant        | YWNtZQ== | INHERIT ALL  | acme             |
+      | Kafka  | KAFKA     | 'bootstrap.servers' = '{{kafka_addr}}'                   | 3            | KEY hex_decode('00ff10') | AP8Q     | INHERIT ALL  | acme             |
+      | Kafka  | KAFKA     | 'bootstrap.servers' = '{{kafka_addr}}'                   | 3            |                          | none     | INHERIT ALL  | acme             |
+      | Pulsar | PULSAR    | 'addr' = '{{pulsar_addr}}', 'max_message_size' = 1048576 | 1            | KEY branch.tenant        | YWNtZQ== | INHERIT ALL  | acme             |
+      | Pulsar | PULSAR    | 'addr' = '{{pulsar_addr}}', 'max_message_size' = 1048576 | 1            | KEY hex_decode('00ff10') | AP8Q     | INHERIT ALL  | acme             |
+      | Pulsar | PULSAR    | 'addr' = '{{pulsar_addr}}', 'max_message_size' = 1048576 | 1            |                          | none     | INHERIT ALL  | acme             |
+      | Pulsar | PULSAR    | 'addr' = '{{pulsar_addr}}', 'max_message_size' = 1048576 | 3            | KEY branch.tenant        | YWNtZQ== | INHERIT ALL  | acme             |
+      | Pulsar | PULSAR    | 'addr' = '{{pulsar_addr}}', 'max_message_size' = 1048576 | 3            | KEY hex_decode('00ff10') | AP8Q     | INHERIT ALL  | acme             |
+      | Pulsar | PULSAR    | 'addr' = '{{pulsar_addr}}', 'max_message_size' = 1048576 | 3            |                          | none     | INHERIT ALL  | acme             |
 
-      | Kafka  | KAFKA  | 'bootstrap.servers' = '{{kafka_addr}}' | 1 | KEY 'café'         | Y2Fmw6k= | INHERIT ALL                     | acme |
-      | Kafka  | KAFKA  | 'bootstrap.servers' = '{{kafka_addr}}' | 1 | KEY ''             |          | INHERIT ALL                     | acme |
-      | Kafka  | KAFKA  | 'bootstrap.servers' = '{{kafka_addr}}' | 3 | KEY 'café'         | Y2Fmw6k= | INHERIT ALL                     | acme |
-      | Kafka  | KAFKA  | 'bootstrap.servers' = '{{kafka_addr}}' | 3 | KEY ''             |          | INHERIT ALL                     | acme |
-      | Pulsar | PULSAR | 'addr' = '{{pulsar_addr}}'             | 1 | KEY 'café'         | Y2Fmw6k= | INHERIT ALL                     | acme |
-      | Pulsar | PULSAR | 'addr' = '{{pulsar_addr}}'             | 1 | KEY ''             |          | INHERIT ALL                     | acme |
-      | Pulsar | PULSAR | 'addr' = '{{pulsar_addr}}'             | 3 | KEY 'café'         | Y2Fmw6k= | INHERIT ALL                     | acme |
-      | Pulsar | PULSAR | 'addr' = '{{pulsar_addr}}'             | 3 | KEY ''             |          | INHERIT ALL                     | acme |
-      | Kafka  | KAFKA  | 'bootstrap.servers' = '{{kafka_addr}}' | 1 | KEY message.tenant | d2lyZQ== | INHERIT ALL SET tenant = 'wire' | wire |
-      | Kafka  | KAFKA  | 'bootstrap.servers' = '{{kafka_addr}}' | 3 | KEY message.tenant | d2lyZQ== | INHERIT ALL SET tenant = 'wire' | wire |
-      | Pulsar | PULSAR | 'addr' = '{{pulsar_addr}}'             | 1 | KEY message.tenant | d2lyZQ== | INHERIT ALL SET tenant = 'wire' | wire |
-      | Pulsar | PULSAR | 'addr' = '{{pulsar_addr}}'             | 3 | KEY message.tenant | d2lyZQ== | INHERIT ALL SET tenant = 'wire' | wire |
+      | Kafka  | KAFKA  | 'bootstrap.servers' = '{{kafka_addr}}'                   | 1 | KEY 'café'         | Y2Fmw6k= | INHERIT ALL                     | acme |
+      | Kafka  | KAFKA  | 'bootstrap.servers' = '{{kafka_addr}}'                   | 1 | KEY ''             |          | INHERIT ALL                     | acme |
+      | Kafka  | KAFKA  | 'bootstrap.servers' = '{{kafka_addr}}'                   | 3 | KEY 'café'         | Y2Fmw6k= | INHERIT ALL                     | acme |
+      | Kafka  | KAFKA  | 'bootstrap.servers' = '{{kafka_addr}}'                   | 3 | KEY ''             |          | INHERIT ALL                     | acme |
+      | Pulsar | PULSAR | 'addr' = '{{pulsar_addr}}', 'max_message_size' = 1048576 | 1 | KEY 'café'         | Y2Fmw6k= | INHERIT ALL                     | acme |
+      | Pulsar | PULSAR | 'addr' = '{{pulsar_addr}}', 'max_message_size' = 1048576 | 1 | KEY ''             |          | INHERIT ALL                     | acme |
+      | Pulsar | PULSAR | 'addr' = '{{pulsar_addr}}', 'max_message_size' = 1048576 | 3 | KEY 'café'         | Y2Fmw6k= | INHERIT ALL                     | acme |
+      | Pulsar | PULSAR | 'addr' = '{{pulsar_addr}}', 'max_message_size' = 1048576 | 3 | KEY ''             |          | INHERIT ALL                     | acme |
+      | Kafka  | KAFKA  | 'bootstrap.servers' = '{{kafka_addr}}'                   | 1 | KEY message.tenant | d2lyZQ== | INHERIT ALL SET tenant = 'wire' | wire |
+      | Kafka  | KAFKA  | 'bootstrap.servers' = '{{kafka_addr}}'                   | 3 | KEY message.tenant | d2lyZQ== | INHERIT ALL SET tenant = 'wire' | wire |
+      | Pulsar | PULSAR | 'addr' = '{{pulsar_addr}}', 'max_message_size' = 1048576 | 1 | KEY message.tenant | d2lyZQ== | INHERIT ALL SET tenant = 'wire' | wire |
+      | Pulsar | PULSAR | 'addr' = '{{pulsar_addr}}', 'max_message_size' = 1048576 | 3 | KEY message.tenant | d2lyZQ== | INHERIT ALL SET tenant = 'wire' | wire |
 
   @emitter_destinations
   Scenario Outline: Different record keys keep separate payload batches on the same branch on <broker>
@@ -115,11 +115,11 @@ Feature: Explicit emitter record keys and destination partitions
       | [{"tenant":"acme","value":2,"wire_key":"two"}] | dHdv       |
 
     Examples:
-      | broker | connector | config                                 | cluster_size |
-      | Kafka  | KAFKA     | 'bootstrap.servers' = '{{kafka_addr}}' | 1            |
-      | Kafka  | KAFKA     | 'bootstrap.servers' = '{{kafka_addr}}' | 3            |
-      | Pulsar | PULSAR    | 'addr' = '{{pulsar_addr}}'             | 1            |
-      | Pulsar | PULSAR    | 'addr' = '{{pulsar_addr}}'             | 3            |
+      | broker | connector | config                                                   | cluster_size |
+      | Kafka  | KAFKA     | 'bootstrap.servers' = '{{kafka_addr}}'                   | 1            |
+      | Kafka  | KAFKA     | 'bootstrap.servers' = '{{kafka_addr}}'                   | 3            |
+      | Pulsar | PULSAR    | 'addr' = '{{pulsar_addr}}', 'max_message_size' = 1048576 | 1            |
+      | Pulsar | PULSAR    | 'addr' = '{{pulsar_addr}}', 'max_message_size' = 1048576 | 3            |
 
   @emitter_destinations
   Scenario Outline: A broker destination follows each parametrizer partition modulo its own count on <broker>
@@ -168,15 +168,15 @@ Feature: Explicit emitter record keys and destination partitions
       | {"tenant":"acme","value":3}   | <wire_key> | 0         |
 
     Examples:
-      | broker | connector | config                                 | cluster_size | key_clause     | wire_key     |
-      | Kafka  | KAFKA     | 'bootstrap.servers' = '{{kafka_addr}}' | 1            | KEY 'wire-key' | d2lyZS1rZXk= |
-      | Kafka  | KAFKA     | 'bootstrap.servers' = '{{kafka_addr}}' | 3            | KEY 'wire-key' | d2lyZS1rZXk= |
-      | Pulsar | PULSAR    | 'addr' = '{{pulsar_addr}}'             | 1            | KEY 'wire-key' | d2lyZS1rZXk= |
-      | Pulsar | PULSAR    | 'addr' = '{{pulsar_addr}}'             | 3            | KEY 'wire-key' | d2lyZS1rZXk= |
-      | Kafka  | KAFKA     | 'bootstrap.servers' = '{{kafka_addr}}' | 1            |                | none         |
-      | Kafka  | KAFKA     | 'bootstrap.servers' = '{{kafka_addr}}' | 3            |                | none         |
-      | Pulsar | PULSAR    | 'addr' = '{{pulsar_addr}}'             | 1            |                | none         |
-      | Pulsar | PULSAR    | 'addr' = '{{pulsar_addr}}'             | 3            |                | none         |
+      | broker | connector | config                                                   | cluster_size | key_clause     | wire_key     |
+      | Kafka  | KAFKA     | 'bootstrap.servers' = '{{kafka_addr}}'                   | 1            | KEY 'wire-key' | d2lyZS1rZXk= |
+      | Kafka  | KAFKA     | 'bootstrap.servers' = '{{kafka_addr}}'                   | 3            | KEY 'wire-key' | d2lyZS1rZXk= |
+      | Pulsar | PULSAR    | 'addr' = '{{pulsar_addr}}', 'max_message_size' = 1048576 | 1            | KEY 'wire-key' | d2lyZS1rZXk= |
+      | Pulsar | PULSAR    | 'addr' = '{{pulsar_addr}}', 'max_message_size' = 1048576 | 3            | KEY 'wire-key' | d2lyZS1rZXk= |
+      | Kafka  | KAFKA     | 'bootstrap.servers' = '{{kafka_addr}}'                   | 1            |                | none         |
+      | Kafka  | KAFKA     | 'bootstrap.servers' = '{{kafka_addr}}'                   | 3            |                | none         |
+      | Pulsar | PULSAR    | 'addr' = '{{pulsar_addr}}', 'max_message_size' = 1048576 | 1            |                | none         |
+      | Pulsar | PULSAR    | 'addr' = '{{pulsar_addr}}', 'max_message_size' = 1048576 | 3            |                | none         |
 
   @emitter_destinations
   Scenario Outline: A Pulsar key routes records through the producer policy without a branch override
@@ -284,11 +284,11 @@ Feature: Explicit emitter record keys and destination partitions
       | {"tenant":"beta","value":2,"zone":9} | YmV0YQ==   | 0         |
 
     Examples:
-      | broker | connector | config                                 | cluster_size |
-      | Kafka  | KAFKA     | 'bootstrap.servers' = '{{kafka_addr}}' | 1            |
-      | Kafka  | KAFKA     | 'bootstrap.servers' = '{{kafka_addr}}' | 3            |
-      | Pulsar | PULSAR    | 'addr' = '{{pulsar_addr}}'             | 1            |
-      | Pulsar | PULSAR    | 'addr' = '{{pulsar_addr}}'             | 3            |
+      | broker | connector | config                                                   | cluster_size |
+      | Kafka  | KAFKA     | 'bootstrap.servers' = '{{kafka_addr}}'                   | 1            |
+      | Kafka  | KAFKA     | 'bootstrap.servers' = '{{kafka_addr}}'                   | 3            |
+      | Pulsar | PULSAR    | 'addr' = '{{pulsar_addr}}', 'max_message_size' = 1048576 | 1            |
+      | Pulsar | PULSAR    | 'addr' = '{{pulsar_addr}}', 'max_message_size' = 1048576 | 3            |
 
   @emitter_destinations
   Scenario Outline: A key is checked for exact type nullability and sensitivity on <broker>
@@ -376,11 +376,11 @@ Feature: Explicit emitter record keys and destination partitions
       """
 
     Examples:
-      | broker | connector | config                                 | cluster_size |
-      | Kafka  | KAFKA     | 'bootstrap.servers' = '{{kafka_addr}}' | 1            |
-      | Kafka  | KAFKA     | 'bootstrap.servers' = '{{kafka_addr}}' | 3            |
-      | Pulsar | PULSAR    | 'addr' = '{{pulsar_addr}}'             | 1            |
-      | Pulsar | PULSAR    | 'addr' = '{{pulsar_addr}}'             | 3            |
+      | broker | connector | config                                                   | cluster_size |
+      | Kafka  | KAFKA     | 'bootstrap.servers' = '{{kafka_addr}}'                   | 1            |
+      | Kafka  | KAFKA     | 'bootstrap.servers' = '{{kafka_addr}}'                   | 3            |
+      | Pulsar | PULSAR    | 'addr' = '{{pulsar_addr}}', 'max_message_size' = 1048576 | 1            |
+      | Pulsar | PULSAR    | 'addr' = '{{pulsar_addr}}', 'max_message_size' = 1048576 | 3            |
 
   @emitter_destinations
   Scenario Outline: An SQS FIFO group expression reads the exact branch field

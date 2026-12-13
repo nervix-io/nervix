@@ -312,7 +312,7 @@ Feature: Pulsar outcomes
       {"seq":1}
       """
     And the stallable endpoint "pulsar" announces the Pulsar broker's own maximum message size
-    And the stallable endpoint "pulsar" resets its connections
+    And the stallable endpoint "pulsar" resets its connections and each one ends
     And the stallable endpoint "pulsar" is resumed
     Then within "60s" client "observer" receives a runtime error containing "announced a maximum message size of 1048576 bytes, configured maximum is 65536 bytes"
     And the stallable endpoint "pulsar" accepts no further connection within "5s"
