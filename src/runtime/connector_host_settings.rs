@@ -125,12 +125,10 @@ mod tests {
 
     #[test]
     fn connector_diagnostics_name_the_invalid_host_settings() {
-        for (error, expected) in [(
-            ConnectorHostSettingsError::Syslog,
-            "invalid SYSLOG intake capability",
-        )] {
-            assert_eq!(error.to_string(), expected);
-        }
+        assert_eq!(
+            ConnectorHostSettingsError::Syslog.to_string(),
+            "invalid SYSLOG intake capability"
+        );
     }
 
     #[test]
