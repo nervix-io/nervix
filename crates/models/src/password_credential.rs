@@ -28,6 +28,10 @@ use crate::{
 /// Why a password is outside the password profile. Neither variant carries the password or its
 /// length.
 #[derive(Debug, Error, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(
+    nervix_lint,
+    nervix::error_boundary(outcome, reason = "the password profile returns pure length refusals")
+)]
 pub enum PasswordProfileError {
     #[error("a password needs at least {minimum} characters")]
     TooShort { minimum: usize },

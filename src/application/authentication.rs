@@ -201,8 +201,13 @@ fn iterations(cost: PasswordCost) -> Iterations {
         .assured("a password cost is never below the module's iteration floor")
 }
 
+// The password profile sits inside the module's password bounds. A code point takes at least one
+// byte, so the profile's minimum count of characters is at least as many bytes.
+const _: () = assert!(UserPassword::MINIMUM_CHARACTERS >= Password::MINIMUM_BYTES);
+const _: () = assert!(UserPassword::MAXIMUM_BYTES <= Password::MAXIMUM_BYTES);
+
 /// The boundary's password for one inside the password profile, whose bounds sit inside the
-/// module's.
+/// module's, as the assertions above hold at compile time.
 fn module_password(password: &UserPassword) -> Password<'_> {
     Password::new(password.as_bytes())
         .assured("the password profile sits inside the module's password bounds")
@@ -1002,13 +1007,6 @@ mod tests {
         assert_eq!(
             nervix_models::PasswordIterations::MINIMUM,
             u64::from(Iterations::MINIMUM)
-        );
-        assert_eq!(
-            UserPassword::MAXIMUM_BYTES,
-            nervix_crypto::password::Password::MAXIMUM_BYTES
-        );
-        assert!(
-            UserPassword::MINIMUM_CHARACTERS >= nervix_crypto::password::Password::MINIMUM_BYTES
         );
     }
 

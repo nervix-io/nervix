@@ -401,8 +401,8 @@ async fn assert_refused_without_verification(
 }
 
 #[then(
-    expr = "a native session opened on node {string} with a password outside the password \
-            profile is refused without a credentials verification"
+    expr = "a native session opened on node {string} with a password outside the password profile \
+            is refused without a credentials verification"
 )]
 async fn password_outside_profile_is_refused_without_verification(
     world: &mut ScenarioWorld,
