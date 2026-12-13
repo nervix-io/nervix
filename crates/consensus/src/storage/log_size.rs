@@ -71,5 +71,23 @@ impl RetainedLogSize {
     }
 }
 
+/// What a model outside the store needs to stand in for its removals. The store's ordered worker
+/// stays the only writer in a running node.
+#[cfg(test)]
+impl RetainedLogSize {
+    /// A retained log of `bytes` that a model commits its removals to.
+    pub(crate) fn modeled(bytes: u64) -> Self {
+        Self::new(bytes)
+    }
+
+    /// A durable removal of `removed` bytes that left `bytes`, as a model commits it.
+    pub(crate) fn modeled_removal(&self, bytes: u64, removed: u64) {
+        self.removal_committed(bytes, removed);
+    }
+}
+
+#[cfg(test)]
+mod tests;
+
 #[cfg(all(test, feature = "shuttle"))]
 mod shuttle_tests;

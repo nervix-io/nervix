@@ -31,8 +31,6 @@ pub struct ConsensusOperationArgs {
     pub snapshot_transfer_timeout: Option<HumanDuration>,
     #[arg(long = nervix_consensus::MembershipMutationTimeout::NAME, env = "NERVIX_RAFT_MEMBERSHIP_MUTATION_TIMEOUT", help = super::settings::capability_help::<nervix_consensus::MembershipMutationTimeout>("Membership mutation timeout", HumanDuration(nervix_consensus::MembershipMutationTimeout::default_value(&()))))]
     pub membership_mutation_timeout: Option<HumanDuration>,
-    #[arg(long = nervix_consensus::RetentionInterval::NAME, env = "NERVIX_RAFT_RETENTION_INTERVAL", help = super::settings::capability_help::<nervix_consensus::RetentionInterval>("Retention interval", HumanDuration(nervix_consensus::RetentionInterval::default_value(&()))))]
-    pub retention_interval: Option<HumanDuration>,
     #[arg(long = nervix_consensus::RetentionAdmissionTimeout::NAME, env = "NERVIX_RAFT_RETENTION_ADMISSION_TIMEOUT", help = super::settings::capability_help::<nervix_consensus::RetentionAdmissionTimeout>("Retention admission timeout", HumanDuration(nervix_consensus::RetentionAdmissionTimeout::default_value(&()))))]
     pub retention_admission_timeout: Option<HumanDuration>,
     #[arg(long = nervix_consensus::PurgeBatchEntries::NAME, env = "NERVIX_RAFT_PURGE_BATCH_ENTRIES", help = super::settings::capability_help::<nervix_consensus::PurgeBatchEntries>("Purge batch entries", nervix_consensus::PurgeBatchEntries::default_value(&())))]
@@ -62,7 +60,6 @@ impl ConsensusOperationArgs {
             append_idle_bound: self.append_idle_bound.map(|value| value.0),
             snapshot_transfer_timeout: self.snapshot_transfer_timeout.map(|value| value.0),
             membership_mutation_timeout: self.membership_mutation_timeout.map(|value| value.0),
-            retention_interval: self.retention_interval.map(|value| value.0),
             retention_admission_timeout: self.retention_admission_timeout.map(|value| value.0),
             purge_batch_entries: self.purge_batch_entries,
             api_channel_capacity: self.api_channel_capacity,
@@ -87,7 +84,6 @@ impl ConsensusOperationArgs {
             membership_mutation_timeout: Some(HumanDuration(
                 *settings.membership_mutation_timeout.value(),
             )),
-            retention_interval: Some(HumanDuration(*settings.retention_interval.value())),
             retention_admission_timeout: Some(HumanDuration(
                 *settings.retention_admission_timeout.value(),
             )),
@@ -133,10 +129,6 @@ impl ConsensusOperationArgs {
         command_line.optional(
             nervix_consensus::MembershipMutationTimeout::NAME,
             self.membership_mutation_timeout,
-        );
-        command_line.optional(
-            nervix_consensus::RetentionInterval::NAME,
-            self.retention_interval,
         );
         command_line.optional(
             nervix_consensus::RetentionAdmissionTimeout::NAME,

@@ -399,7 +399,6 @@ These options have the same node-capability change procedure and environment-var
 | `--raft-append-idle-bound` | 5s |
 | `--raft-snapshot-transfer-timeout` | 30s |
 | `--raft-membership-mutation-timeout` | 10s |
-| `--raft-retention-interval` | 5s |
 | `--raft-retention-admission-timeout` | 30s |
 | `--raft-purge-batch-entries` | 1 |
 | `--raft-api-channel-capacity` | 65,536 |
@@ -420,10 +419,10 @@ The duration options in this table use positive whole milliseconds and reject fr
 rounding the configured value in the engine.
 The default replication retry series remains 200ms, 400ms, 800ms, then 1s at its ceiling.
 
-Retention admission polls at the smaller of the retention interval divided by 100 and its
-admission timeout divided by 600, with a one-millisecond engine floor: 50ms by default. Snapshot
-replication lag is twice the snapshot entry threshold, saturating only at the integer ceiling
-and remaining strictly greater than that threshold; the threshold cannot be `u64::MAX`.
+A mutation that finds the retained log above its cap waits up to the retention admission timeout
+for a purge or truncation to announce room; the store announces each one, so the wait has no poll.
+Snapshot replication lag is twice the snapshot entry threshold, saturating only at the integer
+ceiling and remaining strictly greater than that threshold; the threshold cannot be `u64::MAX`.
 Snapshot chunks follow the executor's bulk chunk bound. The replication chapter owns durability,
 whole-transfer deadlines and the explicit maintained OpenRaft configuration.
 
