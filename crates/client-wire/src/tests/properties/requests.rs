@@ -21,7 +21,7 @@ use nervix_models::{
 use super::WireValues;
 use crate::{
     ChoiceLookupRequest, ChoiceSelection, ChoiceValue, ClientMessage, ClientRequest, ConsumerId,
-    EmitterBatchDecision, ProducerId, SessionLimits, SuggestRequest,
+    EmitterBatchDecision, ProducerCreditId, ProducerId, SessionLimits, SuggestRequest,
     tests::{fixtures::round_trip_client, samples::client_messages},
     wire,
 };
@@ -151,8 +151,13 @@ impl WireValues<'_> {
                         bytes: self.arbitrary.positive_u64(),
                     };
                 }
+                ClientRequest::ProducerCredit(credit) => {
+                    credit.producer = ProducerId::opened_by(self.request_id());
+                    credit.bytes = self.arbitrary.positive_u64();
+                }
                 ClientRequest::SubmitBatch(submit) => {
                     submit.producer = ProducerId::opened_by(self.request_id());
+                    submit.credit = ProducerCreditId::requested_by(self.request_id());
                     submit.batch = self.bytes(1);
                 }
                 ClientRequest::CloseIngestor(close) => {

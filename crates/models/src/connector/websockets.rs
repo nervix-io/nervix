@@ -109,6 +109,7 @@ pub struct WebsocketsConnectionIngestor {
     pub client: ClientName,
     pub headers: Vec<WebsocketsUpgradeHeader>,
     pub mode: WebsocketsIngestMode,
+    pub rate_limits: crate::RateLimits,
     pub quiesce: IngestQuiesceMode,
 }
 
@@ -210,35 +211,37 @@ const WEBSOCKETS_ENDPOINT_BOUNDS: DeclaredBounds = DeclaredBounds {
         DeclaredBuffer {
             holds: "the upgrade request head",
             bound: BufferBound::Bounded {
-                capacity: BufferCapacity::NodeSetting("listener-header-bytes"),
+                capacity: BufferCapacity::NodeSetting("public-listener-http1-max-header-bytes"),
                 overflow: BufferOverflow::RefuseOversized,
             },
         },
         DeclaredBuffer {
             holds: "the header lines of the upgrade request head",
             bound: BufferBound::Bounded {
-                capacity: BufferCapacity::NodeSetting("listener-max-headers"),
+                capacity: BufferCapacity::NodeSetting("public-listener-http1-max-headers"),
                 overflow: BufferOverflow::RefuseOversized,
             },
         },
         DeclaredBuffer {
             holds: "an incoming frame payload, per session",
             bound: BufferBound::Bounded {
-                capacity: BufferCapacity::NodeSetting("websocket-frame-bytes"),
+                capacity: BufferCapacity::NodeSetting("endpoint-websocket-max-frame-bytes"),
                 overflow: BufferOverflow::CloseSession,
             },
         },
         DeclaredBuffer {
             holds: "an incoming message assembled from frames, per session",
             bound: BufferBound::Bounded {
-                capacity: BufferCapacity::NodeSetting("websocket-message-bytes"),
+                capacity: BufferCapacity::NodeSetting("endpoint-websocket-max-message-bytes"),
                 overflow: BufferOverflow::CloseSession,
             },
         },
         DeclaredBuffer {
             holds: "outgoing frames collected before a write, per session",
             bound: BufferBound::Bounded {
-                capacity: BufferCapacity::NodeSetting("websocket-write-buffer-bytes"),
+                capacity: BufferCapacity::NodeSetting(
+                    "public-listener-websocket-write-buffer-bytes",
+                ),
                 overflow: BufferOverflow::Backpressure,
             },
         },
@@ -281,7 +284,7 @@ const WEBSOCKETS_ENDPOINT_BOUNDS: DeclaredBounds = DeclaredBounds {
         DeclaredWait {
             wait: "the upgrade request head",
             bound: WaitBound::NodeSetting {
-                setting: "listener-header-timeout",
+                setting: "public-listener-http1-request-head-timeout",
                 expiry: "closes the connection without an answer",
             },
         },
@@ -292,7 +295,7 @@ const WEBSOCKETS_ENDPOINT_BOUNDS: DeclaredBounds = DeclaredBounds {
         DeclaredWait {
             wait: "reading the next frame",
             bound: WaitBound::NodeSetting {
-                setting: "listener-idle-timeout",
+                setting: "public-listener-io-idle-timeout",
                 expiry: "closes that session after no read or write byte progress",
             },
         },
@@ -335,7 +338,7 @@ impl IngestorDeclaration for WebsocketsConnectionIngestor {
         // Both keep reading: stopping reads would starve ping/pong and disconnect the peer.
         quiesce: &[DeclaredQuiesce::BUFFER, DeclaredQuiesce::DROP],
         // The server sends frames over a connection it owns, whenever it chooses.
-        rate_limit: crate::RateLimitDeclaration::Unheld,
+        rate_limit: crate::RateLimitDeclaration::Throttled,
         locator: None,
         options: &[OptionDeclaration {
             keywords: "HEADERS",
@@ -368,6 +371,14 @@ impl IngestorEntityBody for WebsocketsConnectionIngestor {
 
     fn quiesce_mut(&mut self) -> &mut IngestQuiesceMode {
         &mut self.quiesce
+    }
+
+    fn rate_limits(&self) -> &crate::RateLimits {
+        &self.rate_limits
+    }
+
+    fn rate_limits_mut(&mut self) -> Option<&mut crate::RateLimits> {
+        Some(&mut self.rate_limits)
     }
 
     fn acknowledgement(&self) -> IngestAcknowledgement<'_> {

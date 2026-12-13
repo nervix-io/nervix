@@ -104,7 +104,7 @@ values. Selection is the same vocabulary `RESET WASM PROCESSOR ... STATE` uses f
 ### Limits and formats
 
 `LIMIT n` bounds the data rows of one reply and must be positive. Without `LIMIT`, a read returns at
-most the serving node's `inspection-max-rows`, or the session's collection bound when that is
+most the serving node's `state-inspection-max-rows`, or the session's collection bound when that is
 smaller; a larger `n` is refused as `invalid_limit`. A WASM read counts entries instead of rows. The
 default format is text. Ordinary state reads offer `FORMAT JSON` for one document. WASM state
 offers `FORMAT JSONL` for independently readable lines. Both WASM formats use the same typed
@@ -138,7 +138,7 @@ A read passes through the same stages for every kind.
    session's string bound; clients keep the envelope itself.
 
 The whole read, every unit and page included, runs under the serving node's
-`inspection-read-timeout`, counted from when the read began.
+`state-inspection-read-timeout`, counted from when the read began.
 
 ### Sources by kind
 
@@ -279,13 +279,13 @@ complete chain where the refusal is constructed, and no refusal names a branch f
 | `stale_continuation` | The continuation is malformed or any of its fences changed, or a change committed between planning the read and the owner's answer | Start a new read |
 | `owner_unavailable` | A unit has no running owner, as a stopped domain's reorderer or correlator has none, its owner or branch is stopping, or the owner's page could not be opened before the read's deadline or before liveness ended the owner | Read again once the unit runs |
 | `not_ready` | The owner cannot answer yet: a unit still restores its branches, a partition census raced a branch's installation or removal, the entity's schema or parametrization is not resolved, or the owner admits no more work | Read again |
-| `deadline` | The whole read passed `inspection-read-timeout`, or a receiver found no memory for a page before it; a summary in `DESCRIBE`, which has no time limit, never reports it | Read again, or with a smaller `LIMIT` |
+| `deadline` | The whole read passed `state-inspection-read-timeout`, or a receiver found no memory for a page before it; a summary in `DESCRIBE`, which has no time limit, never reports it | Read again, or with a smaller `LIMIT` |
 | `reply_too_large` | A page, or a single row, could never fit the owner's or receiver's memory class or the snapshot section bound, the message projecting the page exceeds the session's string bound, or the complete reply exceeds the session's reply bound | Ask for fewer rows; a single oversized row cannot be read |
 
 ## Bounds And Memory
 
-Three node capabilities bound a read: `inspection-max-rows`, the rows of one reply;
-`inspection-max-sections`, its sections; and `inspection-read-timeout`, the elapsed time of the
+Three node capabilities bound a read: `state-inspection-max-rows`, the rows of one reply;
+`state-inspection-max-sections`, its sections; and `state-inspection-read-timeout`, the elapsed time of the
 whole read. [Node Settings](./node-settings.md#state-inspection-capabilities) owns their defaults and
 validation. Each serving node enforces its own bounds, and the coordinator also holds the reply to
 the session's limits: its collection bound for rows and sections, its string bound for the
@@ -342,7 +342,7 @@ The read's deadline is the deadline of its caller, the coordinator that holds th
 waits for the answer: each page operation carries the read's deadline as the caller's deadline of
 its exchange and the time that remains of it in the request, the owner ends its page when that time
 has passed, the whole read ends at its own deadline whichever page it waits for, and no exchange has
-a timer of its own. An owner never bounds a page by its own `inspection-read-timeout`. A summary's
+a timer of its own. An owner never bounds a page by its own `state-inspection-read-timeout`. A summary's
 count read carries no remaining time and waits as long as its owner lives. Whether an owner or its connection is gone is decided once, by the interconnect's
 liveness and by membership, beneath every exchange; a page whose owner liveness ends is refused as
 `owner_unavailable`. A busy or slow owner costs latency within the read's deadline, never a failure

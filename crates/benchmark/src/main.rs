@@ -1286,8 +1286,8 @@ async fn start_nervix(
                 let mut command = Command::new(&server_binary);
                 command
                     .current_dir(repository_root)
-                    .env("NERVIX_INIT_DEFAULT_USER_PASSWORD", &password)
-                    .env("NERVIX_DB_PATH", state_directory.join("db"))
+                    .env("NERVIX_INITIAL_USER_PASSWORD", &password)
+                    .env("NERVIX_NODE_DATA_DIRECTORY", state_directory.join("db"))
                     .env("RUST_LOG", "info")
                     .args(ports[index].server_arguments(
                         node_id,
@@ -1396,7 +1396,7 @@ async fn start_nervix(
                                     private_key.clone(),
                                 )
                                 .with_env_var(
-                                    "NERVIX_INIT_DEFAULT_USER_PASSWORD",
+                                    "NERVIX_INITIAL_USER_PASSWORD",
                                     password_for_container.clone(),
                                 )
                                 .with_env_var("RUST_LOG", "info")
@@ -1991,11 +1991,11 @@ impl LocalPorts {
             node_id.as_str().to_string(),
             "--cluster-id".to_string(),
             cluster_id.to_string(),
-            "--addr".to_string(),
+            "--client-session-grpc-server-http-listen-addr".to_string(),
             format!("127.0.0.1:{}", self.grpc),
-            "--http-listen-addr".to_string(),
+            "--endpoint-http-listen-addr".to_string(),
             format!("127.0.0.1:{}", self.http),
-            "--https-listen-addr".to_string(),
+            "--endpoint-https-listen-addr".to_string(),
             format!("127.0.0.1:{}", self.https),
             "--observability-listen-addr".to_string(),
             format!("127.0.0.1:{}", self.observability),
@@ -2144,11 +2144,11 @@ fn container_server_arguments(
         node_id.as_str().to_string(),
         "--cluster-id".to_string(),
         cluster_id.to_string(),
-        "--addr".to_string(),
+        "--client-session-grpc-server-http-listen-addr".to_string(),
         "0.0.0.0:47391".to_string(),
-        "--http-listen-addr".to_string(),
+        "--endpoint-http-listen-addr".to_string(),
         format!("0.0.0.0:{NERVIX_HTTP_PORT}"),
-        "--https-listen-addr".to_string(),
+        "--endpoint-https-listen-addr".to_string(),
         format!("0.0.0.0:{NERVIX_HTTPS_PORT}"),
         "--observability-listen-addr".to_string(),
         "0.0.0.0:9090".to_string(),

@@ -234,26 +234,32 @@ delivers an attachment.
 
 A session can publish typed batches to a [client ingestor](ingestors.md#client-ingestors) through
 producers it opens. A producer is not a statement: clients open, feed, and close it with the
-`OpenIngestor`, `SubmitBatch`, and `CloseIngestor` requests, and the Rust client exposes it as
-`Client::open_ingestor`; see [Client Library](client-library.md#producers).
+`OpenIngestor`, `ProducerCredit`, `SubmitBatch`, and `CloseIngestor` requests, and the Rust client
+exposes it as `Client::open_ingestor`; see [Client Library](client-library.md#producers).
 
 - An open names its domain explicitly, so `USE` never retargets a producer, and it is answered on
   the session's ordered lane with the ingestor's input schema, its `START` generation, the endpoint
-  contract and attachment it bound to, the ingestor's acknowledgement policy, the credit it was
+  contract and attachment it bound to, the ingestor's acknowledgement policy, the window it was
   granted, and whether admission is open. A refused open leaves nothing attached.
 - Producers belong to the session, not to a transaction: an open is refused while the session holds
   a transaction.
-- A session holds at most 32 producers and 32 MiB of producer credit; the serving node holds at most
-  its resolved producer node byte capacity for every producer it serves or retains batches for.
-- A submitted batch is handed to its producer without the session's receive loop waiting on it, so
-  commands, subscriptions, domain clock frames, and every other request keep moving while batches
-  await their graph outcome. Batches are not counted against the session's in-flight request limit;
-  the producer's credit bounds them instead.
+- A session holds at most 32 producers and 32 MiB of producer windows. An open reserves no node
+  memory, and no node refuses a producer for lack of memory.
+- Before sending a batch, a client asks for credit for its bytes. The serving node, and the node
+  the producer is forwarded to, each reserve those bytes in their `intake` memory pool and then
+  grant the credit; while memory is short, the credit waits and the producer slows down. An idle
+  producer holds no memory.
+- A credit request and a submitted batch are handed on without the session's receive loop waiting
+  on them, so commands, subscriptions, domain clock frames, and every other request keep moving
+  while a producer waits for credit or its batches await their graph outcome. Neither is counted
+  against the session's in-flight request limit; the producer's window bounds them instead.
 - Every batch receives exactly one terminal reply: not admitted, completed, processing failed, or of
   unknown outcome. A batch cannot be cancelled once sent; `CancelRequest` is refused for it, because
-  withdrawing an admitted batch is not possible.
-- A batch sent beyond the producer's credit is refused and ends the producer as a protocol
-  violation. Its earlier batches still receive their outcomes.
+  withdrawing an admitted batch is not possible. Neither can a credit request: its reply always
+  follows, and closing the producer answers every one still waiting as not granted.
+- A batch sent without granted credit, or larger than its credit, is refused and ends the producer
+  as a protocol violation, as does a credit request beyond the producer's window. Its earlier
+  batches still receive their outcomes.
 - The session tells the client when a producer's admission is suspended or open again, and when the
   server ends a producer, which is the last frame about it. Closing a producer refuses its queued
   batches, waits for its admitted ones, and is answered once every batch has its outcome.
@@ -270,13 +276,19 @@ producers it opens. A producer is not a statement: clients open, feed, and close
 ## Emitter consumers
 
 An application opens a consumer of a `TO CLIENT` emitter by naming its domain, emitter, and the
-exact output fields, including order, optionality, and sensitivity. The open reserves room for
-one maximum-sized Arrow delivery before reporting success. A session holds at most 32 consumers
-and 32 MiB of consumer credit by default; the serving node reserves this direction against its
-resolved consumer node capacity independently of producer credit.
-[Execution Capabilities](node-settings.md#execution-capabilities) defines the node capacities and
-their memory-relative defaults. No consumer means retained output fills the bounded node
-budget and backpressures the graph.
+exact output fields, including order, optionality, and sensitivity. Its window must hold one
+maximum-sized Arrow delivery. A session holds at most 32 consumers and 32 MiB of consumer windows
+by default. No node refuses a consumer for lack of memory. Each batch the emitter's node prepares
+for a consumer is charged to its `bulk` memory pool until the application acknowledges or rejects
+it, and while the pool is full the emitter waits, which holds back the graph feeding it. A consumer
+on the emitter's own node reserves nothing when it opens. When the session's node forwards the
+consumer to another node, the session's node reserves the consumer's window in its own `bulk` pool
+when the consumer opens, waiting for room rather than refusing, and holds it until the consumer
+closes, so the deliveries it relays never wait for memory. While such an open waits, the session's
+later commands, subscriptions and opens wait behind it on the ordered lane until a consumer on that
+node closes or the session ends, so an application that must keep its commands answered opens such
+consumers on a session of their own ([Two Lanes](./client-session-protocol.md#two-lanes)). No
+consumer means retained output fills that memory and backpressures the graph.
 
 `OpenEmitter`, `ReadEmitterBatch`, `SettleEmitterBatch`, and `CloseEmitter` are session operations,
 not relay subscriptions. A read is concurrent with the session's ordered control lane; the

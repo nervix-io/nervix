@@ -144,7 +144,7 @@ both use the same schedule-to-revision planning boundary.
 
 | Revision part | Decision made before installation | Node-local binding or execution |
 | --- | --- | --- |
-| Domain activation | Compiled schemas; wire formats and codecs; relay schema, parametrized branch retention with both its TTL and per-partition maximum, capacity, and materialized-state presence; signaling protocols with their parsed time limits; VHOST, endpoint, and signaling references | Load pinned descriptors, compile codecs and signaling protocols, install relay services and endpoint routes |
+| Domain activation | Compiled schemas; wire formats and codecs; relay schema, parametrized branch retention with its TTL, its parametrizer's `MAX BRANCHES` total and the partition layout each unit takes its share by, capacity, and materialized-state presence; signaling protocols with their parsed time limits; VHOST, endpoint, and signaling references | Load pinned descriptors, compile codecs and signaling protocols, install relay services and endpoint routes |
 | Entrypoints | Ingestor connector, client, signaling protocol, codec, ACK and quiesce contracts; ordered routes, filters, parametrization, and reingestor input edges | Bind VM programs and connector resources; open ingestors and attach relay consumers only after preparation succeeds |
 | Processor specifications | Node topology, exact parametrization, ordered outputs, materialized dependencies, and schedule residue that affects a revision | Bind prepared VM, window, inferencer, and WASM artifacts into a published processor plan; instantiate one task per branch |
 | Resources | Pinned lookup file and codec, UDF program, generator source and ordered routes, WASM module file and scheduled assignment | Load the named local version, build lookup indexes, prepare modules, and start branch-local generator or processor work |
@@ -215,7 +215,9 @@ and the window count. RabbitMQ's count keeps its AMQP width through that convers
 An ingestor plan also carries its typed rate-limit plan: each `RATE LIMIT` clause converted once
 into the allowance's quota, within the engine's bounds, and the charge a payload pays in it, one
 unit, a payload fact read directly such as `payload.bytes`, or a measure lowered into the program
-the host compiles against the payload facts, metadata and headers the entity declares. A clause
+the host compiles against the payload facts, metadata and headers the entity declares. The plan
+also states whether an empty allowance holds the source or consumes an excess payload immediately
+as a `THROTTLED` error, as the entity and delivery mode declare. A clause
 the conversion refuses fails the plan as `EntrypointPlanError::InvalidRateLimit`; `CREATE` and
 `ALTER` refuse it before through the same conversion. Binding compiles each measure once per node
 with the projection of what the measures read, and every execution unit's allowance starts from
@@ -612,8 +614,8 @@ snapshots locally owned retiring inputs before withdrawing the installed revisio
 composition root dispatches retirement. Passive revisions retain the
 same plans, so removing an ingestor after `STOP` can still release its MQTT sessions. The MQTT
 host prepares its rendered client configurations, connector plan and resource mounts once
-per logical declaration on a node. Unit starts clone that immutable plan with their own read-ahead
-metric handle, preserving the global instance indices and avoiding repeated identity scans.
+per logical declaration on a node. Unit starts clone that immutable plan, preserving the global
+instance indices and avoiding repeated identity scans.
 Its connector compares validated session identities and subscriptions and cleans up obsolete
 identities best-effort. An entity swap then prepares the changed sessions at the replacement
 endpoint before its ingestor starts; after a rebuild, the replacement instance that starts retires

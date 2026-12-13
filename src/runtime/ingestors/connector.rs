@@ -17,6 +17,14 @@
     nervix_lint,
     nervix::layer(data_plane, reason = "owns the data plane boundary declared above")
 )]
+#![cfg_attr(
+    nervix_lint,
+    nervix::host_services(
+        cancellation,
+        status,
+        reason = "the host watches a connector's terminal client fault and reports its status"
+    )
+)]
 
 use std::{pin::pin, time::Duration};
 
@@ -371,6 +379,7 @@ impl Runtime {
         let instance_index = ingestor.instance_index();
         let readiness = self.prepare_ingestor_readiness(domain, &ingestor.name, ingestor.unit);
         let (shutdown_tx, _) = watch::channel(false);
+        let shutdown_tx = StdArc::new(shutdown_tx);
         let mut tasks = Vec::new();
         let host = RuntimeIngestorHost::new(RuntimeIngestorHostSpec {
             kind,
@@ -394,7 +403,10 @@ impl Runtime {
             rate_limit,
             connector_host,
         });
-        let run = instance.start(host, shutdown_tx.subscribe());
+        let connector_host = host.connector_host.handle().clone();
+        let client_stop = connector_host.client_receive_stop();
+        let shutdown = StdArc::downgrade(&shutdown_tx);
+        let mut run = instance.start(host, shutdown_tx.subscribe());
         let task_domain = domain.clone();
         let task_ingestor = ingestor.name.clone();
         let connector = kind.connector();
@@ -407,7 +419,19 @@ impl Runtime {
                 instance = instance_index,
                 "started ingestor instance"
             );
-            run.await;
+            nervix_primitives::select! {
+                biased;
+                failure = client_stop.wait() => {
+                    connector_host.report_error(failure.to_string());
+                    // Send the usual stop signal so the loop closes its connector and settles
+                    // the work it was keeping. Do not keep the registry's shutdown sender alive.
+                    if let Some(shutdown) = shutdown.upgrade() {
+                        shutdown.send_replace(true);
+                    }
+                    run.await;
+                }
+                () = &mut run => {}
+            }
             info!(
                 domain = task_domain.as_str(),
                 ingestor = task_ingestor.as_str(),
@@ -788,7 +812,7 @@ impl WaitingTransport<'_> {
             let transport = reborrow_maintenance(&mut self.maintenance);
             let servicing = async move {
                 if let Some(delay) = retry_after {
-                    nervix_primitives::declare_timer!(retry, "Re-service a held transport after a failure", setting = "RETRY POLICY BACKOFF, MAX or runtime-reconnect-initial, runtime-reconnect-max" => sleep(delay)).await;
+                    nervix_primitives::declare_timer!(retry, "Re-service a held transport after a failure", setting = "RETRY POLICY BACKOFF, MAX or connector-reconnect-initial-delay, connector-reconnect-max-delay" => sleep(delay)).await;
                 }
                 maintain_held_transport(transport, None).await
             };
@@ -1854,7 +1878,10 @@ impl IngestorLoopServices for RuntimeIngestorHost {
 
     fn read_budget(&mut self, window: NonZeroUsize) -> IngestorReadBudget {
         match &self.allowance {
-            Some(allowance) => allowance.read_budget(window),
+            Some(allowance) if allowance.handling() == nervix_models::RateLimitHandling::Hold => {
+                allowance.read_budget(window)
+            }
+            Some(_) => IngestorReadBudget::Take(window),
             None => IngestorReadBudget::Take(window),
         }
     }
@@ -2405,7 +2432,7 @@ pub(super) async fn run_ingestor_instance_with_retry<C>(
                     if !nervix_primitives::declare_timer!(
                         retry,
                         "Spaces resume attempts after a broker ingestor failure",
-                        setting = "RETRY POLICY BACKOFF, MAX or runtime-reconnect-initial, runtime-reconnect-max" => wait_for_retry(&mut host, &mut shutdown, delay)
+                        setting = "RETRY POLICY BACKOFF, MAX or connector-reconnect-initial-delay, connector-reconnect-max-delay" => wait_for_retry(&mut host, &mut shutdown, delay)
                     )
                     .await
                     {
@@ -2445,7 +2472,7 @@ pub(super) async fn run_ingestor_instance_with_retry<C>(
                 if !nervix_primitives::declare_timer!(
                     retry,
                     "Spaces retries after failing to rewind the broker cursor",
-                    setting = "RETRY POLICY BACKOFF, MAX or runtime-reconnect-initial, runtime-reconnect-max" => wait_for_retry(&mut host, &mut shutdown, delay)
+                    setting = "RETRY POLICY BACKOFF, MAX or connector-reconnect-initial-delay, connector-reconnect-max-delay" => wait_for_retry(&mut host, &mut shutdown, delay)
                 )
                 .await
                 {
@@ -2476,7 +2503,7 @@ pub(super) async fn run_ingestor_instance_with_retry<C>(
                         if !nervix_primitives::declare_timer!(
                             retry,
                             "Spaces retries after the held broker transport fails",
-                            setting = "RETRY POLICY BACKOFF, MAX or runtime-reconnect-initial, runtime-reconnect-max" => wait_for_retry(&mut host, &mut shutdown, delay)
+                            setting = "RETRY POLICY BACKOFF, MAX or connector-reconnect-initial-delay, connector-reconnect-max-delay" => wait_for_retry(&mut host, &mut shutdown, delay)
                         )
                         .await
                         {

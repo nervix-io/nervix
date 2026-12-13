@@ -107,7 +107,7 @@ shared C binding always loads the host's `/etc/resolv.conf` and `/etc/hosts`.
 
 ## Node Trace Export
 
-A node provisioned with a collector through `--otel-otlp-endpoint` installs its subscriber and
+A node provisioned with a collector through `--node-trace-export-otlp-endpoint` installs its subscriber and
 batch span exporter before node startup; [Trace Export](node-settings.md#trace-export) lists the
 options. The lazy Tonic 0.14 connector waits for startup to publish the node's resolver. Creating
 the channel performs no lookup or dial. The startup preflight loads DNS before the node binds a
@@ -118,7 +118,7 @@ No second resolver is constructed, and a DNS configuration failure remains a nod
 Every new collector connection uses the node's configuration, hosts snapshot, cache and concurrency
 bound. The endpoint retains its hostname and authority. Waiting for resolver installation stays
 outside the connection timeout so slow startup retains its early spans. Once installed,
-`--otel-trace-export-timeout` bounds DNS and TCP address attempts together, and the request uses
+`--node-trace-export-timeout` bounds DNS and TCP address attempts together, and the request uses
 the same timeout. It defaults to ten seconds. The exporter is the OpenTelemetry protocol crate's
 generated gRPC client: it sends no request metadata, compresses nothing and reads no `OTEL_*`
 variable, so the environment changes neither the timeout nor where the node connects.
@@ -147,7 +147,7 @@ options and environment variables for its own resolver, as
 | --- | --- | --- | --- |
 | `--dns-resolver-config` | `NERVIX_DNS_RESOLVER_CONFIG` | `/etc/resolv.conf` | A `resolv.conf`-format file: its `nameserver` lines, its last `search` or `domain` line, and the `ndots`, `timeout`, `attempts`, and `edns0` options |
 | `--dns-hosts-file` | `NERVIX_DNS_HOSTS_FILE` | `/etc/hosts` | A hosts-format file consulted before DNS |
-| `--dns-name-server` | `NERVIX_DNS_NAME_SERVERS` | none | A name server address with its port, repeatable or comma-separated, that replaces the resolver configuration's `nameserver` lines while the rest of that file still applies |
+| `--dns-name-server` | `NERVIX_DNS_NAME_SERVER` | none | A name server address with its port, repeatable or comma-separated, that replaces the resolver configuration's `nameserver` lines while the rest of that file still applies |
 
 The resolver configuration is read with the C library's grammar:
 

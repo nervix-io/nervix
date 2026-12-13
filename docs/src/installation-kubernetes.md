@@ -81,8 +81,8 @@ spec:
         pool: analytics
         role: data jobs
   initialClusterParameters:
-    replicaCount: 2
-  initialDefaultUserPasswordSecretRef:
+    runtimeStateReplicaCount: 2
+  initialUserPasswordSecretRef:
     name: nervix-initial-password
     key: password
   storage: 20Gi
@@ -120,8 +120,8 @@ and `spec.resources.memoryRequest`, `250m` and `512Mi` by default, and the memor
 `spec.resources.memoryLimit`, `3Gi` by default. It sets no CPU limit. A node sizes itself from the
 limits of its container, as [Sizing A Node](sizing.md#the-two-inputs) describes:
 
-- Its memory limit is `memoryLimit`. Every memory budget, its client credit and its
-  memory-pressure watermarks derive from it; the memory request, which Kubernetes schedules the
+- Its memory limit is `memoryLimit`. Every memory budget and its memory-pressure watermarks
+  derive from it; the memory request, which Kubernetes schedules the
   pod by, does not change them.
 - Its CPU count is every CPU the pod may run on, normally all of the Kubernetes node's CPUs, because
   a request sets no CPU quota. A CPU limit, from a LimitRange for example, becomes the node's CPU
@@ -172,14 +172,14 @@ To start a new cluster with other values, request them in `spec.initialClusterPa
 
 ```yaml
 spec:
-  initialDefaultUserPasswordSecretRef:
+  initialUserPasswordSecretRef:
     name: nervix-initial-password
     key: password
   initialClusterParameters:
-    replicaCount: 2
+    runtimeStateReplicaCount: 2
 ```
 
-`replicaCount` is `REPLICA_COUNT`: how many nodes besides its owner hold a replica of each piece of
+`runtimeStateReplicaCount` is `RUNTIME_STATE_REPLICA_COUNT`: how many nodes besides its owner hold a replica of each piece of
 runtime state. The operator commits the request while it initializes the cluster, after the
 bootstrap pod accepts the initial password and before the operator removes it. Running the bootstrap
 pod's own `nervix-cli`, it reads the committed values with `DESCRIBE CLUSTER` and commits every
@@ -192,7 +192,7 @@ and reports any refusal. The operator's ClusterRole lets it exec into pods for t
 `InitialClusterParametersCommitted` condition reports on the request: `Pending`, or `Uncommitted`
 with the refusal, while the cluster initializes; `Committed` once the request is committed;
 `ChangedAfterInitialization` when the request changes afterwards; and `InitializationNotRequested`
-for a cluster without `initialDefaultUserPasswordSecretRef`, which the operator does not initialize.
+for a cluster without `initialUserPasswordSecretRef`, which the operator does not initialize.
 The operator never changes an initialized cluster's parameters. Change them with `ALTER CLUSTER SET`,
 which `DESCRIBE CLUSTER` then reports with each node's running values.
 [Cluster Parameters](sizing.md#cluster-parameters) lists every parameter with its default and
@@ -305,10 +305,12 @@ workflow can update `al2023-latest`. They run for image-building pull requests f
 and manual builds; a pull request marked `no-docker` builds no image and runs no deployment check.
 
 Each check resolves the server image built by that run and the published operator image to registry
-digests, records the chart and example's `main` revision, and changes only the example's server
+digests, records the chart and example's revision, and changes only the example's server
 image. It waits for user initialization, all three pods running that exact image, and a leader with
 three Raft voters reported by `SHOW CLUSTER STATUS` through the bootstrap NodePort. The CLI comes
-from the tested server image. Through `DESCRIBE CLUSTER`, the check requires the example's replica
+from the tested server image. It checks that each pod answers HTTP on endpoint port 8080 and accepts
+TCP on endpoint port 8443. A graph must configure a TLS virtual host before port 8443 can complete
+a TLS handshake. Through `DESCRIBE CLUSTER`, the check requires the example's replica
 count of 2 to be committed and running at its committed revision on all three nodes. It then
 reads `SHOW NODES FORMAT JSON;` and compares every live node's committed tags with the merged
 common and per-node tags in the example. It deletes the bootstrap pod and waits for a new pod
@@ -316,7 +318,7 @@ identity on the same persistent volume claim and all three pods ready on the tes
 checks three-voter membership, the same replica policy revision and the same tags again. A missing
 node, missing or different tag, unapplied parameter value or changed policy revision fails the check.
 
-The workflow retains image identities, Kubernetes observations, policy descriptions and node tag
+The workflow retains image identities, Kubernetes observations, endpoint port checks, policy descriptions and node tag
 reports before and after the restart, the expected tags, the recorded revision and pod and volume
 claim identities, command output, and current and previous pod logs. The check deletes its
 minikube profile after success, failure or cancellation.

@@ -246,16 +246,17 @@ jobs:
         with:
           label: validate
 
-      # Memory limits this job, not CPUs: each recipe's Cargo already uses every CPU, so a recipe
-      # per CPU adds no speed, and on a run that compiled the server cold it overlapped enough
-      # Clippy compilations to pass the runner's 32 GB. Four recipes run at a time.
+      # The first shard overlaps several large server Clippy builds. It exceeded the runner's
+      # 32 GB twice with four recipes active, so run its recipes one at a time. The second shard
+      # keeps four; its compiler analysis already admits server builds separately from its lints.
       - name: Validate
         run: |
           just toolchains-install
-          just validate-ci 4 "${SHARD}"
+          just validate-ci "${VALIDATION_JOBS}" "${SHARD}"
         env:
           GH_TOKEN: ${{ github.token }}
           SHARD: ${{ matrix.shard }}/${{ strategy.job-total }}
+          VALIDATION_JOBS: ${{ matrix.shard == 1 && '1' || '4' }}
 
       - name: Publish runner load
         if: always()
@@ -3012,3 +3013,165 @@ jobs:
             target/native-coverage-build-turmoil/turmoil-failures
             target/native-coverage-build-turmoil/turmoil-suite
           if-no-files-found: ignore
+
+  # Every registered Kani proof, for a pull request labeled `kani`. The pinned verifier compiles
+  # each proof package's harnesses and holds them to the inventory, then verifies every proof, after
+  # the proof packages' unit tests; the judgment then refuses the run unless its record shows every
+  # registered proof verified on this revision with its witnesses reached. The job needs no other
+  # job, so a rerun of it alone is complete. It produces no coverage.
+  kani:
+    name: kani
+    if: contains(github.event.pull_request.labels.*.name, 'kani')
+    runs-on: boat-large
+    # A full run took 7 min 41 s in Check run 49011125460 (verifier build 1 min 34 s; 1 min 42 s
+    # cold in 49010099497), peaking at 3.4 GiB of the machine's 16 GB. The limit leaves room for a
+    # growing inventory and a slow download and still ends a hung run.
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    env:
+      NO_COLOR: "1"
+      CARGO_TERM_COLOR: never
+      RUST_LOG_STYLE: never
+    steps:
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100"
+
+      - name: Install cargo tools
+        uses: taiki-e/install-action@v2
+        with:
+          tool: just@latest,wild-linker
+
+      - name: Install Latest LLVM
+        run: |
+          # llvm.sh runs its own APT updates, which take no flags, so APT's configuration accepts a
+          # source's changed release information for them, as --allow-releaseinfo-change does.
+          echo 'Acquire::AllowReleaseInfoChange "true";' \
+            | sudo tee /etc/apt/apt.conf.d/99-allow-releaseinfo-change > /dev/null
+          wget https://apt.llvm.org/llvm.sh
+          chmod +x llvm.sh
+          sudo ./llvm.sh 23
+
+      # The same linker the other jobs build with, so the proof packages' unit tests and their
+      # dependencies compile as they do there.
+      - name: Configure cargo
+        run: |
+          # A machine whose rustup is installed system-wide, as on Boat, has no Cargo home yet.
+          mkdir -p ~/.cargo
+          tee <<EOF > ~/.cargo/config.toml
+          [target.x86_64-unknown-linux-gnu]
+          ar = "llvm-ar-23"
+          linker = "${GITHUB_WORKSPACE}/scripts/ci_linker.sh"
+          EOF
+
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # The pinned verifier's driver and wrapper integration, the compiler that builds the proofs,
+      # the backend that solves them and the target name the cache with the runner's platform, so
+      # no other verifier shares it.
+      - name: Name the pinned verifier
+        id: verifier
+        run: echo "identity=$(python3 scripts/kani_runner.py identity)" >> "$GITHUB_OUTPUT"
+
+      - name: Setup kache
+        uses: kunobi-ninja/kache-action@v1
+        with:
+          version: ${{ env.KACHE_VERSION }}
+          github-cache: "false"
+          cache-executables: "true"
+          pr-comment: "false"
+
+      - name: Start kache remote
+        env:
+          KACHE_MANIFEST_KEY: ${{ github.job }}-${{ steps.verifier.outputs.identity }}-${{ runner.os }}-${{ runner.arch }}
+          KACHE_S3_BUCKET: ${{ secrets.KACHE_EU_BUCKET }}
+          KACHE_S3_REGION: ${{ vars.KACHE_BUCKET_REGION }}
+          KACHE_S3_ENDPOINT: ${{ secrets.KACHE_EU_BUCKET_ENDPOINT }}
+          KACHE_S3_ACCESS_KEY: ${{ secrets.KACHE_EU_BUCKET_ACCESS_KEY_ID }}
+          KACHE_S3_SECRET_KEY: ${{ secrets.KACHE_EU_BUCKET_SECRET_ACCESS_KEY }}
+        run: python3 scripts/kache_remote.py start
+
+      - name: Start recording runner load
+        uses: ./.github/actions/runner-load
+        with:
+          phase: start
+
+      - name: Runner diagnostics before the verifier build
+        uses: ./.github/actions/runner-diagnostics
+        with:
+          label: kani-verifier
+
+      - name: Install the pinned Kani verifier
+        run: |
+          just toolchains-install
+          just install-kani
+
+      # The cache the build filled is published before the proofs run, so their outcome cannot
+      # lose it.
+      - name: Publish kache cache after the build
+        timeout-minutes: 4
+        env:
+          JOB_STATUS: ${{ job.status }}
+        run: python3 scripts/kache_remote.py publish --job-status "${JOB_STATUS}" "${RUNNER_TEMP}/kache-build-report"
+
+      - name: Publish kache report after the build
+        run: python3 scripts/publish_kache_report.py --phase build "${RUNNER_TEMP}/kache-build-report"
+
+      - name: Runner diagnostics before the proofs
+        uses: ./.github/actions/runner-diagnostics
+        with:
+          label: kani-proofs
+
+      - name: Kani proofs
+        run: just test-kani-inventory target/kani/run.json
+
+      # Judges the record even when the proofs failed, so the summary shows how far they got.
+      - name: Judge the proofs' record
+        if: success() || failure()
+        run: just verify-kani-record target/kani/run.json "${GITHUB_SHA}"
+
+      - name: Publish runner load
+        if: always()
+        uses: ./.github/actions/runner-load
+        with:
+          phase: finish
+          artifact-name: runner-load-kani
+
+      - name: Upload Kani results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: kani-results
+          path: |
+            target/kani/run.json
+            target/kani/results
+          if-no-files-found: warn
+
+      - name: Publish kache cache
+        if: always()
+        timeout-minutes: 4
+        env:
+          JOB_STATUS: ${{ job.status }}
+        run: |
+          if [[ -f scripts/kache_remote.py ]]; then
+            python3 scripts/kache_remote.py publish --job-status "${JOB_STATUS}" "${RUNNER_TEMP}/kache-report"
+          else
+            echo "::notice::Kache publication did not run because checkout did not provide its script"
+          fi
+
+      - name: Publish kache report
+        if: always()
+        run: python3 scripts/publish_kache_report.py "${RUNNER_TEMP}/kache-report"
+
+      - name: Upload kache report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: kache-${{ github.job }}-${{ runner.os }}-${{ runner.arch }}
+          path: |
+            ${{ runner.temp }}/kache-report
+            ${{ runner.temp }}/kache-build-report
+          if-no-files-found: warn

@@ -27,6 +27,7 @@ REPORTS = {
     "operations": "operations.toml",
 }
 OUTCOMES = ("approved", "refused", "non-security", "unreachable")
+CUSTOMER_MANAGED = "customer-managed"
 TYPED_REFUSAL = re.compile(r"[a-zA-Z_][a-zA-Z0-9_]*(?:::[a-zA-Z_][a-zA-Z0-9_]*)+")
 
 
@@ -49,7 +50,7 @@ def parse_inventory(text: str) -> dict[str, Operation]:
     inventory: dict[str, Operation] = {}
     for row in fields.tables("operation", "operation"):
         identifier = row.text("id", IDENTIFIER, "a service identifier")
-        outcome = row.choice("outcome", OUTCOMES)
+        outcome = row.choice("outcome", (*OUTCOMES, CUSTOMER_MANAGED))
         owner = row.text("owner")
         sources = row.texts("sources", empty=False)
         scope = row.text("scope")
@@ -174,6 +175,9 @@ def _check_observations(
         if operation is None:
             observation.fail(f"{identifier}: unaccounted security operation or configuration")
             continue
+        if operation.outcome == CUSTOMER_MANAGED:
+            observation.fail(f"{identifier}: customer connector use belongs in the source review")
+            continue
         outcome = observation.choice("outcome", OUTCOMES)
         fips_service_artifacts.evidence_file(observation, files)
         if outcome != operation.outcome:
@@ -186,7 +190,9 @@ def _check_observations(
                 observation.fail(f"{identifier}: refusal happened after a security effect")
         observation.finish()
     for missing in sorted(inventory.keys() - seen):
-        fields.fail(f"{missing}: no evidence for the required {inventory[missing].outcome} outcome")
+        operation = inventory[missing]
+        if operation.outcome != CUSTOMER_MANAGED:
+            fields.fail(f"{missing}: no evidence for the required {operation.outcome} outcome")
     fields.finish()
 
 

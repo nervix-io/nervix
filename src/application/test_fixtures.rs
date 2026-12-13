@@ -386,17 +386,24 @@ fn test_session_service(
     registry.install_cluster_parameters(parameters.values);
     runtime.set_construction_parameters(parameters);
     let subscription_interests = SubscriptionInterests::new(cluster.clone(), runtime.metrics());
+    let client_links = super::client_link_bounds::ClientLinkBounds::new(
+        runtime.executor().limits().relay_encoded_bytes,
+        ubyte::ByteUnit::Byte(interconnect.local_receive_bounds().relay_batch_bytes.get()),
+    )
+    .assured("the fixture's relay bounds are the declared defaults, megabytes of room per frame");
     let client_producers = super::client_producers::ClientProducerRouter::new(
         runtime.clone(),
         interconnect.clone(),
         consensus.proposer().local_node_id().clone(),
         nervix_models::ClientLinkCapabilities::default(),
+        client_links,
     );
     let client_consumers = super::client_consumers::ClientConsumerRouter::new(
         runtime.clone(),
         interconnect.clone(),
         consensus.proposer().local_node_id().clone(),
         nervix_models::ClientLinkCapabilities::default(),
+        client_links,
     );
     let traffic = super::client_traffic::ClientTraffic::new(runtime.metrics().client_traffic());
     let licensing = crate::licensing::PolicyHandle::new(&consensus.observer());

@@ -130,7 +130,7 @@ come from `NERVIX_USERNAME` and `NERVIX_PASSWORD` instead.
 | `--consumer-delay` | `0s` | How long the output consumers wait before they attach |
 | `--consumer-leave-after` | none | The last output consumer leaves after this many deliveries |
 | `--processing-time` | `0s` | Application work per delivery, before its effect and its ACK |
-| `--credit-batches`, `--credit-bytes` | `8`, `1MiB` | The producer credit to ask for |
+| `--credit-batches`, `--credit-bytes` | `8`, `1MiB` | The producer window to ask for: the batches and bytes it may hold at once |
 | `--inspect-every` | none | Inspect the ingestor and the output emitter at this interval |
 | `--ledger` | `paced-simulation-ledger.jsonl` | The application-owned input ledger |
 | `--effects` | `paced-simulation-effects.jsonl` | The idempotent effect store |

@@ -4,9 +4,9 @@ Feature: Declared public listener bounds
 
   Scenario Outline: Ordinary fragmented HTTP input within its bounds is admitted on <cluster_size> nodes
     Given node-1 starts with execution-intake-memory-bytes = 4MiB
-    And node-1 starts with http-body-bytes = 1MiB
+    And node-1 starts with endpoint-http-max-request-body-bytes = 1MiB
     # Small read buffers keep the up-front read scratch, four read buffers, small beside the pool.
-    And node-1 starts with listener-buffer-bytes = 8KiB
+    And node-1 starts with public-listener-http1-buffer-bytes = 8KiB
     And a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus commands
       """
@@ -32,7 +32,7 @@ Feature: Declared public listener bounds
 
   Scenario Outline: HTTP input arriving in small network pieces within its bounds is admitted on <cluster_size> nodes with <framing> framing
     Given node-1 starts with execution-intake-memory-bytes = 4MiB
-    And node-1 starts with http-body-bytes = 1MiB
+    And node-1 starts with endpoint-http-max-request-body-bytes = 1MiB
     And a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus commands
       """
@@ -59,8 +59,8 @@ Feature: Declared public listener bounds
       | 3            | length  |
 
   Scenario Outline: A half-open gRPC session is reaped by transport keepalive on <cluster_size> nodes
-    Given node-1 starts with grpc-keepalive-interval = 500ms
-    And node-1 starts with grpc-keepalive-timeout = 2s
+    Given node-1 starts with client-session-grpc-server-keepalive-ping-interval = 500ms
+    And node-1 starts with client-session-grpc-server-keepalive-ping-timeout = 2s
     And a <cluster_size> node nervix cluster is started
     Then node "node-1" releases a gRPC session whose peer stops reading within "30s"
 
@@ -108,8 +108,8 @@ Feature: Declared public listener bounds
       | 3            | observability |
 
   Scenario Outline: Slow HTTP headers end at the declared timeout on <cluster_size> nodes
-    Given node-1 starts with listener-header-timeout = 500ms
-    And node-1 starts with listener-idle-timeout = 10s
+    Given node-1 starts with public-listener-http1-request-head-timeout = 500ms
+    And node-1 starts with public-listener-io-idle-timeout = 10s
     And a <cluster_size> node nervix cluster is started
     Then the <listener> listener on node "node-1" refuses unfinished headers after "500ms"
 
@@ -123,8 +123,8 @@ Feature: Declared public listener bounds
       | 3            | observability |
 
   Scenario Outline: HTTP connections beyond the declared capacity are refused and capacity returns on <cluster_size> nodes
-    Given node-1 starts with listener-max-connections = 2
-    And node-1 starts with listener-idle-timeout = 120s
+    Given node-1 starts with public-listener-max-connections = 2
+    And node-1 starts with public-listener-io-idle-timeout = 120s
     And a <cluster_size> node nervix cluster is started
     Then the <listener> listener on node "node-1" admits two connections and refuses a third with status 503
 
@@ -160,8 +160,8 @@ Feature: Declared public listener bounds
       | 3            |
 
   Scenario Outline: Unacceptable HTTP bodies are refused before decode on <cluster_size> nodes
-    Given node-1 starts with http-body-bytes = 1KiB
-    And node-1 starts with http-body-timeout = 500ms
+    Given node-1 starts with endpoint-http-max-request-body-bytes = 1KiB
+    And node-1 starts with endpoint-http-request-body-timeout = 500ms
     And a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus commands
       """
@@ -199,7 +199,7 @@ Feature: Declared public listener bounds
       | 3            | stalled | 408    |
 
   Scenario Outline: An idle public connection ends at its declared deadline on <cluster_size> nodes
-    Given node-1 starts with listener-idle-timeout = 500ms
+    Given node-1 starts with public-listener-io-idle-timeout = 500ms
     And a <cluster_size> node nervix cluster is started
     Then the <listener> listener on node "node-1" closes an idle connection after "500ms"
 
@@ -218,7 +218,7 @@ Feature: Declared public listener bounds
   # would end.
   @endpoint_ack
   Scenario Outline: An acknowledged HTTP request held past the idle deadline still gets its answer on <cluster_size> nodes
-    Given node-1 starts with listener-idle-timeout = 2s
+    Given node-1 starts with public-listener-io-idle-timeout = 2s
     And runtime replication is configured with replica count 0 and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
     And the active domain is "{{domain}}"
@@ -272,8 +272,8 @@ Feature: Declared public listener bounds
   # The node also serves the background alteration and the subscription; keepalive pings carry
   # their connections through the hold.
   Scenario Outline: An HTTP request buffered past the idle deadline is answered when its ingestor resumes on <cluster_size> nodes
-    Given <intake_node> starts with listener-idle-timeout = 5s
-    And <intake_node> starts with grpc-keepalive-interval = 500ms
+    Given <intake_node> starts with public-listener-io-idle-timeout = 5s
+    And <intake_node> starts with client-session-grpc-server-keepalive-ping-interval = 500ms
     And entity gate deadline is configured as "60s"
     And a <cluster_size> node nervix cluster is started
     And the active domain is "{{domain}}"
@@ -320,7 +320,7 @@ Feature: Declared public listener bounds
 
   Scenario Outline: A stalled console TLS handshake ends at its declared deadline on <cluster_size> nodes
     Given the web console listener is configured for HTTPS
-    And node-1 starts with listener-tls-timeout = 500ms
+    And node-1 starts with public-listener-tls-handshake-timeout = 500ms
     And a <cluster_size> node nervix cluster is started
     Then node "node-1" closes an unfinished console TLS handshake after "500ms"
 
@@ -330,7 +330,7 @@ Feature: Declared public listener bounds
       | 3            |
 
   Scenario Outline: Header input beyond the declared byte bound is refused on <cluster_size> nodes
-    Given node-1 starts with listener-header-bytes = 16KiB
+    Given node-1 starts with public-listener-http1-max-header-bytes = 16KiB
     And a <cluster_size> node nervix cluster is started
     Then the <listener> listener on node "node-1" refuses 32768 header bytes with status 431
 
@@ -344,7 +344,7 @@ Feature: Declared public listener bounds
       | 3            | observability |
 
   Scenario Outline: Header lines beyond the declared count are refused on <cluster_size> nodes
-    Given node-1 starts with listener-max-headers = 8
+    Given node-1 starts with public-listener-http1-max-headers = 8
     And a <cluster_size> node nervix cluster is started
     Then the <listener> listener on node "node-1" admits a request head with 8 headers
     And the <listener> listener on node "node-1" refuses a request head with 9 headers with status 431
@@ -376,15 +376,15 @@ Feature: Declared public listener bounds
     Then a gRPC client of node "node-1" may send <granted> bytes ahead on a new stream
 
     Examples:
-      | cluster_size | window     | setting                      | declared | granted |
-      | 1            | stream     | grpc-stream-window-bytes     | 96KiB    | 98304   |
-      | 3            | stream     | grpc-stream-window-bytes     | 96KiB    | 98304   |
-      | 1            | connection | grpc-connection-window-bytes | 160KiB   | 163840  |
-      | 3            | connection | grpc-connection-window-bytes | 160KiB   | 163840  |
+      | cluster_size | window     | setting                                                    | declared | granted |
+      | 1            | stream     | client-session-grpc-server-stream-receive-window-bytes     | 96KiB    | 98304   |
+      | 3            | stream     | client-session-grpc-server-stream-receive-window-bytes     | 96KiB    | 98304   |
+      | 1            | connection | client-session-grpc-server-connection-receive-window-bytes | 160KiB   | 163840  |
+      | 3            | connection | client-session-grpc-server-connection-receive-window-bytes | 160KiB   | 163840  |
 
   Scenario Outline: A stalled gRPC TLS handshake ends at its declared deadline on <cluster_size> nodes
     Given client grpc transport is configured with mode "https"
-    And node-1 starts with listener-tls-timeout = 500ms
+    And node-1 starts with public-listener-tls-handshake-timeout = 500ms
     And a <cluster_size> node nervix cluster is started
     Then node "node-1" closes an unfinished gRPC TLS handshake after "500ms"
 
@@ -394,21 +394,21 @@ Feature: Declared public listener bounds
       | 3            |
 
   Scenario Outline: A node publishes its resolved listener bounds through consensus on <cluster_size> nodes
-    Given node-1 starts with listener-max-connections = 17
-    And node-1 starts with listener-header-timeout = 2s
+    Given node-1 starts with public-listener-max-connections = 17
+    And node-1 starts with public-listener-http1-request-head-timeout = 2s
     And node-1 starts with listener-accept-retry-delay = 500ms
-    And node-1 starts with listener-max-headers = 64
-    And node-1 starts with http-body-bytes = 1MiB
-    And node-1 starts with http-body-copy-bytes = 32KiB
-    And node-1 starts with http-refusal-drain-timeout = 750ms
-    And node-1 starts with websocket-write-buffer-bytes = 64KiB
-    And node-1 starts with grpc-concurrency = 7
-    And node-1 starts with grpc-max-streams = 9
-    And node-1 starts with grpc-stream-window-bytes = 2MiB
-    And node-1 starts with grpc-connection-window-bytes = 4MiB
-    And node-1 starts with grpc-send-buffer-bytes = 256KiB
-    And node-1 starts with grpc-max-pending-reset-streams = 30
-    And node-1 starts with grpc-max-error-reset-streams = 512
+    And node-1 starts with public-listener-http1-max-headers = 64
+    And node-1 starts with endpoint-http-max-request-body-bytes = 1MiB
+    And node-1 starts with endpoint-http-request-body-copy-unit-bytes = 32KiB
+    And node-1 starts with public-listener-http1-refusal-drain-timeout = 750ms
+    And node-1 starts with public-listener-websocket-write-buffer-bytes = 64KiB
+    And node-1 starts with client-session-grpc-server-max-handlers-per-connection = 7
+    And node-1 starts with client-session-grpc-server-max-streams-per-connection = 9
+    And node-1 starts with client-session-grpc-server-stream-receive-window-bytes = 2MiB
+    And node-1 starts with client-session-grpc-server-connection-receive-window-bytes = 4MiB
+    And node-1 starts with client-session-grpc-server-stream-send-buffer-bytes = 256KiB
+    And node-1 starts with client-session-grpc-server-max-pending-reset-streams = 30
+    And node-1 starts with client-session-grpc-server-max-error-reset-streams = 512
     And a <cluster_size> node nervix cluster is started
     Then node "node-<cluster_size>" eventually describes committed capabilities for node "node-1"
     When these Plexus commands are executed through the client on node "node-<cluster_size>"
@@ -483,9 +483,9 @@ Feature: Declared public listener bounds
 
   Scenario Outline: Retained HTTP input growth waits for room another request holds and completes once it frees on <cluster_size> nodes
     Given node-1 starts with execution-intake-memory-bytes = 5MiB
-    And node-1 starts with http-body-bytes = 1MiB
-    And node-1 starts with http-body-timeout = 120s
-    And node-1 starts with listener-idle-timeout = 120s
+    And node-1 starts with endpoint-http-max-request-body-bytes = 1MiB
+    And node-1 starts with endpoint-http-request-body-timeout = 120s
+    And node-1 starts with public-listener-io-idle-timeout = 120s
     And a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus commands
       """
@@ -523,8 +523,8 @@ Feature: Declared public listener bounds
       | 3            |
 
   Scenario Outline: A WebSocket endpoint closes only the session that exceeds its <limit> bound on <cluster_size> nodes
-    Given node-1 starts with websocket-frame-bytes = 16B
-    And node-1 starts with websocket-message-bytes = 32B
+    Given node-1 starts with endpoint-websocket-max-frame-bytes = 16B
+    And node-1 starts with endpoint-websocket-max-message-bytes = 32B
     And a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus commands
       """
@@ -561,7 +561,7 @@ Feature: Declared public listener bounds
       | 3            | message |
 
   Scenario Outline: A WebSocket upgrade keeps the listener idle deadline on <cluster_size> nodes
-    Given node-1 starts with listener-idle-timeout = 2s
+    Given node-1 starts with public-listener-io-idle-timeout = 2s
     And a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus commands
       """

@@ -131,7 +131,7 @@ Periods](#deployment-grace-periods) describes.
 Every other wait of a shutdown has a bound of its own:
 
 - The public listeners, their client connections, and every background task each have the task
-  grace period, `--task-grace-period` (`NERVIX_TASK_GRACE_PERIOD`, default `2s`), to stop
+  grace period, `--shutdown-task-grace-period` (`NERVIX_SHUTDOWN_TASK_GRACE_PERIOD`, default `2s`), to stop
   cooperatively.
 - A publish on the wire ends when its destination answers or its client's own request deadline
   passes.
@@ -355,7 +355,7 @@ accepted to take no new call, and each connection closes once the calls it carri
 call that reaches the server even so ends at once as above. A connection can outlive its calls only
 when its client reads nothing, so that an ending or a status cannot be sent. Shutdown therefore
 gives the listeners the cooperative task-stop grace and then cuts
-every connection still open, which its client sees as a transport loss. `--task-grace-period`
+every connection still open, which its client sees as a transport loss. `--shutdown-task-grace-period`
 sets that grace, two seconds by default. Listeners that have not closed one more grace period after
 their connections were cut are aborted, and stop admission reports `Abandoned`. No client can hold
 the save or the process open for longer than those two grace periods. [Node Stop And Restart As A Client Observes
@@ -894,7 +894,7 @@ reset of every component. State is recreated only when the accepted decision eit
 recreated inventory or reports a reset for every state component the entity owns.
 
 The destination first waits for the execution schedule it validates to finish installing, within
-the recovery's budget, the committed `FORCED_RECOVERY_BUDGET` (five seconds by default). Lifecycle
+the recovery's budget, the committed `OWNERSHIP_FORCED_RECOVERY_BUDGET` (five seconds by default). Lifecycle
 state can be published before the graph, so recovery also orders its schedule read after local
 application completes. A missing startup execution is a wait for installation, rather than evidence
 that the replica lacks checkpoints. An installed schedule with a different fingerprint still
@@ -972,7 +972,7 @@ with the `stopping_node_drain` request over the
 [cluster interconnect](./interconnect.md#peer-identity-and-authentication). The request names no
 node: the leader acts for the node whose certificate authenticated the connection, so a node can
 drain only itself, and no user credential takes part. A follower started without
-`--init-default-user-password`, as every node but the bootstrap node is in the documented
+`--initial-user-password`, as every node but the bootstrap node is in the documented
 [Docker deployments](./installation-docker.md), therefore drains through the leader like any other.
 A node that receives the request without leading changes nothing and says so. A leader that loses
 leadership before it completes the drain also answers as not leading, including when a participant
@@ -1006,10 +1006,10 @@ both follow.
 
 ### Ingestors
 
-A Redis Pub/Sub ingestor stops its dedicated reader and joins it before close or suspend returns.
-Its bounded read-ahead queue is volatile, unadmitted input and is discarded when that subscription
-ends. Redis Pub/Sub provides no acknowledgement or replay for those messages; an idle probe does
-not change that delivery contract.
+A Redis Pub/Sub ingestor reads its subscription only while the host reads, so close and suspend
+have no reader to stop: they close the subscription's connection. Messages Redis had already sent
+that the ingestor had not read are lost with it. Redis Pub/Sub provides no acknowledgement or
+replay for those messages; an idle probe does not change that delivery contract.
 
 An MQTT execution stop or ownership move retains its persistent broker sessions for resume.
 Removing or changing the declared input retires its external state separately, after its exact
@@ -1381,7 +1381,7 @@ sweep, like the resolution that follows, visits only the correlation positions t
 and admissions have claimed, never its fixed capacity, which is what keeps it inside that second. No
 ACK owner state is stored for restart. The interconnect also retires the pool
 connections the node opened, giving their leased streams up to the task grace period,
-`--task-grace-period`, before closing whatever remains. Connections that peers opened to the node close at once, together with the handlers still
+`--shutdown-task-grace-period`, before closing whatever remains. Connections that peers opened to the node close at once, together with the handlers still
 serving their streams, so a peer's request the node has not answered fails instead of completing.
 A forced ending skips this entirely, so peers observe the connections ending exactly as they do
 when a process crashes.

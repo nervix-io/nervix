@@ -188,7 +188,7 @@ Feature: Configuration backup into a public archive
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( id integer );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE RELAY events SCHEMA event UNPARAMETRIZED;
-      CREATE NATS CLIENT drop_nats CONFIG { 'addr' = '{{nats_addr}}' };
+      CREATE NATS CLIENT drop_nats CONFIG { 'addr' = '{{nats_addr}}', 'max_message_size' = 1048576 };
       CREATE NATS SUBJECT INGESTOR event_ingestor FROM drop_nats
         SUBJECT 'backup_drop_{{test_id}}' QUEUE GROUP 'backup_drop_group_{{test_id}}'
         INSTANCES 1 MODE NO ACK

@@ -301,7 +301,7 @@ impl RuntimeReconnectBackoff {
         nervix_primitives::declare_timer!(
             retry,
             "Waits to retry publishing or committing emitter work after failure",
-            setting = "RETRY POLICY BACKOFF, MAX or runtime-reconnect-initial, runtime-reconnect-max" => Self::wait_reporting_alive(Instant::now() + delay, None, timing, shutdown_rx, acks)
+            setting = "RETRY POLICY BACKOFF, MAX or connector-reconnect-initial-delay, connector-reconnect-max-delay" => Self::wait_reporting_alive(Instant::now() + delay, None, timing, shutdown_rx, acks)
         ).await
     }
 

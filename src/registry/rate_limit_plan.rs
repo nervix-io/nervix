@@ -20,7 +20,7 @@ use error_stack::{Report, ResultExt as _};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_models::{
     Assignment, AssignmentTarget, Expression, FieldName, FieldScope, IngestorInput,
-    IngestorPayloadField, RateLimit, RouteConstruction,
+    IngestorPayloadField, RateLimit, RateLimitHandling, RateLimitRefusal, RouteConstruction,
 };
 use nervix_rate_limit::{Quota, QuotaError};
 use nervix_vm::{
@@ -84,12 +84,17 @@ pub(crate) struct RateLimitClausePlan {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct IngestorRateLimitPlan {
     clauses: Vec<RateLimitClausePlan>,
+    /// What an empty allowance does in this entity's delivery mode, absent with no clauses.
+    handling: Option<RateLimitHandling>,
 }
 
 impl IngestorRateLimitPlan {
     /// The allowances and charges of every clause `input` writes, or the first clause that
     /// declares none, by its position from 1.
     pub(crate) fn decide(input: &IngestorInput) -> Result<Self, Report<RateLimitPlanError>> {
+        if let Some(refusal) = input.rate_limit_refusal() {
+            return Err(Report::new(RateLimitPlanError::Unavailable { refusal }));
+        }
         let mut clauses = Vec::with_capacity(input.rate_limits().clauses().len());
         for (index, clause) in input.rate_limits().clauses().iter().enumerate() {
             let position = index
@@ -109,11 +114,24 @@ impl IngestorRateLimitPlan {
             };
             clauses.push(RateLimitClausePlan { quota, charge });
         }
-        Ok(Self { clauses })
+        let handling = if clauses.is_empty() {
+            None
+        } else {
+            input
+                .entity_kind()
+                .capabilities()
+                .rate_limit
+                .handling(input.delivery_kind())
+        };
+        Ok(Self { clauses, handling })
     }
 
     pub(crate) fn clauses(&self) -> &[RateLimitClausePlan] {
         &self.clauses
+    }
+
+    pub(crate) fn handling(&self) -> Option<RateLimitHandling> {
+        self.handling
     }
 
     pub(crate) fn is_empty(&self) -> bool {
@@ -124,6 +142,8 @@ impl IngestorRateLimitPlan {
 /// Why an ingestor's clauses could not be planned.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 pub(crate) enum RateLimitPlanError {
+    #[error("{refusal}")]
+    Unavailable { refusal: RateLimitRefusal },
     #[error("RATE LIMIT clause {clause} declares no allowance")]
     Quota { clause: usize },
     #[error("the measure of RATE LIMIT clause {clause} cannot be lowered")]

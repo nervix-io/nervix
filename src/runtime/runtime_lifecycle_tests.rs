@@ -122,6 +122,7 @@ fn deadline_reporting_emitter(
             .expect("the check waits for the deadline the emitter read");
     });
     ScheduledEmitterTask {
+        client_stop: nervix_connector::ClientReceiveStop::default(),
         commands,
         flush_policy: watch::channel(FlushPolicy::Immediate).0,
         stop_signal,
@@ -282,7 +283,7 @@ async fn ingestor_units_that_take_long_to_stop_are_waited_for_together_until_the
                 Unit::SINGLE,
             ),
             IngestorRuntime {
-                shutdown,
+                shutdown: StdArc::new(shutdown),
                 parametrized: Vec::new(),
                 tasks: vec![slow_task(stopping, &finished)],
                 domain_offsets: None,
@@ -437,6 +438,7 @@ async fn terminal_teardown_ends_the_tasks_still_running_when_the_termination_lim
 fn unresponsive_emitter() -> ScheduledEmitterTask {
     let (commands, _) = mpsc::channel(1);
     ScheduledEmitterTask {
+        client_stop: nervix_connector::ClientReceiveStop::default(),
         commands,
         flush_policy: watch::channel(FlushPolicy::Immediate).0,
         stop_signal: watch::channel(None).0,

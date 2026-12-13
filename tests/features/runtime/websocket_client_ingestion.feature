@@ -245,9 +245,9 @@ Feature: Websocket client ingestion
   @websocket_outcomes
   Scenario Outline: A WebSocket endpoint that refuses the upgrade with <refusal> is shown as misconfigured until it lets the client in on <cluster_size> nodes
     Given a WebSocket ending peer refuses every upgrade with HTTP status <status>
-    And node-1 starts with runtime-reconnect-max = 4s
-    And node-2 starts with runtime-reconnect-max = 4s
-    And node-3 starts with runtime-reconnect-max = 4s
+    And node-1 starts with connector-reconnect-max-delay = 4s
+    And node-2 starts with connector-reconnect-max-delay = 4s
+    And node-3 starts with connector-reconnect-max-delay = 4s
     And a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus statements
       """
@@ -300,9 +300,9 @@ Feature: Websocket client ingestion
   @websocket_outcomes
   Scenario Outline: A WebSocket peer that closes with 1008 is shown as misconfigured with its code and reason until it lets the client in on <cluster_size> nodes
     Given a WebSocket ending peer closes every connection with code 1008 and reason "subscribe first"
-    And node-1 starts with runtime-reconnect-max = 4s
-    And node-2 starts with runtime-reconnect-max = 4s
-    And node-3 starts with runtime-reconnect-max = 4s
+    And node-1 starts with connector-reconnect-max-delay = 4s
+    And node-2 starts with connector-reconnect-max-delay = 4s
+    And node-3 starts with connector-reconnect-max-delay = 4s
     And a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus statements
       """
@@ -352,9 +352,9 @@ Feature: Websocket client ingestion
   @websocket_outcomes
   Scenario Outline: A WebSocket peer that closes with 1008 during signaling is shown as misconfigured until signaling completes on <cluster_size> nodes
     Given a WebSocket ending peer closes every connection with code 1008 and reason "unknown subscriber"
-    And node-1 starts with runtime-reconnect-max = 4s
-    And node-2 starts with runtime-reconnect-max = 4s
-    And node-3 starts with runtime-reconnect-max = 4s
+    And node-1 starts with connector-reconnect-max-delay = 4s
+    And node-2 starts with connector-reconnect-max-delay = 4s
+    And node-3 starts with connector-reconnect-max-delay = 4s
     And a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus statements
       """
@@ -402,9 +402,9 @@ Feature: Websocket client ingestion
   @websocket_outcomes
   Scenario Outline: A WebSocket endpoint whose certificate the client does not trust is shown as misconfigured until a client that trusts it is set on <cluster_size> nodes
     Given the HTTP mock server is running
-    And node-1 starts with runtime-reconnect-max = 4s
-    And node-2 starts with runtime-reconnect-max = 4s
-    And node-3 starts with runtime-reconnect-max = 4s
+    And node-1 starts with connector-reconnect-max-delay = 4s
+    And node-2 starts with connector-reconnect-max-delay = 4s
+    And node-3 starts with connector-reconnect-max-delay = 4s
     And cluster peers are addressed by "DNS names"
     And a <cluster_size> node nervix cluster is started
     And the WebSocket mock endpoints are published under fixture DNS
@@ -500,9 +500,9 @@ Feature: Websocket client ingestion
   @websocket_outcomes
   Scenario Outline: A WebSocket peer that closes with <code> is reconnected on the ordinary cadence and shown with its code and reason on <cluster_size> nodes
     Given a WebSocket ending peer closes every connection with code <code> and reason "<reason>"
-    And node-1 starts with runtime-reconnect-max = 10m
-    And node-2 starts with runtime-reconnect-max = 10m
-    And node-3 starts with runtime-reconnect-max = 10m
+    And node-1 starts with connector-reconnect-max-delay = 10m
+    And node-2 starts with connector-reconnect-max-delay = 10m
+    And node-3 starts with connector-reconnect-max-delay = 10m
     And a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus statements
       """
@@ -550,9 +550,9 @@ Feature: Websocket client ingestion
   @websocket_outcomes
   Scenario Outline: A WebSocket endpoint that refuses the upgrade with <refusal> is retried on the ordinary cadence and shown with its status on <cluster_size> nodes
     Given a WebSocket ending peer refuses every upgrade with HTTP status <status>
-    And node-1 starts with runtime-reconnect-max = 10m
-    And node-2 starts with runtime-reconnect-max = 10m
-    And node-3 starts with runtime-reconnect-max = 10m
+    And node-1 starts with connector-reconnect-max-delay = 10m
+    And node-2 starts with connector-reconnect-max-delay = 10m
+    And node-3 starts with connector-reconnect-max-delay = 10m
     And a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus statements
       """
@@ -599,9 +599,9 @@ Feature: Websocket client ingestion
   @websocket_outcomes
   Scenario Outline: A WebSocket peer whose answer a FAIL JAQ guard rejects is reconnected on the ordinary cadence on <cluster_size> nodes
     Given a WebSocket ending peer answers the first message of every connection with '{"error":"subscription refused"}'
-    And node-1 starts with runtime-reconnect-max = 10m
-    And node-2 starts with runtime-reconnect-max = 10m
-    And node-3 starts with runtime-reconnect-max = 10m
+    And node-1 starts with connector-reconnect-max-delay = 10m
+    And node-2 starts with connector-reconnect-max-delay = 10m
+    And node-3 starts with connector-reconnect-max-delay = 10m
     And a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus statements
       """

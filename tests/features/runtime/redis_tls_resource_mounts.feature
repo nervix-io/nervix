@@ -36,7 +36,7 @@ Feature: Redis TLS resource mounts
         CONFIG {
           'addr' = '{{redis_tls_addr}}',
           'tls_ca_file' = '{{dev_tls}}/ca.pem',
-          'subscription_buffer_messages' = '1024',
+          'max_message_size' = '1048576',
           'idle_timeout_ms' = '30000'
         };
         CREATE REDIS PUBSUB INGESTOR redis_notifications
@@ -89,7 +89,7 @@ Feature: Redis TLS resource mounts
       CREATE REDIS CLIENT redis_tls POOL SIZE MIN 0 MAX 1 MOUNT dev_tls VERSION 1 CONFIG {
         'addr' = '{{secure_addr}}',
         'tls_ca_file' = '{{dev_tls}}/ca.pem',
-        'subscription_buffer_messages' = '1024',
+        'max_message_size' = '1048576',
         'idle_timeout_ms' = '30000'
       };
       CREATE REDIS PUBSUB INGESTOR redis_in

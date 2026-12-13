@@ -393,24 +393,33 @@ impl ExecutionBuildDeps<'_> {
         };
         let unparametrized = ResolvedParametrization::unparametrized();
         let mut clause = 0_usize;
-        let bound = BoundRateLimit::bind(ingestor.rate_limit.clauses(), projection, |measure| {
-            clause = clause
-                .checked_add(1)
-                .verified("a body's clauses are far fewer than usize::MAX");
-            bind_ingestor_measure_program(
-                target.node,
-                measure,
-                ingestor.metadata_declaration(),
-                ingestor.payload_declaration(),
-                ingestor.reads_headers(),
-                self.compile_context(&unparametrized),
-            )
-            .map_err(|error| {
-                error.change_context(
-                    target.compile_failure(EntrypointProgram::RateLimitMeasure { clause }),
+        let handling = ingestor
+            .rate_limit
+            .handling()
+            .verified("a planned nonempty RATE LIMIT has a declared handling mode");
+        let bound = BoundRateLimit::bind(
+            ingestor.rate_limit.clauses(),
+            handling,
+            projection,
+            |measure| {
+                clause = clause
+                    .checked_add(1)
+                    .verified("a body's clauses are far fewer than usize::MAX");
+                bind_ingestor_measure_program(
+                    target.node,
+                    measure,
+                    ingestor.metadata_declaration(),
+                    ingestor.payload_declaration(),
+                    ingestor.reads_headers(),
+                    self.compile_context(&unparametrized),
                 )
-            })
-        })?;
+                .map_err(|error| {
+                    error.change_context(
+                        target.compile_failure(EntrypointProgram::RateLimitMeasure { clause }),
+                    )
+                })
+            },
+        )?;
         Ok(Some(Arc::new(bound)))
     }
 

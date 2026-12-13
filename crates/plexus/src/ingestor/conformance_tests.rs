@@ -676,7 +676,7 @@ mod alter;
 const RATE_LIMIT: &str = "RATE LIMIT 10 PER 1s BURST 10";
 
 #[test]
-fn every_declared_delivery_mode_takes_a_rate_limit_exactly_where_it_holds_its_source_back() {
+fn every_declared_delivery_mode_takes_a_rate_limit_exactly_where_it_can_honor_one() {
     for kind in IngestorEntityKind::all() {
         let declared = kind.capabilities();
         for delivery in declared.delivery {
@@ -705,7 +705,7 @@ fn every_declared_delivery_mode_takes_a_rate_limit_exactly_where_it_holds_its_so
 }
 
 #[test]
-fn completion_offers_a_rate_limit_after_exactly_the_modes_that_hold_their_source_back() {
+fn completion_offers_a_rate_limit_after_exactly_the_modes_that_can_honor_one() {
     for kind in IngestorEntityKind::all() {
         let declared = kind.capabilities();
         for delivery in declared.delivery {
@@ -720,7 +720,7 @@ fn completion_offers_a_rate_limit_after_exactly_the_modes_that_hold_their_source
                 suggestions
                     .iter()
                     .any(|suggestion| suggestion == "RATE LIMIT"),
-                declared.rate_limit.holds(delivery.kind),
+                declared.rate_limit.handling(delivery.kind).is_some(),
                 "completion of `{prefix}` offers {suggestions:?}"
             );
             assert!(

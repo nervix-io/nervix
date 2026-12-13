@@ -25,7 +25,7 @@ vocabulary and verified wire views, and carry no server implementation.
 
 | Owner | Responsibility |
 | --- | --- |
-| `nervix-client-core` | Session state machine, correlation, redirects, retries, execution identity, subscription and clock restoration, endpoint credit, outcomes and settlements, Arrow IPC encoding and decoding |
+| `nervix-client-core` | Session state machine, correlation, redirects, retries, execution identity, subscription and clock restoration, endpoint windows and producer credit, outcomes and settlements, Arrow IPC encoding and decoding |
 | `crates/client-host` | A session's runtime; blocking entry with cancellation; prepared executions; host-neutral events, clocks, fields, batches and endpoint handles; failure classification and whole-report rendering |
 | `crates/client-ffi` | The C header and exports, opaque C handles, pointer/length checks and explicit retain/release ownership |
 | `crates/client-python` | pyo3 classes, exceptions and enums, GIL release, Python-owned views and Arrow PyCapsule exchange |

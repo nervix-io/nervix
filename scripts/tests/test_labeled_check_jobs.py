@@ -15,6 +15,7 @@ LABELS_BY_JOB = {
     "loom": "loom",
     "loom-qualification": "loom",
     "turmoil": "turmoil",
+    "kani": "kani",
     "client-conformance": "client-conformance",
     "licensing-smoke": "licensing-smoke",
 }
