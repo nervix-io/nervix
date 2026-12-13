@@ -13,6 +13,7 @@ import fcntl
 import math
 import os
 from pathlib import Path
+import shlex
 import shutil
 import subprocess
 import sys
@@ -23,6 +24,7 @@ import time
 MODE_ENV = "NERVIX_PARALLELISM"
 RUN_ENV = "NERVIX_PARALLELISM_RUN"
 RECIPE_JOBS_ENV = "NERVIX_PARALLELISM_RECIPE_JOBS"
+INTERPRETER_ENV = "NERVIX_PARALLELISM_PYTHON"
 CARGO_JOBS_ENV = "CARGO_BUILD_JOBS"
 
 # These defaults change build parallelism globally. Changes need the agreement described in
@@ -466,7 +468,16 @@ def remove_run_shim(path: str, directory: str | None) -> str:
     return os.pathsep.join(part for part in path.split(os.pathsep) if part != directory)
 
 
-def step_command(name: str, arguments: list[str], *, cargo: bool) -> int:
+def cargo_step_name(arguments: list[str]) -> str:
+    cargo_arguments = arguments[1:] if arguments and arguments[0].startswith("+") else arguments
+    operation = cargo_arguments[0] if cargo_arguments else ""
+    return f"cargo {operation} ({Path.cwd().name})"
+
+
+@contextmanager
+def prepare_command(name: str, arguments: list[str], *,
+                    cargo: bool) -> Iterator[tuple[list[str], dict[str, str], bool]]:
+    """Keep a step's lease while the caller runs its prepared command."""
     environment = dict(os.environ)
     directory_text = environment.get(RUN_ENV)
     directory = Path(directory_text) if directory_text else None
@@ -482,18 +493,29 @@ def step_command(name: str, arguments: list[str], *, cargo: bool) -> int:
         if "NERVIX_LINT_ADMISSION" in environment:
             # These analysis invocations belong to the ratchet's existing configuration runner
             # and memory-admission queue, independently of the builds of the ratchet tools.
-            os.execvpe(executable, arguments, environment)
+            yield arguments, environment, False
+            return
 
     if not cargo and directory is None:
-        os.execvpe(arguments[0], arguments, environment)
+        yield arguments, environment, False
+        return
     mode = mode_from_environment()
-    recipe_jobs = environment.get(RECIPE_JOBS_ENV)
-    with admit(name, mode, directory, int(recipe_jobs) if recipe_jobs else None, override, cargo=cargo) as decision:
+    recipe_setting = environment.get(RECIPE_JOBS_ENV)
+    recipe_jobs = int(recipe_setting) if recipe_setting else None
+    with admit(name, mode, directory, recipe_jobs, override, cargo=cargo) as decision:
         if cargo and override is None:
             environment[CARGO_JOBS_ENV] = decision.compiler_jobs
+        leased = directory is not None and recipe_jobs is None and mode != Mode.FULL
+        yield arguments, environment, leased
+
+
+def step_command(name: str, arguments: list[str], *, cargo: bool) -> int:
+    with prepare_command(name, arguments, cargo=cargo) as (command, environment, leased):
+        if not leased:
+            os.execvpe(command[0], command, environment)
         # Close descriptors in the child so a helper that stays alive after Cargo exits cannot
         # retain the step's lease.
-        return subprocess.run(arguments, env=environment, close_fds=True, check=False).returncode
+        return subprocess.run(command, env=environment, close_fds=True, check=False).returncode
 
 
 def run_command(target: Path, jobs: str, arguments: list[str]) -> int:
@@ -503,7 +525,14 @@ def run_command(target: Path, jobs: str, arguments: list[str]) -> int:
     target.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="build-steps-", dir=target.resolve()) as directory:
         state = Path(directory)
-        (state / "cargo").symlink_to(Path(__file__).resolve())
+        # Resolve the interpreter once, including when the caller uses a version manager.
+        # Nested recipes and the Cargo shim can reuse it without another interpreter lookup.
+        interpreter = sys.executable or "python3"
+        script = Path(__file__).resolve()
+        shim = state / "cargo"
+        shim.write_text(f'#!/bin/sh\nexec {shlex.quote(interpreter)} {shlex.quote(str(script))} '
+                        'cargo-shim "$@"\n', encoding="utf-8")
+        shim.chmod(0o700)
         decision_log = state / DECISIONS_FILE
         decision_log.touch()
         environment = dict(os.environ)
@@ -511,6 +540,7 @@ def run_command(target: Path, jobs: str, arguments: list[str]) -> int:
         environment[MODE_ENV] = mode
         environment[RUN_ENV] = directory
         environment[RECIPE_JOBS_ENV] = jobs
+        environment[INTERPRETER_ENV] = interpreter
         environment["PATH"] = directory + os.pathsep + path
         with decision_log.open(encoding="utf-8") as output, subprocess.Popen(arguments, env=environment) as child:
             while True:
@@ -526,10 +556,9 @@ def run_command(target: Path, jobs: str, arguments: list[str]) -> int:
 
 
 def main(arguments: list[str]) -> int:
-    if Path(sys.argv[0]).name == "cargo":
-        cargo_arguments = arguments[1:] if arguments and arguments[0].startswith("+") else arguments
-        operation = cargo_arguments[0] if cargo_arguments else ""
-        return step_command(f"cargo {operation} ({Path.cwd().name})", arguments, cargo=True)
+    if arguments[:1] == ["cargo-shim"]:
+        arguments = arguments[1:]
+        return step_command(cargo_step_name(arguments), arguments, cargo=True)
 
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="operation", required=True)

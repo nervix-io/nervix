@@ -8,6 +8,7 @@ import io
 import os
 from pathlib import Path
 import select
+import shlex
 import signal
 import subprocess
 import sys
@@ -17,6 +18,7 @@ import unittest
 from unittest.mock import patch
 
 from scripts import build_parallelism as sizing
+from scripts.check_mode_dependencies import Commands
 
 
 class DecisionTests(unittest.TestCase):
@@ -288,12 +290,16 @@ class ProcessTests(unittest.TestCase):
         cargo = tools / "cargo"
         cargo.write_text('#!/bin/sh\nprintf "%s %s %s\\n" "$CARGO_BUILD_JOBS" "$RUSTC_WRAPPER" "$*"\n')
         cargo.chmod(0o755)
+        interpreter_shim = tools / "python3"
+        interpreter_shim.write_text("#!/bin/sh\nexit 29\n", encoding="utf-8")
+        interpreter_shim.chmod(0o755)
         nested = self.target / "nested"
         nested.mkdir()
         env = self.managed_environment(PATH=f"{tools}{os.pathsep}{os.environ['PATH']}",
                                        RUSTC_WRAPPER="configured-kache", CARGO_BUILD_JOBS="8")
         result = subprocess.run([*self.command, "run", "--target-dir", str(self.target),
                                  "--recipe-jobs", "2", "--", "sh", "-ec",
+                                 f'test "$NERVIX_PARALLELISM_PYTHON" = {shlex.quote(sys.executable)}; '
                                  'cd "$1"; cargo build 2>cargo.stderr; cargo clippy --jobs=3; '
                                  'NERVIX_LINT_ADMISSION=report cargo check', "test", str(nested)],
                                 env=env, capture_output=True, text=True, timeout=10)
@@ -306,6 +312,24 @@ class ProcessTests(unittest.TestCase):
         self.assertIn("step_limit=2 cargo_jobs=3", result.stderr)
         self.assertEqual((nested / "cargo.stderr").read_text(), "")
         self.assertFalse(list(self.target.glob("build-steps-*")))
+
+    def test_python_validator_admits_its_cargo_call_and_captures_its_output(self) -> None:
+        shim = self.target / "cargo"
+        shim.write_text("#!/bin/sh\nexit 29\n", encoding="utf-8")
+        shim.chmod(0o755)
+        tools = self.target / "tools"
+        tools.mkdir()
+        cargo = tools / "cargo"
+        cargo.write_text('#!/bin/sh\nprintf "%s %s\\n" "$CARGO_BUILD_JOBS" "$*"; echo cargo-diagnostic >&2\n',
+                         encoding="utf-8")
+        cargo.chmod(0o755)
+        log = self.target / sizing.DECISIONS_FILE
+        log.touch()
+        with patch.dict(os.environ, self.managed_environment(PATH=f"{self.target}{os.pathsep}{tools}",
+                                                            CARGO_BUILD_JOBS="7")):
+            self.assertEqual(Commands(self.target).run(["cargo", "tree"]), "7 tree\n")
+        self.assertIn("cargo_jobs=7 decision=start", log.read_text())
+        self.assertEqual(sizing.count_live_steps(self.target), 0)
 
 
 if __name__ == "__main__":

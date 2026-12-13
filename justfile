@@ -35,7 +35,7 @@ export NERVIX_CLIENT_CONFORMANCE_DIR := env("NERVIX_CLIENT_CONFORMANCE_DIR", car
 turmoil_failures := cargo_target_dir + "/turmoil-failures"
 coverage_tools_dir := cargo_target_dir + "/llvm-cov-tools"
 explicit_recipe_jobs := num_jobs() || ""
-build_parallelism := "python3 " + quote(justfile_directory() / "scripts/build_parallelism.py")
+build_parallelism := quote(env("NERVIX_PARALLELISM_PYTHON", "python3")) + " " + quote(justfile_directory() / "scripts/build_parallelism.py")
 validation_step := build_parallelism + " step"
 
 # Show the documented recipes, including the Bolero property and fuzz commands.
