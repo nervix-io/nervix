@@ -1727,6 +1727,13 @@ fn when_controlled_nats_endpoint_holds_after(world: &mut ScenarioWorld, publishe
     controlled_nats_endpoint(world).hold_after(publishes);
 }
 
+/// Each client connected through the endpoint receives one message of `bytes` bytes beside what
+/// the server sends, as a server whose message is larger than the client takes.
+#[when(expr = "the controlled NATS endpoint sends each connected client a message of {int} bytes")]
+fn when_controlled_nats_endpoint_sends_message(world: &mut ScenarioWorld, bytes: usize) {
+    controlled_nats_endpoint(world).send_each_client_a_message(bytes);
+}
+
 #[when("the controlled NATS endpoint drops replies after its next publish")]
 fn when_controlled_nats_endpoint_drops_replies_after_next_publish(world: &mut ScenarioWorld) {
     controlled_nats_endpoint(world).drop_replies_after_next_publish();
