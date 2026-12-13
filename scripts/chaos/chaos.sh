@@ -71,6 +71,8 @@ EOF
 
 list_scenarios() {
     cat <<'EOF'
+acknowledgements  A remote relay refuses an oversized row while a separate small row still reaches Kafka
+                  topology: three-node (--nodes 3)
 baseline  Kafka-to-Kafka delivery baseline using the supplied Nervix image
           topologies: one-node (--nodes 1), three-node (--nodes 3, default)
 rolling-restart  Graceful Pumba stops and Docker restarts under Kafka traffic
@@ -238,7 +240,7 @@ case "${command_name}" in
             stale-follower | former-owner-restart | cluster-restart)
                 exec "${script_dir}/run-recovery.sh" --scenario "${scenario}" "$@"
                 ;;
-            stateful | endpoints | binding-endpoints | lifetimes | domain-time | mixed-instability | backup-cycles | backup-fault | restore-fresh-cluster | restore-fault | restore-volume | graceful-stop | alteration-handover | key-failures | correlator-comparison | window-result | window-terminal | inferencer-errors)
+            stateful | endpoints | binding-endpoints | lifetimes | domain-time | mixed-instability | backup-cycles | backup-fault | restore-fresh-cluster | restore-fault | restore-volume | graceful-stop | alteration-handover | key-failures | correlator-comparison | window-result | window-terminal | acknowledgements | inferencer-errors)
                 exec "${script_dir}/run-baseline.sh" --scenario "${scenario}" "$@"
                 ;;
             capability-roll | parameter-return | parameter-live | prerequisite-refusal)
