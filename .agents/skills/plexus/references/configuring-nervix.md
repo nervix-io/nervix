@@ -266,7 +266,7 @@ current connection, retry and deadline limits.
   TLS trust roots, handshake capacity, message/frame limits, inbound idle bounds, recovery and graceful close,
   read `Ingestors` → `WEBSOCKETS CONNECTION` in the selected documentation index.
   A successful upgrade does not establish data delivery or reset repeated-failure backoff.
-  Committed `http-header-fields` and `http-header-bytes` caps govern literal upgrade headers,
+  Committed `connector-http-request-max-header-fields` and `connector-http-request-max-header-bytes` caps govern literal upgrade headers,
   including the canonical subprotocol offer, at admission and during parameter changes.
   Check the effective idle bound together with the ping cadence and the peer's inbound activity.
   `DESCRIBE INGESTOR` shows a `401` or `403` to the upgrade, a failure of TLS and a Close with `1008`

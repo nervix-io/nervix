@@ -67,9 +67,9 @@ def with_server_image(documents: str, image: str) -> dict:
     clusters = [item for item in items if item["kind"] == "NervixCluster"]
     if len(clusters) != 1:
         raise ValueError("the shipped example must contain exactly one NervixCluster")
-    replica_count = clusters[0]["spec"].get("initialClusterParameters", {}).get("replicaCount")
+    replica_count = clusters[0]["spec"].get("initialClusterParameters", {}).get("runtimeStateReplicaCount")
     if type(replica_count) is not int or replica_count != 2:
-        raise ValueError("the shipped three-node example must request initialClusterParameters.replicaCount: 2")
+        raise ValueError("the shipped three-node example must request initialClusterParameters.runtimeStateReplicaCount: 2")
     clusters[0]["spec"]["image"] = image
     return {"apiVersion": "v1", "kind": "List", "items": items}
 
@@ -133,12 +133,12 @@ def cluster_ready(status: str) -> bool:
 
 
 def replica_policy_revision(description: str, replica_count: int) -> int | None:
-    committed = re.findall(r"^replica-count committed=([0-9]+) revision=([0-9]+)$", description, re.M)
+    committed = re.findall(r"^runtime-state-replica-count committed=([0-9]+) revision=([0-9]+)$", description, re.M)
     if len(committed) != 1 or int(committed[0][0]) != replica_count:
         return None
     revision = int(committed[0][1])
     running = list(re.finditer(
-        r"^node=(?P<node>\S+) replica-count running=(?P<value>[0-9]+) revision=(?P<revision>[0-9]+)$",
+        r"^node=(?P<node>\S+) runtime-state-replica-count running=(?P<value>[0-9]+) revision=(?P<revision>[0-9]+)$",
         description, re.M,
     ))
     if len(running) != 3 or {entry["node"] for entry in running} != {"node-1", "node-2", "node-3"}:

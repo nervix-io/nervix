@@ -222,7 +222,7 @@ Each stateful branch has a snapshot task that runs under the runtime, not under 
 
 1. At each tick of the replication poll interval (`--runtime-replication-poll`, one second by
    default), capped at the snapshot interval, the task observes the snapshot cadence.
-2. When the cluster's `STATE_SNAPSHOT_INTERVAL` (thirty seconds by default) has elapsed, it encodes
+2. When the cluster's `RUNTIME_STATE_SNAPSHOT_INTERVAL` (thirty seconds by default) has elapsed, it encodes
    the newest published generation, if it is newer than the last one persisted, writes it to the
    state store under the branch's placement and announces the revision to the unit's replicas. A
    changed interval starts a fresh period.
@@ -267,7 +267,7 @@ Failover](./control-plane.md#planned-ownership-handoffs-and-failover).
 ## Forced Recovery And Restart
 
 When a unit's owner is lost, the destination stages, within the recovery's budget,
-`FORCED_RECOVERY_BUDGET`, and for every branch of the lifecycle it recovers, the newest valid
+`OWNERSHIP_FORCED_RECOVERY_BUDGET`, and for every branch of the lifecycle it recovers, the newest valid
 snapshot that survives on its own storage or on another node the unit is assigned to. Ties at the
 same revision with different bytes are a conflict. A node assigned the unit that lives but has not
 answered when the budget passes fails the attempt rather than being passed over: nothing is reset,

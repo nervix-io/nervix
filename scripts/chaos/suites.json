@@ -698,6 +698,12 @@
           "budget_minutes": 10,
           "note": "budget estimated before the first CI measurement",
           "run": ["prerequisite-refusal"]
+        },
+        {
+          "id": "inferencer-errors",
+          "shard": 18,
+          "budget_minutes": 8,
+          "run": ["inferencer-errors", "--nodes", "3"]
         }
       ]
     }

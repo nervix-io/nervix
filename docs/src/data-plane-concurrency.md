@@ -3356,7 +3356,7 @@ flush barrier is available: evidence is an observation at the time it is read, a
 end with upstream callbacks pending. Deloxide 07 owns dependency and upstream graph/dispatcher
 hardening; full diagnostic workloads retain the actual observed bounds and gaps.
 
-**Recording and exit policy.** `--deadlock-evidence` (`NERVIX_DEADLOCK_EVIDENCE`) selects an existing
+**Recording and exit policy.** `--deadlock-evidence-directory` (`NERVIX_DEADLOCK_EVIDENCE_DIRECTORY`) selects an existing
 local directory; without it the run uses standard error. The run first records empty evidence and
 atomically replaces its own file after each finding. The current header is `NVXDLEVD`, evidence
 kind 1, format version 3; unsupported versions fail clearly. The artifact holds at most 16 records,

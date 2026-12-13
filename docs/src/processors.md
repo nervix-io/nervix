@@ -707,8 +707,8 @@ Shape a fixed sequence to the model's exact input dimensions with the
 [list shape functions](filter-map-functions.md#array-and-vector-functions). For example, an
 `ARRAY<F32, 6>` field maps to `DENSE TENSOR<F32>[2, 3]` with
 `list_reshape(input.sequence, 2, 3)`. `INPUTS` accepts shape operations checked when the
-statement is applied. Put conversions or arithmetic that can fail for a message in an upstream
-route with an `ON EVALUATION ERROR` arm. The final tensor field must be required and have the
+statement is applied. If a conversion or calculation fails for a row, the inferencer's own
+`ON EVALUATION ERROR` arm can handle it. The final tensor field must be required and have the
 model's exact `F32` element type.
 
 `USING RESOURCE` requires `VERSION <n>` or `VERSION LATEST`. The inferencer loads the model file
@@ -766,20 +766,29 @@ The tensor declarations select one of two execution modes:
   along the `BATCH` axis in arrival order. The model's batch is the admitted batch: a relay batch,
   or the batch `COLLECT FOR` releases. Size model batches with
   `COLLECT FOR <duration> MAX BATCH SIZE <bytes>` on the input; a route's `FLUSH` dispatches results
-  and never forms a model batch. A call the model refuses fails its messages together: the
-  inferencer reports an internal error with a value-free diagnostic and acknowledges them
-  negatively.
+  and never forms a model batch. A call the model refuses raises a `REFUSED` error for each of
+  its messages. The error carries the native status without the model's diagnostic text,
+  which can quote tensor values.
 
-In both modes, a message whose `INPUTS` evaluation fails, or whose mapped values do not form the
-declared tensors, fails alone. A message that fails alone is offered to each route's error arms
-with a value-free diagnostic, and the messages around it are delivered.
+In both modes, the inferencer handles failures in its own work once per affected row through its
+[own error arms](#errors-before-the-routes). A failed `INPUTS` expression is `EVALUATION`.
+Mapped values that do not form the declared input tensors are `VALIDATION`. A row the model
+refuses is `REFUSED`. An output tensor with the wrong shape or type is `INTERNAL` for the rows
+the runtime can identify, or for every row of the batch if it cannot identify them.
+
+If the inferencer cannot find or load the model, or cannot start processing the batch, it raises
+one `INTERNAL` error for each row. The next batch attempts to load an unavailable model again.
+When no arm matches, Nervix reports the error and negatively acknowledges the row. An arm that
+ends in `RETHROW` also negatively acknowledges the row. Good rows reach each configured output
+route with their model results. A failure while a route evaluates its own output is offered to
+that route's error arms.
 
 Model calls run behind the node's data-path semaphore, each run holding one permit on a blocking
 thread. When every permit is held, the admitted batch waits until one frees, without failing, and the
 branch keeps its session while it waits. One
 message at a time, a message's working set is its mapped input, the native copy the model reads, its
 public outputs and any carried state; a message whose working set exceeds the configured relay
-operation limit fails alone as an internal error the inferencer reports, and the other messages of
+operation limit raises a `LIMIT` error for that message, and the other messages of
 the batch run in admitted jobs whose working sets fit that limit. A batched call cannot be divided,
 so it runs whole and is charged at most that limit. The charge covers what Nervix holds for the run,
 not the intermediate tensors the model computes inside it: [`WORKING MEMORY
@@ -1360,6 +1369,9 @@ code of its own such as a PostgreSQL SQLSTATE, holds that code and is null other
 refused (the value that failed, for a payload read value by value) or of a payload its `RATE LIMIT`
 refused, which only an ingestor's own arms receive, and is null otherwise;
 see [Errors Before The Routes](ingestors.md#errors-before-the-routes).
+`error.retry_after` is an optional `DURATION`; a `THROTTLED` rate-limit error fills it with the
+allowance engine's wait for that payload's cost. Its `error.operation_index` names the limiting
+clause from 1. Both fields can be read in an arm's `WHERE` and `SET`.
 `partial_output` is an all-optional view of the failed route output. An arm may also read the
 original `input` (or correlator `left` and `right`; a generator and a window's routes offer none)
 and the exact `relay_state` snapshot. Its `WHERE` and the `SET` of each `SEND TO` read the same
@@ -1393,6 +1405,7 @@ The node's own arms receive only the failures that happen before a row reaches a
 | Reorderer | Its `BY` key, operation `reorder` |
 | Correlator | Its `CORRELATE WHERE`, operation `correlate` |
 | Window processor | A row it refuses before it changes the window, operation `window`: `LIMIT` for one over `MAX STATE SIZE`, `EVALUATION` for a failed aggregate argument |
+| Inferencer | Input preparation and model failures, operation `inferencer`. See [Execution](#execution) for the error classes. |
 | WASM processor | A guest failure, operation `wasm`: `INTERNAL` for a trap, a guest error state, guest output the host refuses or a guest instance that cannot be created, and `LIMIT` for exhausted fuel, memory or table elements |
 | Ingestor | A payload its codec or `RATE LIMIT` refuses, a message it cannot admit and its `FILTER WHERE`; see [Errors Before The Routes](ingestors.md#errors-before-the-routes) |
 

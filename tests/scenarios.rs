@@ -12119,6 +12119,41 @@ fn onnx_fixture_path(fixture: &str) -> PathBuf {
         .join(fixture)
 }
 
+#[when(
+    expr = "installed model file {string} of resource {string} version {int} on node {string} \
+            becomes {word}"
+)]
+async fn when_installed_model_file_availability_changes(
+    world: &mut ScenarioWorld,
+    file: String,
+    resource: String,
+    version: u64,
+    node: String,
+    availability: String,
+) {
+    let node = expand_placeholders(world, &node);
+    let path = world
+        .cluster()
+        .node_base_dir(&node)
+        .expect("the inferencer owner has a local test directory")
+        .join("db")
+        .join("resources")
+        .join(&world.domain)
+        .join(resource)
+        .join(version.to_string())
+        .join("content")
+        .join(file);
+    let parked = path.with_extension("unavailable");
+    let (from, to) = match availability.as_str() {
+        "unavailable" => (&path, &parked),
+        "available" => (&parked, &path),
+        _ => panic!("expected available or unavailable, got {availability}"),
+    };
+    tokio::fs::rename(from, to).await.unwrap_or_else(|error| {
+        panic!("could not move installed test model from {from:?} to {to:?} on {node}: {error}");
+    });
+}
+
 /// Writes every generated ONNX model into a fresh resource directory for `node_id` and registers
 /// the directory under `placeholder`.
 async fn place_onnx_fixture_resource_directory(
@@ -34220,6 +34255,49 @@ async fn when_nats_message_is_published(
         .expect("failed to publish nats message");
 }
 
+#[when(expr = "One NATS message is published to subject {string}")]
+async fn when_one_nats_message_is_published(
+    world: &mut ScenarioWorld,
+    subject: String,
+    #[step] step: &Step,
+) {
+    let subject = expand_placeholders(world, &subject);
+    let payload = expand_placeholders(world, docstring(step));
+    world
+        .cluster()
+        .publish_nats_payloads(&subject, &[payload])
+        .await
+        .expect("failed to publish one NATS message");
+}
+
+#[when(expr = "NATS message with headers {string} is published to subject {string}")]
+async fn when_nats_message_with_headers_is_published(
+    world: &mut ScenarioWorld,
+    headers: String,
+    subject: String,
+    #[step] step: &Step,
+) {
+    let subject = expand_placeholders(world, &subject);
+    let payload = expand_placeholders(world, docstring(step));
+    let headers = headers
+        .split(',')
+        .map(str::trim)
+        .filter(|header| !header.is_empty())
+        .map(|header| {
+            header
+                .split_once('=')
+                .assured("the scenario writes each NATS header as name=value")
+        })
+        .collect::<Vec<_>>();
+    if let Err(error) = world
+        .cluster()
+        .publish_nats_with_headers(&subject, &payload, &headers)
+        .await
+    {
+        panic!("failed to publish NATS message with headers: {error:#}");
+    }
+}
+
 #[when(expr = "NATS message with reply {string} is published to subject {string}")]
 async fn when_nats_message_with_reply_is_published(
     world: &mut ScenarioWorld,
@@ -42739,7 +42817,7 @@ fn run_scenario_process(helper_scope: Option<OsString>) {
 /// The environment variable naming the directory a diagnostic scenario binary records its deadlock
 /// evidence in, the same one a diagnostic server reads.
 #[cfg(feature = "deloxide")]
-const DEADLOCK_EVIDENCE_ENV: &str = "NERVIX_DEADLOCK_EVIDENCE";
+const DEADLOCK_EVIDENCE_ENV: &str = "NERVIX_DEADLOCK_EVIDENCE_DIRECTORY";
 
 /// Start this process's deadlock diagnostics, or end the process: its tracked locks refuse to run
 /// without them.

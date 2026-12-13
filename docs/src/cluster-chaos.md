@@ -458,7 +458,7 @@ take.
 | `--max-backlog N`, `--min-throughput-pct N` | `degraded-links` | 1 to 1,000, default 200; 1 to 100, default 50 |
 | `--max-recovery-backlog N`, `--max-memory-bytes N`, `--max-pending N` | `degraded-links`, `mixed-instability` | 0 to `--max-backlog`, default 20; at least 1 MiB, default 1 GiB; at least 1, default 128 |
 | `--seed N`, `--duration D`, `--policy POLICY`, `--coverage LIST`, `--plan FILE` | `mixed-instability` | See [Mixed Instability](#mixed-instability) |
-| `--expect-failure SYMPTOM[,SYMPTOM...]` | A scenario whose verdict names symptoms: `graceful-stop`, `alteration-handover`, `key-failures`, `correlator-comparison`, `window-result` and `window-terminal` | Repeatable. Records a run of an image that still has the defect as its expected failure; see [Expected Failures](#expected-failures) |
+| `--expect-failure SYMPTOM[,SYMPTOM...]` | A scenario whose verdict names symptoms: `graceful-stop`, `alteration-handover`, `key-failures`, `correlator-comparison`, `inferencer-errors`, `window-result` and `window-terminal` | Repeatable. Records a run of an image that still has the defect as its expected failure; see [Expected Failures](#expected-failures) |
 
 The focused checks run parts of the runner on their own:
 
@@ -1492,8 +1492,8 @@ committed policy admits both members. The observations are:
 
 1. Before the kill, every node refuses the probe with a `handshake_failure` alert under the
    bootstrap `fips` policy, within 60 seconds.
-2. From the kill on, the controller commits `TLS_CIPHER_SUITES = ('fips',
-   'TLS13_CHACHA20_POLY1305_SHA256')` and `TLS_KEY_EXCHANGE_GROUPS = ('fips', 'X25519')` through the
+2. From the kill on, the controller commits `OUTWARD_TLS_CIPHER_SUITES = ('fips',
+   'TLS13_CHACHA20_POLY1305_SHA256')` and `OUTWARD_TLS_KEY_EXCHANGE_GROUPS = ('fips', 'X25519')` through the
    first survivor. It retries each unacknowledged attempt for up to 90 seconds, in the background,
    so the statement crosses the election and re-placement without changing their measured times. A
    change must be acknowledged while the killed leader is still down.
@@ -1982,7 +1982,7 @@ step's incarnations and timings and the refusal counts.
 The run proceeds in order:
 
 1. On a settled cluster, every node must run one committed parameter record holding
-   `NODE_UNAVAILABILITY_TIMEOUT = 10s` and `STATE_SNAPSHOT_INTERVAL = 30s`, the harness's
+   `NODE_UNAVAILABILITY_TIMEOUT = 10s` and `RUNTIME_STATE_SNAPSHOT_INTERVAL = 30s`, the harness's
    [committed policy](#committed-parameter-policy-in-the-harness), and a control canary must be
    acknowledged.
 2. The observed follower that owns execution stops gracefully. The survivors must agree on a
@@ -1991,7 +1991,7 @@ The run proceeds in order:
 3. The survivor leader commits the change:
 
    ```plexus
-   ALTER CLUSTER SET NODE_UNAVAILABILITY_TIMEOUT = 15s, STATE_SNAPSHOT_INTERVAL = 20s;
+   ALTER CLUSTER SET NODE_UNAVAILABILITY_TIMEOUT = 15s, RUNTIME_STATE_SNAPSHOT_INTERVAL = 20s;
    ```
 
    It must be acknowledged, and within 60 seconds both survivors must describe one later revision
@@ -3307,6 +3307,21 @@ so it never shows as missing. The pieces below give a reproduction what it needs
 belong to the one harness under `scripts/chaos`: the first reproduction to need a piece adds it,
 and every later one reuses and extends it. [Graceful Stop](#graceful-stop) is the first.
 
+### Inferencer Input Failures
+
+`just chaos run inferencer-errors --nodes 3 --image IMAGE` sends good and invalid model inputs
+from two Kafka sources. One waits for acknowledgements and the other does not. A stateless
+inferencer calculates a score for each good record and sends it to both score destinations. Its
+own error rule sends a record that fails input preparation to the review topic once. Both output
+routes also have review rules, so the review ledger shows exactly which rule handled each record.
+
+The verdict compares both score ledgers and the review ledger to the inputs accepted by Kafka.
+It requires the exact record IDs, scores, error class, operation and handler, and checks source
+completion and negative-outcome counters. The broken image reports
+`inferencer-error-duplicates` when the two route rules review the same failed input. The
+`inferencer-errors/` directory keeps the ledgers, counters, model identity and verdict. The
+scenario runs in the soak suite.
+
 ### Window Result Failures
 
 `just chaos run window-result --nodes 3 --image IMAGE` sends two pairs of readings from
@@ -3745,7 +3760,7 @@ A diagnostic image declares its selection, `deloxide`, `deloxide-order` or `delo
 the selection and revision in `manifest.json`. It requires the image to package
 `nervix-deadlock-report`, and it adds `compose.diagnostic.yaml` to the deployment. Every node then
 records its evidence in `deadlock/node-N/` of the run directory, mounted at
-`/var/lib/nervix-deadlock` and named by `NERVIX_DEADLOCK_EVIDENCE`, so the evidence outlives the
+`/var/lib/nervix-deadlock` and named by `NERVIX_DEADLOCK_EVIDENCE_DIRECTORY`, so the evidence outlives the
 node's container and volume. A fresh-cluster restore adds `compose.fresh-cluster.diagnostic.yaml`
 to its second project in the same way. Its nodes record their evidence in `deadlock/fresh-N/`, and
 the verdict below counts them beside the run's own nodes. Nothing else of the deployment, the

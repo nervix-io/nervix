@@ -254,11 +254,11 @@ The server crate and executable are both named `nervix-server`. The `just server
 development CA and a `default`/`node-1` identity, then runs that dedicated server binary.
 
 ```bash
-NERVIX_INIT_DEFAULT_USER_PASSWORD='nervix' just server
+NERVIX_INITIAL_USER_PASSWORD='nervix' just server
 ```
 
 Fresh clusters require an initial password for the `default` user. Set
-`NERVIX_INIT_DEFAULT_USER_PASSWORD` or pass `--init-default-user-password <password>` on the first
+`NERVIX_INITIAL_USER_PASSWORD` or pass `--initial-user-password <password>` on the first
 startup. The leader stores the `default` user's typed PBKDF2-HMAC-SHA-512 credential in the strongly consistent
 control plane only when that user does not already exist. After the default user has been created,
 remove the environment variable or flag from normal startup. Later users can be created through Plexus:
@@ -307,10 +307,10 @@ Whatever it selects, the node never logs a dependency event that carries a recor
 
 OpenTelemetry trace export is optional and uses the existing `tracing` instrumentation:
 
-- `--otel-otlp-endpoint` or `NERVIX_OTEL_OTLP_ENDPOINT` names the OTLP gRPC collector; without it the node exports no traces
-- `--otel-service-name` or `NERVIX_OTEL_SERVICE_NAME` sets the OpenTelemetry service name, defaulting to `nervix`
-- `--otel-trace-sample-ratio` or `NERVIX_OTEL_TRACE_SAMPLE_RATIO` sets parent-based trace sampling from `0` through `1`
-- `--otel-trace-export-timeout`, `--otel-trace-export-interval`, `--otel-trace-queue-capacity` and `--otel-trace-export-batch-spans` bound the export, as [Trace Export](./node-settings.md#trace-export) describes
+- `--node-trace-export-otlp-endpoint` or `NERVIX_NODE_TRACE_EXPORT_OTLP_ENDPOINT` names the OTLP gRPC collector; without it the node exports no traces
+- `--node-trace-export-service-name` or `NERVIX_NODE_TRACE_EXPORT_SERVICE_NAME` sets the OpenTelemetry service name, defaulting to `nervix`
+- `--node-trace-export-sample-ratio` or `NERVIX_NODE_TRACE_EXPORT_SAMPLE_RATIO` sets parent-based trace sampling from `0` through `1`
+- `--node-trace-export-timeout`, `--node-trace-export-interval`, `--node-trace-export-queue-capacity` and `--node-trace-export-batch-spans` bound the export, as [Trace Export](./node-settings.md#trace-export) describes
 
 No `OTEL_*` environment variable changes the node's trace export.
 
@@ -345,7 +345,7 @@ it exports.
 
 The zellij dashboard seeds the `default` user once with the local password `nervix` and exports the
 same password for the interactive client pane. Override it by setting `NERVIX_PASSWORD` or
-`NERVIX_INIT_DEFAULT_USER_PASSWORD` before running the dashboard. If the local dashboard state was
+`NERVIX_INITIAL_USER_PASSWORD` before running the dashboard. If the local dashboard state was
 already initialized with a different password, run `just reset-local-dashboard-state` before starting
 fresh.
 
@@ -399,7 +399,7 @@ The compose stack also starts `fake-gcs` for GCS API emulation and `azurite` for
 
 The current Iceberg OpenDAL adapter honors custom GCS service endpoints, so `fake-gcs` can be used for local GCS tests. Azure Blob support is exposed through the adapter's ADLS/Blob URL forms (`wasb://` and `wasbs://`); the pinned adapter derives its endpoint from the storage URL and does not yet honor Azurite's path-style local endpoint, so Azurite is available in compose for blob-client work but Iceberg Azure local integration needs an adapter patch or upstream endpoint support.
 
-Iceberg emitters stage local batch files under `/tmp` by default before committing them to blob storage. Use `--temp-dir` or `NERVIX_TEMP_DIR` to place runtime temporary files elsewhere.
+Iceberg emitters stage local batch files under `/tmp` by default before committing them to blob storage. Use `--node-temp-directory` or `NERVIX_NODE_TEMP_DIRECTORY` to place runtime temporary files elsewhere.
 
 ## Prometheus Local Check
 
@@ -410,7 +410,7 @@ curl --get 'http://127.0.0.1:9090/api/v1/query' \
 
 ## OpenTelemetry Local Check
 
-Start Nervix with `--otel-otlp-endpoint http://127.0.0.1:4317` when `just deps` is running. Open `http://127.0.0.1:16686`, select the `nervix` service, and search for traces. Quickwit is also available at `http://127.0.0.1:7280`.
+Start Nervix with `--node-trace-export-otlp-endpoint http://127.0.0.1:4317` when `just deps` is running. Open `http://127.0.0.1:16686`, select the `nervix` service, and search for traces. Quickwit is also available at `http://127.0.0.1:7280`.
 
 ## Connector Crates
 
@@ -1103,7 +1103,7 @@ directory:
 
 ```bash
 just build-diagnostic-server deloxide-order
-target/deloxide/debug/nervix-server --deadlock-evidence /var/tmp/nervix-deadlocks ...
+target/deloxide/debug/nervix-server --deadlock-evidence-directory /var/tmp/nervix-deadlocks ...
 ```
 
 The order build's `--deadlock-active-only` option disables checking at runtime but keeps compiled
@@ -1367,8 +1367,8 @@ request without the label still checks the book's structure and its tooling.
 
 ### Credential Storage Release Note
 
-This revision requires the `raft_59773a6f656dddb9_*` consensus namespace
-and `ClusterState` encoding 84. A stored state with a different namespace or encoding fails with
+This revision requires the `raft_a436156830e0641c_*` consensus namespace
+and `ClusterState` encoding 85. A stored state with a different namespace or encoding fails with
 `invalid consensus record storage; recreate the node's stored state` before user records or log
 entries are decoded. Recreate the node's stored state; no credential conversion is performed.
 User backup records require version 3 and contain the complete typed credential and the user's

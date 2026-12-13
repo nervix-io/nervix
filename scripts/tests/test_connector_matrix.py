@@ -20,7 +20,8 @@ def declarations():
             "locator": "TOPIC 'orders' (kafka_topic)", "options": [],
             "modes": ["NO ACK", "ACK SEQUENTIAL ACK TIMEOUT 5s"],
             "quiesce": ["SUSPEND"], "metadata": ["metadata.offset: I64 OPTIONAL"],
-            "rate_limit": {"class": "held", "held": ["NO ACK", "ACK SEQUENTIAL"], "refused": []},
+            "rate_limit": {"class": "held", "held": ["NO ACK", "ACK SEQUENTIAL"],
+                           "throttled": [], "refused": []},
             "payload": ["payload.bytes: U64"],
             "headers": {"layout": "ordered_repeats", "names": "exact",
                         "layout_meaning": "every header in the order it was written",
@@ -489,7 +490,7 @@ class ConnectorMatrixTests(unittest.TestCase):
             self.assertIn("| `KAFKA TOPIC` | `ordered_repeats`, exact names | every header in the "
                           "order it was written; a name matches only itself |",
                           output["docs/src/emitters.md"])
-            self.assertIn("| `KAFKA TOPIC` | `NO ACK`, `ACK SEQUENTIAL` | None | The transport keeps "
+            self.assertIn("| `KAFKA TOPIC` | `NO ACK`, `ACK SEQUENTIAL` | None | None | The transport keeps "
                           "what the host has not taken. |", output["docs/src/ingestors.md"])
             policy["rate_limit"]["unheld"] = "Not declared by this export."
             with self.assertRaisesRegex(ValueError, "rate_limit"):
@@ -500,14 +501,15 @@ class ConnectorMatrixTests(unittest.TestCase):
                 matrix.documents(root, surface, reasons(), policy)
 
     def test_rate_limit_text_states_where_the_declaration_takes_the_clause(self):
-        self.assertEqual(matrix.rate_limit_text({"class": "held", "held": ["NO ACK"], "refused": []}),
-                         "Accepted in `NO ACK`.")
+        self.assertEqual(matrix.rate_limit_text({"class": "held", "held": ["NO ACK"], "throttled": [], "refused": []}),
+                         "Holds its source in `NO ACK`.")
         self.assertEqual(
-            matrix.rate_limit_text({"class": "held", "held": ["ACK SEQUENTIAL"], "refused": ["NO ACK"]}),
-            "Accepted in `ACK SEQUENTIAL`; refused in `NO ACK`.")
-        self.assertEqual(matrix.rate_limit_text({"class": "unheld", "held": [], "refused": ["NO ACK"]}),
-                         "Refused in every mode: the entity cannot hold its source back.")
-        self.assertEqual(matrix.rate_limit_text({"class": "paced", "held": [], "refused": ["NO ACK"]}),
+            matrix.rate_limit_text({"class": "held_or_throttled", "held": ["ACK SEQUENTIAL"],
+                                    "throttled": ["NO ACK"], "refused": []}),
+            "Holds its source in `ACK SEQUENTIAL`; raises THROTTLED in `NO ACK`.")
+        self.assertEqual(matrix.rate_limit_text({"class": "unheld", "held": [], "throttled": [], "refused": ["NO ACK"]}),
+                         "Refuses RATE LIMIT in `NO ACK`.")
+        self.assertEqual(matrix.rate_limit_text({"class": "paced", "held": [], "throttled": [], "refused": ["NO ACK"]}),
                          "Refused: the entity reads on its `EVERY` cadence.")
 
 

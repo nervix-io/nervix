@@ -21,7 +21,7 @@ use nervix_models::{
     Assignment, CreateSchema, DomainName, ErrorArmAction, ErrorArmPosition, ErrorArms, Expression,
     FieldName, FieldScope, IngestorMetadataDeclaration, MessageErrorClass, Model, ModelIndex,
     ModelKind, ModelName, NodeParametrization, NodeRef, ParametrizerName, ProcessorOutputs,
-    RelayName, RouteConstruction, SchemaName, StructuredMessageError,
+    RateLimitHandling, RelayName, RouteConstruction, SchemaName, StructuredMessageError,
 };
 use nervix_primitives::sync::StdArc;
 use nervix_vm::{
@@ -436,14 +436,22 @@ impl<'a> ModelArmsValidation<'a> {
 }
 
 /// The classes of error an ingestor's own arms can receive with no row: a payload its codec
-/// refuses, a payload over the burst of a `RATE LIMIT` clause it writes, and one the measure of
-/// such a clause fails on. Every other error of the ingestor names the row it failed on.
+/// refuses, a payload over the burst of a `RATE LIMIT` clause it writes, one the measure of such
+/// a clause fails on, and a throttled payload. Every other error names the row it failed on.
 fn ingestor_rowless_classes(input: &nervix_models::IngestorInput) -> Vec<MessageErrorClass> {
     let mut classes = vec![MessageErrorClass::CODEC];
     let clauses = input.rate_limits().clauses();
     // A payload costing more than a clause's burst is refused before it becomes rows.
     if !clauses.is_empty() {
         classes.push(MessageErrorClass::LIMIT);
+        let handling = input
+            .entity_kind()
+            .capabilities()
+            .rate_limit
+            .handling(input.delivery_kind());
+        if handling == Some(RateLimitHandling::Throttle) {
+            classes.push(MessageErrorClass::THROTTLED);
+        }
     }
     // So is a payload whose measure fails.
     let measured = clauses.iter().any(|clause| clause.measure.is_some());

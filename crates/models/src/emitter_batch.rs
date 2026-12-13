@@ -80,7 +80,7 @@ pub enum PayloadSizeError {
 
 /// The most members one batch may carry: a count from 1 to [`BatchMessageLimit::MAX`].
 ///
-/// The committed max-batch-messages parameter bounds model admission within this representation.
+/// The committed emitter-batch-max-messages parameter bounds model admission within this representation.
 ///
 /// Every form of the limit is decoded through its range check: the serde form through
 /// `TryFrom<u32>`, the archived form through the same conversion.

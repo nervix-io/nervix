@@ -151,7 +151,7 @@ mod tests {
     #[cfg(feature = "deloxide")]
     #[test]
     fn diagnostic_recovery_retains_one_owner() {
-        let directory = std::env::var_os("NERVIX_DEADLOCK_EVIDENCE")
+        let directory = std::env::var_os("NERVIX_DEADLOCK_EVIDENCE_DIRECTORY")
             .map(nervix_deadlock::EvidenceDirectory::new);
         nervix_deadlock::DiagnosticRun::start(directory)
             .assured("the retained recovery diagnostic process starts its detector once");
@@ -161,7 +161,7 @@ mod tests {
     #[cfg(feature = "deloxide")]
     #[test]
     fn diagnostic_cancellation_retains_one_owner() {
-        let directory = std::env::var_os("NERVIX_DEADLOCK_EVIDENCE")
+        let directory = std::env::var_os("NERVIX_DEADLOCK_EVIDENCE_DIRECTORY")
             .map(nervix_deadlock::EvidenceDirectory::new);
         nervix_deadlock::DiagnosticRun::start(directory)
             .assured("the retained cancellation diagnostic process starts its detector once");
@@ -171,7 +171,7 @@ mod tests {
     #[cfg(feature = "deloxide")]
     #[test]
     fn diagnostic_verification_holds_readiness_until_the_entity_exists() {
-        let directory = std::env::var_os("NERVIX_DEADLOCK_EVIDENCE")
+        let directory = std::env::var_os("NERVIX_DEADLOCK_EVIDENCE_DIRECTORY")
             .map(nervix_deadlock::EvidenceDirectory::new);
         nervix_deadlock::DiagnosticRun::start(directory)
             .assured("the retained verification diagnostic process starts its detector once");

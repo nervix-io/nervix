@@ -347,6 +347,7 @@ mod tests {
                             client: ClientName::parse("api").assured("the fixture client is valid"),
                             headers,
                             mode: nervix_models::WebsocketsIngestMode::NoAck,
+                            rate_limits: nervix_models::RateLimits::NONE,
                             quiesce: nervix_models::IngestQuiesceMode::Drop,
                         },
                     ),

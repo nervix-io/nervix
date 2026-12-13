@@ -158,7 +158,7 @@ async fn a_refused_command_answers_its_refusal_after_a_planning_change_moves_its
             CommandRequest {
                 execution_reference: test_execution_reference(),
                 ..test_command_request(
-                    "ALTER CLUSTER SET COMMAND_EXECUTION_CAPACITY = 64;",
+                    "ALTER CLUSTER SET COMMAND_OUTCOME_RETENTION_CAPACITY = 64;",
                     "default",
                 )
             },

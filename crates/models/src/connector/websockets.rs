@@ -109,6 +109,7 @@ pub struct WebsocketsConnectionIngestor {
     pub client: ClientName,
     pub headers: Vec<WebsocketsUpgradeHeader>,
     pub mode: WebsocketsIngestMode,
+    pub rate_limits: crate::RateLimits,
     pub quiesce: IngestQuiesceMode,
 }
 
@@ -335,7 +336,7 @@ impl IngestorDeclaration for WebsocketsConnectionIngestor {
         // Both keep reading: stopping reads would starve ping/pong and disconnect the peer.
         quiesce: &[DeclaredQuiesce::BUFFER, DeclaredQuiesce::DROP],
         // The server sends frames over a connection it owns, whenever it chooses.
-        rate_limit: crate::RateLimitDeclaration::Unheld,
+        rate_limit: crate::RateLimitDeclaration::Throttled,
         locator: None,
         options: &[OptionDeclaration {
             keywords: "HEADERS",
@@ -368,6 +369,14 @@ impl IngestorEntityBody for WebsocketsConnectionIngestor {
 
     fn quiesce_mut(&mut self) -> &mut IngestQuiesceMode {
         &mut self.quiesce
+    }
+
+    fn rate_limits(&self) -> &crate::RateLimits {
+        &self.rate_limits
+    }
+
+    fn rate_limits_mut(&mut self) -> Option<&mut crate::RateLimits> {
+        Some(&mut self.rate_limits)
     }
 
     fn acknowledgement(&self) -> IngestAcknowledgement<'_> {

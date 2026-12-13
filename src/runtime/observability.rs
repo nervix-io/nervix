@@ -132,6 +132,8 @@ pub(crate) struct IngestorDescribe {
 pub(crate) struct IngestorRateLimitTotals {
     /// How many times the unit held its source back.
     pub(crate) held_total: u64,
+    /// Payloads consumed because an allowance had no room at arrival.
+    pub(crate) throttled_total: u64,
     /// How long it held its source back, in milliseconds of the physical clock.
     pub(crate) hold_millis_total: u64,
     /// Payloads consumed because they cost more than a clause's burst.
@@ -174,6 +176,7 @@ impl Runtime {
         );
         Some(IngestorRateLimitTotals {
             held_total: counters.held.get(),
+            throttled_total: counters.throttled.get(),
             hold_millis_total,
             rejected_total: counters.rejected.get(),
             program_rejections_total: counters.program_rejections.get(),
