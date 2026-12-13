@@ -52,12 +52,13 @@ use nervix_server::{
 };
 use rcgen::{
     BasicConstraints, Certificate, CertificateParams, ExtendedKeyUsagePurpose, IsCa, KeyPair,
-    KeyUsagePurpose, SanType,
+    KeyUsagePurpose, PKCS_RSA_SHA256, SanType,
 };
 use runner::{
     HostSupervisor, NetworkParameters, SemanticTrace, SimulatedEntropy, SimulationBounds,
     SimulationConfig, SimulationError, Topology,
 };
+use rustls::pki_types::PrivatePkcs8KeyDer;
 use scenario::{Scenario, ScenarioRun};
 use ubyte::ByteUnit;
 
@@ -148,6 +149,21 @@ fn whole_nodes_join_after_resource_upload_fetches_the_committed_version() {
     });
 }
 
+#[test]
+fn whole_nodes_resume_placement_work_after_a_partition_and_election() {
+    Scenario {
+        name: "committed placement facts wake a joining run and a new leader",
+        fault_plan: "hold the joining node's record, partition it as it tries to announce, repair \
+                     the link, then transfer leadership with a recorded loss and no new probe",
+        seeds: &[41],
+    }
+    .check(configuration, |run| {
+        Fixture::new()
+            .assured("the simulation provisions node directories and certificates")
+            .run(run, Check::Placement)
+    });
+}
+
 fn configuration(seed: u64) -> SimulationConfig {
     SimulationConfig {
         seed,
@@ -178,6 +194,7 @@ enum Check {
     Resources,
     ResourceJoin,
     ForwardedConsumers,
+    Placement,
 }
 
 enum Fault {
@@ -222,7 +239,17 @@ impl Fixture {
         let mut params = CertificateParams::default();
         params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
         params.key_usages = vec![KeyUsagePurpose::KeyCertSign];
-        let key = KeyPair::generate().map_err(io::Error::other)?;
+        // Gossip compresses the prerequisites carrying the trust root fingerprint. A fresh
+        // root changes their compressed length and can move HTTP/2 flow-control updates between
+        // packets. This test key and deterministic signature keep the root certificate identical
+        // across replay processes. Each simulated node still generates its own leaf key.
+        let key = KeyPair::from_pkcs8_der_and_sign_algo(
+            &PrivatePkcs8KeyDer::from(
+                include_bytes!("fixtures/turmoil/whole-node-test-ca-key.pk8").as_slice(),
+            ),
+            &PKCS_RSA_SHA256,
+        )
+        .map_err(io::Error::other)?;
         let authority = params.self_signed(&key).map_err(io::Error::other)?;
         let ca = root.path().join("ca.pem");
         fs::write(&ca, authority.pem())?;
@@ -249,6 +276,11 @@ impl Fixture {
             fs::create_dir(&resource_dir).assured("the resource fixture directory is created");
             fs::write(resource_dir.join("content.bin"), vec![b'r'; 1024 * 1024])
                 .assured("the resource fixture content is written");
+        }
+        if check == Check::Placement {
+            self.fault.hold_node_record_announcement(
+                NODES[2].parse().assured("the simulated joiner is named"),
+            );
         }
         let (faults, mut requested) = mpsc::channel(1);
         let controls = self.fault.clone();
@@ -295,16 +327,15 @@ impl Fixture {
         };
         match check {
             Check::Start | Check::ForwardedConsumers => run.simulate(setup),
-            Check::Disrupt | Check::Resources | Check::ResourceJoin => {
-                run.simulate_with_control(setup, move |simulation| {
+            Check::Disrupt | Check::Resources | Check::ResourceJoin | Check::Placement => run
+                .simulate_with_control(setup, move |simulation| {
                     if let Ok(FaultRequest { fault, applied }) = requested.try_recv() {
                         fault.apply(simulation, &controls);
                         applied
                             .send(())
                             .assured("the observer waits for the controller to apply its fault");
                     }
-                })
-            }
+                }),
         }
     }
 
@@ -355,10 +386,13 @@ impl Fixture {
         if check == Check::ForwardedConsumers {
             settings.execution.bulk_memory_bytes = Some(ByteUnit::Mebibyte(FORWARDED_BULK_MIB));
         }
-        if check == Check::Resources {
+        if matches!(check, Check::Resources | Check::Placement) {
             settings.operational.control_plane = nervix_models::ControlPlaneCapabilities::resolve(
                 nervix_models::ControlPlaneCapabilityValues {
-                    resource_replication_retry_interval: Some(Duration::from_secs(30)),
+                    resource_replication_retry_interval: (check == Check::Resources)
+                        .then_some(Duration::from_secs(30)),
+                    runtime_state_retry_interval: (check == Check::Placement)
+                        .then_some(Duration::from_secs(60)),
                     ..Default::default()
                 },
             )
@@ -431,6 +465,9 @@ async fn exercise(
     if check == Check::ForwardedConsumers {
         return forwarded_consumers_plan(trace, &first, &second).await;
     }
+    if check == Check::Placement {
+        return placement_fault_plan(trace, faults, pauses, leader).await;
+    }
     let initial_leader = host_name(&leader)?;
     command(&first, &format!("CORDON NODE {initial_leader};")).await?;
     command(&first, "CREATE UNPACED DOMAIN replay_domain;").await?;
@@ -477,8 +514,110 @@ async fn exercise(
         Check::ForwardedConsumers => {
             unreachable!("the forwarded consumer check returns before the graph setup")
         }
+        Check::Placement => unreachable!("placement checks return before the graph setup"),
     }
     Ok(())
+}
+
+async fn placement_fault_plan(
+    trace: SemanticTrace,
+    faults: mpsc::Sender<FaultRequest>,
+    controls: ConfiguredFaultInjection,
+    leader: ClusterNodeName,
+) -> io::Result<()> {
+    let joiner = NODES[2].parse().assured("the simulated joiner is named");
+    if leader == joiner {
+        return Err(io::Error::other("the held joiner unexpectedly leads"));
+    }
+    let leader_observer = controls.consensus_observer(&leader);
+    request(&faults, Fault::Partition(NODES[2])).await?;
+    controls.release_node_record_announcement(&joiner);
+    sleep(Duration::from_secs(2)).await;
+    if leader_observer.node_record(&joiner).is_some() {
+        return Err(io::Error::other("the isolated joiner committed its record"));
+    }
+    trace.record("observer", "the isolated joiner has no committed record");
+    let leader_probe = controls.consensus_probe_for_simulation(&leader);
+    leader_probe.hold_admission_reply_to(joiner.clone());
+    controls.refuse_runtime_installations_on(joiner.clone(), NonZeroUsize::MIN);
+    request(&faults, Fault::Repair(NODES[2])).await?;
+    let observer = controls.consensus_observer(&joiner);
+    timeout(
+        Duration::from_secs(10),
+        leader_probe.wait_for_held_admission_reply(),
+    )
+    .await
+    .map_err(|_| io::Error::other("the healed joiner did not request its strict read"))?;
+    if observer.node_record(&joiner).is_none() {
+        return Err(io::Error::other(
+            "the joiner requested a read without a committed record",
+        ));
+    }
+    request(&faults, Fault::Partition(NODES[2])).await?;
+    leader_probe.release_admission_reply();
+    sleep(Duration::from_secs(3)).await;
+    if controls.runtime_installation_refusals_delivered(&joiner) {
+        return Err(io::Error::other(
+            "the partitioned joiner received the held read",
+        ));
+    }
+    request(&faults, Fault::Repair(NODES[2])).await?;
+    timeout(Duration::from_secs(10), async {
+        while !controls.runtime_installation_refusals_delivered(&joiner) {
+            consume_budget().await;
+            sleep(POLL).await;
+        }
+    })
+    .await
+    .map_err(|_| io::Error::other("the healed joiner did not reach runtime installation"))?;
+    trace.record(
+        "observer",
+        "the repaired link carried the run's record and strict read",
+    );
+
+    let successor = NODES
+        .into_iter()
+        .find(|name| *name != NODES[2] && *name != leader.as_str())
+        .assured("there is a second established voter");
+    let successor = successor.parse().assured("the surviving voter is named");
+    controls.fail_health_responses_between(leader.clone(), joiner.clone());
+    wait_for_simulated_loss(&leader_observer, &joiner, true, READY).await?;
+    let observer = controls.consensus_observer(&successor);
+    wait_for_simulated_loss(&observer, &joiner, true, READY).await?;
+    controls.hold_health_round(successor.clone());
+    timeout(
+        Duration::from_secs(5),
+        controls.wait_for_held_health_round(&successor),
+    )
+    .await
+    .map_err(|_| io::Error::other("the successor did not pause its health rounds"))?;
+    controls.request_leadership_transfer(leader, successor.clone());
+    wait_for_simulated_loss(&observer, &joiner, false, Duration::from_secs(5)).await?;
+    trace.record(
+        "observer",
+        "the new leader withdrew the loss using its previous probe",
+    );
+    controls.release_health_round(&successor);
+    Ok(())
+}
+
+async fn wait_for_simulated_loss(
+    observer: &nervix_consensus::Observer,
+    node: &ClusterNodeName,
+    lost: bool,
+    budget: Duration,
+) -> io::Result<()> {
+    timeout(budget, async {
+        loop {
+            consume_budget().await;
+            if observer.node_losses().contains_key(node) == lost {
+                return;
+            }
+            sleep(POLL).await;
+        }
+    })
+    .await
+    .map_err(|_| io::Error::other(format!("the expected loss state of {node} did not commit")))
 }
 
 async fn check_session_response_date(node: &str) -> io::Result<()> {

@@ -611,6 +611,12 @@ withdrawing one that does not stand changes nothing. A verdict ends in the same 
 that replaces its run's record with a new run's, or that removes the record when the node's
 admission is fenced.
 
+The store's placement-input watch keeps one applied index. After the durable write, the store
+publishes its final index if an entry in that range changed a cordon, node record or loss verdict.
+It also publishes the index on store open and snapshot installation. Callers subscribe before
+reading the current state. A burst coalesces into the latest published index, and a no-op command
+or a write to an unrelated record does not notify this watch.
+
 The current emitter Models carry explicit key expressions, source-partition routing and
 expression-only SQS FIFO groups. The dedicated database owns exactly four current keyspaces:
 `raft_a436156830e0641c_logs`, `raft_a436156830e0641c_meta`, `raft_a436156830e0641c_state` and

@@ -20,7 +20,8 @@ use std::time::Duration;
 
 use error_stack::ResultExt as _;
 use meticulous::ResultExt as _;
-use nervix_consensus::{ConsensusRuntimeState, Observer};
+use nervix_consensus::{ConsensusRuntimeState, Observer, RuntimeAdmissionReadError};
+use nervix_interconnect::Transport;
 use nervix_models::{ClusterNodeName, DomainName};
 use nervix_primitives::sync::{
     CancellationToken, Mutex, OwnedMutexGuard, StdArc, blocking::OnceLock,
@@ -28,6 +29,7 @@ use nervix_primitives::sync::{
 use tracing::{info, warn};
 
 use crate::{
+    cluster::ClusterHandle,
     registry::InstalledSchedule,
     runtime::{Runtime, RuntimeError},
 };
@@ -187,29 +189,18 @@ impl RuntimeAdmission {
         );
     }
 
-    /// Return state captured after admission, retrying independently of replicated value changes.
+    /// Return state after the own-run record commits and the leader proves a strict read.
     pub(in crate::application) async fn runtime_state(
         &self,
         consensus: &Observer,
+        cluster: &ClusterHandle,
+        interconnect: &Transport,
         shutdown: &CancellationToken,
     ) -> Option<ConsensusRuntimeState> {
         if shutdown.is_cancelled() {
             return None;
         }
-        while self.committed_log_index.get().is_none() {
-            if consensus
-                .node_record(self.identity.node_id())
-                .is_some_and(|committed| *committed.record.identity() == self.identity)
-            {
-                break;
-            }
-            nervix_primitives::select! {
-                biased;
-                _ = shutdown.cancelled() => return None,
-                _ = nervix_primitives::expect_lint!(nervix::undeclared_timer, "Polls consensus for this run's own committed node record. https://app.clickup.com/t/86bd9gp8d", nervix_primitives::time::sleep(self.retry_interval)) => {},
-            }
-        }
-        if self.committed_log_index.get().is_some() {
+        if self.is_admitted() {
             return Some(consensus.current_runtime_state().await);
         }
 
@@ -227,9 +218,19 @@ impl RuntimeAdmission {
             return Some(consensus.current_runtime_state().await);
         }
 
+        let recorded = shutdown
+            .run_until_cancelled(consensus.wait_for_node_record(&self.identity))
+            .await?;
+        if !recorded {
+            return None;
+        }
+        let mut topology = consensus.subscribe_topology();
+        let mut availability = cluster.subscribe_state_changes().await;
         let mut reported_wait = false;
         loop {
             nervix_primitives::task::consume_budget().await;
+            let connections = interconnect.connection_changes();
+            tokio::pin!(connections);
             let admission = nervix_primitives::select! {
                 biased;
                 _ = shutdown.cancelled() => return None,
@@ -255,10 +256,22 @@ impl RuntimeAdmission {
                         );
                         reported_wait = true;
                     }
+                    let waits_for_peer = match error.current_context() {
+                        RuntimeAdmissionReadError::LeaderUnreachable => true,
+                        RuntimeAdmissionReadError::NoLeader
+                        | RuntimeAdmissionReadError::LeadershipChanged => false,
+                        RuntimeAdmissionReadError::RaftStopped => return None,
+                    };
                     nervix_primitives::select! {
                         biased;
                         _ = shutdown.cancelled() => return None,
-                        _ = nervix_primitives::expect_lint!(nervix::undeclared_timer, "Retry of the linearizable catch-up read. https://app.clickup.com/t/86bd9gp8d", nervix_primitives::time::sleep(self.retry_interval)) => {}
+                        changed = topology.changed() => {
+                            if !changed {
+                                return None;
+                            }
+                        }
+                        () = availability.wait_for_change_or_next_unavailability(), if waits_for_peer => {}
+                        () = &mut connections, if waits_for_peer => {}
                     }
                 }
             }
