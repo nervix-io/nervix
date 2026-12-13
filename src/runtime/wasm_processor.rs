@@ -973,12 +973,6 @@ pub(super) async fn ensure_wasm_processor_instance(
     Ok(())
 }
 
-#[cfg_attr(
-    nervix_lint,
-    nervix::dispatch(
-        reason = "typed name conversion and external Arrow access own their data effects"
-    )
-)]
 /// A guest's input built from one relay batch: the envelope a guest call reads, what each of its
 /// acknowledgement tokens stands for, and the charge for the envelope's encoded batch, which the
 /// caller keeps until the guest call that reads it ends.
@@ -988,6 +982,12 @@ pub(super) struct WasmInput {
     pub(super) charge: nervix_execution::Reservation,
 }
 
+#[cfg_attr(
+    nervix_lint,
+    nervix::dispatch(
+        reason = "typed name conversion and external Arrow access own their data effects"
+    )
+)]
 pub(super) async fn wasm_envelope_from_relay_batch(
     executor: &Executor,
     ack_timing: &SharedRemoteAckTiming,
