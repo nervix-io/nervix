@@ -13,8 +13,8 @@ usage:
       --interconnect-probe FILE --node NODE=HOST [--node NODE=HOST]... [--after-revision N]
       --result FILE
 
-The description must hold exactly one committed tls-cipher-suites and one committed
-tls-key-exchange-groups line, both at one revision, with every value an exact resolved name.
+The description must hold exactly one committed outward-tls-cipher-suites and one committed
+outward-tls-key-exchange-groups line, both at one revision, with every value an exact resolved name.
 
 permits  The committed lists contain TLS13_CHACHA20_POLY1305_SHA256 and X25519, and the probe's
          restricted client was accepted by every named node's console over TLS 1.3 with that suite.
@@ -99,10 +99,10 @@ jq -Rse \
     def running($parameter):
         [lines[] | capture("^node=(?<node>[^ ]+) " + $parameter + " running=(?<value>.+) revision=(?<revision>[1-9][0-9]*)$")];
     . as $text |
-    ($text | committed("tls-cipher-suites")) as $suites_committed |
-    ($text | committed("tls-key-exchange-groups")) as $groups_committed |
-    ($text | running("tls-cipher-suites")) as $suites_running |
-    ($text | running("tls-key-exchange-groups")) as $groups_running |
+    ($text | committed("outward-tls-cipher-suites")) as $suites_committed |
+    ($text | committed("outward-tls-key-exchange-groups")) as $groups_committed |
+    ($text | running("outward-tls-cipher-suites")) as $suites_running |
+    ($text | running("outward-tls-key-exchange-groups")) as $groups_running |
     ($probe[0]) as $document |
     ($interconnect_probe[0]) as $interconnect |
     [

@@ -165,7 +165,7 @@ pub(crate) enum ServerProcessOption {
     DomainDrainTimeout(Duration),
     /// The first bootstrap's `--entity-gate-deadline` seed.
     EntityGateDeadline(Duration),
-    /// The first bootstrap's `--state-snapshot-interval` seed.
+    /// The first bootstrap's `--runtime-state-snapshot-interval` seed.
     StateSnapshotInterval(Duration),
     /// `--shutdown-timeout`.
     ShutdownTimeout(Duration),
@@ -187,9 +187,9 @@ pub(crate) enum ServerProcessOption {
 /// Where a process reads its trace collector endpoint from.
 #[derive(Clone, Debug)]
 pub(crate) enum TraceCollectorEndpoint {
-    /// `--otel-otlp-endpoint`.
+    /// `--node-trace-export-otlp-endpoint`.
     Option(String),
-    /// `NERVIX_OTEL_OTLP_ENDPOINT`, the option's environment twin.
+    /// `NERVIX_NODE_TRACE_EXPORT_OTLP_ENDPOINT`, the option's environment twin.
     EnvironmentTwin(String),
 }
 
@@ -222,14 +222,16 @@ impl ServerProcessOption {
             Self::TraceExport { endpoint, service } => {
                 match endpoint {
                     TraceCollectorEndpoint::Option(endpoint) => {
-                        command.arg("--otel-otlp-endpoint").arg(endpoint);
+                        command
+                            .arg("--node-trace-export-otlp-endpoint")
+                            .arg(endpoint);
                     }
                     TraceCollectorEndpoint::EnvironmentTwin(endpoint) => {
-                        command.env("NERVIX_OTEL_OTLP_ENDPOINT", endpoint);
+                        command.env("NERVIX_NODE_TRACE_EXPORT_OTLP_ENDPOINT", endpoint);
                     }
                 }
                 command
-                    .arg("--otel-service-name")
+                    .arg("--node-trace-export-service-name")
                     .arg(format!("{service}-{node_id}"));
             }
             Self::DomainDrainTimeout(timeout) => {
@@ -244,7 +246,7 @@ impl ServerProcessOption {
             }
             Self::StateSnapshotInterval(interval) => {
                 command
-                    .arg("--state-snapshot-interval")
+                    .arg("--runtime-state-snapshot-interval")
                     .arg(humantime::format_duration(*interval).to_string());
             }
             Self::ShutdownTimeout(timeout) => {
@@ -524,13 +526,13 @@ impl ServerProcessConfiguration {
             .arg(&self.certificate)
             .arg("--interconnect-tls-key")
             .arg(&self.private_key)
-            .arg("--default-user")
+            .arg("--initial-user-name")
             .arg(TEST_AUTH_USERNAME)
-            .arg("--init-default-user-password")
+            .arg("--initial-user-password")
             .arg(TEST_AUTH_PASSWORD)
-            .arg("--db-path")
+            .arg("--node-data-directory")
             .arg(root.join("db"))
-            .arg("--temp-dir")
+            .arg("--node-temp-directory")
             .arg(&self.temp_dir)
             .stdin(Stdio::null())
             .stdout(Stdio::from(log))
@@ -882,7 +884,7 @@ impl ServerProcess {
     }
 
     /// Waits until the server answers an authenticated command, which also proves that its
-    /// configured default user exists. The wait ends at the startup deadline, which started
+    /// configured initial user exists. The wait ends at the startup deadline, which started
     /// before the first launch read its executable, and every readiness probe receives only the
     /// time left before it, so a server that never answers ends the wait there.
     ///

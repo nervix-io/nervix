@@ -175,12 +175,12 @@ Feature: Ingestor retry cadence
   Scenario Outline: A NO ACK ingestor whose broker is down tries again on its node's reconnect policy, however short, on <cluster_size> nodes
     Given a mock Kafka broker serves topic "cadence_{{test_id}}"
     And the mock Kafka broker goes down
-    And node-1 starts with runtime-reconnect-initial = 10ms
-    And node-2 starts with runtime-reconnect-initial = 10ms
-    And node-3 starts with runtime-reconnect-initial = 10ms
-    And node-1 starts with runtime-reconnect-max = 40ms
-    And node-2 starts with runtime-reconnect-max = 40ms
-    And node-3 starts with runtime-reconnect-max = 40ms
+    And node-1 starts with connector-reconnect-initial-delay = 10ms
+    And node-2 starts with connector-reconnect-initial-delay = 10ms
+    And node-3 starts with connector-reconnect-initial-delay = 10ms
+    And node-1 starts with connector-reconnect-max-delay = 40ms
+    And node-2 starts with connector-reconnect-max-delay = 40ms
+    And node-3 starts with connector-reconnect-max-delay = 40ms
     And a <cluster_size> node nervix cluster is started
     And the active domain is "{{domain}}"
     When these Plexus statements are executed on the leader node

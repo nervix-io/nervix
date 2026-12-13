@@ -12,14 +12,20 @@ classes, validation and change contracts, [Capacity Planning](capacity-planning.
 workload within these budgets, and the [nervix-server Reference](nervix-server-reference.md) lists
 every option `nervix-server` accepts. Every setting option has an environment variable named
 `NERVIX_` followed by the option in upper case with its hyphens replaced by underscores, such as
-`NERVIX_CPU_COUNT` for `--cpu-count`.
+`NERVIX_NODE_CPU_COUNT` for `--node-cpu-count`.
+
+Resource replication has no idle polling rate to size. A node checks for a missing copy when the
+catalog, source availability or leadership changes. Only a copy whose fetch or local installation
+failed is retried on `--control-plane-resource-replication-retry-interval`, which defaults to one
+second and is independent of CPU and memory sizing. More failed copies can add transfer and disk
+work; changing the interval changes their retry pace, not the work of healthy copies.
 
 ## The Two Inputs
 
 | Input | Option | Environment variable | Without the option |
 | --- | --- | --- | --- |
-| CPU count | `--cpu-count` | `NERVIX_CPU_COUNT` | The parallelism the operating system reports for the process: the CPUs it may run on, limited by its control group's CPU quota |
-| Memory limit | `--memory-limit` | `NERVIX_MEMORY_LIMIT` | The smallest memory limit of the process's control group and the groups above it, in the unified hierarchy or the version 1 memory hierarchy, or its physical memory when no limit is smaller |
+| CPU count | `--node-cpu-count` | `NERVIX_NODE_CPU_COUNT` | The parallelism the operating system reports for the process: the CPUs it may run on, limited by its control group's CPU quota |
+| Memory limit | `--node-memory-limit` | `NERVIX_NODE_MEMORY_LIMIT` | The smallest memory limit of the process's control group and the groups above it, in the unified hierarchy or the version 1 memory hierarchy, or its physical memory when no limit is smaller |
 
 In a container, the limits its runtime sets are the node's inputs: Docker's `--cpus` and `--memory`,
 or the CPU and memory limits of a Kubernetes container. A request is not a limit. A CPU limit
@@ -27,7 +33,7 @@ counts in whole CPUs, rounded down and at least one, so a `1500m` limit gives on
 with no CPU limit counts every CPU it may run on, and one with no memory limit counts the physical
 memory of its host.
 
-An override replaces detection and must be greater than zero; `--memory-limit` takes a byte
+An override replaces detection and must be greater than zero; `--node-memory-limit` takes a byte
 quantity such as `3GiB`. An override changes only what the node sizes itself from and the claim it
 announces. It limits nothing: the container's own limits still apply to the process. Set one when
 the detected value is not the capacity the node should be sized and placed for.
@@ -37,7 +43,7 @@ the fixed defaults below for every memory budget. A node with unknown memory che
 against memory, and runs no memory-pressure supervisor unless both watermarks are given.
 
 Both values are part of the capability claim the node commits for every run.
-`DESCRIBE CLUSTER` shows them as `cpu-count=` and `memory-bytes=`, or `unknown`, and
+`DESCRIBE CLUSTER` shows them as `node-cpu-count=` and `memory-bytes=`, or `unknown`, and
 [`SHOW NODES`](placement.md#selecting-nodes) lists them with each node's record. Placement weighs a
 node's share of independent units by them, as
 [Capacity At The Load Tier](placement.md#capacity-at-the-load-tier) describes. The startup log line
@@ -51,8 +57,8 @@ total the node checks against it and the capabilities it resolved.
 | Data-path permits | `--execution-data-path-permits` | One for each CPU |
 | Password permits | `--execution-password-permits` | 1 |
 | Control permits | `--execution-control-permits` | 1 |
-| Node and consensus database workers | `--database-workers`, `--raft-database-workers` | The CPU count, at most 4 |
-| Runtime worker threads | `--runtime-worker-threads` | The CPU count |
+| Node and consensus database workers | `--node-database-workers`, `--raft-database-workers` | The CPU count, at most 4 |
+| Runtime worker threads | `--execution-async-worker-threads` | The CPU count |
 | Connector blocking calls | `--execution-connector-blocking-permits` | Half of the derived blocking-thread ceiling |
 | Blocking-thread ceiling | Derived | Twice the largest of 256, every semaphore permit plus three, and any explicit connector limit |
 
@@ -71,7 +77,7 @@ permit, so they never queue behind a compile. An explicit permit count is kept a
 refused only above what the semaphore can count. Permits bound admission; they do not promise an
 idle core.
 
-An explicit `--runtime-worker-threads` cannot exceed the CPU count. With an unknown CPU count, the
+An explicit `--execution-async-worker-threads` cannot exceed the CPU count. With an unknown CPU count, the
 data-path semaphore has one permit, and the database workers and runtime worker threads are one
 each. The three the ceiling adds to the semaphore permits are a protected thread for the ordered
 consensus operation and two places for ordinary file and database calls; every semaphore permit has
@@ -160,7 +166,7 @@ such consumers at once as its `bulk` pool holds windows, fewer while backups or 
 pool: four default 8 MiB windows on a 1 GiB node. The next one's open waits for room.
 
 These are ceilings that admission charges work against, not memory allocated at startup. Graph
-state, engines and thread stacks need memory beside them; the 8 MiB `--runtime-thread-stack-size`
+state, engines and thread stacks need memory beside them; the 8 MiB `--execution-thread-stack-bytes`
 of each runtime thread, for example, is not part of any pool. Neither are the public listeners'
 transport buffers, which their [listener bounds](node-settings.md#listener-bounds) cap instead:
 gRPC clients hold at most `--listener-max-connections` times `--client-session-grpc-server-connection-receive-window-bytes` of
@@ -177,22 +183,22 @@ processor's `MAX MEMORY` ([WASM Processor Guests](wasm-processor-guests.md)).
 ## What A Node Needs To Start
 
 Before it opens a store or binds a listener, a node adds up the ten pools and the caches of its
-node database and consensus database, `--database-cache-bytes` and
+node database and consensus database, `--node-database-cache-bytes` and
 `--raft-database-cache-bytes`, 32 MiB each by default. With a known memory limit the total must fit
 it. When it does not, the node exits with status `1`, reporting
 `the startup preflight refused this node` above one of these causes:
 
 ```text
 the execution memory budgets of 229.27MiB exceed node memory 32MiB
-memory-limit (384MiB) cannot hold the node's memory budgets of 406MiB
+node-memory-limit (384MiB) cannot hold the node's memory budgets of 406MiB
 ```
 
 The first judges the pools alone, the second everything the node checks. With every default, the
 smallest memory limit that holds the total is a little over 416 MiB. An explicit value is never
 reduced to fit: lower it, or give the node more memory.
 
-The node also measures the volumes of its database directory, `--db-path`, and its temporary
-directory, `--temp-dir`. The restore-staging quota and the snapshot staging quota follow those
+The node also measures the volumes of its database directory, `--node-data-directory`, and its temporary
+directory, `--node-temp-directory`. The restore-staging quota and the snapshot staging quota follow those
 volumes unless given, and the committed resource quotas must fit the database volume. The measured
 database volume is part of the node's capability claim, so `ALTER CLUSTER SET` refuses a
 `RESOURCE_MAX_ARCHIVE_BYTES` or `RESOURCE_MAX_EXTRACTED_BYTES` above the database volume any
@@ -219,20 +225,20 @@ fits the bound members hold each other to. A node whose `--cluster-id` is longer
 A cluster parameter is what the whole cluster accepts or promises, so it has one committed value
 rather than one per node. The node that bootstraps a new cluster seeds the record from its options,
 and from then on only `ALTER CLUSTER SET` changes it. Each parameter's seed option is its name in
-lower case with hyphens, such as `--replica-count` (`NERVIX_REPLICA_COUNT`) for `REPLICA_COUNT`, and
+lower case with hyphens, such as `--runtime-state-replica-count` (`NERVIX_RUNTIME_STATE_REPLICA_COUNT`) for `RUNTIME_STATE_REPLICA_COUNT`, and
 its help in the [reference](nervix-server-reference.md) names its first-bootstrap default. A seed
 option refuses every other start, a later start of the bootstrapping node included, even when its
 value equals the default:
 
 ```text
-replica-count is a first-bootstrap seed; use ALTER CLUSTER SET
+runtime-state-replica-count is a first-bootstrap seed; use ALTER CLUSTER SET
 ```
 
 Keep seed options out of the environment a node restarts with. Change the committed record with
 one statement instead:
 
 ```plexus
-ALTER CLUSTER SET REPLICA_COUNT = 2, STATE_SNAPSHOT_INTERVAL = 10s;
+ALTER CLUSTER SET RUNTIME_STATE_REPLICA_COUNT = 2, RUNTIME_STATE_SNAPSHOT_INTERVAL = 10s;
 ```
 
 The statement needs no selected domain and runs outside domain transactions. Its assignments
@@ -254,8 +260,8 @@ precision. The tables give the other bounds.
 | Parameter | Default | Bounds | What the cluster promises |
 | --- | --- | --- | --- |
 | `NODE_UNAVAILABILITY_TIMEOUT` | `10s` | | How long a member may go unobserved before the cluster treats it as unavailable. Node-to-node connections ping every half of it, wait a quarter of it for the answer, and give an application health probe a tenth of it |
-| `REPLICA_COUNT` | `0` | 0 to 4,294,967,295 | How many nodes besides its owner hold a replica of each piece of runtime state |
-| `STATE_SNAPSHOT_INTERVAL` | `30s` | | How often the owner of runtime state publishes a snapshot of it to its replicas |
+| `RUNTIME_STATE_REPLICA_COUNT` | `0` | 0 to 4,294,967,295 | How many nodes besides its owner hold a replica of each piece of runtime state |
+| `RUNTIME_STATE_SNAPSHOT_INTERVAL` | `30s` | | How often the owner of runtime state publishes a snapshot of it to its replicas |
 
 `NODE_UNAVAILABILITY_TIMEOUT` must exceed every admitted node's
 `--control-plane-health-probe-interval`, 1 second by default, plus the probe timeout, a tenth of
@@ -278,7 +284,7 @@ node-unavailability-timeout (1s) must exceed node 'node-1' control-plane-health-
 | `DOMAIN_DRAIN_POLL_INTERVAL` | `50ms` | | How often a domain drain observes the work it waits for |
 | `ENTITY_GATE_POLL_INTERVAL` | `25ms` | | How often an entity gate observes the drain it waits for |
 | `OWNERSHIP_HANDOFF_POLL_INTERVAL` | `250ms` | | How often planned ownership handoffs are reconciled |
-| `FORCED_RECOVERY_BUDGET` | `5s` | | How long a forced ownership recovery gives its destination to prepare; an attempt that passes it is not published, every replica keeps its state, and the next scheduling pass prepares the recovery again |
+| `OWNERSHIP_FORCED_RECOVERY_BUDGET` | `5s` | | How long a forced ownership recovery gives its destination to prepare; an attempt that passes it is not published, every replica keeps its state, and the next scheduling pass prepares the recovery again |
 | `RUNTIME_READINESS_PROPAGATION_BOUND` | `30s` | | How long a live node has to report an applied revision ready; a completion barrier waits at most the node-unavailability timeout plus this bound |
 
 A stopping node moves its units through holds these two parameters bound, within its
@@ -309,7 +315,7 @@ without a restart.
 | `TRANSACTION_IDLE_TIMEOUT` | `15m` | | How long an open transaction may wait for its next statement before the cluster abandons it |
 | `TRANSACTION_TOMBSTONE_RETENTION` | `15m` | | How long the cluster remembers how a finished transaction ended |
 | `COMMAND_RETRY_VALIDITY` | `15m` | | How long the cluster recognizes a command's execution reference, so a retried command finds its first outcome |
-| `COMMAND_EXECUTION_CAPACITY` | `65536` | 1 to 4,294,967,295 | The most command executions whose outcomes the cluster retains at once |
+| `COMMAND_OUTCOME_RETENTION_CAPACITY` | `65536` | 1 to 4,294,967,295 | The most command executions whose outcomes the cluster retains at once |
 | `TRANSACTION_MAX_STATEMENTS` | `256` | 0 to 4,294,967,295 | The most statements one transaction may queue |
 | `TRANSACTION_MAX_SOURCE_BYTES` | `1MiB` | Any byte count | The most statement source bytes one transaction may queue |
 | `TRANSACTION_MAX_OPEN` | `1024` | 0 to 4,294,967,295 | The most transactions the cluster keeps open at once |
@@ -318,19 +324,19 @@ without a restart.
 
 | Parameter | Default | Bounds | What the cluster accepts |
 | --- | --- | --- | --- |
-| `MAX_BATCH_MESSAGES` | `65536` | 1 to 4,294,967,295 | The most records one declared emitter batch may contain |
+| `EMITTER_BATCH_MAX_MESSAGES` | `65536` | 1 to 4,294,967,295 | The most records one declared emitter batch may contain |
 | `CLIENT_BATCH_ROWS` | `65536` | 1 to 4,294,967,295 | The most rows one client payload batch may contain |
 | `CLIENT_PRODUCER_SESSION_BYTES` | `32MiB` | At least 1 byte | The outstanding producer payload bytes one session may reserve |
 | `CLIENT_CONSUMER_SESSION_BYTES` | `32MiB` | At least 1 byte | The outstanding consumer payload bytes one session may reserve |
 | `UDF_CODE_BYTES` | `64KiB` | At least 1 byte | The most source bytes one Roto function may declare |
 | `UDF_COMPILE_BUDGET` | `10s` | | The longest that compiling one Roto function and running its `test` blocks may take on the node that compiles it |
-| `HTTP_HEADER_BYTES` | `32KiB` | At least 1 byte | The most application header bytes one HTTP request may carry |
-| `HTTP_HEADER_FIELDS` | `128` | 1 to 16,384 | The most distinct application header fields one HTTP request may carry |
+| `CONNECTOR_HTTP_REQUEST_MAX_HEADER_BYTES` | `32KiB` | At least 1 byte | The most application header bytes one HTTP request may carry |
+| `CONNECTOR_HTTP_REQUEST_MAX_HEADER_FIELDS` | `128` | 1 to 16,384 | The most distinct application header fields one HTTP request may carry |
 
 A change is refused while a committed Model exceeds the new value: a Roto function above
-`UDF_CODE_BYTES`, an emitter `BATCH MAX MESSAGES` above `MAX_BATCH_MESSAGES`, a client emitter's
+`UDF_CODE_BYTES`, an emitter `BATCH MAX MESSAGES` above `EMITTER_BATCH_MAX_MESSAGES`, a client emitter's
 `BATCH ... MAX SIZE` above `CLIENT_CONSUMER_SESSION_BYTES`, or declared HTTP headers above
-`HTTP_HEADER_BYTES` or `HTTP_HEADER_FIELDS`. Client attachments keep the limits they were granted
+`CONNECTOR_HTTP_REQUEST_MAX_HEADER_BYTES` or `CONNECTOR_HTTP_REQUEST_MAX_HEADER_FIELDS`. Client attachments keep the limits they were granted
 until they end.
 
 `UDF_COMPILE_BUDGET` is judged on the wall clock of the node that compiles a function, so its
@@ -369,9 +375,9 @@ restart its node, so that the node's claim carries the new size.
 
 | Parameter | Default | Bounds | What the cluster promises |
 | --- | --- | --- | --- |
-| `TLS_CIPHER_SUITES` | The `fips` alias | At least one TLS 1.3 suite | The cipher suites of outward TLS connections, in order |
-| `TLS_KEY_EXCHANGE_GROUPS` | The `fips` alias | A TLS 1.2 group whenever a TLS 1.2 suite is listed | The key-exchange groups of outward TLS connections, in order |
-| `PASSWORD_ITERATIONS` | `210000` | 1 to 1,000,000 | The PBKDF2 iterations of newly created user credentials |
+| `OUTWARD_TLS_CIPHER_SUITES` | The `fips` alias | At least one TLS 1.3 suite | The cipher suites of outward TLS connections, in order |
+| `OUTWARD_TLS_KEY_EXCHANGE_GROUPS` | The `fips` alias | A TLS 1.2 group whenever a TLS 1.2 suite is listed | The key-exchange groups of outward TLS connections, in order |
+| `USER_PASSWORD_PBKDF2_ITERATIONS` | `210000` | 1 to 1,000,000 | The PBKDF2 iterations of newly created user credentials |
 | `LICENSING_REQUEST_TIMEOUT` | `30s` | | One licensing request, including resolution, TLS and the response body |
 | `LICENSING_RETRY_BACKOFF_MAX` | `10m` | | The ceiling of the exponential licensing retry |
 | `LICENSING_STREAM_IDLE_TIMEOUT` | `90s` | | How long the licensing notification stream may stay idle |
@@ -423,7 +429,7 @@ timing is outside the bound of a live voter's is refused alone, and the nodes al
 running. Mixed values never introduce a second data shape; every node reads and writes the one
 current shape. [Rolling Changes](node-settings.md#rolling-changes) owns these guarantees.
 
-- **A node capability**, such as `--memory-limit`, an execution pool or a listener bound, may
+- **A node capability**, such as `--node-memory-limit`, an execution pool or a listener bound, may
   differ between nodes for as long as you like. A restarted node announces a claim for its new
   run, and takes no placements until that claim commits. Peers send to it within its own receive
   bounds, and a peer whose batch it refuses slices the batch again and keeps its acknowledgement
@@ -464,9 +470,9 @@ node: node-3
   raft-heartbeat-interval: 400ms, the leader's 250ms
   record: revision 41 (incarnation 1763746870315562047)
 cluster-effective receive bounds: relay-batch-bytes=33554432 relay-decoded-bytes=33554432 bulk-chunk-bytes=65536 bulk-window-bytes=1048576
-replica-count committed=2 revision=4
-node=node-1 replica-count running=2 revision=4
-node=node-2 replica-count running=2 revision=4
+runtime-state-replica-count committed=2 revision=4
+node=node-1 runtime-state-replica-count running=2 revision=4
+node=node-2 runtime-state-replica-count running=2 revision=4
 node=node-3 cluster parameters running=not installed
 ```
 
@@ -474,7 +480,7 @@ node=node-3 cluster parameters running=not installed
 | --- | --- |
 | `timing drift: node-3` | The nodes whose Raft heartbeat, gossip interval or clock-skew tolerance differs from the leader's; `none` when none does, or `unknown, no leader record is published` |
 | `held memory: total=0 ingest=0 buffers=0 relays=0 waiting_for_room=0 deliveries=0 emitters=0 generators=0` | What the node's graphs hold, in bytes, read from the node when the command asked it: the total, with every buffer that batches share counted once, and what the holders of each kind hold now. A batch that two kinds hold counts in both lines, so the lines need not add up to the total. `held memory: not available: <reason>` when the node did not answer. The same figures are `nervix_held_memory_bytes` and `nervix_held_memory_by_holder_bytes` |
-| `capabilities: committed node-3#1763747012882043911 cpu-count=8 memory-bytes=8589934592 database-volume-bytes=107374182400 execution-data-path-permits=8 execution-password-permits=1 execution-control-permits=1` | The claim committed for the node's current run: its CPU count, memory, database volume and CPU semaphore permits, followed on the same line by its receive bounds, engine, connector host and runtime capabilities, its shutdown timeout and task grace period, listener bounds and operational capabilities. The lines after it give its interconnect, membership, DNS, database and consensus capacities |
+| `capabilities: committed node-3#1763747012882043911 node-cpu-count=8 memory-bytes=8589934592 database-volume-bytes=107374182400 execution-data-path-permits=8 execution-password-permits=1 execution-control-permits=1` | The claim committed for the node's current run: its CPU count, memory, database volume and CPU semaphore permits, followed on the same line by its receive bounds, engine, connector host and runtime capabilities, its shutdown timeout and task grace period, listener bounds and operational capabilities. The lines after it give its interconnect, membership, DNS, database and consensus capacities |
 | `capabilities: awaiting this incarnation; retained node-3#1763746870315562047` | The node has restarted and its new claim has not committed yet; the retained claim is its previous run's |
 | `capabilities: awaiting committed claim` | The node has no committed claim at all, as when it joins for the first time |
 | `raft-heartbeat-interval: 400ms, the leader's 250ms` | One prerequisite line per prerequisite, a timing that differs from the leader's marked with both values; `prerequisites: not published` when the node publishes none |
@@ -483,8 +489,8 @@ node=node-3 cluster parameters running=not installed
 | `node: node-3 (departed)` | A member that is no longer live. Its last claim and record stay until `DROP NODE` removes them |
 | `cluster-effective receive bounds:` | The smallest of each receive bound among live nodes whose committed claim is for their current run; `awaiting committed live claims` until one is |
 | `adopted peer receive bounds: node=node-2 incarnation=1763745911204836625` | The receive bounds the answering node's connections use for each peer. A peer's newly committed claim is adopted on the cadence of `--control-plane-runtime-state-retry-interval`, `500ms` by default |
-| `replica-count committed=2 revision=4` | The committed value of each parameter and the revision that committed it |
-| `node=node-3 replica-count running=2 revision=4` | The value each live node has installed and its revision; `node=node-3 cluster parameters running=not installed` while a node has installed none |
+| `runtime-state-replica-count committed=2 revision=4` | The committed value of each parameter and the revision that committed it |
+| `node=node-3 runtime-state-replica-count running=2 revision=4` | The value each live node has installed and its revision; `node=node-3 cluster parameters running=not installed` while a node has installed none |
 | `local execution capacity:` | The answering node's own blocking threads and semaphore permits, memory pools and operation limits, such as `blocking execution: threads=512 connector_permits=256 data_path_permits=8 password_permits=1 control_permits=1` |
 
 Byte values print as byte counts: `memory-bytes=8589934592` is 8 GiB, and a byte parameter reads

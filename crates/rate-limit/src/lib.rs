@@ -105,7 +105,11 @@ impl Charge {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Admission {
     Admitted,
-    WaitUntil(Instant),
+    /// The clause, from zero, that needs the latest replenishment before this payload fits.
+    WaitUntil {
+        clause: usize,
+        until: Instant,
+    },
     NeverAdmissible {
         clause: usize,
         cost: NonZeroU32,
@@ -289,7 +293,7 @@ impl Limiter {
         }
         self.latest = now;
         let mut leases = Vec::with_capacity(self.clauses.len());
-        let mut wait: Option<Instant> = None;
+        let mut wait: Option<(usize, Instant)> = None;
         let mut exhausted = None;
         for (index, (allowance, charge)) in self.clauses.iter().zip(charges).enumerate() {
             let Some(cost) = charge.cost() else {
@@ -329,10 +333,12 @@ impl Limiter {
                 Ok(Ok(())) => {}
                 Ok(Err(not_until)) => {
                     let deadline = not_until.earliest_possible().0;
-                    wait = Some(match wait {
-                        Some(previous) => previous.max(deadline),
-                        None => deadline,
-                    });
+                    wait = match wait {
+                        Some((previous_clause, previous_until)) if previous_until >= deadline => {
+                            Some((previous_clause, previous_until))
+                        }
+                        _ => Some((index, deadline)),
+                    };
                 }
                 Err(_) => unreachable!("the burst precheck already refused every oversized charge"),
             }
@@ -341,8 +347,8 @@ impl Limiter {
         if let Some(outcome) = exhausted {
             return Ok(outcome);
         }
-        if let Some(deadline) = wait {
-            return Ok(Admission::WaitUntil(deadline));
+        if let Some((clause, until)) = wait {
+            return Ok(Admission::WaitUntil { clause, until });
         }
         for lease in leases {
             lease.commit();

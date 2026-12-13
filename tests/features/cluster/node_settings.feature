@@ -9,12 +9,12 @@ Feature: Node settings
     And a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus statements
       """
-      ALTER CLUSTER SET COMMAND_EXECUTION_CAPACITY = 64;
+      ALTER CLUSTER SET COMMAND_OUTCOME_RETENTION_CAPACITY = 64;
       """
     When node "node-1" is stopped
     And node "node-1" is started
     Then node "node-1" eventually observes a stable leader
-    And node "node-1" eventually reports status containing "node=node-1 state-snapshot-interval running=<reported_interval> revision="
+    And node "node-1" eventually reports status containing "node=node-1 runtime-state-snapshot-interval running=<reported_interval> revision="
 
     Examples:
       | cluster_size | snapshot_interval       | reported_interval                             |
@@ -47,6 +47,63 @@ Feature: Node settings
     Given node-<cluster_size> starts with interconnect-connection-receive-window = 65535B
     When node "node-<cluster_size>" is started
     Then node "node-<cluster_size>" eventually observes a stable leader
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
+  Scenario Outline: Settings named for the service they configure seed, change and report under that name on a cluster of <cluster_size>
+    Given node-1 starts with node-cpu-count = 3
+    And node-1 starts with node-database-cache-bytes = 48MiB
+    And node-1 starts with node-database-journal-bytes = 96MiB
+    And node-1 starts with node-database-workers = 3
+    And node-1 starts with node-database-max-open-files = 600
+    And node-1 starts with connector-reconnect-max-delay = 20s
+    And node-1 starts with shutdown-task-grace-period = 4s
+    And node-1 starts with runtime-state-replica-count = 2
+    And a <cluster_size> node nervix cluster is started
+    Then node "node-<cluster_size>" eventually describes node "node-1" with "node database: cache-bytes=50331648 journal-bytes=100663296 workers=3 max-open-files=600"
+    And node "node-1" eventually reports status containing "runtime-state-replica-count committed=2"
+    When these Plexus commands are executed through the client on node "node-1"
+      """
+      DESCRIBE CLUSTER;
+      """
+    Then the last command output contains
+      """
+      node-cpu-count=3 memory-bytes=
+      """
+    And the last command output contains
+      """
+      connector-reconnect-max-delay=20s
+      """
+    And the last command output contains
+      """
+      shutdown-task-grace-period=4s
+      """
+    When these Plexus statements are executed on the leader node
+      """
+      ALTER CLUSTER SET RUNTIME_STATE_REPLICA_COUNT = 1,
+        RUNTIME_STATE_SNAPSHOT_INTERVAL = 750ms,
+        EMITTER_BATCH_MAX_MESSAGES = 1000,
+        COMMAND_OUTCOME_RETENTION_CAPACITY = 1000,
+        USER_PASSWORD_PBKDF2_ITERATIONS = 200000,
+        CONNECTOR_HTTP_REQUEST_MAX_HEADER_BYTES = 16KiB,
+        CONNECTOR_HTTP_REQUEST_MAX_HEADER_FIELDS = 64,
+        OWNERSHIP_FORCED_RECOVERY_BUDGET = 9s,
+        OUTWARD_TLS_CIPHER_SUITES = ('TLS13_AES_256_GCM_SHA384'),
+        OUTWARD_TLS_KEY_EXCHANGE_GROUPS = ('X25519MLKEM768');
+      """
+    Then node "node-<cluster_size>" eventually reports status containing "runtime-state-replica-count committed=1"
+    And node "node-<cluster_size>" eventually reports status containing "node=node-<cluster_size> runtime-state-snapshot-interval running=750ms"
+    And node "node-<cluster_size>" eventually reports status containing "emitter-batch-max-messages committed=1000"
+    And node "node-<cluster_size>" eventually reports status containing "command-outcome-retention-capacity committed=1000"
+    And node "node-<cluster_size>" eventually reports status containing "user-password-pbkdf2-iterations committed=200000"
+    And node "node-<cluster_size>" eventually reports status containing "connector-http-request-max-header-bytes committed=16384B"
+    And node "node-<cluster_size>" eventually reports status containing "connector-http-request-max-header-fields committed=64"
+    And node "node-<cluster_size>" eventually reports status containing "ownership-forced-recovery-budget committed=9s"
+    And node "node-<cluster_size>" eventually reports status containing "outward-tls-cipher-suites committed=('TLS13_AES_256_GCM_SHA384')"
+    And node "node-<cluster_size>" eventually reports status containing "outward-tls-key-exchange-groups committed=('X25519MLKEM768')"
 
     Examples:
       | cluster_size |

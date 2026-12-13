@@ -69,7 +69,7 @@ impl ReadEnd {
                 nervix_primitives::declare_timer!(
                     retry,
                     "Spaces another attempt after a failed broker read or settlement",
-                    setting = "RETRY POLICY BACKOFF, MAX or runtime-reconnect-initial, runtime-reconnect-max" => wait_for_retry(host, shutdown, delay)
+                    setting = "RETRY POLICY BACKOFF, MAX or connector-reconnect-initial-delay, connector-reconnect-max-delay" => wait_for_retry(host, shutdown, delay)
                 )
                 .await
             }

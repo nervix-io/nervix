@@ -23,13 +23,14 @@ use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_models::ResourceUploadKey;
 use nervix_primitives::{
     collections::{DashMap, dash_map::Entry},
-    sync::{Arc, Mutex as AsyncMutex, OwnedMutexGuard, StdArc},
+    sync::{Arc, Mutex as AsyncMutex, OwnedMutexGuard, StdArc, watch},
 };
 
 /// Every attempt registers before waiting; registration and final retirement use one entry guard.
 #[derive(Clone)]
 pub(in crate::application) struct ResourceUploadExecutions {
     entries: Arc<DashMap<ResourceUploadKey, ExecutionEntry, RandomState>>,
+    released: watch::Sender<u64>,
 }
 
 struct ExecutionEntry {
@@ -58,11 +59,18 @@ impl Default for ResourceUploadExecutions {
     fn default() -> Self {
         Self {
             entries: Arc::new(DashMap::with_hasher(RandomState::new())),
+            released: watch::channel(0).0,
         }
     }
 }
 
 impl ResourceUploadExecutions {
+    /// Subscribe before inspecting applying uploads, so a skipped in-flight installation wakes
+    /// reconciliation when that attempt releases its local execution guard.
+    pub(in crate::application) fn subscribe_releases(&self) -> watch::Receiver<u64> {
+        self.released.subscribe()
+    }
+
     pub(super) async fn lock(&self, key: &ResourceUploadKey) -> ResourceUploadExecution {
         let attempt = self.register(key);
         attempt.lock().await
@@ -124,19 +132,26 @@ impl ResourceUploadExecutions {
     }
 
     fn release(&self, key: &ResourceUploadKey) {
-        let Entry::Occupied(mut entry) = self.entries.entry(key.clone()) else {
-            unreachable!("a live attempt keeps its upload execution registered");
-        };
-        let attempts = entry.get().attempts.get();
-        if attempts == 1 {
-            entry.remove();
-        } else {
-            let remaining = attempts
-                .checked_sub(1)
-                .verified("the entry has more than one live attempt");
-            entry.get_mut().attempts =
-                NonZeroUsize::new(remaining).assured("another upload attempt remains registered");
+        {
+            let Entry::Occupied(mut entry) = self.entries.entry(key.clone()) else {
+                unreachable!("a live attempt keeps its upload execution registered");
+            };
+            let attempts = entry.get().attempts.get();
+            if attempts == 1 {
+                entry.remove();
+            } else {
+                let remaining = attempts
+                    .checked_sub(1)
+                    .verified("the entry has more than one live attempt");
+                entry.get_mut().attempts = NonZeroUsize::new(remaining)
+                    .assured("another upload attempt remains registered");
+            }
         }
+        self.released.send_modify(|revision| {
+            *revision = revision
+                .checked_add(1)
+                .assured("the process cannot finish u64::MAX upload attempts");
+        });
     }
 
     #[cfg(test)]

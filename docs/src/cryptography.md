@@ -159,16 +159,16 @@ authentication and the certificate clock.
 
 ### Outward TLS Policy
 
-Outward TLS is a committed cluster policy. `TLS_CIPHER_SUITES` and
-`TLS_KEY_EXCHANGE_GROUPS` each default to `fips`. Bootstrap flags are
-`--tls-cipher-suites` / `NERVIX_TLS_CIPHER_SUITES` and
-`--tls-key-exchange-groups` / `NERVIX_TLS_KEY_EXCHANGE_GROUPS`; their values are comma-separated
+Outward TLS is a committed cluster policy. `OUTWARD_TLS_CIPHER_SUITES` and
+`OUTWARD_TLS_KEY_EXCHANGE_GROUPS` each default to `fips`. Bootstrap flags are
+`--outward-tls-cipher-suites` / `NERVIX_OUTWARD_TLS_CIPHER_SUITES` and
+`--outward-tls-key-exchange-groups` / `NERVIX_OUTWARD_TLS_KEY_EXCHANGE_GROUPS`; their values are comma-separated
 names. After bootstrap, change them through Plexus:
 
 ```plexus
 ALTER CLUSTER SET
-  TLS_CIPHER_SUITES = ('fips', 'TLS13_CHACHA20_POLY1305_SHA256'),
-  TLS_KEY_EXCHANGE_GROUPS = ('fips', 'X25519');
+  OUTWARD_TLS_CIPHER_SUITES = ('fips', 'TLS13_CHACHA20_POLY1305_SHA256'),
+  OUTWARD_TLS_KEY_EXCHANGE_GROUPS = ('fips', 'X25519');
 ```
 
 Each list contains exact IANA/rustls names or aliases, matched case-insensitively. An alias expands
@@ -263,7 +263,7 @@ callback for deterministic simulation, without changing the production cryptogra
 Password credentials carry a 128-bit salt and a 64-byte digest as fixed byte arrays, with a typed
 algorithm and validated iteration count. No text password-hash format is stored.
 
-`PASSWORD_ITERATIONS` is a committed cluster parameter: it promises the cost used when a new
+`USER_PASSWORD_PBKDF2_ITERATIONS` is a committed cluster parameter: it promises the cost used when a new
 user is created, rather than describing one node's capacity or a prerequisite for joining.
 Its definition supplies the single default, 210,000, and accepts 1 through 1,000,000 iterations.
 `PasswordCost` validates the same bound during construction, JSON decoding and archive decoding,

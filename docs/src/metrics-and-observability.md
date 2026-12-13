@@ -543,9 +543,11 @@ Control-plane configuration:
 
 - `nervix_control_plane_cadence_seconds{operation="..."}` is a gauge of the scraped node's
   configured reconcile cadence or failure retry delay. Its fixed `operation` values are
-  `membership`, `scheduling`, `resource_replication`, `health`, `leadership_sync_retry`,
+  `membership`, `scheduling`, `health`, `leadership_sync_retry`,
   `runtime_state_retry`, `transaction_sweep` and `restore_staging`. The default values are
-  respectively 1, 1, 1, 1, 0.25, 0.5, 0.25 and 1 seconds. These immutable local capabilities
+  respectively 1, 1, 1, 0.25, 0.5, 0.25 and 1 seconds. Resource replication follows committed
+  changes rather than a cadence; its separate failure retry setting does not schedule idle passes.
+  These immutable local capabilities
   change on restart; they do not describe the duration of a pass or its observed frequency. A post-work delay starts after the
   pass completes. [Node Settings](node-settings.md#control-plane-and-session-capabilities)
   lists the options and the matching incarnation claim in `DESCRIBE CLUSTER`.
@@ -934,7 +936,7 @@ changes no delivery, retry or error policy.
 
 ### Ingestor Rate Limits
 
-An execution unit whose ingestor writes [`RATE LIMIT`](./ingestors.md#rate-limits) resolves four
+An execution unit whose ingestor writes [`RATE LIMIT`](./ingestors.md#rate-limits) resolves five
 families with the six identity labels of the read families when it starts, so each series exists at
 zero before the first hold or rejection, and withdraws them with the unit's other series. A unit
 whose ingestor writes no `RATE LIMIT` has none of them.
@@ -942,12 +944,14 @@ whose ingestor writes no `RATE LIMIT` has none of them.
 | Family | Type | Meaning |
 | --- | --- | --- |
 | `nervix_ingestor_rate_limit_held_total` | Counter | Every time the unit held its source back because its allowance had no room: before a read, or for a payload already read whose measured cost did not fit yet. A hold counts as it starts, so a long one is visible while it lasts. |
+| `nervix_ingestor_rate_limit_throttled_total` | Counter | Payloads consumed as `THROTTLED` errors because a source that cannot be held back reached an allowance with no room. |
 | `nervix_ingestor_rate_limit_hold_seconds_total` | Counter | The seconds those holds lasted on the node's physical clock, added as each ends, a hold that a quiesce change or a stop ended included. |
 | `nervix_ingestor_rate_limit_rejected_total` | Counter | Payloads consumed because they cost more than a clause's `BURST`, each offered with operation `rate_limit` to the ingestor's own error arms. |
 | `nervix_ingestor_rate_limit_program_rejections_total` | Counter | Payloads consumed because a clause's measure failed on them, reported the same way. |
 
 `DESCRIBE INGESTOR` writes each of the unit's clauses as a `rate limit:` line after its `mode:`
-line and, in its `source:` section, the four values under their family names, the hold seconds
+line with whether the unit holds or throttles, and, in its `source:` section, the five values under
+their family names, the hold seconds
 to the millisecond. Like the other ingestor families they are process-local: an allowance starts
 full in a unit's next task or on another node, and its counters start where that node's series
 stand.

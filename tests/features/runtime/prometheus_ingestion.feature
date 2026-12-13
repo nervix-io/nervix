@@ -463,9 +463,9 @@ Feature: Prometheus ingestion
   Scenario Outline: A Prometheus server that refuses an ingestor's access is shown as misconfigured until it lets the ingestor in
     Given HTTP receiver "api" is running
     And HTTP receiver "api" answers unscripted requests with 'respond <refusal>'
-    And node-1 starts with runtime-reconnect-max = 4s
-    And node-2 starts with runtime-reconnect-max = 4s
-    And node-3 starts with runtime-reconnect-max = 4s
+    And node-1 starts with connector-reconnect-max-delay = 4s
+    And node-2 starts with connector-reconnect-max-delay = 4s
+    And node-3 starts with connector-reconnect-max-delay = 4s
     And a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus statements
       """
@@ -528,9 +528,9 @@ Feature: Prometheus ingestion
   Scenario Outline: An answer that says nothing about the setup is followed by the next beat's query
     Given HTTP receiver "api" is running
     And HTTP receiver "api" answers unscripted requests with 'respond <refusal>'
-    And node-1 starts with runtime-reconnect-max = 10m
-    And node-2 starts with runtime-reconnect-max = 10m
-    And node-3 starts with runtime-reconnect-max = 10m
+    And node-1 starts with connector-reconnect-max-delay = 10m
+    And node-2 starts with connector-reconnect-max-delay = 10m
+    And node-3 starts with connector-reconnect-max-delay = 10m
     And a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus statements
       """

@@ -43,7 +43,7 @@ server options and their environment variables.
 | `--tls-ca-cert <PATH>` | | | PEM certificate authority used to verify the server |
 | `--dns-resolver-config <PATH>` | `NERVIX_DNS_RESOLVER_CONFIG` | `/etc/resolv.conf` | resolver configuration for native hostname connections |
 | `--dns-hosts-file <PATH>` | `NERVIX_DNS_HOSTS_FILE` | `/etc/hosts` | hosts file consulted before DNS |
-| `--dns-name-server <ADDRESS:PORT>` | `NERVIX_DNS_NAME_SERVERS` | from resolver configuration | replacement name server; repeatable or comma-separated |
+| `--dns-name-server <ADDRESS:PORT>` | `NERVIX_DNS_NAME_SERVER` | from resolver configuration | replacement name server; repeatable or comma-separated |
 | `--domain <NAME>` | | `default` | domain the session starts in |
 | `--username <NAME>` | `NERVIX_USERNAME` | `default` | registry user |
 | `--password <PASSWORD>` | `NERVIX_PASSWORD` | | prompted interactively when unset |

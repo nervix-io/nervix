@@ -443,6 +443,7 @@ async fn fail_messages_without_instance<C: error_stack::Context>(
                     fields: SortedSet::new(),
                     occurred_at: execution_now,
                     external_code: None,
+                    retry_after: None,
                 },
                 partial_output: None,
                 materialized_state: HashMap::default(),
