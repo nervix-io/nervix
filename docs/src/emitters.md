@@ -2037,9 +2037,9 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | External code (`error.external_code`) | Pulsar protocol ServerError: the name of the ServerError value the broker answered with; for example `NotAllowedError` |
 | ON LOST IN FLIGHT | Not taken: its statements write no `ON LOST IN FLIGHT`. |
 | External outcomes | `AuthenticationError`: misconfigured<br>`AuthorizationError`: misconfigured<br>`TopicNotFound`: misconfigured<br>`NotAllowedError with text containing Exceed maximum message size`: record rejection<br>`NotAllowedError with text containing Exceeds max allowed delivery delay`: record rejection<br>`maxMessageSize exceeded`: record rejection |
-| Buffers | receipts held under NO ACK: at most 100 receipts; when full, holds back what fills it<br>messages the driver queues for its broker connection, shared by the producers on that connection: at most 100 messages per broker connection; when full, fails the publish for the host to retry<br>records awaiting confirmation under ACK: set by ACK PARALLEL MAX; when full, holds back what fills it |
+| Buffers | the frame the broker is sending, held whole once its length is read: a message of up to max_message_size and 10 KiB of room for the frame's command and metadata: set by max_message_size; when exceeded, stops the instance using the client with a client error<br>receipts held under NO ACK: at most 100 receipts; when full, holds back what fills it<br>messages the driver queues for its broker connection, shared by the producers on that connection: at most 100 messages per broker connection; when full, fails the publish for the host to retry<br>records awaiting confirmation under ACK: set by ACK PARALLEL MAX; when full, holds back what fills it |
 | Network waits | name resolution: unbounded<br>connection: driver default, 10 s per address<br>topic lookup, producer creation and receipts: driver default, the operation timeout: ACK TIMEOUT under ACK, 30 s under NO ACK |
-| Driver limits | Messages above the broker's announced maximum are rejected. |
+| Driver limits | Messages above the broker's announced maximum are rejected.<br>A broker that announces a larger maximum message size than the client's max_message_size, 5 MiB when it announces none, is refused whenever a connection opens, and the instance using the client stops with a client error naming both sizes. |
 | Stalled-peer checks | None: no client deadline key bounds a wait. |
 
 See the [PULSAR TOPIC capability and mirror reference](connector-capabilities.md#pulsar-topic-emit).
@@ -2072,6 +2072,15 @@ properties before the producer writes. Sending an oversized message would cause 
 close the connection and fail the messages already in flight. The `maxMessageSize exceeded`
 outcome in the capability table describes this local refusal. `error.external_code` is null
 because the broker never received the message.
+
+The emitter's client keeps its own required `max_message_size`, the largest message its
+connections take from a broker; see the [Pulsar client reference](ingestors.md#pulsar). A broker
+that announces a larger `maxMessageSize` when a connection opens, as after a restart with a larger
+limit, is refused as soon as it answers, and the emitter using the client stops at once, wherever
+it is, waiting for a receipt included: it reports a client error naming both sizes, opens no
+further connection and publishes nothing more. A record it was waiting on gets no outcome from the
+refusal, which is the client's error, never a record's; to resume, bring the client's
+`max_message_size` and the broker's limit into line, then restart the emitter.
 
 In `ACK`, a broker's `NotAllowedError` rejects the record only when the reason begins with
 `Exceed maximum message size` or `Exceeds max allowed delivery delay`. These reasons identify the

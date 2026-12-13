@@ -59,7 +59,7 @@ use super::{
     PulsarIngestorSubscription, PulsarRefusal, PulsarServerError, PulsarSubscriptionRemoval,
     PulsarTopicIngestor, PulsarTopicIngestorError, PulsarTopicIngestorPlan,
     PulsarTopicIngestorPosition, PulsarTopicIngestorSettings, PulsarUnresolvedRequest,
-    RefusedFrame, resume_failure,
+    resume_failure,
 };
 
 const TOPIC: &str = "persistent://public/default/orders";
@@ -271,19 +271,9 @@ enum ServedConnections {
     Occupied { joins: usize, occupants: Occupants },
     /// Every one, answering only the handshake, as a broker that stops answering does.
     Handshake,
-    /// Every one, whose handshake announces `bytes` as the broker's maximum message size.
-    Announcing { bytes: i32 },
 }
 
 impl ServedConnections {
-    /// The maximum message size each handshake announces, when the broker announces one.
-    fn announced_max_message_size(&self) -> Option<i32> {
-        match self {
-            Self::Announcing { bytes } => Some(*bytes),
-            Self::First | Self::Every | Self::Occupied { .. } | Self::Handshake => None,
-        }
-    }
-
     /// Whether the broker answers nothing after a connection's handshake.
     fn stops_answering(&self) -> bool {
         matches!(self, Self::Handshake)
@@ -331,8 +321,6 @@ struct Delivery {
     entry_id: u64,
     redelivery_count: Option<u32>,
     metadata: MessageMetadata,
-    /// The body, where it is not the standard JSON record of its entry.
-    data: Option<Vec<u8>>,
 }
 
 impl Delivery {
@@ -346,15 +334,6 @@ impl Delivery {
                 publish_time: 1,
                 ..Default::default()
             },
-            data: None,
-        }
-    }
-
-    /// A delivery whose body is `bytes` long.
-    fn sized(entry_id: u64, bytes: usize) -> Self {
-        Self {
-            data: Some(vec![b' '; bytes]),
-            ..Self::standard(entry_id)
         }
     }
 
@@ -372,10 +351,7 @@ impl Delivery {
             },
             payload: Some(PulsarPayload {
                 metadata: self.metadata.clone(),
-                data: match &self.data {
-                    Some(data) => data.clone(),
-                    None => format!("{{\"user_id\":{}}}", self.entry_id).into_bytes(),
-                },
+                data: format!("{{\"user_id\":{}}}", self.entry_id).into_bytes(),
             }),
         }
     }
@@ -508,20 +484,6 @@ impl LoopbackBroker {
         .await
     }
 
-    /// Announces `bytes` as its maximum message size and delivers `deliveries`, as a broker whose
-    /// limit was lowered after they were stored does.
-    async fn start_announcing(deliveries: Vec<Delivery>, bytes: i32) -> Self {
-        Self::start_serving(
-            BrokerTopics::Unpartitioned(TopicFixture {
-                deliveries,
-                answer: AckAnswer::Confirm,
-            }),
-            SubscriptionAnswers::ABSENT,
-            ServedConnections::Announcing { bytes },
-        )
-        .await
-    }
-
     async fn start_serving(
         topics: BrokerTopics,
         subscriptions: SubscriptionAnswers,
@@ -549,8 +511,7 @@ impl LoopbackBroker {
                     ServedConnections::First => connections == 1,
                     ServedConnections::Every
                     | ServedConnections::Occupied { .. }
-                    | ServedConnections::Handshake
-                    | ServedConnections::Announcing { .. } => true,
+                    | ServedConnections::Handshake => true,
                 };
                 if serves {
                     let observed = Observed {
@@ -598,7 +559,7 @@ impl LoopbackBroker {
             let command = frame.command;
             let mut replies = Vec::new();
             if command.connect.is_some() {
-                replies.push(Self::connected(served.announced_max_message_size()));
+                replies.push(Self::connected());
             } else if served.stops_answering() {
                 // Nothing is answered after the handshake.
             } else if let Some(request) = command.partition_metadata {
@@ -731,13 +692,13 @@ impl LoopbackBroker {
         }
     }
 
-    fn connected(max_message_size: Option<i32>) -> PulsarFrame {
+    fn connected() -> PulsarFrame {
         Self::frame(BaseCommand {
             r#type: i32::from(CommandType::Connected),
             connected: Some(CommandConnected {
                 server_version: "loopback".to_string(),
                 protocol_version: Some(12),
-                max_message_size,
+                max_message_size: None,
             }),
             ..Default::default()
         })
@@ -868,10 +829,16 @@ impl LoopbackBroker {
 
     /// The client entries of an ingestor that reads through this broker.
     fn config(&self) -> Vec<ClientConfigEntry> {
-        vec![ClientConfigEntry {
-            key: "addr".to_string(),
-            value: self.service_url.clone(),
-        }]
+        vec![
+            ClientConfigEntry {
+                key: "addr".to_string(),
+                value: self.service_url.clone(),
+            },
+            ClientConfigEntry {
+                key: "max_message_size".to_string(),
+                value: "5242880".to_string(),
+            },
+        ]
     }
 }
 
@@ -929,9 +896,14 @@ async fn resume_plan(
     host: &IngestorHost,
     operation_timeout: Duration,
 ) -> PulsarTopicIngestor {
-    let mut ingestor =
-        PulsarTopicIngestor::prepare(plan, &host.tls_policy(), 0, Some(operation_timeout))
-            .assured("the loopback address is valid");
+    let mut ingestor = PulsarTopicIngestor::prepare(
+        plan,
+        &host.tls_policy(),
+        host.client_receive_stop(),
+        0,
+        Some(operation_timeout),
+    )
+    .assured("the loopback address is valid");
     ingestor
         .resume(host)
         .await
@@ -995,7 +967,12 @@ async fn remove_within(
     budget: Duration,
 ) -> Result<(), error_stack::Report<PulsarTopicIngestorError>> {
     let tls_policy = OutwardTlsPolicy::default();
-    let connecting = PulsarSubscriptionRemoval::connect_within(settings, budget, &tls_policy);
+    let connecting = PulsarSubscriptionRemoval::connect_within(
+        settings,
+        budget,
+        &tls_policy,
+        nervix_connector::ClientReceiveStop::default(),
+    );
     PulsarSubscriptionRemoval::remove_each(vec![connecting])
         .await
         .into_iter()
@@ -1017,6 +994,7 @@ async fn remove_each_within(
                 removal_settings(config, &topic),
                 *budget,
                 &tls_policy,
+                nervix_connector::ClientReceiveStop::default(),
             )
         })
         .collect();
@@ -1081,13 +1059,6 @@ async fn read_partitioned_batch(
 
 /// How long a test lets the consumer receive before it reads again.
 const RECEIVE_INTERVAL: Duration = Duration::from_millis(10);
-
-#[cfg_attr(
-    nervix_lint,
-    nervix::layer(harness, reason = "test module remains outside product execution")
-)]
-#[path = "ingestor_refusal_tests.rs"]
-mod refusal_tests;
 
 #[nervix_primitives::test]
 async fn broker_redelivery_counts_reach_the_message_metadata_with_the_protocol_default() {
@@ -2515,10 +2486,16 @@ async fn an_ingestor_opens_while_the_broker_cannot_answer() {
     let address = listener
         .local_addr()
         .assured("the listener has a local address");
-    let config = vec![ClientConfigEntry {
-        key: "addr".to_string(),
-        value: format!("pulsar://{address}"),
-    }];
+    let config = vec![
+        ClientConfigEntry {
+            key: "addr".to_string(),
+            value: format!("pulsar://{address}"),
+        },
+        ClientConfigEntry {
+            key: "max_message_size".to_string(),
+            value: "5242880".to_string(),
+        },
+    ];
     let topic = topic();
     let settings = PulsarTopicIngestorSettings {
         assignment: None,
@@ -2639,10 +2616,16 @@ async fn a_removal_the_broker_never_answers_ends_at_its_budget() {
             nervix_primitives::task::spawn(LoopbackBroker::hold_unanswered(connection));
         }
     });
-    let config = vec![ClientConfigEntry {
-        key: "addr".to_string(),
-        value: format!("pulsar://{addr}"),
-    }];
+    let config = vec![
+        ClientConfigEntry {
+            key: "addr".to_string(),
+            value: format!("pulsar://{addr}"),
+        },
+        ClientConfigEntry {
+            key: "max_message_size".to_string(),
+            value: "5242880".to_string(),
+        },
+    ];
     let topic = topic();
     let budget = Duration::from_millis(200);
     let started = Instant::now();

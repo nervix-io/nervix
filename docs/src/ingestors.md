@@ -2130,9 +2130,9 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Position class | replayable |
 | Acknowledgement confirmation | answered |
 | External outcomes | `AuthenticationError`: misconfigured<br>`AuthorizationError`: misconfigured<br>`TopicNotFound`: misconfigured<br>`SubscriptionNotFound`: misconfigured |
-| Buffers | the frame the broker is sending, held whole once its length is read; a longer frame ends the consumer before it is read, as a misconfiguration, since a new consumer receives the same message again: driver default, the broker's announced maxMessageSize and 10 KiB, 5 MiB and 10 KiB until the broker answers; when exceeded, fails the read and reconnects on the retry policy<br>messages the broker sends each partition consumer under its flow-permit window, in the driver's channels before the receiver queue; the driver asks for more once fewer than half its permits remain, and one batch entry can exceed the window: driver default, a flow-permit window of 1000 messages; when full, holds back what fills it<br>messages each partition consumer receives ahead of the host: driver default, a receiver queue of 1000 messages; when full, holds back what fills it |
+| Buffers | the frame the broker is sending, held whole once its length is read: a message of up to max_message_size and 10 KiB of room for the frame's command and metadata: set by max_message_size; when exceeded, stops the instance using the client with a client error<br>messages the broker sends each partition consumer under its flow-permit window, in the driver's channels before the receiver queue; the driver asks for more once fewer than half its permits remain, and one batch entry can exceed the window: driver default, a flow-permit window of 1000 messages; when full, holds back what fills it<br>messages each partition consumer receives ahead of the host: driver default, a receiver queue of 1000 messages; when full, holds back what fills it |
 | Network waits | name resolution: unbounded<br>connection: TCP, TLS and CONNECT: driver default, 10 s per address, one attempt<br>topic lookup and subscribe: driver default, 30 s, one attempt<br>partition topology observation, including resolution and connection: driver default, one operation timeout per connection or metadata lookup<br>an idle inherited group with no assigned partition topics: driver default, the batch timeout or one driver operation timeout; cancellation ends it earlier<br>an acknowledgement under ACK: driver default, 30 s operation timeout<br>close: unbounded |
-| Driver limits | A message larger than the broker's announced maxMessageSize, such as one stored before the broker's limit was lowered, stops the ingestor until the limit is raised again or the message is removed from the subscription. |
+| Driver limits | A broker that announces a larger maximum message size than the client's max_message_size, 5 MiB when it announces none, is refused whenever a connection opens, and the instance using the client stops with a client error naming both sizes. |
 | Stalled-peer checks | None: no client deadline key bounds a wait. |
 
 See the [PULSAR TOPIC capability and mirror reference](connector-capabilities.md#pulsar-topic-ingest).
@@ -2261,17 +2261,29 @@ lookup before it shows `misconfigured: the PULSAR broker refused a consumer of s
 of topic 'persistent://public/default/orders' with AuthorizationError: ...`, and the instance joins
 again on its retry policy's growing delay from `BACKOFF` to `MAX` until an operator grants the role.
 
-A Pulsar broker announces its `maxMessageSize` when a connection opens. The ingestor reads a frame
-of at most that size and 10 KiB of room for the frame's command and metadata, as Pulsar's Java
-client does, and of at most 5 MiB and 10 KiB until the broker answers. A broker can still send a
-larger message, such as one it stored before its limit was lowered. The ingestor refuses that frame
-from its length, before reading it, and reports its setup: `DESCRIBE INGESTOR` shows
-`misconfigured: Connection error: Received a frame of 32901 bytes, larger than the 11264 bytes the
-broker's announced maximum message size allows`. The refusal closes the connection, so the broker
-delivers again what the ingestor read on it without acknowledging, as after any lost connection,
-and every new consumer receives the oversized message again. The instance tries again on its retry
-policy's growing delay from `BACKOFF` to `MAX` until an operator raises the broker's limit or
-removes the message from the subscription.
+Every `PULSAR CLIENT` requires a positive `max_message_size` in its `CONFIG` block, at most
+4294967295: the largest message, in bytes, its connections take from a broker. Each broker
+announces its own `maxMessageSize` when a connection opens, Pulsar's 5 MiB default when it
+announces none, and no announcement changes the client's limit. Set it to at least the
+`maxMessageSize` of every broker the client reaches, such as
+`CREATE PULSAR CLIENT orders CONFIG { 'addr' = 'pulsar://pulsar.example.net:6650', 'max_message_size' = 5242880 }`
+for brokers that keep Pulsar's default.
+
+A broker that announces more than the client's `max_message_size`, on the first connection or on
+one that replaces a lost connection, as after the broker restarts with a larger limit, is refused as
+soon as it answers. The ingestor using the client stops at once and reports a client error naming
+both sizes: `client receive limit exceeded: the peer announced a maximum message size of 10485760
+bytes, configured maximum is 5242880 bytes`. It opens no further connection and does not try again,
+and the refusal is no record's error: the messages the ingestor did not acknowledge stay in its
+subscription. To resume, bring the client's `max_message_size` and the broker's limit into line,
+then restart the ingestor.
+
+A connection reads a frame of at most `max_message_size` and 10 KiB of room for the frame's command
+and metadata, as Pulsar's Java client allows a frame beyond its message, whatever its broker
+announced. A broker that sends a larger frame than its announcement allows cannot make the client
+hold more: the connection refuses the frame from its length, before reading it, and the ingestor
+stops the same way. Its client error names the frame's size and the client's frame limit, such as
+`configured maximum is 75776 bytes` for a `max_message_size` of 65536.
 
 `ALTER PULSAR TOPIC INGESTOR <name> SET TYPE SHARED|KEY_SHARED|FAILOVER|EXCLUSIVE` changes the type
 the ingestor's next join reads as. The subscription keeps its cursor and its backlog, and the

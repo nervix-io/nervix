@@ -144,6 +144,8 @@ pub use completion::{
     BuiltinFunctionScope, CodecDirection, RelayQuestion, RelayRule, SemanticReference,
     WindowRouteValue,
 };
+/// The required receive limit of a Pulsar client.
+pub use connector::PULSAR_MAX_MESSAGE_SIZE_KEY;
 pub use connector::{
     AcknowledgementConfirmation, AlterClient, AlterClientError, AlterClientOperation,
     AzureBlobConfigEntry, BufferBound, BufferCapacity, BufferOverflow, CLICKHOUSE_EXCEPTION_NAMES,

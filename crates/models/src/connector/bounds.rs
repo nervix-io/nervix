@@ -201,6 +201,10 @@ pub enum BufferOverflow {
     /// An oversized frame or message ends only the session that sent it. The listener keeps
     /// serving its other peers.
     CloseSession,
+    /// An incoming frame above the bound ends its connection, and the instance using the client
+    /// stops at once with a typed client failure naming both sizes. It is the client's failure,
+    /// never a record's, and nothing retries it.
+    StopClient,
 }
 
 /// One network wait a connector performs.

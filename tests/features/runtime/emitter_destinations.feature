@@ -203,7 +203,7 @@ Feature: Explicit emitter record keys and destination partitions
       CREATE HTTP ENDPOINT INGESTOR source FROM intake MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING ingest_codec
         TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
-      CREATE PULSAR CLIENT destination CONFIG { 'addr' = '{{pulsar_addr}}' };
+      CREATE PULSAR CLIENT destination CONFIG { 'addr' = '{{pulsar_addr}}', 'max_message_size' = 1048576 };
       CREATE PULSAR TOPIC EMITTER keyed FROM events
         TO destination TOPIC 'key_routing_{{test_id}}'
         MODE ACK PARALLEL MAX 4 ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s

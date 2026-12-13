@@ -226,10 +226,16 @@ impl ProducerBroker {
 
     async fn emitter(&self, mode: BrokerPublishingMode) -> PulsarTopicEmitter {
         let config = PulsarTopicEmitterConfig {
-            config: vec![ClientConfigEntry {
-                key: "addr".to_owned(),
-                value: self.service_url.clone(),
-            }],
+            config: vec![
+                ClientConfigEntry {
+                    key: "addr".to_owned(),
+                    value: self.service_url.clone(),
+                },
+                ClientConfigEntry {
+                    key: "max_message_size".to_owned(),
+                    value: "5242880".to_owned(),
+                },
+            ],
             topic: PulsarTopicName::parse("kept").assured("the fixture names a valid topic"),
             mode,
             partition_from_branch: false,

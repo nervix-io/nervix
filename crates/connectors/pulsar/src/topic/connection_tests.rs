@@ -11,7 +11,7 @@ use std::{future::Future, time::Duration};
 
 use futures_util::{SinkExt as _, StreamExt as _};
 use meticulous::{OptionExt as _, ResultExt as _};
-use nervix_connector::TlsClientConfigError;
+use nervix_connector::{ClientReceiveStop, TlsClientConfigError};
 use nervix_primitives::{
     net::{TcpListener, TcpStream},
     sync::{
@@ -46,15 +46,25 @@ pub(crate) fn entry(key: &str, value: &str) -> ClientConfigEntry {
 
 /// The method and data `config` connects with.
 fn credential(config: &[ClientConfigEntry]) -> Option<(String, Vec<u8>)> {
-    let authentication =
-        PulsarClientConnection::new(config, None, &Default::default()).authentication()?;
+    let authentication = PulsarClientConnection::new(
+        config,
+        None,
+        &Default::default(),
+        ClientReceiveStop::default(),
+    )
+    .authentication()?;
     Some((authentication.name, authentication.data))
 }
 
 fn trust(config: &[ClientConfigEntry]) -> ServerCertificateTrust {
-    PulsarClientConnection::new(config, None, &Default::default())
-        .server_certificate_trust()
-        .assured("each fixture holds readable booleans")
+    PulsarClientConnection::new(
+        config,
+        None,
+        &Default::default(),
+        ClientReceiveStop::default(),
+    )
+    .server_certificate_trust()
+    .assured("each fixture holds readable booleans")
 }
 
 /// A loopback broker that hands every connection it accepts to `serve`, counting them.
@@ -206,11 +216,17 @@ fn the_tls_keys_choose_how_much_of_a_brokers_certificate_is_confirmed() {
 async fn a_tls_key_that_is_no_boolean_is_the_clients_configuration_failure() {
     let config = [
         entry("addr", "pulsar+ssl://127.0.0.1:1"),
+        entry("max_message_size", "5242880"),
         entry("tls_allow_insecure_connection", "sometimes"),
     ];
-    let Err(failure) = PulsarClientConnection::new(&config, None, &Default::default())
-        .open()
-        .await
+    let Err(failure) = PulsarClientConnection::new(
+        &config,
+        None,
+        &Default::default(),
+        ClientReceiveStop::default(),
+    )
+    .open()
+    .await
     else {
         panic!("a client whose key cannot be read must not connect");
     };
@@ -225,12 +241,18 @@ async fn a_tls_key_that_is_no_boolean_is_the_clients_configuration_failure() {
 async fn a_certificate_file_that_cannot_be_read_is_the_clients_configuration_failure() {
     let config = [
         entry("addr", "pulsar+ssl://127.0.0.1:1"),
+        entry("max_message_size", "5242880"),
         entry("tls_cert_file", "/nonexistent/client.pem"),
         entry("tls_key_file", "/nonexistent/client-key.pem"),
     ];
-    let Err(failure) = PulsarClientConnection::new(&config, None, &Default::default())
-        .open()
-        .await
+    let Err(failure) = PulsarClientConnection::new(
+        &config,
+        None,
+        &Default::default(),
+        ClientReceiveStop::default(),
+    )
+    .open()
+    .await
     else {
         panic!("a client whose identity cannot be read must not connect");
     };
@@ -247,8 +269,14 @@ async fn a_certificate_file_that_cannot_be_read_is_the_clients_configuration_fai
 #[test]
 fn both_directions_leave_every_retry_to_the_host() {
     let policy = Default::default();
-    let without_timeout = PulsarClientConnection::new(&[], None, &policy);
-    let with_timeout = PulsarClientConnection::new(&[], Some(Duration::from_secs(7)), &policy);
+    let without_timeout =
+        PulsarClientConnection::new(&[], None, &policy, ClientReceiveStop::default());
+    let with_timeout = PulsarClientConnection::new(
+        &[],
+        Some(Duration::from_secs(7)),
+        &policy,
+        ClientReceiveStop::default(),
+    );
     assert_eq!(PulsarClientConnection::connection_retries().max_retries, 0);
     for connection in [&without_timeout, &with_timeout] {
         let operations =
@@ -291,12 +319,18 @@ async fn a_broker_that_refuses_the_connection_is_reported_with_its_answer() {
     .await;
     let config = [
         entry("addr", &broker.service_url),
+        entry("max_message_size", "5242880"),
         entry("auth_token", "refused-token"),
     ];
 
-    let Err(failure) = PulsarClientConnection::new(&config, None, &Default::default())
-        .open()
-        .await
+    let Err(failure) = PulsarClientConnection::new(
+        &config,
+        None,
+        &Default::default(),
+        ClientReceiveStop::default(),
+    )
+    .open()
+    .await
     else {
         panic!("the broker refused the connection");
     };
@@ -334,12 +368,20 @@ async fn a_connection_the_address_refuses_is_attempted_once() {
         .local_addr()
         .assured("a bound listener has an address");
     drop(listener);
-    let config = [entry("addr", &format!("pulsar://{address}"))];
+    let config = [
+        entry("addr", &format!("pulsar://{address}")),
+        entry("max_message_size", "5242880"),
+    ];
     let started = Instant::now();
 
-    let Err(failure) = PulsarClientConnection::new(&config, None, &Default::default())
-        .open()
-        .await
+    let Err(failure) = PulsarClientConnection::new(
+        &config,
+        None,
+        &Default::default(),
+        ClientReceiveStop::default(),
+    )
+    .open()
+    .await
     else {
         panic!("nothing listens at the address");
     };
@@ -401,14 +443,150 @@ async fn an_operation_the_broker_is_not_ready_for_is_attempted_once() {
         }
     })
     .await;
-    let config = [entry("addr", &broker.service_url)];
+    let config = [
+        entry("addr", &broker.service_url),
+        entry("max_message_size", "5242880"),
+    ];
 
-    let client = PulsarClientConnection::new(&config, None, &Default::default())
-        .open()
-        .await
-        .assured("the broker accepts this client");
+    let client = PulsarClientConnection::new(
+        &config,
+        None,
+        &Default::default(),
+        ClientReceiveStop::default(),
+    )
+    .open()
+    .await
+    .assured("the broker accepts this client");
     let lookup = client.lookup_partitioned_topic_number(TOPIC).await;
 
     assert!(lookup.is_err(), "the broker is not ready: {lookup:?}");
     assert_eq!(lookups.load(Ordering::Relaxed), 1);
+}
+
+/// A handshake answer announcing `max_message_size` as the broker's limit.
+fn connected_announcing(max_message_size: i32) -> PulsarFrame {
+    answer(BaseCommand {
+        r#type: i32::from(CommandType::Connected),
+        connected: Some(CommandConnected {
+            server_version: "scripted".to_string(),
+            protocol_version: Some(12),
+            max_message_size: Some(max_message_size),
+        }),
+        ..Default::default()
+    })
+}
+
+#[test]
+fn a_client_needs_a_positive_receive_limit_its_driver_can_keep() {
+    let limit = |value: &str| {
+        [
+            entry("addr", "pulsar://127.0.0.1:6650"),
+            entry("max_message_size", value),
+        ]
+    };
+    for kept in ["1", "5242880", "4294967295"] {
+        validate_client_configuration(&limit(kept))
+            .assured("a positive byte count that fits the driver's limit is kept");
+    }
+    for refused in ["0", "4294967296", "-1", "five"] {
+        let refusal = validate_client_configuration(&limit(refused))
+            .expect_err("the driver keeps no such limit");
+        assert!(
+            refusal.downcast_ref::<PulsarReceiveSizeError>().is_some(),
+            "{refused}: {refusal:?}"
+        );
+    }
+    let missing = validate_client_configuration(&[entry("addr", "pulsar://127.0.0.1:6650")])
+        .expect_err("a client without its receive limit is refused");
+    assert!(missing.downcast_ref::<PulsarReceiveSizeError>().is_some());
+}
+
+/// A broker that announces more than the client allows is refused as soon as it answers the
+/// handshake: opening the client fails, and the instance's client stop hears both sizes first.
+#[nervix_primitives::test]
+async fn a_broker_announcing_more_than_the_client_allows_stops_the_instance() {
+    let broker = ScriptedBroker::start(|mut frames| async move {
+        if read_connect(&mut frames).await.is_some() {
+            frames
+                .send(connected_announcing(2048))
+                .await
+                .discarded("a client that left stops reading the answer");
+        }
+        while let Some(Ok(_)) = frames.next().await {
+            task::consume_budget().await;
+        }
+    })
+    .await;
+    let config = [
+        entry("addr", &broker.service_url),
+        entry("max_message_size", "1024"),
+    ];
+    let stop = ClientReceiveStop::default();
+
+    let opened = PulsarClientConnection::new(&config, None, &Default::default(), stop.clone())
+        .open()
+        .await;
+
+    assert!(opened.is_err(), "the broker's announcement is refused");
+    assert_eq!(
+        stop.failure(),
+        Some(ClientReceiveLimitExceeded::Announced {
+            announced: 2048,
+            maximum: 1024,
+        })
+    );
+    assert_eq!(broker.connections(), 1, "the client does not try again");
+}
+
+/// A broker announcing what the client allows is taken, and the stop hears nothing.
+#[nervix_primitives::test]
+async fn a_broker_announcing_what_the_client_allows_is_taken_silently() {
+    let broker = ScriptedBroker::start(|mut frames| async move {
+        if read_connect(&mut frames).await.is_some() {
+            frames
+                .send(connected_announcing(1024))
+                .await
+                .discarded("a client that left stops reading the answer");
+        }
+        while let Some(Ok(_)) = frames.next().await {
+            task::consume_budget().await;
+        }
+    })
+    .await;
+    let config = [
+        entry("addr", &broker.service_url),
+        entry("max_message_size", "1024"),
+    ];
+    let stop = ClientReceiveStop::default();
+
+    PulsarClientConnection::new(&config, None, &Default::default(), stop.clone())
+        .open()
+        .await
+        .assured("an announcement within the client's limit is taken");
+
+    assert_eq!(stop.failure(), None);
+}
+
+#[test]
+fn a_refused_frame_reaches_the_host_with_the_frame_and_its_limit() {
+    assert_eq!(
+        client_failure(ReceiveLimitExceeded::Frame {
+            size: 131_418,
+            max_frame_size: 75_776,
+        }),
+        ClientReceiveLimitExceeded::Frame {
+            required: 131_418,
+            maximum: 75_776,
+        }
+    );
+    assert_eq!(
+        client_failure(ReceiveLimitExceeded::Announced {
+            announced: u32::MAX,
+            max_message_size: 1,
+        }),
+        ClientReceiveLimitExceeded::Announced {
+            announced: u64::from(u32::MAX),
+            maximum: 1,
+        }
+    );
 }

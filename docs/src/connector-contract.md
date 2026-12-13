@@ -2929,6 +2929,22 @@ refused credential (`AuthenticationError`), a role the broker does not authorize
 misconfiguration, which names a missing topic or subscription with the broker's answer beneath it.
 A `PROVISIONED` subscription that the ingestor's check finds missing is the same misconfiguration.
 
+### Pulsar client receive limit
+
+Every Pulsar connection a connector opens, for a lookup, a consumer, a producer or a partition
+inspection, keeps the client's required `max_message_size`, which the shared builder hands the
+driver with the instance's `ClientReceiveStop` from its host handle. The driver refuses a
+connection whose broker announces a larger `maxMessageSize` in its handshake, Pulsar's 5 MiB
+default when it announces none, and reads no frame above `max_message_size` and the 10 KiB of
+room a frame has for its command and metadata, whatever the broker announced. It reports either
+refusal to the stop handle before the operation that met it fails, so the host ends the ingestor
+or emitter instance with a typed client failure naming both sizes, `Announced` or `Frame`, even
+while the instance waits for a receipt or for nothing at all. The refusal is never a record's
+outcome and never retried: a consumer whose reconnection meets it ends with it, and neither
+connector maps it to a transport outcome of its own. A partition inspector's client keeps the same
+limit; its refused connection fails only that observation, since the ingestor's own client stops
+the ingestor.
+
 ### Pulsar subscription ownership
 
 A Pulsar ingestor's Model declares who owns its subscription, and its plan carries the declaration.

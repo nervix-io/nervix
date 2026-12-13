@@ -64,7 +64,15 @@ impl PulsarTopicPartitionInspector {
         )]
         let client = timeout(
             budget,
-            PulsarClientConnection::new(config, None, host.tls_policy()).open(),
+            // The inspector stops no instance: a broker its receive limit refuses fails only this
+            // observation, and the ingestor's own client stops the ingestor.
+            PulsarClientConnection::new(
+                config,
+                None,
+                host.tls_policy(),
+                nervix_connector::ClientReceiveStop::default(),
+            )
+            .open(),
         )
         .await
         .change_context(PulsarPartitionObservationError::Deadline { budget })?
