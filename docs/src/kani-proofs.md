@@ -1,0 +1,454 @@
+# Kani Proofs
+
+*Plexus, the Nervix graph definition language.*
+
+A few decisions in Nervix are small and synchronous, and a wrong answer at one of their boundaries
+loses, holds or corrupts accepted work. Examples are whether a batch fits in a relay's byte budget,
+whether a bounded writer kept every byte it accepted and why it stopped, which replicas count as
+holding a checkpoint, and which whole number of seconds a duration becomes. Unit tests and Bolero
+properties try examples of such a decision. [Kani](https://model-checking.github.io/kani/) checks
+it for every input in a stated range. It compiles the same Rust code the product runs into a model,
+hands it symbolic inputs, and asks a solver whether any input can break an assertion. When one can,
+it returns the input as a counterexample.
+
+A **proof** is a registered harness that calls the production decision with symbolic inputs,
+states its domain with assumptions, asserts an invariant against an independent reference and
+names the boundary cases it must reach. A proof is accepted only when the verifier finishes, every
+assertion holds or is proved unreachable, every registered witness is reached, and no operation the
+verifier cannot analyze can run.
+
+This chapter owns when Nervix requires a proof and what one establishes: proof domains and
+assumptions, full-width and bounded-sequence claims, required witnesses, negative qualification,
+writing and running a proof, reproducing a failure, the pinned verifier and its upgrade, the
+compiler wrapper, CI selection, release records and the separation of proof evidence from
+coverage. Three rules hold throughout.
+
+- A proof checks the production decision, never a copy of it. When the verifier cannot reach the
+  decision where it stands, the decision moves into a synchronous function beside its owner that
+  the production path calls, and the proof checks that function.
+- A claim is exactly its registration: its package and harness, its domain, its assumptions, its
+  invariant, its witnesses and its target. Nothing outside that registration is claimed.
+- A proof complements the owner's unit tests, its public scenarios and its concurrency evidence and
+  replaces none of them. It says nothing about waiting, interleaving, network delivery or physical
+  durability.
+
+## What A Proof Establishes
+
+A verified proof establishes that, on the pinned target, the production decision satisfies the
+registered invariant for every input of the registered domain. For the relay's exact-fit proof
+that is every positive `u64` limit and every used count below it, with a weight equal to the
+remaining room. For the bounded writer it is every sequence of up to three writes of zero to four
+bytes under a limit of one to twelve bytes.
+
+It establishes nothing outside that domain and nothing about the code around the decision. The
+relay proofs say how a charge is decided once the caller holds the budget word, not when a waiting
+sender wakes, in which order publications become visible, or whether waiting is fair. The replica
+progress proofs say how the ledger counts the reports it receives, not that a report arrives or
+that the checkpoint it names is stored. The duration proofs cover the integer conversion, not
+binary64 or text parsing and not the error report a caller receives.
+
+Each form of evidence has its own scope, and a qualification records them separately:
+
+| Evidence | Scope of its claim |
+| --- | --- |
+| A Kani proof | Every input of its registered domain for one sequential decision, on its pinned target |
+| An owner unit test or a Bolero property | The examples or generated cases a run executes, through the production owner |
+| A Shuttle check or a Loom model | The schedules or memory orderings the model checker explores over the production owner |
+| A Turmoil scenario | The simulated network runs its seeds execute |
+| A Cucumber scenario | The public behavior of one- and three-node clusters in the scenarios it runs |
+| A Chaos suite | The packaged release image and its diagnostic image under real process, pause and network faults |
+| A Deloxide lane | The tracked thread-blocking locks its registered workloads reach |
+
+Symbolic coverage of a decision's inputs is not line coverage and establishes no scheduling,
+liveness or deadlock claim. [Data-Plane Concurrency](./data-plane-concurrency.md) owns the
+concurrency evidence, [Property Testing And Fuzzing](./property-testing-and-fuzzing.md) the Bolero
+targets and [External Cluster Chaos](./cluster-chaos.md) the packaged-image suites.
+
+## When A Proof Is Required
+
+A decision requires a registered proof when all four of these hold:
+
+1. **It is a synchronous decision.** It computes an answer from values its caller hands it:
+   arithmetic, comparison, bit packing, an encoding or bookkeeping over a small state. Nothing
+   inside it waits, performs I/O, reads a clock, takes a lock or depends on another thread.
+2. **A wrong boundary answer is serious.** An error would lose, repeat or hold accepted work,
+   admit more than a declared bound allows, whether bytes, branches or another count, misreport
+   progress or durability, damage bytes already accepted, change a value crossing a boundary
+   without the rule the statement wrote, or let one identity be mistaken for another.
+3. **Examples cannot reach its boundaries.** Its inputs are full-width integers, packed fields or
+   every short sequence of steps, so tests and properties sample a space whose edges they rarely
+   hit.
+4. **The verifier can reach it.** The decision compiles under Kani without a reachable operation
+   the verifier cannot analyze, and the solver finishes within a registered budget.
+
+When the first three hold, the proof is required. When the fourth fails, the decision moves into a
+synchronous function beside its owner that the production path calls, and the proof checks that
+function. The move follows [No
+Regressions](https://github.com/nervix-io/nervix/blob/main/AGENTS.md#no-regressions): the public
+interface, the reported errors and the generated code of a hot path stay as they were,
+and a hot-path move is measured on the same host before and after. If no such function can exist,
+the task records why on ClickUp and keeps the owner's other evidence; nothing claims a proof that
+did not run.
+
+### The Registered Families
+
+The four families of [EPIC: Kani proofs for critical Nervix
+code](https://app.clickup.com/t/86bd9bc1c) are the reference cases:
+
+| Family | Package | Proofs | Domain | Owner |
+| --- | --- | --- | --- | --- |
+| Relay byte budget and publication keys | `nervix-relay-channel` | `relay-exact-fit`, `relay-admission-precedence`, `relay-budget-word-encoding`, `relay-budget-word-decoding`, `relay-inline-reservation`, `relay-inline-head-grant`, `relay-inline-return-charge`, `relay-slot-key-encoding`, `relay-slot-key-decoding` | Full width: every `u64` limit, charge, weight and budget word, every `usize` waiter count, every `u32` slot index and every generation below 2^31 | [Standalone weighted relay channel](./data-plane-concurrency.md#standalone-weighted-relay-channel) |
+| Bounded writes | `nervix-bounded-write` | `bounded-write-accept`, `bounded-write-refuse`, `bounded-write-outcome`, `bounded-write-sticky-example` | Bounded sequences: up to three writes of zero to four arbitrary bytes under limits of one to twelve bytes, with every encoder result | [Value Models](./wire-schema-binding.md#value-models) |
+| Replica checkpoint progress | `nervix-checkpoint-replication` | `replica-progress-report`, `replica-progress-holding`, `replica-progress-awaiting` | Bounded sequences of up to four reports over three replica identities, every membership, full-width `u64` revisions | [Checkpoint replication](./data-plane-concurrency.md#checkpoint-replication) |
+| Whole-unit durations | `nervix-duration-interchange` | `duration-write-` and `duration-read-` for `nanoseconds`, `microseconds`, `milliseconds` and `seconds` | Full width: every `i64` nanosecond count written under every rounding rule, every `i128` whole count read | [Encoding Rules](./wire-schema-binding.md#encoding-rules) |
+
+Each family's decision meets all four criteria. The relay decides whether a batch fits, and a
+one-byte error keeps a batch waiting when it fits or admits one that does not. Its packed budget
+word and slot keys are encodings whose fields must neither bleed into one another nor collide with
+the inline tag. The bounded writer decides whether an encoding fit, and a caller deciding whether
+to split an oversized result must tell a full buffer from a bad encoding. The progress ledger
+decides which replicas hold a checkpoint, and a stale report counted as current misstates what
+recovery can rely on. The duration conversion decides which whole number a duration becomes, and a
+tie rounded the wrong way or a count past the range changes a value without the rule the codec
+wrote.
+
+### Where Another Method Owns The Claim
+
+- Interleavings, waiting, wake-ups, fairness and publication order belong to Shuttle checks and
+  Loom models over the production owner, as [Concurrency
+  evidence](https://github.com/nervix-io/nervix/blob/main/AGENTS.md#concurrency-evidence)
+  requires. A proof of the decision a protocol makes does not replace the protocol's model.
+- A lossless encode/decode pair keeps its registered Bolero round-trip property. A proof of an
+  encoding, such as the relay's budget word, adds the full-width claim beside that property.
+- Network delivery belongs to Turmoil and the public scenarios, real-process recovery to the Chaos
+  suites, and tracked locks to the Deloxide lanes.
+- Public behavior belongs to Cucumber. A proof never replaces a scenario the
+  [Test-first changes](https://github.com/nervix-io/nervix/blob/main/AGENTS.md#test-first-changes)
+  rule requires.
+- A decision that only exists inside async orchestration is extracted first, as above. A proof
+  never reconstructs the decision beside the code that makes it.
+
+## The Same-Change Rule
+
+A proof describes the product only while it keeps pace with the decision it checks. Every change
+keeps the registered proofs current in the same change:
+
+- A change to a proved decision, its inputs, its encoding or the contract its invariant states
+  updates the harness, its inventory entry and the owning chapter's statement of the claim. The
+  change runs `just test-kani <filter>` for the affected proofs on its final source and carries the
+  `kani` label, so CI verifies the complete inventory on its head.
+- A change that adds a decision meeting [the criteria](#when-a-proof-is-required) adds its proof,
+  its registration and its negative qualification.
+- A change that removes a proved decision deletes its harness and its registration with it, as
+  [Alpha Stability and
+  Compatibility](https://github.com/nervix-io/nervix/blob/main/AGENTS.md#alpha-stability-and-compatibility)
+  requires of every removal.
+- A refactor, port or move of a proved decision keeps it proved. "Verified for every input of the
+  domain" is a property the change preserves.
+- A change to the runner, the evidence reader, the installer, the wrapper patch or a pin is a
+  change to the Kani tooling and carries the label.
+- A changed bound, assumption, witness or solver budget changes the claim. It is stated as such in
+  the inventory and the owning chapter and reviewed with the change. A failed proof is a defect of
+  the decision or of the claim, repaired at its owner red first, never by narrowing the domain until
+  the proof passes.
+
+## Writing A Proof
+
+### The Harness Beside Its Owner
+
+A harness is a private module of the owning crate, declared beside the decision it checks and
+compiled only under `cfg(kani)`:
+
+```rust,ignore
+#[cfg(kani)]
+mod kani_proofs;
+```
+
+The workspace declares `cfg(kani)` in its `check-cfg` list, so the attribute compiles without a
+warning, and ordinary, modeled and coverage builds never see the module. No checker dependency
+enters an ordinary build: the `kani` crate exists only in the verifier's own compilation. A harness
+is a function marked `#[kani::proof]` that draws inputs with `kani::any()` or `kani::any_where()`,
+narrows them with `kani::assume()`, calls the production function, asserts the invariant with
+`assert!` and names its witnesses with `kani::cover!`.
+
+Each harness asserts against an independent reference. The duration proofs compare against widened
+`i128` inequalities and compare read counts with the representable bounds before multiplying, so
+the reference cannot overflow. The progress proofs keep a per-identity maximum that distinguishes a
+missing report from revision zero. The bounded-write proofs compare every retained byte with the
+expected prefix at an independently chosen index. A reference that calls the decision under test,
+or restates its code, proves nothing.
+
+### Proof Domains And Assumptions
+
+The domain of a proof is the set of inputs its symbolic values can take. `kani::any()` ranges over
+every value of a type; `kani::any_where()` and `kani::assume()` remove the inputs the production
+callers never supply. Every assumption narrows the claim, so each one names the guarantee that
+justifies it, and the inventory's `assumptions` field records it. The exact-fit proof assumes a
+live relay whose used count is below its limit, the only state in which an exact fit exists, and
+the inline proofs assume a word with the inline tag and a positive limit, the only words the
+inline encoding writes. A type narrows the domain without an assumption: a relay weight is a
+`NonZeroU64`, so no proof has to exclude a zero weight.
+
+An assumption may also stand for a documented library contract. The progress ledger's decisions are
+written once over a small ledger interface: production applies them to a `BTreeMap` of real replica
+names and a `BTreeSet` of selected replicas, and the proofs apply the same decisions to three
+identity tokens with one slot each. The formal conclusion assumes the standard collection
+guarantees: a lookup addresses its own key, changing one entry changes no other, the selected set
+yields each member once and insertion records membership. The product owner approved that
+assumption on [Kani 04](https://app.clickup.com/t/86bd9bc1g); the owner's unit tests, its Bolero
+property and the public checkpoint scenarios exercise the real collections.
+
+The target is part of every claim. The inventory pins `x86_64-unknown-linux-gnu`, where `usize` is
+64 bits, and a claim about another target needs its own verification.
+
+### Full-Width And Bounded-Sequence Claims
+
+A **full-width** claim covers every value of the declared integer types, with no loop to bound. The
+relay proofs cover every `u64` limit, charge and weight and every budget word, the slot-key proofs
+every `u32` index and every reachable generation, and the duration proofs every `i64` nanosecond
+count and every `i128` whole count. Such a claim holds for the extremes and for their neighbors:
+`u64::MAX`, a charge one byte below a limit, `i64::MIN` divided by a unit.
+
+A **bounded-sequence** claim covers every sequence of steps up to a stated depth. Its registration
+states the depth, the byte lengths, the target widths and the assumptions, and the claim says
+nothing past them. The bounded writer's claim is three writes of zero to four bytes under limits of
+one to twelve bytes; the progress ledger's is four reports over three identities. A loop inside a
+bounded harness carries an unwinding bound, `#[kani::unwind(5)]` for the four-report ledger, and
+the verifier's unwinding assertions fail the proof when the bound is too small to cover the
+registered depth.
+
+A sequence claim may be composed from proofs of its steps when one harness over the whole sequence
+does not finish in its budget. Each step proof then starts from every state the earlier steps can
+leave, not from the states a test happened to reach. The bounded writer's step proofs start from
+any valid buffer of up to eight bytes, which covers every result of zero, one or two writes, and a
+separate proof classifies the final state; together they cover every sequence of up to three
+writes. The ledger's membership proofs cover every set of optional per-replica maxima, which
+includes every state four reports can leave. The registration says how the parts compose.
+
+### Required Witnesses
+
+An assumption that excludes the interesting inputs makes every assertion hold vacuously. A
+**witness** guards against that: each `kani::cover!` names a boundary case the domain must reach,
+and the verifier reports whether some input satisfies it. The inventory's `witnesses` field is the
+number of witnesses the harness declares, and a proof passes only when every one is satisfied; an
+unsatisfiable, unreachable or undetermined witness fails it.
+
+Witnesses name the cases a reviewer would look for first: both extremes of each input, an exact
+fit and the first byte past it, a limit lowered below the bytes already held, both half ties of a
+rounding rule, the first count past each end of a range, an empty membership and an outsider, a
+duplicate and an older report, the last generation of a slot. The registered proofs declare 120
+witnesses between them.
+
+### Solver Budgets
+
+Every proof names its solver, CaDiCaL for all current proofs, and its budget in `timeout_seconds`.
+The budget is 45 seconds unless measurement shows a proof needs more: the bounded writer's two step
+proofs have 90 seconds after the accepting step timed out at 45. The runner also bounds each
+verifier invocation, compilation included, at 600 seconds. A timeout leaves the claim unverified
+and fails the run. A proof that does not finish is split by its natural partition, by unit, by
+membership or by step as the families above are, and never shrunk below the claim it registers.
+
+## Negative Qualification
+
+A proof that has never failed may be vacuous, check the wrong function or assert nothing that
+matters. Before a proof is accepted, its task changes the decision it checks in an isolated,
+disposable copy of the source, one deliberate error at a time: a boundary, a field mask or a
+comparison the invariant must catch. It runs the proof against each such copy, checks that the
+unchanged copy still passes, and keeps the verifier's counterexample and concrete playback on the
+ClickUp task. The mutation is never committed. The families were qualified this way:
+
+| Proofs | Deliberate error | What the verifier returned |
+| --- | --- | --- |
+| Relay exact fit | `<` changed to `<=` in the admission rule | A one-byte counterexample |
+| Relay admission precedence, budget word and slot keys | A broken field mask, size boundary or generation check, each alone | A concrete counterexample for each |
+| Relay inline fast path | `used > limit - weight` changed to `>=` in the inline reservation | An exact fit that no longer produced the granted budget word |
+| Bounded writes | The refusal latch removed | A one-byte write accepted after a refused two-byte write under a three-byte limit |
+| Replica progress | `>=` changed to `==` when a report is recorded | A stale report overwriting a newer one, failing the changed-flag assertion |
+| Whole-unit durations | The halfway comparison weakened | -1,500,000,000 nanoseconds written as -1 second instead of -2 |
+
+The runner itself is qualified the same way: an impossible witness, a harness missing from the
+inventory and an unwinding bound too small for the registered depth each fail the run. The proofs
+also complement mutation testing rather than joining it: ordinary tests never compile the
+`cfg(kani)` modules, so `just test-relay-channel-mutants` excludes `kani_proofs.rs`, and the
+proofs own the evidence of their own harnesses.
+
+## Running Proofs
+
+```bash
+just install-kani                  # build the pinned verifier, keeping the host's compiler wrapper
+just validate-kani                 # check the inventory without running a solver
+just test-kani relay-exact-fit     # verify every proof whose identifier contains the filter
+just test-kani                     # verify the whole inventory
+just test-kani-inventory target/kani/run.json   # the owner tests, then every proof, as CI runs them
+just verify-kani-record target/kani/run.json "$(git rev-parse HEAD)"   # judge a record as CI does
+```
+
+`just validate-kani` checks every registration: unique identifiers and harnesses, each required
+field present, a positive witness count and budget, and a source file that defines the named
+harness. It runs in `just validate` and in the first CI validation shard of every pull request.
+`just test-kani [filter]` first compiles each selected package's harnesses without a filter and
+holds them to the inventory in both directions, so a harness nobody registered and a registered
+harness the package does not compile both fail. It then verifies the selected proofs one at a time,
+checks that each proof's own build compiled exactly that harness, and stops at the first failure.
+
+### Results And Records
+
+Each run writes its evidence under `target/kani/results/<revision>/<attempt>/`:
+
+| File | Content |
+| --- | --- |
+| `run.json` | The run's record: revision and whether its working tree was clean, the inventory's digest, the pinned verifier, the discovered, selected, executed and completed counts, each package's discovery, each proof's outcome with its wall and solver time, the time per family and in all, the largest peak memory of a process the run started, and the first failure with every proof the run never reached |
+| `revision.txt` | The revision and the working tree's status at the start of the run |
+| `<package>.discovery.log` | The codegen-only compilation that discovered a package's harnesses |
+| `owner-unit-tests.log` | The proof packages' ordinary unit tests, when the run started with them |
+| `<proof>.json` | The verifier's raw export |
+| `<proof>-typed.json` | The normalized record the typed evidence reader wrote after checking the export |
+| `<proof>.log` | The verifier's terse output, with any counterexample and its concrete playback |
+
+The typed evidence reader, `nervix-kani-evidence` in the isolated `tools/nervix-lint` workspace,
+interprets the verifier's export so that no Python script reads compiler evidence. A record of a
+dirty working tree is evidence for local investigation only; the CI judgment refuses it.
+
+### What Refuses A Proof
+
+The runner and the evidence reader refuse a proof, and with it the run, when:
+
+- the verifier's identity differs from the pins: its commit, CBMC version, compiler commit or
+  target;
+- the run did not complete, matched no harness, matched more than one, or left a filter unmatched;
+- the harness's verdict is not success, or any check failed;
+- an operation the verifier cannot analyze can run: each such guard must be proved safe or
+  unreachable;
+- an assertion is failed, undetermined or unknown, no assertion was verified, or the categories do
+  not account for every assertion; an assertion the verifier proves unreachable counts as
+  accounted for;
+- a registered witness is missing, unsatisfiable, unreachable or undetermined, or the harness
+  declares more or fewer witnesses than its registration;
+- the verifier exceeded the proof's budget or the invocation bound, or wrote no export;
+- a package's compiled harnesses differ from its registrations, or a proof's own build compiled
+  another harness.
+
+A refusal is a failed claim, never a skip. `just verify-kani-record` adds the conditions of a
+record: it must be of the tested revision and a clean checkout, of this inventory and this verifier,
+select and verify every registered proof, and keep each proof's evidence beside it.
+
+## Reproducing A Failure
+
+The verifier is deterministic for a fixed pin, revision and harness, so a failure reproduces by
+running the same proof on the same revision: `just test-kani <proof-id>`. The runner asks the
+verifier for concrete playback, so a failed assertion's log names the failing check and prints the
+concrete values of every symbolic input. Those values become an ordinary unit test of the owner
+that fails before the fix, written with the values themselves rather than with the verifier's
+generated harness, since product tests never depend on the `kani` crate. The fix lands with that
+test, and the proof and the unit test then pass on the fixed source. A timeout reproduces on the
+same host class with the same budget; its record keeps the wall and solver times to compare.
+
+The task that found the failure keeps the record, the raw export, the log and the playback. A CI
+failure keeps the same files in the `kani-results` artifact whatever the verdict.
+
+## The Pinned Verifier
+
+The inventory's header pins the verifier as one identity:
+
+| Field | Value | Meaning |
+| --- | --- | --- |
+| `kani_commit` | `87c87010eda7797d7fa14033ca68bcbe17184a63` | The upstream Kani source the driver is built from |
+| `kani_version` | `0.68.0` | The released backend bundle that supplies CBMC and its solvers |
+| `rust_toolchain` | `nightly-2026-11-21` | The repository's single pinned nightly, which compiles the proofs |
+| `rustc_commit` | `c7d5ba59d8e11ee2e2204b173458eec4cb41c973` | The compiler commit that nightly must report |
+| `cbmc_version` | `6.11.0` | The model checker that solves the proofs |
+| `target` | `x86_64-unknown-linux-gnu` | The target every claim is made for |
+
+`just install-kani` runs `tools/kani/install.sh`. It installs the released backend into
+`~/.kani/kani-0.68.0` when CBMC and its solvers are missing and checks the CBMC version, then
+clones Kani at the pinned commit into `target/kani-src`, applies `tools/kani/retain-wrapper.patch`
+and builds the driver with the pinned nightly and the repository's nightly flags. A marker records
+the commit, the patch's digest, the nightly and the CBMC version, and the runner refuses to start
+when the built driver does not match the inventory. `python3 scripts/kani_runner.py identity` names
+the same pins for the CI compiler cache, so no other verifier shares that cache.
+
+### The Compiler Wrapper
+
+The upstream driver clears Cargo's compiler wrappers before it compiles a package, because a
+general-purpose cache cannot serve Kani's compiler. Nervix runs every Rust compilation through the
+host-configured kache and never clears a wrapper (see [Commands and
+documentation](https://github.com/nervix-io/nervix/blob/main/AGENTS.md#commands-and-documentation)).
+The wrapper patch therefore removes the driver's clearing, so every Cargo process of a proof run,
+the verifier's own compilations included, runs beneath kache. A proof that fails to compile under
+the wrapper is a defect to report, never a reason to unset it.
+
+### Upgrading The Verifier
+
+The verifier's pins move together in one change, which keeps every registered proof verified:
+
+1. Choose a Kani commit that builds with the repository's pinned nightly. A nightly upgrade under
+   [Pinned Toolchain](./architecture-enforcement.md#pinned-toolchain) moves `rust_toolchain` and
+   `rustc_commit` here in the same change, and needs a Kani commit that supports that nightly.
+2. Move every pin: the inventory's header, the commit, backend version and CBMC check in
+   `tools/kani/install.sh`, the commit `scripts/kani_runner.py` asserts, and the export schema the
+   evidence reader accepts if the verifier's export changed.
+3. Rederive `tools/kani/retain-wrapper.patch` against the new driver, so it still keeps the
+   wrapper and changes nothing else.
+4. Run `just install-kani` cold and warm, then `just test-kani` over the complete inventory, the
+   runner's tests in `scripts/tests/test_kani_runner.py` and the evidence reader's tests in
+   `tools/nervix-lint`.
+5. Compare each proof's outcome, witnesses and solver time with the previous pin, and repeat one
+   negative qualification per family, so the new verifier is shown to still refuse a broken
+   decision. A proof that now times out or meets an operation the verifier cannot analyze keeps the
+   previous pin until its harness is repaired.
+6. Carry the `kani` label. The CI cache follows the new identity by itself.
+
+## CI Selection
+
+Every pull request runs `just validate-kani` in the first CI validation shard, so a registration
+cannot drift from its harness unnoticed. The complete inventory runs only for a pull request
+labeled `kani`, in the `kani` job of the Check workflow. On December 11, 2026, the product owner
+chose a label if the full suite took substantially longer than the unit tests, and the measurements
+showed it did: on a `boat-large` runner in Check run 49011125460, the proof packages' 90 unit tests
+took 52 seconds with their build, while discovery and the 24 proofs took 4 minutes 11 seconds, 2
+minutes 3 seconds of it in the solver.
+
+A change carries the label when it touches a registered proof, a decision a proof checks, or the
+Kani tooling: the inventory, the runner, the evidence reader, the installer, the wrapper patch or a
+pin. The label also runs for a documentation-only pull request, since label-selected checks remain
+selected however little the change touches. The job needs no other job, so a rerun of it alone is
+complete:
+
+1. It builds the pinned verifier with `just install-kani`, its compiler cache keyed by the
+   verifier's identity and the runner's platform, and publishes that cache before the proofs run.
+2. It runs `just test-kani-inventory target/kani/run.json`: the proof packages' unit tests, then
+   every registered proof.
+3. It runs `just verify-kani-record target/kani/run.json <revision>` even after a failure, writes
+   the judgment and each family's discovery, proof and solver time beside the unit tests' time to
+   the job summary, and uploads the record, the typed evidence, the raw reports, the logs and the
+   counterexamples as `kani-results` whatever the verdict.
+
+The job's 30-minute limit leaves room for a growing inventory beside its measured 7 minutes 41
+seconds, which peaked at 3.4 GiB of the runner's 16 GB. A proof solves on one CPU, so a larger
+runner would shorten only the verifier's build. [CI labels](./developing-nervix.md#ci-labels) lists
+the label beside the others.
+
+## Release Records
+
+`tests/release-evidence.toml` names the `kani` method: the `kani` label and a passing `kani` check
+on the exact head of the pull request that qualifies a revision.
+`just release-evidence <pull-request>` refuses the revision when the label is missing or the
+check's latest run there did not pass, and
+writes its register under `target/release-evidence/<revision>/`
+([Release evidence](./developing-nervix.md#release-evidence)).
+
+A qualification task records on ClickUp, never in the repository: the tested revision, the
+verifier's identity and the inventory's digest, the discovered, selected, executed and completed
+counts, each proof's bound and outcome with its timings, the owners the proofs cover, the failure
+and replay evidence of any failed proof, and where the run's artifacts are kept.
+
+## Proof Evidence And Coverage
+
+A proof's result is not coverage. The proof modules compile only under `cfg(kani)`, so ordinary
+and instrumented builds never see them and patch coverage counts no harness line. The `kani` job is
+no coverage producer: neither the [ordinary workspace
+report](./coverage-reports.md#the-ordinary-workspace-report) nor the [full workspace
+union](./coverage-reports.md#the-full-workspace-union) reads its results, which stay in the
+`kani-results` artifact. A proved decision still needs its owner's ordinary tests, which keep the
+coverage report and its integrity verdict honest, and a covered line still needs its proof when the
+criteria above apply.

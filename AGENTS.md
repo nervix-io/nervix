@@ -631,6 +631,9 @@ own contract.
   complexity count. [Coverage Reports And The Complexity Gate](docs/src/coverage-reports.md)
 - Bolero target registry and documentation-only CI selection.
   [Property Testing And Fuzzing](docs/src/property-testing-and-fuzzing.md)
+- When a decision needs a Kani proof, proof domains and assumptions, full-width and bounded-sequence
+  claims, witnesses, negative qualification, the inventory, runner and evidence reader, the pinned
+  verifier and its upgrade, CI selection and release records. [Kani Proofs](docs/src/kani-proofs.md)
 - Starting, observing, diagnosing and stopping in-process nodes, server processes, scenarios or
   entire runs, harness budgets and their measurements, and suite CI.
   [Integration Test Lifecycle](docs/src/integration-test-lifecycle.md)
@@ -1829,6 +1832,36 @@ open questions only at the user's request or with their agreement.
   selection](docs/src/property-testing-and-fuzzing.md#documentation-only-selection) owns this, and
   `just test-ci-selection` tests it.
 
+### Kani proofs
+
+- A synchronous decision ships with a Kani proof of the production decision when a wrong boundary
+  answer would lose, repeat or hold accepted work, exceed a declared bound, misreport progress,
+  damage accepted bytes, convert a value without its declared rule or confuse two identities, and its
+  full-width or short-sequence inputs are beyond what examples reach. When the verifier cannot
+  reach the decision, move it into a synchronous function beside its owner that the production
+  path calls, preserving its interface, errors and hot-path code; never prove a copy.
+- Register each proof's package, harness, source, solver, budget, bound, assumptions, invariant
+  and witness count in `tests/kani-inventory.toml`. A bounded-sequence claim states its depth,
+  byte lengths, target widths and assumptions; each assumption names the guarantee that justifies
+  it, and each reachable `kani::cover!` witness names a boundary case. Before a proof is accepted,
+  one deliberate error at a time in a disposable copy of its decision fails it; keep the
+  counterexample on the task.
+- Use the pinned verifier through `just install-kani`, `just validate-kani` and
+  `just test-kani [proof-id]`; retain typed results and raw logs under `target/kani/results`. A
+  timeout, unsupported reachable operation, absent witness or missing compiled harness is a failed
+  claim, never a passing skip, and a failure is reproduced from its concrete playback as an owner
+  unit test that fails before the fix.
+- A change to a proved decision, its inputs, its encoding or its invariant updates the harness,
+  its registration and the owning chapter in the same change, runs the affected proofs and carries
+  the `kani` label; removing the decision removes its proof. A changed bound, assumption, witness
+  or budget is a reviewed change of the claim, never a way to pass. CI verifies the complete
+  inventory for a pull request labeled `kani` and judges its run record for the tested revision;
+  release evidence requires that check.
+- Proofs complement owner unit tests, Bolero properties, public scenarios and applicable
+  concurrency checks; they assert nothing about waiting, interleaving, network delivery or physical
+  durability, and a proof's result is never coverage. [Kani Proofs](docs/src/kani-proofs.md) owns
+  applicability, domains, witnesses, qualification, the verifier and its upgrade.
+
 ### Concurrency evidence
 
 - The evidence forms are complementary and none replaces another: Shuttle for interleavings of
@@ -2021,15 +2054,6 @@ text calls CRAP a gate; report integrity is mandatory, and the only complexity v
   environment and order. Add and use a focused recipe when needed. Run `just validate` for
   formatting and validation after each development cycle, plus changed or added focused tests.
   `just test` runs the suite and `just test-scenarios --input <feature> ...` selects scenarios.
-- A Kani proof checks a registered, bounded claim on the production decision. Register its
-  package, harness, assumptions, target, invariant and reachable witnesses in
-  `tests/kani-inventory.toml`. Use the pinned verifier through `just install-kani`,
-  `just validate-kani` and `just test-kani [proof-id]`; retain typed results and raw logs under
-  `target/kani/results`. A timeout, unsupported reachable operation, absent witness or missing
-  compiled harness is a failed claim, never a passing skip. CI verifies the complete inventory for
-  a pull request labeled `kani` and judges its run record for the tested revision; release
-  evidence requires that check. Proofs complement owner unit tests, public scenarios and
-  applicable concurrency checks; they do not assert network delivery or physical durability.
 - Run every Rust build, check, lint and test through host-configured kache. Bypassing it
   recompiles cached work and copies artifacts privately. Never unset, clear or override
   `RUSTC_WRAPPER`, `CARGO_BUILD_RUSTC_WRAPPER` or `build.rustc-wrapper` (an empty

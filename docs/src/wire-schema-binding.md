@@ -278,7 +278,10 @@ never parsed again: `serde_json`'s compact formatter writes the JSON array's bra
 ends the array. JSON and CBOR stream into a bounded writer that abandons the encoding at the first
 write past `MAX SIZE`; AVRO builds the datum and the bounded writer decides whether it fits. Either
 way an encoding that does not fit is the typed `Oversize` outcome naming the codec, its encoding and
-the limit, never a truncated payload.
+the limit, never a truncated payload. The bounded writer's [Kani proofs](./kani-proofs.md) check
+every sequence of up to three writes under limits of one to twelve bytes: an accepted write keeps
+its whole chunk, a refused one keeps the prefix and every later write is refused, and reaching the
+limit takes precedence over the encoder's own error.
 
 ## Value Fidelity
 
@@ -379,6 +382,8 @@ keeps the report beneath the record it rejects or the encoding it could not star
 | Bolero `codec-schemaful-rows` | Every row a generated codec of an accepted shape encodes decodes back to the exact schema and values, durations under `ISO8601` and `NANOS` included, whatever order the wire schema lists its fields in. |
 | Bolero `codec-duration-rules` | Every duration rule, rounding word and wire type it binds carries each value through each format as its form writes it, or refuses the row or payload with the conversion's typed reason. |
 | Bolero `duration-interchange-counts`, `duration-interchange-whole-counts`, `duration-interchange-floats`, `duration-interchange-iso8601` and `duration-interchange-iso8601-text` | Every conversion of `nervix-duration-interchange` against an independent reference: 128-bit integer rounding, correctly rounded decimal parsing and exact decimal printing of floats, and a separate reading of the ISO 8601 grammar. |
+| Kani `duration-write-*` and `duration-read-*` ([Kani Proofs](./kani-proofs.md)) | Every whole-unit write of every 64-bit nanosecond count under each rounding rule, and every read of a 128-bit whole count, against widened integer references, with the signed extrema, exact multiples, both half ties and the first counts past each end of the range reached as witnesses. |
+| Kani `bounded-write-*` ([Kani Proofs](./kani-proofs.md)) | The bounded writer keeps every accepted chunk whole, keeps the prefix after a refusal, refuses every later write and reports the limit before the encoder's own error, for every sequence of up to three writes under limits of one to twelve bytes. |
 | Bolero `codec-schemaful-payload-groups` | Damaged payloads in a group are accepted or refused exactly as alone, with a typed failure of their own bytes. |
 | Bolero `codec-json-non-finite-floats`, `codec-bounded-encodings`, `emitter-batch-packing`, `columnar-json-rows` | The JSON projection of non-finite floats, exact bounded encodings and containers, packed batches, and the JSON writer against an independent rendering, durations in every form, alone and inside lists, included. |
 | Bolero Model and stored-shape targets | `plexus-model`, `plexus-statement`, `plexus-statement-text`, `plexus-archive-model`, `plexus-format-document`, `plexus-format-text`, `models-archived-models`, `registry-archived-models`, `registry-stored-models` and its corruption target, `consensus-state-records` and its corruption target, `consensus-raft-records` and its malformed target, and `backup-complete-archives` round trip the Models that hold wire types. |
