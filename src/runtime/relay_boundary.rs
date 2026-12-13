@@ -1019,10 +1019,7 @@ impl RelayConsumerFanout {
         if attached_runtime_consumer_count > 0
             && attached_receiver_count < attached_runtime_consumer_count
         {
-            for ack in batch.acks.iter() {
-                ack.no_ack("runtime consumer unavailable for attached delivery");
-            }
-            return Err(Box::new(batch.clone()));
+            return RelayRejection::refuse(batch, RelayRefusal::AttachedConsumerUnavailable);
         }
         // A consumer that leaves after this count was read keeps the share the broadcast below
         // reserves for it unresolved, which fails the batch as well.
@@ -1030,12 +1027,7 @@ impl RelayConsumerFanout {
             && dispatch.requires_local_attached_consumer()
             && batch.carries_record_acknowledgements()
         {
-            for ack in batch.acks.iter() {
-                ack.no_ack(
-                    "no attached consumer of the relay runs on the node the batch was routed to",
-                );
-            }
-            return Err(Box::new(batch.clone()));
+            return RelayRejection::refuse(batch, RelayRefusal::NoAttachedConsumerOnNode);
         }
         if attached_receiver_count > 0 {
             let shares = batch.attached_for_receivers(attached_receiver_count);
@@ -1044,11 +1036,12 @@ impl RelayConsumerFanout {
                 // to the publisher, which releases it as done.
                 Ok(departures) => batch.release_shares_as_done(departures.released),
                 Err(error) => {
-                    let failed = error.batch;
-                    for ack in failed.acks.iter() {
-                        ack.no_ack("runtime consumer unavailable for attached delivery");
+                    let refusal = RelayRefusal::AttachedConsumerUnavailable;
+                    let reason = refusal.to_string();
+                    for ack in error.batch.acks.iter() {
+                        ack.no_ack(reason.clone());
                     }
-                    return Err(Box::new(batch.clone()));
+                    return Err(RelayRejection::new(batch.clone(), Report::new(refusal)));
                 }
             }
         }
@@ -1818,10 +1811,10 @@ impl RelayBoundaryServices {
             if self.is_dropped() {
                 return OwnerBatchAdmission::Done(Ok(()));
             }
-            for ack in batch.acks.iter() {
-                ack.no_ack("relay owner buffer is unavailable");
-            }
-            return OwnerBatchAdmission::Done(Err(Box::new(batch.clone())));
+            return OwnerBatchAdmission::Done(RelayRejection::refuse(
+                batch,
+                RelayRefusal::OwnerBufferUnavailable,
+            ));
         };
         let admission = RelayOwnerAdmission::new(self.transit_for_unit(unit).clone());
         // The batch's acknowledgement share is built only once the buffer has room for it, so a
@@ -1844,10 +1837,15 @@ impl RelayBoundaryServices {
                     error.batch.ack_success();
                     return OwnerBatchAdmission::Done(Ok(()));
                 }
+                let refusal = RelayRefusal::OwnerBufferUnavailable;
+                let reason = refusal.to_string();
                 for ack in error.batch.acks.iter() {
-                    ack.no_ack("relay owner buffer is unavailable");
+                    ack.no_ack(reason.clone());
                 }
-                return OwnerBatchAdmission::Done(Err(Box::new(batch.clone())));
+                return OwnerBatchAdmission::Done(Err(RelayRejection::new(
+                    batch.clone(),
+                    Report::new(refusal),
+                )));
             }
         }
         admission.accept();
@@ -2179,11 +2177,9 @@ impl RelayBoundaryServices {
         let _permits = match self.acquire_owner_hand_on(unit, owner_stop).await {
             Ok(permits) => permits,
             Err(refusal) => {
-                for ack in batch.acks.iter() {
-                    ack.no_ack(refusal.reason());
-                }
+                let refused = RelayRejection::refuse(batch, refusal.refusal());
                 batch.ack_success();
-                return Err(Box::new(batch.clone()));
+                return refused;
             }
         };
         self.fanout_local_subscriptions(batch).await;
@@ -2241,10 +2237,10 @@ impl RelayBoundaryServices {
         // nodes that swap at once wait for each other.
         let _unit_permit = if let Some(gate) = self.unit_dispatch_gate(unit) {
             let Some(permit) = gate.try_acquire_hand_on() else {
-                for ack in batch.acks.iter() {
-                    ack.no_ack("relay partition routing changed before routed delivery");
-                }
-                return Err(Box::new(batch.clone()));
+                return RelayRejection::refuse(
+                    batch,
+                    RelayRefusal::PartitionRoutingChangedBeforeRoutedDelivery,
+                );
             };
             Some(permit)
         } else {
@@ -2341,14 +2337,15 @@ impl ConcreteRelayRuntime {
                 for ack in batch.acks.iter() {
                     ack.no_ack(reason.clone());
                 }
-                return Err(Box::new(batch.clone()));
+                let cause = Report::new(refusal.clone()).change_context(RelayRefusal::Partition);
+                return Err(RelayRejection::new(batch.clone(), cause));
             }
         };
         if self.delivery_lifetime.is_cancelled() {
-            return reject_relay_delivery(batch, "relay producer lifetime ended");
+            return RelayRejection::refuse(batch, RelayRefusal::ProducerLifetimeEnded);
         }
         let RelayProducerChannels::Bound(channels) = &mut self.channels else {
-            return reject_relay_delivery(batch, "relay producer lifetime ended");
+            return RelayRejection::refuse(batch, RelayRefusal::ProducerLifetimeEnded);
         };
         // The receiver's relay branch may expire independently of this producer. Its explicit
         // invalidation is a cold rebind; ending this producer never permits such a rebind. A
@@ -2359,10 +2356,7 @@ impl ConcreteRelayRuntime {
             self.services.channels.release_producer(&self.key, channels);
             *channels = successor;
             if !channels.is_live() {
-                for ack in batch.acks.iter() {
-                    ack.no_ack("relay service lifetime ended");
-                }
-                return Err(Box::new(batch.clone()));
+                return RelayRejection::refuse(batch, RelayRefusal::ServiceLifetimeEnded);
             }
         }
         // As Runtime::ingest_stream_boundary_message does, the rows a route change moved away from
@@ -2381,7 +2375,7 @@ impl ConcreteRelayRuntime {
                     .await;
                 return match enqueued {
                     Some(result) => result,
-                    None => reject_relay_delivery(pending, "relay producer lifetime ended"),
+                    None => RelayRejection::refuse(pending, RelayRefusal::ProducerLifetimeEnded),
                 };
             }
             let delivery = self
@@ -2397,7 +2391,7 @@ impl ConcreteRelayRuntime {
                 .await;
             match delivery {
                 OwnerDelivery::Admitted => return Ok(()),
-                OwnerDelivery::Failed(rows) => return Err(rows),
+                OwnerDelivery::Failed(rejection) => return Err(rejection),
                 OwnerDelivery::Rerouted(rows) => rerouted = Some(rows),
             }
         }
@@ -2513,7 +2507,8 @@ impl Runtime {
                 for ack in batch.acks.iter() {
                     ack.no_ack(reason.clone());
                 }
-                return Err(Box::new(batch.clone()));
+                let cause = error.change_context(RelayRefusal::DomainTime);
+                return Err(RelayRejection::new(batch.clone(), cause));
             }
         };
         let physical_node_id = branches.physical_node_id.as_ref();
@@ -2925,11 +2920,11 @@ impl<'a> RelayDeliveryChannel<'a> {
         self.producer_lifetime.is_some()
     }
 
-    fn cancellation_reason(self) -> &'static str {
+    fn cancellation_refusal(self) -> RelayRefusal {
         if self.producer_ended() {
-            "relay producer lifetime ended"
+            RelayRefusal::ProducerLifetimeEnded
         } else {
-            "relay channel was retired"
+            RelayRefusal::ChannelRetired
         }
     }
 
@@ -2961,18 +2956,11 @@ impl Drop for ConcreteRelayRuntime {
     }
 }
 
-fn reject_relay_delivery(batch: &RelayRecordBatch, reason: &'static str) -> RelayDispatchResult {
-    for ack in &batch.acks {
-        ack.no_ack(reason);
-    }
-    Err(Box::new(batch.clone()))
-}
-
 impl OwnerHandOnRefusal {
-    fn reason(self) -> &'static str {
+    fn refusal(self) -> RelayRefusal {
         match self {
-            Self::PartitionRouting => "relay partition routing changed before owner fan-out",
-            Self::RelayRouting => "relay routing changed before owner fan-out",
+            Self::PartitionRouting => RelayRefusal::PartitionRoutingChangedBeforeOwnerFanOut,
+            Self::RelayRouting => RelayRefusal::RoutingChangedBeforeOwnerFanOut,
         }
     }
 }
