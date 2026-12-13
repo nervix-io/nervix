@@ -243,9 +243,27 @@ nervix://cluster/<cluster-id>/node/<node-id>
 ```
 
 The certificate also contains a DNS or IP subject alternative name for the node's advertised
-endpoint. Local credentials are rejected at startup unless their cluster identifier, node
-identifier, endpoint name, validity period, and key all agree. A remote connection is accepted only
-when all of the following are true:
+endpoint. A node checks its own credentials as its peers will check them before it uses them, at
+startup and before every replacement, and in the ordinary and FIPS builds alike. It refuses them
+unless all of the following hold:
+
+- the private key matches the node certificate
+- the certificate names the node's own cluster identifier, node identifier and advertised endpoint
+- the certificate is inside its validity period by the bundle's certificate clock
+- the certificate reaches one of the anchors in its own CA file through the intermediates that
+  follow it in the certificate file, for both the TLS client and the TLS server role, with every
+  certificate on that path valid, permitted for its purpose and signed with an algorithm the
+  build's interconnect policy permits
+
+A refusal is typed. It names the role and the category of a path that does not verify, such as an
+issuer no anchor in the CA file vouches for, an expired intermediate or a missing purpose, and never
+a certificate's or key's bytes or a file path. A node refused at startup does not start. A refused
+replacement leaves the node's working credentials, connections and published trust root as they
+were. A CA file that does not hold the issuer of the node's own certificate is therefore refused
+even when the certificate and key match. A trust-anchor change first adds the new anchor beside
+the old one, then replaces each node's certificate and key, and removes the old anchor last.
+
+A remote connection is accepted only when all of the following are true:
 
 - its certificate chains to the configured cluster CA
 - its identity URI names the same cluster; a certificate that names another one is refused as a
@@ -3120,8 +3138,11 @@ describes what it means for commits.
 
 Interconnect certificate, key, and CA files are watched as one credential bundle. A candidate must
 be complete, valid, and identical in two consecutive reads before it replaces the active bundle, so
-a multi-file update cannot install a mixed generation. An invalid or partially written candidate
-leaves the current credentials active while the watcher continues trying.
+a multi-file update cannot install a mixed generation. Valid means it passes every check startup
+makes, as [Peer Identity And Authentication](#peer-identity-and-authentication) lists them, its own
+chain included, judged once the candidate is read and again at the one point where the transport
+publishes it. An invalid or partially written candidate leaves the current credentials active while
+the watcher continues trying, and the watcher logs each distinct refusal once.
 
 TLS loading identifies the CA certificate, node certificate, or node private key by kind and keeps
 PEM parsing failures as typed categories. Error reports and watcher logs omit credential file paths

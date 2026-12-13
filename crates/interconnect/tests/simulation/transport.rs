@@ -62,6 +62,8 @@ mod capabilities;
 mod connection_replacement;
 #[path = "entity_drop.rs"]
 mod entity_drop;
+#[path = "local_credentials.rs"]
+mod local_credentials;
 #[path = "materialized.rs"]
 mod materialized;
 #[path = "node_loss.rs"]

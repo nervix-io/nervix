@@ -1144,11 +1144,7 @@ impl TransportState {
             })
         })?;
         Self::validate_bulk_receive_window(&peer_receive, &executor)?;
-        tls.certificate
-            .validate_local(&cluster_id, &node_id, &advertised_host)
-            .map_err(|error| TransportError::with_cause(error, TransportError::InvalidHandshake))?;
-        tls.clock
-            .ensure_current(&tls.certificate)
+        tls.validate_local_as(&cluster_id, &node_id, &advertised_host)
             .map_err(|error| TransportError::with_cause(error, TransportError::InvalidHandshake))?;
 
         let listener = TcpListener::bind(listen_addr)
@@ -2717,11 +2713,10 @@ impl TransportState {
         &self,
         tls: TlsConfigBundle,
     ) -> Result<(), Report<TransportError>> {
-        tls.certificate
-            .validate_local(&self.cluster_id, &self.node_id, &self.advertised_host)
-            .map_err(|error| TransportError::with_cause(error, TransportError::InvalidHandshake))?;
-        tls.clock
-            .ensure_current(&tls.certificate)
+        // Every fallible check precedes the publication below, which is the only point a
+        // replacement becomes visible: a refused candidate leaves the working credentials, their
+        // connections and the published trust root untouched.
+        tls.validate_local_as(&self.cluster_id, &self.node_id, &self.advertised_host)
             .map_err(|error| TransportError::with_cause(error, TransportError::InvalidHandshake))?;
         // Published before the slots are retired. An outbound connection set up from the replaced
         // credentials checks the generation once it is established: one that checks after this
