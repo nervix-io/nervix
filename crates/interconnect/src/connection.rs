@@ -1776,7 +1776,7 @@ impl TransportState {
             };
             let body = wire::encode_rkyv(
                 &self.executor,
-                MemoryClass::Management,
+                MemoryClass::Management.into(),
                 self.executor.limits().management_event_bytes.as_u64(),
                 hello,
             )
@@ -2323,7 +2323,7 @@ impl TransportState {
             )?;
             let hello = read_body_to_decode(
                 &self.executor,
-                MemoryClass::Management,
+                MemoryClass::Management.into(),
                 declared,
                 request.into_body(),
             )
@@ -2361,7 +2361,7 @@ impl TransportState {
             // the wait: at its setup deadline it closes the connection, which ends this binding.
             let accepted = wire::encode_answer(
                 &self.executor,
-                MemoryClass::Management,
+                MemoryClass::Management.into(),
                 self.executor.limits().management_event_bytes.as_u64(),
                 accepted,
                 exchange_reset(&mut respond),
@@ -2569,7 +2569,7 @@ impl TransportState {
             // holds it back rather than losing that outcome, until the peer gives up on it.
             let reading = read_body_to_decode(
                 &self.executor,
-                MemoryClass::Management,
+                MemoryClass::Management.into(),
                 declared,
                 request.into_body(),
             );

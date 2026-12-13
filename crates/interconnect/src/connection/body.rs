@@ -351,11 +351,10 @@ pub(super) struct ReceivedBody {
 )]
 pub(super) async fn read_body(
     executor: &Executor,
-    class: impl Into<Charge>,
+    class: Charge,
     declared: u64,
     body: RecvStream,
 ) -> Result<ChargedBytes, Report<TransportError>> {
-    let class: Charge = class.into();
     let charge = executor
         .reserve(class, declared)
         .await
@@ -375,11 +374,10 @@ pub(super) async fn read_body(
 )]
 pub(super) async fn read_body_to_decode(
     executor: &Executor,
-    class: impl Into<Charge>,
+    class: Charge,
     declared: u64,
     body: RecvStream,
 ) -> Result<ReceivedBody, Report<TransportError>> {
-    let class: Charge = class.into();
     let whole = declared.checked_mul(2).ok_or_else(|| {
         Report::new(TransportError::Decode(format!(
             "a body of {declared} bytes and its decoding overflow a charge"

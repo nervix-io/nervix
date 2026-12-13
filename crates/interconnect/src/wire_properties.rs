@@ -86,9 +86,14 @@ async fn every_relay_grant_refusal_round_trips_through_the_bounded_codec() {
             receiver_epoch: 41,
             disposition: RelayGrantDisposition::Refused(refusal),
         };
-        let bytes = encode_rkyv(&executor, MemoryClass::Management, 4096, response.clone())
-            .await
-            .assured("a bounded grant refusal encodes");
+        let bytes = encode_rkyv(
+            &executor,
+            MemoryClass::Management.into(),
+            4096,
+            response.clone(),
+        )
+        .await
+        .assured("a bounded grant refusal encodes");
         let decoded = decode_rkyv::<RelayGrantResponse>(&executor, MemoryClass::Management, bytes)
             .await
             .assured("a bounded grant refusal decodes");
@@ -640,7 +645,7 @@ fn bolero_relay_messages_reach_the_receiver_whole() {
                 let grant = case.grant();
                 let encoded = encode_rkyv(
                     &executor,
-                    nervix_execution::DataKind::Transfer,
+                    nervix_execution::DataKind::Transfer.into(),
                     relay_limit,
                     grant.clone(),
                 )
@@ -727,7 +732,7 @@ where
     T::Archived: for<'a> rkyv::bytecheck::CheckBytes<rkyv::api::high::HighValidator<'a, rkyv::rancor::Error>>
         + rkyv::Deserialize<T, rkyv::api::high::HighDeserializer<rkyv::rancor::Error>>,
 {
-    let encoded = encode_rkyv(executor, MemoryClass::Management, limit, value)
+    let encoded = encode_rkyv(executor, MemoryClass::Management.into(), limit, value)
         .await
         .assured("a bounded management message encodes");
     decode_rkyv::<T>(executor, MemoryClass::Management, encoded)
@@ -1049,7 +1054,7 @@ fn bolero_damaged_relay_messages_fail_typed_or_decode_to_a_message() {
                     ReadAs::GrantRequest => {
                         encode_rkyv(
                             &executor,
-                            nervix_execution::DataKind::Transfer,
+                            nervix_execution::DataKind::Transfer.into(),
                             limit,
                             case.grant(),
                         )
@@ -1062,7 +1067,7 @@ fn bolero_damaged_relay_messages_fail_typed_or_decode_to_a_message() {
                         };
                         encode_rkyv(
                             &executor,
-                            nervix_execution::DataKind::Transfer,
+                            nervix_execution::DataKind::Transfer.into(),
                             limit,
                             response,
                         )
@@ -1077,7 +1082,7 @@ fn bolero_damaged_relay_messages_fail_typed_or_decode_to_a_message() {
                         };
                         encode_rkyv(
                             &executor,
-                            nervix_execution::DataKind::Transfer,
+                            nervix_execution::DataKind::Transfer.into(),
                             limit,
                             request,
                         )
@@ -1090,7 +1095,7 @@ fn bolero_damaged_relay_messages_fail_typed_or_decode_to_a_message() {
                         };
                         encode_rkyv(
                             &executor,
-                            nervix_execution::DataKind::Transfer,
+                            nervix_execution::DataKind::Transfer.into(),
                             limit,
                             response,
                         )
@@ -1099,7 +1104,7 @@ fn bolero_damaged_relay_messages_fail_typed_or_decode_to_a_message() {
                     ReadAs::Resolution => {
                         encode_rkyv(
                             &executor,
-                            nervix_execution::DataKind::Transfer,
+                            nervix_execution::DataKind::Transfer.into(),
                             limit,
                             case.resolution.clone(),
                         )
@@ -1108,7 +1113,7 @@ fn bolero_damaged_relay_messages_fail_typed_or_decode_to_a_message() {
                     ReadAs::Hello => {
                         encode_rkyv(
                             &executor,
-                            nervix_execution::DataKind::Transfer,
+                            nervix_execution::DataKind::Transfer.into(),
                             limit,
                             case.hello.clone(),
                         )
@@ -1117,7 +1122,7 @@ fn bolero_damaged_relay_messages_fail_typed_or_decode_to_a_message() {
                     ReadAs::Answer => {
                         encode_rkyv(
                             &executor,
-                            nervix_execution::DataKind::Transfer,
+                            nervix_execution::DataKind::Transfer.into(),
                             limit,
                             case.answer.clone(),
                         )
@@ -1230,7 +1235,7 @@ where
     let limit = executor.limits().relay_encoded_bytes.as_u64();
     let encoded = encode_rkyv(
         executor,
-        nervix_execution::DataKind::Transfer,
+        nervix_execution::DataKind::Transfer.into(),
         limit,
         decoded.clone(),
     )

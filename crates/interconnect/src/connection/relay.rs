@@ -263,7 +263,7 @@ impl TransportState {
         }
         let request = wire::encode_rkyv(
             &self.executor,
-            MemoryClass::Management,
+            MemoryClass::Management.into(),
             self.executor.limits().management_event_bytes.as_u64(),
             RelayAdmissionRequest {
                 sender_epoch: self.process_epoch,
@@ -358,7 +358,7 @@ impl TransportState {
         };
         let metadata = wire::encode_rkyv(
             &self.executor,
-            DataKind::Transfer,
+            DataKind::Transfer.into(),
             self.executor.limits().relay_encoded_bytes.as_u64(),
             grant,
         )
@@ -808,7 +808,7 @@ impl TransportState {
         )?;
         let reading = read_body_to_decode(
             &self.executor,
-            MemoryClass::Management,
+            MemoryClass::Management.into(),
             declared,
             request.into_body(),
         );
@@ -895,7 +895,7 @@ impl TransportState {
         // so a full control queue holds the answer back; the sender's reset ends the wait.
         let response = wire::encode_answer(
             &self.executor,
-            MemoryClass::Management,
+            MemoryClass::Management.into(),
             self.executor.limits().management_event_bytes.as_u64(),
             RelayAdmissionResponse {
                 receiver_epoch: self.process_epoch,
@@ -934,7 +934,7 @@ impl TransportState {
         // is then reconciled exactly as one whose answer was lost.
         let response = wire::encode_answer(
             &self.executor,
-            MemoryClass::Management,
+            MemoryClass::Management.into(),
             self.executor.limits().management_event_bytes.as_u64(),
             RelayGrantResponse {
                 receiver_epoch: self.process_epoch,
@@ -982,7 +982,7 @@ impl TransportState {
                 held_until,
                 read_body_to_decode(
                     &self.executor,
-                    DataKind::Arriving,
+                    DataKind::Arriving.into(),
                     declared,
                     request.into_body(),
                 ),
@@ -1699,7 +1699,7 @@ mod interrupted_body_tests {
         };
         let encoded = wire::encode_rkyv(
             &state.executor,
-            DataKind::Transfer,
+            DataKind::Transfer.into(),
             state.executor.limits().relay_encoded_bytes.as_u64(),
             request,
         )

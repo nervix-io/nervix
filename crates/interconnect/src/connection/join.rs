@@ -161,7 +161,7 @@ impl TransportState {
         // ends the wait.
         let refusal = wire::encode_answer(
             &self.executor,
-            MemoryClass::Management,
+            MemoryClass::Management.into(),
             self.executor.limits().management_event_bytes.as_u64(),
             ConnectionAnswer::Refused {
                 mismatch: mismatch.clone(),
