@@ -761,10 +761,6 @@ impl SessionProducers {
                         "ingestor '{}' is not running on node '{owner}' right now",
                         ingestor.as_str()
                     ),
-                    ClientProducerRefusal::NodeCapacityExhausted => format!(
-                        "a frame between this node and node '{owner}' cannot carry one batch \
-                         beside its envelope within their relay bounds"
-                    ),
                     other => format!("ingestor '{}': {}", ingestor.as_str(), other.as_ref()),
                 };
                 Err(OpenRefusal::new(refusal, message))

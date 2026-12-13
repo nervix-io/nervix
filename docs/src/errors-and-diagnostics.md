@@ -4803,7 +4803,7 @@ connection-expiry reports in their I/O errors. The warning for a failed HTTP or 
 connection renders Hyper's error with every cause beneath it, so an idle expiry or a client's reset
 is named in the log rather than hidden behind "connection error".
 After an input refusal, Hyper completes the response and half-closes writes before the node
-discards residual transport bytes within `http-refusal-drain-timeout`. This prevents an ongoing
+discards residual transport bytes within `public-listener-http1-refusal-drain-timeout`. This prevents an ongoing
 upload's reset from erasing the response. The drain keeps the accepted connection's lease, uses
 the declared listener read-buffer capacity, and ends at peer closure, shutdown or that deadline.
 It parses no HTTP and decodes no records.

@@ -136,7 +136,10 @@ watermarks follow from the same memory:
 | Largest bulk chunk the node accepts from a peer | `--interconnect-bulk-chunk-bytes` | The node's own bulk chunk |
 | Memory-pressure high and low watermarks | `--memory-high-watermark`, `--memory-low-watermark` | 7/8 and 3/4 of memory; none with unknown memory |
 
-A peer receive bound given explicitly cannot exceed the node's own operation limit. The watermarks
+A peer receive bound given explicitly cannot exceed the node's own operation limit. The relay
+encoded limit and the relay batch bound must each carry one frame of a producer or consumer
+forwarded between nodes, at least 144 bytes, or the node refuses to start
+([The Startup Preflight](node-settings.md#the-startup-preflight)). The watermarks
 are given together or not at all, the low one below the high one, and the high one within known memory; an explicit pair keeps its exact values.
 They govern the bytes the node's allocator reports allocated, pausing every ingestor at the high
 watermark until allocation falls to the low one, and reserve nothing.
@@ -169,7 +172,7 @@ These are ceilings that admission charges work against, not memory allocated at 
 state, engines and thread stacks need memory beside them; the 8 MiB `--execution-thread-stack-bytes`
 of each runtime thread, for example, is not part of any pool. Neither are the public listeners'
 transport buffers, which their [listener bounds](node-settings.md#listener-bounds) cap instead:
-gRPC clients hold at most `--listener-max-connections` times `--client-session-grpc-server-connection-receive-window-bytes` of
+gRPC clients hold at most `--public-listener-max-connections` times `--client-session-grpc-server-connection-receive-window-bytes` of
 input on a node, 1 GiB at the defaults. Nor are the databases' memtables, the buffers that collect
 new writes before they reach disk. Each of the 15 keyspaces, 11 in the node database and 4 in the
 consensus database, fills one up to 64 MiB, and a keyspace whose writes outpace its disk writes

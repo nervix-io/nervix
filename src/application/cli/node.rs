@@ -79,9 +79,19 @@ pub struct NodeArgs {
         env = "NERVIX_CLIENT_SESSION_GRPC_SERVER_TLS_KEY"
     )]
     pub grpc_tls_key: Option<PathBuf>,
-    #[arg(long, env = "NERVIX_HTTP_LISTEN_ADDR", default_value = "0.0.0.0:8080")]
+    #[arg(
+        long = "endpoint-http-listen-addr",
+        env = "NERVIX_ENDPOINT_HTTP_LISTEN_ADDR",
+        default_value = "0.0.0.0:8080",
+        help = "Plaintext HTTP listen address for graph endpoints, including WebSocket upgrades"
+    )]
     pub http_listen_addr: String,
-    #[arg(long, env = "NERVIX_HTTPS_LISTEN_ADDR", default_value = "0.0.0.0:8443")]
+    #[arg(
+        long = "endpoint-https-listen-addr",
+        env = "NERVIX_ENDPOINT_HTTPS_LISTEN_ADDR",
+        default_value = "0.0.0.0:8443",
+        help = "HTTPS listen address for graph endpoints, including secure WebSocket upgrades"
+    )]
     pub https_listen_addr: String,
     #[arg(
         long,

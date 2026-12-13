@@ -89,7 +89,7 @@ macro_rules! codes {
 codes!(open_refusal(host::OpenRefusal) {
     DomainNotFound=1, DomainStopped=2, EndpointNotFound=3, NotClientEndpoint=4,
     EndpointUnavailable=5, SchemaMismatch=6, TooManyEndpoints=7, SessionCapacityExhausted=8,
-    NodeCapacityExhausted=9, InvalidLimits=10, InTransaction=11,
+    InvalidLimits=9, InTransaction=10,
 });
 codes!(field_kind(host::FieldType) {
     U8=1,I8=2,U16=3,I16=4,U32=5,I32=6,U64=7,I64=8,F32=9,F64=10,Bool=11,String=12,

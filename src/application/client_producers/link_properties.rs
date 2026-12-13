@@ -666,10 +666,9 @@ fn a_bound_that_cannot_carry_the_envelope_and_a_byte_forwards_no_batch() {
         Some(NonZeroU64::MIN)
     );
     assert_eq!(
-        ClientProducerLinkItem::largest_batch_within(64),
-        None,
-        "a 64-byte relay batch bound, which the scenario of a node that refuses forwarded \
-         producers sets, carries no batch beside the {envelope}-byte envelope"
+        ClientProducerLinkItem::smallest_submit_frame().get(),
+        one_more,
+        "the smallest frame bound that carries a batch is the envelope and one byte"
     );
 }
 

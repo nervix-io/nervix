@@ -4,7 +4,7 @@ Orders do not have to come through a broker. Nervix hosts its own inbound HTTP e
 declare a virtual host and a path, attach an ingestor, and POST records straight at the server.
 See [`HTTP ENDPOINT` And `WEBSOCKETS ENDPOINT`](ingestors.md#http-endpoint-and-websockets-endpoint).
 
-Inbound endpoints are served by the node itself on its HTTP listener — `--http-listen-addr`,
+Inbound endpoints are served by the node itself on its HTTP listener — `--endpoint-http-listen-addr`,
 `0.0.0.0:8080` by default (TLS-enabled vhosts use the separate HTTPS listener instead).
 
 ## Declare The Endpoint

@@ -838,7 +838,7 @@ Feature: Client emitters
       | 3            | WebSocket session "browser" |
 
   # A node limited to 1 GiB of memory once allowed its consumers 32 MiB of windows in total, four
-  # default 8 MiB windows, and refused every consumer beyond that with "node capacity exhausted".
+  # default 8 MiB windows, and refused every consumer beyond that.
   # A consumer on the emitter's own node reserves nothing for its window now: each batch prepared
   # for a consumer is charged to the bulk pool when it is ready, here the 32 MiB pool of a 1 GiB
   # node. The scenario sets that pool rather than the node's memory, whose memory-pressure

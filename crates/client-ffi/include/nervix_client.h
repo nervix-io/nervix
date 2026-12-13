@@ -403,12 +403,10 @@ typedef enum nx_open_refusal {
     NX_OPEN_TOO_MANY_ENDPOINTS = 7,
     /* The session's byte budget cannot hold the credit asked for. */
     NX_OPEN_SESSION_CAPACITY_EXHAUSTED = 8,
-    /* The byte budget of the serving or owning node cannot hold the credit asked for. */
-    NX_OPEN_NODE_CAPACITY_EXHAUSTED = 9,
     /* The credit asked for is larger than one producer or consumer may ask for. */
-    NX_OPEN_INVALID_LIMITS = 10,
+    NX_OPEN_INVALID_LIMITS = 9,
     /* The session holds a transaction. */
-    NX_OPEN_IN_TRANSACTION = 11
+    NX_OPEN_IN_TRANSACTION = 10
 } nx_open_refusal;
 
 /* Whether a producer or a consumer is attached. */

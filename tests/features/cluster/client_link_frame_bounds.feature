@@ -3,9 +3,11 @@ Feature: Client link frames within both nodes' relay bounds
   attaches to executes on another node, the two nodes carry the attachment over the interconnect,
   and every producer one node forwards to another shares one link. Every frame on such a link stays
   within the sending node's relay encoded limit and the receiving node's committed relay batch
-  bound, so one batch or delivery never ends a link and the attachments that share it. See
-  docs/src/interconnect.md#client-producer-links and
-  docs/src/interconnect.md#client-consumer-streams.
+  bound, so one batch or delivery never ends a link and the attachments that share it. A node
+  whose bounds cannot carry one such frame refuses to start. See
+  docs/src/interconnect.md#client-producer-links,
+  docs/src/interconnect.md#client-consumer-streams and
+  docs/src/node-settings.md#the-startup-preflight.
 
   @client_link_frame_bound
   Scenario: A forwarded producer is granted batches its owning node's relay bound carries, and a larger batch is refused without ending the link
@@ -143,12 +145,53 @@ Feature: Client link frames within both nodes' relay bounds
     When output batch "the large row" is acknowledged
     Then batch "a large row" completes
 
-  # 64 bytes cannot hold a Submit or DeliveryChunk frame's envelope beside a byte of data.
+  # The smallest relay bound that carries one client link frame is the larger of a Submit and a
+  # DeliveryChunk frame's envelope with one byte of batch or chunk beside it: 144 bytes. A node
+  # checks its relay encoded limit and then its committed relay batch bound against it before it
+  # binds a listener or opens a store.
   @client_link_frame_bound
-  Scenario: A node whose relay batch bound cannot carry one batch or chunk refuses forwarded producers and consumers as node capacity exhausted
+  Scenario Outline: A node whose relay batch bound cannot carry one client link frame refuses to start, and starts with the smallest bound that can, on a cluster of <cluster_size>
+    Given a <cluster_size> node nervix cluster is started
+    And node "node-<cluster_size>" is stopped
+    And node-<cluster_size> starts with interconnect-relay-batch-bytes = <below>B
+    When node "node-<cluster_size>" attempts to start
+    Then node "node-<cluster_size>" refused to start because "interconnect-relay-batch-bytes (<below>B) cannot carry one client link frame; the smallest value that does is <smallest>B"
+    Given node-<cluster_size> starts with interconnect-relay-batch-bytes = <smallest>B
+    When node "node-<cluster_size>" is started
+    Then node "node-<cluster_size>" eventually observes a stable leader
+
+    Examples:
+      | cluster_size | below | smallest |
+      | 1            | 143   | 144      |
+      | 3            | 143   | 144      |
+
+  # The relay batch bound defaults to the relay encoded limit and never exceeds it, so the node names
+  # the limit, the setting to raise.
+  @client_link_frame_bound
+  Scenario Outline: A node whose relay encoded limit cannot carry one client link frame refuses to start naming that limit, and starts with the smallest limit that can, on a cluster of <cluster_size>
+    Given a <cluster_size> node nervix cluster is started
+    And node "node-<cluster_size>" is stopped
+    And node-<cluster_size> starts with execution-relay-encoded-bytes = <below>B
+    When node "node-<cluster_size>" attempts to start
+    Then node "node-<cluster_size>" refused to start because "execution-relay-encoded-bytes (<below>B) cannot carry one client link frame; the smallest value that does is <smallest>B"
+    Given node-<cluster_size> starts with execution-relay-encoded-bytes = <smallest>B
+    When node "node-<cluster_size>" is started
+    Then node "node-<cluster_size>" eventually observes a stable leader
+
+    Examples:
+      | cluster_size | below | smallest |
+      | 1            | 143   | 144      |
+      | 3            | 143   | 144      |
+
+  # node-2 runs with the smallest relay batch bound and serves both attachments: it forwards the
+  # producer's batches to node-1 within its default relay encoded limit, and takes each delivery for
+  # the consumer in chunks of the few bytes a DeliveryChunk frame within its bound carries. Graph
+  # work stays on node-1, so no relay batch is delivered to node-2.
+  @client_link_frame_bound
+  Scenario: A node with the smallest relay batch bound that carries one client link frame serves a forwarded producer and a forwarded consumer, and delivers through them
     Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
     And the production sticky scheduler is configured
-    And node-2 starts with interconnect-relay-batch-bytes = 64B
+    And node-2 starts with interconnect-relay-batch-bytes = 144B
     And a 3 node nervix cluster is started
     And the leader node is configured with these Plexus commands
       """
@@ -164,40 +207,18 @@ Feature: Client link frames within both nodes' relay bounds
           RETRY POLICY BACKOFF 100ms MAX 1s
         INHERIT ALL BATCH MAX MESSAGES 16 MAX SIZE 1MiB FLUSH IMMEDIATE;
       START;
-      RELOCATE INGESTOR input ONTO NODE node-2 IGNORE PREFERENCES;
-      RELOCATE EMITTER output ONTO NODE node-1 IGNORE PREFERENCES;
-      """
-    Then within "30s" node "node-1" eventually reports scheduled "ingestor" "input" owner "node-2"
-    And within "30s" node "node-2" eventually reports scheduled "emitter" "output" owner "node-1"
-    # node-2 executes the ingestor, so it would receive every forwarded batch.
-    Given client "app" is connected to node "node-1"
-    Then client "app" cannot open a producer on ingestor "input" expecting fields "id STRING, amount I64" because "node capacity exhausted"
-    # node-2 serves this consumer, so it would receive every delivery chunk.
-    Given client "reader" is connected to node "node-2"
-    Then client "reader" cannot open a consumer on emitter "output" expecting fields "id STRING, amount I64" because "node capacity exhausted"
-
-  # A node encodes every frame it sends within its relay encoded limit, and 64 bytes cannot hold a
-  # Submit frame's envelope beside a byte of batch.
-  @client_link_frame_bound
-  Scenario: A node whose relay encoded limit cannot carry one batch refuses to forward a producer as node capacity exhausted
-    Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
-    And the production sticky scheduler is configured
-    And node-2 starts with execution-relay-encoded-bytes = 64B
-    And a 3 node nervix cluster is started
-    And the leader node is configured with these Plexus commands
-      """
-      CREATE UNPACED DOMAIN {{domain}};
-      CREATE SCHEMA records (id STRING, amount I64);
-      CREATE RELAY outbox SCHEMA records UNPARAMETRIZED;
-      CREATE CLIENT PRODUCER INGESTOR input
-        FROM SCHEMA records MODE ACK SEQUENTIAL ACK TIMEOUT 1m
-          RETRY POLICY BACKOFF 100ms MAX 1s ON QUIESCE SUSPEND TIMESTAMP NOW
-        TO outbox INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
-      START;
       RELOCATE INGESTOR input ONTO NODE node-1 IGNORE PREFERENCES;
       RELOCATE RELAY outbox ONTO NODE node-1 IGNORE PREFERENCES;
+      RELOCATE EMITTER output ONTO NODE node-1 IGNORE PREFERENCES;
       """
     Then within "30s" node "node-2" eventually reports scheduled "ingestor" "input" owner "node-1"
-    # node-2 serves this producer, so it would send every batch to node-1.
+    And within "30s" node "node-2" eventually reports scheduled "relay" "outbox" owner "node-1"
+    And within "30s" node "node-2" eventually reports scheduled "emitter" "output" owner "node-1"
     Given client "app" is connected to node "node-2"
-    Then client "app" cannot open a producer on ingestor "input" expecting fields "id STRING, amount I64" because "node capacity exhausted"
+    When client "app" opens consumer "output" on emitter "output" expecting fields "id STRING, amount I64"
+    And client "app" opens producer "input" on ingestor "input" expecting fields "id STRING, amount I64"
+    And producer "input" submits batch "a row" with one 100-byte id
+    And consumer "output" reads output batch "the row"
+    Then output batch "the row" carries one 100-byte id
+    When output batch "the row" is acknowledged
+    Then batch "a row" completes

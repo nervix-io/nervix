@@ -111,8 +111,6 @@ pub(crate) enum ClientEmitterRefusal {
     /// The window cannot hold the payload, or the payload is larger than this node's whole bulk
     /// pool and so can never be retained here.
     InvalidWindow,
-    /// This node's relay encoded limit cannot carry one delivery chunk beside its frame's envelope.
-    RelayBoundTooSmall,
     StaleReference,
     WrongConsumer,
     InvalidReason,
