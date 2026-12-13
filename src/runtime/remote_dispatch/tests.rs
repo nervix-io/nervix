@@ -16,7 +16,7 @@ use nervix_primitives::{
 
 use super::*;
 use crate::{
-    runtime::remote_ack_owner::TestMembership,
+    runtime::{relay_boundary::OwnerHandOn, remote_ack_owner::TestMembership},
     runtime_ack::{AckCompletion, AckOutcome, AckSet, AckWaitOutcome},
 };
 
@@ -976,8 +976,10 @@ async fn an_owner_batch_waits_for_a_swap_and_reaches_the_consumer_it_installed()
                 Unit::SINGLE,
                 &batch,
                 &ConfiguredFaultInjection::default(),
-                &owner_stop,
-                &nervix_execution::Executor::default(),
+                &OwnerHandOn {
+                    stop: owner_stop.clone(),
+                    executor: nervix_execution::Executor::default(),
+                },
             )
             .await
     });
@@ -1032,8 +1034,10 @@ async fn a_producers_hold_lets_an_owner_batch_reach_its_consumer() {
             Unit::SINGLE,
             &batch,
             &ConfiguredFaultInjection::default(),
-            &watch::channel(false).1,
-            &nervix_execution::Executor::default(),
+            &OwnerHandOn {
+                stop: watch::channel(false).1,
+                executor: nervix_execution::Executor::default(),
+            },
         ),
     )
     .await
@@ -1073,8 +1077,10 @@ async fn a_stopping_owner_fails_a_batch_a_swap_holds_back() {
             Unit::SINGLE,
             &batch,
             &ConfiguredFaultInjection::default(),
-            &owner_stop,
-            &nervix_execution::Executor::default(),
+            &OwnerHandOn {
+                stop: owner_stop.clone(),
+                executor: nervix_execution::Executor::default(),
+            },
         ),
     )
     .await

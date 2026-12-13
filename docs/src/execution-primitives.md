@@ -588,7 +588,8 @@ reingestor and a generator run their work through `Executor::within_quiesce_scop
 scope, and so do their deliveries to another node: a producer's delivery to its relay's owner
 encodes its body and stores its records through the producing unit's executor, and a relay owner's
 delivery to the relay's consumers on other nodes through the relay unit's. An engagement serves
-the waiting requests it lets through.
+the waiting requests it lets through. An executor binds only a scope of its own node, so the scope
+of an owner built without an executor lets nothing through.
 
 A copy the WASM host makes of a guest buffer counts in the total. The input it hands the guest is a
 Completion reservation, taken before the guest call and given back when the call returns. What the
