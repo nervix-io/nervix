@@ -20,10 +20,10 @@ use nervix_execution::{ExecutionConfig, MemoryBudgets, OperationLimits};
 use nervix_models::{
     AckMode, BranchKeyFingerprint, ClusterNodeIdentity, ClusterNodeIncarnation, ClusterNodeName,
     CreateWasmProcessor, DomainConfig, DomainName, DomainPace, DomainStartPoint, DomainState,
-    DomainStatus, DomainWrites, Model, NodeParametrization, NodeSchedule, ProcessorInputs,
-    ProcessorOutputs, RelayName, ResourceName, ResourceNodeState, ResourceNodeStatus,
-    ResourceReplicaKey, ScheduledDomain, SchemaFingerprint, WasmProcessorLimits, WasmProcessorName,
-    WasmStateGeneration,
+    DomainStatus, DomainWrites, Model, NodeParametrization, NodeSchedule, PasswordCredential,
+    PasswordIterations, ProcessorInputs, ProcessorOutputs, RelayName, ResourceName,
+    ResourceNodeState, ResourceNodeStatus, ResourceReplicaKey, ScheduledDomain, SchemaFingerprint,
+    WasmProcessorLimits, WasmProcessorName, WasmStateGeneration,
 };
 use openraft::{
     entry::RaftEntry as _, storage::RaftLogStorageExt as _, type_config::TypeConfigExt as _,
@@ -45,7 +45,7 @@ async fn password_work_and_complete_credentials_survive_recovery() -> TestResult
     let mut harness = Harness::new().await?;
     let parameters = nervix_models::ClusterParameterValues::resolve(
         nervix_models::ClusterParameterSeedValues {
-            password_iterations: Some(nervix_models::PasswordIterations::MINIMUM),
+            password_iterations: Some(PasswordIterations::MINIMUM),
             ..Default::default()
         },
     )?;
@@ -58,11 +58,11 @@ async fn password_work_and_complete_credentials_survive_recovery() -> TestResult
         )
         .await?;
     let mut expected = BTreeMap::new();
-    for (index, name, iterations, seed) in [(2, "first", 10_000, 1), (3, "second", 20_000, 2)] {
+    for (index, name, iterations, seed) in [(2, "first", 1000, 1), (3, "second", 2000, 2)] {
         let user = crate::UserRecord {
             labels: nervix_models::EntityLabels::default(),
             name: nervix_models::UserName::parse(name)?,
-            password_credential: nervix_models::PasswordCredential::from_parts(
+            password_credential: PasswordCredential::from_parts(
                 iterations, [seed; 16], [seed; 64],
             )?,
         };
@@ -79,9 +79,7 @@ async fn password_work_and_complete_credentials_survive_recovery() -> TestResult
     let unchanged = crate::UserRecord {
         labels: nervix_models::EntityLabels::default(),
         name: nervix_models::UserName::parse("first")?,
-        password_credential: nervix_models::PasswordCredential::from_parts(
-            30_000, [3; 16], [3; 64],
-        )?,
+        password_credential: PasswordCredential::from_parts(3000, [3; 16], [3; 64])?,
     };
     harness
         .apply(
@@ -93,10 +91,7 @@ async fn password_work_and_complete_credentials_survive_recovery() -> TestResult
         .await?;
     let harness = harness.reopen().await?;
     let state = harness.store.inner.state();
-    assert_eq!(
-        state.password_work.map(|cost| cost.get().get()),
-        Some(20_000)
-    );
+    assert_eq!(state.password_work.map(|cost| cost.get().get()), Some(2000));
     assert_eq!(BTreeMap::from(&state.users), expected);
     assert_eq!(
         state.parameters.map(|record| record.values),
@@ -600,7 +595,7 @@ async fn wasm_state_generation_transitions_survive_restart_and_require_the_mutat
                         labels: nervix_models::EntityLabels::default(),
                         if_not_exists: false,
                         name: owner,
-                        password_credential: nervix_models::PasswordCredential::from_parts(
+                        password_credential: PasswordCredential::from_parts(
                             210000, [51; 16], [51; 64],
                         )
                         .assured("the fixed credential has a bounded iteration count"),
@@ -1669,11 +1664,7 @@ async fn snapshots_recover_state_and_snapshot_metadata_atomically() -> TestResul
     domain.labels = labels.clone();
     let user = crate::UserRecord {
         name: nervix_models::UserName::parse("operator")?,
-        password_credential: nervix_models::PasswordCredential::from_parts(
-            nervix_models::PasswordIterations::MINIMUM,
-            [11; 16],
-            [17; 64],
-        )?,
+        password_credential: PasswordCredential::from_parts(1000, [11; 16], [17; 64])?,
         labels: labels.clone(),
     };
     let commands = [
