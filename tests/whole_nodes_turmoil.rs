@@ -563,41 +563,49 @@ async fn clock_write_fault_plan(
         "the same leader committed the clock move after renewing its lease",
     );
 
+    check_clock_move_after_leader_changes(survivor, faults, pauses, &leader, &domain).await?;
+    reach_clock_checkpoint(timeline + Duration::from_secs(25), "replacement leader").await?;
+    trace.record(
+        "observer",
+        "a different leader committed the second clock move",
+    );
+    Ok(())
+}
+
+async fn check_clock_move_after_leader_changes(
+    survivor: &Client,
+    faults: &mpsc::Sender<FaultRequest>,
+    pauses: &ConfiguredFaultInjection,
+    leader: &ClusterNodeName,
+    domain: &DomainName,
+) -> io::Result<()> {
     for host in NODES {
         request(faults, Fault::Repair(host)).await?;
     }
-    let lost_proposal = pauses.probe_clock_authority_proposals(&leader);
+    let lost_proposal = pauses.probe_clock_authority_proposals(leader);
     pauses
-        .assign_clock_to_departed_node(&leader, domain.clone())
+        .assign_clock_to_departed_node(leader, domain.clone())
         .await
         .map_err(|report| io::Error::other(report.into_error()))?;
     timeout(READY, lost_proposal.wait_until_first_proposal())
         .await
         .map_err(|_| io::Error::other("the initial leader never proposed the second clock move"))?;
-    request(faults, Fault::Partition(leader_host)).await?;
-    wait_for_clock_lease_to_lapse(pauses, &leader).await?;
+    request(faults, Fault::Partition(host_name(leader)?)).await?;
+    wait_for_clock_lease_to_lapse(pauses, leader).await?;
     lost_proposal.release_first_proposal();
     timeout(READY, lost_proposal.wait_until_lease_refusal())
         .await
         .map_err(|_| io::Error::other("Raft did not refuse the former leader's second move"))?;
-    let new_leader = observe_leader(survivor, Some(&leader)).await?;
-    timeout(
-        READY,
-        pauses.wait_for_live_clock_owner(&new_leader, &domain),
-    )
-    .await
-    .map_err(|_| io::Error::other("the next leader never committed a live clock owner"))?;
+    let new_leader = observe_leader(survivor, Some(leader)).await?;
+    timeout(READY, pauses.wait_for_live_clock_owner(&new_leader, domain))
+        .await
+        .map_err(|_| io::Error::other("the next leader never committed a live clock owner"))?;
     if lost_proposal.attempts() != 1 {
         return Err(io::Error::other(
             "the isolated former leader attempted the second move again",
         ));
     }
     eprintln!("new leader {new_leader} committed the second clock move");
-    reach_clock_checkpoint(timeline + Duration::from_secs(25), "replacement leader").await?;
-    trace.record(
-        "observer",
-        "a different leader committed the second clock move",
-    );
     Ok(())
 }
 
