@@ -280,8 +280,8 @@ Feature: Recorded moves of runtime units
   # The leader that runs the move cannot confirm its lease when it commits the switch, nor when it
   # ends the move, so its command gives the move up and the executor on the leader takes it over.
   # The executor's end is refused as well, and the executor proposes it again once a majority has
-  # acknowledged the leader since. The units stay where they ran, and the command, repeated under its
-  # execution reference, then moves them in a move of its own.
+  # acknowledged the leader since. The command, which stays applying, then moves the units in a move
+  # of its own, and repeating its execution reference answers with that move.
   @ownership-state-handoff
   Scenario: A move whose ends the leader's unconfirmed lease refuses is ended by the executor on the leader, and its repeated command moves the units once
     Given runtime replication is configured with replica count 0 and snapshot interval "10m"
@@ -376,8 +376,6 @@ Feature: Recorded moves of runtime units
     And within "30s" the leader refused 2 ends of a recorded move in domain "{{domain}}"
     And within "30s" node "node-1" eventually reports scheduled "deduplicator" "dedup_txns" with no recorded move
     And within "30s" node "node-1" eventually reports scheduled "window_processor" "pair_txns" with no recorded move
-    And within "10s" node "node-1" eventually reports scheduled "deduplicator" "dedup_txns" with "owner=node-1"
-    And within "10s" node "node-1" eventually reports scheduled "window_processor" "pair_txns" with "owner=node-1"
     When this Plexus command request with execution reference "relocation" is executed on the leader node
       """
       RELOCATE DEDUPLICATOR dedup_txns, WINDOW PROCESSOR pair_txns ONTO NODE node-2 IGNORE PREFERENCES;
