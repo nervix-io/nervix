@@ -21,7 +21,8 @@
 //! bound would end the link with every producer on it. So the serving node asks for no batch
 //! larger than a `Submit` frame within its own limit carries, the owning node grants none larger
 //! than one within its bound carries, and the serving node answers a batch above the grant itself,
-//! as the owning node would, without sending it.
+//! as the owning node would, without sending it. Each node's startup preflight checked that both
+//! of its bounds carry a batch beside the frame's envelope, so every link carries one.
 //!
 //! The owning node admits a forwarded batch only once the serving node cleared it: when the
 //! batch's turn comes it sends `Admitting`, and the serving node records that the batch may now be
@@ -153,10 +154,19 @@ impl ClientProducerLinkItem {
 
     /// The largest batch one `Submit` frame carries within a frame bound of `frame_bytes`, or
     /// `None` when the bound cannot hold the frame's envelope and a byte of batch beside it.
-    fn largest_batch_within(frame_bytes: u64) -> Option<NonZeroU64> {
+    pub(super) fn largest_batch_within(frame_bytes: u64) -> Option<NonZeroU64> {
         let envelope: u64 = Self::SUBMIT_ENVELOPE_BYTES.arch_into();
         let batch = frame_bytes.checked_sub(envelope)?;
         NonZeroU64::new(batch)
+    }
+
+    /// The smallest frame bound that carries a batch: a `Submit` frame's envelope and one byte of
+    /// batch beside it.
+    pub(super) fn smallest_submit_frame() -> NonZeroU64 {
+        let envelope: u64 = Self::SUBMIT_ENVELOPE_BYTES.arch_into();
+        NonZeroU64::MIN
+            .checked_add(envelope)
+            .assured("a frame's envelope is the size of one archived frame, far below u64::MAX")
     }
 }
 
@@ -224,9 +234,8 @@ struct LinksInner {
     settings: ClientLinkCapabilities,
     interconnect: Transport,
     local_node: ClusterNodeName,
-    /// The largest batch a `Submit` frame within this node's relay encoded limit carries, or
-    /// `None` when that limit cannot carry one beside the frame's envelope.
-    largest_batch: Option<NonZeroU64>,
+    /// The largest batch a `Submit` frame within this node's relay encoded limit carries.
+    largest_batch: NonZeroU64,
     links: DashMap<ClusterNodeName, LinkHandle, RandomState>,
     /// The key the next forwarded producer takes. Keys are never reused within the process, so a
     /// late frame about a producer can never reach a later one.
@@ -379,19 +388,20 @@ impl OwnerShares {
 }
 
 impl ProducerLinks {
-    /// The links of a node whose relay pool encodes frames of at most `relay_encoded_bytes`.
+    /// The links of a node whose `Submit` frames, within its relay encoded limit, carry batches of
+    /// at most `largest_batch` bytes.
     pub(super) fn new(
         interconnect: Transport,
         local_node: ClusterNodeName,
         settings: ClientLinkCapabilities,
-        relay_encoded_bytes: u64,
+        largest_batch: NonZeroU64,
     ) -> Self {
         Self {
             inner: Arc::new(LinksInner {
                 settings,
                 interconnect,
                 local_node,
-                largest_batch: ClientProducerLinkItem::largest_batch_within(relay_encoded_bytes),
+                largest_batch,
                 links: DashMap::with_hasher(RandomState::default()),
                 next_key: AtomicU64::new(1),
             }),
@@ -406,11 +416,7 @@ impl ProducerLinks {
         owner: &ClusterNodeName,
         mut open: ProducerOpen,
     ) -> Result<OpenedRoute, ClientProducerRefusal> {
-        let Some(largest_batch) = self.inner.largest_batch else {
-            debug!(%owner, "this node's relay encoded limit cannot carry a forwarded batch");
-            return Err(ClientProducerRefusal::NodeCapacityExhausted);
-        };
-        open.max_batch_bytes = open.max_batch_bytes.min(largest_batch);
+        open.max_batch_bytes = open.max_batch_bytes.min(self.inner.largest_batch);
         let key = self.inner.next_key.fetch_add(1, Ordering::Relaxed);
         let (reply, answer) = oneshot::channel();
         let mut command = LinkCommand::Open { key, open, reply };
@@ -1004,16 +1010,14 @@ async fn write_link(
 }
 
 /// Answers the links serving nodes open to attach producers to the client ingestors this node
-/// executes.
+/// executes. Peers rely on this node's committed relay batch bound, so a producer forwarded here is
+/// granted no batch larger than `largest_batch`, what a `Submit` frame within it carries.
 pub(super) fn serve_owner_links(
     interconnect: &Transport,
     runtime: Runtime,
     settings: ClientLinkCapabilities,
+    largest_batch: NonZeroU64,
 ) -> error_stack::Result<(), HandlerRegistrationError> {
-    // Peers rely on this node's committed relay batch bound, so a producer forwarded here is
-    // granted no batch larger than a `Submit` frame within it carries.
-    let committed_bound = interconnect.local_receive_bounds().relay_batch_bytes.get();
-    let largest_batch = ClientProducerLinkItem::largest_batch_within(committed_bound);
     interconnect.register_duplex_handler::<OpenClientProducerLink, _, _>(
         move |context, request, items| {
             let runtime = runtime.clone();
@@ -1074,9 +1078,8 @@ struct OwnerLink {
     /// Where a credit's reservation, which runs on a task of its own so that a wait for memory
     /// never holds up the link's other frames, returns to the link.
     held: mpsc::UnboundedSender<HeldShare>,
-    /// The largest batch a `Submit` frame within this node's committed relay batch bound carries,
-    /// or `None` when that bound cannot carry one beside the frame's envelope.
-    largest_batch: Option<NonZeroU64>,
+    /// The largest batch a `Submit` frame within this node's committed relay batch bound carries.
+    largest_batch: NonZeroU64,
 }
 
 /// One producer the owning side attached for the serving node, with the memory it holds for the
@@ -1195,20 +1198,6 @@ impl OwnerLink {
                 limits,
                 max_batch_bytes,
             } => {
-                let Some(largest_batch) = self.largest_batch else {
-                    debug!(
-                        serving_node = %self.serving_node,
-                        "this node's relay batch bound cannot carry a forwarded batch"
-                    );
-                    return self
-                        .answers
-                        .send(ClientProducerLinkEvent::Refused {
-                            key,
-                            refusal: ClientProducerRefusal::NodeCapacityExhausted,
-                        })
-                        .await
-                        .is_ok();
-                };
                 let (clearance_requests, clearances) = mpsc::unbounded_channel();
                 // One credit carries one batch, and a credit larger than this node's whole intake
                 // pool could never be held here.
@@ -1217,7 +1206,7 @@ impl OwnerLink {
                     .executor()
                     .memory(MemoryClass::Intake)
                     .capacity_bytes;
-                let max_batch_bytes = max_batch_bytes.min(largest_batch);
+                let max_batch_bytes = max_batch_bytes.min(self.largest_batch);
                 let max_batch_bytes = NonZeroU64::new(max_batch_bytes.get().min(intake))
                     .assured("both bounds are non-zero, and the intake pool is never empty");
                 let request = ClientProducerOpenRequest {

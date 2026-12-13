@@ -232,9 +232,8 @@ DomainNotFound = 1 as "DOMAIN_NOT_FOUND",
         SchemaMismatch = 6 as "SCHEMA_MISMATCH",
         TooManyEndpoints = 7 as "TOO_MANY_ENDPOINTS",
         SessionCapacityExhausted = 8 as "SESSION_CAPACITY_EXHAUSTED",
-        NodeCapacityExhausted = 9 as "NODE_CAPACITY_EXHAUSTED",
-        InvalidLimits = 10 as "INVALID_LIMITS",
-        InTransaction = 11 as "IN_TRANSACTION",
+        InvalidLimits = 9 as "INVALID_LIMITS",
+        InTransaction = 10 as "IN_TRANSACTION",
 } }
 
 host_enum! { ReopenReason from ReopenReason {
