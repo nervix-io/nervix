@@ -3159,19 +3159,22 @@ verdict without Docker.
 
 ```bash
 just chaos run acknowledgements --image nervix:al2023 --nodes 3
-just chaos run acknowledgements --image <image of the base revision> --nodes 3 \
-    --expect-failure healthy-row-wrong-count
 ```
 
 Two acknowledged Kafka sources send one small healthy row and one oversized row from different
-topics. Kafka settles each source's read batch independently. The junction collects their rows
-before sending the small row to the healthy relay and attempting the oversized row's route.
+topics. Kafka settles each source's read batch independently. Both rows reach the same junction
+within its collection window. The junction sends the small row to the healthy relay and attempts
+the oversized row's route.
 The oversized relay runs on node 2 with a receive bound smaller than that row, so the grant is
 refused. The small row must reach the Kafka output once while the oversized source retries its
-row. The scenario confirms the refusal and the oversized source's replay before judging the
-output. Its verdict names
-`oversized-grant-not-refused`, `source-replay-not-observed` and `healthy-row-wrong-count`; the
-last symptom includes a missing row, a duplicate row or a row with the wrong identity. The exact
+row. The sources' acknowledgement timeout exceeds the junction's collection window, so a healthy
+row cannot replay merely because it is still waiting in the collector. The scenario confirms the
+refusal, the oversized source's replay and the healthy source's acknowledgement before judging the
+output. This exercises the independent external outcomes; a remote grant refusal does not by
+itself prove that the junction's failed-forward path ran in the same dispatch. Its verdict names
+`oversized-grant-not-refused`, `source-replay-not-observed`, `healthy-source-unacknowledged` and
+`healthy-row-wrong-count`; the last symptom includes a missing row, a duplicate row or a row with
+the wrong identity. The exact
 rows and observations are in `acknowledgements/`, with the verdict copied to
 `results/acknowledgements-progress.json` and `results/symptoms.json`.
 The soak suite includes this scenario as its `acknowledgements` entry.

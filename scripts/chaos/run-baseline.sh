@@ -115,7 +115,7 @@ setup_error() {
 # The symptoms each scenario's verdict can name, which --expect-failure may list. A scenario not
 # named here has a verdict that names none, so it cannot be expected to fail.
 declare -A scenario_verdict_symptoms=(
-    [acknowledgements]='oversized-grant-not-refused source-replay-not-observed healthy-row-wrong-count'
+    [acknowledgements]='oversized-grant-not-refused source-replay-not-observed healthy-source-unacknowledged healthy-row-wrong-count'
     [graceful-stop]='duplicate-records missing-records changed-records unexpected-records
         negative-acknowledgements emitter-failures error-events stop-not-acknowledged
         stop-reported-cut silent-cut'
