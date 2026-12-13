@@ -86,7 +86,24 @@ impl Runtime {
                 && placement.identifier == entity.identifier
                 && placement.unit == unit
         };
-        let final_branch_lru = if entity.kind.is_processor() {
+        let final_branch_lru = if entity.kind == ModelKind::Parametrizer {
+            if source_is_passive {
+                None
+            } else {
+                Some(
+                    self.checkpoint_parametrizer_partition(
+                        &nervix_models::DomainNodeRef::node_in(
+                            domain.clone(),
+                            entity.kind,
+                            entity.identifier.clone(),
+                        ),
+                        unit,
+                    )
+                    .await
+                    .map_err(|error| OwnershipHandoffError::checkpoint(error.to_string()))?,
+                )
+            }
+        } else if entity.kind.is_processor() {
             let commands = {
                 let execution = self.inner.executions.get(domain).ok_or_else(|| {
                     OwnershipHandoffError::checkpoint(format!(

@@ -730,6 +730,9 @@ impl ActiveNode {
     /// The parametrizer whose partition count divides this node into units: none for a node whose
     /// kind a parametrizer's partitions do not divide, or that is unparametrized.
     pub(in crate::registry) fn partition_parametrizer(&self) -> Option<&ParametrizerName> {
+        if let Model::Parametrizer(parametrizer) = self.config.as_ref() {
+            return Some(&parametrizer.name);
+        }
         if !super::unit_placement::UnitLayout::divides_by_partitions(self.kind) {
             return None;
         }
@@ -748,6 +751,7 @@ impl ActiveNode {
         }
 
         let declared_parametrizer = match self.config.as_ref() {
+            Model::Parametrizer(parametrizer) => Some(&parametrizer.name),
             Model::Relay(relay) => relay.parametrization.parametrizer(),
             model => {
                 model_parametrization(model).and_then(|selection| selection.parametrizer_ref())

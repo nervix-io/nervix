@@ -319,6 +319,14 @@ under [Qualification Evidence](#qualification-evidence).
 
 ## Capture On The Owners
 
+A parametrizer partition is a scheduled state owner. Its branch registry is stored as the
+partition's branch-lifecycle checkpoint, including each key's incarnation and last activity.
+A quiesced backup asks the owner for its current registry under the backup publication fence,
+then archives that checkpoint with the other node-owned state. Handoff captures the current
+registry before the old owner releases its unit; a successor restores the checkpoint before it
+accepts new-key place requests. The branch table is reconstructed from this registry rather than
+stored as a second source of truth.
+
 The coordinator sends one capture request, naming the domain, the cut revision and whether the cut
 is quiesced, to every node the committed schedule names as the primary of a placement whose state
 the archive captures: a WASM guest save, Kafka domain offsets, the branch lifecycle of an ingestor,
@@ -537,7 +545,8 @@ storage job, in blocks of the node's bulk chunk, under a bulk charge of exactly 
 the share its conversion holds.
 
 Unless the restore is `WITHOUT STATE`, preparation then converts state as installation will: every
-archived branch key is checked against the parametrization its restored entity declares, and every
+archived branch key, including a parametrizer partition owner's registry key, is checked against
+the parametrization its restored entity declares, and every
 materialized relay, deduplicator keyspace and window is converted under the shapes the restored
 models give it, and the converted files are dropped. A dry run runs the same conversion, so a dry
 run that succeeds plans an archive whose state installs. [Archived Branch

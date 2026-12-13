@@ -6,6 +6,7 @@
 use std::time::Duration;
 
 use ahash::HashMap;
+use nervix_interconnect::BranchTableEntryWire;
 use nervix_models::{
     CommandExecutionReference, CreateSchema, ModelKind, ModelName, NodeRef, ParseAsType, RelayName,
     SchemaField,
@@ -22,6 +23,7 @@ use nervix_primitives::{
 use super::*;
 use crate::{
     runtime::{
+        parametrizer_partition::BranchTableView,
         processor_wasm_state_reset::processor_reset_target_keys,
         scheduled_node::ScheduledNodeHandoffError,
     },
@@ -62,6 +64,7 @@ fn reset_target_keys_enforce_processor_kind_parametrization_and_fingerprint() {
         &instances,
         WasmStateResetScope::Unparametrized,
         None,
+        None,
     )
     .expect_err("a non-WASM processor cannot accept a WASM state reset");
     assert!(matches!(
@@ -76,23 +79,69 @@ fn reset_target_keys_enforce_processor_kind_parametrization_and_fingerprint() {
         &instances,
         WasmStateResetScope::Unparametrized,
         None,
+        None,
     )
     .expect("an unparametrized reset must select the singleton instance");
     assert_eq!(targets, vec![None]);
 
     let parametrized = reset_target_template(ModelKind::WasmProcessor, true);
-    let targets =
-        processor_reset_target_keys(&processor, &parametrized, &instances, alpha_scope, None)
-            .expect("a published branch scope may recover without its original branch key fields");
+    let targets = processor_reset_target_keys(
+        &processor,
+        &parametrized,
+        &instances,
+        alpha_scope,
+        None,
+        None,
+    )
+    .expect("an unpublished reset selects only the processor's active branches");
     assert!(targets.is_empty());
 
     let beta = string_branch_key("tenant", "beta").expect("the fixture branch key must be present");
+    let owner_view = BranchTableView::replace_from_wire(
+        named("node-1"),
+        1,
+        vec![
+            BranchTableEntryWire {
+                key: BranchKey::to_remote_key(&Some(alpha.clone())),
+                incarnation: 1,
+                draining: false,
+            },
+            BranchTableEntryWire {
+                key: BranchKey::to_remote_key(&Some(beta.clone())),
+                incarnation: 2,
+                draining: true,
+            },
+        ],
+    )
+    .expect("the owner view must decode its two branch keys");
+    let targets = processor_reset_target_keys(
+        &processor,
+        &parametrized,
+        &instances,
+        alpha_scope,
+        None,
+        Some(&owner_view),
+    )
+    .expect("a published reset recovers its key from the owner when the local branch is absent");
+    assert_eq!(targets, vec![Some(alpha.clone())]);
+    let targets = processor_reset_target_keys(
+        &processor,
+        &parametrized,
+        &instances,
+        WasmStateResetScope::AllBranches,
+        None,
+        Some(&owner_view),
+    )
+    .expect("a published all-branches reset follows the owner's live branches");
+    assert_eq!(targets, vec![Some(alpha.clone())]);
+
     let error = processor_reset_target_keys(
         &processor,
         &parametrized,
         &instances,
         alpha_scope,
         Some(beta),
+        Some(&owner_view),
     )
     .expect_err("branch key fields must match the selected branch fingerprint");
     assert!(matches!(

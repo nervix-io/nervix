@@ -228,9 +228,8 @@ pub(super) struct BranchTemplate {
     pub(super) root_relay: RelayName,
     pub(super) parametrizer: Option<ParametrizerName>,
     pub(super) branch_ttl: Option<Duration>,
-    /// The most branches this unit keeps: its partition's share of the parametrizer's
-    /// `MAX BRANCHES`. A route, which sees keys of every partition, keeps none of its own and
-    /// applies its `IngestorRouteTemplate::branch_limit` instead.
+    /// The resolved branch share carried by a processor plan. The scheduled parametrizer
+    /// partition owns the limit decision; a processor uses this only to refresh its plan.
     pub(super) branch_max_branches: Option<NonZeroUsize>,
     pub(super) relays: HashMap<RelayName, RelayProcessorRelayTemplate>,
     pub(super) processors: HashMap<ModelName, RelayProcessorTemplate>,
@@ -245,9 +244,6 @@ pub(super) struct IngestorRouteTemplate {
     pub(super) branch: BranchTemplate,
     pub(super) ack_boundary: BranchAckBoundary,
     pub(super) flush_policy: RuntimeFlushPolicy,
-    /// The parametrizer's `MAX BRANCHES` as the route divides it among the partitions of the keys
-    /// it constructs; none for an unparametrized route.
-    pub(super) branch_limit: Option<super::route_branch_shares::RouteBranchLimit>,
 }
 
 #[derive(Debug, Clone)]
