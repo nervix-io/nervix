@@ -2321,6 +2321,16 @@ scenario = "A survivor receives replacement clock ticks while its own runtime pr
 selections = ["deloxide", "deloxide-order"]
 
 [[workload]]
+coverage = "A clock move refused while a backup holds the domain. The conflict wait reads the mutation under the tracked consensus store lock. The applied-state notification and subsequent wait are asynchronous."
+examples = 1
+feature = "tests/features/runtime/domain_clock_write_readiness.feature"
+id = "scenario.clock-takeover-after-backup"
+invariant = "After the owner goes away during a backup, a surviving node delivers increasing ticks for the same clock once the backup releases the domain."
+invocation = "scenarios"
+scenario = "A surviving node takes over the clock after a backup releases its domain"
+selections = ["deloxide", "deloxide-order"]
+
+[[workload]]
 coverage = "Restore staging quota, reclamation and retry across restart."
 examples = 2
 feature = "tests/features/cluster/backup_staging.feature"
@@ -3471,6 +3481,16 @@ id = "stress.backup-lease-release-recovery"
 invariant = "A refused first-domain mutation lease release leaves the admitted backup recoverable under its original reference, and the recovered archive contains both quiesced domain cuts on one and three nodes."
 invocation = "stress-restore-scenarios"
 scenario = "A cluster backup recovers a first-domain lease release refused by a lapsed leader lease on <cluster_size> nodes"
+selections = ["deloxide-stress-restore"]
+
+[[workload]]
+coverage = "Under scheduling stress: a clock move refused while a backup holds the domain. The conflict wait reads the mutation under the tracked consensus store lock and uses asynchronous applied-state notifications."
+examples = 1
+feature = "tests/features/runtime/domain_clock_write_readiness.feature"
+id = "stress.clock-takeover-after-backup"
+invariant = "After the owner goes away during a backup, a surviving node delivers increasing ticks for the same clock once the backup releases the domain."
+invocation = "stress-restore-scenarios"
+scenario = "A surviving node takes over the clock after a backup releases its domain"
 selections = ["deloxide-stress-restore"]
 
 [[workload]]
@@ -4750,6 +4770,8 @@ workloads = [
 gap = "The listed workloads reach the consensus store's tracked locks and dispatch its persistence operations through the store-owned FIFO lane. The execution owner's workers.rs entry accounts for that lane's queue lock. Ordering of concurrently admitted batches is checked via Shuttle."
 path = "crates/consensus/src/storage.rs"
 workloads = [
+  "scenario.clock-takeover-after-backup",
+  "stress.clock-takeover-after-backup",
   "scenario.entity-label-publication-4",
   "scenario.entity-label-publication-5",
   "scenario.entity-label-publication-6",
