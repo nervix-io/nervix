@@ -331,7 +331,7 @@ impl<'a> PeerRetry<'a> {
                 error = %format_args!("{error:#}"),
                 "a request that failed on the way is sent again"
             );
-            let waited = wait_to_send_again(
+            let next = wait_to_send_again(
                 subscription,
                 &sent,
                 self.class,
@@ -340,7 +340,7 @@ impl<'a> PeerRetry<'a> {
                 self.ended(),
             )
             .await;
-            if let Err(end) = waited {
+            if let NextSend::Ended(end) = next {
                 return Err(error.attach_printable(end));
             }
         }
@@ -380,6 +380,15 @@ impl<'a> PeerRetry<'a> {
     }
 }
 
+/// What a wait between two sends of a retried request came to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NextSend {
+    /// The request is sent again now.
+    Now,
+    /// The retries end, for this reason, without sending the request again.
+    Ended(RetryEnd),
+}
+
 /// What ended a wait between two sends of a retried request.
 enum Woken {
     /// The link changed: read it again.
@@ -391,7 +400,7 @@ enum Woken {
 /// Waits until a request that failed after the link `sent` was read should be sent again: at once
 /// when a connection of `class` was established since, once one is while none can carry the
 /// request, and otherwise after the next pause of `backoff` while the link stays. `ended` resolves
-/// with what ends the retries, and ends the wait unanswered when it comes first.
+/// with what ends the retries; when it comes first, the wait comes to [`NextSend::Ended`] with it.
 pub(crate) async fn wait_to_send_again(
     subscription: &mut watch::Receiver<MemberLink>,
     sent: &MemberLink,
@@ -399,7 +408,7 @@ pub(crate) async fn wait_to_send_again(
     backoff: &mut RetryBackoff,
     options: &TransportOptions,
     ended: impl Future<Output = RetryEnd>,
-) -> Result<(), RetryEnd> {
+) -> NextSend {
     let mut ended = std::pin::pin!(ended);
     let mut due = None;
     loop {
@@ -412,7 +421,7 @@ pub(crate) async fn wait_to_send_again(
             // A connection came after the request was sent: it goes at once, and the pauses
             // start again from the first delay.
             backoff.reset();
-            return Ok(());
+            return NextSend::Now;
         } else if due.is_none() {
             // The connection that carried the failure is still there: the request waits out the
             // next pause while that link stays.
@@ -439,17 +448,17 @@ pub(crate) async fn wait_to_send_again(
         };
         let woken = nervix_primitives::select! {
             biased;
-            end = &mut ended => return Err(end),
+            end = &mut ended => return NextSend::Ended(end),
             changed = subscription.changed() => {
                 if changed.is_err() {
-                    return Err(RetryEnd::TransportStopped);
+                    return NextSend::Ended(RetryEnd::TransportStopped);
                 }
                 Woken::LinkChanged
             }
             () = pause => Woken::Due,
         };
         if let Woken::Due = woken {
-            return Ok(());
+            return NextSend::Now;
         }
     }
 }

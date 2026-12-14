@@ -23,7 +23,7 @@ use nervix_primitives::{
     time::{Instant, timeout},
 };
 
-use super::{RetryBackoff, RetryEnd, wait_to_send_again};
+use super::{NextSend, RetryBackoff, RetryEnd, wait_to_send_again};
 use crate::{
     PoolClass, RemoteRequestFailure, RequestError, TransportError, TransportOptions,
     connection::{MemberLink, MemberLinks},
@@ -104,8 +104,11 @@ async fn a_request_whose_link_is_down_waits_with_no_timer_and_goes_at_once_when_
     );
     member.establish(CLASS);
     let returned = Instant::now();
-    wait.await
-        .assured("the link's return sends the request again");
+    assert_eq!(
+        wait.await,
+        NextSend::Now,
+        "the link's return sends the request again"
+    );
     assert_eq!(returned.elapsed(), Duration::ZERO);
 }
 
@@ -120,7 +123,7 @@ async fn a_request_failing_over_a_link_that_stays_waits_pauses_doubling_to_the_c
     for pause in expected {
         let sent = *subscription.borrow_and_update();
         let started = Instant::now();
-        wait_to_send_again(
+        let next = wait_to_send_again(
             &mut subscription,
             &sent,
             CLASS,
@@ -128,8 +131,8 @@ async fn a_request_failing_over_a_link_that_stays_waits_pauses_doubling_to_the_c
             &options,
             never(),
         )
-        .await
-        .assured("the pause passes");
+        .await;
+        assert_eq!(next, NextSend::Now, "the pause passes");
         assert_eq!(started.elapsed(), pause);
     }
 }
@@ -141,7 +144,7 @@ async fn a_connection_established_during_the_pause_sends_at_once_and_restarts_th
     let options = TransportOptions::default();
     let mut backoff = RetryBackoff::new(&options);
     let sent = *subscription.borrow_and_update();
-    wait_to_send_again(
+    let next = wait_to_send_again(
         &mut subscription,
         &sent,
         CLASS,
@@ -149,8 +152,8 @@ async fn a_connection_established_during_the_pause_sends_at_once_and_restarts_th
         &options,
         never(),
     )
-    .await
-    .assured("the first pause passes");
+    .await;
+    assert_eq!(next, NextSend::Now, "the first pause passes");
 
     let sent = *subscription.borrow_and_update();
     {
@@ -171,14 +174,17 @@ async fn a_connection_established_during_the_pause_sends_at_once_and_restarts_th
         );
         member.establish(CLASS);
         let established = Instant::now();
-        wait.await
-            .assured("a new connection sends the request again");
+        assert_eq!(
+            wait.await,
+            NextSend::Now,
+            "a new connection sends the request again"
+        );
         assert_eq!(established.elapsed(), Duration::ZERO);
     }
 
     let sent = *subscription.borrow_and_update();
     let started = Instant::now();
-    wait_to_send_again(
+    let next = wait_to_send_again(
         &mut subscription,
         &sent,
         CLASS,
@@ -186,8 +192,8 @@ async fn a_connection_established_during_the_pause_sends_at_once_and_restarts_th
         &options,
         never(),
     )
-    .await
-    .assured("the pause passes");
+    .await;
+    assert_eq!(next, NextSend::Now, "the pause passes");
     assert_eq!(started.elapsed(), Duration::from_millis(200));
 }
 
@@ -215,7 +221,7 @@ async fn a_change_of_another_class_keeps_the_pause() {
     );
 
     member.establish(PoolClass::Relay);
-    wait.await.assured("the pause passes");
+    assert_eq!(wait.await, NextSend::Now, "the pause passes");
     assert_eq!(started.elapsed(), Duration::from_millis(200));
 }
 
@@ -248,8 +254,11 @@ async fn a_link_lost_during_the_pause_drops_the_timer_until_the_link_returns() {
     );
     member.establish(CLASS);
     let returned = Instant::now();
-    wait.await
-        .assured("the link's return sends the request again");
+    assert_eq!(
+        wait.await,
+        NextSend::Now,
+        "the link's return sends the request again"
+    );
     assert_eq!(returned.elapsed(), Duration::ZERO);
 }
 
@@ -284,7 +293,7 @@ async fn what_ends_the_retries_ends_the_wait_whether_or_not_a_pause_runs() {
                 .is_err()
         );
         stop.cancel();
-        assert_eq!(wait.await, Err(RetryEnd::CallerStopped));
+        assert_eq!(wait.await, NextSend::Ended(RetryEnd::CallerStopped));
         member.establish(CLASS);
     }
 }

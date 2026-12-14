@@ -29,7 +29,7 @@ use crate::{
     PoolClass, TransportOptions,
     observation::TransportObservations,
     request::RequestState,
-    retry::{RetryBackoff, RetryEnd, until_usable, wait_to_send_again},
+    retry::{NextSend, RetryBackoff, RetryEnd, until_usable, wait_to_send_again},
 };
 
 const CLASS: PoolClass = PoolClass::Management;
@@ -100,7 +100,7 @@ fn a_connection_established_around_the_wait_sends_the_request_again() {
                 let sent = MemberLink::default();
                 let options = TransportOptions::default();
                 let mut backoff = RetryBackoff::new(&options);
-                wait_to_send_again(
+                let next = wait_to_send_again(
                     &mut subscription,
                     &sent,
                     CLASS,
@@ -108,8 +108,12 @@ fn a_connection_established_around_the_wait_sends_the_request_again() {
                     &options,
                     std::future::pending(),
                 )
-                .await
-                .assured("nothing ends these retries but the link's return");
+                .await;
+                assert_eq!(
+                    next,
+                    NextSend::Now,
+                    "nothing ends these retries but the link's return"
+                );
                 assert!(
                     slot.connected.load(Ordering::SeqCst),
                     "the request was sent again before a connection was established"
@@ -164,11 +168,11 @@ fn a_member_leaving_ends_a_request_waiting_for_its_link() {
                 )
                 .await;
                 match waited {
-                    Ok(()) => assert!(
+                    NextSend::Now => assert!(
                         slot.connected.load(Ordering::SeqCst),
                         "the request was sent again before a connection was established"
                     ),
-                    Err(end) => {
+                    NextSend::Ended(end) => {
                         assert_eq!(end, RetryEnd::MemberLeft);
                         assert!(
                             !requests.target_is_live(&member),
