@@ -1064,8 +1064,12 @@ jaq-std = { git = "https://github.com/nervix-io/jaq.git", rev = "6459f05f7d47458
 panic = "unwind"
 
 # Loom's coordinator has a fixed coroutine stack before it can start our larger model stacks.
-# Reduce instrumented allocation frames while retaining the dev profile's diagnostics and checks.
+# Reduce instrumented allocation frames while retaining the dev profile's checks. Debug info is
+# off: with it, rustc needs more than the CI runner's 31.5 GB to build the nervix-server lib test,
+# and without it about 15.5 GB. A failure still keeps its Loom checkpoint for `test-loom-replay`;
+# set `CARGO_PROFILE_LOOM_DEBUG` for a local build that needs debug info.
 [profile.loom]
+debug = 0
 debug-assertions = true
 inherits = "dev"
 opt-level = 1
