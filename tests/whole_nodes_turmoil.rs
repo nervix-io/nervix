@@ -105,6 +105,39 @@ fn whole_nodes_replay_partition_restart_and_leader_loss_during_relocation() {
 }
 
 #[test]
+fn whole_nodes_end_drain_questions_through_membership_leadership_or_the_ceiling() {
+    for (fault, plan) in [
+        (
+            DrainFault::Partition,
+            "partition the former owner after it accepts the drain question",
+        ),
+        (
+            DrainFault::Restart,
+            "restart the former owner with the drain question outstanding",
+        ),
+        (
+            DrainFault::LeaderLoss,
+            "crash the coordinator with a drain question outstanding",
+        ),
+        (
+            DrainFault::Ceiling,
+            "keep the participant live but delay its answer past the gate ceiling",
+        ),
+    ] {
+        Scenario {
+            name: plan,
+            fault_plan: plan,
+            seeds: &[41],
+        }
+        .check(configuration, |run| {
+            Fixture::new()
+                .assured("the simulation provisions node directories and certificates")
+                .run(run, Check::Drain(fault))
+        });
+    }
+}
+
+#[test]
 fn whole_nodes_reassign_a_clock_when_a_lease_recovers_or_a_new_leader_wins() {
     Scenario {
         name: "clock moves follow recovered write readiness",
@@ -206,11 +239,20 @@ struct Fixture {
 enum Check {
     Start,
     Disrupt,
+    Drain(DrainFault),
     ClockWrite,
     Resources,
     ResourceJoin,
     ForwardedConsumers,
     Placement,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DrainFault {
+    Partition,
+    Restart,
+    LeaderLoss,
+    Ceiling,
 }
 
 enum Fault {
@@ -344,6 +386,7 @@ impl Fixture {
         match check {
             Check::Start | Check::ForwardedConsumers => run.simulate(setup),
             Check::Disrupt
+            | Check::Drain(_)
             | Check::ClockWrite
             | Check::Resources
             | Check::ResourceJoin
@@ -500,7 +543,7 @@ async fn exercise(
             return forwarded_consumers_plan(trace, &first, &second).await;
         }
         Check::Placement => return placement_fault_plan(trace, faults, pauses, leader).await,
-        Check::Start | Check::Disrupt => {}
+        Check::Start | Check::Disrupt | Check::Drain(_) => {}
     }
     let initial_leader = host_name(&leader)?;
     command(&first, &format!("CORDON NODE {initial_leader};")).await?;
@@ -534,8 +577,13 @@ async fn exercise(
             format!("{name} served cluster status and graph state"),
         );
     }
-    if check == Check::Disrupt {
-        return fault_plan(trace, sessions, faults, pauses, leader, owner).await;
+    match check {
+        Check::Disrupt => return fault_plan(trace, sessions, faults, pauses, leader, owner).await,
+        Check::Drain(fault) => {
+            return entity_drain_fault_plan(trace, &first, faults, pauses, leader, owner, fault)
+                .await;
+        }
+        _ => {}
     }
     check_session_response_date(NODES[0]).await?;
     trace.record(
@@ -1443,6 +1491,126 @@ async fn request(faults: &mpsc::Sender<FaultRequest>, fault: Fault) -> io::Resul
         .await
         .map_err(|_| io::Error::other("the fault controller ended"))?;
     acknowledgement.await.map_err(io::Error::other)
+}
+
+async fn entity_drain_fault_plan(
+    trace: SemanticTrace,
+    observer: &Client,
+    faults: mpsc::Sender<FaultRequest>,
+    pauses: ConfiguredFaultInjection,
+    leader: ClusterNodeName,
+    owner: ClusterNodeName,
+    fault: DrainFault,
+) -> io::Result<()> {
+    let coordinator = host_name(&leader)?;
+    let source = host_name(&owner)?;
+    let destination = NODES
+        .into_iter()
+        .find(|node| *node != coordinator && *node != source)
+        .assured("a third node is available to receive the state");
+    assert_ne!(
+        source, coordinator,
+        "this question crosses a real interconnect"
+    );
+    if fault == DrainFault::Ceiling {
+        command(observer, "ALTER CLUSTER SET ENTITY_GATE_DEADLINE = 5s;").await?;
+    }
+    let client = ready(coordinator).await?;
+    client.set_domain(Some(domain())).await;
+    let command_text =
+        format!("RELOCATE DEDUPLICATOR dedupe ONTO NODE {destination} IGNORE PREFERENCES;");
+    let relocation = client.prepare_execution(command_text).await;
+    let original = relocation.clone();
+    let domain = domain();
+    pauses.pause_entity_drain_on(owner.clone(), domain.clone());
+    let started = Instant::now();
+    let moving = AbortOnDropHandle::new(spawn(
+        async move { client.execute_prepared(&original).await },
+    ));
+    timeout(READY, pauses.wait_for_entity_drain_pause(&owner, &domain))
+        .await
+        .map_err(|_| io::Error::other("the former owner did not receive the drain question"))?;
+    trace.record(
+        "observer",
+        format!("the drain question is held on {source}"),
+    );
+
+    match fault {
+        DrainFault::Partition => request(&faults, Fault::Partition(source)).await?,
+        DrainFault::Restart => {
+            request(&faults, Fault::Crash(source)).await?;
+            request(&faults, Fault::Restart(source)).await?;
+        }
+        DrainFault::LeaderLoss => {
+            request(&faults, Fault::Crash(coordinator)).await?;
+            moving.abort();
+            let _ = moving.await;
+            pauses.release_entity_drain_pause(&owner, &domain);
+            let survivor = ready(source).await?;
+            survivor.set_domain(Some(domain)).await;
+            let elected = observe_leader(&survivor, Some(&leader)).await?;
+            trace.record(
+                "observer",
+                format!("leader {elected} can answer the original move"),
+            );
+            let outcome = timeout(READY, survivor.execute_prepared(&relocation))
+                .await
+                .map_err(|_| io::Error::other("the surviving nodes did not answer the move"))?
+                .map_err(|report| io::Error::other(report.into_error()))?;
+            assert!(
+                outcome.succeeded(),
+                "the surviving nodes answered: {}",
+                outcome.message
+            );
+            let destination = destination
+                .parse()
+                .assured("the fixture's destination is a node name");
+            wait_for_state(&survivor, Some(&destination)).await?;
+            return Ok(());
+        }
+        DrainFault::Ceiling => {}
+    }
+
+    let outcome = timeout(READY, moving)
+        .await
+        .map_err(|_| io::Error::other("the coordinator did not answer the interrupted move"))?
+        .map_err(io::Error::other)?
+        .map_err(|report| io::Error::other(report.into_error()))?;
+    assert!(
+        !outcome.succeeded(),
+        "the coordinator did not hear that the former owner drained"
+    );
+    match fault {
+        DrainFault::Ceiling => {
+            assert!(started.elapsed() >= Duration::from_secs(5));
+            assert!(
+                outcome.message.contains("timed out draining domain"),
+                "{}",
+                outcome.message
+            );
+            assert!(
+                outcome.message.contains(&format!("pending_node={source}")),
+                "{}",
+                outcome.message
+            );
+        }
+        DrainFault::Partition | DrainFault::Restart => {
+            assert!(
+                outcome
+                    .message
+                    .contains("became unavailable during ownership handoff"),
+                "{}",
+                outcome.message
+            );
+        }
+        DrainFault::LeaderLoss => unreachable!("the replacement coordinator answers above"),
+    }
+    trace.record("observer", outcome.message);
+    pauses.release_entity_drain_pause(&owner, &domain);
+    if fault == DrainFault::Partition {
+        request(&faults, Fault::Repair(source)).await?;
+    }
+    Ok(())
 }
 
 fn host_name(node: &ClusterNodeName) -> io::Result<&'static str> {

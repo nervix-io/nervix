@@ -54,7 +54,7 @@ const SETTINGS_HEADINGS: [&str; 22] = [
 ];
 
 /// Every setting the settings groups declare, by the name its definition gives it.
-const SETTING_NAMES: [&str; 246] = [
+const SETTING_NAMES: &[&str] = &[
     "runtime-delivery-capacity",
     "runtime-ingest-group-max-rows",
     "runtime-ingest-group-idle-flush",
@@ -224,7 +224,6 @@ const SETTING_NAMES: [&str; 246] = [
     "public-listener-tcp-keepalive-probe-count",
     "ownership-forced-recovery-budget",
     "ownership-handoff-poll-interval",
-    "entity-gate-poll-interval",
     "domain-drain-poll-interval",
     "runtime-readiness-propagation-bound",
     "outward-tls-cipher-suites",
@@ -558,7 +557,10 @@ fn every_settings_option_is_named_by_its_definition_and_read_from_its_environmen
         names.insert(name);
     }
 
-    assert_eq!(names, SETTING_NAMES.into_iter().collect::<BTreeSet<_>>());
+    assert_eq!(
+        names,
+        SETTING_NAMES.iter().copied().collect::<BTreeSet<_>>()
+    );
 }
 
 #[test]
@@ -826,7 +828,7 @@ fn every_node_setting_a_connector_declaration_names_is_a_settings_option() {
         "connector declarations name node settings, so this check is not vacuous"
     );
 
-    let options: BTreeSet<&str> = SETTING_NAMES.into_iter().collect();
+    let options: BTreeSet<&str> = SETTING_NAMES.iter().copied().collect();
     let undeclared: Vec<&str> = named.difference(&options).copied().collect();
     assert!(
         undeclared.is_empty(),

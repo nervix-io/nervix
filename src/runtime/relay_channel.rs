@@ -1082,7 +1082,7 @@ enum RelayDeliveryOutcome {
 }
 
 /// Counts one publisher as waiting for admission until its wait returns or is cancelled.
-struct RelayAdmissionWait<'fanout, T> {
+pub(super) struct RelayAdmissionWait<'fanout, T> {
     fanout: &'fanout RelayFanout<T>,
 }
 
@@ -1211,6 +1211,11 @@ impl<T> RelayBroadcast<T> {
 
     pub(in crate::runtime) fn capacity(&self) -> usize {
         self.fanout.capacity.load(Ordering::Acquire)
+    }
+
+    /// A drain watches the room consumers return through the same signal as waiting publishers.
+    pub(super) fn observe_releases(&self) -> RelayAdmissionWait<'_, T> {
+        RelayAdmissionWait::begin(&self.fanout)
     }
 
     #[cfg(test)]
@@ -1702,6 +1707,22 @@ impl<T: Clone> RelayConsumerQueue<T> {
 }
 
 impl<'fanout, T> RelayAdmissionWait<'fanout, T> {
+    pub(super) fn signal(&self) -> &Notify {
+        &self.fanout.admission
+    }
+
+    /// Publish the drain's registration to consumers that return admission after this read,
+    /// and acquire any returns that completed earlier so the following count loads see them.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(reason = "the published registration iterator visits only relay queues")
+    )]
+    pub(super) fn synchronize(&self) {
+        for consumer in self.fanout.consumers.load().all() {
+            consumer.admitted.fetch_add(0, Ordering::AcqRel);
+        }
+    }
+
     /// Counts one publisher as waiting. Relaxed: the publisher's read-modify-write of a consumer's
     /// admission count, which follows in program order, releases the raised count to every
     /// consumer whose return of an admission comes after it.

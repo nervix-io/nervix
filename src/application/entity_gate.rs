@@ -17,25 +17,31 @@
     )
 )]
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use arch_into::ArchInto;
 use error_stack::{Report, ResultExt as _};
+use futures_util::{StreamExt as _, future::BoxFuture, stream::FuturesUnordered};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_consensus::LeaderTenure;
+#[cfg(test)]
+use nervix_interconnect::RemoteOperationSubject;
 use nervix_interconnect::{
     DomainDrainStatusEnvelope, DomainDrainStatusRequest as RemoteDomainDrainStatusRequest,
-    EmitterPublishingDrainStateEnvelope, EmitterPublishingDrainStatusEnvelope,
-    EntityDrainStatusEnvelope, EntityDrainStatusRequest as RemoteEntityDrainStatusRequest,
-    EntityGatePurpose, EntityGateReleaseRequest as RemoteEntityGateReleaseRequest,
+    EmitterPublishingDrainStateEnvelope, EmitterPublishingDrainStatusEnvelope, EntityDrainRequest,
+    EntityDrainStatusEnvelope, EntityGatePurpose,
+    EntityGateReleaseRequest as RemoteEntityGateReleaseRequest,
     EntityGateRequest as RemoteEntityGateRequest, ExchangeDeadline, RemoteOperationFailure,
-    RemoteOperationSubject, RequestError,
+    RequestError,
 };
 use nervix_models::{
     ClusterNodeName, CoordinationIdentity, DomainName, EntityGateTargets, ModelKind,
     PauseRequirement, QuiesceSubgraph, RelayName, UnitKind,
 };
-use nervix_primitives::time::{interval, sleep, sleep_until};
+use nervix_primitives::{
+    sync::watch,
+    time::{sleep, sleep_until},
+};
 use tracing::{debug, warn};
 
 use super::{
@@ -43,7 +49,10 @@ use super::{
     session_service::SessionServiceImpl,
     transaction::{QuiescenceAttempt, TransactionStepImpactRecorder},
 };
-use crate::runtime::EntityGateLease;
+use crate::runtime::{EntityDrainStatus, EntityGateLease, HeldEntityDrain};
+
+mod drain_exchange;
+pub(super) use drain_exchange::EntityDrainPeers;
 
 #[derive(Debug, Clone, Copy, strum::Display)]
 pub(in crate::application) enum EntityGateControlOperation {
@@ -315,14 +324,84 @@ pub(in crate::application) struct ClusterEntityGateScope<'a> {
     pub(in crate::application) participants: EntityGateParticipants<'a>,
 }
 
-#[derive(Clone, Copy)]
-struct EntityGateStatusQuery<'a> {
-    coordination: &'a CoordinationIdentity,
-    domain: &'a DomainName,
-    relays: &'a [RelayName],
-    targets: &'a EntityGateTargets,
+type EntityDrainAnswer<'a> = (
+    &'a ClusterNodeName,
+    Result<(), Report<EntityGateControlError>>,
+);
+
+fn empty_drain_status() -> EntityDrainStatusEnvelope {
+    EntityDrainStatusEnvelope {
+        buffered_relay_batches: 0,
+        node_work_items: 0,
+        outstanding_acks: 0,
+        emitter_publishing: Vec::new(),
+    }
+}
+
+fn entity_drain_timeout(
+    domain: &DomainName,
     purpose: EntityGatePurpose,
-    deadline: nervix_primitives::time::Instant,
+    forced_node: Option<&ClusterNodeName>,
+    pending: &BTreeMap<&ClusterNodeName, watch::Receiver<Option<EntityDrainStatusEnvelope>>>,
+) -> Result<(), Report<DomainAlterError>> {
+    let sampled = pending
+        .iter()
+        .find_map(|(node, status)| match status.borrow().as_ref() {
+            Some(status) if !status.is_drained() => Some((*node, status.clone())),
+            _ => None,
+        });
+    let (node, status) = match sampled {
+        Some(sample) => sample,
+        None => {
+            let Some(node) = pending.keys().next().copied().or(forced_node) else {
+                return Ok(());
+            };
+            (node, empty_drain_status())
+        }
+    };
+    Err(Report::new(DomainAlterError::EntityQuiesceTimeout {
+        domain: domain.clone(),
+        operation: purpose.operation_name(),
+        pending_node: node.clone(),
+        buffered_relay_batches: status.buffered_relay_batches.arch_into(),
+        node_work_items: status.node_work_items.arch_into(),
+        outstanding_acks: status.outstanding_acks.arch_into(),
+        emitter_publishing: emitter_publishing_drain_summary(&status.emitter_publishing),
+    }))
+}
+
+fn former_owner_unavailable(
+    domain: &DomainName,
+    purpose: EntityGatePurpose,
+    node: &ClusterNodeName,
+    source: Option<Report<EntityGateControlError>>,
+) -> Report<DomainAlterError> {
+    let reason = format!("former owner '{node}' became unavailable during ownership handoff");
+    let context = DomainAlterError::EntityGate {
+        domain: domain.clone(),
+        operation: purpose.operation_name(),
+        reason: match &source {
+            Some(error) => format!("{reason}: {error}"),
+            None => reason,
+        },
+    };
+    match source {
+        Some(error) => error.change_context(context),
+        None => Report::new(context),
+    }
+}
+
+fn entity_drain_status_envelope(status: EntityDrainStatus) -> EntityDrainStatusEnvelope {
+    EntityDrainStatusEnvelope {
+        buffered_relay_batches: status.buffered_relay_batches.arch_into(),
+        node_work_items: status.node_work_items.arch_into(),
+        outstanding_acks: status.outstanding_acks.arch_into(),
+        emitter_publishing: status
+            .emitter_publishing
+            .into_iter()
+            .map(emitter_publishing_drain_status_envelope)
+            .collect(),
+    }
 }
 
 impl ClusterEntityGate {
@@ -465,6 +544,7 @@ impl SessionServiceImpl {
             })
     }
 
+    #[cfg(test)]
     pub(in crate::application) fn local_entity_drain_status(
         &self,
         coordination: &CoordinationIdentity,
@@ -489,17 +569,28 @@ impl SessionServiceImpl {
                         domain: domain.clone(),
                     })
             })?;
-        let emitter_publishing = status
-            .emitter_publishing
-            .into_iter()
-            .map(emitter_publishing_drain_status_envelope)
-            .collect();
-        Ok(EntityDrainStatusEnvelope {
-            buffered_relay_batches: status.buffered_relay_batches.arch_into(),
-            node_work_items: status.node_work_items.arch_into(),
-            outstanding_acks: status.outstanding_acks.arch_into(),
-            emitter_publishing,
-        })
+        Ok(entity_drain_status_envelope(status))
+    }
+
+    async fn answer_local_entity_drain(
+        &self,
+        hold: HeldEntityDrain,
+        mut observe: impl FnMut(EntityDrainStatusEnvelope),
+    ) -> Result<EntityDrainStatusEnvelope, RemoteOperationFailure> {
+        self.inner
+            .runtime
+            .drain_held_entity_gate(
+                hold,
+                |purpose, coordination, domain| {
+                    if purpose == EntityGatePurpose::OwnershipHandoff {
+                        self.require_leading_coordinator(coordination, domain)?;
+                    }
+                    Ok(())
+                },
+                |status| observe(entity_drain_status_envelope(status)),
+            )
+            .await
+            .map(entity_drain_status_envelope)
     }
 
     #[cfg(feature = "testing")]
@@ -661,62 +752,48 @@ impl SessionServiceImpl {
         )
     }
 
-    async fn entity_drain_status_on_node(
+    async fn ask_entity_drain(
         &self,
-        node_id: &ClusterNodeName,
-        query: EntityGateStatusQuery<'_>,
+        node: &ClusterNodeName,
+        request: &EntityDrainRequest,
+        mut observe: impl FnMut(EntityDrainStatusEnvelope) + Send,
     ) -> error_stack::Result<EntityDrainStatusEnvelope, EntityGateControlError> {
-        let EntityGateStatusQuery {
-            coordination,
-            domain,
-            relays,
-            targets,
-            purpose,
-            deadline,
-        } = query;
-        if node_id == self.inner.consensus.local_node_id() {
-            let status = self
-                .local_entity_drain_status(coordination, domain, relays, targets, purpose)
-                .map_err(|failure| {
-                    Report::new(EntityGateControlError::Remote {
-                        operation: EntityGateControlOperation::EntityDrainStatus,
-                        failure,
-                    })
-                })?;
-            if status.buffered_relay_batches != 0
-                || status.node_work_items != 0
-                || status.outstanding_acks != 0
-            {
-                self.inner.runtime.force_flush_domain_if_idle(domain);
+        tracing::trace!(
+            domain = %request.domain, %node, coordination = %request.coordination,
+            "entity drain question issued"
+        );
+        let observe = |status: EntityDrainStatusEnvelope| {
+            #[cfg(feature = "testing")]
+            if !status.emitter_publishing.is_empty() {
+                self.inner
+                    .runtime
+                    .fault_injection()
+                    .record_pending_entity_drain(&request.domain);
             }
-            return Ok(status);
-        }
-        self.inner
-            .interconnect
-            .request_by(
-                node_id,
-                RemoteEntityDrainStatusRequest {
-                    coordination: coordination.clone(),
-                    domain: domain.clone(),
-                    relays: relays.to_vec(),
-                    targets: targets.clone(),
-                    purpose,
-                },
-                ExchangeDeadline::OperationCeiling(deadline),
-            )
-            .await
-            .change_context(EntityGateControlError::Request {
-                operation: EntityGateControlOperation::EntityDrainStatus,
-                domain: domain.clone(),
-                node: node_id.clone(),
-            })?
-            .result
-            .map_err(|failure| {
-                Report::new(EntityGateControlError::Remote {
+            observe(status);
+        };
+        let answer = if node == self.inner.consensus.local_node_id() {
+            match self.inner.runtime.entity_drain(request) {
+                Ok(hold) => self.answer_local_entity_drain(hold, observe).await,
+                Err(error) => Err(error),
+            }
+        } else {
+            self.inner
+                .entity_drain_peers
+                .ask(self, node, request.clone(), observe)
+                .await
+                .change_context(EntityGateControlError::Request {
                     operation: EntityGateControlOperation::EntityDrainStatus,
-                    failure,
-                })
+                    domain: request.domain.clone(),
+                    node: node.clone(),
+                })?
+        };
+        answer.map_err(|failure| {
+            Report::new(EntityGateControlError::Remote {
+                operation: EntityGateControlOperation::EntityDrainStatus,
+                failure,
             })
+        })
     }
 
     async fn release_entity_gate_on_node(
@@ -1166,130 +1243,161 @@ impl SessionServiceImpl {
         deadline: nervix_primitives::time::Instant,
     ) -> Result<(), Report<DomainAlterError>> {
         let domain = &gate.domain;
-        let mut polling = nervix_primitives::expect_lint!(nervix::undeclared_timer, "The leader asks every gated node for its drain counts until all are zero. https://app.clickup.com/t/86bd9gmuc", interval(self.cluster_parameters().entity_gate_poll_interval()));
-        polling.set_missed_tick_behavior(nervix_primitives::time::MissedTickBehavior::Skip);
-        let mut last_status = None::<(ClusterNodeName, EntityDrainStatusEnvelope)>;
-        // Gated nodes that left the cluster while the gate drained. A gate's participants are the
-        // live nodes, and a node that left admits nothing more and has nothing in motion that the
-        // gate could still wait for, so it is not asked again, as a node that had already left
-        // when the gate engaged was never asked.
-        let mut departed = BTreeSet::<ClusterNodeName>::new();
+        #[cfg(feature = "testing")]
+        let observed = nervix_primitives::sync::Notify::new();
+        #[cfg(feature = "testing")]
+        let observed = &observed;
+        let request = EntityDrainRequest {
+            coordination: gate.coordination.clone(),
+            domain: domain.clone(),
+        };
+        let request = &request;
+        let mut pending = BTreeMap::new();
+        let mut questions = FuturesUnordered::<BoxFuture<'_, EntityDrainAnswer<'_>>>::new();
+        #[cfg(feature = "testing")]
+        let mut force_timeout = false;
+        #[cfg(not(feature = "testing"))]
+        let _ = (relays, targets);
+        for node in &gate.nodes {
+            let (progress, last_status) = watch::channel(None);
+            pending.insert(node, last_status);
+            questions.push(Box::pin(async move {
+                let answer = self
+                    .ask_entity_drain(node, request, |status| {
+                        progress.send_replace(Some(status));
+                        #[cfg(feature = "testing")]
+                        observed.notify_waiters();
+                    })
+                    .await;
+                #[cfg(feature = "testing")]
+                if progress.borrow().is_none() {
+                    progress.send_replace(Some(empty_drain_status()));
+                    observed.notify_waiters();
+                }
+                (node, answer.map(|_| ()))
+            }));
+        }
+        let ceiling = nervix_primitives::declare_timer!(
+            deadline,
+            "Bounds the wait by the entity gate's whole operation ceiling",
+            sleep_until(deadline)
+        );
+        tokio::pin!(ceiling);
+        let required_owner_lost =
+            self.wait_for_drain_participant_loss(domain, purpose, required_live_nodes);
+        tokio::pin!(required_owner_lost);
         loop {
             nervix_primitives::task::consume_budget().await;
-            polling.tick().await;
             #[cfg(feature = "testing")]
-            let force_timeout = self
-                .forced_entity_drain_timeout(domain, purpose, relays, targets)
-                .await;
+            let test_observation = {
+                let armed = self
+                    .inner
+                    .runtime
+                    .fault_injection()
+                    .entity_drain_timeout_armed()
+                    .notified();
+                let progress = observed.notified();
+                if !force_timeout {
+                    force_timeout = self
+                        .forced_entity_drain_timeout(domain, purpose, relays, targets)
+                        .await;
+                }
+                if force_timeout && pending.values().all(|status| status.borrow().is_some()) {
+                    return entity_drain_timeout(domain, purpose, gate.nodes.first(), &pending);
+                }
+                async move {
+                    nervix_primitives::select! {
+                        () = armed => {}
+                        () = progress => {}
+                    }
+                }
+            };
             #[cfg(not(feature = "testing"))]
-            let force_timeout = false;
-            if !required_live_nodes.is_empty() {
-                let live_nodes = self
-                    .available_node_ids()
-                    .await
-                    .into_iter()
-                    .collect::<BTreeSet<_>>();
-                if let Some(node) = required_live_nodes
-                    .iter()
-                    .find(|node| !live_nodes.contains(*node))
-                {
-                    return Err(Report::new(DomainAlterError::EntityGate {
-                        domain: domain.clone(),
-                        operation: purpose.operation_name(),
-                        reason: format!(
-                            "former owner '{node}' became unavailable during ownership handoff"
-                        ),
-                    }));
-                }
-            }
-            let mut all_drained = true;
-            for node in &gate.nodes {
-                nervix_primitives::task::consume_budget().await;
-                if departed.contains(node) {
-                    continue;
-                }
-                match self
-                    .entity_drain_status_on_node(
-                        node,
-                        EntityGateStatusQuery {
-                            coordination: &gate.coordination,
-                            domain,
-                            relays,
-                            targets,
-                            purpose,
-                            deadline,
-                        },
-                    )
+            let test_observation = std::future::pending::<()>();
+            if pending.is_empty() {
+                if let Some(node) = self
+                    .unavailable_drain_participant(required_live_nodes)
                     .await
                 {
-                    Ok(status)
-                        if status.buffered_relay_batches == 0
-                            && status.node_work_items == 0
-                            && status.outstanding_acks == 0 => {}
-                    Ok(status) => {
-                        all_drained = false;
-                        last_status = Some((node.clone(), status));
-                    }
-                    Err(error) => {
-                        if required_live_nodes.iter().any(|required| required == node) {
-                            return Err(Report::new(DomainAlterError::EntityGate {
-                                domain: domain.clone(),
-                                operation: purpose.operation_name(),
-                                reason: format!(
-                                    "former owner '{node}' became unavailable during ownership \
-                                     handoff: {error}"
-                                ),
-                            }));
-                        }
-                        if Self::drain_status_target_left(&error) {
-                            debug!(
-                                domain = domain.as_str(),
-                                %node,
-                                "a gated node left the cluster, so the gate no longer waits for it"
-                            );
-                            departed.insert(node.clone());
-                            continue;
-                        }
-                        all_drained = false;
-                        if nervix_primitives::time::Instant::now() >= deadline {
-                            warn!(
-                                domain = domain.as_str(),
-                                %node, error = %format_args!("{error:#}"), "failed to retrieve entity drain status"
-                            );
-                        }
-                    }
+                    return Err(former_owner_unavailable(domain, purpose, node, None));
                 }
-            }
-            if all_drained && !force_timeout {
                 return Ok(());
             }
-            if force_timeout || nervix_primitives::time::Instant::now() >= deadline {
-                let Some((pending_node, last_status)) = last_status.or_else(|| {
-                    // A gate holding no nodes has nothing left to drain, so there is no pending
-                    // node to name and no timeout to report.
-                    Some((
-                        gate.nodes.first().cloned()?,
-                        EntityDrainStatusEnvelope {
-                            buffered_relay_batches: 0,
-                            node_work_items: 0,
-                            outstanding_acks: 0,
-                            emitter_publishing: Vec::new(),
-                        },
-                    ))
-                }) else {
-                    return Ok(());
-                };
-                return Err(Report::new(DomainAlterError::EntityQuiesceTimeout {
-                    domain: domain.clone(),
-                    operation: purpose.operation_name(),
-                    pending_node,
-                    buffered_relay_batches: last_status.buffered_relay_batches.arch_into(),
-                    node_work_items: last_status.node_work_items.arch_into(),
-                    outstanding_acks: last_status.outstanding_acks.arch_into(),
-                    emitter_publishing: emitter_publishing_drain_summary(
-                        &last_status.emitter_publishing,
-                    ),
-                }));
+            nervix_primitives::select! {
+                biased;
+                () = &mut ceiling => {
+                    return entity_drain_timeout(domain, purpose, None, &pending);
+                }
+                error = &mut required_owner_lost => {
+                    return Err(error);
+                }
+                () = test_observation => {}
+                Some((node, answer)) = questions.next(), if !questions.is_empty() => {
+                    match answer {
+                        Ok(_) => {
+                            pending.remove(node);
+                        }
+                        Err(error) if required_live_nodes.contains(node) => {
+                            return Err(former_owner_unavailable(domain, purpose, node, Some(error)));
+                        }
+                        Err(error) if Self::drain_status_target_left(&error) => {
+                            pending.remove(node);
+                        }
+                        Err(error) => {
+                            warn!(
+                                domain = domain.as_str(),
+                                %node, error = %format_args!("{error:#}"),
+                                "the entity drain ended without an answer"
+                            );
+                            questions.push(Box::pin(async move {
+                                self.inner.interconnect.target_left(node).await;
+                                (node, Ok(()))
+                            }));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    async fn unavailable_drain_participant<'a>(
+        &self,
+        required: &'a [ClusterNodeName],
+    ) -> Option<&'a ClusterNodeName> {
+        if required.is_empty() {
+            return None;
+        }
+        let live = self.available_node_ids().await;
+        required.iter().find(|node| !live.contains(node))
+    }
+
+    async fn wait_for_drain_participant_loss(
+        &self,
+        domain: &DomainName,
+        purpose: EntityGatePurpose,
+        required: &[ClusterNodeName],
+    ) -> Report<DomainAlterError> {
+        if required.is_empty() {
+            return std::future::pending().await;
+        }
+        let mut topology = self.inner.consensus.subscribe_topology();
+        let mut availability = self.inner.cluster.subscribe_state_changes().await;
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            if let Some(node) = self.unavailable_drain_participant(required).await {
+                return former_owner_unavailable(domain, purpose, node, None);
+            }
+            nervix_primitives::select! {
+                () = availability.wait_for_change_or_next_unavailability() => {}
+                changed = topology.changed() => {
+                    if !changed {
+                        return Report::new(DomainAlterError::EntityGate {
+                            domain: domain.clone(),
+                            operation: purpose.operation_name(),
+                            reason: "cluster membership observation ended during ownership handoff".to_owned(),
+                        });
+                    }
+                }
             }
         }
     }
@@ -1544,16 +1652,13 @@ mod tests {
         );
         assert!(error.contains::<nervix_interconnect::RequestError>());
         let error = service
-            .entity_drain_status_on_node(
+            .ask_entity_drain(
                 &peer,
-                EntityGateStatusQuery {
-                    coordination: &coordination,
-                    domain: &domain,
-                    relays: &[],
-                    targets: &EntityGateTargets::default(),
-                    purpose: EntityGatePurpose::ModelAlteration,
-                    deadline: nervix_primitives::time::Instant::now() + Duration::from_secs(2),
+                &EntityDrainRequest {
+                    coordination: coordination.clone(),
+                    domain: domain.clone(),
                 },
+                |_| {},
             )
             .await
             .expect_err("the participant cannot answer entity drain status");
@@ -1606,16 +1711,12 @@ mod tests {
             .interconnect
             .next_coordination_identity()
             .expect("the test transport has coordination capacity");
-        let query = EntityGateStatusQuery {
-            coordination: &coordination,
-            domain: &domain,
-            relays: &[],
-            targets: &EntityGateTargets::default(),
-            purpose: EntityGatePurpose::ModelAlteration,
-            deadline: nervix_primitives::time::Instant::now() + Duration::from_secs(30),
+        let question = EntityDrainRequest {
+            coordination: coordination.clone(),
+            domain: domain.clone(),
         };
         let error = service
-            .entity_drain_status_on_node(local, query)
+            .ask_entity_drain(local, &question, |_| {})
             .await
             .expect_err("the operation has not engaged a gate");
         assert!(matches!(
@@ -1635,14 +1736,14 @@ mod tests {
                 &nervix_models::EntityGateTargets::Entities(Vec::new()),
                 EntityGatePurpose::ModelAlteration,
                 EntityGateLease {
-                    deadline: query.deadline,
+                    deadline: nervix_primitives::time::Instant::now() + Duration::from_secs(30),
                     reason: "typed gate release test",
                 },
             )
             .await
             .expect("the empty gate scope engages");
         service
-            .entity_drain_status_on_node(local, query)
+            .ask_entity_drain(local, &question, |_| {})
             .await
             .expect("the engaged scope can be observed");
         let error = service
