@@ -342,10 +342,11 @@ sources = [
 id = "optional-native-engine-cryptography"
 outcome = "unreachable"
 owner = "Nervix inferencer and image runtime"
-reason = "Inspect the shipped engine and each provider library, including CUDA, and classify any reachable security operation before using it in the image claim."
+reason = "Inspect the shipped engine and each provider library, including CUDA, and classify any reachable security operation before using it in the image claim. The official engine's telemetry uploader carries its own libcurl and mbedTLS; every server keeps that telemetry off before it starts any thread, so the uploader never starts."
 scope = "Security operations in ONNX Runtime, its selected CPU or CUDA provider and every native library loaded through that engine."
 sources = [
   "src/runtime/inferencer.rs",
+  "src/application/process.rs",
   "scripts/download_onnxruntime.sh",
   "tests/fips-module.toml",
 ]
