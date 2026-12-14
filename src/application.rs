@@ -1015,7 +1015,6 @@ impl Application {
                 local_node: node_id.clone(),
                 standing: join_standing,
                 clock_skew_tolerance: settings.membership.clock_skew_tolerance(),
-                probe_retry_interval: settings.membership.gossip_interval(),
             };
             background_tasks.push(nervix_primitives::task::spawn(supervision.supervise(
                 shutdown.clone(),
