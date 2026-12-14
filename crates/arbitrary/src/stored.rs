@@ -614,7 +614,6 @@ impl Arbitrary<'_> {
             nervix_models::UndetectedReason::LibraryUnavailable,
             nervix_models::UndetectedReason::DriverUnavailable,
             nervix_models::UndetectedReason::QueryFailed,
-            nervix_models::UndetectedReason::DeadlineExpired,
             nervix_models::UndetectedReason::DetectionFailed,
             nervix_models::UndetectedReason::ExceedsRecordBound,
         ])

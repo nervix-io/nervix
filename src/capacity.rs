@@ -114,7 +114,8 @@ impl SettingDefinition for MemoryLimit {
 }
 
 /// How long the startup preflight waits for this node to detect its properties. A probe that has
-/// not answered by then leaves its properties undetected, and the node starts without it.
+/// not answered by then refuses the start: one that never returns can hold a lock the whole process
+/// needs, such as the dynamic loader's while it opens a library.
 pub struct NodeDetectionTimeout;
 
 impl SettingDefinition for NodeDetectionTimeout {

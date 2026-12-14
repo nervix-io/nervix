@@ -39,7 +39,9 @@ use super::{
     startup::STORAGE_JOB_RESERVATION_BYTES,
 };
 use crate::{
-    capacity::{DetectedMemory, NodeMemory, VolumeCapacityError, volume_capacity},
+    capacity::{
+        DetectedMemory, NodeDetectionTimeout, NodeMemory, VolumeCapacityError, volume_capacity,
+    },
     memory_pressure::MemoryHighWatermark,
     runtime::RestoreStagingMaxBytes,
 };
@@ -130,6 +132,12 @@ pub enum PreflightError {
     },
     #[error("failed to load the name resolver configuration")]
     Resolver,
+    #[error(
+        "node property detection did not finish within {setting} ({timeout})",
+        setting = NodeDetectionTimeout::NAME,
+        timeout = humantime::format_duration(*timeout)
+    )]
+    DetectionUnfinished { timeout: Duration },
     #[cfg(feature = "fips")]
     #[error("the AWS-LC module of this FIPS server failed its start-up verification")]
     CryptoModule,
@@ -365,11 +373,20 @@ impl Preflight<'_> {
             .await
             .change_context(PreflightError::Resolver)?;
 
-        let properties = self
+        let detection_timeout = self.settings.capacity.detection_timeout();
+        let detected = self
             .detection
-            .detect(&executor, self.settings.capacity.detection_timeout())
+            .detect(&executor, detection_timeout)
             .instrument(tracing::info_span!("detect_node_properties"))
             .await;
+        let properties = match detected {
+            Ok(properties) => properties,
+            Err(unfinished) => stop_the_process(&unfinished.change_context(
+                PreflightError::DetectionUnfinished {
+                    timeout: detection_timeout,
+                },
+            )),
+        };
 
         info!(
             crypto_module = ?crypto_module,
@@ -395,6 +412,36 @@ impl Preflight<'_> {
             restore_staging_max_bytes,
         })
     }
+}
+
+/// Ends the process at once with status `1`, after writing `refusal` to its error output.
+///
+/// A probe that has not answered may be stuck inside the dynamic loader, which holds one
+/// process-wide lock while it opens a library. The ordinary exit runs library destructors under that
+/// lock, the runtime's shutdown waits for the probe's blocking thread, and a thread's first use of a
+/// thread-local value with a destructor, logging included, waits for the same lock. So the refusal
+/// goes out through plain `write` calls, and the process ends without running exit handlers,
+/// destructors or the runtime's shutdown. Nothing is lost: the preflight runs before the node opens
+/// a store or binds a listener.
+fn stop_the_process(refusal: &Report<PreflightError>) -> ! {
+    let text = format!("the startup preflight refused this node: {refusal:#}\n");
+    let mut unwritten = text.as_bytes();
+    while !unwritten.is_empty() {
+        match nix::unistd::write(std::io::stderr(), unwritten) {
+            Ok(0) => break,
+            Ok(written) => match unwritten.get(written..) {
+                Some(rest) => unwritten = rest,
+                None => break,
+            },
+            Err(nix::errno::Errno::EINTR) => {}
+            // An error output that refuses the text leaves only the exit status to say why.
+            Err(_) => break,
+        }
+    }
+    // SAFETY: `_exit` ends the process without taking any lock or running any handler or
+    // destructor, which is exactly what a process whose loader lock may be held forever needs;
+    // nothing remains to save before the node opened a store or bound a listener.
+    unsafe { libc::_exit(1) }
 }
 
 fn start_node_executor(
