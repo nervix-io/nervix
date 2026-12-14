@@ -17,7 +17,8 @@
 //!   It also registers causal reply/pause ordering checks for command recovery probes and
 //!   the in-process status reader's committed-uniform readiness cases, and the client suite's
 //!   declared action/confirmation exchange.
-//!   It also registers focused feature-file, directory and glob selection regressions.
+//!   It also registers focused feature-file, directory and glob selection regressions, and the run
+//!   slots each scenario suite takes from the CPUs the sizing owner grants it.
 //! - **Depends on.** The node-liveness, node-startup, node-stop, phase-deadline, status-request,
 //!   port-pool, node-bound address, process-cluster convergence, cluster-teardown, scenario-phase,
 //!   suite-watchdog, Redis-client, HTTP-receiver, Iceberg-catalog-gate, SQS-answer-script, backup phase, snapshot receive memory, gRPC-receiver,
@@ -159,6 +160,10 @@ mod runner_offload_tests;
 mod runtime_applications;
 #[path = "common/runtime_applications_tests.rs"]
 mod runtime_applications_tests;
+#[path = "common/scenario_parallelism.rs"]
+mod scenario_parallelism;
+#[path = "common/scenario_parallelism_tests.rs"]
+mod scenario_parallelism_tests;
 #[path = "common/scenario_phase.rs"]
 #[allow(
     dead_code,

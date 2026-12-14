@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Size validation and lint steps from current host capacity."""
+"""Size validation and lint steps, and the test runners, from current host capacity."""
 
 from __future__ import annotations
 
@@ -19,6 +19,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from typing import NoReturn
 
 
 MODE_ENV = "NERVIX_PARALLELISM"
@@ -26,6 +27,10 @@ RUN_ENV = "NERVIX_PARALLELISM_RUN"
 RECIPE_JOBS_ENV = "NERVIX_PARALLELISM_RECIPE_JOBS"
 INTERPRETER_ENV = "NERVIX_PARALLELISM_PYTHON"
 CARGO_JOBS_ENV = "CARGO_BUILD_JOBS"
+# A runner started through `runner` reads the CPUs granted to it here. libtest reads its own
+# thread count, which stays an explicit override when the caller already set it.
+RUNNER_CPUS_ENV = "NERVIX_PARALLELISM_CPUS"
+TEST_THREADS_ENV = "RUST_TEST_THREADS"
 
 # These defaults change build parallelism globally. Changes need the agreement described in
 # AGENTS.md. Cautious reserves a single step and a quarter of the available compiler slots.
@@ -88,6 +93,24 @@ class Decision:
     reason: str
 
 
+@dataclass(frozen=True)
+class CpuGrant:
+    cpus: int
+    reason: str
+
+
+def grant_cpus(mode: Mode, readings: Readings) -> CpuGrant:
+    """The CPUs a step or a test runner may use now, from the mode and the readings alone."""
+    cpu_capacity_known = readings.affinity_cpus is not None and readings.quota_available
+    usable = readings.usable_cpus
+    if mode == Mode.FULL and cpu_capacity_known:
+        return CpuGrant(usable, "full mode")
+    if mode == Mode.MEASURED and cpu_capacity_known and readings.idle_cpus is not None:
+        return CpuGrant(max(1, math.floor(min(usable, readings.idle_cpus))), "idle CPUs")
+    reason = "cautious mode" if mode == Mode.CAUTIOUS else "readings unavailable"
+    return CpuGrant(max(1, usable // CAUTIOUS_CPU_DIVISOR), reason)
+
+
 def decide(mode: Mode, readings: Readings, active_steps: int, *,
            recipe_jobs: int | None = None, cargo_override: str | None = None) -> Decision:
     """Decide one step and one Cargo job limit using only observations and overrides."""
@@ -99,12 +122,8 @@ def decide(mode: Mode, readings: Readings, active_steps: int, *,
 
     if cargo_override is not None:
         jobs = cargo_override
-    elif mode == Mode.FULL and cpu_capacity_known:
-        jobs = str(usable)
-    elif mode == Mode.MEASURED and cpu_capacity_known and idle is not None:
-        jobs = str(max(1, idle))
     else:
-        jobs = str(max(1, usable // CAUTIOUS_CPU_DIVISOR))
+        jobs = str(grant_cpus(mode, readings).cpus)
 
     if recipe_jobs is not None:
         # The just scheduler already holds the explicit slot until this recipe finishes.
@@ -359,7 +378,8 @@ def read_machine(proc: Path = Path("/proc"), hierarchy: Path = Path("/sys/fs/cgr
 
 
 def report(step: str, mode: Mode, readings: Readings, decision: Decision,
-           directory: Path | None, *, cargo: bool, active: int | None = None) -> None:
+           directory: Path | None, *, cargo: bool, active: int | None = None,
+           runner_cpus: int | None = None) -> None:
     def show(value: int | float | None) -> str:
         return UNAVAILABLE if value is None else str(value)
 
@@ -383,6 +403,7 @@ def report(step: str, mode: Mode, readings: Readings, decision: Decision,
             f"memory_psi_some_avg10={show(readings.memory_pressure)} "
             f"active_steps={show(active)} step_limit={step_limit} "
             f"cargo_jobs={decision.compiler_jobs if cargo else 'n/a'} "
+            f"runner_cpus={'n/a' if runner_cpus is None else runner_cpus} "
             f"decision={action} reason={decision.reason!r}")
     if directory is not None:
         # Shell substitutions and Python callers capture Cargo's output. Write to the run's
@@ -518,6 +539,40 @@ def step_command(name: str, arguments: list[str], *, cargo: bool) -> int:
         return subprocess.run(command, env=environment, close_fds=True, check=False).returncode
 
 
+@dataclass(frozen=True)
+class RunnerSize:
+    """What a test runner may start: the CPUs granted to it and the CPUs the process may use."""
+
+    cpus: int
+    usable_cpus: int
+
+
+def size_runner(name: str) -> RunnerSize:
+    """Measure right before a test runner starts and report the CPUs it may use.
+
+    The runner turns the grant into its own count with a property it declares beside itself, such
+    as scenarios per CPU, and keeps its own explicit override. It always starts: nothing waits for
+    a test runner's lease, and its decision only sizes it.
+    """
+    mode = mode_from_environment()
+    readings = read_machine()
+    grant = grant_cpus(mode, readings)
+    directory = os.environ.get(RUN_ENV)
+    report(name, mode, readings, Decision(True, str(grant.cpus), None, grant.reason),
+           Path(directory) if directory else None, cargo=False, runner_cpus=grant.cpus)
+    return RunnerSize(grant.cpus, readings.usable_cpus)
+
+
+def runner_command(name: str, arguments: list[str]) -> NoReturn:
+    """Start a test runner with the CPUs granted to it, and libtest's threads unless already set."""
+    size = size_runner(name)
+    environment = dict(os.environ)
+    environment[RUNNER_CPUS_ENV] = str(size.cpus)
+    if not environment.get(TEST_THREADS_ENV):
+        environment[TEST_THREADS_ENV] = str(size.cpus)
+    os.execvpe(arguments[0], arguments, environment)
+
+
 def run_command(target: Path, jobs: str, arguments: list[str]) -> int:
     mode = mode_from_environment()
     if jobs and (unsigned(jobs) is None or int(jobs) == 0):
@@ -566,11 +621,17 @@ def main(arguments: list[str]) -> int:
     run.add_argument("--target-dir", type=Path, required=True)
     run.add_argument("--recipe-jobs", required=True)
     run.add_argument("command", nargs=argparse.REMAINDER)
-    for operation in ("step", "cargo"):
+    cpus = commands.add_parser("cpus", help="print the CPUs a test runner may use now")
+    cpus.add_argument("name")
+    for operation in ("step", "cargo", "runner"):
         command = commands.add_parser(operation)
         command.add_argument("name")
         command.add_argument("command", nargs=argparse.REMAINDER)
     parsed = parser.parse_args(arguments)
+    if parsed.operation == "cpus":
+        size = size_runner(parsed.name)
+        print(f"cpus={size.cpus} usable_cpus={size.usable_cpus}", flush=True)
+        return 0
     remaining = parsed.command
     if remaining and remaining[0] == "--":
         remaining = remaining[1:]
@@ -578,6 +639,8 @@ def main(arguments: list[str]) -> int:
         parser.error("a command must follow --")
     if parsed.operation == "run":
         return run_command(parsed.target_dir, parsed.recipe_jobs, remaining)
+    if parsed.operation == "runner":
+        return runner_command(parsed.name, remaining)
     return step_command(parsed.name, remaining, cargo=parsed.operation == "cargo")
 
 

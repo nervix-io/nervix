@@ -190,8 +190,8 @@ and `--retry`. Broad `just test-scenarios` and CI keep their complete tool prere
 ## Focused Acknowledgement Clause Scenarios
 
 `just test-acknowledgement-clauses` runs the one- and three-node examples in
-`tests/features/runtime/acknowledgement_clause.feature` through the ordinary harness, with four
-run slots and no retries. It verifies each processor/emitter family's `SHOW CREATE` body mode,
+`tests/features/runtime/acknowledgement_clause.feature` through the ordinary harness, with no
+retries. It verifies each processor/emitter family's `SHOW CREATE` body mode,
 the junction's `DESCRIBE` and `ALTER SET ATTACHED` contract, and real resource bindings for
 inferencers and WASM processors. The recipe prepares the ONNX fixtures/runtime, WASM guests,
 console assets and test CLI used for resource uploads. Additional arguments reach the ordinary
@@ -200,7 +200,7 @@ runner unchanged; broad scenario and CI runs retain their full prerequisites.
 ## Focused Kinded Head Qualification
 
 `just test-kinded-heads` runs the endpoint-head, codec-head and acknowledgement-clause features
-together through the ordinary in-process harness, with four run slots and no retries. The cases
+together through the ordinary in-process harness, with no retries. The cases
 cover kind-specific bodies and references, canonical `SHOW CREATE` output, session completion,
 and processor/emitter acknowledgement modes after their complete input declarations on one and
 three nodes. Preparation includes the console, ONNX fixtures/runtime, WASM guests and native tools
@@ -396,14 +396,14 @@ prepared executable against its recorded source without rebuilding it.
 
 `just test-resource-upload-identity-scenarios` prepares the in-process server's console assets,
 WASM guests and ONNX runtime, then runs the four `@resource_upload_idempotency` examples in
-`resource_describe.feature`, on one and three nodes with two concurrent scenarios and no retries.
+`resource_describe.feature`, on one and three nodes with no retries.
 They check the installed and recovered origins, the typed conflict and its assigned version, and
 that a conflicting archive creates no additional version. This focused recipe builds no unrelated
 client tools; broad qualification stays with the ordinary scenario suite.
 
 `just test-client-upload-conflict-conformance` builds the binding probes and runs the twelve
-`@client_upload_failure` examples in `client_conformance.feature`, on one and three nodes with two
-concurrent scenarios and no retries. The C ABI in process, C, C++, Python, Java and Ruby each reuse
+`@client_upload_failure` examples in `client_conformance.feature`, on one and three nodes with no
+retries. The C ABI in process, C, C++, Python, Java and Ruby each reuse
 one prepared upload handle, repeat its completed archive and read the typed conflict after changing
 that archive. The full client conformance lane qualifies the remaining client behavior in CI.
 
@@ -437,7 +437,7 @@ diagnostic-report helper and scenario binary without executing scenarios. These 
 commands allow compilation to be bounded separately from test execution.
 `just test-codec-heads` uses the latter preparation and selects
 `tests/features/runtime/kinded_codec_heads.feature` through the ordinary scenario binary, with
-two concurrent cases, no retries and `ORT_DYLIB_PATH` set. The ordinary asset builder continues
+no retries and `ORT_DYLIB_PATH` set. The ordinary asset builder continues
 to produce release assets by default. The one- and three-node outlines exercise codec creation,
 canonical inspection and native-session completion under the ordinary harness lifecycle budgets.
 `just test-codec-scenarios <input> [args...]` selects related codec round trips or browser cases
@@ -708,7 +708,7 @@ the transport request that sent it.
 `just test-command-probes` prepares the server assets and runs the focused command-probe
 regressions through the ordinary harness. `just test-harness-liveness` retains the full harness
 preparation and selection. `just test-command-recovery-scenarios` prepares those server assets and
-runs the two committed-batch finalization cases below with one scenario at a time and no retries.
+runs the two committed-batch finalization cases below with no retries.
 
 The committed-batch finalization scenarios hold the initial leader's reconciliation of their exact
 execution reference before the reconciler takes the execution guard. Caller retries remain free
@@ -828,7 +828,7 @@ receiving isolated output for every tenant. A failover that drops replicas or re
 cannot make this oracle pass by moving all execution onto one node.
 
 `just test-native-metadata-restore-repeat` runs that scenario's three-node example ten consecutive
-times at concurrency four with zero retries, preserving its normal harness deadlines. It stops
+times with zero retries, preserving its normal harness deadlines. It stops
 at the first failure or a summary that does not contain exactly one passing scenario. Every attempt
 keeps its source revision and patch, each process output and the available node log under
 `target/native-metadata-restore`; its completion record is written only after all ten pass.
@@ -1100,10 +1100,16 @@ The CI `scenarios-build` job uses the shared native
 [CI linker](./developing-nervix.md#validation-and-tests) for the server, CLI, unit tests and scenario harness,
 including their instrumented builds. Coverage flags do not replace Wild linker selection.
 
-The suite has one pool of **run slots**. Its size is the number of CPUs times the concurrency
-factor, set by `NERVIX_TEST_CONCURRENCY_FACTOR` or `--concurrency-factor` and `1` by default;
-`--concurrency` sets an absolute slot count. Each CI `scenarios` shard uses factor `3`, so its
-8-CPU runner has 24 slots. Cucumber may take up all parsed scenarios without charging a slot.
+The suite has one pool of **run slots**. Right before a run starts, it asks the sizing owner,
+`scripts/build_parallelism.py`, how many CPUs it may use: the idle ones in the default `measured`
+mode, every usable one in `full`, and a quarter of them in `cautious`, as
+[How Much Runs At Once](./developing-nervix.md#how-much-runs-at-once) describes. The run takes its
+suite's declared scenarios for every granted CPU, three for the scenario suite and two for the
+client conformance suite (`--suite client-conformance`), and never more than 48, the most the one
+runner thread drives well. `--concurrency` sets an absolute slot count instead, and is the only
+override. `tests/common/scenario_parallelism.rs` declares those values with the evidence below. An
+idle CI `scenarios` shard's 8-CPU runner therefore has 24 slots. Cucumber may take up all parsed
+scenarios without charging a slot.
 
 The slots are the suite's capacity, and the measurement of 26 October 2026 set their number. Over
 the retained artifacts of 20 Check runs, an ordinary run of one inventory of about 3,620 attempts
@@ -1121,10 +1127,11 @@ together have ended, the runner's CPUs averaged 51 to 55 percent busy while ever
 slots held a scenario, and an ordinary scenario started during the 82 to 86 percent peak of the
 first fifteen minutes ran no slower, against its own median, than one started later. What every
 scenario waits for is the one thread that polls all of their steps, described under
-[Runner Stalls](#runner-stalls). Factor `4` was measured in Check run 40358096404: with 64 slots
-that thread ran on a CPU for 86 percent of the run, every scenario took about 1.45 times its
-median across the factor `3` runs, and the run needed 279,439 slot-seconds where 48 slots had
-needed at most 215,000. More slots added no throughput, so the job keeps factor `3`. Memory was no
+[Runner Stalls](#runner-stalls). Four slots per CPU were measured in Check run 40358096404: with 64
+slots that thread ran on a CPU for 86 percent of the run, every scenario took about 1.45 times its
+median across the runs with three per CPU, and the run needed 279,439 slot-seconds where 48 slots
+had needed at most 215,000. More slots added no throughput, so the suite declares three slots per
+CPU and no run takes more than 48. Memory was no
 limit on those runs' runner, which used at most 28 GiB of its 62. The archive build runs on
 `blacksmith-16vcpu-ubuntu-2404`, the unit tests on `blacksmith-4vcpu-ubuntu-2404`, and the scenario shards on
 `blacksmith-8vcpu-ubuntu-2404`, whose 32 GB give each of its 24 slots the memory that runner gave
@@ -1228,7 +1235,7 @@ The CI jobs divide the work at the scenario boundary:
 | --- | --- |
 | `tests` | Every test except the scenario target, [run from the restored archive](#unit-test-archive) without compiling |
 | `scenarios-build` | The instrumented unit tests, scenario executable, CLI and paced simulation drivers, built once in one target directory and packed with the generated inputs a run reads into the archives the `tests` job and every shard restore, and the failed backup cut cleanup check |
-| `scenarios (I of N)` | One [shard](#scenario-shards) of the scenario suite at factor 3, run from the restored archive without compiling, with its coverage report and scenario logs |
+| `scenarios (I of N)` | One [shard](#scenario-shards) of the scenario suite, with the run slots the sizing owner grants it (24 on its idle 8-CPU runner), run from the restored archive without compiling, with its coverage report and scenario logs |
 | `coverage` | After tests, scenarios and extra tests, publishes the [ordinary workspace report](./coverage-reports.md#the-ordinary-workspace-report). Merge and analysis integrity are mandatory; patch percentages and CRAP scores are advisory |
 | `coverage-full` | After every producer job, including a skipped or failed one: `just coverage-full` combines the ordinary report, the modeled and diagnostic native collections and the requested live fuzz campaigns into the [full workspace union](./coverage-reports.md#the-full-workspace-union), validated against the run's event and label snapshot and every producer job's result. It downloads artifacts only, fails on a missing, stale or incomplete input, and publishes its contributor breakdown as the job summary and the `coverage-full` artifact |
 | `extra-tests` | Only for a pull request with an [`extra-*` label](./developing-nervix.md#ci-labels), each selecting its own steps: native coverage collectors plus capability doctests, Miri, mutation, compiler, and primitive conformance checks |
@@ -2254,7 +2261,8 @@ deadline does, so a budget of any length cannot overflow the clock.
 
 A harness budget is derived from named policy inputs rather than written as an independent literal.
 Each input is a measured duration, the slowest healthy value observed while the whole suite ran at
-the CI concurrency factor, or a headroom factor that multiplies one. Every derived budget is checked
+three run slots per CPU, as on an idle CI shard, or a headroom factor that multiplies one. Every
+derived budget is checked
 against the budgets around it by assertions evaluated at compile time, so a change that breaks an
 ordering fails to build rather than producing a harness that outwaits itself.
 
@@ -3065,7 +3073,7 @@ if the deadline passes. The explicit scenario cancellation step still kills and 
 `just test-backup-cut-cleanup` qualifies that failed-step path through the real Cucumber after
 hook. Its fixture, outside the ordinary feature tree at `tests/fixtures/backup_cut_cleanup.feature`,
 starts a public backup, observes the armed boundary and deliberately fails the body. Both lease
-and capture cases run on one and three nodes, with four run slots and no retries. The supervisor
+and capture cases run on one and three nodes, with no retries. The supervisor
 requires Cucumber's six failures and failure exit, six completed after hooks, completed retained
 background work, and all twelve nodes stopped within the unchanged cleanup budget. The cases reach
 the Plexus, raw-command and CLI task owners. A passed body, missing case, retry, unfinished
@@ -4831,7 +4839,8 @@ contract.
    phase starts a deadline of its own, and never inside a loop that retries within a phase: a retry
    that restarts its budget turns a bounded wait into an unbounded one.
 2. **Derive its budget.** Name its policy inputs, usually the slowest healthy duration measured with
-   the whole suite at the CI concurrency factor and the headroom that multiplies it. Derive the
+   the whole suite at three run slots per CPU, as on an idle CI shard, and the headroom that
+   multiplies it. Derive the
    budget from them with constant arithmetic, and assert its order against the budgets around it:
    shorter than the phase that repeats it, and inside the cleanup budget or the reserve when it runs
    during cleanup. Record the measurement beside the input.
@@ -4865,8 +4874,8 @@ contract.
 8. **Test it.** Add a focused regression to `tests/harness_liveness.rs` that drives a stand-in
    endpoint or task, on a paused clock where the budget is long, so the bound is proven without
    production-scale waits, and run `just test-harness-liveness`. Run the affected features with
-   `just test-scenarios --input <feature>` at the CI concurrency factor,
-   `NERVIX_TEST_CONCURRENCY_FACTOR=3`.
+   `NERVIX_PARALLELISM=full just test-scenarios --input <feature>`, which gives the suite three run
+   slots for every CPU, as an idle CI shard has.
 9. **Keep this chapter current** in the same change.
 
 ## Guarantees And Limits

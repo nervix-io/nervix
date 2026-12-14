@@ -12,6 +12,7 @@ from tempfile import TemporaryDirectory
 from typing import Callable, Mapping, Sequence
 from unittest import mock
 
+from scripts import build_parallelism
 from scripts.model_evidence import read_complete
 from scripts.shuttle_checks import (
     COMPLETED,
@@ -25,7 +26,6 @@ from scripts.shuttle_checks import (
     Inventory,
     Outcome,
     RunnerError,
-    available_cpus,
     listed_tests,
     main,
     parse_inventory,
@@ -559,7 +559,9 @@ class CommandTests(unittest.TestCase):
         self.registered(root)
         respond = self.explored_together(3)
         out = io.StringIO()
-        with redirect_stdout(out), redirect_stderr(out):
+        # An explicit count is the only override, and the owner is not asked for it.
+        owner = mock.patch.object(build_parallelism, "size_runner", side_effect=AssertionError)
+        with owner, redirect_stdout(out), redirect_stderr(out):
             status = main(
                 ["--root", str(root), "--target-dir", str(root / "target"), "run", "--jobs", "3"],
                 lambda root: ScriptedCommands(root, respond),
@@ -567,29 +569,45 @@ class CommandTests(unittest.TestCase):
         self.assertEqual(status, 0, out.getvalue())
         self.assertIn("discovered 3, selected 3, executed 3, completed 3", out.getvalue())
 
-    def test_a_run_by_default_runs_one_check_per_cpu_it_may_use(self) -> None:
+    def test_a_run_by_default_runs_one_check_per_cpu_the_owner_grants_once_listed(self) -> None:
         root = repository(self)
         self.registered(root)
-        respond = self.explored_together(3)
+        explored = self.explored_together(3)
+        listed: list[str] = []
+
+        def respond(arguments: Sequence[str], environment: Mapping[str, str]) -> Outcome:
+            if "--list" in arguments:
+                listed.append(" ".join(arguments))
+            return explored(arguments, environment)
+
+        def grant(name: str) -> build_parallelism.RunnerSize:
+            # The owner measures after discovery listed every package, right before checks start.
+            self.assertEqual(len(listed), len(parse_inventory(INVENTORY).packages()) * 2)
+            return build_parallelism.RunnerSize(cpus=3, usable_cpus=16)
+
         out = io.StringIO()
-        affinity = mock.patch.object(os, "sched_getaffinity", lambda pid: {0, 2, 5}, create=True)
-        spy = mock.patch("scripts.shuttle_checks.run_checks", wraps=run_checks)
-        with affinity, spy as checks, redirect_stdout(out), redirect_stderr(out):
+        owner = mock.patch.object(build_parallelism, "size_runner", side_effect=grant)
+        with owner as asked, redirect_stdout(out), redirect_stderr(out):
             status = main(
                 ["--root", str(root), "--target-dir", str(root / "target"), "run"],
                 lambda root: ScriptedCommands(root, respond),
             )
         self.assertEqual(status, 0, out.getvalue())
         self.assertIn("discovered 3, selected 3, executed 3, completed 3", out.getvalue())
-        jobs = checks.call_args.args[5]
-        self.assertEqual(jobs, 3)
+        asked.assert_called_once_with("Shuttle checks")
 
-    def test_without_an_affinity_a_run_counts_the_cpus_or_runs_one_check_at_a_time(self) -> None:
-        with mock.patch.object(os, "sched_getaffinity", None, create=True):
-            with mock.patch.object(os, "cpu_count", lambda: 6):
-                self.assertEqual(available_cpus(), 6)
-            with mock.patch.object(os, "cpu_count", lambda: None):
-                self.assertEqual(available_cpus(), 1)
+    def test_a_run_refuses_an_invalid_sizing_mode_before_any_check_starts(self) -> None:
+        root = repository(self)
+        self.registered(root)
+        out = io.StringIO()
+        mode = mock.patch.dict(os.environ, {build_parallelism.MODE_ENV: "fast"})
+        with mode, redirect_stdout(out), redirect_stderr(out):
+            status = main(
+                ["--root", str(root), "--target-dir", str(root / "target"), "run"],
+                lambda root: ScriptedCommands(root, self.explored_together(3)),
+            )
+        self.assertEqual(status, 1)
+        self.assertIn("shuttle: NERVIX_PARALLELISM='fast'; choose measured, full, cautious", out.getvalue())
 
     def test_a_build_compiles_every_inventory_package_as_a_run_lists_it_and_runs_nothing(self) -> None:
         root = repository(self)

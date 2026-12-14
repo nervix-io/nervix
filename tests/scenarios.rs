@@ -106,8 +106,8 @@ use nervix_server::{
     runtime::revision_index_inspection::{StoredRevisionIndex, read_stored_revision_index},
 };
 use nervix_test_environment::{
-    ContainerMode, DependencyEnvironment, TestParallelism, TestParallelismArgs,
-    counting_redis::CountingRedis, workspace_root,
+    ContainerMode, DependencyEnvironment, TestParallelism, counting_redis::CountingRedis,
+    workspace_root,
 };
 use nervix_wasm::{
     WasmAckSidecar, WasmAckToken, WasmEnvelope, WasmOutputColumnRef, WasmOutputRow,
@@ -191,6 +191,7 @@ use crate::common::{
     restricted_tls_endpoint::RestrictedTlsEndpoint,
     runner_lag::{RunnerLagObserver, purge_freed_memory_in_the_background},
     runner_observation::ArrivalObservation,
+    scenario_parallelism::{RUNNER_THREAD_SLOTS, ScenarioSuiteArgs},
     scenario_phase::{
         ActiveScenario, ActiveScenarioRegistration, ScenarioIdentity, ScenarioPhase,
         begin_suite_measurement, record_runner_tick, suite_summary,
@@ -43308,14 +43309,14 @@ fn main() -> ExitCode {
     start_deadlock_diagnostics();
 
     if let Some(scope) = helper_scope {
-        run_scenario_process(Some(scope));
+        run_scenario_process(ScenarioProcess::LifecycleHelper(scope));
         return ExitCode::SUCCESS;
     }
 
     let runner = nervix_primitives::thread::Builder::new()
         .name("scenario-runner".to_string())
         .stack_size(SCENARIO_RUNNER_STACK_BYTES)
-        .spawn(|| run_scenario_process(None));
+        .spawn(|| run_scenario_process(ScenarioProcess::Suite(ScenarioRun::prepare())));
     let runner = match runner {
         Ok(runner) => runner,
         Err(error) => {
@@ -43329,19 +43330,58 @@ fn main() -> ExitCode {
     ExitCode::SUCCESS
 }
 
-fn run_scenario_process(helper_scope: Option<OsString>) {
-    let parallelism = TestParallelism::detect();
+/// The options a scenario run accepts: Cucumber's own, and the harness's in [`ScenarioRunArgs`].
+type ScenarioCli = cucumber::cli::Opts<
+    common::scenario_input::ScenarioInput,
+    cucumber::runner::basic::Cli,
+    cucumber::writer::basic::Cli,
+    ScenarioRunArgs,
+>;
+
+/// A run of a scenario suite, prepared before its runtime exists: its options, and what the sizing
+/// owner granted it right before it starts. The owner's reading of the CPUs the process may use
+/// sizes the runtime as well.
+struct ScenarioRun {
+    cli: ScenarioCli,
+    parallelism: TestParallelism,
+}
+
+impl ScenarioRun {
+    fn prepare() -> Self {
+        let cli = ScenarioCli::parsed();
+        let suite = cli.custom.suite.suite();
+        let parallelism = TestParallelism::from_owner(suite.step()).unwrap_or_else(|error| {
+            panic!("the {suite} run could not learn how many scenarios to start: {error}")
+        });
+        Self { cli, parallelism }
+    }
+}
+
+/// What this process runs: a scenario suite, or a lifecycle helper, which only holds its scenario's
+/// dependency containers until the scenario kills it and so asks the sizing owner for nothing.
+enum ScenarioProcess {
+    Suite(ScenarioRun),
+    LifecycleHelper(OsString),
+}
+
+fn run_scenario_process(process: ScenarioProcess) {
+    let worker_threads = match &process {
+        ScenarioProcess::Suite(run) => run.parallelism.tokio_worker_threads(),
+        ScenarioProcess::LifecycleHelper(_) => {
+            nervix_primitives::thread::available_parallelism().map_or(1, std::num::NonZero::get)
+        }
+    };
     let runtime = nervix_primitives::runtime::Builder::new_multi_thread()
         .enable_all()
-        .worker_threads(parallelism.tokio_worker_threads())
+        .worker_threads(worker_threads)
         .thread_stack_size(8 * 1024 * 1024)
         .build()
         .expect("scenario runtime should build");
-    let execution = catch_unwind(AssertUnwindSafe(|| match helper_scope {
-        Some(scope) => runtime.block_on(run_dependency_lifecycle_helper(
-            scope.to_string_lossy().into_owned(),
-        )),
-        None => runtime.block_on(run_scenarios(parallelism)),
+    let execution = catch_unwind(AssertUnwindSafe(|| match process {
+        ScenarioProcess::LifecycleHelper(scope) => runtime.block_on(
+            run_dependency_lifecycle_helper(scope.to_string_lossy().into_owned()),
+        ),
+        ScenarioProcess::Suite(run) => runtime.block_on(run_scenarios(run)),
     }));
     // Both bounded, because a run whose result is already decided must still end in time for that
     // result to be uploaded. Stopping containers and dropping a multi-threaded runtime both wait
@@ -43483,7 +43523,7 @@ const _: () = assert!(
 #[derive(Clone, Copy, Debug, clap::Args)]
 struct ScenarioRunArgs {
     #[command(flatten)]
-    parallelism: TestParallelismArgs,
+    suite: ScenarioSuiteArgs,
     #[command(flatten)]
     watchdog: SuiteWatchdogArgs,
     #[command(flatten)]
@@ -43552,9 +43592,11 @@ const _: () = assert!(
     "a reported runner stall spans at least four tick periods"
 );
 
-async fn run_scenarios(parallelism: TestParallelism) -> SuiteOutcome {
-    let mut cli =
-        cucumber::cli::Opts::<_, cucumber::runner::basic::Cli, _, ScenarioRunArgs>::parsed();
+async fn run_scenarios(run: ScenarioRun) -> SuiteOutcome {
+    let ScenarioRun {
+        mut cli,
+        parallelism,
+    } = run;
     if cli.tags_filter.is_none() {
         cli.tags_filter = Some(
             "(not @client_wire_expected_failure) and (not @client_wire_tls_cost) and (not \
@@ -43566,12 +43608,11 @@ async fn run_scenarios(parallelism: TestParallelism) -> SuiteOutcome {
     }
     let watchdog = cli.custom.watchdog.watchdog();
     let shard = cli.custom.shard.shard();
-    let concurrency_factor = cli.custom.parallelism.concurrency_factor();
-    let default_max_concurrent_scenarios = parallelism.max_concurrent_scenarios(concurrency_factor);
-    let effective_max_concurrent_scenarios = cli
-        .runner
-        .concurrency
-        .unwrap_or(default_max_concurrent_scenarios);
+    let suite = cli.custom.suite.suite();
+    let granted_cpus = parallelism.granted_cpus();
+    // The suite's own slots for the CPUs the sizing owner granted, unless `--concurrency` sets them.
+    let suite_run_slots = suite.run_slots(granted_cpus).get();
+    let effective_max_concurrent_scenarios = cli.runner.concurrency.unwrap_or(suite_run_slots);
     // Cucumber's cap controls task take-up, not work. All queued scenarios may enter their before
     // hooks; the harness permits below are the only run capacity charged to a scenario.
     cli.runner.concurrency = None;
@@ -43582,9 +43623,11 @@ async fn run_scenarios(parallelism: TestParallelism) -> SuiteOutcome {
     truncate_cucumber_log();
     begin_suite_measurement(effective_max_concurrent_scenarios, watchdog.budget(), shard);
     append_cucumber_log_line(&format!(
-        "scenario parallelism: run_slots={effective_max_concurrent_scenarios} \
-         concurrency_factor={concurrency_factor} tokio_worker_threads={} suite_budget={:?} \
+        "scenario parallelism: run_slots={effective_max_concurrent_scenarios} suite={suite} \
+         suite_run_slots={suite_run_slots} granted_cpus={granted_cpus} slots_per_cpu={} \
+         runner_thread_slots={RUNNER_THREAD_SLOTS} tokio_worker_threads={} suite_budget={:?} \
          freed_memory_purged_by=jemalloc_background_threads",
+        suite.slots_per_cpu(),
         parallelism.tokio_worker_threads(),
         watchdog.budget()
     ));

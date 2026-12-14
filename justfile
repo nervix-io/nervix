@@ -37,6 +37,10 @@ coverage_tools_dir := cargo_target_dir + "/llvm-cov-tools"
 explicit_recipe_jobs := num_jobs() || ""
 build_parallelism := quote(env("NERVIX_PARALLELISM_PYTHON", "python3")) + " " + quote(justfile_directory() / "scripts/build_parallelism.py")
 validation_step := build_parallelism + " step"
+# Start a test runner with the CPUs the sizing owner grants it right before it starts: libtest gets
+# one test thread per granted CPU unless the caller set `RUST_TEST_THREADS`, and a runner that
+# declares its own per-CPU property reads the grant from `NERVIX_PARALLELISM_CPUS`.
+test_runner := build_parallelism + " runner"
 
 # Show the documented recipes, including the Bolero property and fuzz commands.
 help:
@@ -359,11 +363,15 @@ test: tests-deps build-client-jvm-tests build-client-ruby build-client-c-suites
     for package in "${mode_packages[@]}"; do
         workspace_exclusions+=(--exclude "${package}")
     done
-    cargo test --all-targets --all-features --workspace "${workspace_exclusions[@]}"
-    cargo test --lib --features testing --package nervix-server
+    # Each invocation is a test runner the owner sizes right before it starts. The scenario suite
+    # asks the owner itself for its run slots once it is built.
+    {{ test_runner }} "unit tests (workspace)" -- \
+        cargo test --all-targets --all-features --workspace "${workspace_exclusions[@]}"
+    {{ test_runner }} "unit tests (nervix-server testing)" -- \
+        cargo test --lib --features testing --package nervix-server
     just cargo_target_dir={{ quote(cargo_target_dir) }} test-client-python-api-run
-    cargo test --all-targets --package nervix-scenarios
-    cargo test --all-targets \
+    {{ test_runner }} "unit tests (nervix-scenarios)" -- cargo test --all-targets --package nervix-scenarios
+    {{ test_runner }} "unit tests (mode packages)" -- cargo test --all-targets \
         --package nervix-client-core \
         --package 'nervix-connector*' \
         --package nervix-consensus \
@@ -378,7 +386,8 @@ test: tests-deps build-client-jvm-tests build-client-ruby build-client-c-suites
         --package nervix-storage-keys \
         --package nervix-tls \
         --package nervix-wasm
-    cargo test --all-targets --features native --package nervix-primitives
+    {{ test_runner }} "unit tests (nervix-primitives native)" -- \
+        cargo test --all-targets --features native --package nervix-primitives
     just test-capability-docs
     just test-turmoil
     just cargo_target_dir={{ quote(cargo_target_dir) }} test-client-jvm-api-run
@@ -386,7 +395,8 @@ test: tests-deps build-client-jvm-tests build-client-ruby build-client-c-suites
 
 # Check capability examples with rustdoc, including runtime exports enabled only for tests.
 test-capability-docs: build-web-console
-    cargo test --package nervix-server --package nervix-roto --package nervix-vm --package nervix-models \
+    {{ test_runner }} "capability doctests" -- \
+        cargo test --package nervix-server --package nervix-roto --package nervix-vm --package nervix-models \
         --package nervix-consensus --package nervix-interconnect --package nervix-dns --package nervix-recovery \
         --package nervix-simd-kernels --package nervix-client-core \
         --features nervix-server/testing,nervix-client-core/arrow --doc
@@ -577,7 +587,7 @@ test-ingestor-payload-syslog-shuttle:
     raise SystemExit(shuttle_checks.run_checks(
         shuttle_checks.Commands(root), scope, target,
         "listener::tests::shuttle_a_decoded_frame_racing_suspension_is_handed_off_once",
-        report=report, jobs=1,
+        report=report,
     ))
     PY
 
@@ -1148,7 +1158,7 @@ test-client-restore-reply: build-web-console download-onnxruntime build-test-cli
     export ORT_DYLIB_PATH="$(bash scripts/download_onnxruntime.sh --print-path)"
     cargo test --package nervix-scenarios --test scenarios -- \
         --input tests/features/runtime/client_restore_reply_validation.feature \
-        --concurrency 2 --retry 0
+        --retry 0
 
 # Prepare codec checks separately so compilation has its own bounded phase.
 build-codec-parser-heads:
@@ -1180,7 +1190,7 @@ test-kinded-heads *args: build-codec-heads
     export ORT_DYLIB_PATH="$(bash scripts/download_onnxruntime.sh --print-path)"
     cargo test --package nervix-scenarios --test scenarios -- \
         --input {{ quote(justfile_directory() / "tests/features/runtime/{kinded_endpoint_heads,kinded_codec_heads,acknowledgement_clause}.feature") }} \
-        --concurrency 4 --retry 0 "$@"
+        --retry 0 "$@"
 
 # Exercise CLI stream recovery and terminal endings without unrelated client probes.
 test-cli-streams *args: build-deps build-test-cli
@@ -1202,7 +1212,7 @@ test-codec-scenarios input *args: build-codec-heads
     set -euo pipefail
     export ORT_DYLIB_PATH="$(bash scripts/download_onnxruntime.sh --print-path)"
     cargo test --package nervix-scenarios --test scenarios -- \
-        --input {{ quote(input) }} --concurrency 2 --retry 0 {{ quote(args) }}
+        --input {{ quote(input) }} --retry 0 {{ quote(args) }}
 
 # Qualify the real failed-step after hook; deliberate Cucumber failures stay failures.
 # This supervision check has its own verdict, outside ordinary coverage reports.
@@ -1236,7 +1246,7 @@ test-native-metadata-restore-repeat: tests-deps
         cargo test --package nervix-scenarios --test scenarios -- \
             --input tests/features/cluster/backup_metadata.feature \
             --name '^Native lifecycle and Kafka metadata above the bulk budget on 3 nodes restore exactly$' \
-            --concurrency 4 --retry 0 > "$log" 2>&1 || status=$?
+            --retry 0 > "$log" 2>&1 || status=$?
         if [[ -f tests/logs/scenarios.log ]]; then
             cp tests/logs/scenarios.log "$attempt/repetition-$repetition-scenarios.log"
         fi
@@ -1247,7 +1257,7 @@ test-native-metadata-restore-repeat: tests-deps
         fi
         printf 'Native metadata restore repetition %s/10 passed\n' "$repetition"
     done
-    printf '10 consecutive three-node scenarios passed with concurrency 4 and retry 0\n' > "$attempt/completion.txt"
+    printf '10 consecutive three-node scenarios passed with retry 0\n' > "$attempt/completion.txt"
     printf 'Native metadata restore qualification complete; evidence: %s\n' "$attempt"
 
 # Replay a compiled scenario binary, including a saved pre-fix reproducer, without rebuilding it.
@@ -1498,7 +1508,7 @@ test-command-recovery-scenarios: build-web-console wasm-processor-guests downloa
     ORT_DYLIB_PATH="$(bash scripts/download_onnxruntime.sh --print-path)" cargo test --package nervix-scenarios --test scenarios -- \
         --input tests/features/runtime/client_wire_failures.feature \
         --tags '@client_wire_transaction_batch_finalization_recovery or @client_wire_applying_probe_recovery' \
-        --concurrency 1 --retry 0
+        --retry 0
 
 # Exercise list fields of every schemaful wire format through the in-process cluster: AVRO item
 # types, list-element ENCODE rules and the refusals of lists a wire type cannot carry.
@@ -1622,34 +1632,34 @@ test-acknowledgement-clauses *args: generate-test-onnx download-onnxruntime buil
     export ORT_DYLIB_PATH="$(bash scripts/download_onnxruntime.sh --print-path)"
     cargo test --package nervix-scenarios --test scenarios -- \
         --input tests/features/runtime/acknowledgement_clause.feature \
-        --tags @acknowledgement_clause --concurrency 4 --retry 0 "$@"
+        --tags @acknowledgement_clause --retry 0 "$@"
 
 # Exercise explicit COMMIT outcome recovery and a recorded failed prefix through in-process nodes.
 test-explicit-commit-recovery: build-web-console wasm-processor-guests download-onnxruntime
     ORT_DYLIB_PATH="$(bash scripts/download_onnxruntime.sh --print-path)" cargo test --package nervix-scenarios --test scenarios -- \
         --input {{ quote(justfile_directory() / "tests/features/runtime/{explicit_commit_recovery,plexus_transactions}.feature") }} \
         --tags '@explicit_commit_recovery or @transaction_failed_resume' \
-        --concurrency 1 --retry 0
+        --retry 0
 
 # Exercise upload identity conflicts and retained completion through the public session API.
 test-resource-upload-identity-scenarios: build-web-console wasm-processor-guests download-onnxruntime
     ORT_DYLIB_PATH="$(bash scripts/download_onnxruntime.sh --print-path)" cargo test --package nervix-scenarios --test scenarios -- \
         --input tests/features/cluster/resource_describe.feature \
         --name 'Upload retry reports one assigned version|An upload whose installing call loses its reply reports its one assigned version' \
-        --concurrency 2 --retry 0
+        --retry 0
 
 # Exercise multi-span cluster durations with only the in-process server's prerequisites.
 test-cluster-duration-scenarios: build-web-console wasm-processor-guests download-onnxruntime
     ORT_DYLIB_PATH="$(bash scripts/download_onnxruntime.sh --print-path)" cargo test --package nervix-scenarios --test scenarios -- \
         --input tests/features/cluster/cluster_parameters.feature \
-        --tags @multi_span_cluster_duration --concurrency 2 --retry 0
+        --tags @multi_span_cluster_duration --retry 0
 
 # Exercise cluster parameter completion and the refusal of a repeated parameter through the
 # session protocol and the Rust client, with only the in-process server's prerequisites.
 test-cluster-parameter-completion-scenarios: build-web-console wasm-processor-guests download-onnxruntime
     ORT_DYLIB_PATH="$(bash scripts/download_onnxruntime.sh --print-path)" cargo test --package nervix-scenarios --test scenarios -- \
         --input tests/features/cluster/cluster_parameters.feature \
-        --tags @cluster_parameter_completion --concurrency 2 --retry 0
+        --tags @cluster_parameter_completion --retry 0
 
 # Check external dependency startup and observation, including fresh Pulsar namespace readiness.
 test-environment *args:
@@ -2122,7 +2132,7 @@ test-shuttle-package package filter="": download-onnxruntime
     report = Path(os.environ.get("NERVIX_MODEL_EVIDENCE", str(target / f"{package}-focused.json")))
     raise SystemExit(shuttle_checks.run_checks(
         shuttle_checks.Commands(root), scope, target,
-        os.environ["NERVIX_SHUTTLE_FILTER"], report=report, jobs=1,
+        os.environ["NERVIX_SHUTTLE_FILTER"], report=report,
     ))
     PYTHON
 
@@ -2539,7 +2549,7 @@ test-crypto-scenarios *args: build-deps build-plexus-format build-test-cli build
     cargo test --package nervix-scenarios --test scenarios -- \
         --input {{ quote(justfile_directory() / "tests/features/{runtime/bytes_functions,cluster/authentication,cluster/internal_tls}.feature") }} \
         --name 'Binary values survive conversion and hashing across the public data path|Encoding and hashing sensitive bytes keeps subscription values masked|Client authentication requires a valid user password|Resources replicate over the authenticated interconnect|Interconnect peers connect with certificate identities|Interconnect certificate authority rotates without restarting the cluster' \
-        --concurrency 2 --retry 0 {{ quote(args) }}
+        --retry 0 {{ quote(args) }}
 
 # Exercise password credentials, the password profile and sign-in through the public listeners on
 # one AWS-LC build: `ordinary`, or `fips`, the server's FIPS build, which refuses a password
@@ -2563,7 +2573,7 @@ test-interconnect-scenarios build="ordinary" *args: build-deps build-plexus-form
     export ORT_DYLIB_PATH="$(bash scripts/download_onnxruntime.sh --print-path)"
     cargo test --package nervix-scenarios --test scenarios {{ server_build_features(build) }} -- \
         --input {{ quote(justfile_directory() / "tests/features/cluster/internal_tls.feature") }} \
-        --concurrency 2 --retry 0 {{ quote(args) }}
+        --retry 0 {{ quote(args) }}
 
 # Run the interconnect's API examples, optionally matching one API.
 test-interconnect-docs filter="":
@@ -3027,7 +3037,7 @@ test-native-binding-inspection *args: tests-deps build-client-python build-clien
 
 # Exercise upload completion, retained retries and typed identity conflicts in every binding host.
 test-client-upload-conflict-conformance: build-web-console wasm-processor-guests download-onnxruntime build-client-conformance
-    just test-client-conformance-run '@client_upload_failure' --concurrency 2 --retry 0
+    just test-client-conformance-run '@client_upload_failure' --retry 0
 
 # Run the conformance scenarios from what `build-client-conformance-tests` built. The input is an
 # absolute pattern because the scenario binary walks a relative one from the working directory, the
@@ -3044,7 +3054,7 @@ test-client-conformance-scenarios tags="@client_conformance_toolchain or @client
     export ORT_DYLIB_PATH="$(bash scripts/download_onnxruntime.sh --print-path)"
     export NERVIX_CLIENT_CONFORMANCE_DIR={{ quote(cargo_target_dir + "/client-conformance") }}
     export NERVIX_CLIENT_LIBRARY={{ quote(cargo_target_dir + "/debug/libnervix_client_ffi.so") }}
-    cargo test --package nervix-scenarios --test scenarios -- \
+    cargo test --package nervix-scenarios --test scenarios -- --suite client-conformance \
         --input {{ quote(justfile_directory() / "tests/features/runtime/{client_conformance,client_suites,native_binding_inspection}.feature") }} \
         --tags {{ quote(tags) }} {{ quote(args) }}
 
@@ -3610,7 +3620,7 @@ test-coverage-feature +features: tests-deps
     cargo llvm-cov --no-report --features testing --package nervix-server --lib
     for feature in {{ features }}; do
         cargo llvm-cov --no-report --package nervix-scenarios \
-            --test scenarios -- --input "${feature}" --concurrency 1
+            --test scenarios -- --input "${feature}"
     done
     cargo llvm-cov report --package nervix-cli --package nervix-server --lcov \
         --output-path lcov.info
@@ -3647,7 +3657,7 @@ test-coverage-inferencer-backup: build-deps (coverage-cli-binary (cargo_target_d
     cargo llvm-cov --no-report --lib --package nervix-backup -- \
         --exact malformed_properties::bolero_corrupt_archives_fail_before_restore_contents_are_returned
     cargo llvm-cov --no-report --package nervix-scenarios --test scenarios -- \
-        --input tests/features/cluster/inferencer_backup.feature --concurrency 1 --retry 0
+        --input tests/features/cluster/inferencer_backup.feature --retry 0
 
 # Extend an existing instrumented profile with focused public regressions after a correction.
 test-coverage-scenario-filter feature filter:
@@ -3658,7 +3668,7 @@ test-coverage-scenario-filter feature filter:
     export NERVIX_TEST_CLI_PATH={{ quote(cargo_target_dir + "/llvm-cov-target/debug/nervix-cli") }}
     cargo llvm-cov --no-report --package nervix-scenarios \
         --test scenarios -- --input {{ quote(feature) }} --name {{ quote(filter) }} \
-        --concurrency 1 --retry 0
+        --retry 0
 
 # Reuse a compiled instrumented scenario executable while another coverage target builds.
 # The caller records which source produced the executable; this recipe compiles nothing.
@@ -3668,7 +3678,7 @@ test-coverage-scenario-executable executable feature filter:
     export ORT_DYLIB_PATH="$(bash scripts/download_onnxruntime.sh --print-path)"
     export NERVIX_TEST_CLI_PATH={{ quote(cargo_target_dir + "/llvm-cov-target/debug/nervix-cli") }}
     source <(CARGO_TARGET_DIR={{ quote(cargo_target_dir + "/llvm-cov-target") }} cargo llvm-cov show-env --sh 2>/dev/null)
-    exec {{ quote(executable) }} --input {{ quote(feature) }} --name {{ quote(filter) }} --concurrency 1 --retry 0
+    exec {{ quote(executable) }} --input {{ quote(feature) }} --name {{ quote(filter) }} --retry 0
 
 # Measure browser and CLI binary tests together with their public session scenarios.
 test-coverage-clients: tests-deps
@@ -3691,7 +3701,7 @@ test-coverage-clients: tests-deps
         tests/features/web-console/domain_clock.feature \
         tests/features/tools/cli_session.feature; do
         cargo llvm-cov --no-report --package nervix-scenarios \
-            --test scenarios -- --input "${feature}" --concurrency 1
+            --test scenarios -- --input "${feature}"
     done
     just coverage-clients-report
 
@@ -3748,7 +3758,7 @@ coverage-visual-create output="target/visual-create.lcov": tests-deps
     for feature in visual_create_schema visual_create_relay visual_create_codec visual_create_client_endpoint visual_create_lookup_udf visual_create_ingestor visual_create_processors; do
         cargo llvm-cov --no-report --package nervix-scenarios \
             --test scenarios -- --input "tests/features/web-console/${feature}.feature" \
-            --concurrency 1 --retry 0
+            --retry 0
     done
     just coverage-visual-create-report {{ quote(output) }}
 
@@ -3774,11 +3784,11 @@ coverage-otel output="target/otel.lcov": build-web-console
     cargo llvm-cov --no-clean --package nervix-scenarios --test scenarios \
         --no-default-ignore-filename-regex --lcov --output-path {{ quote(output) }} -- \
         --input {{ quote(justfile_directory() / "tests/features/runtime/otel*.feature") }} \
-        --concurrency 4 --retry 0
+        --retry 0
     cargo llvm-cov --no-clean --package nervix-scenarios --test scenarios \
         --no-default-ignore-filename-regex --lcov --output-path {{ quote(output) }} -- \
         --input {{ quote(justfile_directory() / "tests/features/runtime/connector_validation*.feature") }} \
-        --concurrency 4 --retry 0
+        --retry 0
 
 # Complete public archive representation and restore/re-export coverage, including test sources.
 coverage-backup-archives output="target/backup-archives.lcov": tests-deps
@@ -3793,14 +3803,14 @@ coverage-backup-archives output="target/backup-archives.lcov": tests-deps
     cargo llvm-cov --no-report --package nervix-scenarios --test scenarios -- \
         --input tests/features/cluster/backup.feature \
         --name 'A quiesced backup restores two WASM branches and Kafka domain offsets' \
-        --concurrency 2 --retry 0
+        --retry 0
     cargo llvm-cov --no-report --features testing --package nervix-server --lib -- materialized_snapshot
     cargo llvm-cov --no-report --features testing --package nervix-server --lib -- backup
     cargo llvm-cov --no-report --features testing --package nervix-server --lib -- runtime::state_store::checkpoint_reader
     cargo llvm-cov --no-report --package nervix-scenarios --test scenarios -- \
         --input tests/features/cluster/backup_materialized.feature \
         --name 'A resumed materialized cut preserves interleaved branches and generators through restart|Materialized generations larger than the bulk budget resume on every assigned owner and replica' \
-        --concurrency 2 --retry 0
+        --retry 0
     cargo llvm-cov report --no-default-ignore-filename-regex --lcov --output-path {{ quote(output) }} \
         --package nervix-backup --package nervix-plexus --package nervix-server
 
@@ -3822,7 +3832,7 @@ coverage-backup-branch-state output="target/backup-branch-state.lcov": tests-dep
         deduplicator window_ backup restore branch_state runtime_ack snapshot_staging \
         materialized_snapshot checkpoint_stream arrow_body client_batch
     cargo llvm-cov --no-report --package nervix-scenarios --test scenarios -- \
-        --input 'tests/features/cluster/backup_branch_state*.feature' --concurrency 2 --retry 0
+        --input 'tests/features/cluster/backup_branch_state*.feature' --retry 0
     cargo llvm-cov report --no-default-ignore-filename-regex --lcov --output-path {{ quote(output) }} \
         --package nervix-backup --package nervix-models --package nervix-server --package nervix-cli \
         --package nervix-expiry-map
@@ -3852,7 +3862,7 @@ coverage-wasm output="target/wasm-representations.lcov": build-web-console wasm-
     cargo llvm-cov --no-report --features testing --lib --package nervix-server -- wasm_properties
     cargo llvm-cov --no-report --package nervix-scenarios --test scenarios -- \
         --input tests/features/runtime/wasm_processor.feature --name '^Malformed.*output' \
-        --concurrency 1 --retry 0
+        --retry 0
     cargo llvm-cov report --no-default-ignore-filename-regex --lcov --output-path {{ quote(output) }} \
         --package nervix-arbitrary --package nervix-wasm-protocol --package nervix-wasm-sdk \
         --package nervix-wasm --package nervix-backup --package nervix-server
@@ -3927,7 +3937,7 @@ coverage-connector-events-append output="lcov-workspace.info": build-deps
         --lcov --output-path {{ quote(output) }} -- metrics::connector::events::tests
     cargo llvm-cov --no-clean --package nervix-scenarios --test scenarios \
         --lcov --output-path {{ quote(output) }} -- \
-        --input {{ quote(justfile_directory() / "tests/features/runtime/connector_events*.feature") }} --concurrency 2 --retry 0
+        --input {{ quote(justfile_directory() / "tests/features/runtime/connector_events*.feature") }} --retry 0
     cargo llvm-cov report --no-default-ignore-filename-regex --lcov --output-path {{ quote(output) }} \
         --package nervix-models --package nervix-connector --package nervix-connector-redis \
         --package nervix-server
@@ -4055,7 +4065,7 @@ coverage-redis output="target/redis-dns.lcov": tests-deps
     export NERVIX_DEADLOCK_REPORT_TOOL={{ quote(cargo_target_dir + "/llvm-cov-target/debug/nervix-deadlock-report") }}
     export NERVIX_TEST_CLI_PATH={{ quote(cargo_target_dir + "/llvm-cov-target/debug/nervix-cli") }}
     cargo llvm-cov --no-report --package nervix-scenarios --test scenarios -- \
-        --input tests/features/runtime/redis_dns_resolution.feature --name Redis --retry 0 --concurrency 1
+        --input tests/features/runtime/redis_dns_resolution.feature --name Redis --retry 0
     just coverage-redis-report {{ quote(output) }}
 
 coverage-redis-report output="target/redis-dns.lcov":
@@ -4108,7 +4118,7 @@ coverage-dns-clients output="target/dns-clients.lcov": tests-deps
     cargo llvm-cov --no-report --features testing --package nervix-server --lib
     run_scenario() {
         cargo llvm-cov --no-report --package nervix-scenarios --test scenarios -- \
-            --input "$1" --name "$2" --retry 0 --concurrency 1
+            --input "$1" --name "$2" --retry 0
     }
     run_scenario tests/features/runtime/http_client_ingestion.feature 'DNS.*fixture'
     run_scenario tests/features/runtime/prometheus_ingestion.feature 'Prometheus.*delivers'
@@ -4319,6 +4329,8 @@ bench-inferencer *args: build-web-console download-onnxruntime generate-test-onn
     ORT_DYLIB_PATH="$(bash scripts/download_onnxruntime.sh --print-path)" cargo bench --package nervix-server --bench inferencer --features benchmarks -- {{ args }}
 
 # Compare one running-sum ONNX model with and without STATE on one and three loopback nodes.
+# Its timed cases run one at a time, a test contract: each measures throughput and latency on an
+# otherwise idle host (benches/README.md), which another case beside it would distort.
 bench-inferencer-state-cluster: build-deps
     ORT_DYLIB_PATH="$(bash scripts/download_onnxruntime.sh --print-path)" cargo test --package nervix-scenarios --test scenarios -- --input {{ quote(justfile_directory() / "benches/inferencer-state.feature") }} --concurrency 1 --retry 0 --suite-budget 15m
 
@@ -4427,6 +4439,8 @@ client-wire-binding-cost output="target/client-wire-binding-cost.json":
     NERVIX_CLIENT_WIRE_BINDING_COST_OUTPUT="$(realpath -m {{ quote(output) }})" cargo test --package nervix-client-ffi --lib tests::profiles_bulk_binding_access_and_retain_release -- --exact --nocapture
 
 # Measure the Python package's host and GC costs on the same live rows used by conformance.
+# One scenario at a time, a test contract: the probe's host and GC timings must not share the CPU
+# with other probe scenarios.
 client-wire-binding-host-cost output_dir="target/client-wire-binding-host":
     NERVIX_CLIENT_WIRE_BINDING_PROFILE_DIR="$(realpath -m {{ quote(output_dir) }})" just test-client-conformance '@client_probe_python' --concurrency 1 --retry 0
 
@@ -4439,6 +4453,8 @@ client-wire-tls-cost output_dir="target/client-wire-tls-cost": build-web-console
     cargo build --release --package nervix-server --bin nervix-server
     export NERVIX_CLIENT_WIRE_TLS_SERVER={{ quote(cargo_target_dir + "/release/nervix-server") }}
     export NERVIX_CLIENT_WIRE_TLS_OUTPUT_DIR={{ quote(output_dir) }}
+    # The scenario runs alone, a test contract: the client's CPU is read from this scenario
+    # process's own /proc counters, so another scenario beside it would be charged to the client.
     cargo test --package nervix-scenarios --test scenarios -- \
         --input tests/features/runtime/client_wire_tls_cost.feature \
         --tags @client_wire_tls_cost \
@@ -4943,9 +4959,9 @@ ratchet *args: typed-ratchet-build typed-ratchet-source-build install-cargo-crap
     set -euo pipefail
     gate=({{ quote(cargo_target_dir / "typed-ratchet/source/debug/nervix-ratchet") }} gate {{ args }})
     if [[ -n "${NERVIX_NATIVE_COVERAGE_ATTEMPT:-}" ]]; then
-        exec python3 scripts/native_coverage.py exec "${gate[@]}"
+        exec {{ test_runner }} "typed ratchet gate" -- python3 scripts/native_coverage.py exec "${gate[@]}"
     fi
-    exec "${gate[@]}"
+    exec {{ test_runner }} "typed ratchet gate" -- "${gate[@]}"
 
 # Focused regression checks for the debt gate, its shared Rust source scanner and its pinned
 # complexity analyzer.
@@ -4980,9 +4996,9 @@ typed-ratchet *args: typed-ratchet-build
     set -euo pipefail
     runner={{ quote(cargo_target_dir / "typed-ratchet/source/debug/nervix-ratchet") }}
     if [[ -n "${NERVIX_NATIVE_COVERAGE_ATTEMPT:-}" ]]; then
-        exec python3 scripts/native_coverage.py exec "$runner" analyze {{ args }}
+        exec {{ test_runner }} "typed ratchet analysis" -- python3 scripts/native_coverage.py exec "$runner" analyze {{ args }}
     fi
-    exec "$runner" analyze {{ args }}
+    exec {{ test_runner }} "typed ratchet analysis" -- "$runner" analyze {{ args }}
 
 typed-ratchet-turmoil *args:
     #!/usr/bin/env bash
@@ -4990,9 +5006,9 @@ typed-ratchet-turmoil *args:
     export RUSTFLAGS="--cfg tokio_unstable {{ rustflags }}"
     runner={{ quote(cargo_target_dir / "typed-ratchet/source/debug/nervix-ratchet") }}
     if [[ -n "${NERVIX_NATIVE_COVERAGE_ATTEMPT:-}" ]]; then
-        exec python3 scripts/native_coverage.py exec "$runner" analyze {{ args }}
+        exec {{ test_runner }} "typed ratchet analysis" -- python3 scripts/native_coverage.py exec "$runner" analyze {{ args }}
     fi
-    exec "$runner" analyze {{ args }}
+    exec {{ test_runner }} "typed ratchet analysis" -- "$runner" analyze {{ args }}
 
 # Report review candidates for code shaped around inaccurate lints: repeated keyed lookups, key
 # allocations, borrowed copies, duplicated branches, forwarding wrappers, discarded errors,
@@ -5004,9 +5020,9 @@ lint-audit *args: typed-ratchet-build
     set -euo pipefail
     audit=({{ quote(cargo_target_dir / "typed-ratchet/source/debug/nervix-ratchet") }} audit {{ args }})
     if [[ -n "${NERVIX_NATIVE_COVERAGE_ATTEMPT:-}" ]]; then
-        exec python3 scripts/native_coverage.py exec "${audit[@]}"
+        exec {{ test_runner }} "lint audit" -- python3 scripts/native_coverage.py exec "${audit[@]}"
     fi
-    exec "${audit[@]}"
+    exec {{ test_runner }} "lint audit" -- "${audit[@]}"
 
 test-typed-ratchet-compiler:
     just typed-ratchet --fixture-mode ordinary --recompile --inventory --output {{ quote(cargo_target_dir) }}/typed-ratchet/fixture-ordinary.json
@@ -5080,9 +5096,9 @@ qualify-typed-ratchet-cache: typed-ratchet-build
     set -euo pipefail
     qualification_command=({{ quote(cargo_target_dir / "typed-ratchet/source/debug/nervix-ratchet") }} qualify-cache --root {{ quote(justfile_directory()) }} --target-dir {{ quote(cargo_target_dir) }})
     if [[ -n "${NERVIX_NATIVE_COVERAGE_ATTEMPT:-}" ]]; then
-        exec python3 scripts/native_coverage.py exec "${qualification_command[@]}"
+        exec {{ test_runner }} "typed ratchet cache qualification" -- python3 scripts/native_coverage.py exec "${qualification_command[@]}"
     fi
-    exec "${qualification_command[@]}"
+    exec {{ test_runner }} "typed ratchet cache qualification" -- "${qualification_command[@]}"
 
 test-typed-ratchet-reports:
     CARGO_TARGET_DIR={{ cargo_target_dir }}/typed-ratchet/driver RUSTFLAGS={{ quote(nightly_rustflags) }} cargo +{{ nightly_toolchain }} test --manifest-path tools/nervix-lint/Cargo.toml --package nervix-lint-report --lib

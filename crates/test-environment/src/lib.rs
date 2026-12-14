@@ -21,11 +21,11 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     env,
-    ffi::OsString,
+    ffi::{OsStr, OsString},
     fmt, fs, io,
     num::NonZeroUsize,
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, Stdio},
     time::Duration,
 };
 
@@ -73,7 +73,6 @@ use reaper::ResourceReaper;
 
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(120);
 const REUSABLE_READY_TIMEOUT: Duration = Duration::from_secs(30);
-const TEST_CONCURRENCY_FACTOR_ENV: &str = "NERVIX_TEST_CONCURRENCY_FACTOR";
 const TESTCONTAINERS_MODE_ENV: &str = "NERVIX_TESTCONTAINERS_MODE";
 const TESTCONTAINERS_COMMAND_ENV: &str = "TESTCONTAINERS_COMMAND";
 const TESTCONTAINERS_CONFIG_LABEL: &str = "com.nervix.testcontainers.config-hash";
@@ -104,53 +103,100 @@ const DEPENDENCY_CONFIGURATION_FILES: &[&[u8]] = &[
     include_bytes!("../../../docker/redis/redis.conf"),
 ];
 
+/// The sizing owner every build, lint and test runner of the repository asks how much it may start,
+/// relative to the workspace root.
+const SIZING_OWNER: &str = "scripts/build_parallelism.py";
+/// The interpreter the recipes run the sizing owner with, when the caller names one.
+const SIZING_INTERPRETER_ENV: &str = "NERVIX_PARALLELISM_PYTHON";
+
+/// What a test run may use, as the sizing owner decided right before the run started: the CPUs it
+/// granted the run in the mode the caller chose, and the CPUs the process may run on at all.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct TestParallelism {
-    available_cpus: NonZeroUsize,
+    granted_cpus: NonZeroUsize,
+    usable_cpus: NonZeroUsize,
 }
 
-#[derive(Clone, Copy, Debug, clap::Args)]
-pub struct TestParallelismArgs {
-    /// Multiplier applied to the detected CPU count for default scenario concurrency.
-    /// The absolute `--concurrency` option takes precedence when both are set.
-    #[arg(
-        long,
-        env = TEST_CONCURRENCY_FACTOR_ENV,
-        default_value = "1",
-        value_name = "FACTOR"
+/// Why a test run could not learn what it may use.
+#[derive(Debug, Error)]
+pub enum SizingError {
+    #[error("could not start the sizing owner {owner}: {source}")]
+    Start { owner: PathBuf, source: io::Error },
+    #[error("the sizing owner {owner} failed: {status}")]
+    Failed {
+        owner: PathBuf,
+        status: std::process::ExitStatus,
+    },
+    #[error(
+        "the sizing owner {owner} answered {answer:?} instead of `cpus=<count> \
+         usable_cpus=<count>`"
     )]
-    concurrency_factor: NonZeroUsize,
-}
-
-impl TestParallelismArgs {
-    pub const fn concurrency_factor(self) -> NonZeroUsize {
-        self.concurrency_factor
-    }
+    Answer { owner: PathBuf, answer: String },
 }
 
 impl TestParallelism {
-    pub fn detect() -> Self {
-        Self::from_available_cpus(
-            nervix_primitives::thread::available_parallelism().unwrap_or(NonZeroUsize::MIN),
-        )
+    /// Ask the sizing owner what the runner `step` may use, right before it starts. The owner
+    /// measures the machine in the mode `NERVIX_PARALLELISM` names and prints its readings and
+    /// decision on this process's standard error.
+    pub fn from_owner(step: &str) -> Result<Self, SizingError> {
+        let interpreter =
+            env::var_os(SIZING_INTERPRETER_ENV).unwrap_or_else(|| OsString::from("python3"));
+        Self::ask(&interpreter, &workspace_root().join(SIZING_OWNER), step)
     }
 
-    const fn from_available_cpus(available_cpus: NonZeroUsize) -> Self {
-        Self { available_cpus }
+    fn ask(interpreter: &OsStr, owner: &Path, step: &str) -> Result<Self, SizingError> {
+        let output = Command::new(interpreter)
+            .arg(owner)
+            .args(["cpus", step])
+            .stdin(Stdio::null())
+            .stderr(Stdio::inherit())
+            .output()
+            .map_err(|source| SizingError::Start {
+                owner: owner.to_path_buf(),
+                source,
+            })?;
+        if !output.status.success() {
+            return Err(SizingError::Failed {
+                owner: owner.to_path_buf(),
+                status: output.status,
+            });
+        }
+        let answer = String::from_utf8_lossy(&output.stdout);
+        Self::from_answer(&answer).ok_or_else(|| SizingError::Answer {
+            owner: owner.to_path_buf(),
+            answer: answer.into_owned(),
+        })
     }
 
-    pub fn max_concurrent_scenarios(self, concurrency_factor: NonZeroUsize) -> usize {
-        self.available_cpus
-            .get()
-            .checked_mul(concurrency_factor.get())
-            .assured(
-                "the test command line supplies a small scenario multiplier, not a value near \
-                 usize::MAX",
-            )
+    fn from_answer(answer: &str) -> Option<Self> {
+        let (mut granted_cpus, mut usable_cpus) = (None, None);
+        for field in answer.split_whitespace() {
+            let (name, value) = field.split_once('=')?;
+            let count = value.parse::<NonZeroUsize>().ok()?;
+            let reading = match name {
+                "cpus" => &mut granted_cpus,
+                "usable_cpus" => &mut usable_cpus,
+                _ => return None,
+            };
+            if reading.replace(count).is_some() {
+                return None;
+            }
+        }
+        Some(Self {
+            granted_cpus: granted_cpus?,
+            usable_cpus: usable_cpus?,
+        })
     }
 
+    /// The CPUs the sizing owner granted the run.
+    pub const fn granted_cpus(self) -> NonZeroUsize {
+        self.granted_cpus
+    }
+
+    /// The runtime runs one worker on every CPU the process may run on, whatever the owner
+    /// granted: the grant sizes how much the suite starts, not the threads that serve it.
     pub const fn tokio_worker_threads(self) -> usize {
-        self.available_cpus.get()
+        self.usable_cpus.get()
     }
 }
 
@@ -2763,22 +2809,15 @@ fn testcontainers_error(operation: &'static str) -> impl FnOnce(TestcontainersEr
 
 #[cfg(test)]
 mod tests {
-    use std::{ffi::OsStr, num::NonZeroUsize};
+    use std::{ffi::OsStr, fs, num::NonZeroUsize, path::PathBuf};
 
-    use clap::{CommandFactory as _, Parser as _};
     use error_stack::Report;
 
     use super::{
-        ClientError, ContainerTeardownError, DockerError, TEST_CONCURRENCY_FACTOR_ENV,
-        TeardownFailures, TestParallelism, TestParallelismArgs, TestcontainersError,
-        host_port_bind_conflict,
+        ClientError, ContainerTeardownError, DockerError, SIZING_OWNER, SizingError,
+        TeardownFailures, TestParallelism, TestcontainersError, host_port_bind_conflict,
+        workspace_root,
     };
-
-    #[derive(clap::Parser)]
-    struct TestCli {
-        #[command(flatten)]
-        parallelism: TestParallelismArgs,
-    }
 
     #[test]
     fn a_teardown_reports_every_failure_with_its_cause_on_one_line() {
@@ -2816,47 +2855,73 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_parallelism_args_declare_default_and_accept_a_positive_factor() {
-        let command = TestCli::command();
-        let factor = command
-            .get_arguments()
-            .find(|argument| argument.get_id() == "concurrency_factor")
-            .expect("concurrency factor argument should exist");
-        let configured = TestCli::try_parse_from(["test", "--concurrency-factor", "3"])
-            .expect("positive concurrency factor should parse");
-
-        assert_eq!(factor.get_default_values(), [OsStr::new("1")]);
-        assert_eq!(configured.parallelism.concurrency_factor().get(), 3);
-        assert!(TestCli::try_parse_from(["test", "--concurrency-factor", "0"]).is_err());
+    fn count(value: usize) -> NonZeroUsize {
+        NonZeroUsize::new(value).expect("a test count is non-zero")
     }
 
     #[test]
-    fn test_parallelism_args_declare_the_environment_override() {
-        let command = TestCli::command();
-        let factor = command
-            .get_arguments()
-            .find(|argument| argument.get_id() == "concurrency_factor")
-            .expect("concurrency factor argument should exist");
+    fn the_owner_answer_names_the_granted_and_usable_cpus_once_each() {
+        let parallelism = TestParallelism::from_answer("cpus=16 usable_cpus=24\n")
+            .expect("a complete answer is read");
 
-        assert_eq!(
-            factor.get_env(),
-            Some(OsStr::new(TEST_CONCURRENCY_FACTOR_ENV))
-        );
+        assert_eq!(parallelism.granted_cpus(), count(16));
+        assert_eq!(parallelism.tokio_worker_threads(), 24);
+        for answer in [
+            "",
+            "cpus=16",
+            "usable_cpus=24",
+            "cpus=0 usable_cpus=24",
+            "cpus=16 usable_cpus=24 cpus=8",
+            "cpus=16 usable_cpus=24 mode=full",
+            "cpus=many usable_cpus=24",
+            "cpus16 usable_cpus=24",
+        ] {
+            assert_eq!(TestParallelism::from_answer(answer), None, "{answer:?}");
+        }
     }
 
     #[test]
-    fn test_parallelism_scales_from_available_cpus() {
-        let parallelism = TestParallelism::from_available_cpus(
-            NonZeroUsize::new(12).expect("test CPU count is non-zero"),
+    fn a_run_reads_the_owner_process_answer_and_refuses_any_other_outcome() {
+        let directory = tempfile::tempdir().expect("a temporary directory is available");
+        let owner = |name: &str, script: &str| -> PathBuf {
+            let path = directory.path().join(name);
+            fs::write(&path, script).expect("the stand-in owner is written");
+            path
+        };
+        let shell = OsStr::new("sh");
+        let answering = owner(
+            "answering.sh",
+            "test \"$1\" = cpus && test \"$2\" = 'unit step' && echo cpus=3 usable_cpus=8\n",
         );
+        let parallelism =
+            TestParallelism::ask(shell, &answering, "unit step").expect("the answer is read");
 
-        assert_eq!(
-            parallelism
-                .max_concurrent_scenarios(NonZeroUsize::new(3).expect("test factor is non-zero")),
-            36
-        );
-        assert_eq!(parallelism.tokio_worker_threads(), 12);
+        assert_eq!(parallelism.granted_cpus(), count(3));
+        assert_eq!(parallelism.tokio_worker_threads(), 8);
+        assert!(matches!(
+            TestParallelism::ask(shell, &owner("failing.sh", "exit 3\n"), "step"),
+            Err(SizingError::Failed { status, .. }) if status.code() == Some(3)
+        ));
+        assert!(matches!(
+            TestParallelism::ask(shell, &owner("garbled.sh", "echo all of them\n"), "step"),
+            Err(SizingError::Answer { answer, .. }) if answer == "all of them\n"
+        ));
+        assert!(matches!(
+            TestParallelism::ask(OsStr::new("/nonexistent/interpreter"), &answering, "step"),
+            Err(SizingError::Start { .. })
+        ));
+    }
+
+    #[test]
+    fn the_repository_sizing_owner_answers_in_the_form_a_run_reads() {
+        let parallelism = TestParallelism::ask(
+            OsStr::new("python3"),
+            &workspace_root().join(SIZING_OWNER),
+            "test-environment unit test",
+        )
+        .expect("the sizing owner answers a test run");
+
+        assert!(parallelism.granted_cpus().get() <= parallelism.tokio_worker_threads());
     }
 
     #[test]

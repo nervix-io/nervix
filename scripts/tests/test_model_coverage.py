@@ -100,7 +100,7 @@ class RunnerEvidenceTests(unittest.TestCase):
         report = root / FILENAME
         commands = shuttle_tests.ScriptedCommands(root, respond)
         with redirect_stdout(io.StringIO()):
-            status = shuttle_tests.run_checks(commands, shuttle_tests.inventory(), root / "target", "", report)
+            status = shuttle_tests.run_checks(commands, shuttle_tests.inventory(), root / "target", "", report, jobs=1)
         self.assertEqual(status, 0)
         content = read_complete(report, "shuttle", "")
         self.assertEqual(content["discovered"], 3)
@@ -124,7 +124,7 @@ class RunnerEvidenceTests(unittest.TestCase):
 
         report = root / FILENAME
         with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
-            status = shuttle_tests.run_checks(shuttle_tests.ScriptedCommands(root, respond), shuttle_tests.inventory(), root / "target", "", report)
+            status = shuttle_tests.run_checks(shuttle_tests.ScriptedCommands(root, respond), shuttle_tests.inventory(), root / "target", "", report, jobs=1)
         self.assertEqual(status, 1)
         content = json.loads(report.read_text())
         self.assertEqual(content["verdict"], "failed")
@@ -167,7 +167,7 @@ class RunnerEvidenceTests(unittest.TestCase):
             return shuttle_tests.RunTests.listings(arguments)
 
         with self.assertRaisesRegex(shuttle_tests.RunnerError, "no Shuttle check"):
-            shuttle_tests.run_checks(shuttle_tests.ScriptedCommands(root, respond), shuttle_tests.inventory(), root / "target", "no-match", report)
+            shuttle_tests.run_checks(shuttle_tests.ScriptedCommands(root, respond), shuttle_tests.inventory(), root / "target", "no-match", report, jobs=1)
         self.assertEqual(json.loads(report.read_text())["verdict"], "running")
 
 

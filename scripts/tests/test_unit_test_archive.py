@@ -13,6 +13,7 @@ import tempfile
 import unittest
 from unittest import mock
 
+from scripts import build_parallelism
 from scripts import scenario_shards as shards
 from scripts import unit_test_archive as archive
 from scripts.tests.test_scenario_shards import (
@@ -286,6 +287,8 @@ class ArchiveTests(unittest.TestCase):
         with (
             mock.patch.object(archive, "library_path", return_value="/toolchain"),
             mock.patch.object(archive.subprocess, "run", return_value=subprocess.CompletedProcess([], 0)) as run,
+            mock.patch.object(build_parallelism, "size_runner",
+                              return_value=build_parallelism.RunnerSize(cpus=2, usable_cpus=4)),
             redirect_stdout(io.StringIO()),
         ):
             archive.run(build.root.resolve())
@@ -382,13 +385,26 @@ class RunTests(unittest.TestCase):
         patcher = mock.patch.object(archive, "library_path", return_value="/toolchain")
         patcher.start()
         self.addCleanup(patcher.stop)
+        self.grants: list[str] = []
+
+        def grant(name: str) -> build_parallelism.RunnerSize:
+            self.grants.append(name)
+            return build_parallelism.RunnerSize(cpus=len(self.grants) + 2, usable_cpus=4)
+
+        owner = mock.patch.object(build_parallelism, "size_runner", side_effect=grant)
+        owner.start()
+        self.addCleanup(owner.stop)
+        threads = mock.patch.dict(os.environ)
+        threads.start()
+        self.addCleanup(threads.stop)
+        os.environ.pop(build_parallelism.TEST_THREADS_ENV, None)
 
     def program(self, name: str, directory: str, status: int = 0) -> archive.TestProgram:
         """A stand-in test executable that records where it ran and exits with `status`."""
         executable = RUN_OUTPUT / name
         script = (
             f'#!/bin/sh\nprintf "%s %s %s %s\\n" {name} "$PWD" "$CARGO_MANIFEST_DIR" "$LD_LIBRARY_PATH" '
-            f'>> "{self.log}"\nexit {status}\n'
+            f'>> "{self.log}"\necho "$RUST_TEST_THREADS" >> "{self.log}.threads"\nexit {status}\n'
         )
         write(self.root / executable, script.encode(), executable=True)
         (self.root / directory).mkdir(parents=True, exist_ok=True)
@@ -405,6 +421,30 @@ class RunTests(unittest.TestCase):
             f"first {self.root}/crates/first {self.root}/crates/first /toolchain",
             f"second {self.root} {self.root} /toolchain",
         ])
+
+    def test_each_executable_runs_one_test_per_cpu_the_owner_grants_right_before_it(self) -> None:
+        self.plan([self.program("first", "crates/first"), self.program("second", "crates/second")])
+        with redirect_stdout(io.StringIO()):
+            archive.run(self.root)
+        self.assertEqual(self.grants, ["unit tests first", "unit tests second"])
+        self.assertEqual(Path(f"{self.log}.threads").read_text().split(), ["3", "4"])
+
+    def test_an_explicit_test_thread_count_is_kept_and_the_owner_is_not_asked(self) -> None:
+        self.plan([self.program("first", "crates/first")])
+        with mock.patch.dict(os.environ, {build_parallelism.TEST_THREADS_ENV: "1"}), \
+                redirect_stdout(io.StringIO()):
+            archive.run(self.root)
+        self.assertEqual(self.grants, [])
+        self.assertEqual(Path(f"{self.log}.threads").read_text().split(), ["1"])
+
+    def test_an_invalid_sizing_mode_stops_the_run_before_an_executable_starts(self) -> None:
+        self.plan([self.program("first", "crates/first")])
+        refused = mock.patch.object(build_parallelism, "size_runner",
+                                    side_effect=ValueError("NERVIX_PARALLELISM='fast'"))
+        with refused, redirect_stdout(io.StringIO()), \
+                self.assertRaisesRegex(shards.ShardError, "NERVIX_PARALLELISM='fast'"):
+            archive.run(self.root)
+        self.assertFalse(self.log.exists())
 
     def test_host_executables_find_their_restored_inputs_over_inherited_paths(self) -> None:
         for host, artifacts in (("JVM", archive.JVM_ARTIFACTS), ("RUBY", archive.RUBY_ARTIFACTS)):

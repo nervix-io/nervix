@@ -638,20 +638,35 @@ asked for. A concurrency that a test's own contract fixes, such as a model check
 Turmoil simulation, a Deloxide inventory's declared load or a benchmark's measurement settings, is
 part of that test, not of this policy.
 
-Validation and linting share an owner that measures the machine before each step starts. The
-[Build Parallelism epic](https://app.clickup.com/t/86bd9jm18) tracks the remaining local and CI
-controls.
+Validation and linting share an owner, `scripts/build_parallelism.py`, that measures the machine
+before each step starts, and every test runner asks the same owner how many CPUs it may use right
+before it starts. The [Build Parallelism epic](https://app.clickup.com/t/86bd9jm18) tracks the
+remaining local and CI controls.
 
 | What runs at once | Where it is decided | Value today |
 | --- | --- | --- |
 | Recipe bodies, such as the lint lanes of the `[parallel]` groups | `scripts/build_parallelism.py` for validation and linting. Just applies an explicit recipe `jobs` argument, `--jobs` or `JUST_JOBS`. | Validation and linting use measured sizing by default. The first `checks` shard passes 1 and the second 4. `test-scenarios-coverage-build` fixes 6. |
 | Compiler processes of one Cargo invocation | `scripts/build_parallelism.py` for validation and linting. Cargo honors explicit `--jobs` and `CARGO_BUILD_JOBS`. | Validation and linting use measured sizing by default. Other recipes use Cargo's usual CPU allowance unless a count is set. The `loom` job sets 8 and Bolero shard harness preparation sets 1. |
-| Scenarios | `TestParallelism` in `crates/test-environment`: the CPUs it detects times `--concurrency-factor` | A factor of 1 locally; `NERVIX_TEST_CONCURRENCY_FACTOR` sets 3 in the `scenarios` job and 2 in `client-conformance`; focused recipes pass `--concurrency` 1, 2 or 4 |
-| Shuttle checks | `--jobs` of `scripts/shuttle_checks.py` | One per CPU the process may run on |
-| Typed ratchet configurations | `--jobs` or `NERVIX_TYPED_RATCHET_JOBS` | 4, beside the ratchet's own host memory queue |
-| Unit test threads | libtest's default under `scripts/unit_test_archive.py run` | Every CPU |
+| Scenarios | `tests/common/scenario_parallelism.rs`: the CPUs the owner grants the run right before it starts, times the suite's declared scenarios per CPU, and at most 48 for the one runner thread. `--concurrency` sets the slots explicitly | Three per granted CPU for the scenario suite, 24 on an idle 8-CPU shard; two for client conformance, 32 on its idle 16-CPU runner. A focused recipe that fixes a count states the contract that fixes it |
+| Shuttle checks | The owner, asked by `scripts/shuttle_checks.py` once its checks are listed. `--jobs` sets the count explicitly | One per granted CPU |
+| Typed ratchet configurations | The owner, asked by the ratchet's recipes right before the analysis starts through `scripts/build_parallelism.py runner`. `--jobs` or `NERVIX_TYPED_RATCHET_JOBS` sets the count explicitly | One for every four granted CPUs, rounded up, beside the ratchet's own host memory queue: 4 on the idle 16-CPU validation runner |
+| Unit test threads | The owner, asked by `scripts/unit_test_archive.py run` before each test executable and by `just test` before each Cargo test invocation. `RUST_TEST_THREADS` sets the count explicitly | One per granted CPU |
 | Docker image builds | `cargo build` and `make -j"$(nproc)"` in `Dockerfile.al2023` | Every CPU BuildKit's container sees |
-| Test contracts | `--test-threads=1` of the Loom, Turmoil and Shuttle checks, and `concurrency` in `tests/deloxide-inventory.toml` | Fixed by the test, not by the machine |
+| Test contracts | `--test-threads=1` of the Loom, Turmoil and Shuttle checks, `concurrency` in `tests/deloxide-inventory.toml`, and the focused recipes whose fixed `--concurrency` states its contract | Fixed by the test, not by the machine |
+
+A scenario run takes its slots from the owner's mode, which `NERVIX_PARALLELISM` selects. In the
+default `measured` mode it takes three slots for every idle CPU, so a run started beside a build
+starts fewer scenarios than one on an idle machine. `full` gives it three for every CPU the process
+may use, as an idle CI shard has, whatever else runs, and `cautious` takes a quarter of those CPUs.
+No mode takes more than 48 slots, and `--concurrency` sets the count explicitly. The owner prints its
+decision with its readings on standard error, and the run records the slots it took in
+`tests/logs/cucumber.log`:
+
+```bash
+just test-scenarios --input tests/features/runtime/generator.feature
+NERVIX_PARALLELISM=full just test-scenarios --input tests/features/runtime/generator.feature
+NERVIX_PARALLELISM=cautious just test-scenarios --input tests/features/runtime/generator.feature
+```
 
 The repository sets nothing for the compiler cache's scheduler: CI's kache configuration holds only
 its local store's budget and its remote, so kache's own defaults decide.

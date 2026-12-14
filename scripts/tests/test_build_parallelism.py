@@ -102,6 +102,71 @@ class DecisionTests(unittest.TestCase):
         self.assertEqual(ci.step_limit, 4)
         self.assertEqual(ci.compiler_jobs, "3")
 
+    def test_runner_grant_follows_the_mode_and_is_at_least_one_cpu(self) -> None:
+        cases = (
+            (sizing.Mode.MEASURED, {"idle_cpus": 21.9}, 21, "idle CPUs"),
+            (sizing.Mode.MEASURED, {"idle_cpus": 0.4}, 1, "idle CPUs"),
+            (sizing.Mode.MEASURED, {"idle_cpus": 30.0, "quota_cpus": 8}, 8, "idle CPUs"),
+            (sizing.Mode.FULL, {"idle_cpus": 0.0}, 24, "full mode"),
+            (sizing.Mode.CAUTIOUS, {}, 6, "cautious mode"),
+            (sizing.Mode.CAUTIOUS, {"affinity_cpus": 3, "detected_cpus": 3}, 1, "cautious mode"),
+            (sizing.Mode.MEASURED, {"idle_cpus": None}, 6, "readings unavailable"),
+            (sizing.Mode.FULL, {"quota_available": False}, 6, "readings unavailable"),
+            (sizing.Mode.MEASURED, {"affinity_cpus": None}, 6, "readings unavailable"),
+        )
+        for mode, changes, cpus, reason in cases:
+            with self.subTest(mode=mode, changes=changes):
+                readings = self.readings(**changes)
+                self.assertEqual(sizing.grant_cpus(mode, readings), sizing.CpuGrant(cpus, reason))
+                # A step's compiler jobs are the same grant, so builds and runners agree.
+                self.assertEqual(sizing.decide(mode, readings, 0).compiler_jobs, str(cpus))
+
+    def test_a_runner_reports_its_grant_where_the_run_keeps_its_decisions(self) -> None:
+        readings = self.readings(idle_cpus=9.5)
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.object(sizing, "read_machine", return_value=readings):
+            with patch.dict(os.environ, {sizing.MODE_ENV: "measured"}), \
+                    redirect_stderr(io.StringIO()) as output:
+                os.environ.pop(sizing.RUN_ENV, None)
+                self.assertEqual(sizing.size_runner("scenarios"), sizing.RunnerSize(9, 24))
+            line = output.getvalue()
+            self.assertIn("step='scenarios' mode=measured", line)
+            self.assertIn("active_steps=unavailable step_limit=none cargo_jobs=n/a runner_cpus=9 "
+                          "decision=start reason='idle CPUs'", line)
+            log = Path(directory) / sizing.DECISIONS_FILE
+            log.touch()
+            with patch.dict(os.environ, {sizing.MODE_ENV: "full", sizing.RUN_ENV: directory}), \
+                    redirect_stderr(io.StringIO()) as output:
+                self.assertEqual(sizing.size_runner("typed ratchet"), sizing.RunnerSize(24, 24))
+            self.assertEqual(output.getvalue(), "")
+            self.assertIn("step='typed ratchet' mode=full", log.read_text())
+            self.assertIn("runner_cpus=24 decision=start reason='full mode'", log.read_text())
+
+    def test_the_runner_commands_answer_from_one_measurement_and_keep_the_callers_threads(self) -> None:
+        readings = self.readings(idle_cpus=11.2)
+        started: list[tuple[list[str], dict[str, str]]] = []
+
+        def start(executable: str, arguments: list[str], environment: dict[str, str]) -> None:
+            started.append((arguments, environment))
+
+        with patch.object(sizing, "read_machine", return_value=readings), \
+                patch.object(sizing.os, "execvpe", side_effect=start), \
+                patch.dict(os.environ, {sizing.MODE_ENV: "measured"}), \
+                redirect_stderr(io.StringIO()):
+            for name in (sizing.RUN_ENV, sizing.TEST_THREADS_ENV, sizing.RUNNER_CPUS_ENV):
+                os.environ.pop(name, None)
+            with patch("sys.stdout", new_callable=io.StringIO) as answer:
+                self.assertEqual(sizing.main(["cpus", "scenarios"]), 0)
+            self.assertEqual(answer.getvalue(), "cpus=11 usable_cpus=24\n")
+            sizing.main(["runner", "unit tests", "--", "cargo", "test"])
+            os.environ[sizing.TEST_THREADS_ENV] = "1"
+            sizing.main(["runner", "unit tests", "cargo", "test", "--", "--exact"])
+        (first, granted), (second, explicit) = started
+        self.assertEqual(first, ["cargo", "test"])
+        self.assertEqual((granted[sizing.RUNNER_CPUS_ENV], granted[sizing.TEST_THREADS_ENV]), ("11", "11"))
+        self.assertEqual(second, ["cargo", "test", "--", "--exact"])
+        self.assertEqual((explicit[sizing.RUNNER_CPUS_ENV], explicit[sizing.TEST_THREADS_ENV]), ("11", "1"))
+
     def test_cargo_cli_override_has_native_precedence_and_stops_at_separator(self) -> None:
         for arguments, value in (
             (["check", "--jobs", "4"], "4"), (["check", "--jobs=-1"], "-1"),
@@ -267,6 +332,48 @@ class ProcessTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("measured, full, cautious", result.stderr)
 
+    def runner_environment(self, **values: str) -> dict[str, str]:
+        environment = {key: value for key, value in os.environ.items()
+                       if key not in (sizing.RUN_ENV, sizing.TEST_THREADS_ENV, sizing.RUNNER_CPUS_ENV)}
+        return {**environment, sizing.MODE_ENV: "cautious", **values}
+
+    def test_a_runner_starts_with_its_grant_and_keeps_an_explicit_test_thread_count(self) -> None:
+        cpus = max(1, sizing.read_machine().usable_cpus // sizing.CAUTIOUS_CPU_DIVISOR)
+        show = (f"import os; print(os.environ[{sizing.RUNNER_CPUS_ENV!r}], "
+                f"os.environ[{sizing.TEST_THREADS_ENV!r}])")
+        for inherited, threads in (({}, str(cpus)), ({sizing.TEST_THREADS_ENV: ""}, str(cpus)),
+                                   ({sizing.TEST_THREADS_ENV: "1"}, "1")):
+            with self.subTest(inherited=inherited):
+                result = subprocess.run([*self.command, "runner", "unit tests", "--", sys.executable,
+                                         "-c", show],
+                                        env=self.runner_environment(**inherited),
+                                        capture_output=True, text=True, timeout=10)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout.split(), [str(cpus), threads])
+                self.assertIn(f"runner_cpus={cpus} decision=start reason='cautious mode'", result.stderr)
+
+    def test_cpus_prints_the_grant_for_a_runner_that_asks_itself(self) -> None:
+        usable = sizing.read_machine().usable_cpus
+        result = subprocess.run([*self.command, "cpus", "scenarios"], env=self.runner_environment(),
+                                capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout,
+                         f"cpus={max(1, usable // sizing.CAUTIOUS_CPU_DIVISOR)} usable_cpus={usable}\n")
+        self.assertIn("step='scenarios' mode=cautious", result.stderr)
+
+    def test_a_runner_refuses_an_invalid_mode_before_starting(self) -> None:
+        started = self.target / "started"
+        for operation in (["cpus", "scenarios"],
+                          ["runner", "unit tests", "--", "touch", str(started)]):
+            with self.subTest(operation=operation[0]):
+                result = subprocess.run([*self.command, *operation],
+                                        env=self.runner_environment(**{sizing.MODE_ENV: "fast"}),
+                                        capture_output=True, text=True, timeout=5)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(result.stdout, "")
+                self.assertIn("measured, full, cautious", result.stderr)
+        self.assertFalse(started.exists())
+
     def test_waiting_step_reads_again_before_starting_and_a_failed_launch_releases_its_lease(self) -> None:
         idle = sizing.Readings(4, 4, None, True, 4, 8 * 1024**3, 0)
         output = io.StringIO()
@@ -280,8 +387,8 @@ class ProcessTests(unittest.TestCase):
                         raise OSError("launch failed")
                 self.assertEqual(sizing.count_live_steps(self.target), 1)
         _, wait, start = output.getvalue().splitlines()
-        self.assertIn("cargo_jobs=1 decision=wait", wait)
-        self.assertIn("cargo_jobs=4 decision=start", start)
+        self.assertIn("cargo_jobs=1 runner_cpus=n/a decision=wait", wait)
+        self.assertIn("cargo_jobs=4 runner_cpus=n/a decision=start", start)
         self.assertEqual(sizing.count_live_steps(self.target), 0)
 
     def test_run_wraps_nested_cargo_without_replacing_explicit_jobs_or_the_compiler_cache(self) -> None:
@@ -328,7 +435,7 @@ class ProcessTests(unittest.TestCase):
         with patch.dict(os.environ, self.managed_environment(PATH=f"{self.target}{os.pathsep}{tools}",
                                                             CARGO_BUILD_JOBS="7")):
             self.assertEqual(Commands(self.target).run(["cargo", "tree"]), "7 tree\n")
-        self.assertIn("cargo_jobs=7 decision=start", log.read_text())
+        self.assertIn("cargo_jobs=7 runner_cpus=n/a decision=start", log.read_text())
         self.assertEqual(sizing.count_live_steps(self.target), 0)
 
 
