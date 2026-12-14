@@ -4,6 +4,9 @@ Feature: Restore staging reclamation and storage accounting
   @restore_installation @deloxide_stress_restore @long_running
   Scenario Outline: Restore quota failures reclaim storage across restart and preserve an active retry on <cluster_size> nodes
     Given restore checkpoint staging is limited to 524288 bytes
+    And node-1 starts with control-plane-restore-staging-sweep-interval = 1h
+    And node-2 starts with control-plane-restore-staging-sweep-interval = 1h
+    And node-3 starts with control-plane-restore-staging-sweep-interval = 1h
     And Kafka is running
     And runtime replication is configured with replica count 0 and snapshot interval "10m"
     And the production sticky scheduler is configured
