@@ -24533,6 +24533,53 @@ async fn then_transaction_reaches_state_within(
     wait_for_transaction_state(world, transaction_id, expected_state, bound).await;
 }
 
+/// The passes each control-plane maintenance loop of `node` has run, by loop.
+async fn maintenance_passes(world: &ScenarioWorld, node: &str) -> Vec<f64> {
+    let mut passes = Vec::new();
+    for maintenance in ["leader", "archive_retention", "restore_staging"] {
+        nervix_primitives::task::consume_budget().await;
+        let count = world
+            .cluster()
+            .read_observability_metric(
+                node,
+                "nervix_control_plane_maintenance_passes_total",
+                &[format!("loop=\"{maintenance}\"")],
+            )
+            .await
+            .assured("every node reports its maintenance passes");
+        passes.push(count);
+    }
+    passes
+}
+
+/// No maintenance loop of the node runs a pass for a whole `window` while nothing changes. A
+/// node that just finished other work may still run the passes that work owes, so the window is
+/// looked for within a generous bound rather than required to start now.
+#[then(expr = "node {string} runs no maintenance pass for {string}")]
+async fn then_node_runs_no_maintenance_pass(
+    world: &mut ScenarioWorld,
+    node: String,
+    window: String,
+) {
+    let node = expand_placeholders(world, &node);
+    let window = parse_duration_text(&window).expect("the window must be a duration");
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        nervix_primitives::task::consume_budget().await;
+        let before = maintenance_passes(world, &node).await;
+        nervix_primitives::time::sleep(window).await;
+        let after = maintenance_passes(world, &node).await;
+        if before == after {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "node '{node}' kept running maintenance passes on an idle cluster: {before:?} became \
+             {after:?} within {window:?}"
+        );
+    }
+}
+
 async fn wait_for_transaction_state(
     world: &mut ScenarioWorld,
     transaction_id: String,

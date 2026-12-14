@@ -113,6 +113,12 @@ impl TransactionRecords {
         self.entries.contains_key(id)
     }
 
+    /// Every transaction with the identity it is stored under, as storage properties check them.
+    #[cfg(test)]
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (&String, &ReplicatedTransaction)> {
+        self.entries.iter()
+    }
+
     pub(crate) fn values(&self) -> impl Iterator<Item = &ReplicatedTransaction> {
         self.entries.values()
     }

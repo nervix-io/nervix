@@ -91,6 +91,8 @@ use thiserror::Error;
 use tracing::{debug, error, info, warn};
 
 mod announcements;
+#[cfg(test)]
+mod announcements_tests;
 mod append_submission_fault;
 mod application_hold;
 #[cfg(test)]

@@ -30,7 +30,7 @@ use super::{
     },
     SessionServiceImpl, TransactionLimits,
 };
-use crate::application::domain_clock::current_timestamp;
+use crate::application::{domain_clock::current_timestamp, maintenance::StepFailure};
 use crate::captured_logs::CapturedLogs;
 
 /// The deepest cause a storage fault of the consensus test probe reports.
@@ -226,9 +226,14 @@ async fn a_failed_commit_resume_reports_its_whole_cause_chain() {
         ),
         "the failed commit leaves the transaction committing"
     );
-    // The pass waits for the resume it starts, so the logs hold its report once it returns.
+    // A failed consensus write poisons the store, so the node no longer leads and its pass would
+    // attempt nothing: the recovery the pass starts is driven directly.
     let logs = logged_by(async {
-        service.run_leader_pass_at(current_timestamp()).await;
+        let failure = service.recover_committing_transaction(id.to_string()).await;
+        assert!(
+            failure.is_some_and(StepFailure::is_fatal),
+            "a resume that met a failed store is not retried by this tenure: {failure:?}"
+        );
     })
     .await;
 

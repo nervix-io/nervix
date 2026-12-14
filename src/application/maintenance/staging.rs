@@ -24,7 +24,7 @@ use nervix_primitives::{
     time::sleep,
 };
 
-use crate::application::session_service::SessionServiceImpl;
+use crate::{application::session_service::SessionServiceImpl, metrics::MaintenanceLoop};
 
 /// How one round of staging maintenance ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -55,6 +55,11 @@ pub(in crate::application) async fn run_restore_staging_maintenance(
     let mut released = BTreeSet::new();
     loop {
         nervix_primitives::task::consume_budget().await;
+        service
+            .inner
+            .runtime
+            .metrics()
+            .record_maintenance_pass(MaintenanceLoop::RestoreStaging);
         let work = service.inner.runtime.take_restore_staging_work();
         sweep_owed |= work.sweep;
         released.extend(work.released);

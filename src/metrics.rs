@@ -69,6 +69,7 @@ pub(crate) use message_errors::NodeMessageErrors;
 mod connector;
 mod control_plane;
 mod interconnection;
+mod maintenance;
 mod restore_staging;
 mod session;
 mod storage_keys;
@@ -82,6 +83,8 @@ pub(crate) use connector::{
 };
 pub use interconnection::NodeObservations;
 use interconnection::{InterconnectionCollector, InterconnectionCollectorHandle};
+pub(crate) use maintenance::MaintenanceLoop;
+use maintenance::MaintenanceMetrics;
 use restore_staging::RestoreStagingMetrics;
 pub(crate) use restore_staging::RestoreStagingObservation;
 pub(crate) use session::ClientTrafficMetrics;
@@ -1912,6 +1915,7 @@ struct PrometheusMetrics {
     registry: Registry,
     command_execution: CommandExecutionMetrics,
     restore_staging: RestoreStagingMetrics,
+    maintenance: MaintenanceMetrics,
     client_traffic: ClientTrafficMetrics,
     /// Registered empty and filled in once the node's transport, executor and consensus observer
     /// exist. See [`RuntimeMetrics::install_node_observations`].
@@ -2732,11 +2736,13 @@ impl PrometheusMetrics {
 
         let command_execution = CommandExecutionMetrics::register(&registry);
         let restore_staging = RestoreStagingMetrics::register(&registry);
+        let maintenance = MaintenanceMetrics::register(&registry);
         let client_traffic = ClientTrafficMetrics::register(&registry);
         Self {
             registry,
             command_execution,
             restore_staging,
+            maintenance,
             client_traffic,
             interconnection,
             messages_total,
@@ -4822,6 +4828,11 @@ impl RuntimeMetrics {
 
     pub(crate) fn record_restore_staging(&self, observation: RestoreStagingObservation) {
         self.series.prometheus.restore_staging.record(observation);
+    }
+
+    /// One pass of a control-plane maintenance loop.
+    pub(crate) fn record_maintenance_pass(&self, maintenance: MaintenanceLoop) {
+        self.series.prometheus.maintenance.record_pass(maintenance);
     }
 
     /// Bytes restore staging maintenance reclaimed outside a whole sweep.

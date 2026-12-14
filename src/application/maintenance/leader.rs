@@ -25,13 +25,16 @@ use meticulous::ResultExt as _;
 use nervix_consensus::WritableTenure;
 use nervix_models::{CommandExecutionReference, Timestamp};
 use nervix_primitives::{
-    sync::CancellationToken,
+    sync::{CancellationToken, watch},
     time::{Instant, sleep, sleep_until},
 };
 use tracing::{error, warn};
 
 use super::failure::{FatalCause, StepFailure};
-use crate::application::{domain_clock::current_timestamp, session_service::SessionServiceImpl};
+use crate::{
+    application::{domain_clock::current_timestamp, session_service::SessionServiceImpl},
+    metrics::MaintenanceLoop,
+};
 
 /// One piece of the leader's maintenance that runs, waits or fails on its own.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -65,6 +68,8 @@ enum WriteHold {
 /// How a child task's work ended: settled, or the failure that ended it.
 pub(in crate::application) struct ChildEnd {
     work: LeaderWork,
+    /// The leadership generation the child was started in.
+    generation: u64,
     attempted_under: WritableTenure,
     failure: Option<StepFailure>,
 }
@@ -77,6 +82,9 @@ struct LeaderState {
     /// The leadership this node last observed: `Some(term)` while it leads, `None` while it
     /// follows. Unset until the first observation.
     observed: Option<Option<u64>>,
+    /// Counts the leadership changes observed, so a child started under an earlier leadership
+    /// leaves no failure behind for a later one.
+    generation: u64,
     /// Whether the registry matches the committed schedule since leadership last changed.
     synchronized: bool,
     /// Whether a failed registry synchronization owes its declared retry.
@@ -99,6 +107,8 @@ impl LeaderState {
             return false;
         }
         self.observed = Some(leads);
+        // The count only tells leaderships apart, so wrapping past the end is its meaning.
+        self.generation = self.generation.wrapping_add(1);
         self.synchronized = false;
         self.sync_retry_owed = false;
         self.awaiting_inputs.clear();
@@ -120,6 +130,10 @@ impl LeaderState {
 
     fn child_ended(&mut self, end: ChildEnd) {
         self.running.remove(&end.work);
+        // A later leadership starts from the committed state alone.
+        if end.generation != self.generation {
+            return;
+        }
         let Some(failure) = end.failure else {
             return;
         };
@@ -203,6 +217,7 @@ impl LeaderPass<'_> {
     ) {
         let handle = service.inner.service_tasks.spawn(task);
         let attempted_under = self.writable.clone();
+        let generation = self.state.generation;
         let ended = work.clone();
         self.state.running.insert(work);
         self.children.push(Box::pin(async move {
@@ -222,6 +237,7 @@ impl LeaderPass<'_> {
             };
             ChildEnd {
                 work: ended,
+                generation,
                 attempted_under,
                 failure,
             }
@@ -246,6 +262,38 @@ impl LeaderPass<'_> {
 
 }
 
+/// The committed inputs a leader's pass reads: committed transactions, command executions and
+/// cluster parameters, and the restore archives this node holds. The pass marks them seen before it
+/// reads, and the wait after it ends at the first change since: a change during the pass costs one
+/// more pass, and a burst of changes costs one.
+pub(in crate::application) struct PassInputs {
+    revisions: Vec<watch::Receiver<u64>>,
+}
+
+impl PassInputs {
+    /// Inputs subscribed before the first pass reads any of them.
+    pub(in crate::application) fn new(revisions: Vec<watch::Receiver<u64>>) -> Self {
+        Self { revisions }
+    }
+
+    /// Marks every input seen: the pass that reads next includes every change made up to here.
+    pub(in crate::application) fn mark_seen(&mut self) {
+        for revision in &mut self.revisions {
+            revision.mark_unchanged();
+        }
+    }
+
+    /// Resolves at the first change of any input since they were last marked seen.
+    pub(in crate::application) async fn changed(&mut self) {
+        let changes = self
+            .revisions
+            .iter_mut()
+            .map(|revision| Box::pin(revision.changed()));
+        let (changed, _, _) = futures_util::future::select_all(changes).await;
+        changed.assured("every committed input's owner lives as long as the node");
+    }
+}
+
 /// Runs the leader's maintenance on this node until `shutdown`. Every node runs it: a follower
 /// notices its leadership changing and keeps the registry synchronized; the leader also resumes
 /// and expires the committed work that needs it.
@@ -259,10 +307,12 @@ pub(in crate::application) async fn run_leader_maintenance(
     // Subscribe to every input before the first read of any of them.
     let mut topology = consensus.subscribe_topology();
     let mut schedule = consensus.subscribe_schedule();
-    let mut transactions = consensus.subscribe_transactions();
-    let mut commands = consensus.subscribe_command_executions();
-    let mut parameters = consensus.subscribe_cluster_parameters();
-    let mut archives = service.inner.restore_archives.subscribe_additions();
+    let mut committed = PassInputs::new(vec![
+        consensus.subscribe_transactions(),
+        consensus.subscribe_command_executions(),
+        consensus.subscribe_cluster_parameters(),
+        service.inner.restore_archives.subscribe_additions(),
+    ]);
     let mut progress = service.inner.application_progress.subscribe_local();
     let mut state = LeaderState::default();
     let mut children = FuturesUnordered::<Child>::new();
@@ -282,8 +332,15 @@ pub(in crate::application) async fn run_leader_maintenance(
         if !state.synchronized {
             service.synchronize_registry(&mut state, leads.is_some()).await;
         }
+        service
+            .inner
+            .runtime
+            .metrics()
+            .record_maintenance_pass(MaintenanceLoop::Leader);
         let mut due = None;
         if leads.is_some() && state.synchronized && state.hold.is_none() {
+            // Everything the pass reads next includes every change up to here.
+            committed.mark_seen();
             due = service
                 .leader_maintenance_pass(&mut state, &mut children)
                 .await;
@@ -302,22 +359,7 @@ pub(in crate::application) async fn run_leader_maintenance(
                 changed.assured("the consensus store keeps its schedule sender for its lifetime");
                 state.inputs_changed();
             }
-            changed = transactions.changed(), if leading => {
-                changed.assured("the consensus store keeps its transaction sender for its lifetime");
-                state.inputs_changed();
-            }
-            changed = commands.changed(), if leading => {
-                changed.assured("the consensus store keeps its command sender for its lifetime");
-                state.inputs_changed();
-            }
-            changed = parameters.changed(), if leading => {
-                changed.assured("the consensus store keeps its parameter sender for its lifetime");
-                state.inputs_changed();
-            }
-            changed = archives.changed(), if leading => {
-                changed.assured("the restore archive owner lives as long as the service");
-                state.inputs_changed();
-            }
+            () = committed.changed(), if leading => state.inputs_changed(),
             changed = progress.changed(), if leading => {
                 changed.assured("the local application progress record lives as long as the node");
                 state.inputs_changed();
@@ -475,3 +517,7 @@ impl SessionServiceImpl {
         due
     }
 }
+
+#[cfg(all(test, feature = "shuttle"))]
+#[path = "leader_shuttle_tests.rs"]
+mod shuttle_tests;

@@ -195,6 +195,8 @@ checks = [
   "application::restore::shuttle_tests::shuttle_an_abandoned_restore_upload_releases_its_quota_exactly_once",
   "application::restore::shuttle_tests::shuttle_an_ended_restore_releases_its_archive_once_after_the_read",
   "application::restore::shuttle_tests::shuttle_concurrent_restore_retries_join_one_execution",
+  "application::maintenance::leader::shuttle_tests::shuttle_a_burst_of_commits_during_a_pass_costs_one_more_pass",
+  "application::maintenance::leader::shuttle_tests::shuttle_a_transaction_committed_between_the_read_and_the_wait_re_arms_the_due_instant",
   "application::transaction::recovery_shuttle_tests::shuttle_a_released_permit_starts_a_waiting_recovery_past_a_cancelled_one",
   "application::runtime_admission::shuttle_tests::shuttle_an_installation_whose_caller_goes_away_ends_before_the_next_turn_and_the_runtime_stop",
   "application::node_records::shuttle_tests::shuttle_a_burst_of_record_commits_needs_only_one_more_publication",

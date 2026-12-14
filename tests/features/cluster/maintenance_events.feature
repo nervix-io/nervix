@@ -48,3 +48,25 @@ Feature: Control-plane maintenance runs on events and exact deadlines
       """
       state="applying"
       """
+
+  Scenario Outline: Maintenance runs no pass on an idle cluster of <cluster_size> nodes, with or without an open transaction
+    Given a <cluster_size> node nervix cluster is started
+    And the active domain is "{{domain}}"
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    Then the current leader node is saved as placeholder "leader"
+    And node "{{leader}}" runs no maintenance pass for "5s"
+    Given client "owner" is connected to node "{{leader}}"
+    When client "owner" executes these Plexus commands
+      """
+      BEGIN;
+      """
+    Then client "owner" transaction id is saved as placeholder "transaction_id"
+    And node "{{leader}}" runs no maintenance pass for "5s"
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |

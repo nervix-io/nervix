@@ -26,7 +26,10 @@ use nervix_primitives::{
     time::{Instant, sleep_until},
 };
 
-use crate::application::{domain_clock::current_timestamp, session_service::SessionServiceImpl};
+use crate::{
+    application::{domain_clock::current_timestamp, session_service::SessionServiceImpl},
+    metrics::MaintenanceLoop,
+};
 
 /// Runs archive retention on this node until `shutdown`.
 ///
@@ -44,6 +47,11 @@ pub(in crate::application) async fn run_archive_retention(
     let mut commands = service.inner.consensus.subscribe_command_executions();
     loop {
         nervix_primitives::task::consume_budget().await;
+        service
+            .inner
+            .runtime
+            .metrics()
+            .record_maintenance_pass(MaintenanceLoop::ArchiveRetention);
         let now = current_timestamp();
         let backups_due = service.inner.retained_backups.sweep(now);
         let restores_due = service.release_restore_archives(now).await;
