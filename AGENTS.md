@@ -1685,14 +1685,15 @@ catalog, count allowance or filename exception substitutes for one.
   which claims no universal ownership proof).
 
 An exception is a reason-bearing expectation on one operation, `expect_lint!` included, and retained
-debt names its repair task; a blanket `allow` and a broad, undocumented, unfulfilled or widened
-expectation fail, and expectations never form a second allowance catalog. Generated reports are
-outputs under `target/`, never enforcement inputs. A new or changed semantic rule ships with allowed
-and rejected compiler fixtures distinguished by the resolved fact, false-positive and false-negative
-controls, precise diagnostic and span assertions, and invalid, unfulfilled and widened-expectation
-checks; source rules also qualify inactive configuration and authored macro fragments, and bounded
-Bolero properties qualify changed source parsing and lossless tooling representations. A replaced
-detector and its numeric entry go at the same cutover.
+debt names its repair task, which passes to another task only with the approval of the human
+directing the session, recorded on both tasks; a blanket `allow` and a broad, undocumented,
+unfulfilled or widened expectation fail, and expectations never form a second allowance catalog.
+Generated reports are outputs under `target/`, never enforcement inputs. A new or changed semantic
+rule ships with allowed and rejected compiler fixtures distinguished by the resolved fact,
+false-positive and false-negative controls, precise diagnostic and span assertions, and invalid,
+unfulfilled and widened-expectation checks; source rules also qualify inactive configuration and
+authored macro fragments, and bounded Bolero properties qualify changed source parsing and lossless
+tooling representations. A replaced detector and its numeric entry go at the same cutover.
 
 ### Analysis toolchain
 
@@ -1724,7 +1725,9 @@ whose cyclomatic complexity exceeds 30 over tracked and newly authored Rust,
 [`non_aws_lc_crypto`](#cryptography) over the product dependency graph, and
 [`branch_inversions`](#a-branch-owns-its-runtime) over the complete checked compiler matrix.
 `timer_expectations` pins the resolved polling waits from that matrix. Removing an expectation
-updates its set and count together with `just ratchet --update`.
+updates its set and count together with `just ratchet --update`. A wait that moves with its owner,
+or whose expectation passes to another task, lists its accepted and new identities under
+`timer_expectation_renames`, keeping its operation and its reason apart from the task it names.
 Its stable source parser sees inactive branches and named or tuple fields; raw identifiers, import
 aliases, qualified paths and conditional documentation attributes are not those facts. CI fails
 when a structural count exceeds `debt-baseline.json`. A change may lower a count, never raise one;

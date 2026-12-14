@@ -27,9 +27,16 @@ pub enum AppError {
     },
     #[error("failed to build the Tokio runtime")]
     BuildRuntime,
-    #[error("failed to parse server address")]
+    #[error(
+        "failed to parse the client-session gRPC server's HTTP listen address \
+         --client-session-grpc-server-http-listen-addr"
+    )]
     ParseAddress,
-    #[error("failed to bind gRPC listen address")]
+    #[error(
+        "failed to bind the client-session gRPC server's listen address \
+         --client-session-grpc-server-http-listen-addr, or \
+         --client-session-grpc-server-https-listen-addr in HTTPS mode"
+    )]
     BindGrpcListenAddress,
     #[error("failed to parse the endpoint HTTP listen address --endpoint-http-listen-addr")]
     ParseHttpListenAddress,
@@ -37,53 +44,84 @@ pub enum AppError {
     BindHttpListenAddress,
     #[error("failed to parse the endpoint HTTPS listen address --endpoint-https-listen-addr")]
     ParseHttpsListenAddress,
-    #[error("failed to parse observability listen address")]
+    #[error("failed to parse the observability listen address --observability-listen-addr")]
     ParseObservabilityListenAddress,
     #[error("failed to parse the trace collector endpoint --node-trace-export-otlp-endpoint")]
     ParseTraceCollectorEndpoint,
-    #[error("failed to parse web console listen address")]
+    #[error("failed to parse the web console listen address --web-console-listen-addr")]
     ParseWebConsoleListenAddress,
-    #[error("failed to parse web console https listen address")]
+    #[error("failed to parse the web console advertise address --web-console-advertise-addr")]
+    ParseWebConsoleAdvertiseAddress,
+    #[error("failed to parse the web console HTTPS listen address --web-console-https-listen-addr")]
     ParseWebConsoleHttpsListenAddress,
     #[error("failed to bind the endpoint HTTPS listen address --endpoint-https-listen-addr")]
     BindHttpsListenAddress,
-    #[error("failed to bind observability listen address")]
+    #[error("failed to bind the observability listen address --observability-listen-addr")]
     BindObservabilityListenAddress,
-    #[error("failed to bind web console listen address")]
+    #[error("failed to bind the web console listen address --web-console-listen-addr")]
     BindWebConsoleListenAddress,
-    #[error("failed to bind web console https listen address")]
+    #[error("failed to bind the web console HTTPS listen address --web-console-https-listen-addr")]
     BindWebConsoleHttpsListenAddress,
-    #[error("failed to parse gRPC advertise address")]
+    #[error(
+        "failed to parse the client-session gRPC server's HTTP advertise address \
+         --client-session-grpc-server-http-advertise-addr"
+    )]
     ParseGrpcAdvertiseAddress,
-    #[error("failed to parse gRPC https listen address")]
+    #[error(
+        "failed to parse the client-session gRPC server's HTTPS listen address \
+         --client-session-grpc-server-https-listen-addr"
+    )]
     ParseGrpcHttpsListenAddress,
-    #[error("failed to parse gRPC https advertise address")]
+    #[error(
+        "failed to parse the client-session gRPC server's HTTPS advertise address \
+         --client-session-grpc-server-https-advertise-addr"
+    )]
     ParseGrpcHttpsAdvertiseAddress,
-    #[error("failed to parse interconnect listen address")]
+    #[error("failed to parse the interconnect listen address --interconnect-listen-addr")]
     ParseInterconnectListenAddress,
-    #[error("failed to parse interconnect advertise address")]
+    #[error("failed to parse the interconnect advertise address --interconnect-advertise-addr")]
     ParseInterconnectAdvertiseAddress,
-    #[error("failed to derive interconnect address from gRPC address")]
+    #[error(
+        "failed to derive the interconnect address from the client-session gRPC server's HTTP \
+         listen address --client-session-grpc-server-http-listen-addr"
+    )]
     DeriveInterconnectAddress,
     #[error("failed to build the advertised client url")]
     BuildClientAdvertiseUrl,
     #[error("failed to build the advertised web console url")]
     BuildConsoleAdvertiseUrl,
-    #[error("gRPC https mode requires an https listen address")]
+    #[error(
+        "--client-session-grpc-server-transport-mode https requires \
+         --client-session-grpc-server-https-listen-addr"
+    )]
     MissingGrpcHttpsListenAddress,
-    #[error("gRPC https mode requires an https advertise address")]
+    #[error(
+        "--client-session-grpc-server-transport-mode https requires \
+         --client-session-grpc-server-https-advertise-addr"
+    )]
     MissingGrpcHttpsAdvertiseAddress,
-    #[error("gRPC https mode requires a TLS certificate")]
+    #[error(
+        "--client-session-grpc-server-transport-mode https requires \
+         --client-session-grpc-server-tls-cert"
+    )]
     MissingGrpcTlsCertificate,
-    #[error("gRPC https mode requires a TLS private key")]
+    #[error(
+        "--client-session-grpc-server-transport-mode https requires \
+         --client-session-grpc-server-tls-key"
+    )]
     MissingGrpcTlsPrivateKey,
-    #[error("gRPC TLS certificate/key requires https mode")]
+    #[error(
+        "--client-session-grpc-server-tls-cert and --client-session-grpc-server-tls-key require \
+         --client-session-grpc-server-transport-mode https"
+    )]
     GrpcTlsRequiresHttps,
-    #[error("web console https listener requires a TLS certificate")]
+    #[error("the web console HTTPS listener requires its certificate --web-console-tls-cert")]
     MissingWebConsoleTlsCertificate,
-    #[error("web console https listener requires a TLS private key")]
+    #[error("the web console HTTPS listener requires its private key --web-console-tls-key")]
     MissingWebConsoleTlsPrivateKey,
-    #[error("web console TLS certificate/key requires an https listen address")]
+    #[error(
+        "--web-console-tls-cert and --web-console-tls-key require --web-console-https-listen-addr"
+    )]
     MissingWebConsoleHttpsListenAddress,
     #[error("failed to open registry")]
     OpenRegistry,
