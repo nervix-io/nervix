@@ -1251,52 +1251,127 @@ impl EntrypointDispatchBatch {
         selection: RoutedBranchSelection,
         ack_boundary: BranchAckBoundary,
     ) -> Result<RelayRecordBatch, IngestGroupFailure<Vec<AckSet>>> {
-        let predicate = match self.branch_predicate(&selection) {
-            Ok(predicate) => predicate,
-            Err(error) => {
-                return Err(IngestGroupFailure::new(error, self.acks.clone()));
-            }
-        };
-        // The filter keeps rows in batch order, so the metadata and ACKs follow the predicate's set
-        // bits rather than the order the selection lists its rows in.
-        let selected_rows = predicate.values().set_indices().collect::<Vec<_>>();
-        let filtered_batch = match self.batch.filter(&predicate) {
-            Ok(batch) => batch,
-            Err(error) => {
+        // Contiguous branch rows can be sliced directly. Interleaved rows use the predicate
+        // path, which preserves their order within one branch batch.
+        let contiguous = selection.rows.first().copied().is_some_and(|start| {
+            selection
+                .rows
+                .iter()
+                .enumerate()
+                .all(|(offset, row)| start.checked_add(offset) == Some(*row))
+        });
+        let (filtered_batch, metadata, selected_rows) = if contiguous {
+            let row_count = self.batch.batch().num_rows();
+            if let Some(&row) = selection.rows.iter().find(|&&row| row >= row_count) {
                 return Err(IngestGroupFailure::new(
+                    Report::new(IngestGroupError::BranchSelectionRowOutOfBounds {
+                        row,
+                        batch_rows: row_count,
+                    }),
+                    selection
+                        .rows
+                        .iter()
+                        .copied()
+                        .filter(|row| *row < self.acks.len())
+                        .map(|row| self.acks[row].clone())
+                        .collect(),
+                ));
+            }
+            let start = selection.rows[0];
+            let length = selection.rows.len();
+            let batch = self.batch.slice(start, length).map_err(|error| {
+                IngestGroupFailure::new(
                     error.change_context(IngestGroupError::RuntimeSchema {
                         operation: IngestGroupRecordOperation::FilterBranchInput,
                     }),
-                    self.acks.clone(),
+                    selection
+                        .rows
+                        .iter()
+                        .map(|row| self.acks[*row].clone())
+                        .collect(),
+                )
+            })?;
+            (
+                batch,
+                self.metadata.slice(start, length),
+                selection.rows.clone(),
+            )
+        } else {
+            let predicate = match self.branch_predicate(&selection) {
+                Ok(predicate) => predicate,
+                Err(error) => {
+                    let mut rows = selection
+                        .rows
+                        .iter()
+                        .copied()
+                        .filter(|row| *row < self.acks.len())
+                        .collect::<Vec<_>>();
+                    rows.sort_unstable();
+                    rows.dedup();
+                    let preserved = rows.into_iter().map(|row| self.acks[row].clone()).collect();
+                    return Err(IngestGroupFailure::new(error, preserved));
+                }
+            };
+            // The filter keeps rows in source order, so metadata and ACKs use its set bits.
+            let selected_rows = predicate.values().set_indices().collect::<Vec<_>>();
+            let batch = match self.batch.filter(&predicate) {
+                Ok(batch) => batch,
+                Err(error) => {
+                    return Err(IngestGroupFailure::new(
+                        error.change_context(IngestGroupError::RuntimeSchema {
+                            operation: IngestGroupRecordOperation::FilterBranchInput,
+                        }),
+                        selected_rows
+                            .iter()
+                            .map(|row| self.acks[*row].clone())
+                            .collect(),
+                    ));
+                }
+            };
+            let metadata = self.metadata.take(&selected_rows).verified(
+                "the selection predicate spans the batch and its metadata has one entry per row",
+            );
+            (batch, metadata, selected_rows)
+        };
+        let acks = selected_rows
+            .iter()
+            .map(|row| match ack_boundary {
+                BranchAckBoundary::Preserve => self.acks[*row].clone(),
+                BranchAckBoundary::Reingestor(_) => AckSet::empty(),
+            })
+            .collect();
+        let mut batch = match RelayRecordBatch::from_filtered_parts(
+            selection.key,
+            filtered_batch,
+            metadata,
+            acks,
+        ) {
+            Ok(batch) => batch,
+            Err(error) => {
+                return Err(IngestGroupFailure::new(
+                    error.change_context(IngestGroupError::FilteredRelayBatch),
+                    selected_rows
+                        .iter()
+                        .map(|row| self.acks[*row].clone())
+                        .collect(),
                 ));
             }
         };
-        let metadata = self.metadata.take(&selected_rows).verified(
-            "the selection predicate spans this batch's rows, and its metadata has one entry for \
-             every row",
-        );
-        let mut acks = Vec::with_capacity(selected_rows.len());
-        for row in selected_rows {
-            acks.push(match ack_boundary {
-                BranchAckBoundary::Preserve => self.acks[row].clone(),
-                BranchAckBoundary::Reingestor(AckMode::Attached) => {
-                    let forwarded = self.acks[row].attached();
-                    self.acks[row].ack_success();
-                    forwarded
+        match ack_boundary {
+            BranchAckBoundary::Preserve => {}
+            BranchAckBoundary::Reingestor(AckMode::Attached) => {
+                for (row, ack) in selected_rows.iter().zip(&mut batch.acks) {
+                    *ack = self.acks[*row].attached();
+                    self.acks[*row].ack_success();
                 }
-                BranchAckBoundary::Reingestor(AckMode::Detached) => {
+            }
+            BranchAckBoundary::Reingestor(AckMode::Detached) => {
+                for row in selected_rows {
                     self.acks[row].ack_success();
-                    AckSet::empty()
                 }
-            });
+            }
         }
-        match RelayRecordBatch::from_filtered_parts(selection.key, filtered_batch, metadata, acks) {
-            Ok(batch) => Ok(batch),
-            Err(error) => Err(IngestGroupFailure::new(
-                error.change_context(IngestGroupError::FilteredRelayBatch),
-                self.acks.clone(),
-            )),
-        }
+        Ok(batch)
     }
 
     /// The branch's rows as a predicate over the batch, with each row's bit set directly from the
@@ -1373,7 +1448,7 @@ impl AcknowledgementKeepalive for BranchInputAcknowledgements {
 /// input's bytes, for the concatenated input and for the branch batches filtered from it, whose
 /// rows together are the input's rows, and never more than one relay batch may decode into. It
 /// checks for cancellation before each branch it filters. A failure that stops the whole input
-/// preserves every acknowledgement it carried; a branch that fails preserves the input's.
+/// preserves every acknowledgement it carried; a branch that fails preserves only its rows.
 pub(super) async fn prepare_parametrized_entrypoint_input(
     executor: &Executor,
     ack_timing: &SharedRemoteAckTiming,
@@ -1480,7 +1555,8 @@ impl Runtime {
                 for ack in batch.acks.iter() {
                     ack.no_ack(reason.clone());
                 }
-                return Err(Box::new(batch.clone()));
+                let cause = refusal.change_context(RelayRefusal::Partition);
+                return Err(RelayRejection::new(batch.clone(), cause));
             }
         };
         let mut rerouted: Option<Box<RelayRecordBatch>> = None;
@@ -1498,7 +1574,7 @@ impl Runtime {
                 .await;
             match delivery {
                 OwnerDelivery::Admitted => return Ok(()),
-                OwnerDelivery::Failed(rows) => return Err(rows),
+                OwnerDelivery::Failed(rejection) => return Err(rejection),
                 OwnerDelivery::Rerouted(rows) => rerouted = Some(rows),
             }
         }

@@ -82,6 +82,7 @@ pub(super) fn verify(sites: &BTreeMap<String, Site>, pinned: &BTreeSet<String>) 
 
 pub(super) fn verify_accepted(
     current: &BTreeSet<String>,
+    renames: &BTreeMap<String, String>,
     accepted: &serde_json::Value,
 ) -> Result<()> {
     // The introducing change is the only one without an accepted timer inventory.
@@ -89,13 +90,65 @@ pub(super) fn verify_accepted(
         return Ok(());
     };
     let pins: BTreeSet<String> = serde_json::from_value(pins.clone())?;
-    let added: Vec<_> = current.difference(&pins).cloned().collect();
+    for (old, new) in renames {
+        let old_parts: Vec<_> = old.split(" | ").collect();
+        let new_parts: Vec<_> = new.split(" | ").collect();
+        ensure!(
+            old_parts.len() == 4
+                && new_parts.len() == 4
+                && old_parts[2] == new_parts[2]
+                && keeps_purpose(old_parts[3], new_parts[3]),
+            "a renamed timer expectation must keep its operation and reason, apart from the task \
+             the reason names: {old} -> {new}"
+        );
+    }
+    let pins = super::branches::renamed(&pins, current, renames)?;
+    let added = super::branches::added(current, &pins)?;
     ensure!(
         added.is_empty(),
         "the debt baseline cannot add timer expectations:\n{}",
-        added.join("\n")
+        added.into_iter().cloned().collect::<Vec<_>>().join("\n")
     );
     Ok(())
+}
+
+/// Whether a renamed expectation's reason states the same purpose as the reason it replaces.
+///
+/// An expectation passes to another repair task, with the approval of the human directing the
+/// session, by changing only the ClickUp task its reason names; every other word stays.
+fn keeps_purpose(old: &str, new: &str) -> bool {
+    if old == new {
+        return true;
+    }
+    let Some(old_words) = ReasonWords::of(old) else {
+        return false;
+    };
+    let Some(new_words) = ReasonWords::of(new) else {
+        return false;
+    };
+    old_words == new_words
+}
+
+/// The link that precedes the ClickUp task an expectation reason names.
+const TASK_LINK: &str = "https://app.clickup.com/t/";
+
+/// The words of an expectation reason before and after the ClickUp task it names.
+#[derive(Debug, Eq, PartialEq)]
+struct ReasonWords<'a> {
+    before_task: &'a str,
+    after_task: &'a str,
+}
+
+impl<'a> ReasonWords<'a> {
+    fn of(reason: &'a str) -> Option<Self> {
+        let task = nervix_lint_report::branch_repair_task(reason)?;
+        let (before_task, linked) = reason.split_once(TASK_LINK)?;
+        let after_task = linked.strip_prefix(task)?;
+        Some(Self {
+            before_task,
+            after_task,
+        })
+    }
 }
 
 #[cfg(test)]
@@ -148,9 +201,110 @@ mod tests {
     #[test]
     fn replacing_a_retired_wait_cannot_keep_the_count_flat() {
         let accepted = serde_json::json!({"timer_expectation_sites": ["old poll"]});
-        assert!(verify_accepted(&BTreeSet::new(), &accepted).is_ok());
+        assert!(verify_accepted(&BTreeSet::new(), &BTreeMap::new(), &accepted).is_ok());
         let replacement = BTreeSet::from(["new poll".to_owned()]);
-        let error = verify_accepted(&replacement, &accepted).unwrap_err();
+        let error = verify_accepted(&replacement, &BTreeMap::new(), &accepted).unwrap_err();
         assert!(error.to_string().contains("new poll"));
+    }
+
+    #[test]
+    fn a_moved_wait_keeps_its_pin_only_with_the_same_operation_and_reason() {
+        let old = "src/old.rs | runtime::old::run | runtime_wake::after | Retry failed claim";
+        let new = "src/new.rs | runtime::new::run | runtime_wake::after | Retry failed claim";
+        let accepted = serde_json::json!({"timer_expectation_sites": [old]});
+        let current = BTreeSet::from([new.to_owned()]);
+        let renames = BTreeMap::from([(old.to_owned(), new.to_owned())]);
+        verify_accepted(&current, &renames, &accepted).unwrap();
+
+        let changed = "src/new.rs | runtime::new::run | async::sleep | Retry failed claim";
+        let changed_current = BTreeSet::from([changed.to_owned()]);
+        let changed_renames = BTreeMap::from([(old.to_owned(), changed.to_owned())]);
+        assert!(
+            verify_accepted(&changed_current, &changed_renames, &accepted)
+                .unwrap_err()
+                .to_string()
+                .contains("must keep its operation and reason")
+        );
+    }
+
+    #[test]
+    fn a_rename_cannot_keep_both_waits_or_cover_an_unrelated_new_wait() {
+        let old = "src/old.rs | runtime::old::run | runtime_wake::after | Retry failed claim";
+        let new = "src/new.rs | runtime::new::run | runtime_wake::after | Retry failed claim";
+        let unrelated = "src/new.rs | runtime::new::other | async::sleep | New poll";
+        let accepted = serde_json::json!({"timer_expectation_sites": [old]});
+        let renames = BTreeMap::from([(old.to_owned(), new.to_owned())]);
+        let both = BTreeSet::from([old.to_owned(), new.to_owned()]);
+        assert!(
+            verify_accepted(&both, &renames, &accepted)
+                .unwrap_err()
+                .to_string()
+                .contains("still declares")
+        );
+        let current = BTreeSet::from([new.to_owned(), unrelated.to_owned()]);
+        assert!(
+            verify_accepted(&current, &renames, &accepted)
+                .unwrap_err()
+                .to_string()
+                .contains("cannot add timer expectations")
+        );
+    }
+
+    #[test]
+    fn a_wait_handed_over_to_another_task_keeps_its_pin() {
+        let old = "src/relay.rs | relay::{impl}::cancel | async::sleep_until | Asks again until \
+                   the answer is terminal. https://app.clickup.com/t/86bd7cnbk";
+        let handed_over = "src/relay.rs | relay::{impl}::cancel | async::sleep_until | Asks again \
+                           until the answer is terminal. https://app.clickup.com/t/86bd8220c";
+        let accepted = serde_json::json!({"timer_expectation_sites": [old]});
+        let current = BTreeSet::from([handed_over.to_owned()]);
+        let renames = BTreeMap::from([(old.to_owned(), handed_over.to_owned())]);
+        verify_accepted(&current, &renames, &accepted).unwrap();
+
+        let moved = "src/relay/cancel.rs | relay::cancel::{impl}::cancel | async::sleep_until | \
+                     Asks again until the answer is terminal. https://app.clickup.com/t/86bd8220c";
+        let current = BTreeSet::from([moved.to_owned()]);
+        let renames = BTreeMap::from([(old.to_owned(), moved.to_owned())]);
+        verify_accepted(&current, &renames, &accepted).unwrap();
+    }
+
+    #[test]
+    fn a_hand_over_keeps_every_other_word_of_the_reason() {
+        let old = "src/relay.rs | relay::{impl}::cancel | async::sleep_until | Asks again. \
+                   https://app.clickup.com/t/86bd7cnbk";
+        let accepted = serde_json::json!({"timer_expectation_sites": [old]});
+        for changed in [
+            "src/relay.rs | relay::{impl}::cancel | async::sleep_until | Asks once more. \
+             https://app.clickup.com/t/86bd8220c",
+            "src/relay.rs | relay::{impl}::cancel | async::sleep_until | Asks again. \
+             https://app.clickup.com/t/86bd8220c until it is answered",
+            "src/relay.rs | relay::{impl}::cancel | async::sleep_until | Asks again.",
+            "src/relay.rs | relay::{impl}::cancel | async::sleep | Asks again. \
+             https://app.clickup.com/t/86bd8220c",
+        ] {
+            let current = BTreeSet::from([changed.to_owned()]);
+            let renames = BTreeMap::from([(old.to_owned(), changed.to_owned())]);
+            let error = verify_accepted(&current, &renames, &accepted).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("must keep its operation and reason"),
+                "{changed}: {error}"
+            );
+        }
+
+        let unlinked = "src/relay.rs | relay::{impl}::cancel | async::sleep_until | Asks again.";
+        let linked = "src/relay.rs | relay::{impl}::cancel | async::sleep_until | Asks again. \
+                      https://app.clickup.com/t/86bd8220c";
+        let accepted = serde_json::json!({"timer_expectation_sites": [unlinked]});
+        let current = BTreeSet::from([linked.to_owned()]);
+        let renames = BTreeMap::from([(unlinked.to_owned(), linked.to_owned())]);
+        let error = verify_accepted(&current, &renames, &accepted).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("must keep its operation and reason"),
+            "{error}"
+        );
     }
 }

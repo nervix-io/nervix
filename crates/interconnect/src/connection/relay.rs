@@ -170,7 +170,7 @@ impl TransportState {
         let deadline = Instant::now()
             .checked_add(RelayChannelRetention::captured_by(timing).duration())
             .assured("a delivery's relay channel retention fits the monotonic clock");
-        let mut backoff = self.options.reconnect_backoff;
+        let mut backoff = crate::retry::RetryBackoff::new(&self.options);
         loop {
             nervix_primitives::task::consume_budget().await;
             match self.cancel_relay(&node_id, delivery, timing).await {
@@ -205,22 +205,13 @@ impl TransportState {
                 return;
             }
             let retry_at = now
-                .checked_add(self.options.retry_delay(backoff))
+                .checked_add(backoff.next_pause(&self.options))
                 .assured("a configured relay retry delay fits the monotonic clock")
                 .min(deadline);
             nervix_primitives::select! {
                 _ = self.admission_closed.cancelled() => return,
-                _ = nervix_primitives::expect_lint!(nervix::undeclared_timer, "A dropped delivery asks its receiver to cancel until the answer is terminal. https://app.clickup.com/t/86bd7cnbk", sleep_until(retry_at)) => {}
+                _ = nervix_primitives::expect_lint!(nervix::undeclared_timer, "A dropped delivery asks its receiver to cancel until the answer is terminal. https://app.clickup.com/t/86bd8220c", sleep_until(retry_at)) => {}
             }
-            let doubled = nervix_primitives::expect_lint!(
-                nervix::hidden_tunable,
-                "the relay retry backoff keeps doubling until its repair task decides how it grows \
-                 https://app.clickup.com/t/86bd8j4cq",
-                backoff.checked_mul(2)
-            );
-            backoff = doubled
-                .unwrap_or(self.options.max_reconnect_backoff)
-                .min(self.options.max_reconnect_backoff);
         }
     }
 

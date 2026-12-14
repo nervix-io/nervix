@@ -37,8 +37,8 @@ use meticulous::OptionExt as _;
 use nervix_execution::{Cancellation, Executor, MemoryClass, Reservation};
 use nervix_interconnect::StatePlacementEnvelope;
 use nervix_models::{
-    BranchKeyFingerprint, ConnectorKind, DomainName, DomainStatus, ModelKind, ModelName, NodeRef,
-    NodeUnitRef, Timestamp,
+    BranchKeyFingerprint, ConnectorKind, DomainName, DomainNodeRef, DomainStatus, ModelKind,
+    ModelName, NodeRef, NodeUnitRef, Timestamp,
 };
 use nervix_recovery::Reported as _;
 use thiserror::Error;
@@ -478,7 +478,14 @@ impl Runtime {
         for member in entities {
             let entity = &member.node;
             nervix_primitives::task::consume_budget().await;
-            let snapshot = if entity.kind.is_processor() {
+            let snapshot = if entity.kind == ModelKind::Parametrizer {
+                self.checkpoint_parametrizer_partition(
+                    &DomainNodeRef::node_in(domain.clone(), entity.kind, entity.identifier.clone()),
+                    member.unit,
+                )
+                .await
+                .map_err(|error| OwnershipHandoffError::checkpoint(error.to_string()))?
+            } else if entity.kind.is_processor() {
                 let commands = {
                     let execution = self.inner.executions.get(domain).ok_or_else(|| {
                         OwnershipHandoffError::checkpoint(format!(

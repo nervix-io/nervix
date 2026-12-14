@@ -123,7 +123,6 @@ impl Arbitrary<'_> {
                 u32::try_from(nanos).assured("subsecond nanoseconds fit u32"),
             )
         };
-        let assignment = duration();
         let topology_poll = duration();
         let mut positive = || {
             std::num::NonZeroU64::new(self.entropy.boundary_biased(1..=65_536))
@@ -132,7 +131,6 @@ impl Arbitrary<'_> {
         nervix_models::ConnectorHostCapabilities {
             retry_multiplier: multiplier,
             retry_jitter_percent: jitter,
-            kafka_domain_assignment_retry: assignment,
             partition_topology_poll_interval: topology_poll,
             syslog_intake_queue_capacity: positive(),
             syslog_read_chunk_bytes: positive(),
@@ -395,17 +393,7 @@ impl Arbitrary<'_> {
                 u32::try_from(self.entropy.up_to(999_999_999))
                     .verified("generated subsecond nanos fit u32"),
             ),
-            retention_interval: std::time::Duration::new(
-                self.entropy.any_u64(),
-                u32::try_from(self.entropy.up_to(999_999_999))
-                    .verified("generated subsecond nanos fit u32"),
-            ),
             retention_admission_timeout: std::time::Duration::new(
-                self.entropy.any_u64(),
-                u32::try_from(self.entropy.up_to(999_999_999))
-                    .verified("generated subsecond nanos fit u32"),
-            ),
-            retention_admission_poll: std::time::Duration::new(
                 self.entropy.any_u64(),
                 u32::try_from(self.entropy.up_to(999_999_999))
                     .verified("generated subsecond nanos fit u32"),

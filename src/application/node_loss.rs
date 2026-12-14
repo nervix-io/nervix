@@ -2,7 +2,7 @@
 //!
 //! Layer: control plane.
 //! - **Owns.** Recording the verdicts this node's own probes call for and withdrawing the ones they
-//!   refute, and the cadence at which it judges again.
+//!   refute, and judging again when its inputs change.
 //! - **Depends on.** The consensus proposer, the cluster handle's run probes and the wall clock.
 //! - **Must not know.** Gossip, schedules, what a verdict moves, or how a probe travels.
 
@@ -11,16 +11,14 @@
     nervix::layer(control_plane, reason = "owns the leader's node loss judgement")
 )]
 
-use std::time::Duration;
-
 use meticulous::ResultExt as _;
-use nervix_consensus::{ConsensusError, LeaderTenure, Proposer};
+use nervix_consensus::{ConsensusError, LeaderTenure, PlacementProposalBlock, Proposer};
 use nervix_interconnect::LossRuling;
 use nervix_models::ClusterNodeIdentity;
 use nervix_primitives::{
     sync::{Arc, CancellationToken},
     task::{self, JoinHandle},
-    time::{sleep, sleep_until},
+    time::sleep_until,
 };
 use tracing::{info, warn};
 
@@ -31,9 +29,6 @@ use crate::cluster::ClusterHandle;
 pub(super) struct NodeLossJudge {
     pub(super) proposer: Proposer,
     pub(super) cluster: Arc<ClusterHandle>,
-    /// How long the judge waits for a probe or a change of a run's standing before it judges
-    /// again, which is what notices a change of leadership or of the recorded members.
-    pub(super) cadence: Duration,
     pub(super) shutdown: CancellationToken,
 }
 
@@ -44,41 +39,58 @@ impl NodeLossJudge {
 
     async fn run(&self) {
         let mut probes = self.cluster.subscribe_run_probes();
+        let mut topology = self.proposer.subscribe_topology();
+        let mut placement = self.proposer.subscribe_placement_inputs();
+        let mut proposals = self.proposer.subscribe_placement_proposal_progress();
         loop {
             task::consume_budget().await;
             // Marked seen before judging, so a probe that ends while the judge waits on a commit
             // wakes the wait below.
             drop(probes.borrow_and_update());
-            if self
-                .shutdown
-                .run_until_cancelled(self.judge())
-                .await
-                .is_none()
-            {
-                return;
-            }
+            drop(placement.borrow_and_update());
+            proposals.before_attempt();
             let next_transition = self.cluster.next_run_transition();
+            let Some(block) = self.shutdown.run_until_cancelled(self.judge()).await else {
+                return;
+            };
             nervix_primitives::select! {
                 _ = self.shutdown.cancelled() => return,
                 changed = probes.changed() => changed.assured(
                     "the cluster handle retains its run probes for its lifetime",
                 ),
+                changed = topology.changed() => {
+                    if !changed {
+                        return;
+                    }
+                }
+                changed = placement.changed() => {
+                    if changed.is_err() {
+                        return;
+                    }
+                }
+                changed = async {
+                    match block {
+                        Some(block) => proposals.changed(block).await,
+                        None => std::future::pending::<bool>().await,
+                    }
+                } => {
+                    if !changed {
+                        return;
+                    }
+                }
                 _ = async {
                     match next_transition {
                         Some(transition) => nervix_primitives::declare_timer!(silence, "Wake at the instant a run's standing changes by silence", sleep_until(transition)).await,
                         None => std::future::pending::<()>().await,
                     }
                 } => {}
-                _ = nervix_primitives::expect_lint!(nervix::undeclared_timer, "Safety-net cadence that \"notices a change of leadership or of the recorded members\". https://app.clickup.com/t/86bd9gp8d", sleep(self.cadence)) => {}
             }
         }
     }
 
     /// Proposes every change to the recorded verdicts that this node's probes call for, if it leads.
-    async fn judge(&self) {
-        let Some(led) = self.proposer.led_members().await else {
-            return;
-        };
+    async fn judge(&self) -> Option<PlacementProposalBlock> {
+        let led = self.proposer.led_members().await?;
         for (node, member) in led.members() {
             task::consume_budget().await;
             let Some(incarnation) = member.run else {
@@ -103,15 +115,24 @@ impl NodeLossJudge {
                     term = led.tenure().term(),
                     "withdrew the verdict that a node's run is lost: it answers health probes again"
                 ),
-                (LossRuling::Record | LossRuling::Withdraw, Err(error)) => warn!(
-                    node = %run.node_id(),
-                    incarnation = run.incarnation().get(),
-                    ?ruling,
-                    error = %format_args!("{error:#}"),
-                    "could not change the recorded verdict about a node's run; judging it again"
-                ),
+                (LossRuling::Record | LossRuling::Withdraw, Err(error)) => {
+                    warn!(
+                        node = %run.node_id(),
+                        incarnation = run.incarnation().get(),
+                        ?ruling,
+                        error = %format_args!("{error:#}"),
+                        "could not change the recorded verdict about a node's run"
+                    );
+                    // A new term or membership wakes topology; another run wakes placement.
+                    // Log room and quorum recovery can happen in the same topology.
+                    if let Some(block) = PlacementProposalBlock::for_error(error.current_context())
+                    {
+                        return Some(block);
+                    }
+                }
             }
         }
+        None
     }
 
     async fn propose(

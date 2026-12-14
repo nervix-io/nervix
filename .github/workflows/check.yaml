@@ -89,8 +89,9 @@ jobs:
   checks:
     name: checks (${{ matrix.shard }} of ${{ strategy.job-total }})
     runs-on: boat-xlarge
-    # Cold validation includes Clippy and the complete compiler matrix.
-    timeout-minutes: 120
+    # Shard 1's cold Clippy matrix exceeded two hours twice, while shard 2 finished
+    # with only two minutes left. Give both complete validations room to finish.
+    timeout-minutes: 240
     # `just validate-ci` divides the checks into two parts, each on a runner of its own: formatting,
     # the ordinary, Turmoil and Deloxide lints and the validations, and the Shuttle, Loom and compiler
     # tooling lints with the ratchet. Each part's verdict stands on its own.
@@ -246,17 +247,18 @@ jobs:
         with:
           label: validate
 
-      # The first shard overlaps several large server Clippy builds. It exceeded the runner's
-      # 32 GB twice with four recipes active, so run its recipes one at a time. The second shard
-      # keeps four; its compiler analysis already admits server builds separately from its lints.
+      # How much runs at once comes from the sizing owner, scripts/build_parallelism.py: it measures
+      # this runner before each step starts and holds memory for the steps that compile the server.
+      # No count is set here. AGENTS.md makes how much runs at once a policy only the human changes,
+      # for every run (Build Parallelism 01).
       - name: Validate
         run: |
           just toolchains-install
-          just validate-ci "${VALIDATION_JOBS}" "${SHARD}"
+          just validate-ci "${SHARD}"
         env:
           GH_TOKEN: ${{ github.token }}
           SHARD: ${{ matrix.shard }}/${{ strategy.job-total }}
-          VALIDATION_JOBS: ${{ matrix.shard == 1 && '1' || '4' }}
+          NERVIX_PARALLELISM_RECORD: ${{ runner.temp }}/build-parallelism/decisions.log
 
       - name: Publish runner load
         if: always()
@@ -264,6 +266,23 @@ jobs:
         with:
           phase: finish
           artifact-name: runner-load-checks-${{ matrix.shard }}
+
+      - name: Publish build parallelism decisions
+        if: always()
+        run: |
+          if [[ -f scripts/build_parallelism.py ]]; then
+            python3 scripts/build_parallelism.py summary "${RUNNER_TEMP}/build-parallelism/decisions.log" >> "${GITHUB_STEP_SUMMARY}"
+          else
+            echo "::notice::Build parallelism decisions unavailable because checkout did not provide its script"
+          fi
+
+      - name: Upload build parallelism decisions
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-parallelism-checks-${{ matrix.shard }}
+          path: ${{ runner.temp }}/build-parallelism
+          if-no-files-found: warn
 
       # The docs worker's tests run under Node.js. Boat's own Node.js comes from nvm, which a job's
       # shell may not load.

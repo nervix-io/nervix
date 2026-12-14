@@ -264,7 +264,7 @@ path = "crates/interconnect/src/request/shuttle_checks.rs"
 reason = "Test participants exercise this owner concurrently outside a node executor; model participants use the selected scheduler."
 
 [[permission]]
-bound = "One scheduler thread per scenario attempt; run and cleanup each use the runner's physical deadline, normal cleanup joins the thread, and a missed deadline fails the disposable attempt process."
+bound = "One scheduler thread per scenario attempt, with the stack a node declares for each runtime worker; run and cleanup each use the runner's physical deadline, normal cleanup joins the thread, and a missed deadline fails the disposable attempt process."
 items = ["thread::Builder"]
 owner = "The Turmoil scenario scheduler runner."
 path = "crates/interconnect/tests/simulation/runner.rs"
@@ -334,11 +334,18 @@ path = "src/application/shutdown.rs"
 reason = "Test participants exercise this owner concurrently outside a node executor; model participants use the selected scheduler."
 
 [[permission]]
-bound = "Two supervisors per server process, parked between signals or deadline changes, plus at most one forced-exit watchdog after the single exit claim. Their lifetime ends with the process; the watchdog waits only the forced-exit report budget. Tests create fixed participants, join ordinary participants, and end detached supervisors with their model execution."
+bound = "One exit-bound watchdog per server process, started once the node's run has ended and waiting at most the task grace period, and one report watchdog for each forced exit, of which a process has at most two, a repeated termination signal's and the exit bound's, each waiting only the forced-exit report budget. All of them end with the process. Tests join each thread a forced exit stops, and a watchdog a test starts ends that test's unwinding process when its budget passes."
 items = ["thread::spawn", "thread::spawn_detached"]
-owner = "The process termination-signal and shutdown-deadline supervisors, forced-exit watchdog, and their unit and Shuttle tests."
+owner = "The process's forced exit and exit bound, and their unit tests."
+path = "src/application/process_exit.rs"
+reason = "A forced exit and the exit bound must end the process when runtime workers, the bounded executor, standard output or the process's own exit cannot progress; tests use the same owner."
+
+[[permission]]
+bound = "One supervisor per server process, parked between signals, whose lifetime ends with the process."
+items = ["thread::spawn_detached"]
+owner = "The process termination-signal supervisor."
 path = "src/application/termination_signals.rs"
-reason = "Signal delivery and forced exit must remain available when runtime workers or the bounded executor cannot progress; tests use the same supervision owner."
+reason = "Signal delivery must remain available when runtime workers or the bounded executor cannot progress, since a repeated signal is how an operator ends a shutdown that stopped making progress."
 
 [[permission]]
 bound = "Each test or model creates its fixed finite participants for one case and joins them before it returns; modeled exploration and its watchdog use the registered runner bounds."

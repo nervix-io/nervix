@@ -13,7 +13,7 @@
 # certificate, advisory, recheck or answer is recorded here in the same change.
 
 [module]
-assumptions = ["crate-build"]
+assumptions = ["crate-build", "password-verifier"]
 build = "aws-lc-fips-sys's own CMake build of its unmodified bundled source with FIPS=1: the build type follows the Cargo profile, every symbol takes the crate's prefix, BUILD_TESTING and BUILD_TOOL are off, and the image builder compiles it with clang 23, cross-compiling linux/arm64 on linux/amd64. It is not the security policy's section 11.1 method."
 crate = "aws-lc-fips-sys"
 crate_checksum = "b744eed18cd75d814effdf2aba2880f912abe0fe1c327b361341d31aba9a7005"
@@ -131,6 +131,14 @@ against = "Security policy section 11.1 builds natively on Amazon Linux 2023 wit
 basis = "AWS presents the crate as the way to embed the module: aws-lc-fips-sys \"provides bindings to the latest version of the AWS-LC-FIPS module that has completed FIPS validation testing by an accredited lab\" (the aws-lc-rs and aws-lc-fips-sys READMEs)."
 id = "crate-build"
 statement = "A module that aws-lc-fips-sys builds from its unmodified bundled source with FIPS=1 and its own build options, compiled by clang 23 with linux/arm64 cross-compiled on linux/amd64, is the validated module installed as the certificate's caveat requires."
+status = "assumed"
+tracking = "https://app.clickup.com/t/86bd96097"
+
+[[assumption]]
+against = "Security policy section 2.7 approves the PBKDF service with \"Derived keys shall only be used in storage applications\", section 4.1 says the module authenticates nobody, and FIPS 140-3 Implementation Guidance D.N Additional Comment 2 approves PBKDF2 password hashing only for a module authenticating its own operators under a security policy that names that use."
+basis = "NIST SP 800-63B-4 section 3.1.1.2 has a verifier salt and hash passwords with \"an approved password hashing scheme published in the latest revision of [SP800-132]\", which is PBKDF2, and section 2 requires the cryptography of a federal agency's verifier to be validated to FIPS 140; Additional Comment 2 states that \"SP 800-63B approves the use of PBKDF2 as a compliant mechanism for password hashing and safe storage\". Every Nervix password calculation stays within the conditions the module's PBKDF2 service indicator approves."
+id = "password-verifier"
+statement = "The module's PBKDF service, called with an approved PRF, a salt of at least 128 bits from the module's DRBG, a password of 14 to 128 bytes and at least 1,000 iterations, covers hashing and checking the passwords of an embedding application's users, as an SP 800-63B-4 verifier does."
 status = "assumed"
 tracking = "https://app.clickup.com/t/86bd96097"
 

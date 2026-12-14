@@ -401,6 +401,13 @@ resolved operation and reason across configurations. `just ratchet --show timer_
 lists the remaining sites. Removing a poll also removes its expectation and updates the
 baseline.
 
+When an existing expected wait moves with its owner, or its expectation passes to another repair
+task, record its old and new identities in `timer_expectation_renames` in `debt-baseline.json`.
+The gate requires a one-for-one replacement with the same resolved operation and the same reason,
+apart from the ClickUp task the reason names; neither adds a wait or raises the count. An
+expectation passes to another task only with the approval of the human directing the session,
+recorded on both tasks.
+
 The check runs for each declared compiler configuration, including the browser and `testing`.
 Test targets, `cfg(test)` modules and harness packages are outside the rule. A fault delay
 compiled with `testing` in a product owner declares what it simulates.
@@ -601,8 +608,9 @@ The [concurrency](data-plane-concurrency.md), [error](errors-and-diagnostics.md)
 [state](typed-states.md) chapters retain those operational owners.
 
 CI runs the complete gate for every pull request: the `checks` job's two shards run
-`just validate-ci 4 1/2` and `just validate-ci 4 2/2` on runners of their own, four recipes at a
-time through kache. The second lints the Shuttle and Loom modes and the compiler tooling and runs
+`just validate-ci 1/2` and `just validate-ci 2/2` on runners of their own, through kache, each step
+sized by the [build sizing owner](developing-nervix.md#how-much-runs-at-once) from its runner.
+The second lints the Shuttle and Loom modes and the compiler tooling and runs
 `just ratchet` after its lints, and the first runs every other source and lint check.
 `ValidationEntrypointTests` in `scripts/tests/test_validation_entrypoint.py`, part of `just test-ratchet-units`,
 hold the job to that split. Through just's own evaluation of the job's shard matrix, exactly one

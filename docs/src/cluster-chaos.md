@@ -458,7 +458,7 @@ take.
 | `--max-backlog N`, `--min-throughput-pct N` | `degraded-links` | 1 to 1,000, default 200; 1 to 100, default 50 |
 | `--max-recovery-backlog N`, `--max-memory-bytes N`, `--max-pending N` | `degraded-links`, `mixed-instability` | 0 to `--max-backlog`, default 20; at least 1 MiB, default 1 GiB; at least 1, default 128 |
 | `--seed N`, `--duration D`, `--policy POLICY`, `--coverage LIST`, `--plan FILE` | `mixed-instability` | See [Mixed Instability](#mixed-instability) |
-| `--expect-failure SYMPTOM[,SYMPTOM...]` | A scenario whose verdict names symptoms: `graceful-stop`, `alteration-handover`, `key-failures`, `correlator-comparison`, `inferencer-errors`, `window-result` and `window-terminal` | Repeatable. Records a run of an image that still has the defect as its expected failure; see [Expected Failures](#expected-failures) |
+| `--expect-failure SYMPTOM[,SYMPTOM...]` | A scenario whose verdict names symptoms: `graceful-stop`, `alteration-handover`, `acknowledgements`, `key-failures`, `correlator-comparison`, `inferencer-errors`, `window-result` and `window-terminal` | Repeatable. Records a run of an image that still has the defect as its expected failure; see [Expected Failures](#expected-failures) |
 
 The focused checks run parts of the runner on their own:
 
@@ -988,6 +988,7 @@ trap ran exits on its own, 15 minutes after the run's bound.
 | `graceful-stop` | 3 | A domain `STOP` while records rest in every buffer and a slow destination holds a publish on the wire, then a `START` | 1 s, and two [burst loads](#burst-loads) of an acknowledged and an unacknowledged source | 1,000, 1,800 s |
 | `mixed-instability` | 3 | A seeded or explicit plan of the families above, alone and combined | 1 s | Twice the planned timeline plus 15 minutes of records, at most 20,000; the duration plus the larger of the duration and 20 minutes, at most 6 hours |
 | `alteration-handover` | 1 or 3 | None; an alteration replaces a deduplicator holding 6,000 branches while a burst is in motion, after `DOMAIN_DRAIN_TIMEOUT` is lowered to 1.5 s | 1 s, and two burst loads per source | 1,000, 1,800 s |
+| `acknowledgements` | 3 | Separate Kafka sources feed a small row and an oversized row into one junction collector; node 2 refuses the oversized route's relay grant after the junction has handed the small row to its relay | 1 s, plus two scenario records | 24 baseline records, 900 s |
 | `key-failures` | 3 | None; a deduplicator whose key cannot be computed for every third record of the source without acknowledgements | 1 s, and one burst load per source | 1,000, 1,800 s |
 | `correlator-comparison` | 1 or 3 | None; a correlator holds 60 orders while 72 payments arrive, 12 of which cannot be compared with any order | 1 s, and one burst load per source | 1,000, 1,800 s |
 | `window-terminal` | 3 | `RELOCATE`, `DRAIN NODE`, a graceful restart and a quiesced backup and restore of an attached window, and results that fail downstream | 1 s, and five burst loads per source | 180, 1,800 s |
@@ -2120,6 +2121,10 @@ just chaos run stateful --image nervix:al2023 --fault cluster-restart
 just chaos run stateful --image nervix:al2023 --nodes 1 --fault cluster-restart
 ```
 
+For an owner crash or partition, `--fault-node node-1`, `node-2` or `node-3` moves the
+stateful work to that node before the fault. Run all three choices to check recovery when
+each cluster node owns the affected work. The default still chooses a non-leader owner.
+
 **The graph.** `fixtures/stateful.plexus` runs in the baseline domain beside the baseline path, which
 keeps its own traffic and exact ledger. A separate kcat container produces records to
 `chaos_state_input`, one a second and one kcat call per record. Two branches, `alpha` and `beta`,
@@ -2511,6 +2516,10 @@ just chaos run lifetimes --image nervix:al2023 --fault owner-partition
 just chaos run lifetimes --image nervix:al2023 --fault cluster-restart
 just chaos run lifetimes --image nervix:al2023 --nodes 1 --fault cluster-restart
 ```
+
+For an owner crash or partition, use `--fault-node node-1`, `node-2` and `node-3` in
+separate runs to check recovery from each possible owner. The default chooses a
+non-leader owner.
 
 **The graph.** `fixtures/lifetimes.plexus` runs in the baseline domain beside the baseline path,
 which keeps its own traffic and exact ledger. A separate kcat container produces records to
@@ -3098,8 +3107,9 @@ The baseline path keeps its own traffic in its own domain, and its ledger stays 
 **The graph.** `fixtures/alteration-handover.plexus` runs in its own domain, `chaos_alter`. A Kafka
 ingestor that acknowledges, in `MODE ACK SEQUENTIAL`, and one in `MODE NO ACK` each read their own
 topic into one parametrized relay. A deduplicator keyed on the event ID, parametrized by the record's branch
-name, feeds a Kafka emitter with an idempotent producer. Its parametrizer has no instance limit, and
-its relays have room to spare.
+name, feeds a Kafka emitter with an idempotent producer. Its parametrizer's `MAX BRANCHES 8192` is
+above the 6,000 branches the backlog opens, so `START` removes no branch while its records are in
+flight, and its relays have room to spare.
 
 **The trigger.** Before the graph runs, `ALTER CLUSTER SET DOMAIN_DRAIN_TIMEOUT = 1500ms` lowers the
 drain timeout. An image that still gives a stopping task a stop grace of its own, one fifteenth of
@@ -3153,6 +3163,30 @@ timing, the settle observations, both counter snapshots, the observers' transcri
 `results/symptoms.json` names the symptoms an expected failure matches. `just
 test-chaos-alteration-handover` runs the scenario's option checks, its fixture generator and its
 verdict without Docker.
+
+### Acknowledgements
+
+```bash
+just chaos run acknowledgements --image nervix:al2023 --nodes 3
+```
+
+Two acknowledged Kafka sources send one small healthy row and one oversized row from different
+topics. Kafka settles each source's read batch independently. Both rows reach the same junction
+within its collection window. The junction sends the small row to the healthy relay and attempts
+the oversized row's route.
+The oversized relay runs on node 2 with a receive bound smaller than that row, so the grant is
+refused. The small row must reach the Kafka output once while the oversized source retries its
+row. The sources' acknowledgement timeout exceeds the junction's collection window, so a healthy
+row cannot replay merely because it is still waiting in the collector. The scenario confirms the
+refusal, the oversized source's replay and the healthy source's acknowledgement before judging the
+output. This exercises the independent external outcomes; a remote grant refusal does not by
+itself prove that the junction's failed-forward path ran in the same dispatch. Its verdict names
+`oversized-grant-not-refused`, `source-replay-not-observed`, `healthy-source-unacknowledged` and
+`healthy-row-wrong-count`; the last symptom includes a missing row, a duplicate row or a row with
+the wrong identity. The exact
+rows and observations are in `acknowledgements/`, with the verdict copied to
+`results/acknowledgements-progress.json` and `results/symptoms.json`.
+The soak suite includes this scenario as its `acknowledgements` entry.
 
 ### Key Failures
 

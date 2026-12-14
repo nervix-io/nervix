@@ -26,6 +26,7 @@ use error_stack::{Report, ResultExt as _};
 use nervix_interconnect::{
     HandlerRegistrationError, HttpsListenerInstallation, HttpsListenerInstallationRequest,
     HttpsListenerInstallationResponse, TlsConfigBundle, Transport, TransportClock,
+    TransportIdentity,
 };
 #[cfg(not(feature = "testing"))]
 use nervix_models::ClusterNodeName;
@@ -100,15 +101,21 @@ impl InterconnectTlsMaterial {
         hasher.finalize()
     }
 
+    /// The candidate these exact bytes form for the node `identity` names, refused unless it can
+    /// serve as that node's credentials now. Startup and every replacement build their candidate
+    /// here, so both accept and refuse the same material.
     pub(in crate::application) fn tls_bundle(
         &self,
+        identity: &TransportIdentity,
     ) -> Result<TlsConfigBundle, Report<nervix_interconnect::TlsConfigError>> {
-        TlsConfigBundle::from_pem(
+        let candidate = TlsConfigBundle::from_pem(
             &self.ca,
             &self.certificate,
             &self.private_key,
             TransportClock::system(),
-        )
+        )?;
+        candidate.validate_local(identity)?;
+        Ok(candidate)
     }
 }
 
@@ -116,6 +123,7 @@ impl InterconnectTlsMaterial {
 pub(in crate::application) async fn reload_interconnect_tls(
     transport: Transport,
     cluster: Arc<ClusterHandle>,
+    identity: TransportIdentity,
     paths: InterconnectTlsPaths,
     initial_fingerprint: blake3::Hash,
     shutdown: CancellationToken,
@@ -158,7 +166,7 @@ pub(in crate::application) async fn reload_interconnect_tls(
             continue;
         }
 
-        let replacement = match material.tls_bundle() {
+        let replacement = match material.tls_bundle(&identity) {
             Ok(replacement) => replacement,
             Err(error) => {
                 let failure = error.to_string();

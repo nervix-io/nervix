@@ -201,6 +201,10 @@ pub enum BufferOverflow {
     /// An oversized frame or message ends only the session that sent it. The listener keeps
     /// serving its other peers.
     CloseSession,
+    /// An incoming frame above the bound ends its connection, and the instance using the client
+    /// stops at once with a typed client failure naming both sizes. It is the client's failure,
+    /// never a record's, and nothing retries it.
+    StopClient,
 }
 
 /// One network wait a connector performs.
@@ -242,6 +246,9 @@ pub enum WaitBound {
     },
     /// The driver's own default, which no Nervix key sets, as the matrix states it.
     Driver(&'static str),
+    /// No outside system takes part: the read waits until the host cancels it, as the host does
+    /// at a stop, a pause, a quiesce change or the instance's replacement.
+    HostCancellation,
     /// Nothing ends the wait yet: a peer that stops answering holds it until the host stops the
     /// entity.
     Unbounded,
@@ -257,6 +264,7 @@ impl WaitBound {
             | Self::Fixed(_)
             | Self::NodeSetting { .. }
             | Self::Driver(_)
+            | Self::HostCancellation
             | Self::Unbounded => None,
         }
     }
@@ -270,6 +278,7 @@ impl WaitBound {
             | Self::ClientKey { .. }
             | Self::Fixed(_)
             | Self::Driver(_)
+            | Self::HostCancellation
             | Self::Unbounded => None,
         }
     }
@@ -411,7 +420,7 @@ mod tests {
                 DeclaredWait {
                     wait: "a request head",
                     bound: WaitBound::NodeSetting {
-                        setting: "listener-header-timeout",
+                        setting: "public-listener-http1-request-head-timeout",
                         expiry: "closes the connection without an answer",
                     },
                 },
@@ -428,7 +437,9 @@ mod tests {
                 DeclaredBuffer {
                     holds: "a request body",
                     bound: BufferBound::Bounded {
-                        capacity: BufferCapacity::NodeSetting("http-body-bytes"),
+                        capacity: BufferCapacity::NodeSetting(
+                            "endpoint-http-max-request-body-bytes",
+                        ),
                         overflow: BufferOverflow::RefuseOversized,
                     },
                 },
@@ -448,21 +459,21 @@ mod tests {
                 DeclaredWait {
                     wait: "a request head",
                     bound: WaitBound::NodeSetting {
-                        setting: "listener-header-timeout",
+                        setting: "public-listener-http1-request-head-timeout",
                         expiry: "closes the connection without an answer",
                     },
                 },
                 DeclaredWait {
                     wait: "a request body",
                     bound: WaitBound::NodeSetting {
-                        setting: "http-body-timeout",
+                        setting: "endpoint-http-request-body-timeout",
                         expiry: "refuses the request as timed out",
                     },
                 },
                 DeclaredWait {
                     wait: "the rest of a request body",
                     bound: WaitBound::NodeSetting {
-                        setting: "http-body-timeout",
+                        setting: "endpoint-http-request-body-timeout",
                         expiry: "refuses the request as timed out",
                     },
                 },
@@ -476,9 +487,9 @@ mod tests {
         assert_eq!(
             listener.node_settings(),
             BTreeSet::from([
-                "http-body-bytes",
-                "http-body-timeout",
-                "listener-header-timeout"
+                "endpoint-http-max-request-body-bytes",
+                "endpoint-http-request-body-timeout",
+                "public-listener-http1-request-head-timeout"
             ])
         );
         assert_eq!(listener.deadline_keys(), Vec::new());

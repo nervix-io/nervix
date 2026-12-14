@@ -20,9 +20,12 @@ use std::{collections::BTreeSet, time::Duration};
 use ahash::{HashMap, HashMapExt};
 use futures_util::{StreamExt, stream::FuturesUnordered};
 use meticulous::{OptionExt as _, ResultExt as _};
-use nervix_consensus::{ConsensusError, ConsensusRuntimeState};
+use nervix_consensus::{
+    ConsensusError, ConsensusRuntimeState, LeadershipObservation, RaftTopologyWatcher,
+    WritableTenure,
+};
 use nervix_interconnect::{
-    DomainClockAttachReceipt, DomainClockAttachRequest, DomainClockProgressRequest,
+    DomainClockAttachReceipt, DomainClockAttachRequest, DomainClockProgressRequest, RetryEnd,
 };
 use nervix_models::{
     ClusterNodeIdentity, ClusterNodeName, DomainClockAdvancement, DomainClockAuthority,
@@ -50,14 +53,20 @@ use crate::{
     task_shutdown::JoinShutdown,
 };
 
-/// Whether the leader's latest reconciliation pass committed every authority its selection
-/// requires.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum DomainClockAuthorityReconciliation {
-    /// Every committed authority matches the selection, or this node does not lead.
-    Settled,
-    /// A reassignment did not commit, so the leader proposes again after the retry interval.
-    Owed,
+/// The next input a clock authority reconciliation needs before it can propose again.
+enum ClockAuthorityWait {
+    Inputs,
+    Lease {
+        term: u64,
+        attempted_under: Option<WritableTenure>,
+    },
+    LogRoom {
+        term: u64,
+    },
+    Leadership {
+        term: u64,
+    },
+    Halt,
 }
 
 impl crate::runtime::Runtime {
@@ -161,52 +170,85 @@ impl DomainClockProgressDelivery {
         mut latest: watch::Receiver<Option<DomainClockProgressRequest>>,
         shutdown: CancellationToken,
     ) {
-        let mut retry_pending = false;
+        let interconnect = &service.inner.interconnect;
+        let receiver = target.identity.node_id();
+        let run = target.peer_process_epoch;
+        // One subscription to the receiver's link serves every delivery of this target.
+        let mut link = interconnect.link(receiver);
         loop {
             nervix_primitives::task::consume_budget().await;
-            if !retry_pending {
-                let changed = nervix_primitives::select! {
-                    biased;
-                    _ = shutdown.cancelled() => return,
-                    _ = target.lifetime.cancelled() => return,
-                    changed = latest.changed() => changed,
-                };
-                if changed.is_err() {
-                    return;
-                }
-            }
-
-            let Some(request) = latest.borrow_and_update().clone() else {
-                retry_pending = false;
-                continue;
-            };
-            let domain_id = request.domain_id.clone();
-            let result = nervix_primitives::select! {
+            let changed = nervix_primitives::select! {
                 biased;
                 _ = shutdown.cancelled() => return,
                 _ = target.lifetime.cancelled() => return,
-                result = service.inner.interconnect.request_to_process(
-                    target.identity.node_id(), target.peer_process_epoch, request,
-                ) => result,
+                changed = latest.changed() => changed,
             };
-            match result {
-                Ok(()) => {
-                    retry_pending = false;
+            if changed.is_err() {
+                return;
+            }
+            let domain_id = match latest.borrow().as_ref() {
+                Some(request) => request.domain_id.clone(),
+                None => continue,
+            };
+            // Each send takes the newest progress, so progress published while an earlier send
+            // waited to go again replaces what that send carried.
+            let delivery = interconnect
+                .retry::<DomainClockProgressRequest>(receiver)
+                .to_run(run)
+                .until_answered_on(&mut link, || {
+                    let request = latest.borrow_and_update().clone();
+                    #[cfg(feature = "testing")]
+                    if let Some(broken) = service.inner.runtime.fault_injection().take_link_break(
+                        receiver,
+                        crate::fault_injection::LinkBreakRequest::DomainClockProgress,
+                    ) {
+                        interconnect
+                            .break_link_on_next_request_for_test::<DomainClockProgressRequest>(
+                                receiver.clone(),
+                                broken,
+                            );
+                    }
+                    async move {
+                        match request {
+                            Some(request) => {
+                                interconnect
+                                    .request_to_process(receiver, run, request)
+                                    .await
+                            }
+                            None => Ok(()),
+                        }
+                    }
+                });
+            let delivered = nervix_primitives::select! {
+                biased;
+                _ = shutdown.cancelled() => return,
+                _ = target.lifetime.cancelled() => return,
+                delivered = delivery => delivered,
+            };
+            let Err(error) = delivered else {
+                continue;
+            };
+            match RetryEnd::of(&error) {
+                Some(
+                    RetryEnd::Unavoidable | RetryEnd::DeadlinePassed | RetryEnd::CallerStopped,
+                )
+                | None => {
+                    warn!(
+                        domain = domain_id.as_str(),
+                        node = %target.identity,
+                        error = %format_args!("{error:#}"),
+                        "domain clock progress could not be delivered; the next progress is sent \
+                         when it is published"
+                    );
                 }
-                Err(error) => {
+                Some(RetryEnd::MemberLeft | RetryEnd::RunEnded | RetryEnd::TransportStopped) => {
                     debug!(
                         domain = domain_id.as_str(),
                         node = %target.identity,
                         error = %format_args!("{error:#}"),
-                        "failed to deliver domain clock progress"
+                        "domain clock progress delivery ends with its receiver's run"
                     );
-                    nervix_primitives::select! {
-                        biased;
-                        _ = shutdown.cancelled() => return,
-                        _ = target.lifetime.cancelled() => return,
-                        _ = nervix_primitives::expect_lint!(nervix::undeclared_timer, "Resends the latest clock progress after a failed delivery. https://app.clickup.com/t/86bd9guby", sleep(service.inner.operational.control_plane.domain_clock_progress_retry_interval())) => {}
-                    }
-                    retry_pending = true;
+                    return;
                 }
             }
         }
@@ -598,52 +640,122 @@ pub(in crate::application) async fn run_domain_clock_authority_reconciliation(
 ) {
     let mut topology_changes = service.inner.consensus.subscribe_topology();
     let mut domain_changes = service.inner.consensus.subscribe_domains();
+    let mut applied = service.inner.consensus.subscribe_applied();
     let mut cluster_state = service.inner.cluster.subscribe_state_changes().await;
-    let mut reconciliation = DomainClockAuthorityReconciliation::Settled;
+    let mut blocked_domains = BTreeSet::new();
+    let consensus = &service.inner.consensus;
 
-    loop {
+    'reconciliation: loop {
         nervix_primitives::task::consume_budget().await;
+        if shutdown.is_cancelled() {
+            break;
+        }
         // Prepare the deadline-bearing wait before reading the effective cluster view. If the
         // monotonic deadline elapses while reconciliation is running, the prepared sleep remains
         // ready and causes a second predicate evaluation instead of losing that transition.
         let cluster_change = cluster_state.wait_for_change_or_next_unavailability();
         tokio::pin!(cluster_change);
-        let leads = service.inner.consensus.current_leader().await.as_ref()
-            == Some(service.inner.consensus.local_node_id());
-        if leads {
-            reconciliation = service
-                .reconcile_domain_clock_authorities(reconciliation)
-                .await;
+        let local = consensus.local_node_id();
+        let wait_for = if let Some(tenure) = topology_changes.leader_tenure()
+            && tenure.leader_id() == local
+        {
+            service
+                .reconcile_domain_clock_authorities(tenure.term(), &mut blocked_domains)
+                .await
         } else {
-            reconciliation = DomainClockAuthorityReconciliation::Settled;
-        }
-        // A refused proposal changes nothing this loop observes, so a reassignment that did not
-        // commit is proposed again after the node's declared authority retry interval rather than
-        // at the next change.
-        let retry = nervix_primitives::expect_lint!(
-            nervix::undeclared_timer,
-            "Proposes a refused authority reassignment again. https://app.clickup.com/t/86bd9grmn",
-            sleep(
-                service
-                    .inner
-                    .operational
-                    .control_plane
-                    .domain_clock_authority_retry_interval(),
-            )
-        );
-        tokio::pin!(retry);
-        nervix_primitives::select! {
-            _ = shutdown.cancelled() => break,
-            open = topology_changes.changed() => {
-                if !open {
+            blocked_domains.clear();
+            ClockAuthorityWait::Inputs
+        };
+
+        match wait_for {
+            ClockAuthorityWait::Lease {
+                term,
+                attempted_under,
+            } => {
+                nervix_primitives::select! {
+                    _ = shutdown.cancelled() => break,
+                    outcome = consensus.wait_for_write_after_refusal(term, attempted_under.as_ref()) => {
+                        if outcome.is_err()
+                            && !wait_for_next_clock_leadership(
+                                &mut topology_changes, local, term, &shutdown,
+                            ).await
+                        {
+                            break;
+                        }
+                    }
+                }
+            }
+            ClockAuthorityWait::LogRoom { term } => {
+                let room = consensus.wait_for_log_room();
+                tokio::pin!(room);
+                loop {
+                    nervix_primitives::task::consume_budget().await;
+                    nervix_primitives::select! {
+                        _ = shutdown.cancelled() => break 'reconciliation,
+                        _ = &mut room => break,
+                        open = topology_changes.changed() => {
+                            if !open {
+                                break 'reconciliation;
+                            }
+                            if !topology_changes.leader_tenure().is_some_and(
+                                |tenure| tenure.leader_id() == local && tenure.term() == term,
+                            ) {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            ClockAuthorityWait::Leadership { term } => {
+                if !wait_for_next_clock_leadership(&mut topology_changes, local, term, &shutdown)
+                    .await
+                {
                     break;
                 }
             }
-            changed = domain_changes.changed() => changed.assured(
-                "the consensus store retains its domain sender for the server lifetime",
-            ),
-            _ = &mut cluster_change => {}
-            _ = &mut retry, if reconciliation == DomainClockAuthorityReconciliation::Owed => {}
+            ClockAuthorityWait::Inputs => {
+                nervix_primitives::select! {
+                    _ = shutdown.cancelled() => break,
+                    open = topology_changes.changed() => {
+                        if !open {
+                            break;
+                        }
+                    }
+                    changed = domain_changes.changed() => changed.assured(
+                        "the consensus store retains its domain sender for the server lifetime",
+                    ),
+                    _ = &mut cluster_change => {}
+                    _ = service.wait_for_clock_mutation_release(&mut applied, &blocked_domains),
+                        if !blocked_domains.is_empty() => {}
+                }
+            }
+            ClockAuthorityWait::Halt => break,
+        }
+    }
+}
+
+/// A lost or transferred tenure can only resume this node's work after a new local election.
+async fn wait_for_next_clock_leadership(
+    topology: &mut RaftTopologyWatcher,
+    local: &ClusterNodeName,
+    ended_term: u64,
+    shutdown: &CancellationToken,
+) -> bool {
+    loop {
+        nervix_primitives::task::consume_budget().await;
+        if topology
+            .leader_tenure()
+            .is_some_and(|tenure| tenure.leader_id() == local && tenure.term() > ended_term)
+        {
+            return true;
+        }
+        nervix_primitives::select! {
+            _ = shutdown.cancelled() => return false,
+            open = topology.changed() => {
+                if !open {
+                    return false;
+                }
+            }
         }
     }
 }
@@ -928,16 +1040,18 @@ impl SessionServiceImpl {
 
     async fn reconcile_domain_clock_authorities(
         &self,
-        previous: DomainClockAuthorityReconciliation,
-    ) -> DomainClockAuthorityReconciliation {
+        term: u64,
+        blocked_domains: &mut BTreeSet<DomainName>,
+    ) -> ClockAuthorityWait {
         let state = self.inner.consensus.current_runtime_state().await;
         let candidates = self.domain_clock_authority_candidates().await;
-        let mut reconciliation = DomainClockAuthorityReconciliation::Settled;
+        blocked_domains.retain(|domain| state.domains.contains_key(domain));
         for (domain_id, domain) in state.domains {
             nervix_primitives::task::consume_budget().await;
             if matches!(domain.config.pace, DomainPace::Unpaced)
                 || matches!(domain.status, DomainStatus::Stopped)
             {
+                blocked_domains.remove(&domain_id);
                 continue;
             }
             let expected = state
@@ -947,8 +1061,21 @@ impl SessionServiceImpl {
                 .unwrap_or_else(DomainClockAuthority::initial);
             let owner = candidates.owner_for(&domain_id);
             if expected.owner() == owner.as_ref() {
+                blocked_domains.remove(&domain_id);
                 continue;
             }
+            if blocked_domains.contains(&domain_id)
+                && self
+                    .inner
+                    .consensus
+                    .current_domain_mutation(&domain_id)
+                    .await
+                    .is_some()
+            {
+                continue;
+            }
+            blocked_domains.remove(&domain_id);
+            let attempted_under = self.inner.consensus.current_writable_tenure();
             let proposal = self
                 .propose_domain_clock_authority(
                     domain_id.clone(),
@@ -960,23 +1087,62 @@ impl SessionServiceImpl {
             let Err(error) = proposal else {
                 continue;
             };
-            reconciliation = DomainClockAuthorityReconciliation::Owed;
-            // The retry recurs every interval while the failure lasts, so only the first failure
-            // after a settled pass warns.
-            match previous {
-                DomainClockAuthorityReconciliation::Settled => warn!(
-                    domain = domain_id.as_str(),
-                    error = %format_args!("{error:#}"),
-                    "failed to reconcile committed domain-clock authority; retrying"
-                ),
-                DomainClockAuthorityReconciliation::Owed => debug!(
-                    domain = domain_id.as_str(),
-                    error = %format_args!("{error:#}"),
-                    "domain-clock authority reconciliation is still failing; retrying"
-                ),
+            warn!(
+                domain = domain_id.as_str(),
+                error = %format_args!("{error:#}"),
+                "failed to reconcile committed domain-clock authority"
+            );
+            match error.current_context() {
+                ConsensusError::LeadershipLost {
+                    observed: LeadershipObservation::UnconfirmedLease { term },
+                } => {
+                    return ClockAuthorityWait::Lease {
+                        term: *term,
+                        attempted_under,
+                    };
+                }
+                ConsensusError::LeadershipLost { .. } => {
+                    return ClockAuthorityWait::Leadership { term };
+                }
+                ConsensusError::LogRetentionSaturated { .. } => {
+                    return ClockAuthorityWait::LogRoom { term };
+                }
+                ConsensusError::Conflict(_) => {
+                    // The state machine refuses this command while a domain mutation is held.
+                    // A command can hold the domain without changing its graph or clock.
+                    blocked_domains.insert(domain_id);
+                }
+                _ => return ClockAuthorityWait::Halt,
             }
         }
-        reconciliation
+        ClockAuthorityWait::Inputs
+    }
+
+    async fn wait_for_clock_mutation_release(
+        &self,
+        applied: &mut watch::Receiver<u64>,
+        blocked_domains: &BTreeSet<DomainName>,
+    ) {
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            applied.mark_unchanged();
+            for domain in blocked_domains {
+                nervix_primitives::task::consume_budget().await;
+                if self
+                    .inner
+                    .consensus
+                    .current_domain_mutation(domain)
+                    .await
+                    .is_none()
+                {
+                    return;
+                }
+            }
+            applied
+                .changed()
+                .await
+                .assured("the consensus store retains its applied sender for the server lifetime");
+        }
     }
 
     /// Proposes one compare-and-set reassignment of a domain's committed clock authority.
@@ -988,19 +1154,43 @@ impl SessionServiceImpl {
         owner: Option<ClusterNodeIdentity>,
     ) -> error_stack::Result<(), ConsensusError> {
         #[cfg(feature = "testing")]
+        let probe = self
+            .inner
+            .runtime
+            .clock_authority_proposal_probe(self.inner.consensus.local_node_id());
+        #[cfg(feature = "testing")]
+        if let Some(probe) = &probe {
+            probe.proposing().await;
+        }
+        #[cfg(feature = "testing")]
         if self
             .inner
             .runtime
             .take_domain_clock_authority_proposal_rejection(self.inner.consensus.local_node_id())
         {
-            return Err(error_stack::Report::new(ConsensusError::LeadershipLost {
-                observed: nervix_consensus::LeadershipObservation::NoLeader,
-            }));
+            return Err(error_stack::Report::new(
+                self.inner.consensus.lapsed_lease_refusal(),
+            ));
         }
-        self.inner
+        let outcome = self
+            .inner
             .consensus
             .reconcile_domain_clock_authority(domain_id, expected_start_version, expected, owner)
-            .await
+            .await;
+        #[cfg(feature = "testing")]
+        if let Some(probe) = probe
+            && outcome.as_ref().is_err_and(|error| {
+                matches!(
+                    error.current_context(),
+                    ConsensusError::LeadershipLost {
+                        observed: LeadershipObservation::UnconfirmedLease { .. },
+                    }
+                )
+            })
+        {
+            probe.lease_refused();
+        }
+        outcome
     }
 
     pub(in crate::application) fn handle_domain_clock_progress(
@@ -1100,10 +1290,7 @@ mod tests {
         committed.ok()
     }
 
-    /// A leader whose proposal Raft refuses, as it refuses a write before a newly elected leader's
-    /// quorum acknowledges it, proposes again without waiting for any other cluster change. It
-    /// proposes again after its declared authority retry interval, however long the node's Raft
-    /// heartbeat is: here the heartbeat is longer than the whole wait for the retry.
+    /// A leader whose proposal Raft refuses restores the domain's clock without a retry cadence.
     #[cfg(feature = "testing")]
     #[nervix_primitives::test]
     async fn leader_retries_an_authority_reassignment_its_leadership_refused() {
@@ -1111,20 +1298,15 @@ mod tests {
         use nervix_recovery::Discarded as _;
 
         use crate::application::test_fixtures::{
-            TestService, TestServiceSettings, build_test_service_with_settings,
+            TestService, build_test_service_with_fault_injection,
         };
 
         let fault_injection = crate::FaultInjection::default();
-        let settings = TestServiceSettings {
-            raft_timings: nervix_consensus::RaftTimings::resolve(Some(Duration::from_secs(20)))
-                .assured("twenty seconds is a valid Raft heartbeat"),
-            ..TestServiceSettings::default()
-        };
         let TestService {
             service,
             registry,
             path,
-        } = build_test_service_with_settings(true, fault_injection.clone(), settings).await;
+        } = build_test_service_with_fault_injection(true, fault_injection.clone()).await;
         let domain = DomainName::parse("default").assured("the test domain name is valid");
         let departed = ClusterNodeIdentity::new(
             ClusterNodeName::parse("departed").assured("the fixture node name is valid"),
@@ -1132,8 +1314,7 @@ mod tests {
         );
         // Gossip publishes the local node once after it starts. A START chooses the clock
         // authority of the paced domain among the published nodes, and waiting for that
-        // publication leaves no cluster change after the refusal, so only a retry can reassign
-        // the authority.
+        // publication settles the cluster before testing the wait after refusal.
         let mut live_nodes = service.inner.cluster.subscribe_live_node_states().await;
         nervix_primitives::time::timeout(Duration::from_secs(10), async {
             loop {

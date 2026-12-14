@@ -105,7 +105,8 @@ impl PoolClass {
     pub const fn stream_slots_per_connection(self) -> usize {
         match self {
             Self::Management | Self::Relay => 64,
-            Self::Commands => 32,
+            // Keep the 32 shared command slots while a branch-table page has one reserved slot.
+            Self::Commands => 33,
             // One ordered append stream per follower, and room beside it for the ownership
             // handoff requests that share this pool.
             Self::Replication => 8,

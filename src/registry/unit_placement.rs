@@ -72,7 +72,8 @@ impl UnitLayout {
     pub fn divides_by_partitions(kind: ModelKind) -> bool {
         matches!(
             kind,
-            ModelKind::Relay
+            ModelKind::Parametrizer
+                | ModelKind::Relay
                 | ModelKind::Junction
                 | ModelKind::Deduplicator
                 | ModelKind::Reorderer

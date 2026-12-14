@@ -36,6 +36,12 @@ use strum::IntoStaticStr;
 use thiserror::Error;
 
 mod authentication;
+mod branch_ownership;
+pub use branch_ownership::{
+    BranchActivitySource, BranchDecisionChange, BranchDecisionKind, BranchOwnershipAnswer,
+    BranchOwnershipRequest, BranchOwnershipResponse, BranchPartitionSubject, BranchPlaceMode,
+    BranchTableEntryWire, BranchTablePageRequest, BranchTablePublication,
+};
 pub mod backup;
 mod capability_publication;
 pub mod domain_stop;
@@ -61,6 +67,7 @@ mod peer_resolver;
 mod peer_target;
 mod pool;
 mod request;
+mod retry;
 mod runtime_state;
 mod settings;
 #[cfg(all(test, feature = "turmoil"))]
@@ -75,8 +82,8 @@ mod wire;
 pub use authentication::TransportClock;
 pub use connection::{
     ChargedItem, DuplexCodec, DuplexItems, DuplexReceiver, DuplexResponses, DuplexSendProgress,
-    DuplexSender, EncodedMessage, IncomingByteStream, RelayAdmission, RelayCancellationGuard,
-    RelaySendProgress,
+    DuplexSender, EncodedMessage, IncomingByteStream, MemberLink, RelayAdmission,
+    RelayCancellationGuard, RelaySendProgress,
 };
 pub use entropy::TransportEntropy;
 pub use health::{
@@ -124,6 +131,7 @@ pub use request::{
     StreamingResponse,
 };
 use request::{RequestEnvelope, RequestState, ResponseEnvelope};
+pub use retry::{LinkState, PeerRetry, RetryEnd};
 pub use runtime_state::{
     BranchCheckpointCursor, BranchCheckpointListing, BranchCheckpointListingRequest,
     BranchCheckpointListingResponse, BranchCheckpointPage, BranchCheckpointRevision,
@@ -1236,6 +1244,19 @@ impl Transport {
             .load(nervix_primitives::sync::atomic::Ordering::Acquire)
     }
 
+    /// Arm one test transport to close the connection the next request `M` to `node` leases,
+    /// before the request is sent, as a link that breaks while the request is on its way.
+    /// `broken` is cancelled once that connection has closed.
+    #[cfg(feature = "testing")]
+    pub fn break_link_on_next_request_for_test<M: InterconnectRequest>(
+        &self,
+        node: ClusterNodeName,
+        broken: nervix_primitives::sync::CancellationToken,
+    ) {
+        self.inner
+            .break_link_on_next_request_for_test(node, M::NAME, broken);
+    }
+
     /// Listen on `listen_addr` as `identity`. Peers' advertised endpoints are resolved through
     /// `resolver`, which belongs to this node for as long as the transport runs.
     pub async fn bind(
@@ -1426,6 +1447,12 @@ impl Transport {
     /// Reports whether every outbound pool except bulk is ready for node traffic.
     pub fn is_connected_to(&self, node_id: &ClusterNodeName) -> bool {
         self.inner.is_connected_to(node_id)
+    }
+
+    /// Register before sending a request. Connection changes during the attempt already count
+    /// if the request fails and its caller has to wait for a usable link again.
+    pub fn connection_changes(&self) -> impl Future<Output = ()> + '_ {
+        self.inner.connection_changes()
     }
 
     pub async fn active_outbound_connections(&self) -> usize {
@@ -1762,6 +1789,44 @@ pub enum TlsPemFailureKind {
     Unclassified,
 }
 
+/// The side of a TLS session a node certificate serves. Every interconnect connection
+/// authenticates both of its ends, so a node certificate must serve both.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, strum::Display)]
+pub enum TlsRole {
+    #[strum(serialize = "client")]
+    Client,
+    #[strum(serialize = "server")]
+    Server,
+}
+
+/// Why a node certificate's path to its trust anchors does not verify, by category and never with
+/// the certificates' contents.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+pub enum CertificatePathFailure {
+    #[error(
+        "no trust anchor in the cluster CA certificate file issued it or an intermediate that \
+         follows it in the node certificate file"
+    )]
+    UnknownIssuer,
+    #[error("a certificate on its path has expired")]
+    Expired,
+    #[error("a certificate on its path is not valid yet")]
+    NotValidYet,
+    #[error("its extended key usage does not permit this role")]
+    InvalidPurpose,
+    #[error(
+        "a signature on its path does not verify, as when the cluster CA certificate file holds \
+         another key under its issuer's name"
+    )]
+    BadSignature,
+    #[error(
+        "a certificate on its path uses a signature algorithm the interconnect does not permit"
+    )]
+    UnsupportedSignatureAlgorithm,
+    #[error("a certificate on its path is malformed or breaks its constraints")]
+    Invalid,
+}
+
 #[derive(Debug, Error)]
 pub enum TlsConfigError {
     #[error("interconnect TLS algorithm policy is invalid")]
@@ -1769,15 +1834,13 @@ pub enum TlsConfigError {
     #[error("every certificate in {file} must use ML-DSA-65 for its key and signature")]
     FipsCertificateAlgorithm { file: TlsPemFileKind },
     #[error(
-        "the provisioned FIPS interconnect certificate path is invalid for TLS client \
-         authentication"
+        "the node certificate cannot authenticate this node as a TLS {role} to peers that trust \
+         the cluster CA certificate file: {failure}"
     )]
-    FipsClientCertificatePath,
-    #[error(
-        "the provisioned FIPS interconnect certificate path is invalid for TLS server \
-         authentication"
-    )]
-    FipsServerCertificatePath,
+    LocalCertificatePath {
+        role: TlsRole,
+        failure: CertificatePathFailure,
+    },
     #[error("io error: {0}")]
     Io(#[from] io::Error),
     #[error("tls error: {0}")]

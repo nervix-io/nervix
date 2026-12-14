@@ -19,6 +19,7 @@ REVISION = "0123456789abcdef0123456789abcdef01234567"
 IMAGE = "ghcr.io/nervix-io/nervix@sha256:" + "a" * 64
 SERVER_TAG = "ghcr.io/nervix-io/nervix:build"
 OPERATOR_IMAGE = "ghcr.io/nervix-io/nervix-k8s-operator@sha256:" + "b" * 64
+PASSWORD = "nervix-development-password"
 
 
 def policy_description(revision: int = 7) -> str:
@@ -94,7 +95,7 @@ class ObservationTests(unittest.TestCase):
     def test_the_shipped_example_keeps_every_field_except_the_tested_image(self) -> None:
         manifest = {"kind": "List", "items": [
             {"kind": "Namespace", "metadata": {"name": "nervix"}},
-            {"kind": "Secret", "stringData": {"password": "nervix"}},
+            {"kind": "Secret", "stringData": {"password": PASSWORD}},
             {"kind": "NervixCluster", "spec": {
                 "image": "ghcr.io/nervix-io/nervix:al2023-latest", "replicas": 3,
                 "initialClusterParameters": {"runtimeStateReplicaCount": 2},
@@ -130,6 +131,28 @@ class ObservationTests(unittest.TestCase):
         manifest = deployment.with_server_image(json.dumps(cluster), IMAGE)
         with self.assertRaisesRegex(ValueError, "override"):
             deployment.example_node_tags(manifest)
+
+    def test_the_check_signs_in_with_the_password_of_the_secret_the_example_names(self) -> None:
+        secret = {"kind": "Secret", "metadata": {"name": "nervix-initial-password"},
+                  "stringData": {"password": PASSWORD}}
+        other = {"kind": "Secret", "metadata": {"name": "registry"}, "stringData": {"password": "other"}}
+        cluster = {"kind": "NervixCluster", "spec": {
+            "replicas": 3, "initialClusterParameters": {"runtimeStateReplicaCount": 2},
+            "initialUserPasswordSecretRef": {"name": "nervix-initial-password", "key": "password"},
+        }}
+        documents = [other, secret, cluster]
+        manifest = deployment.with_server_image("\n".join(json.dumps(item) for item in documents), IMAGE)
+        self.assertEqual(deployment.example_password(manifest), PASSWORD)
+        for items, message in (
+            ([other, cluster], "exactly one Secret"),
+            ([secret, secret, cluster], "exactly one Secret"),
+            ([{**secret, "stringData": {"other": PASSWORD}}, cluster], "named key"),
+            ([secret, {**cluster, "spec": {**cluster["spec"], "initialUserPasswordSecretRef": None}}], "name its"),
+        ):
+            with self.subTest(message=message, items=len(items)):
+                manifest = deployment.with_server_image("\n".join(json.dumps(item) for item in items), IMAGE)
+                with self.assertRaisesRegex(ValueError, message):
+                    deployment.example_password(manifest)
 
     def test_node_tags_require_exact_committed_values_on_every_live_node(self) -> None:
         expected = {
@@ -233,6 +256,15 @@ class WorkflowTests(unittest.TestCase):
 
 
 class ControllerTests(unittest.TestCase):
+    def test_endpoint_check_refuses_the_response_from_another_service(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            check = deployment.DeploymentCheck(SERVER_TAG, REVISION, "amd64", root, root / "report")
+            response = subprocess.CompletedProcess([], 0, "200", "")
+            with mock.patch.object(check, "kubectl", return_value=response):
+                with self.assertRaisesRegex(ValueError, "pod/nervix-0 returned unexpected HTTP endpoint status"):
+                    check.check_endpoint_listeners()
+
     def test_public_tag_observation_uses_show_nodes_and_keeps_the_result(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             check = deployment.DeploymentCheck(IMAGE, REVISION, "amd64", Path(directory), Path(directory))
@@ -243,9 +275,9 @@ class ControllerTests(unittest.TestCase):
                 subprocess.CompletedProcess([], 1, output, "remote command failed"),
                 subprocess.CompletedProcess([], 0, output, ""),
             ]) as command:
-                self.assertFalse(check.public_node_tags(IMAGE, "http://nervix:31390", "before-restart", expected))
-                self.assertTrue(check.public_node_tags(IMAGE, "http://nervix:31390", "after-restart", expected))
-            self.assertEqual(command.call_args.args[-2:], ("--command", "SHOW NODES FORMAT JSON;"))
+                self.assertFalse(check.public_node_tags(IMAGE, "http://nervix:31390", PASSWORD, "before-restart", expected))
+                self.assertTrue(check.public_node_tags(IMAGE, "http://nervix:31390", PASSWORD, "after-restart", expected))
+            self.assertEqual(command.call_args.args[-4:], ("--password", PASSWORD, "--command", "SHOW NODES FORMAT JSON;"))
             self.assertEqual((check.output / "node-tags-after-restart.json").read_text(), output)
 
     def test_policy_observations_pin_the_first_complete_revision_and_keep_failures(self) -> None:
@@ -259,14 +291,14 @@ class ControllerTests(unittest.TestCase):
                 subprocess.CompletedProcess([], 0, policy_description(), ""),
             ]
             with mock.patch.object(check, "command", side_effect=results):
-                self.assertFalse(check.public_policy(IMAGE, "http://node", "before"))
+                self.assertFalse(check.public_policy(IMAGE, "http://node", PASSWORD, "before"))
                 self.assertIsNone(check.policy_revision)
-                self.assertFalse(check.public_policy(IMAGE, "http://node", "before"))
-                self.assertTrue(check.public_policy(IMAGE, "http://node", "before"))
+                self.assertFalse(check.public_policy(IMAGE, "http://node", PASSWORD, "before"))
+                self.assertTrue(check.public_policy(IMAGE, "http://node", PASSWORD, "before"))
                 self.assertEqual(check.policy_revision, 7)
-                self.assertFalse(check.public_policy(IMAGE, "http://node", "after"))
+                self.assertFalse(check.public_policy(IMAGE, "http://node", PASSWORD, "after"))
                 self.assertEqual((check.output / "replica-policy-after.txt").read_text(), policy_description(8))
-                self.assertTrue(check.public_policy(IMAGE, "http://node", "after"))
+                self.assertTrue(check.public_policy(IMAGE, "http://node", PASSWORD, "after"))
                 self.assertEqual(check.policy_revision, 7)
 
     def test_bootstrap_replacement_requires_a_new_pod_and_the_same_volume_claim(self) -> None:
@@ -319,8 +351,11 @@ class ControllerTests(unittest.TestCase):
                 elif args[0] == "git":
                     output = "c" * 40
                 elif "--dry-run=client" in args:
-                    output = json.dumps({"kind": "NervixCluster", "spec": {
+                    output = json.dumps({"kind": "Secret", "metadata": {"name": "nervix-initial-password"},
+                                         "stringData": {"password": PASSWORD}}) + "\n"
+                    output += json.dumps({"kind": "NervixCluster", "spec": {
                         "image": "server:current", "replicas": 3, "initialClusterParameters": {"runtimeStateReplicaCount": 2},
+                        "initialUserPasswordSecretRef": {"name": "nervix-initial-password", "key": "password"},
                         "nodeTags": common_tags, "nodes": [{"name": "node-2", "tags": second_node_tags}],
                     }})
                 elif "nervixcluster/nervix" in args:
@@ -340,6 +375,8 @@ class ControllerTests(unittest.TestCase):
                     replaced = True
                 elif args[-1] == "ip":
                     output = "192.168.49.2\n"
+                elif args[-1] == "http://127.0.0.1:8080/operator-endpoint-probe":
+                    output = "404"
                 elif args[:2] == ("docker", "run"):
                     if args[-1] == "DESCRIBE CLUSTER;":
                         output = policy_description()
@@ -361,11 +398,22 @@ class ControllerTests(unittest.TestCase):
                  mock.patch.object(check, "wait", side_effect=observed):
                 check.execute()
             self.assertEqual(json.loads((check.output / "result.json").read_text())["result"], "passed")
-            self.assertEqual(json.loads((check.output / "deployment.json").read_text())["items"][0]["spec"]["image"], IMAGE)
+            self.assertEqual(json.loads((check.output / "deployment.json").read_text())["items"][1]["spec"]["image"], IMAGE)
             identity = json.loads((check.output / "images.json").read_text())
             self.assertEqual(identity["operator_source_revision"], "c" * 40)
             self.assertEqual(identity["server"], IMAGE)
             self.assertEqual(identity["operator"], OPERATOR_IMAGE)
+            self.assertEqual(json.loads((check.output / "endpoint-listeners.json").read_text()), {
+                f"pod/nervix-{i}": {"http_8080": 404, "https_8443_tcp": "connected"}
+                for i in range(3)
+            })
+            for i in range(3):
+                pod = f"pod/nervix-{i}"
+                commands_in_pod = [args for args in calls if "exec" in args and pod in args]
+                self.assertEqual([args[-1] for args in commands_in_pod], [
+                    "http://127.0.0.1:8080/operator-endpoint-probe",
+                    "exec 3<>/dev/tcp/127.0.0.1/8443",
+                ])
             commands = [args for args in calls if args[:2] == ("docker", "run")]
             self.assertEqual([args[-1] for args in commands], [
                 "SHOW CLUSTER STATUS;", "DESCRIBE CLUSTER;", "SHOW NODES FORMAT JSON;",
@@ -375,6 +423,7 @@ class ControllerTests(unittest.TestCase):
                 self.assertIn(IMAGE, cli)
                 self.assertIn("/usr/local/bin/nervix-cli", cli)
                 self.assertIn("http://192.168.49.2:31390", cli)
+                self.assertEqual(cli[cli.index("--password") + 1], PASSWORD)
             self.assertTrue(replaced)
             policy = json.loads((check.output / "replica-policy.json").read_text())
             self.assertEqual(policy, {"replica_count": 2, "revision": 7,

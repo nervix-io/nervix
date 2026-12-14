@@ -143,6 +143,7 @@ mod authentication;
 mod automatic_schedule;
 mod background_task;
 mod backup;
+mod branch_ownership;
 mod cli;
 #[cfg(not(feature = "turmoil"))]
 mod cli_completions;
@@ -204,6 +205,8 @@ pub use nervix_execution::{
 };
 #[cfg(not(feature = "turmoil"))]
 mod process;
+#[cfg(not(feature = "turmoil"))]
+mod process_exit;
 #[cfg(not(feature = "turmoil"))]
 pub use process::run_cli;
 #[cfg(not(any(feature = "shuttle", feature = "turmoil")))]
@@ -539,25 +542,31 @@ impl Application {
             .await
             .change_context(AppError::LoadInterconnectTls)?;
         let interconnect_tls_fingerprint = interconnect_tls_material.fingerprint();
+        let interconnect_identity = TransportIdentity {
+            cluster_id: cluster_id.clone(),
+            node_id: node_id.clone(),
+            advertised_host: interconnect_advertise_addr.host().to_string(),
+            join_terms: settings.join_terms(),
+        };
         let interconnect_tls = interconnect_tls_material
-            .tls_bundle()
+            .tls_bundle(&interconnect_identity)
             .change_context(AppError::LoadInterconnectTls)?;
         if let Some(tracing) = tracing {
             tracing.install_dns(&dns);
         }
         info!(
-            resolver_configuration = %dns_configuration.resolver_configuration.display(),
-            hosts_file = %dns_configuration.hosts_file.display(),
-            name_servers = ?dns_configuration.name_servers,
+            dns_resolver_config = %dns_configuration.resolver_configuration.display(),
+            dns_hosts_file = %dns_configuration.hosts_file.display(),
+            dns_name_server = ?dns_configuration.name_servers,
             "loaded the name resolver configuration"
         );
 
         info!(
-            grpc_mode = grpc_mode.scheme(),
-            grpc_listen_addr = %grpc_listen_addr,
-            grpc_advertise_addr = %grpc_advertise_url,
-            http_listen_addr = %http_listen_addr,
-            https_listen_addr = %https_listen_addr,
+            client_session_grpc_server_transport_mode = grpc_mode.scheme(),
+            client_session_grpc_server_listen_addr = %grpc_listen_addr,
+            client_session_grpc_server_advertise_url = %grpc_advertise_url,
+            endpoint_http_listen_addr = %http_listen_addr,
+            endpoint_https_listen_addr = %https_listen_addr,
             observability_listen_addr = %observability_listen_addr,
             web_console_listen_addr = %web_console_listen_addr,
             interconnect_listen_addr = %interconnect_listen_addr,
@@ -569,14 +578,14 @@ impl Application {
             raft_election_timeout_max = ?raft_timings.election_timeout_max(),
             gossip_interval = ?settings.membership.gossip_interval(),
             clock_skew_tolerance = ?settings.membership.clock_skew_tolerance(),
-            memory = %memory,
-            replica_count,
-            state_snapshot_interval = ?state_snapshot_interval,
+            node_memory_limit = %memory,
+            runtime_state_replica_count = replica_count,
+            runtime_state_snapshot_interval = ?state_snapshot_interval,
             cluster_id,
             %node_id,
-            bootstrap = cluster_bootstrap_host.as_deref().unwrap_or(""),
-            db_path = db_path.display().to_string(),
-            temp_dir = temp_dir.display().to_string(),
+            cluster_bootstrap_host = cluster_bootstrap_host.as_deref().unwrap_or(""),
+            node_data_directory = db_path.display().to_string(),
+            node_temp_directory = temp_dir.display().to_string(),
             resource_max_archive_bytes = resource_store_limits.max_archive_bytes,
             resource_max_extracted_bytes = resource_store_limits.max_extracted_bytes,
             resource_max_file_count = resource_store_limits.max_file_count,
@@ -669,12 +678,7 @@ impl Application {
 
         let interconnect_result = Transport::bind(
             interconnect_listen_addr,
-            TransportIdentity {
-                cluster_id: cluster_id.clone(),
-                node_id: node_id.clone(),
-                advertised_host: interconnect_advertise_addr.host().to_string(),
-                join_terms: settings.join_terms(),
-            },
+            interconnect_identity.clone(),
             interconnect_tls,
             nervix_interconnect::TransportOptions {
                 accept_retry_delay: settings.listeners.accept_retry_delay,
@@ -991,6 +995,7 @@ impl Application {
             reload_interconnect_tls(
                 interconnect_tls_transport,
                 interconnect_tls_cluster,
+                interconnect_identity,
                 interconnect_tls_paths,
                 interconnect_tls_fingerprint,
                 interconnect_tls_shutdown,
@@ -1010,7 +1015,6 @@ impl Application {
                 local_node: node_id.clone(),
                 standing: join_standing,
                 clock_skew_tolerance: settings.membership.clock_skew_tolerance(),
-                probe_retry_interval: settings.membership.gossip_interval(),
             };
             background_tasks.push(nervix_primitives::task::spawn(supervision.supervise(
                 shutdown.clone(),
@@ -1118,13 +1122,29 @@ impl Application {
                 restore_archives: Default::default(),
             }),
         };
-        info!(mode = grpc_mode.scheme(), addr = %grpc_listen_addr, "nervix gRPC server listening");
-        info!(addr = %http_listen_addr, "nervix HTTP server listening");
-        info!(addr = %https_listen_addr, "nervix HTTPS server listening");
-        info!(addr = %observability_listen_addr, "nervix observability server listening");
-        info!(addr = %web_console_listen_addr, "nervix web console server listening");
+        info!(
+            client_session_grpc_server_listen_addr = %grpc_listen_addr,
+            client_session_grpc_server_transport_mode = grpc_mode.scheme(),
+            "the client-session gRPC server is listening"
+        );
+        info!(
+            endpoint_http_listen_addr = %http_listen_addr,
+            "the endpoints are listening over HTTP"
+        );
+        info!(
+            endpoint_https_listen_addr = %https_listen_addr,
+            "the endpoints are listening over HTTPS"
+        );
+        info!(
+            observability_listen_addr = %observability_listen_addr,
+            "the observability server is listening"
+        );
+        info!(
+            web_console_listen_addr = %web_console_listen_addr,
+            "the web console is listening over HTTP"
+        );
         if let Some(addr) = web_console_https_listen_addr {
-            info!(addr = %addr, "nervix web console TLS server listening");
+            info!(web_console_https_listen_addr = %addr, "the web console is listening over HTTPS");
         }
 
         let listener_shutdown = shutdown_coordinator.admission_token();
@@ -1691,7 +1711,6 @@ impl Application {
             NodeLossJudge {
                 proposer: consensus.proposer(),
                 cluster: cluster.clone(),
-                cadence: health_interval,
                 shutdown: shutdown.clone(),
             }
             .spawn(),
@@ -1707,7 +1726,6 @@ impl Application {
                 consensus: consensus.observer(),
                 local_node_id: node_id,
                 awaiting_initial_bootstrap_peer: has_bootstrap_candidates,
-                startup_delay,
                 cadence: health_interval,
                 shutdown: shutdown_coordinator.runtime_support_token(),
                 fault_injection: fault_injection.clone(),
@@ -1743,7 +1761,7 @@ impl Application {
                 schedule_shutdown,
                 schedule_service.inner.runtime_admission.retry_interval(),
             )
-            .run(None, |mut announced_parameters| {
+            .run(Some((&consensus_for_schedule, &cluster_for_schedule)), None, |mut announced_parameters| {
                 let events = &parameter_events;
                 let cluster = &cluster_for_schedule;
                 let consensus = &consensus_for_schedule;
@@ -2001,6 +2019,7 @@ impl Application {
         service.register_mqtt_session_retirement_service(shutdown.clone())?;
         service.register_wasm_state_recovery_interconnect_handler()?;
         service.register_partition_transition_handler()?;
+        service.register_branch_ownership_handler()?;
         service.register_stopping_node_drain_handler()?;
         service.register_wasm_state_recovery_coordinator(shutdown.clone());
         service.register_partition_transition_retirement(shutdown.clone());

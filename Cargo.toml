@@ -337,11 +337,6 @@ required-features = ["benchmarks"]
 
 [[bench]]
 harness = false
-name = "route_branch_limit"
-required-features = ["benchmarks"]
-
-[[bench]]
-harness = false
 name = "subscription_row_encoding"
 required-features = ["benchmarks"]
 
@@ -655,7 +650,7 @@ js-sys = "0.3"
 # resolves through a process-wide resolver read from the host's `/etc/resolv.conf`, which ignores
 # the node's DNS configuration and bounds and keeps name-server connections of the first Tokio
 # runtime that used it.
-lapin = "4.12.0"
+lapin = "4.13.0"
 leptos = { version = "0.8.19", features = ["csr"] }
 # The model checker for memory-ordering claims. Only `nervix-primitives` selects its atomics and
 # threads, and only `nervix-model-harness` runs its models; both take it as an optional dependency,
@@ -802,8 +797,13 @@ pyo3-build-config = "0.30"
 # that sends only under a registration its broker took, registers again when its caller asks and
 # ends with its broker's close, and a connection attempt that outlives the caller that started it;
 # a registration lost on a connection the driver stopped using ends that connection instead of
-# waiting for the producer's close there.
-pulsar = { git = "https://github.com/nervix-io/pulsar-rs.git", branch = "nervix-end-stalled-connection", default-features = false, features = [
+# waiting for the producer's close there; a client's own receive limit, which refuses a broker
+# announcing a larger maxMessageSize and reads no frame above that limit and 10 KiB of room for its
+# command and metadata, reporting each refusal to its observer, a refused frame that stays the
+# connection's failure and the failure of every request after it, a consumer that ends with a
+# refusal instead of connecting again, and a request that consumer's ended engine never took
+# answered as closed.
+pulsar = { git = "https://github.com/nervix-io/pulsar-rs.git", rev = "8e600fb8f26f7ea67d81107c3030a2871ddc1090", default-features = false, features = [
   "compression",
   "tokio-rustls-runtime",
 ] }
@@ -1025,12 +1025,23 @@ chitchat = { git = "https://github.com/nervix-io/chitchat.git", rev = "668d8becb
 # zeromq 0.4.1 reserves whatever frame length a peer announces, before any of the frame arrives:
 # one connection announcing a terabyte aborts the node. Its decoder also calls itself once per
 # frame, so a burst of empty frames overflows the stack of the task that reads them, and a command
-# after a peer's handshake, or one whose lengths overrun its frame, panics that task. Pin the 0.4.1
-# fork whose SocketOptions::max_message_size refuses a frame that would take its message past the
-# limit before reserving it, whose decoder steps through frames in a loop and checks a command's
-# lengths, and whose PULL socket drops a peer that sends a command after its handshake: each drops
-# only that peer, until a release does the same.
-zeromq = { git = "https://github.com/nervix-io/zmq.rs.git", rev = "ba134a1df44410f6feebffe346aabfec570baf94" }
+# after a peer's handshake, or one whose lengths overrun its frame, panics that task. A bound socket
+# accepts any number of connections, keeps a disconnected peer's connection open, and copies every
+# message it sends into a write buffer that keeps the size of the largest one. Pin the 0.4.1 fork
+# whose SocketOptions::max_message_size refuses a frame that would take its message past the limit
+# before reserving it, whose decoder steps through frames in a loop and checks a command's lengths,
+# whose PULL socket drops a peer that sends a command after its handshake, whose
+# SocketOptions::max_connections closes a connection beyond the limit at once, whose sockets close
+# the connection of a peer that went away, and whose writer sends a message from its own bytes
+# under SocketOptions::send_high_water_mark, until a release does the same.
+zeromq = { git = "https://github.com/nervix-io/zmq.rs.git", rev = "c3a937a37aeb216c80ae7404425b70fac234371c" }
+# lapin 4.13.0 queues every delivery a consumer receives without a bound, and a consumer with
+# automatic acknowledgements has no prefetch window to bound it, so a RabbitMQ ingestor in MODE NO
+# ACK held whatever its broker sent. RabbitMQ lets no client pause a channel. Pin the 4.13.0 fork
+# whose ConnectionProperties::with_max_buffered_deliveries stops reading the connection once a
+# consumer holds that many deliveries, so TCP holds the broker back, and reads on once half of them
+# are taken, until a release does the same.
+lapin = { git = "https://github.com/nervix-io/lapin.git", rev = "8d872a9fefc38e177a11571c7508f8e9f90f7362" }
 # redis 1.8.4 reads a reply whole, however long it is. A Redis Pub/Sub subscription reads through
 # the fork's BoundedReplyReader, which reads past a reply longer than the client's
 # max_message_size without holding it and reports it, so the next reply still arrives.

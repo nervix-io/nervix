@@ -15,7 +15,7 @@ Feature: Pulsar message identity and times
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( seq integer );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE RELAY events SCHEMA observed UNPARAMETRIZED;
-      CREATE PULSAR CLIENT source CONFIG { 'addr' = '{{pulsar_addr}}' };
+      CREATE PULSAR CLIENT source CONFIG { 'addr' = '{{pulsar_addr}}', 'max_message_size' = 1048576 };
       CREATE PULSAR TOPIC INGESTOR records FROM source TOPIC 'metadata_{{test_id}}'
         SUBSCRIPTION 'metadata_{{test_id}}' PROVISIONED TYPE SHARED MODE NO ACK
         ON QUIESCE SUSPEND DECODE USING event_codec

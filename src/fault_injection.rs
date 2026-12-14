@@ -80,6 +80,8 @@ mod ingestor_quiesce_hold;
 pub(crate) use ingestor_quiesce_hold::IngestorHoldTurn;
 mod interest_visibility;
 mod licensing;
+mod link_breaks;
+pub use link_breaks::LinkBreakRequest;
 mod listener_accept;
 mod live_targets;
 mod live_view_gap;
@@ -95,10 +97,12 @@ mod orphaned_domain_pause;
 mod ownership_handoff_commit;
 mod ownership_handoff_reads;
 mod ownership_handoff_release;
+mod partition_observation;
 mod pause;
 mod payload_decoding_hold;
 mod processor_branch_restore;
 mod processor_flush;
+mod processor_forward;
 mod relay_memory;
 mod relay_partition_fanout;
 mod relay_slicing;
@@ -146,6 +150,7 @@ use cluster_identity::BootstrapProposals;
 use command_pause_point::CommandPausePoint;
 use command_reply::CommandReplyScript;
 pub use command_reply::ForeignExecutionObservation;
+pub use domain_clock::ClockAuthorityProposalProbe;
 use domain_clock::DomainClockProgressPausePoint;
 pub use domain_resume::DomainResumeBoundary;
 use emitter_mode::EmitterFaultMode;
@@ -165,6 +170,7 @@ pub use ownership_handoff_commit::ObservedOwnershipHandoffReconciliations;
 pub use ownership_handoff_release::OwnershipHandoffReleaseEvent;
 use pause::TestPause;
 use payload_decoding_hold::PayloadDecodingHold;
+use processor_forward::{ProcessorForwardFaultKey, ProcessorForwardFaultState};
 use relay_memory::RelayMemoryFill;
 use relocation_commit::RelocationCommitRefusal;
 use resource_publication::ResourcePublicationRefusal;
@@ -256,6 +262,8 @@ struct FaultInjectionState {
     /// One bounded command-reply script per scenario domain, absent from ordinary builds.
     command_reply_scripts: DashMap<DomainName, CommandReplyScript, RandomState>,
     emitter_faults: DashMap<String, EmitterFaultMode, RandomState>,
+    processor_forward_faults:
+        DashMap<ProcessorForwardFaultKey, ProcessorForwardFaultState, RandomState>,
     fake_emitter_topics: DashMap<EmitterName, nervix_connector_fake::ProvisionedTopic, RandomState>,
     /// Construction counts only for emitters explicitly observed by a scenario.
     observed_emitter_opens: DashMap<EmitterName, usize, RandomState>,
@@ -276,6 +284,7 @@ struct FaultInjectionState {
     /// One-shot, node-local refusals of the next subscription interest visibility check a node
     /// answers, each keeping whether it was delivered so a scenario proves the refusal happened.
     refused_interest_visibility: DashMap<ClusterNodeName, InterestVisibilityRefusal, RandomState>,
+    link_breaks: link_breaks::LinkBreaks,
     /// One-shot, node-local refusals of the next subscription a node is asked to open, each removed
     /// when its node delivers it.
     refused_subscription_openings: DashMap<ClusterNodeName, (), RandomState>,
@@ -498,6 +507,8 @@ struct FaultInjectionState {
     /// One-shot, node-scoped refusals of the next domain-clock authority reconciliation the node
     /// proposes as leader, consumed before the proposal reaches Raft.
     domain_clock_authority_proposal_rejections: DashMap<ClusterNodeName, (), RandomState>,
+    clock_authority_proposal_probes:
+        DashMap<ClusterNodeName, Arc<ClockAuthorityProposalProbe>, RandomState>,
     /// A WASM processor branch holds its next guest-state checkpoint at one window, so a scenario
     /// can end the node while the checkpoint is exactly that far.
     wasm_checkpoint_pauses: DashMap<WasmCheckpointPausePoint, Arc<TestPause>, RandomState>,
@@ -562,6 +573,7 @@ pub enum WasmStateResetRequestError {
 
 struct ConsensusProbe {
     observer: nervix_consensus::Observer,
+    proposer: nervix_consensus::Proposer,
 }
 
 #[derive(Debug, Default)]
@@ -666,6 +678,7 @@ impl Default for FaultInjection {
                 orphaned_domain_pauses: orphaned_domain_pause::OrphanedDomainPauses::default(),
                 command_reply_scripts: DashMap::default(),
                 emitter_faults: DashMap::default(),
+                processor_forward_faults: DashMap::default(),
                 fake_emitter_topics: DashMap::default(),
                 observed_emitter_opens: DashMap::default(),
                 failed_ingestors: DashMap::default(),
@@ -675,6 +688,7 @@ impl Default for FaultInjection {
                 refused_runtime_installations: DashMap::default(),
                 background_reconciliation_holds: DashMap::default(),
                 refused_interest_visibility: DashMap::default(),
+                link_breaks: link_breaks::LinkBreaks::default(),
                 refused_subscription_openings: DashMap::default(),
                 withheld_request_progress: DashMap::default(),
                 refused_clock_attachments: DashMap::default(),
@@ -758,6 +772,7 @@ impl Default for FaultInjection {
                 forced_recovery_pauses: DashMap::default(),
                 domain_clock_progress_pauses: DashMap::default(),
                 domain_clock_authority_proposal_rejections: DashMap::default(),
+                clock_authority_proposal_probes: DashMap::default(),
                 wasm_checkpoint_pauses: DashMap::default(),
                 domain_clock_initial_elapsed: DashMap::default(),
                 state_replica_polling_paused: AtomicBool::new(false),
@@ -1080,6 +1095,7 @@ impl FaultInjection {
         let mut state = self.inner.consensus_probes.entry(node).or_default();
         state.probe = Some(ConsensusProbe {
             observer: consensus.observer(),
+            proposer: consensus.proposer(),
         });
     }
 
@@ -1117,6 +1133,20 @@ impl FaultInjection {
     pub fn restore_consensus_connectivity(&self, node: &ClusterNodeName) {
         let state = self.inner.consensus_probes.entry(node.clone()).or_default();
         state.test_probe.restore_connectivity();
+    }
+
+    /// The simulated network may cut the exchange after the leader proved the admission read.
+    #[cfg(feature = "turmoil")]
+    pub fn consensus_probe_for_simulation(
+        &self,
+        node: &ClusterNodeName,
+    ) -> nervix_consensus::ConsensusTestProbe {
+        self.inner
+            .consensus_probes
+            .entry(node.clone())
+            .or_default()
+            .test_probe
+            .clone()
     }
 
     /// Makes whichever node proposes `reference`'s next `write` refuse it the way a leader whose
@@ -1160,6 +1190,21 @@ impl FaultInjection {
             .iter()
             .map(|state| state.test_probe.clone())
             .collect()
+    }
+
+    /// What `node`'s log retention has done since the node started: its wakes after the first pass,
+    /// and its measurements of the covered log.
+    pub fn consensus_retention_counts(
+        &self,
+        node: &ClusterNodeName,
+    ) -> nervix_consensus::RetentionCounts {
+        use meticulous::OptionExt as _;
+        let state = self
+            .inner
+            .consensus_probes
+            .get(node)
+            .verified("the harness registered this node before observing its retention");
+        state.test_probe.retention_counts()
     }
 
     pub fn consensus_observer(&self, node: &ClusterNodeName) -> nervix_consensus::Observer {

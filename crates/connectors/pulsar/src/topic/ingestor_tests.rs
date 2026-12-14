@@ -25,8 +25,8 @@ use nervix_connector::{
 };
 use nervix_connector_fake::FakeIngestorHost;
 use nervix_models::{
-    ClientConfigEntry, ConnectorKind, ExternalPartitionRead, ExternalPartitionSet,
-    PulsarSubscription, PulsarSubscriptionName, PulsarSubscriptionOwnership,
+    ClientConfigEntry, ConnectorKind, ExternalPartitionAssignment, ExternalPartitionRead,
+    ExternalPartitionSet, PulsarSubscription, PulsarSubscriptionName, PulsarSubscriptionOwnership,
     PulsarSubscriptionType, PulsarTopicName,
 };
 use nervix_primitives::{
@@ -520,7 +520,7 @@ impl LoopbackBroker {
                         subscriptions: subscriptions_tx.clone(),
                     };
                     nervix_primitives::task::spawn(Self::serve(
-                        Framed::new(connection, PulsarCodec),
+                        Framed::new(connection, PulsarCodec::default()),
                         lookup_url.clone(),
                         topics.clone(),
                         subscriptions,
@@ -679,7 +679,7 @@ impl LoopbackBroker {
     /// Reads what a later connection writes and never answers it, so the client's handshake on it
     /// waits for its connection timeout.
     async fn hold_unanswered(connection: TcpStream) {
-        let mut connection = Framed::new(connection, PulsarCodec);
+        let mut connection = Framed::new(connection, PulsarCodec::default());
         while let Some(Ok(_)) = connection.next().await {
             nervix_primitives::task::consume_budget().await;
         }
@@ -829,10 +829,16 @@ impl LoopbackBroker {
 
     /// The client entries of an ingestor that reads through this broker.
     fn config(&self) -> Vec<ClientConfigEntry> {
-        vec![ClientConfigEntry {
-            key: "addr".to_string(),
-            value: self.service_url.clone(),
-        }]
+        vec![
+            ClientConfigEntry {
+                key: "addr".to_string(),
+                value: self.service_url.clone(),
+            },
+            ClientConfigEntry {
+                key: "max_message_size".to_string(),
+                value: "5242880".to_string(),
+            },
+        ]
     }
 }
 
@@ -890,9 +896,14 @@ async fn resume_plan(
     host: &IngestorHost,
     operation_timeout: Duration,
 ) -> PulsarTopicIngestor {
-    let mut ingestor =
-        PulsarTopicIngestor::prepare(plan, &host.tls_policy(), 0, Some(operation_timeout))
-            .assured("the loopback address is valid");
+    let mut ingestor = PulsarTopicIngestor::prepare(
+        plan,
+        &host.tls_policy(),
+        host.client_receive_stop(),
+        0,
+        Some(operation_timeout),
+    )
+    .assured("the loopback address is valid");
     ingestor
         .resume(host)
         .await
@@ -956,7 +967,12 @@ async fn remove_within(
     budget: Duration,
 ) -> Result<(), error_stack::Report<PulsarTopicIngestorError>> {
     let tls_policy = OutwardTlsPolicy::default();
-    let connecting = PulsarSubscriptionRemoval::connect_within(settings, budget, &tls_policy);
+    let connecting = PulsarSubscriptionRemoval::connect_within(
+        settings,
+        budget,
+        &tls_policy,
+        nervix_connector::ClientReceiveStop::default(),
+    );
     PulsarSubscriptionRemoval::remove_each(vec![connecting])
         .await
         .into_iter()
@@ -978,6 +994,7 @@ async fn remove_each_within(
                 removal_settings(config, &topic),
                 *budget,
                 &tls_policy,
+                nervix_connector::ClientReceiveStop::default(),
             )
         })
         .collect();
@@ -1256,6 +1273,72 @@ async fn the_positions_of_one_topic_are_confirmed_by_one_acknowledgement() {
     assert_eq!(
         broker.next_received().await,
         Received::ack_with_receipt(TOPIC, &[0, 1, 2]),
+    );
+}
+
+/// An instance the committed assignment deals none of the topic's partitions reads nothing: its
+/// read hands back no empty batch at its batch timeout or at any later time, and ends only when the
+/// host cancels it.
+#[nervix_primitives::test]
+async fn an_instance_dealt_no_partition_topic_reads_until_its_host_cancels_the_read() {
+    let broker = LoopbackBroker::start_partitioned(AckAnswer::Confirm, AckAnswer::Confirm).await;
+    let host = host();
+    let mut plan = plan(
+        &broker,
+        PulsarAckReceipts::Awaited,
+        PulsarSubscriptionOwnership::Ingestor {
+            start_at: nervix_models::IngestStartPosition::Earliest,
+        },
+    );
+    // Four readers share the two partitions, so the fourth reader is dealt neither of them.
+    plan.assignment = Some(ExternalPartitionRead::Assigned(
+        ExternalPartitionAssignment {
+            partitions: ExternalPartitionSet::Partitioned(PARTITION_COUNT),
+            readers: std::num::NonZeroU64::new(4).assured("four is positive"),
+            epoch: 0,
+        },
+    ));
+    let mut ingestor = PulsarTopicIngestor::prepare(
+        plan,
+        &host.tls_policy(),
+        host.client_receive_stop(),
+        3,
+        Some(DEADLINE),
+    )
+    .assured("the loopback address is valid");
+    assert!(matches!(
+        ingestor
+            .resume(&host)
+            .await
+            .assured("the loopback broker lists the topic's partitions"),
+        IngestorResume::Ready
+    ));
+    assert!(matches!(
+        ingestor.connection,
+        PulsarIngestorConnection::Idle
+    ));
+
+    nervix_primitives::time::pause();
+    let cancellation = IngestorReadCancellation::new();
+    let request = IngestorBatchRequest {
+        max_messages: std::num::NonZeroUsize::MIN,
+        batch_timeout: Some(Duration::from_millis(1)),
+    };
+    let mut reading = std::pin::pin!(ingestor.next_batch(&host, request, &cancellation));
+    assert!(
+        timeout(Duration::from_secs(3600), reading.as_mut())
+            .await
+            .is_err(),
+        "an hour past the batch timeout the read of an idle instance has returned nothing"
+    );
+
+    cancellation.cancel();
+    let batch = reading
+        .await
+        .assured("a cancelled idle read ends without an error");
+    assert!(
+        matches!(&batch, IngestorBatch::Interrupted { gathered } if gathered.is_empty()),
+        "a cancelled idle read hands back nothing"
     );
 }
 
@@ -2469,10 +2552,16 @@ async fn an_ingestor_opens_while_the_broker_cannot_answer() {
     let address = listener
         .local_addr()
         .assured("the listener has a local address");
-    let config = vec![ClientConfigEntry {
-        key: "addr".to_string(),
-        value: format!("pulsar://{address}"),
-    }];
+    let config = vec![
+        ClientConfigEntry {
+            key: "addr".to_string(),
+            value: format!("pulsar://{address}"),
+        },
+        ClientConfigEntry {
+            key: "max_message_size".to_string(),
+            value: "5242880".to_string(),
+        },
+    ];
     let topic = topic();
     let settings = PulsarTopicIngestorSettings {
         assignment: None,
@@ -2593,10 +2682,16 @@ async fn a_removal_the_broker_never_answers_ends_at_its_budget() {
             nervix_primitives::task::spawn(LoopbackBroker::hold_unanswered(connection));
         }
     });
-    let config = vec![ClientConfigEntry {
-        key: "addr".to_string(),
-        value: format!("pulsar://{addr}"),
-    }];
+    let config = vec![
+        ClientConfigEntry {
+            key: "addr".to_string(),
+            value: format!("pulsar://{addr}"),
+        },
+        ClientConfigEntry {
+            key: "max_message_size".to_string(),
+            value: "5242880".to_string(),
+        },
+    ];
     let topic = topic();
     let budget = Duration::from_millis(200);
     let started = Instant::now();

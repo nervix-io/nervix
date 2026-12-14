@@ -360,6 +360,18 @@ impl ClientBatchRows {
 pub struct PasswordIterations;
 
 impl PasswordIterations {
+    /// The fewest iterations a credential may request: AWS-LC's FIPS module approves PBKDF2 from
+    /// this count, and every build keeps to it.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::constant(
+            fixed,
+            reason = "AWS-LC's FIPS security policy (certificate #5596, section 2.7) approves \
+                      PBKDF2 from 1,000 iterations, and its service indicator refuses fewer"
+        )
+    )]
+    pub const MINIMUM: u64 = 1_000;
+
     /// Cluster acceptance bounds the work a stored credential may request.
     #[cfg_attr(
         nervix_lint,
@@ -384,6 +396,6 @@ impl SettingDefinition for PasswordIterations {
         210_000
     }
     fn validate(value: &u64, _: &()) -> Result<(), Report<ClusterParameterError>> {
-        ClusterParameterKey::PasswordIterations.validate_count(*value, 1, Self::MAXIMUM)
+        ClusterParameterKey::PasswordIterations.validate_count(*value, Self::MINIMUM, Self::MAXIMUM)
     }
 }

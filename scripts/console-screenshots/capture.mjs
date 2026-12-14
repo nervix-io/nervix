@@ -26,7 +26,7 @@ const REPO_ROOT = resolve(HERE, "../..");
 // here is the console they get by following it.
 const NODE_ID = "node-1";
 const USER = "default";
-const PASSWORD = "nervix-docs";
+const PASSWORD = "nervix-docs-password";
 const DOMAIN = "quickstart";
 
 // Wide enough that the sidebar plus a zoomed-out execution graph fit without the
@@ -117,8 +117,8 @@ async function startServer(serverBinary, ports, dbPath) {
       ...process.env,
       NERVIX_NODE_ID: NODE_ID,
       NERVIX_CLIENT_SESSION_GRPC_SERVER_HTTP_LISTEN_ADDR: `127.0.0.1:${ports.grpc}`,
-      NERVIX_HTTP_LISTEN_ADDR: `127.0.0.1:${ports.http}`,
-      NERVIX_HTTPS_LISTEN_ADDR: `127.0.0.1:${ports.https}`,
+      NERVIX_ENDPOINT_HTTP_LISTEN_ADDR: `127.0.0.1:${ports.http}`,
+      NERVIX_ENDPOINT_HTTPS_LISTEN_ADDR: `127.0.0.1:${ports.https}`,
       NERVIX_OBSERVABILITY_LISTEN_ADDR: `127.0.0.1:${ports.observability}`,
       NERVIX_WEB_CONSOLE_LISTEN_ADDR: `127.0.0.1:${ports.console}`,
       NERVIX_INTERCONNECT_LISTEN_ADDR: `127.0.0.1:${ports.interconnect}`,

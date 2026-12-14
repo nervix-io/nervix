@@ -151,22 +151,6 @@ impl SettingDefinition for MembershipMutationTimeout {
         validate_milliseconds(Self::NAME, *value)
     }
 }
-/// The node's `retention-interval` budget.
-pub struct RetentionInterval;
-impl SettingDefinition for RetentionInterval {
-    type Class = NodeCapabilities;
-    type Value = Duration;
-    type Context = ();
-    type Error = RaftOperationError;
-    const NAME: &'static str = "raft-retention-interval";
-    const DERIVATION: Option<&'static str> = None;
-    fn default_value(_: &()) -> Duration {
-        Duration::from_secs(5)
-    }
-    fn validate(value: &Duration, _: &()) -> Result<(), Report<Self::Error>> {
-        validate_milliseconds(Self::NAME, *value)
-    }
-}
 /// The node's `retention-admission-timeout` budget.
 pub struct RetentionAdmissionTimeout;
 impl SettingDefinition for RetentionAdmissionTimeout {
@@ -181,32 +165,6 @@ impl SettingDefinition for RetentionAdmissionTimeout {
     }
     fn validate(value: &Duration, _: &()) -> Result<(), Report<Self::Error>> {
         validate_milliseconds(Self::NAME, *value)
-    }
-}
-/// The retention wait checks frequently enough for its interval and admission budget.
-pub struct RetentionAdmissionPoll;
-#[derive(Debug, Clone, Copy)]
-pub struct RetentionPollContext {
-    pub interval: Duration,
-    pub admission: Duration,
-}
-impl SettingDefinition for RetentionAdmissionPoll {
-    type Class = NodeCapabilities;
-    type Value = Duration;
-    type Context = RetentionPollContext;
-    type Error = RaftOperationError;
-    const NAME: &'static str = "raft-retention-admission-poll";
-    const DERIVATION: Option<&'static str> = Some(
-        "min(retention interval / 100, admission timeout / 600), at least the engine's one \
-         millisecond tick",
-    );
-    fn default_value(context: &RetentionPollContext) -> Duration {
-        (context.interval / 100)
-            .min(context.admission / 600)
-            .max(Duration::from_millis(1))
-    }
-    fn validate(_: &Duration, _: &RetentionPollContext) -> Result<(), Report<Self::Error>> {
-        Ok(())
     }
 }
 
@@ -404,7 +362,6 @@ pub struct RaftOperationValues {
     pub append_idle_bound: Option<Duration>,
     pub snapshot_transfer_timeout: Option<Duration>,
     pub membership_mutation_timeout: Option<Duration>,
-    pub retention_interval: Option<Duration>,
     pub retention_admission_timeout: Option<Duration>,
     pub purge_batch_entries: Option<u64>,
     pub api_channel_capacity: Option<u64>,
@@ -424,9 +381,7 @@ pub struct RaftOperationSettings {
     pub append_idle_bound: Setting<AppendIdleBound>,
     pub snapshot_transfer_timeout: Setting<SnapshotTransferTimeout>,
     pub membership_mutation_timeout: Setting<MembershipMutationTimeout>,
-    pub retention_interval: Setting<RetentionInterval>,
     pub retention_admission_timeout: Setting<RetentionAdmissionTimeout>,
-    pub retention_admission_poll: Setting<RetentionAdmissionPoll>,
     pub purge_batch_entries: Setting<PurgeBatchEntries>,
     pub api_channel_capacity: Setting<ApiChannelCapacity>,
     pub notification_channel_capacity: Setting<NotificationChannelCapacity>,
@@ -452,9 +407,7 @@ impl RaftOperationSettings {
             append_idle_bound: *self.append_idle_bound.value(),
             snapshot_transfer_timeout: *self.snapshot_transfer_timeout.value(),
             membership_mutation_timeout: *self.membership_mutation_timeout.value(),
-            retention_interval: *self.retention_interval.value(),
             retention_admission_timeout: *self.retention_admission_timeout.value(),
-            retention_admission_poll: *self.retention_admission_poll.value(),
             purge_batch_entries: *self.purge_batch_entries.value(),
             api_channel_capacity: *self.api_channel_capacity.value(),
             notification_channel_capacity: *self.notification_channel_capacity.value(),
@@ -468,13 +421,6 @@ impl RaftOperationSettings {
         }
     }
     pub fn resolve(values: RaftOperationValues) -> Result<Self, Report<RaftOperationError>> {
-        let interval = Setting::<RetentionInterval>::resolve(values.retention_interval, &())?;
-        let admission =
-            Setting::<RetentionAdmissionTimeout>::resolve(values.retention_admission_timeout, &())?;
-        let poll_context = RetentionPollContext {
-            interval: *interval.value(),
-            admission: *admission.value(),
-        };
         let result = Self {
             event_capacity: Setting::resolve(values.event_capacity, &())?,
             append_batch_entries: Setting::resolve(values.append_batch_entries, &())?,
@@ -483,9 +429,7 @@ impl RaftOperationSettings {
             append_idle_bound: Setting::resolve(values.append_idle_bound, &())?,
             snapshot_transfer_timeout: Setting::resolve(values.snapshot_transfer_timeout, &())?,
             membership_mutation_timeout: Setting::resolve(values.membership_mutation_timeout, &())?,
-            retention_interval: interval,
-            retention_admission_timeout: admission,
-            retention_admission_poll: Setting::resolve(None, &poll_context)?,
+            retention_admission_timeout: Setting::resolve(values.retention_admission_timeout, &())?,
             purge_batch_entries: Setting::resolve(values.purge_batch_entries, &())?,
             api_channel_capacity: Setting::resolve(values.api_channel_capacity, &())?,
             notification_channel_capacity: Setting::resolve(
@@ -588,16 +532,15 @@ mod tests {
     }
 
     #[test]
-    fn retention_poll_and_snapshot_lag_follow_their_owners() {
+    fn retention_admission_and_snapshot_lag_follow_their_owners() {
         let settings = RaftOperationSettings::resolve(RaftOperationValues {
-            retention_interval: Some(Duration::from_secs(2)),
             retention_admission_timeout: Some(Duration::from_secs(6)),
             ..Default::default()
         })
         .assured("positive budgets fit milliseconds");
         assert_eq!(
-            *settings.retention_admission_poll.value(),
-            Duration::from_millis(10)
+            *settings.retention_admission_timeout.value(),
+            Duration::from_secs(6)
         );
         assert_eq!(
             RaftOperationSettings::replication_lag_threshold(10_000),

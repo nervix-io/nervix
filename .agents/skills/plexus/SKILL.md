@@ -266,6 +266,8 @@ the graph; otherwise use conspicuous placeholders and state the assumptions.
   partition policy. `MAX BRANCHES` is the total its partitions share, at least the partition count,
   and `ALTER PARAMETRIZER ... SET MAX BRANCHES <n>` changes it. For external partition
   inheritance and producer eligibility, read [Inherited Partitions](../../../docs/src/partitioning.md).
+  A scheduled parametrizer partition counts and removes branches once for its entry points,
+  processors and generators. Its owner is internal and has no public placement line.
   Check `DESCRIBE PARAMETRIZER` before another recount. During a repartition, it shows each owner's
   progress as it answers and finishes with the totals. Ctrl-C stops the read. Decide an ingestor's
   `INSTANCES` too: a count of competing readers, or, on Kafka `OFFSET BY DOMAIN` and Pulsar only,
@@ -894,6 +896,11 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
 - Set the required `max_message_size` in every `NATS CLIENT` before creating its ingestors or
   emitters. Read [NATS client configuration](../../../docs/src/ingestors.md#nats) for what counts
   towards this limit and how to recover a client that stops.
+- Set the required `max_message_size` in every `PULSAR CLIENT` to at least the `maxMessageSize`
+  of every broker it reaches, 5242880 for Pulsar's default: a broker announcing more stops the
+  ingestor or emitter using the client. Read [Pulsar client
+  configuration](../../../docs/src/ingestors.md#pulsar) before choosing it and to recover a client
+  that stops.
 - Client deadline keys mean the same thing everywhere: `timeout_ms` bounds a whole request,
   name resolution, connection and TLS included, `connect_timeout_ms` bounds establishing a
   connection, the protocol handshake included, and `idle_timeout_ms` bounds how long a connection
@@ -1232,6 +1239,8 @@ instead of inventing syntax.
 For password creation policy, read [Node Settings → Password Creation Policy](../../../docs/src/node-settings.md#password-creation-policy)
 and [Cryptography → Password Credentials](../../../docs/src/cryptography.md#password-credentials).
 Use the committed cluster setting for creation cost; preserve the documented startup, replay and restore rules.
+Give `CREATE USER` and `--initial-user-password` a password of at least 15 characters and at most 128
+bytes, the [password profile](../../../docs/src/cryptography.md#the-password-profile); Nervix refuses any other.
 
 For node CPU semaphore permits, memory ceilings, native runtime threads and derived
 watermarks, read [Node Settings → Execution Capabilities](../../../docs/src/node-settings.md#execution-capabilities)
@@ -1245,8 +1254,9 @@ Use its class and live-change rules before suggesting server options or an `ALTE
 statement. Related remote acknowledgement timings must form one valid committed group.
 Preserve the distinction between omitted disk-quota defaults and explicit capacity requests.
 
-For Nervix public listener connection, HTTP body and header-count, WebSocket frame and write
-buffer, TLS/header/idle, and gRPC keepalive, receive window, send buffer and reset limits, read
+For Nervix listener addresses and bounds, distinguish graph endpoint input limits from the controls
+shared by public listeners. Before suggesting server flags for HTTP bodies or headers, WebSocket
+input or writes, TLS or idle deadlines, or native gRPC, read
 [Node Settings → Listener Bounds](../../../docs/src/node-settings.md#listener-bounds)
 and the HTTP endpoint section of Ingestors. Consult the committed per-node capability claims
 before suggesting local tuning or diagnosing a 413, 408, 431 or 503 response.

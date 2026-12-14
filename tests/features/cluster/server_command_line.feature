@@ -32,6 +32,51 @@ Feature: Server command-line values
       node-1
       """
 
+  Scenario: The endpoint and public listeners start with their named bounds
+    Given a nervix-server process is started with these command-line options
+      | option                                 | value  |
+      | --endpoint-http-max-request-body-bytes | 320KiB |
+      | --public-listener-http1-max-headers    | 64     |
+    When these Plexus commands are executed on the server process
+      """
+      DESCRIBE CLUSTER;
+      """
+    Then the last command output contains
+      """
+      http_body_bytes: 327680
+      """
+    And the last command output contains
+      """
+      max_headers: 64
+      """
+
+  Scenario: An endpoint listener reads its named environment value
+    Given a nervix-server process is started with these launch inputs
+      | source      | name                                        | value  |
+      | environment | NERVIX_ENDPOINT_HTTP_MAX_REQUEST_BODY_BYTES | 320KiB |
+    When these Plexus commands are executed on the server process
+      """
+      DESCRIBE CLUSTER;
+      """
+    Then the last command output contains
+      """
+      http_body_bytes: 327680
+      """
+
+  Scenario: A public listener command-line value wins over its environment value
+    Given a nervix-server process is started with these launch inputs
+      | source      | name                                     | value |
+      | environment | NERVIX_PUBLIC_LISTENER_HTTP1_MAX_HEADERS | 0     |
+      | option      | --public-listener-http1-max-headers      | 64    |
+    When these Plexus commands are executed on the server process
+      """
+      DESCRIBE CLUSTER;
+      """
+    Then the last command output contains
+      """
+      max_headers: 64
+      """
+
   Scenario: A node reads the options named for the service they configure and reports each value under that name
     Given a nervix-server process is started with these command-line options
       | option                                       | value                    |
@@ -245,6 +290,20 @@ Feature: Server command-line values
       """
       shutdown-timeout=10m
       """
+
+  Scenario: A starting node reports its runtime capacity and its listeners under their option names
+    When a nervix-server process is started
+    Then the server process log eventually contains "the web console is listening over HTTP web_console_listen_addr="
+    And the server process log contains "the native runtime capacity was resolved execution_async_worker_threads="
+    And the server process log contains " execution_connector_blocking_permits="
+    And the server process log contains " execution_data_path_permits="
+    And the server process log contains " execution_password_permits="
+    And the server process log contains " execution_control_permits="
+    And the server process log contains " execution_thread_stack_bytes=8MiB"
+    And the server process log contains "the client-session gRPC server is listening client_session_grpc_server_listen_addr="
+    And the server process log contains "the endpoints are listening over HTTP endpoint_http_listen_addr="
+    And the server process log contains "the endpoints are listening over HTTPS endpoint_https_listen_addr="
+    And the server process log contains "the observability server is listening observability_listen_addr="
 
   Scenario: A node refuses a duration setting from its environment that it cannot read
     When a nervix-server process is started with environment variable "NERVIX_TRANSACTION_IDLE_TIMEOUT" set to "18446744073709551615s 1000000000ns"

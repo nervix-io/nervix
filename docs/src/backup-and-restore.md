@@ -476,8 +476,9 @@ instead, leave the domain stopped and use `START AT '<frontier>' TIME RATE <rate
 ### Archived Branch Keys
 
 A restore installs an archived branch key only when it is a key of the parametrization its restored
-entity declares in the schedule the restore publishes. A processor runs every branch under its one
-parametrizer, and a relay's materialized records carry its parametrizer. An ingestor or a
+entity declares in the schedule the restore publishes. A parametrizer partition owns the keys of
+its own parametrizer, a processor runs every branch under its one parametrizer, and a relay's
+materialized records carry its parametrizer. An ingestor or a
 reingestor keeps one branch lifecycle for all of its routes, and each route writes the branch of
 the relay it targets, so an archived key may belong to any of those relays. An unparametrized
 relay expects an absent key. A parametrized relay expects exactly the fields of its parametrizer's

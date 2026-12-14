@@ -451,7 +451,6 @@ impl<'bytes> GeneratedSettings<'bytes> {
             append_idle_bound: Some(self.infrastructure_duration()),
             snapshot_transfer_timeout: Some(self.infrastructure_duration()),
             membership_mutation_timeout: Some(self.infrastructure_duration()),
-            retention_interval: Some(self.infrastructure_duration()),
             retention_admission_timeout: Some(self.infrastructure_duration()),
             purge_batch_entries: Some(self.entropy.between(1..=4096)),
             api_channel_capacity: Some(self.entropy.between(1..=4096)),
@@ -645,7 +644,6 @@ impl<'bytes> GeneratedSettings<'bytes> {
                     u8::try_from(self.entropy.boundary_biased(0..=100))
                         .assured("percentages fit u8"),
                 ),
-                kafka_assignment_retry: Some(self.cluster_duration()),
                 partition_topology_poll_interval: Some(self.cluster_duration()),
                 syslog_queue_capacity: std::num::NonZeroUsize::new(
                     usize::try_from(self.entropy.boundary_biased(1..=128))

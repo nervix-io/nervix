@@ -465,16 +465,8 @@ fn infrastructure_lines(record: &NodeCapabilityRecord) -> Vec<String> {
                 timing_text(consensus.membership_mutation_timeout)
             ),
             format!(
-                "retention-interval={}",
-                timing_text(consensus.retention_interval)
-            ),
-            format!(
                 "retention-admission-timeout={}",
                 timing_text(consensus.retention_admission_timeout)
-            ),
-            format!(
-                "retention-admission-poll={}",
-                timing_text(consensus.retention_admission_poll)
             ),
             format!("purge-batch-entries={}", consensus.purge_batch_entries),
             format!("api-channel-capacity={}", consensus.api_channel_capacity),
@@ -615,13 +607,11 @@ fn engine_capability_line(values: nervix_models::EngineCapabilities) -> String {
 
 fn connector_host_capability_line(values: nervix_models::ConnectorHostCapabilities) -> String {
     format!(
-        "{}={} {}={} {}={} {}={} {}={} {}={}",
+        "{}={} {}={} {}={} {}={} {}={}",
         nervix_connector::ConnectorRetryMultiplier::NAME,
         values.retry_multiplier,
         nervix_connector::ConnectorRetryJitterPercent::NAME,
         values.retry_jitter_percent,
-        nervix_connector_kafka::KafkaDomainAssignmentRetry::NAME,
-        humantime::format_duration(values.kafka_domain_assignment_retry),
         crate::runtime::PartitionTopologyPollInterval::NAME,
         humantime::format_duration(values.partition_topology_poll_interval),
         nervix_connector_syslog::SyslogIntakeQueueCapacity::NAME,

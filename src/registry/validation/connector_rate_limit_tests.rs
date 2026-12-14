@@ -1,8 +1,8 @@
 //! `RATE LIMIT` admission through the production registry validators.
 //!
 //! Layer: test harness.
-//! - **Owns.** Admission of a throttling clause, refusals of a clause that declares no allowance,
-//!   and refusals of a measure the host cannot run before decoding.
+//! - **Owns.** Admission of a clause a held source honors, refusals of a clause that declares no
+//!   allowance, and refusals of a measure the host cannot run before decoding.
 //! - **Depends on.** Typed Models and pure registry validation inputs.
 //! - **Must not know.** Connector drivers, runtime execution, storage or scheduling.
 
@@ -182,7 +182,7 @@ fn a_clause_that_declares_no_allowance_is_refused_by_its_position() {
 }
 
 #[test]
-fn a_rabbitmq_no_ack_ingestor_admits_a_throttling_clause() {
+fn a_rabbitmq_no_ack_ingestor_admits_a_clause_its_held_source_honors() {
     let bytes = vec![3; 1024];
     let kind = IngestorEntityKind::RabbitMq(RabbitMqIngestorEntity::Queue);
     let mut ingestor = Arbitrary::new(&bytes, Domain::Plexus).create_ingestor_from(kind);

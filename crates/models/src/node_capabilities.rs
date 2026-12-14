@@ -62,7 +62,6 @@ pub struct EngineCapabilities {
 pub struct ConnectorHostCapabilities {
     pub retry_multiplier: std::num::NonZeroU32,
     pub retry_jitter_percent: u8,
-    pub kafka_domain_assignment_retry: std::time::Duration,
     pub partition_topology_poll_interval: std::time::Duration,
     pub syslog_intake_queue_capacity: NonZeroU64,
     pub syslog_read_chunk_bytes: NonZeroU64,
@@ -207,9 +206,7 @@ pub struct ConsensusCapabilities {
     pub append_idle_bound: Duration,
     pub snapshot_transfer_timeout: Duration,
     pub membership_mutation_timeout: Duration,
-    pub retention_interval: Duration,
     pub retention_admission_timeout: Duration,
-    pub retention_admission_poll: Duration,
     pub purge_batch_entries: u64,
     pub api_channel_capacity: u64,
     pub notification_channel_capacity: u64,

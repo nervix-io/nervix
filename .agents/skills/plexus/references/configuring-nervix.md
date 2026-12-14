@@ -233,20 +233,22 @@ declared reference kind and body; inspection and addressing use the Model kind a
 
 Client CONFIG keys follow the generated schema: lowercase, case-sensitive, present once, required keys supplied and TLS identity files paired. Only declared driver namespaces accept extra property names. Treat SHOW CREATE as a confidential inspection projection, and backups as complete secret-bearing configuration. Offline CREATE checks need no broker; runtime initialization still owns remote checks.
 
-For `ZEROMQ CLIENT`, use a `tcp://host:port` or `ipc://path` address. Set `'bind' = 'true'`
-on a socket that listens for peers and `'bind' = 'false'` on a socket that connects; omission
-also selects connect. The Boolean accepts those two values ignoring letter case. Every ZeroMQ
+For `ZEROMQ CLIENT`, use a `tcp://host:port` or `ipc://path` address. Set `'bind' = 'true'` on a
+socket that listens for peers and `'bind' = 'false'` on a socket that connects; omission also
+selects connect. The Boolean accepts those two values ignoring letter case. A listening client must
+set `max_connections`, without a default: its socket holds at most that many peer connections and
+closes one more at once, before its handshake. A connecting client refuses the key. Every ZeroMQ
 client must set `max_message_size`, in bytes and without a default: a peer announcing a larger
 message, or a larger handshake frame, loses its connection before anything is reserved for it. So
-does a peer that sends a command after its handshake, such as a heartbeat or a second `READY`, or
-a command the socket cannot parse; the socket keeps serving its other peers. `ZEROMQ PULL`
-and `ZEROMQ PUSH` both use `MODE NO ACK`; only the first received frame is ingested, with no
-transport headers or peer metadata. Messages with no frames are skipped, while additional frames
-are discarded. A PUSH publish sends one payload frame and has no receiver delivery receipt. For
-TCP hostnames, the ZeroMQ driver uses the system resolver instead of the node resolver. Prefer a
-bound PULL ingestor with connecting PUSH peers when a peer can restart: a connecting PULL socket
-does not detect or recover a lost peer. Read the ZeroMQ sections of Ingestors and Emitters for the
-current connection, retry and deadline limits.
+does a peer that sends a command after its handshake, such as a heartbeat or a second `READY`, or a
+command the socket cannot parse; the socket keeps serving its other peers. `ZEROMQ PULL` and
+`ZEROMQ PUSH` both use `MODE NO ACK`; only the first received frame is ingested, with no transport
+headers or peer metadata. Messages with no frames are skipped, while additional frames are
+discarded. A PUSH publish sends one payload frame and has no receiver delivery receipt. For TCP
+hostnames, the ZeroMQ driver uses the system resolver instead of the node resolver. Prefer a bound
+PULL ingestor with connecting PUSH peers when a peer can restart: a connecting PULL socket does not
+detect or recover a lost peer. Read the ZeroMQ sections of Ingestors and Emitters for the current
+connection, retry and deadline limits.
 
 - Check [ingestor instancing](../../../../docs/src/ingestors.md#instancing) before adding placement
   rules. Validate connector capability, count addressability, the routes' partition structure and
@@ -342,7 +344,8 @@ current connection, retry and deadline limits.
 - For Pulsar receipt deadlines and the final wait after `NO ACK` acceptance, read
   [Emitters → Pulsar](../../../../docs/src/emitters.md#pulsar) and
   [Finishing an emitter](../../../../docs/src/connector-contract.md#finishing-an-emitter).
-- For RabbitMQ consumer modes, per-instance prefetch, settlement, metadata and sorted headers, read
+- For RabbitMQ consumer modes, per-instance prefetch, the `NO ACK` window the client's `INGESTOR`
+  block sets with `no_ack_buffer_messages`, settlement, metadata and sorted headers, read
   [Ingestors → RabbitMQ](../../../../docs/src/ingestors.md#rabbitmq). For queue/default-exchange
   shorthand, named-exchange routing, `MANDATORY`, persistence, timestamp and typed properties, read
   [Emitters → RabbitMQ](../../../../docs/src/emitters.md#rabbitmq). Keep consumer acknowledgements,
@@ -826,7 +829,7 @@ Choose checks relevant to the configured graph:
   `DESCRIBE EMITTER` inspect runtime state and edge metrics. `SHOW INGESTORS;` lists every ingestor
   with the connector and entity it reads (`from=<CONNECTOR> <ENTITY>`), its owner and state, and a
   client ingestor's admission, producers, outstanding batches and bytes, and admitted batches. A
-  client emitter's description also counts active consumers, forwarded credit and retained output,
+  client emitter's description also counts active and forwarded consumers and retained output,
   incomplete application batches, retries, ACKs and rejections.
 - Read `Ingestors` and `Emitters` for the `SHOW INGESTORS`, `SHOW EMITTERS` and `DESCRIBE`
   inspection contracts, including effective options versus canonical `SHOW CREATE` configuration.
@@ -934,6 +937,9 @@ Choose checks relevant to the configured graph:
   `does not exist` refusal means the cluster has no such domain, not that the node restarted.
 - `nervix-cli --domain <domain> domain-clock` follows that clock from a shell until Ctrl-C, or until
   the server ends the attachment, printing the attach reply, state changes, and tick lines.
+- When a clock loses its owner, first check cluster leadership and the domain's status. A refused
+  clock move waits for the event that lets the leader try again. See
+  [Domain Clock](../../../../docs/src/domain-clock.md) for authority recovery and progress delivery.
 - A host using the shared C binding executes attach and detach through `nx_session_execute`, reads
   the clock the attach reported, generation and paced mapping included, with
   `nx_session_domain_clock` before it uses a tick, and reads later states and ticks with

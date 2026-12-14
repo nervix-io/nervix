@@ -20,7 +20,6 @@ use nervix_connector::{
 };
 use nervix_connector_kafka::{
     KafkaGroupCommit, KafkaTopicIngestor, KafkaTopicIngestorOffsetMode, KafkaTopicIngestorPlan,
-    KafkaTopicIngestorSettings,
 };
 use nervix_models::ClientConfigEntry;
 
@@ -43,7 +42,6 @@ impl KafkaTopicIngestorStartPlan {
         self,
         ingestor: &IngestorSpec,
         acknowledgement: IngestorAckPolicy,
-        settings: KafkaTopicIngestorSettings,
         entries: Vec<ClientConfigEntry>,
     ) -> KafkaTopicIngestorPlan {
         let offset_mode = match self.offsets {
@@ -64,7 +62,6 @@ impl KafkaTopicIngestorStartPlan {
             },
         };
         KafkaTopicIngestorPlan {
-            settings,
             config: entries,
             topic: self.topic,
             offset_mode,
@@ -112,12 +109,7 @@ impl IngestorComposition for KafkaTopicIngestorStartPlan {
         client: ResolvedClientConfig,
         _host: &IngestorHost,
     ) -> error_stack::Result<KafkaTopicIngestorPlan, IngestorStartError> {
-        Ok(self.into_connector_plan(
-            unit.ingestor,
-            unit.acknowledgement,
-            unit.runtime.inner.connector_host.kafka,
-            client.entries,
-        ))
+        Ok(self.into_connector_plan(unit.ingestor, unit.acknowledgement, client.entries))
     }
 }
 

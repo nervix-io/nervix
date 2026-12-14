@@ -224,10 +224,13 @@ different values. Fixtures choose their own delivery identities and acknowledgem
 such as the channel incarnation and ACK identifier of each relay case and the run of the node that
 registers it, so a trace can name them.
 
-Certificates are generated for every run with fixed validity windows: 2027-01-01 to 2028-01-01 for
-the transport fixtures, and windows placed relative to the epoch for the certificate-clock checks.
-Validity decisions therefore replay while key bytes differ between runs. Rustls and AWS-LC keep
-their real cryptographic randomness; it changes ciphertext and never a decision the trace records.
+Transport fixtures generate certificates for each run, valid from 2027-01-01 to 2028-01-01.
+Certificate-clock checks place their validity windows relative to the simulated epoch.
+Whole-node fixtures use a fixed test authority and a reproducible certificate signature so that
+compressed gossip carries the same trust root fingerprint on every replay. A variable fingerprint
+can change the compressed message size and move an HTTP/2 receive-window update to a different
+packet. Each node still generates its own leaf key and validates the connection with Rustls and
+AWS-LC.
 
 The transport's concurrent maps use per-process hash seeds. Every walk over one of them that causes
 effects runs in semantic key order, as [Cluster Interconnect](./interconnect.md#simulation-boundary)
@@ -241,7 +244,9 @@ OpenRaft's seeded runtime supplies election draws and derives child task streams
 
 `SimulationConfig::run` builds one Turmoil simulation from one configuration, lets a setup closure
 add hosts and clients, and steps it on a dedicated scheduler thread until every client has finished
-or a bound expires.
+or a bound expires. That one thread polls every simulated host's tasks, so it gets the stack a node
+gives each of its runtime workers, the default of `--execution-thread-stack-bytes`: a task that fits
+a real node's worker fits the simulation, a client emitter's publishing included.
 
 ### Configuration
 
@@ -847,6 +852,7 @@ never cited as durability evidence.
 | --- | --- | --- | --- |
 | `whole_nodes_run_the_graph_through_client_sessions` | 41 | 300 s / 30,000 / 45 s | Three nodes elect a leader. A native client creates the graph and publishes an Arrow batch. Each node answers cluster status and an inspection of the deduplicator's key. The session listener dates its HTTP response in simulated time |
 | `whole_nodes_replay_partition_restart_and_leader_loss_during_relocation` | 41 | 300 s / 30,000 / 45 s | The majority commits with a peer isolated. That peer restarts using its files. A leader crash during a relocation triggers an election, and the surviving nodes move the deduplicator with its key |
+| `whole_nodes_resume_placement_work_after_a_partition_and_election` | 41 | 300 s / 30,000 / 45 s | A joining node announces its record after a partition heals. It retries a lost admission read when it can reach the leader again. After leadership moves during a pause in probe results, the new leader withdraws an existing loss verdict using the evidence it already has |
 
 Each test's semantic trace records the actual leader, placement, command outcomes and fault
 steps. The runner compares two fresh processes for each committed seed.

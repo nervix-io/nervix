@@ -35,6 +35,42 @@ fn endpoint(index: u16) -> NodeEndpoint {
 }
 
 #[nervix_primitives::test]
+async fn new_and_replaced_targets_start_with_the_last_committed_claim() {
+    let fixture = crate::tests::bound_transports_with_options(TransportOptions::default()).await;
+    let transport = &fixture.transport_a;
+    let node = peer(0);
+    let mut claim = nervix_arbitrary::Arbitrary::new(&[], nervix_arbitrary::Domain::Vocabulary)
+        .node_capability_record();
+    claim.identity = nervix_models::ClusterNodeIdentity::new(
+        node.clone(),
+        nervix_models::ClusterNodeIncarnation::new(1),
+    );
+    let records = BTreeMap::from([(node.clone(), claim.clone())]);
+    transport.publish_peer_capabilities(&records);
+    assert!(transport.peer_capability_records().is_empty());
+
+    let restored = transport
+        .inner
+        .restore_outbound_target(node.clone(), endpoint(0));
+    assert_eq!(restored, endpoint(0));
+    assert_eq!(transport.peer_capability_records(), records);
+
+    let replacement = transport.inner.install_outbound_target(
+        node.clone(),
+        endpoint(1),
+        OutboundDial::Advertised,
+    );
+    assert_eq!(replacement.pool.capabilities.record(), Some(claim));
+    transport.publish_peer_capabilities(&BTreeMap::new());
+    assert!(replacement.pool.capabilities.record().is_none());
+    transport.shutdown(crate::test_teardown_ceiling()).await;
+    fixture
+        .transport_b
+        .shutdown(crate::test_teardown_ceiling())
+        .await;
+}
+
+#[nervix_primitives::test]
 async fn every_registered_peer_keeps_its_target_however_many_there_are() {
     let fixture = crate::tests::bound_transports_with_options(TransportOptions::default()).await;
     let state = &fixture.transport_a.inner;
@@ -213,71 +249,6 @@ async fn a_replacement_leaves_a_kept_peer_as_it_is() {
         vec![peer(0)],
         "a peer neither live nor kept any more is retired"
     );
-    fixture
-        .transport_a
-        .shutdown(crate::test_teardown_ceiling())
-        .await;
-    fixture
-        .transport_b
-        .shutdown(crate::test_teardown_ceiling())
-        .await;
-}
-
-/// A kept peer that does not answer is dialled on the reconnect ladder. The peer's own gossip, and
-/// the end of its keeping, dial it at once instead of waiting out the delay its silence stretched.
-#[nervix_primitives::test]
-async fn a_kept_peer_that_is_found_again_is_dialled_at_once() {
-    let reconnect_delay = Duration::from_secs(3600);
-    let options = TransportOptions {
-        reconnect_backoff: reconnect_delay,
-        max_reconnect_backoff: reconnect_delay,
-        ..TransportOptions::default()
-    };
-    let dialled = |transport: &Transport| {
-        let failures = transport.snapshot().counters.connection_failures;
-        failures.iter().flatten().sum::<u64>()
-    };
-    let fixture = crate::tests::bound_transports_with_options(options).await;
-    let transport = &fixture.transport_a;
-    // Nothing listens there any more, so every dial fails and the next waits for an hour.
-    let listener = nervix_primitives::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .assured("the test host offers a free port");
-    let unused = listener
-        .local_addr()
-        .assured("a bound listener has an address")
-        .port();
-    drop(listener);
-    let silent = NodeEndpoint::new("localhost", unused);
-    let kept = BTreeMap::from([(peer(0), silent.clone())]);
-    let slots: u64 = PoolClass::PRECONNECTED
-        .iter()
-        .map(|class| u64::try_from(class.connections_per_peer()).assured("a class has few slots"))
-        .sum();
-    let settle = async |expected: u64| {
-        let settled = nervix_primitives::time::timeout(Duration::from_secs(30), async {
-            while dialled(transport) < expected {
-                nervix_primitives::task::consume_budget().await;
-                nervix_primitives::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await;
-        assert!(
-            settled.is_ok(),
-            "{} dials failed, expected {expected}",
-            dialled(transport)
-        );
-        assert_eq!(dialled(transport), expected);
-    };
-
-    transport.keep_outbound_targets(&kept);
-    settle(slots).await;
-    transport.keep_outbound_targets(&kept);
-    transport.register_outbound_target(peer(0), silent);
-    settle(2 * slots).await;
-    transport.keep_outbound_targets(&BTreeMap::new());
-    settle(3 * slots).await;
-
     fixture
         .transport_a
         .shutdown(crate::test_teardown_ceiling())

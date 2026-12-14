@@ -43,19 +43,19 @@ fn judge(standing: JoinStanding) -> JoinJudge {
     JoinJudge::new(standing, node("node-1"), TOLERANCE)
 }
 
-fn view(admitted: bool, connected: &[&str]) -> JoinView {
+fn view(admitted: bool, live_peers: &[&str]) -> JoinView {
     JoinView {
         admitted,
         incompatible_member: None,
         verdict: None,
-        connected: connected.iter().map(|name| node(name)).collect(),
+        live_peers: live_peers.iter().map(|name| node(name)).collect(),
     }
 }
 
-fn judged(verdict: AdmissionVerdict, connected: &[&str]) -> JoinView {
+fn judged(verdict: AdmissionVerdict, live_peers: &[&str]) -> JoinView {
     JoinView {
         verdict: Some(verdict),
-        ..view(false, connected)
+        ..view(false, live_peers)
     }
 }
 
@@ -139,7 +139,7 @@ fn a_newcomer_probes_the_peer_it_joined_through_first_and_each_peer_until_it_ans
 }
 
 #[test]
-fn the_peer_a_node_joined_through_is_probed_while_it_is_not_connected() {
+fn the_peer_a_node_joined_through_is_probed_while_gossip_does_not_hold_it_live() {
     let judge = judge(JoinStanding::Newcomer);
 
     assert_eq!(

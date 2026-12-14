@@ -113,6 +113,9 @@ iceberg = { workspace = true }
 iceberg-catalog-rest = { workspace = true }
 iceberg-storage-opendal = { workspace = true }
 lapin = { workspace = true }
+# A server process names the harness as its tracer before it executes, so the debugger the harness
+# starts may read the stacks of a process that outstays its exit bound.
+libc = { workspace = true }
 meticulous = { workspace = true }
 mongodb = { workspace = true }
 # This is mysql_async's AWS-LC-backed Rustls feature; do not use default-rustls-ring.

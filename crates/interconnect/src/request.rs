@@ -343,6 +343,8 @@ pub enum RequestSubquota {
     Admission,
     Cancellation,
     Terminal,
+    /// A branch-table page needed to answer a placement that holds a command stream.
+    BranchTable,
 }
 
 impl RequestSubquota {
@@ -359,6 +361,7 @@ impl RequestSubquota {
             Self::Admission => 7,
             Self::Cancellation => 8,
             Self::Terminal => 9,
+            Self::BranchTable => 10,
         }
     }
 }
@@ -404,6 +407,9 @@ pub trait InterconnectRequest: RkyvMessage {
 
     /// Discovery requests are permitted before the first live-membership view exists.
     const REQUIRES_LIVE_TARGET: bool = true;
+
+    /// Asks the receiving connection to hold a capacity refusal open until it has a free slot.
+    const CAPACITY_NOTICE: bool = false;
 
     /// Coordination requests name their issuer so the transport can bind the identity to the
     /// authenticated connection before application code sees the request.
@@ -807,6 +813,13 @@ impl StreamingResponse {
     }
 }
 
+/// The peer refused an exchange and its response completed once it had a free slot. The
+/// capacity error carries this frame so the opted-in sender can distinguish the notice from an
+/// ordinary local refusal.
+#[derive(Debug, Error)]
+#[error("a peer request slot became available after the refusal")]
+pub(crate) struct RemoteCapacityReady;
+
 #[derive(Debug, Error)]
 pub enum RequestError {
     #[error(
@@ -1074,6 +1087,7 @@ fn subquota_belongs_to_class(subquota: RequestSubquota, class: PoolClass) -> boo
         RequestSubquota::Shared => true,
         RequestSubquota::Append => class == PoolClass::Replication,
         RequestSubquota::Resource | RequestSubquota::Snapshot => class == PoolClass::Bulk,
+        RequestSubquota::BranchTable => class == PoolClass::Commands,
         RequestSubquota::Discovery
         | RequestSubquota::Liveness
         | RequestSubquota::Progress
@@ -1666,9 +1680,25 @@ impl RequestState {
         }
     }
 
-    pub(crate) fn replace_live_nodes(&self, live_nodes: &BTreeSet<ClusterNodeName>) {
-        self.live_nodes.store(Some(StdArc::new(live_nodes.clone())));
+    /// Publishes `live_nodes` as the live membership, and returns the nodes it lists that the live
+    /// membership it replaces did not. The first live membership returns none.
+    pub(crate) fn replace_live_nodes(
+        &self,
+        live_nodes: &BTreeSet<ClusterNodeName>,
+    ) -> BTreeSet<ClusterNodeName> {
+        let preceding = self
+            .live_nodes
+            .rcu(|_| Some(StdArc::new(live_nodes.clone())));
         self.membership_changed.notify_waiters();
+        let mut returned = BTreeSet::new();
+        if let Some(preceding) = preceding {
+            for node in live_nodes {
+                if !preceding.contains(node) {
+                    returned.insert(node.clone());
+                }
+            }
+        }
+        returned
     }
 
     pub(crate) async fn target_left(&self, node: &ClusterNodeName) {
@@ -1846,9 +1876,13 @@ impl Transport {
             .map_err(|error| RequestError::stream_with_cause(error, node.clone(), M::NAME))
     }
 
+    /// Makes `live_nodes` the live membership: retires the targets of the members it no longer
+    /// lists, unless they are kept, and dials a member it lists again at once where its slots
+    /// wait to dial.
     pub fn replace_live_nodes(&self, live_nodes: &BTreeSet<ClusterNodeName>) {
-        self.inner.requests().replace_live_nodes(live_nodes);
+        let returned = self.inner.requests().replace_live_nodes(live_nodes);
         self.inner.retire_departed_connections(live_nodes);
+        self.inner.redial_returned_members(&returned);
     }
 
     /// Whether membership keeps `node` live: the live set the node last published to this
@@ -1891,6 +1925,25 @@ impl Transport {
         M: InterconnectRequest,
     {
         self.request_with_fence(node, message, None, ()).await
+    }
+
+    /// Send a control request again only when the peer that refused admission signals that a
+    /// stream slot opened. A lost connection is still reported to the caller.
+    pub async fn request_with_capacity_notice<M>(
+        &self,
+        node: &ClusterNodeName,
+        message: M,
+    ) -> Result<M::Response, Report<RequestError>>
+    where
+        M: InterconnectRequest + Clone,
+    {
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            match self.request(node, message.clone()).await {
+                Err(error) if error.contains::<RemoteCapacityReady>() => {}
+                result => return result,
+            }
+        }
     }
 
     /// Refuses `message` when one typed request of its kind could not carry it on this node: its
@@ -2125,6 +2178,10 @@ impl Transport {
             let lease = self
                 .lease_control_stream::<M, F>(node, deadline, fence)
                 .await?;
+            #[cfg(feature = "testing")]
+            self.inner
+                .break_armed_link_for_test(node, M::NAME, &lease)
+                .await;
             let (payload, payload_reservation) = message
                 .encode_rkyv(
                     self.inner.executor().clone(),
@@ -2143,7 +2200,7 @@ impl Transport {
             });
             let response = self
                 .inner
-                .exchange_control(&lease, request, deadline)
+                .exchange_control(&lease, request, deadline, M::CAPACITY_NOTICE)
                 .await
                 .map_err(|error| RequestError::control_with_cause(error, node, M::NAME))?;
             // The stream bounds the answer's copy, so it is kept while that answer decodes.

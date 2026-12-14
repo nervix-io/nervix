@@ -32,7 +32,7 @@ use std::{
     panic::{AssertUnwindSafe, catch_unwind},
     sync::OnceLock,
     thread::{self, Thread},
-    time::{Duration, SystemTime},
+    time::SystemTime,
 };
 
 use error_stack::{Report, ResultExt as _};
@@ -58,18 +58,6 @@ use crate::{
     )
 )]
 const HANDOFF_CAPACITY: usize = 64;
-
-/// How long the findings thread sleeps when nothing unparks it. A lost history record wakes no
-/// thread, so this period bounds how late its count reaches the sink when no cycle follows it.
-#[cfg_attr(
-    nervix_lint,
-    nervix::constant(
-        fixed,
-        reason = "the data-plane concurrency chapter wakes the findings thread every 100 ms, so \
-                  history overload that produced no cycle reaches the sink within that period"
-    )
-)]
-const FINDINGS_WAKE_PERIOD: Duration = Duration::from_millis(100);
 
 const FINDINGS_THREAD: &str = "nervix-deadlock-findings";
 
@@ -115,6 +103,17 @@ pub(crate) fn report_self_wait(registry: &Registry, lock: usize) {
             omitted_threads: 0,
         }));
     handoff.findings.unpark();
+}
+
+/// Wake the findings thread to deliver what reached it without a report, such as the first history
+/// record lost since it last delivered the count. It reads a published handle and unparks a thread:
+/// it takes no tracked lock, allocates nothing and cannot reenter the detector. Before the
+/// installation publishes the handle, nothing tracked runs that could lose a record, and the
+/// callback that can lose one unparks the thread itself.
+pub(crate) fn wake_findings() {
+    if let Some(handoff) = SELF_WAIT_HANDOFF.get() {
+        handoff.findings.unpark();
+    }
 }
 
 pub fn order_enabled() -> bool {
@@ -424,16 +423,10 @@ impl Handoff {
             if self.reports.is_closed() {
                 return;
             }
-            // Context overflow can occur without a Deloxide cycle and must still reach the sink.
-            #[cfg_attr(
-                nervix_lint,
-                nervix::timer(
-                    measurement,
-                    reason = "Samples overflow counters even when the detector produces no cycle \
-                              report"
-                )
-            )]
-            thread::park_timeout(FINDINGS_WAKE_PERIOD);
+            // Every input unparks the thread: a report and the handoff's closing do, and so does
+            // the history loss that finds no count waiting, so context overflow without a Deloxide
+            // cycle still reaches the sink. An unpark before this park returns it at once.
+            thread::park();
         }
     }
 }

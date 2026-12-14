@@ -94,7 +94,11 @@ impl StateKeyspace {
 
 #[test]
 fn password_credential_work_refuses_inconsistent_recovered_policy_and_users() {
-    for (policy, user_cost) in [(2, None), (1, Some(2))] {
+    let floor = nervix_models::PasswordIterations::MINIMUM;
+    let above = floor
+        .checked_add(1)
+        .assured("the cost floor is far below u64::MAX");
+    for (policy, user_cost) in [(above, None), (floor, Some(above))] {
         let values = nervix_models::ClusterParameterValues::resolve(
             nervix_models::ClusterParameterSeedValues {
                 password_iterations: Some(policy),
@@ -108,8 +112,8 @@ fn password_credential_work_refuses_inconsistent_recovered_policy_and_users() {
                 values,
             }),
             password_work: Some(
-                nervix_models::PasswordCost::try_from(1)
-                    .assured("one iteration is the current profile's minimum"),
+                nervix_models::PasswordCost::try_from(floor)
+                    .assured("the module's iteration floor is the current profile's minimum"),
             ),
             ..Default::default()
         };
