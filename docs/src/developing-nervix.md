@@ -820,6 +820,31 @@ job's eight compilers above. Only the human directing the session changes the ow
 count, as a change for every run and never inside a change made for another purpose. [How much runs
 at once](#how-much-runs-at-once) lists what decides it.
 
+The runs of #1866 on 2026-12-14 set each build job's baseline under the sizing owner. They came
+right after main changed the server, so many of the server's compiles missed the cache, as in the
+third row of the `checks` table above, and a job whose compiles hit the cache finishes sooner. Times
+are whole jobs, memory is the peak of the job's runner-load record, and compilers are the counts the
+owner gave each Cargo command. No job lost a process to memory, and the owner held back no step. The
+Loom build and the arm64 image build come within about 1 GiB of their runner's 31.3 GiB. A step
+keeps the compilers it started with: the scenario suite's build, which starts beside the other five
+builds of its group, ran with 11. Other branches' scenario builds on the same main took 54.8 to 74.9
+minutes.
+
+| Job | Runner | Run | Time | Peak memory | Compilers |
+| --- | --- | --- | --- | --- | --- |
+| `diagnostic-evidence` | `boat-xlarge` | check 49315550341 | 1.8 min | 2.7 of 31.3 GiB | 16 |
+| `loom` | `boat-xlarge` | check 49315550341 | 23.3 min | 30.2 of 31.3 GiB | 8, the human's count |
+| `shuttle` | `boat-xlarge` | check 49315550341 | 81.2 min | 27.9 of 31.3 GiB | 14 to 16 |
+| `turmoil` | `boat-large` | check 49339348665 | 14.2 min | 9.3 of 15.6 GiB | 6 to 8 |
+| `extra-tests`, every `extra-*` step | `boat-xlarge` | check 49315550341 | 90.0 min | 17.1 of 31.3 GiB | 11 to 16 |
+| `bolero-random` | `boat-xlarge` | check 49315550341 | 78.8 min | 15.6 of 31.3 GiB | 12 to 16 |
+| `loom-qualification`, each shard | `blacksmith-16vcpu-ubuntu-2404` | check 49315550341 | 78.8 and 80.9 min | 46.8 and 45.0 of 62.0 GiB | 14 to 16 |
+| `client-conformance` | `blacksmith-16vcpu-ubuntu-2404` | check 49315550341 | 30.8 min | 11.3 of 62.0 GiB | 15 to 16 |
+| `scenarios-build` | `blacksmith-16vcpu-ubuntu-2404` | check 49339348665 | 55.9 min | 16.5 of 62.0 GiB | 7 to 16, six builds at once |
+| `build-al2023-amd64` | `boat-xlarge` | Docker Build 49315550336 | 36.2 min | 26.2 of 31.3 GiB | 13 to 16, two server payloads at once |
+| `build-al2023-arm64` | `boat-xlarge` | Docker Build 49315550336 | 35.0 min | 30.2 of 31.3 GiB | 14 to 16 |
+| `benchmarks` | `boat-xlarge` | Docker Build 49315550336 | 68.6 min | not sampled beside the measurements | 16 |
+
 ### CI artifacts
 
 Jobs exchange files and leave their reports and logs through GitHub's artifact service, and
