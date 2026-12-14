@@ -206,6 +206,8 @@ pub use nervix_execution::{
 #[cfg(not(feature = "turmoil"))]
 mod process;
 #[cfg(not(feature = "turmoil"))]
+mod process_exit;
+#[cfg(not(feature = "turmoil"))]
 pub use process::run_cli;
 #[cfg(not(any(feature = "shuttle", feature = "turmoil")))]
 pub use process::run_server_process;

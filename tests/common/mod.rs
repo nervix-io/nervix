@@ -64,6 +64,7 @@ pub(crate) mod subscription_payloads;
 pub(crate) mod suite_watchdog;
 pub(crate) mod syslog_tls;
 pub(crate) mod tcp_forwarder;
+pub(crate) mod thread_stacks;
 pub(crate) mod unaccepted_address;
 pub(crate) mod unit_placement;
 pub(crate) mod unread_session;

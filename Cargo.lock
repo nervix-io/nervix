@@ -8323,6 +8323,7 @@ dependencies = [
  "iceberg-catalog-rest",
  "iceberg-storage-opendal",
  "lapin",
+ "libc",
  "meticulous",
  "mongodb",
  "mysql_async",

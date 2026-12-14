@@ -17,6 +17,8 @@ use error_stack::Report;
 use error_stack::ResultExt as _;
 use meticulous::ResultExt as _;
 
+#[cfg(not(feature = "shuttle"))]
+use super::process_exit::{ExitBound, ExitStep, ServerProcess};
 use super::{
     AppError, Application, Args, Command, TerminationSignals, TracingGuard,
     cli_completions::print_completions,
@@ -110,6 +112,9 @@ pub fn run_server_process() -> Result<(), Report<AppError>> {
         let _entered = runtime.enter();
         init_tracing(application.trace_export())?
     };
+    #[cfg(feature = "testing")]
+    ServerProcess::register_exit_handler_that_never_returns_if_asked();
+    let shutdown = application.shutdown.clone();
     let result = runtime.block_on(async {
         let blocking = runtime_settings.blocking_capacity();
         tracing::info!(
@@ -128,7 +133,20 @@ pub fn run_server_process() -> Result<(), Report<AppError>> {
             .run_with_tracing(Some(&tracing_guard), Some(protected_blocking.clone()))
             .await
     });
+    // The node has stopped. Whatever the process still waits for shares the exit bound, which
+    // ends the process with the status this run chose once the task grace period has passed.
+    let exit = ExitBound::arm(
+        ServerProcess,
+        shutdown.teardown_finished_at(),
+        shutdown.task_grace_period(),
+        &result,
+    );
     protected_blocking.shutdown();
+    exit.enter(ExitStep::TraceExport);
+    tracing_guard.flush_within(exit.remaining());
+    exit.enter(ExitStep::NativeRuntime);
+    drop(runtime);
+    exit.enter(ExitStep::ExitHandlers);
     result
 }
 
