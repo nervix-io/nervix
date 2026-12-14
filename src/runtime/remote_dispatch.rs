@@ -387,6 +387,9 @@ pub(super) struct RemoteDispatcher {
     pub(super) local_intake: watch::Receiver<LocalIntake>,
     /// The cluster's subscription interest publication, kept from the moment the node attached.
     pub(super) subscription_interest: cluster::SubscriptionInterestWatch,
+    /// This node's run probes, kept from the moment the node attached, so a delivery still asking
+    /// an owner that failover replaced ends once this node cannot reach that owner.
+    pub(super) run_probes: cluster::RunProbesWatch,
 }
 
 /// An outbound delivery retains every registration until admission, or resolves its held shares
@@ -1077,7 +1080,7 @@ impl RemoteDispatcher {
     /// withdraws a route only from an owner whose run is recorded lost.
     async fn owner_replaced(&self, node_id: &ClusterNodeName, route: &RelayOutboundSlot) {
         route.route_withdrawn().await;
-        self.cluster.until_unreachable(node_id).await;
+        self.run_probes.until_unreachable(node_id).await;
     }
 
     /// Resolves once the run of `node_id` with process epoch `receiver_run` is gone, as liveness
@@ -1603,6 +1606,7 @@ impl Runtime {
         // gives up the acknowledgements that receiver admitted.
         let membership = interconnect.clone();
         let subscription_interest = cluster.subscription_interest_watch();
+        let run_probes = cluster.run_probes_watch();
         let dispatcher = RemoteDispatcher {
             cluster,
             interconnect,
@@ -1616,6 +1620,7 @@ impl Runtime {
             fault_injection: self.inner.fault_injection.clone(),
             local_intake: self.inner.local_intake.subscribe(),
             subscription_interest,
+            run_probes,
         };
         self.inner
             .remote_dispatcher
