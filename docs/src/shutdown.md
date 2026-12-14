@@ -1814,13 +1814,13 @@ node itself when it leads, and carry the leader's account of each moved unit as 
 `timed out clearing shutdown drain cordon` carries the `timeout` the release waited. Each phase
 record carries its outcome, so `outcome=Completed` distinguishes a finished phase from an abandoned
 or forced one. The record that the public listeners' connections are cut carries the
-`grace_period` they had; it appears only when a client still held a connection open, and the stop
-admission phase still finishes `Completed` when the cut lets the listeners close before the
-deadline.
+`shutdown_task_grace_period` they had; it appears only when a client still held a connection open,
+and the stop admission phase still finishes `Completed` when the cut lets the listeners close
+before the deadline.
 
 A terminal teardown still running once the shutdown timeout has passed records `terminal teardown is
 still running past the shutdown timeout` at `warn` for each step it stays on for the task grace
-period, with the `step`, the shutdown `timeout` and, while it stops the runtime, the runtime's own
+period, with the `step`, the `shutdown_timeout` and, while it stops the runtime, the runtime's own
 step as `runtime`. The record ends nothing and delays nothing: the teardown goes on. A teardown that
 begins only after the moves used the whole timeout, and goes on from step to step, records nothing.
 The steps are, in order:
