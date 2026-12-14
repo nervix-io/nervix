@@ -86,10 +86,7 @@ class JobTests(unittest.TestCase):
                     self.assertIn("comes from the sizing owner, scripts/build_parallelism.py", comment)
                     self.assertIn("count here is a global decision for the human under AGENTS.md", comment)
 
-    def test_no_job_sets_a_count_but_the_eight_the_human_kept_for_loom(self) -> None:
-        # On 2026-12-14 the human kept the Loom build's eight compilers: the owner's measured sizing
-        # gave it 14 to 16 on its 32 GB runner, and its server build ran out of memory.
-        kept = {("check.yaml", "loom"): [("CARGO_BUILD_JOBS", '"8"')]}
+    def test_no_job_sets_a_count(self) -> None:
         for name, jobs in JOBS.items():
             text = workflow(name)
             for job in jobs:
@@ -97,10 +94,8 @@ class JobTests(unittest.TestCase):
                     section = job_section(text, job)
                     counts = re.findall(r"(?m)^\s+(CARGO_BUILD_JOBS|JUST_JOBS|NERVIX_PARALLELISM): *(\S.*)$",
                                         section)
-                    self.assertEqual(counts, kept.get((name, job), []))
+                    self.assertEqual(counts, [])
                     self.assertIsNone(re.search(r"--jobs[ =][0-9]|\s-j ?[0-9]", section))
-        self.assertIn("each Cargo invocation's compilers, which the human kept at the eight below on 2026-12-14",
-                      job_comment(workflow("check.yaml"), "loom"))
 
     def test_each_job_records_the_owners_decisions_and_publishes_them(self) -> None:
         for name, jobs in JOBS.items():
