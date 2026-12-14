@@ -22,6 +22,8 @@ struct EndpointHttpResponse {
     status: u16,
     body: Vec<u8>,
     retry_after: Option<String>,
+    /// When the scenario posted the request, before the node could have accepted it.
+    posted_at: Instant,
     received_at: Instant,
 }
 
@@ -38,6 +40,7 @@ pub(crate) struct EndpointRequests {
 
 impl EndpointRequests {
     fn post(&mut self, name: String, uri: String, host: String, payload: String) {
+        let posted_at = Instant::now();
         let task = spawn(async move {
             let client = reqwest::Client::builder()
                 .timeout(RESPONSE_OBSERVATION)
@@ -76,6 +79,7 @@ impl EndpointRequests {
                 status,
                 body,
                 retry_after,
+                posted_at,
                 received_at,
             }
         });
@@ -266,6 +270,23 @@ async fn before_boundary(world: &mut ScenarioWorld, name: String) {
     assert!(
         response.received_at <= boundary,
         "the endpoint answer was still waiting"
+    );
+}
+
+/// The node held the request for at least `duration`: what completes it, such as a flush on its
+/// own cadence that nothing forces earlier, did not come sooner. Measured from the post, which
+/// precedes the node's acceptance, so load on the host can only lengthen the measured time.
+#[then(expr = "endpoint request {string} answered at least {string} after it was posted")]
+async fn answered_at_least_after_post(world: &mut ScenarioWorld, name: String, duration: String) {
+    let duration = nervix_models::parse_duration_text(&duration)
+        .expect("step duration must be a valid duration");
+    let response = world.endpoint_requests.collect(&name).await;
+    let held = response
+        .received_at
+        .saturating_duration_since(response.posted_at);
+    assert!(
+        held >= duration,
+        "endpoint request '{name}' answered {held:?} after it was posted, sooner than {duration:?}"
     );
 }
 
