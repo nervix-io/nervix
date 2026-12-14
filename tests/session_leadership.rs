@@ -257,12 +257,13 @@ async fn open_watching_console(world: &mut ScenarioWorld, name: String, node: St
         .into_client_request()
         .expect("the console session address is a valid request");
     let opened_at = Instant::now();
-    let (socket, _) = timeout(OPEN_BOUND, tokio_tungstenite::connect_async(request))
-        .await
-        .unwrap_or_else(|_| {
-            panic!("a console session on node '{node}' did not open within {OPEN_BOUND:?}")
-        })
-        .unwrap_or_else(|error| panic!("a console session on node '{node}' did not open: {error}"));
+    let Ok(connected) = timeout(OPEN_BOUND, tokio_tungstenite::connect_async(request)).await else {
+        panic!("a console session on node '{node}' did not open within {OPEN_BOUND:?}");
+    };
+    let (socket, _) = match connected {
+        Ok(opened) => opened,
+        Err(error) => panic!("a console session on node '{node}' did not open: {error}"),
+    };
     let (heard, receiver) = watch::channel(Heard::default());
     let reader = AbortOnDropHandle::new(nervix_primitives::task::spawn(read_console(
         socket.boxed(),
