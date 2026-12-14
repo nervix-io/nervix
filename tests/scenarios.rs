@@ -5316,7 +5316,10 @@ fn then_server_process_refused_its_start_because_a_probe_did_not_answer(
         "the startup preflight refused this node: node property detection did not finish within \
          node-property-detection-timeout ({timeout}): the "
     );
-    let Some(named) = log.lines().find_map(|line| line.strip_prefix(prefix.as_str())) else {
+    let Some(named) = log
+        .lines()
+        .find_map(|line| line.strip_prefix(prefix.as_str()))
+    else {
         panic!(
             "nervix-server did not log a detection refusal starting {prefix:?}\n{}",
             process.log_tail()
@@ -5324,11 +5327,16 @@ fn then_server_process_refused_its_start_because_a_probe_did_not_answer(
     };
     let named = match named.strip_suffix(" probes did not answer") {
         Some(several) => several,
-        None => named.strip_suffix(" probe did not answer").unwrap_or_else(|| {
-            panic!("the detection refusal ends without naming its probes: {named:?}")
-        }),
+        None => named
+            .strip_suffix(" probe did not answer")
+            .unwrap_or_else(|| {
+                panic!("the detection refusal ends without naming its probes: {named:?}")
+            }),
     };
-    let probes: Vec<&str> = named.split(", ").flat_map(|part| part.split(" and ")).collect();
+    let probes: Vec<&str> = named
+        .split(", ")
+        .flat_map(|part| part.split(" and "))
+        .collect();
     assert!(
         probes.contains(&probe.as_str()),
         "the detection refusal names {probes:?}, not the {probe} probe"

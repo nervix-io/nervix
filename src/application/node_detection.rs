@@ -359,9 +359,7 @@ mod tests {
             ))),
             onnx: Some(Err(Report::new(OnnxRuntimeProbeError::Execution))),
         };
-        let properties = answers
-            .into_properties()
-            .expect("every probe answered");
+        let properties = answers.into_properties().expect("every probe answered");
         assert_eq!(properties.architecture.as_str(), std::env::consts::ARCH);
         assert_eq!(
             properties.gpus,
