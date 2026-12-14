@@ -1073,9 +1073,18 @@ jaq-std = { git = "https://github.com/nervix-io/jaq.git", rev = "6459f05f7d47458
 [profile.release]
 panic = "unwind"
 
+# Line tables keep file and line in panics and backtraces, while full type and variable information
+# for every generic instantiation made the test binaries several gigabytes and their codegen and
+# linking the largest backend cost of an incremental rebuild. A debugger session that needs
+# variables sets CARGO_PROFILE_DEV_DEBUG=full for its build.
+[profile.dev]
+debug = "line-tables-only"
+
 # Loom's coordinator has a fixed coroutine stack before it can start our larger model stacks.
-# Reduce instrumented allocation frames while retaining the dev profile's diagnostics and checks.
+# Reduce instrumented allocation frames while retaining the dev profile's diagnostics and checks,
+# with full debug information.
 [profile.loom]
+debug = "full"
 debug-assertions = true
 inherits = "dev"
 opt-level = 1

@@ -132,6 +132,9 @@ PREPARED_TARGET_VARIABLE = "NERVIX_PREPARED_TARGET_DIR"
 # The workspace compiler wrapper of a producer that instruments only workspace crates, and the
 # instrumentation flags it adds, separated as in CARGO_ENCODED_RUSTFLAGS.
 WORKSPACE_WRAPPER = SCRIPT.with_name("coverage_workspace_wrapper.py")
+# The sizing owner. A recipe that compiles runs in one of its runs, which admits each Cargo
+# invocation of the recipe, and sizes its compiler jobs from the machine, right before it starts.
+SIZING_OWNER = SCRIPT.with_name("build_parallelism.py")
 WORKSPACE_FLAGS_VARIABLE = "NERVIX_NATIVE_COVERAGE_WORKSPACE_RUSTFLAGS"
 ENCODED_FLAG_SEPARATOR = "\x1f"
 # The one nightly the repository builds with, and the only compiler a producer selects in place of
@@ -689,6 +692,14 @@ class Workspace:
     def build(self) -> Path:
         name = BUILD_DIRECTORY if self.mode == "ordinary" else f"{BUILD_DIRECTORY}-{self.mode}"
         return self.target / name
+
+    def sized(self, recipe: Sequence[str]) -> list[str]:
+        """`just` starting a recipe that compiles, in a run of the sizing owner in this target."""
+
+        return [
+            sys.executable, str(SIZING_OWNER), "run", "--target-dir", str(self.target),
+            "--recipe-jobs", "", "--", "just", *recipe,
+        ]
 
     def new_attempt(self, producer: Producer, toolchain: str, name: str) -> Path:
         directory = (
@@ -1553,7 +1564,7 @@ def collect(
     stage = enter(Stage.PREPARE)
     try:
         for recipe in producer.prepare:
-            status = commands.stream(["just", recipe], environment=context.environment)
+            status = commands.stream(workspace.sized([recipe]), environment=context.environment)
             if status != 0:
                 detail = f"`just {recipe}` exited with status {status}"
                 record.fail(Verdict.FAILED, stage, detail, context.clock())
@@ -1584,9 +1595,15 @@ def collect(
 
         stage = enter(Stage.RUN)
         with workspace.build_lock():
-            arguments = ["just", producer.instrumented]
+            recipe = [producer.instrumented]
             if producer.filterable:
-                arguments.append(filter_text)
+                recipe.append(filter_text)
+            if producer.build is None:
+                # The check compiles what it runs, one Cargo invocation after another.
+                arguments = workspace.sized(recipe)
+            else:
+                # The check runs what its build recipe compiled, and a test run is sized as one.
+                arguments = ["just", *recipe]
             status = commands.stream(
                 arguments, environment=instrumented.environment
             )
@@ -1617,7 +1634,7 @@ def collect(
 
         stage = enter(Stage.FINISH)
         for recipe in producer.finish:
-            status = commands.stream(["just", recipe], environment=environment)
+            status = commands.stream(workspace.sized([recipe]), environment=environment)
             if status != 0:
                 detail = f"`just {recipe}` exited with status {status}"
                 record.fail(Verdict.FAILED, stage, detail, context.clock())
@@ -1649,7 +1666,7 @@ def build(
         raise RunnerError(f"`{producer.name}` has no build recipe; it builds and runs in one step")
     mode_workspace = Workspace(workspace.root, workspace.target, mode=producer.mode)
     for recipe in producer.prepare:
-        status = commands.stream(["just", recipe], environment=environment)
+        status = commands.stream(mode_workspace.sized([recipe]), environment=environment)
         if status != 0:
             print(f"native coverage: `just {recipe}` exited with status {status}", file=sys.stderr)
             return status
@@ -1673,7 +1690,9 @@ def build(
             producer.instrumented_crates,
         )
         with mode_workspace.build_lock():
-            status = commands.stream(["just", producer.build], environment=instrumented.environment)
+            status = commands.stream(
+                mode_workspace.sized([producer.build]), environment=instrumented.environment
+            )
         if status != 0:
             print(
                 f"native coverage: `just {producer.build}` exited with status {status}",

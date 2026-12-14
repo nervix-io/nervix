@@ -51,6 +51,10 @@ mod enabled {
     /// entry whose application is held back.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum LicensingWrite {
+        /// The proposal that records an observed licensing deadline.
+        TimeAdvance,
+        /// The proposal that starts or joins a stop because the licensing gate closed.
+        StopRequest,
         /// The proposal that installs an activation.
         Activation,
         /// The proposal that applies a refreshed decision.
@@ -72,6 +76,12 @@ mod enabled {
     impl LicensingWrite {
         fn for_proposal(command: &ConsensusCommand) -> Option<Self> {
             match command {
+                ConsensusCommand::AdvanceLicensingTime { .. } => Some(Self::TimeAdvance),
+                ConsensusCommand::RequestDomainStop { request, .. }
+                    if matches!(request.as_ref(), nervix_models::StopRequest::Licensing(_)) =>
+                {
+                    Some(Self::StopRequest)
+                }
                 ConsensusCommand::ActivateLicense { .. } => Some(Self::Activation),
                 ConsensusCommand::ApplyLicenseDecision { .. } => Some(Self::RefreshedDecision),
                 ConsensusCommand::InstallTrustDocuments { .. } => Some(Self::Trust),

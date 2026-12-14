@@ -2461,15 +2461,22 @@ Feature: Relocating runtime nodes onto a named cluster node
       """
       - domain={{domain}} kind=emitter name=stalled_emitter owner=node-1
       """
+    Given client "operator" is connected to the leader node
+    And the next entity drain waiting for an emitter in domain "{{domain}}" is observed
+    When client "operator" begins executing these Plexus commands in the background
+      """
+      RELOCATE FROM JUNCTION abort_route TO EMITTER stalled_emitter
+        ONTO NODE node-2 IGNORE PREFERENCES;
+      """
+    Then the entity drain waiting for an emitter in domain "{{domain}}" is observed
     When emitter "stalled_emitter" leaves stall mode
-    Then the observed broker receives a payload
+    Then within "15s" the background Plexus execution succeeds after the release
+    And the observed broker receives a payload
       """
       "seq":1
       """
     When these Plexus commands are executed through the client on node "node-1"
       """
-      RELOCATE FROM JUNCTION abort_route TO EMITTER stalled_emitter
-        ONTO NODE node-2 IGNORE PREFERENCES;
       SHOW CLUSTER STATUS;
       """
     Then the last command output contains

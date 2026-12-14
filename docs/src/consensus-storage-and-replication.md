@@ -667,8 +667,8 @@ or a write to an unrelated record does not notify this watch.
 
 The current emitter Models carry explicit key expressions, source-partition routing and
 expression-only SQS FIFO groups. The dedicated database owns exactly four current keyspaces:
-`raft_ec44d29c8b71d3e7_logs`, `raft_ec44d29c8b71d3e7_meta`, `raft_ec44d29c8b71d3e7_state` and
-`raft_ec44d29c8b71d3e7_snapshots`, named by the stored-shape marker `ec44d29c8b71d3e7` ([Keyspace
+`raft_d0d12e9defa86e00_logs`, `raft_d0d12e9defa86e00_meta`, `raft_d0d12e9defa86e00_state` and
+`raft_d0d12e9defa86e00_snapshots`, named by the stored-shape marker `d0d12e9defa86e00` ([Keyspace
 Names And The Stored-Shape Marker](#keyspace-names-and-the-stored-shape-marker)). Opening it
 validates the complete keyspace namespace before reading any records. The committed
 cluster-parameter record stores ordered typed TLS cipher suites and key-exchange groups. Recovery

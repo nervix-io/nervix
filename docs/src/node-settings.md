@@ -513,9 +513,9 @@ permits different operational cadences within one cluster without a uniform-hear
 [Client Session Protocol](client-session-protocol.md#session-limits) and
 [Cluster Interconnect](interconnect.md#client-producer-links) own the framing and failure rules.
 
-Forced-recovery budgets, handoff reconciliation polling, entity-gate polling, domain-drain
-polling and readiness propagation are committed cluster parameters. Their defaults are 5s,
-250ms, 25ms, 50ms and 30s respectively. First-bootstrap flags seed them; later changes use
+Forced-recovery budgets, handoff reconciliation polling, domain-drain polling and readiness
+propagation are committed cluster parameters. Their defaults are 5s, 250ms, 50ms and 30s
+respectively. First-bootstrap flags seed them; later changes use
 `ALTER CLUSTER SET`. New operations capture the current committed values at their owning
 admission boundary. An expired forced-recovery budget fails that recovery attempt: the schedule is
 not published, every replica keeps its state, and the next scheduling pass prepares the recovery
@@ -842,13 +842,17 @@ seeded at bootstrap and changed with `ALTER CLUSTER SET`:
 
 | Parameter | Default | Meaning |
 | --- | --- | --- |
-| `LICENSING_REQUEST_TIMEOUT` | `30s` | One request, including resolution, TLS and response body |
+| `LICENSING_REQUEST_TIMEOUT` | `30s` | One service request, including resolution, TLS and response body. Also the initial service retry backoff and the spacing between automatic attempts. |
 | `LICENSING_RETRY_BACKOFF_MAX` | `10m` | Exponential retry ceiling; full jitter starts at the request budget |
 | `LICENSING_STREAM_IDLE_TIMEOUT` | `90s` | Licensing stream idle budget |
 
 Each has its corresponding `--licensing-...` bootstrap flag and `NERVIX_LICENSING_...` environment
 variable. Validated durations retain nanosecond precision across the complete declared range in
 compact inline storage, preserving the Raft command footprint without additional allocations.
+
+Committing a licensing deadline and applying a licensing stop use changes in cluster state to
+retry. [Licensing Architecture](licensing-architecture.md#consensus-and-licensing-time) describes
+what wakes these operations.
 
 Only a committed, verified decision grants licensed usage. The coordinator verifies receipt,
 each replica verifies apply, and recovery and snapshot installation rebuild verification from
@@ -1597,7 +1601,7 @@ describes, defaults included.
 | `--runtime-state-snapshot-interval` | cluster parameter | runtime |
 | `--domain-drain-timeout`, `--entity-gate-deadline`, `--remote-ack-*`, `--remote-relay-*` | cluster parameter | cluster policy |
 | `--runtime-delivery-capacity` and the data-plane runtime options above | node capability | data-plane capacity |
-| `--ownership-forced-recovery-budget`, `--ownership-handoff-poll-interval`, `--entity-gate-poll-interval`, `--domain-drain-poll-interval`, `--runtime-readiness-propagation-bound` | cluster parameter | coordination guarantees |
+| `--ownership-forced-recovery-budget`, `--ownership-handoff-poll-interval`, `--domain-drain-poll-interval`, `--runtime-readiness-propagation-bound` | cluster parameter | coordination guarantees |
 | `--emitter-batch-max-messages`, `--client-producer-session-bytes`, `--client-consumer-session-bytes`, `--udf-code-bytes`, `--udf-compile-budget`, `--connector-http-request-max-header-bytes`, `--connector-http-request-max-header-fields`, `--client-batch-rows` | cluster parameter | model and session policy |
 | `--restore-staging-max-bytes` | node capability | runtime |
 | `--transaction-idle-timeout`, `--transaction-tombstone-retention`, `--transaction-max-statements`, `--transaction-max-source-bytes`, `--transaction-max-open` | cluster parameter | transaction limits |

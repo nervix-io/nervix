@@ -511,14 +511,16 @@ class KacheWorkflowTests(unittest.TestCase):
         # stop it compiling: kache 1.2.1 did once kache-shims 1.2.2 was published.
         image_build = ImageBuild.read()
         instructions = image_build.builder_stage.replace("\\\n", " ").splitlines()
-        installs = [instruction for instruction in instructions if instruction.startswith("RUN cargo install")]
+        # The sizing owner starts the install with the compiler jobs it decides.
+        owner = "RUN build-parallelism cargo release-tools -- "
+        installs = [instruction for instruction in instructions if instruction.startswith(f"{owner}install")]
         self.assertEqual(len(installs), 1, installs)
-        install_command = installs[0].removeprefix("RUN ").split("&&")[0]
+        install_command = installs[0].removeprefix(owner).split("&&")[0]
         arguments = shlex.split(install_command)
-        self.assertEqual(arguments[:3], ["cargo", "install", "--locked"])
+        self.assertEqual(arguments[:2], ["install", "--locked"])
 
         pins = {}
-        for package in arguments[3:]:
+        for package in arguments[2:]:
             name, _, version = package.partition("@")
             pin = re.fullmatch(r"\$\{(?P<argument>[A-Z_]+_VERSION)\}", version)
             self.assertIsNotNone(pin, package)

@@ -1,8 +1,10 @@
 name: Record runner load
-description: Sample the runner during a producer and retain its bounded load report.
+description: >-
+  Sample the runner during a producer and retain its bounded load report, beside the decisions the
+  build parallelism owner made in the job.
 inputs:
   phase:
-    description: Start sampling or finish and publish the report.
+    description: Start sampling and recording, or finish and publish the report and the decisions.
     required: true
   artifact-name:
     description: Unique artifact name for this job or matrix entry.
@@ -28,6 +30,15 @@ runs:
         python3 scripts/record_runner_load.py "${RUNNER_TEMP}/runner-load.csv" "${RUNNER_TEMP}/runner-load.md" > "${RUNNER_TEMP}/runner-load.log" 2>&1 &
         echo "$!" > "${RUNNER_TEMP}/runner-load.pid"
 
+    # Every later step of the job appends each decision of scripts/build_parallelism.py here: how
+    # many steps it started and how many compiler jobs each Cargo invocation got.
+    - name: Record build parallelism decisions
+      if: inputs.phase == 'start'
+      shell: bash
+      run: |
+        : > "${RUNNER_TEMP}/build-parallelism.log"
+        echo "NERVIX_PARALLELISM_RECORD=${RUNNER_TEMP}/build-parallelism.log" >> "${GITHUB_ENV}"
+
     - name: Finish recording
       if: always() && inputs.phase == 'finish'
       shell: bash
@@ -42,6 +53,11 @@ runs:
         test -s "${RUNNER_TEMP}/runner-load.md"
         cat "${RUNNER_TEMP}/runner-load.md" >> "${GITHUB_STEP_SUMMARY}"
 
+    - name: Publish build parallelism decisions
+      if: always() && inputs.phase == 'finish'
+      shell: bash
+      run: python3 scripts/build_parallelism.py summary "${RUNNER_TEMP}/build-parallelism.log" >> "${GITHUB_STEP_SUMMARY}"
+
     - name: Upload runner load
       if: always() && inputs.phase == 'finish'
       uses: actions/upload-artifact@v4
@@ -51,4 +67,5 @@ runs:
           ${{ runner.temp }}/runner-load.csv
           ${{ runner.temp }}/runner-load.md
           ${{ runner.temp }}/runner-load.log
+          ${{ runner.temp }}/build-parallelism.log
         if-no-files-found: error

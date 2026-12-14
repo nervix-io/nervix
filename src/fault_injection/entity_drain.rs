@@ -2,7 +2,7 @@
 //!
 //! Layer: test harness, outside the product layer order.
 //! - **Owns.** Domain-scoped forced entity drain timeouts and the drain each one refuses once it
-//!   met one.
+//!   met one, and test observations of an entity gate waiting for an emitter to publish.
 //! - **Depends on.** Vocabulary identities, the durable domain mutation owner, the gate purpose and
 //!   the shared test injector.
 //! - **Must not know.** Entity gates, transactions, command recovery or the runtime.
@@ -15,13 +15,25 @@
     )
 )]
 
-use ahash::HashSet;
+use ahash::{HashSet, RandomState};
+use meticulous::OptionExt as _;
 use nervix_consensus::DomainMutationOwner;
 use nervix_interconnect::EntityGatePurpose;
-use nervix_models::{DomainName, NodeRef, RelayName};
-use nervix_primitives::collections::dash_map::Entry;
+use nervix_models::{ClusterNodeName, DomainName, NodeRef, RelayName};
+use nervix_primitives::collections::{DashMap, dash_map::Entry};
 
-use super::FaultInjection;
+use super::{Arc, FaultInjection, Notify, TestPause};
+
+/// Test controls and observations at the entity drain boundary.
+#[derive(Debug, Default)]
+pub(super) struct EntityDrainFaults {
+    paused_questions: DashMap<(ClusterNodeName, DomainName), Arc<TestPause>, RandomState>,
+    /// A scenario's observation that an entity gate is waiting for an emitter to publish.
+    pending_observations: DashMap<DomainName, Arc<TestPause>, RandomState>,
+    /// A timeout keeps refusing the drain that first observed it while the same execution owns it.
+    forced_timeouts: DashMap<DomainName, ForcedEntityDrainTimeout, RandomState>,
+    timeout_armed: Notify,
+}
 
 /// One entity drain a coordinator observes: what it waits for, and the durable execution that owns
 /// its domain's mutation at that observation, if any. An operation that runs again under the same
@@ -36,7 +48,7 @@ pub(crate) struct ObservedEntityDrain<'a> {
 /// The drain a forced timeout refused, which it keeps refusing whenever its execution observes
 /// that drain again.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct RefusedEntityDrain {
+struct RefusedEntityDrain {
     owner: DomainMutationOwner,
     purpose: EntityGatePurpose,
     relays: HashSet<RelayName>,
@@ -69,7 +81,7 @@ impl RefusedEntityDrain {
 
 /// A forced timeout of one pending entity drain in a domain.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum ForcedEntityDrainTimeout {
+enum ForcedEntityDrainTimeout {
     /// No drain observation has met the timeout yet.
     Armed,
     /// A drain observation met the timeout while a durable execution owned the domain's mutation,
@@ -115,6 +127,88 @@ impl ForcedEntityDrainTimeout {
 }
 
 impl FaultInjection {
+    /// Holds the next drain question received on this node after it binds to the real gate.
+    pub fn pause_entity_drain_on(&self, node: ClusterNodeName, domain: DomainName) {
+        self.inner
+            .entity_drain
+            .paused_questions
+            .insert((node, domain), Arc::new(TestPause::default()));
+    }
+
+    pub async fn wait_for_entity_drain_pause(&self, node: &ClusterNodeName, domain: &DomainName) {
+        self.entity_drain_pause(node, domain)
+            .assured("the test armed the drain pause before waiting for it")
+            .wait_until_reached()
+            .await;
+    }
+
+    pub fn release_entity_drain_pause(&self, node: &ClusterNodeName, domain: &DomainName) {
+        if let Some((_, pause)) = self
+            .inner
+            .entity_drain
+            .paused_questions
+            .remove(&(node.clone(), domain.clone()))
+        {
+            pause.release();
+        }
+    }
+
+    pub(crate) async fn pause_entity_drain_if_armed(
+        &self,
+        node: &ClusterNodeName,
+        domain: &DomainName,
+    ) {
+        if let Some(pause) = self.entity_drain_pause(node, domain) {
+            pause.reach();
+            pause.wait_until_released().await;
+        }
+    }
+
+    fn entity_drain_pause(
+        &self,
+        node: &ClusterNodeName,
+        domain: &DomainName,
+    ) -> Option<Arc<TestPause>> {
+        self.inner
+            .entity_drain
+            .paused_questions
+            .get(&(node.clone(), domain.clone()))
+            .map(|entry| entry.value().clone())
+    }
+
+    pub fn observe_next_pending_entity_drain(&self, domain: DomainName) {
+        self.inner
+            .entity_drain
+            .pending_observations
+            .insert(domain, Arc::new(TestPause::default()));
+    }
+
+    pub async fn wait_for_pending_entity_drain(&self, domain: &DomainName) {
+        let Some(observation) = self
+            .inner
+            .entity_drain
+            .pending_observations
+            .get(domain)
+            .map(|observation| observation.value().clone())
+        else {
+            panic!("the scenario did not arm the entity drain observation for {domain}");
+        };
+        observation.wait_until_reached().await;
+        self.inner.entity_drain.pending_observations.remove(domain);
+    }
+
+    pub(crate) fn record_pending_entity_drain(&self, domain: &DomainName) {
+        if let Some(observation) = self
+            .inner
+            .entity_drain
+            .pending_observations
+            .get(domain)
+            .map(|observation| observation.value().clone())
+        {
+            observation.reach();
+        }
+    }
+
     /// Forces the next pending entity drain in `domain` to report its normal timeout outcome after
     /// one complete status observation, so timeout recovery tests exercise that outcome without
     /// making successful cluster work race a short duration.
@@ -127,14 +221,21 @@ impl FaultInjection {
     /// drain that no execution owns meets the timeout once.
     pub fn force_next_entity_drain_timeout(&self, domain: DomainName) {
         self.inner
-            .forced_entity_drain_timeouts
+            .entity_drain
+            .forced_timeouts
             .insert(domain, ForcedEntityDrainTimeout::Armed);
+        self.inner.entity_drain.timeout_armed.notify_waiters();
+    }
+
+    /// A scenario can arm the timeout after the affected gate has started draining.
+    pub(crate) fn entity_drain_timeout_armed(&self) -> &Notify {
+        &self.inner.entity_drain.timeout_armed
     }
 
     /// Whether a forced timeout waits for or refuses an entity drain in `domain`, so that a
     /// coordinator looks the domain's mutation owner up only then.
     pub(crate) fn entity_drain_timeout_is_forced(&self, domain: &DomainName) -> bool {
-        self.inner.forced_entity_drain_timeouts.contains_key(domain)
+        self.inner.entity_drain.forced_timeouts.contains_key(domain)
     }
 
     /// Whether `drain`, which a coordinator observes in `domain`, meets a forced timeout. Consumed
@@ -146,7 +247,8 @@ impl FaultInjection {
     ) -> bool {
         let Entry::Occupied(mut timeout) = self
             .inner
-            .forced_entity_drain_timeouts
+            .entity_drain
+            .forced_timeouts
             .entry(domain.clone())
         else {
             return false;
