@@ -1806,8 +1806,14 @@ The run proceeds in order:
    Its readiness and the schedule its own status reports are recorded. The survivors must keep
    delivering throughout the window.
 6. Healing must restore default rules and an open matrix. Within 90 seconds, the former owner must
-   then log runtime admission, no earlier than the start of the heal and after logging that it
-   waited for linearizable consensus catch-up.
+   then log runtime admission, no earlier than the start of the heal. It must also have waited for
+   linearizable consensus catch-up before that admission. The samples of step 5 show the wait when
+   they pass, and the node's warning `runtime execution is waiting for linearizable consensus
+   catch-up` shows it when it precedes the admission. The node logs that warning only when an
+   admission read fails ([Recovered Ownership Is
+   Fenced](./shutdown.md#recovered-ownership-is-fenced)). A read that stays
+   pending until the link returns fails nothing, so a former owner that already knew its leader
+   can wait the whole isolation without one. `admission.json` names the evidence it used.
 7. Within 150 seconds, every node must agree on a caught-up leader with every peer connected, and
    the former owner must report the changed owners through `DESCRIBE` and its own schedule. The
    consumer group must run only on the scheduled ingestor owner, output must advance, and a canary
