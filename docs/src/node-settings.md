@@ -819,13 +819,17 @@ seeded at bootstrap and changed with `ALTER CLUSTER SET`:
 
 | Parameter | Default | Meaning |
 | --- | --- | --- |
-| `LICENSING_REQUEST_TIMEOUT` | `30s` | One request, including resolution, TLS and response body |
+| `LICENSING_REQUEST_TIMEOUT` | `30s` | One service request, including resolution, TLS and response body. Also the initial service retry backoff and the spacing between automatic attempts. |
 | `LICENSING_RETRY_BACKOFF_MAX` | `10m` | Exponential retry ceiling; full jitter starts at the request budget |
 | `LICENSING_STREAM_IDLE_TIMEOUT` | `90s` | Licensing stream idle budget |
 
 Each has its corresponding `--licensing-...` bootstrap flag and `NERVIX_LICENSING_...` environment
 variable. Validated durations retain nanosecond precision across the complete declared range in
 compact inline storage, preserving the Raft command footprint without additional allocations.
+
+Committing a licensing deadline and applying a licensing stop use changes in cluster state to
+retry. [Licensing Architecture](licensing-architecture.md#consensus-and-licensing-time) describes
+what wakes these operations.
 
 Only a committed, verified decision grants licensed usage. The coordinator verifies receipt,
 each replica verifies apply, and recovery and snapshot installation rebuild verification from
