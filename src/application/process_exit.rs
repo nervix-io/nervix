@@ -3,9 +3,11 @@
 //! Layer: edges.
 //!
 //! - **Owns.** The exit bound, which gives the process the task grace period to exit once its node
-//!   has stopped and names the step a process that outlives it is on; and ending the process at
-//!   once with a status its caller chose, after a log record whose wait is bounded, so neither a
-//!   wait that never ends nor standard output that has stopped draining can keep it alive.
+//!   has stopped and names the step a process that outlives it is on; ending the process at once
+//!   with a status its caller chose, after a log record whose wait is bounded, so neither a wait
+//!   that never ends nor standard output that has stopped draining can keep it alive; and ending it
+//!   at once after a record written straight to standard error, for a process whose dynamic loader
+//!   may be held forever, where neither a thread nor a log record can be relied on.
 //! - **Depends on.** The moment terminal teardown finished and the task grace period, from the
 //!   shutdown coordinator, and `signal-hook`'s immediate exit.
 //! - **Must not know.** Why the process ends, or what the waits it abandons wait for.
@@ -15,8 +17,9 @@
     nervix::layer(edge, reason = "owns the edges boundary declared above")
 )]
 
-use std::{ffi::c_int, time::Duration};
+use std::{ffi::c_int, os::fd::AsFd, time::Duration};
 
+use meticulous::OptionExt as _;
 use nervix_primitives::thread;
 #[cfg(not(feature = "shuttle"))]
 use nervix_primitives::{sync::watch, time::Instant};
@@ -73,6 +76,46 @@ pub(in crate::application) trait ProcessExit:
         };
         report();
         self.exit(status)
+    }
+
+    /// Ends the process at once with `status`, once `record` has been written straight to standard
+    /// error.
+    ///
+    /// For a process whose dynamic loader may be held forever, as by a library load that never
+    /// returns: starting a thread and a thread's first log record can each wait for the loader's
+    /// lock, so this exit starts no watchdog and logs nothing. The record goes out through plain
+    /// `write` calls, and standard error that refuses it leaves only the status to say why. With no
+    /// watchdog, standard error that has stopped draining holds this exit up.
+    fn exit_after_writing(&self, status: c_int, record: &str) -> ! {
+        UnloggedRecord(record).write_to(std::io::stderr());
+        self.exit(status)
+    }
+}
+
+/// A record an exit writes straight to its output through plain `write` calls, with no log record,
+/// lock or thread on the way.
+struct UnloggedRecord<'a>(&'a str);
+
+impl UnloggedRecord<'_> {
+    /// Writes the whole record to `output`, or as much of it as `output` takes before it refuses
+    /// the rest.
+    fn write_to(&self, output: impl AsFd) {
+        let output = output.as_fd();
+        let mut unwritten = self.0.as_bytes();
+        while !unwritten.is_empty() {
+            match nix::unistd::write(output, unwritten) {
+                // An output that takes nothing more would take nothing on another try either.
+                Ok(0) => return,
+                Ok(written) => {
+                    unwritten = unwritten
+                        .get(written..)
+                        .assured("write(2) reports at most the bytes it was given");
+                }
+                Err(nix::errno::Errno::EINTR) => {}
+                // An output that refuses the record leaves only the exit status to say why.
+                Err(_) => return,
+            }
+        }
     }
 }
 
@@ -300,6 +343,8 @@ pub(in crate::application) mod unwinding {
 
 #[cfg(test)]
 mod tests {
+    use std::io::Read as _;
+
     use nervix_primitives::time::Instant;
 
     use super::{
@@ -336,6 +381,56 @@ mod tests {
             started.elapsed() >= FORCED_EXIT_REPORT_BUDGET,
             "the watchdog must wait out the report budget before it exits"
         );
+    }
+
+    #[test]
+    fn an_exit_after_writing_ends_the_process_with_its_status_and_starts_no_watchdog() {
+        let (process, endings) = UnwindingProcess::with_endings();
+
+        let exiting = ending_of(move || {
+            process.exit_after_writing(STATUS, "");
+        });
+        let report = endings
+            .recv_timeout(FORCED_EXIT_WAIT)
+            .expect("the exit after writing reports its exit");
+        // The exiting thread has stopped and dropped its process, so only a watchdog could still
+        // hold one, and a watchdog would report a second exit once the report budget passed.
+        let second_report = endings.recv_timeout(FORCED_EXIT_WAIT);
+
+        assert_eq!(exiting, Exited(STATUS));
+        assert_eq!(report, Exited(STATUS));
+        assert!(
+            second_report.is_err(),
+            "an exit after writing must start no watchdog, since a held loader lock can keep a \
+             new thread from starting: {second_report:?}"
+        );
+    }
+
+    #[test]
+    fn an_unlogged_record_reaches_its_output_whole() {
+        let record = "the startup preflight refused this node: a probe did not answer\n";
+        let (reader, writer) = nix::unistd::pipe2(nix::fcntl::OFlag::O_CLOEXEC)
+            .expect("a test process can open a pipe");
+
+        UnloggedRecord(record).write_to(&writer);
+        drop(writer);
+        let mut received = String::new();
+        std::fs::File::from(reader)
+            .read_to_string(&mut received)
+            .expect("the pipe holds what was written to it");
+
+        assert_eq!(received, record);
+    }
+
+    #[test]
+    fn an_unlogged_record_stops_once_its_output_refuses_it() {
+        let (reader, writer) = nix::unistd::pipe2(nix::fcntl::OFlag::O_CLOEXEC)
+            .expect("a test process can open a pipe");
+        drop(reader);
+
+        // A pipe nobody reads refuses every write, as `EPIPE`, since a Rust process ignores
+        // `SIGPIPE`; the write gives up rather than trying again.
+        UnloggedRecord("a record nobody reads\n").write_to(&writer);
     }
 
     /// The bound the exit-bound tests give their process: long enough that a watchdog that waits

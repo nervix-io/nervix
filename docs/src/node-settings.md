@@ -1242,9 +1242,10 @@ Each refusal names the setting or directory it judged, with the values involved:
 A probe that has not answered may hold the dynamic loader's process-wide lock forever, and the
 ordinary exit runs library destructors under that lock, so this one refusal ends the process at
 once: the refusal goes straight to the process's error output, and the process exits with status
-`1` without running its exit handlers. Nothing is lost, since the node has opened no store and bound
-no listener yet. Raise `--node-property-detection-timeout` only for a host whose probes are slow but
-answer, such as a GPU host whose CUDA libraries load slowly.
+`1` without running its exit handlers, as [Process Exit](./shutdown.md#process-exit) describes.
+Nothing is lost, since the node has opened no store and bound no listener yet. Raise
+`--node-property-detection-timeout` only for a host whose probes are slow but answer, such as a GPU
+host whose CUDA libraries load slowly.
 
 Only the restore-staging quota, a node capability, follows the volume. The resource quotas are
 cluster parameters with fixed defaults, 4 GiB and 16 GiB, and the database volume must hold each of

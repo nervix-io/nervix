@@ -35,7 +35,9 @@ use tracing::{Instrument as _, info};
 use ubyte::ByteUnit;
 
 use super::{
-    NodeDetection, NodeSettings, client_link_bounds::ClientLinkBounds,
+    NodeDetection, NodeSettings,
+    client_link_bounds::ClientLinkBounds,
+    process_exit::{ProcessExit as _, ServerProcess},
     startup::STORAGE_JOB_RESERVATION_BYTES,
 };
 use crate::{
@@ -414,34 +416,21 @@ impl Preflight<'_> {
     }
 }
 
-/// Ends the process at once with status `1`, after writing `refusal` to its error output.
+/// Ends the process at once with status `1`, after writing `refusal` straight to its error output.
 ///
 /// A probe that has not answered may be stuck inside the dynamic loader, which holds one
 /// process-wide lock while it opens a library. The ordinary exit runs library destructors under that
-/// lock, the runtime's shutdown waits for the probe's blocking thread, and a thread's first use of a
-/// thread-local value with a destructor, logging included, waits for the same lock. So the refusal
-/// goes out through plain `write` calls, and the process ends without running exit handlers,
-/// destructors or the runtime's shutdown. Nothing is lost: the preflight runs before the node opens
-/// a store or binds a listener.
+/// lock, the runtime's shutdown waits for the probe's blocking thread, and starting the exit bound's
+/// watchdog or logging from a thread that has not logged yet can wait for the same lock. So this
+/// refusal leaves through
+/// [`ProcessExit::exit_after_writing`](super::process_exit::ProcessExit::exit_after_writing) rather
+/// than returning to the run that would take those steps. Nothing is lost: the preflight runs
+/// before the node opens a store or binds a listener.
 fn stop_the_process(refusal: &Report<PreflightError>) -> ! {
-    let text = format!("the startup preflight refused this node: {refusal:#}\n");
-    let mut unwritten = text.as_bytes();
-    while !unwritten.is_empty() {
-        match nix::unistd::write(std::io::stderr(), unwritten) {
-            Ok(0) => break,
-            Ok(written) => match unwritten.get(written..) {
-                Some(rest) => unwritten = rest,
-                None => break,
-            },
-            Err(nix::errno::Errno::EINTR) => {}
-            // An error output that refuses the text leaves only the exit status to say why.
-            Err(_) => break,
-        }
-    }
-    // SAFETY: `_exit` ends the process without taking any lock or running any handler or
-    // destructor, which is exactly what a process whose loader lock may be held forever needs;
-    // nothing remains to save before the node opened a store or bound a listener.
-    unsafe { libc::_exit(1) }
+    ServerProcess.exit_after_writing(
+        libc::EXIT_FAILURE,
+        &format!("the startup preflight refused this node: {refusal:#}\n"),
+    )
 }
 
 fn start_node_executor(
