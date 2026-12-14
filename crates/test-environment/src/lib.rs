@@ -120,8 +120,8 @@ pub struct TestParallelism {
 /// Why a test run could not learn what it may use.
 #[derive(Debug, Error)]
 pub enum SizingError {
-    #[error("could not start the sizing owner {owner}: {source}")]
-    Start { owner: PathBuf, source: io::Error },
+    #[error("could not start the sizing owner {owner}")]
+    Start { owner: PathBuf },
     #[error("the sizing owner {owner} failed: {status}")]
     Failed {
         owner: PathBuf,
@@ -138,33 +138,40 @@ impl TestParallelism {
     /// Ask the sizing owner what the runner `step` may use, right before it starts. The owner
     /// measures the machine in the mode `NERVIX_PARALLELISM` names and prints its readings and
     /// decision on this process's standard error.
-    pub fn from_owner(step: &str) -> Result<Self, SizingError> {
+    pub fn from_owner(step: &str) -> error_stack::Result<Self, SizingError> {
         let interpreter =
             env::var_os(SIZING_INTERPRETER_ENV).unwrap_or_else(|| OsString::from("python3"));
         Self::ask(&interpreter, &workspace_root().join(SIZING_OWNER), step)
     }
 
-    fn ask(interpreter: &OsStr, owner: &Path, step: &str) -> Result<Self, SizingError> {
+    fn ask(
+        interpreter: &OsStr,
+        owner: &Path,
+        step: &str,
+    ) -> error_stack::Result<Self, SizingError> {
         let output = Command::new(interpreter)
             .arg(owner)
             .args(["cpus", step])
             .stdin(Stdio::null())
             .stderr(Stdio::inherit())
             .output()
-            .map_err(|source| SizingError::Start {
-                owner: owner.to_path_buf(),
-                source,
+            .map_err(|source| {
+                Report::new(source).change_context(SizingError::Start {
+                    owner: owner.to_path_buf(),
+                })
             })?;
         if !output.status.success() {
-            return Err(SizingError::Failed {
+            return Err(Report::new(SizingError::Failed {
                 owner: owner.to_path_buf(),
                 status: output.status,
-            });
+            }));
         }
         let answer = String::from_utf8_lossy(&output.stdout);
-        Self::from_answer(&answer).ok_or_else(|| SizingError::Answer {
-            owner: owner.to_path_buf(),
-            answer: answer.into_owned(),
+        Self::from_answer(&answer).ok_or_else(|| {
+            Report::new(SizingError::Answer {
+                owner: owner.to_path_buf(),
+                answer: answer.into_owned(),
+            })
         })
     }
 
@@ -2809,7 +2816,7 @@ fn testcontainers_error(operation: &'static str) -> impl FnOnce(TestcontainersEr
 
 #[cfg(test)]
 mod tests {
-    use std::{ffi::OsStr, fs, num::NonZeroUsize, path::PathBuf};
+    use std::{ffi::OsStr, fs, io, num::NonZeroUsize, path::PathBuf};
 
     use error_stack::Report;
 
@@ -2898,18 +2905,30 @@ mod tests {
 
         assert_eq!(parallelism.granted_cpus(), count(3));
         assert_eq!(parallelism.tokio_worker_threads(), 8);
+        let failed = TestParallelism::ask(shell, &owner("failing.sh", "exit 3\n"), "step")
+            .expect_err("an owner that fails gives no answer");
         assert!(matches!(
-            TestParallelism::ask(shell, &owner("failing.sh", "exit 3\n"), "step"),
-            Err(SizingError::Failed { status, .. }) if status.code() == Some(3)
+            failed.current_context(),
+            SizingError::Failed { status, .. } if status.code() == Some(3)
         ));
+        let garbled =
+            TestParallelism::ask(shell, &owner("garbled.sh", "echo all of them\n"), "step")
+                .expect_err("an answer in another form is refused");
         assert!(matches!(
-            TestParallelism::ask(shell, &owner("garbled.sh", "echo all of them\n"), "step"),
-            Err(SizingError::Answer { answer, .. }) if answer == "all of them\n"
+            garbled.current_context(),
+            SizingError::Answer { answer, .. } if answer == "all of them\n"
         ));
+        let unstarted =
+            TestParallelism::ask(OsStr::new("/nonexistent/interpreter"), &answering, "step")
+                .expect_err("an interpreter that cannot start gives no answer");
         assert!(matches!(
-            TestParallelism::ask(OsStr::new("/nonexistent/interpreter"), &answering, "step"),
-            Err(SizingError::Start { .. })
+            unstarted.current_context(),
+            SizingError::Start { .. }
         ));
+        assert!(
+            unstarted.downcast_ref::<io::Error>().is_some(),
+            "the start failure keeps its cause beneath the context: {unstarted:?}"
+        );
     }
 
     #[test]

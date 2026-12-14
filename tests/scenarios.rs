@@ -43437,7 +43437,7 @@ impl ScenarioRun {
         let cli = ScenarioCli::parsed();
         let suite = cli.custom.suite.suite();
         let parallelism = TestParallelism::from_owner(suite.step()).unwrap_or_else(|error| {
-            panic!("the {suite} run could not learn how many scenarios to start: {error}")
+            panic!("the {suite} run could not learn how many scenarios to start: {error:#}")
         });
         Self { cli, parallelism }
     }
