@@ -3338,6 +3338,21 @@ the fixture kills the process, so cleanup never waits for a graceful stop and a 
 never leaves a server running. What the process does between a signal and its exit is product
 behavior; see [Shutdown And Recovery](./shutdown.md#exit-status).
 
+**A process that does not exit.** A process still running when its exit wait ends describes itself
+before the fixture's drop kills it. The failure quotes the observation of the process and its host
+that a failed startup quotes, described below, and the stack of every thread, which `gdb` reads from
+outside the process. The observation says what each thread waits in; the stacks say which code
+waits, which the observation cannot: a server's runtime threads share one name, and a blocking call
+that never returns sleeps in the same futex as an idle worker. Every launch names the harness as the
+process's tracer before it executes (`prctl(PR_SET_PTRACER)`), so the debugger, a child of the
+harness and therefore the process's sibling, may attach under the Yama `ptrace_scope` of one that
+most hosts run with. The debugger loads the executable with its debug information, which it needs
+both to name the executable's frames and to unwind through them; for the debug test build that
+takes about a minute. Threads whose stacks are the same are listed once with their count and names,
+so a server's idle runtime workers take one entry. The read has 180 seconds and its description at
+most 64 KiB. A host without `gdb` gets the observation alone, and the failure says why the stacks
+are missing. A startup that fails is described with the same stacks.
+
 A whole-cluster restart polls every persisted voter's executable read, launch and readiness
 concurrently, then checks convergence through public status endpoints. Each voter retains its own
 120-second startup deadline, including its executable read. This lets a started voter probe while

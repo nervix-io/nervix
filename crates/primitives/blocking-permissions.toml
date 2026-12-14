@@ -334,11 +334,11 @@ path = "src/application/shutdown.rs"
 reason = "Test participants exercise this owner concurrently outside a node executor; model participants use the selected scheduler."
 
 [[permission]]
-bound = "One report watchdog for the single forced exit of a server process, waiting only the forced-exit report budget and ending with the process. Tests join each thread a forced exit stops, and a watchdog a test starts ends that test's unwinding process when its budget passes."
+bound = "One exit-bound watchdog per server process, started once the node's run has ended and waiting at most the task grace period, and one report watchdog for each forced exit, of which a process has at most two, a repeated termination signal's and the exit bound's, each waiting only the forced-exit report budget. All of them end with the process. Tests join each thread a forced exit stops, and a watchdog a test starts ends that test's unwinding process when its budget passes."
 items = ["thread::spawn", "thread::spawn_detached"]
-owner = "The process's forced exit and its unit tests."
+owner = "The process's forced exit and exit bound, and their unit tests."
 path = "src/application/process_exit.rs"
-reason = "A forced exit must end the process when runtime workers, the bounded executor or standard output cannot progress; tests use the same owner."
+reason = "A forced exit and the exit bound must end the process when runtime workers, the bounded executor, standard output or the process's own exit cannot progress; tests use the same owner."
 
 [[permission]]
 bound = "One supervisor per server process, parked between signals, whose lifetime ends with the process."

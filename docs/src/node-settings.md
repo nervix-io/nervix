@@ -514,10 +514,12 @@ Completion probes use one Raft heartbeat. A stopping node's cordon release keeps
 and its leader observation uses one tenth of a heartbeat. Those two ratios are hidden tunables
 that [Desired Placement 06](https://app.clickup.com/t/86bd72dnh) deletes along with the
 stopping node's drain request, its cordon and the cordon's release.
-`--shutdown-task-grace-period` controls cooperative listener and background-task stop grace, two seconds by
-default. `--shutdown-timeout` bounds only the moves of a stopping node's work to other nodes, ten
-minutes by default, counted from the end of its save, which has no limit of its own; [Shutdown And
-Recovery](shutdown.md#the-shutdown-timeout) describes both.
+`--shutdown-task-grace-period` controls cooperative listener and background-task stop grace, and
+the time the process has to exit once its terminal teardown has finished, two seconds by default.
+`--shutdown-timeout` bounds only the moves of a stopping node's work to other nodes, ten minutes by
+default, counted from the end of its save, which has no limit of its own; [Shutdown And
+Recovery](shutdown.md#the-shutdown-timeout) describes both, and [Process
+Exit](shutdown.md#process-exit) the exit.
 
 The complete parameter record stays allocation-free and `Copy`. Its validated parameter projection stores
 whole seconds and subsecond nanoseconds in eight bytes; every permitted duration, through

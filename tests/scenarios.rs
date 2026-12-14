@@ -5088,6 +5088,24 @@ async fn start_ready_server_process_with_launch(
     world.server_process = Some(process);
 }
 
+/// Replaces the server process's interconnect private key with a FIFO that nothing writes to, and
+/// waits until the node's next reread of its interconnect TLS files waits to open it. That read
+/// never returns while the process lives, as a read from storage that stopped answering would.
+#[when("a read of the server process's interconnect TLS files never returns")]
+async fn when_server_process_tls_read_never_returns(world: &mut ScenarioWorld) {
+    let process = world
+        .server_process
+        .as_ref()
+        .verified("the preceding step started a nervix-server process");
+    process
+        .replace_interconnect_private_key_with_fifo()
+        .unwrap_or_else(|error| panic!("the private key could not become a FIFO: {error}"));
+    process
+        .wait_for_a_thread_opening_a_fifo()
+        .await
+        .unwrap_or_else(|error| panic!("{error}"));
+}
+
 #[given(expr = "a nervix-server process is started with an open file limit of {int}")]
 async fn given_nervix_server_process_is_started_with_open_file_limit(
     world: &mut ScenarioWorld,
