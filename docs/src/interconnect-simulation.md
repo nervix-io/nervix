@@ -180,6 +180,16 @@ threads. Whole-node tests also dispatch admitted synchronous storage jobs in a h
 filesystem work finishes at that simulation step, and both job admission and its result travel
 through the same executor and storage owners.
 
+The native client on the observer host reads the archive it streams for an upload through the
+boundary's blocking dispatch too, so each read finishes in the step that awaits it. Tokio's own file
+API would run the read on one of the process's real blocking threads. The host's paused clock does
+not move while that read is in flight, but the host's other tasks keep running, and how many of
+them run before its result arrives depends on the real thread, not the seed. The connection carrying
+the archive would then cut it into simulated TCP segments differently from run to run, and every
+segment draws its latency from the seed, so one segment more or fewer moves every later delay of
+the run. Building the archive keeps Tokio's file API: it happens before the upload opens its stream,
+and it sends nothing.
+
 Because a CPU job's body is one scheduling step, a CPU job never waits for another task in this
 build: a job that blocked until a test released it would stop the only thread that release can run
 on, and the suite would spend its whole budget on that test. The unit tests of `nervix-execution`
@@ -853,6 +863,8 @@ never cited as durability evidence.
 | `whole_nodes_run_the_graph_through_client_sessions` | 41 | 300 s / 30,000 / 45 s | Three nodes elect a leader. A native client creates the graph and publishes an Arrow batch. Each node answers cluster status and an inspection of the deduplicator's key. The session listener dates its HTTP response in simulated time |
 | `whole_nodes_replay_partition_restart_and_leader_loss_during_relocation` | 41 | 300 s / 30,000 / 45 s | The majority commits with a peer isolated. That peer restarts using its files. A leader crash during a relocation triggers an election, and the surviving nodes move the deduplicator with its key |
 | `whole_nodes_resume_placement_work_after_a_partition_and_election` | 41 | 300 s / 30,000 / 45 s | A joining node announces its record after a partition heals. It retries a lost admission read when it can reach the leader again. After leadership moves during a pause in probe results, the new leader withdraws an existing loss verdict using the evidence it already has |
+| `whole_nodes_replicate_a_resource_after_source_loss_leader_change_and_rejoin` | 41 | 300 s / 30,000 / 45 s | A native client uploads a 1 MiB resource. The follower fetching the committed version is cut off after the archive's first chunk; it observes its sources leave and its in-flight fetch fails, and the source's return wakes the fetch within five simulated seconds, before the 30-second retry. The leader crashes while the follower's copy waits to be published, the new leader commits that ready copy, and the restarted leader rejoins holding its own |
+| `whole_nodes_join_after_resource_upload_fetches_the_committed_version` | 41 | 300 s / 30,000 / 45 s | One follower stops, a native client uploads a resource to the two live nodes, and the restarted follower fetches the committed version |
 
 Each test's semantic trace records the actual leader, placement, command outcomes and fault
 steps. The runner compares two fresh processes for each committed seed.
@@ -918,6 +930,7 @@ qualification run found no further product defect and no behavior-affecting trac
 | Version 7 UUIDs carried the machine's current timestamp in a virtual host | The primitive boundary uses the virtual clock and preserves issuance order within a millisecond | The simulated-host primitive conformance test |
 | A discarded host's transport registrations kept its registry open | The application's host binding releases the registrations when the simulation drops the host | The whole-node fault scenario, seed 41 |
 | HTTP/2 reset retention read the system clock, so the restarted host could finish recovery at two different times with the same seed | The HTTP/2 stack records and expires locally reset streams on Tokio's paused clock in Turmoil | The whole-node fault scenario, seed 41, and the fork's paused-clock test covering the retention boundary |
+| The native client read the archive it uploads through Tokio's file API, whose reads finish on real threads. Whether a read finished before the connection's next write decided how many simulated TCP segments carried the archive, and a different count moved every later delay drawn from the seed. Two fresh processes of seed 41 saw the cut-off follower observe its sources leave 110 ms apart, another CI run saw the join after an upload diverge by the same 110 ms, and repeated local runs of the first case diverged in 4 of 40 pairs | The client reads the archive through the boundary's blocking dispatch, which a simulated host runs inside the step that awaits it | Seed 41 of the resource replication case, and of the join after an upload |
 
 ## Guarantees And Limits
 

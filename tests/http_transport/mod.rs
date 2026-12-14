@@ -3,8 +3,8 @@
 //!
 //! Layer: test harness.
 //! - **Owns.** Starting named HTTP proxies, waiting for what each carried, asserting that one
-//!   carried nothing, and starting real-process clusters with declared proxy or empty native
-//!   certificate paths.
+//!   carried nothing, and starting real-process clusters and servers with declared proxy or empty
+//!   native certificate paths.
 //! - **Depends on.** The HTTP proxy fixture, the real-process cluster fixture and the scenario's
 //!   placeholders.
 //! - **Must not know.** What a node does with its proxy settings; scenarios observe that through
@@ -13,7 +13,7 @@
 use cucumber::{given, then};
 
 use super::*;
-use crate::common::http_proxy::{ProxiedRequest, ProxyCredentials};
+use crate::common::http_proxy::{ProxiedRequest, ProxyConduct, ProxyCredentials};
 
 /// How long a step waits for a proxy to carry what a node sends through it. Generous, because a
 /// wait for something to happen ends as soon as it does.
@@ -36,6 +36,7 @@ const PROXY_EXEMPTION_VARIABLES: [&str; 2] = ["NO_PROXY", "no_proxy"];
 async fn start_http_proxy(
     world: &mut ScenarioWorld,
     name: String,
+    conduct: ProxyConduct,
     credentials: Option<ProxyCredentials>,
 ) {
     initialize_scenario_identity(world);
@@ -46,7 +47,7 @@ async fn start_http_proxy(
     );
     let port = draw_scenario_port(world, "HTTP proxy");
     let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
-    let proxy = match HttpProxy::start(address, credentials).await {
+    let proxy = match HttpProxy::start(address, conduct, credentials).await {
         Ok(proxy) => proxy,
         Err(error) => panic!("HTTP proxy '{name}' failed to start: {error:?}"),
     };
@@ -67,9 +68,37 @@ fn http_proxy<'world>(world: &'world ScenarioWorld, name: &str) -> &'world HttpP
     }
 }
 
+/// The launch inputs that name the proxy in every proxy variable an HTTP library reads, with no
+/// host exempt from it.
+fn proxy_environment(world: &ScenarioWorld, proxy: &str) -> Vec<ServerProcessOption> {
+    let proxy_url = expand_placeholders(world, &format!("{{{{http_proxy.{proxy}}}}}"));
+    let mut options =
+        Vec::with_capacity(PROXY_ENVIRONMENT_VARIABLES.len() + PROXY_EXEMPTION_VARIABLES.len());
+    for variable in PROXY_ENVIRONMENT_VARIABLES {
+        options.push(ServerProcessOption::Environment {
+            variable: variable.to_string(),
+            value: proxy_url.clone(),
+        });
+    }
+    for variable in PROXY_EXEMPTION_VARIABLES {
+        options.push(ServerProcessOption::Environment {
+            variable: variable.to_string(),
+            value: String::new(),
+        });
+    }
+    options
+}
+
 #[given(expr = "HTTP proxy {string} is running")]
 async fn given_http_proxy_is_running(world: &mut ScenarioWorld, name: String) {
-    start_http_proxy(world, name, None).await;
+    start_http_proxy(world, name, ProxyConduct::Carries, None).await;
+}
+
+/// A proxy that records the request each connection opens with and holds the connection without
+/// ever answering it, as one whose upstream stopped answering would.
+#[given(expr = "HTTP proxy {string} is running and never answers")]
+async fn given_http_proxy_that_never_answers_is_running(world: &mut ScenarioWorld, name: String) {
+    start_http_proxy(world, name, ProxyConduct::NeverAnswers, None).await;
 }
 
 /// A proxy that answers `407` to every request whose `Proxy-Authorization` does not carry these
@@ -82,7 +111,7 @@ async fn given_http_proxy_requiring_credentials_is_running(
     password: String,
 ) {
     let credentials = ProxyCredentials::basic(&user, &password);
-    start_http_proxy(world, name, Some(credentials)).await;
+    start_http_proxy(world, name, ProxyConduct::Carries, Some(credentials)).await;
 }
 
 /// The proxy forwarded a request in absolute form whose request line is exactly this one.
@@ -147,24 +176,28 @@ async fn given_server_process_cluster_with_proxy_environment_is_started(
         "a scenario starts at most one real-process cluster"
     );
     initialize_scenario_identity(world);
-    let proxy_url = expand_placeholders(world, &format!("{{{{http_proxy.{proxy}}}}}"));
-    let mut options = Vec::new();
-    for variable in PROXY_ENVIRONMENT_VARIABLES {
-        options.push(ServerProcessOption::Environment {
-            variable: variable.to_string(),
-            value: proxy_url.clone(),
-        });
-    }
-    for variable in PROXY_EXEMPTION_VARIABLES {
-        options.push(ServerProcessOption::Environment {
-            variable: variable.to_string(),
-            value: String::new(),
-        });
-    }
+    let options = proxy_environment(world, &proxy);
     let started = ServerProcessCluster::start_sized(node_count, &options).await;
     world.server_process_cluster = Some(
         started.unwrap_or_else(|error| panic!("failed to start the real-process cluster: {error}")),
     );
+}
+
+/// A real server whose environment names the proxy in every proxy variable and holds none of the
+/// variables with which ONNX Runtime turns its own telemetry off, so only the server itself can
+/// turn it off. The library would keep its telemetry state in the process's own cache directory.
+#[given(
+    expr = "a nervix-server process is started whose environment names HTTP proxy {string} and \
+            holds no variable that turns ONNX Runtime's telemetry off"
+)]
+async fn given_server_process_with_proxy_and_telemetry_left_to_it_is_started(
+    world: &mut ScenarioWorld,
+    proxy: String,
+) {
+    initialize_scenario_identity(world);
+    let mut options = proxy_environment(world, &proxy);
+    options.push(ServerProcessOption::OnnxRuntimeTelemetryLeftToServer);
+    start_ready_server_process(world, &options).await;
 }
 
 /// Only the child nodes receive the empty certificate paths, so this test can run beside every

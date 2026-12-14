@@ -53,6 +53,9 @@ jobs:
   # ordinary randomized and corpus job only when its task requires that label. Manual runs execute
   # the ordinary properties too. Sanitizer execution stays disabled under the temporary CI policy.
   # Every selected ordinary property remains required, including on reruns.
+  # How many recipes and compilers its builds start at once comes from the sizing owner,
+  # scripts/build_parallelism.py, which measures this runner right before each build starts, and
+  # never from this job: a count here is a global decision for the human under AGENTS.md.
   bolero-random:
     name: bolero-random
     if: (inputs.event-name || github.event_name) != 'pull_request' || contains(fromJSON(inputs.labels-json || '[]'), 'bolero-random')
@@ -143,6 +146,11 @@ jobs:
           KACHE_S3_SECRET_KEY: ${{ secrets.KACHE_EU_BUCKET_SECRET_ACCESS_KEY }}
         run: python3 scripts/kache_remote.py start
 
+      - name: Start recording runner load
+        uses: ./.github/actions/runner-load
+        with:
+          phase: start
+
       - name: Runner diagnostics before Run runner tests and every ordinary Bolero property
         uses: ./.github/actions/runner-diagnostics
         with:
@@ -169,6 +177,13 @@ jobs:
         run: |
           just test-bolero-runner
           just test-bolero
+
+      - name: Publish runner load
+        if: always()
+        uses: ./.github/actions/runner-load
+        with:
+          phase: finish
+          artifact-name: runner-load-bolero-random
 
       - name: Publish kache cache
         if: always()
@@ -202,6 +217,9 @@ jobs:
             ${{ runner.temp }}/kache-build-report
           if-no-files-found: warn
 
+  # How many recipes and compilers its builds start at once comes from the sizing owner,
+  # scripts/build_parallelism.py, which measures this runner right before each build starts, and
+  # never from this job: a count here is a global decision for the human under AGENTS.md.
   bolero-fuzz:
     name: bolero-fuzz (${{ matrix.shard }} of ${{ strategy.job-total }})
     # Temporary CI policy: re-enabling execution requires an explicit user decision.
@@ -310,6 +328,9 @@ jobs:
         run: |
           python3 scripts/record_runner_load.py "${RUNNER_TEMP}/runner-load.csv" "${RUNNER_TEMP}/runner-load.md" > "${RUNNER_TEMP}/runner-load.log" 2>&1 &
           echo "$!" > "${RUNNER_TEMP}/runner-load.pid"
+          # Every later step appends each decision of scripts/build_parallelism.py here.
+          : > "${RUNNER_TEMP}/build-parallelism.log"
+          echo "NERVIX_PARALLELISM_RECORD=${RUNNER_TEMP}/build-parallelism.log" >> "${GITHUB_ENV}"
 
       - name: Runner diagnostics before Install pinned cargo-bolero
         uses: ./.github/actions/runner-diagnostics
@@ -335,9 +356,6 @@ jobs:
           label: prepare-this-shard-s-declared-server-harnesses
 
       - name: Prepare this shard's declared server harnesses
-        env:
-          # One Cargo build job bounds the instrumented server build's compiler memory.
-          CARGO_BUILD_JOBS: "1"
         run: just prepare-bolero-shard ${{ matrix.shard }}/${{ strategy.job-total }}
 
       # The cache the build filled is published before the run starts: the run's outcome cannot lose
@@ -373,6 +391,7 @@ jobs:
           if [[ -f "${RUNNER_TEMP}/runner-load.md" ]]; then
             cat "${RUNNER_TEMP}/runner-load.md" >> "${GITHUB_STEP_SUMMARY}"
           fi
+          python3 scripts/build_parallelism.py summary "${RUNNER_TEMP}/build-parallelism.log" >> "${GITHUB_STEP_SUMMARY}"
 
       # The combining job needs only the records and each shard's aggregate report; raw and merged
       # profiles and per-target reports stay in the shard's full coverage artifact.
@@ -415,6 +434,7 @@ jobs:
             ${{ runner.temp }}/runner-load.csv
             ${{ runner.temp }}/runner-load.md
             ${{ runner.temp }}/runner-load.log
+            ${{ runner.temp }}/build-parallelism.log
           if-no-files-found: warn
 
       - name: Publish kache cache

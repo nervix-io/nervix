@@ -103,6 +103,13 @@ path = "crates/client-core/src/restore.rs"
 reason = "The client is not a node and has no executor; it measures and digests the archive on its own process's blocking pool before it uploads it."
 
 [[permission]]
+bound = "One open and one sequential read of the archive the client built, in upload-chunk buffers, for each attempt of an upload."
+items = ["task::spawn_blocking"]
+owner = "The Rust client's resource upload."
+path = "crates/client-core/src/upload.rs"
+reason = "The client is not a node and has no executor; it reads the archive it streams on its own process's blocking pool, through the boundary, so a simulated host finishes each read inside the step that awaits it."
+
+[[permission]]
 bound = "One thread for the life of the command, printing the lines a bounded channel delivers."
 items = ["task::spawn_blocking"]
 owner = "The CLI's event printer."

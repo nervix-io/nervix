@@ -3,8 +3,8 @@
 //! Layer: data plane.
 //! Owns: the one inference implementation every inferencer runs, with or without `STATE`: native
 //! sessions, tensor conversion at the Arrow boundary, branch-owned explicit state, safe
-//! diagnostics, and the startup probe of what the process's ONNX Runtime library reports about
-//! itself.
+//! diagnostics, the startup probe of what the process's ONNX Runtime library reports about
+//! itself, and the switch that keeps the library's own telemetry off.
 //! Depends on: typed tensor plans, Arrow batches, the bounded executor and ONNX Runtime.
 //! Must not know: semantic Models, graph validation or placement decisions.
 
@@ -166,6 +166,38 @@ pub(super) enum InferencerError {
 
 const PACKAGED_ONNX_RUNTIME: &str = "/usr/local/lib/libonnxruntime.so";
 
+/// ONNX Runtime's own telemetry, which every Nervix process keeps off.
+///
+/// The official ONNX Runtime builds send telemetry to Microsoft by default. On Linux and macOS the
+/// library starts an uploader when a process first loads it. The uploader sends a report about the
+/// machine over HTTPS and keeps a device identifier and a queue of unsent events under the user's
+/// cache directory, and the library's exit handler waits, without a limit, for an upload that has
+/// not finished. One environment variable, read once when the library first loads, keeps all of
+/// it from starting. The library's API switch, which the environment builder also turns off, only
+/// mutes some events and leaves the uploader running.
+pub struct OnnxRuntimeTelemetry;
+
+impl OnnxRuntimeTelemetry {
+    /// The environment variable ONNX Runtime reads for its telemetry.
+    const SWITCH: &str = "ORT_DISABLE_TELEMETRY";
+    /// The value of [`Self::SWITCH`] that keeps the library's uploader from starting.
+    const OFF: &str = "1";
+
+    /// Keeps ONNX Runtime's telemetry off for the rest of this process, whatever value of the
+    /// switch the process was started with.
+    ///
+    /// # Safety
+    ///
+    /// The process has no thread but the caller's. Changing the environment while another thread
+    /// reads it, as any thread may through the C library, is undefined behaviour, so a process
+    /// entry point calls this as its first step.
+    pub unsafe fn disable_before_any_thread() {
+        // SAFETY: the caller guarantees that no other thread exists to read or write the
+        // environment while it changes.
+        unsafe { std::env::set_var(Self::SWITCH, Self::OFF) };
+    }
+}
+
 /// Why the shared environment cannot serve an inference session.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum OnnxEnvironmentError {
@@ -236,9 +268,12 @@ pub(crate) fn onnx_environment() -> error_stack::Result<&'static Environment, On
             let builder = ort::init_from(&library).map_err(|error| {
                 Report::new(error).change_context(OnnxEnvironmentError::LoadLibrary { library })
             })?;
+            // `ort` turns the library's telemetry events on unless told otherwise; the process
+            // already kept the uploader from starting (`OnnxRuntimeTelemetry`).
             ONNX_ENVIRONMENT.get_or_init(|| {
                 builder
                     .with_logger(StdArc::new(report_native_diagnostic))
+                    .with_telemetry(false)
                     .build()
             })
         }
