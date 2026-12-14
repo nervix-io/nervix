@@ -274,11 +274,18 @@ impl TransportState {
         if fault.node != *node || fault.request != request {
             return;
         }
-        let taken = self._link_faults.armed.compare_and_swap(&armed, None);
-        let taken_this_arm = match (taken.as_ref(), armed.as_ref()) {
-            (Some(taken), Some(armed)) => StdArc::ptr_eq(taken, armed),
-            _ => false,
-        };
+        // Take exactly this arm, unless another request took it or a later arm replaced it first.
+        let mut taken_this_arm = false;
+        self._link_faults.armed.rcu(|current| {
+            taken_this_arm = false;
+            match current {
+                Some(current) if StdArc::ptr_eq(current, fault) => {
+                    taken_this_arm = true;
+                    None
+                }
+                other => other.clone(),
+            }
+        });
         if !taken_this_arm {
             return;
         }

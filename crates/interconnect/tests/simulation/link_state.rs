@@ -624,10 +624,13 @@ fn dials_towards_a_refusing_peer(run: ScenarioRun) -> Result<(), SimulationError
             async move {
                 // The host listens on nothing, so every dial is refused, for as long as the
                 // client counts its dials.
-                nervix_primitives::time::timeout(Duration::from_secs(80), done.wait_for(|done| *done))
-                    .await
-                    .assured("the client finishes counting within the simulated deadline")
-                    .assured("the client's signal stays published");
+                nervix_primitives::time::timeout(
+                    Duration::from_secs(80),
+                    done.wait_for(|done| *done),
+                )
+                .await
+                .assured("the client finishes counting within the simulated deadline")
+                .assured("the client's signal stays published");
                 finished.send_modify(|count| {
                     *count = count.checked_add(1).assured("the fixture has two hosts");
                 });
