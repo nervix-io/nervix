@@ -129,8 +129,8 @@ impl MemberLinks {
             .retain(|node, publication| keep(node) || publication.receiver_count() > 0);
     }
 
-    /// How many members' links are published, for the checks of the owner.
-    #[cfg(test)]
+    /// How many members' links are published, for the owner tests and the Shuttle checks.
+    #[cfg(all(test, not(feature = "turmoil")))]
     pub(crate) fn published(&self) -> usize {
         self.members.len()
     }

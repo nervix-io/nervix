@@ -12,8 +12,9 @@
     nervix::layer(harness, reason = "owns scenario interconnect link breaks")
 )]
 
+use ahash::RandomState;
 use nervix_models::ClusterNodeName;
-use nervix_primitives::sync::CancellationToken;
+use nervix_primitives::{collections::DashMap, sync::CancellationToken};
 
 use super::FaultInjection;
 
@@ -26,8 +27,15 @@ pub enum LinkBreakRequest {
     DomainClockProgress,
 }
 
+/// One-shot link breaks under the next request of one kind sent to a node, each keeping whether a
+/// sender took it and its link broke, so a scenario proves the break happened.
+#[derive(Debug, Default)]
+pub(super) struct LinkBreaks {
+    breaks: DashMap<LinkBreakKey, LinkBreak, RandomState>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub(super) struct LinkBreakKey {
+struct LinkBreakKey {
     receiver: ClusterNodeName,
     request: LinkBreakRequest,
 }
@@ -35,7 +43,7 @@ pub(super) struct LinkBreakKey {
 /// Whether a link break is still armed, or which sender took it: the sender's transport cancels
 /// the token once the link broke.
 #[derive(Debug, Clone)]
-pub(super) enum LinkBreak {
+enum LinkBreak {
     Armed,
     Taken(CancellationToken),
 }
@@ -46,6 +54,7 @@ impl FaultInjection {
     pub fn break_link_under_next(&self, receiver: ClusterNodeName, request: LinkBreakRequest) {
         self.inner
             .link_breaks
+            .breaks
             .insert(LinkBreakKey { receiver, request }, LinkBreak::Armed);
     }
 
@@ -57,6 +66,7 @@ impl FaultInjection {
         };
         self.inner
             .link_breaks
+            .breaks
             .get(&key)
             .is_some_and(|link_break| match &*link_break {
                 LinkBreak::Armed => false,
@@ -75,7 +85,7 @@ impl FaultInjection {
             receiver: receiver.clone(),
             request,
         };
-        let mut link_break = self.inner.link_breaks.get_mut(&key)?;
+        let mut link_break = self.inner.link_breaks.breaks.get_mut(&key)?;
         let LinkBreak::Armed = *link_break else {
             return None;
         };
