@@ -187,9 +187,8 @@ module RubySuite
           NX::OpenRefusal::SCHEMA_MISMATCH => 6,
           NX::OpenRefusal::TOO_MANY_ENDPOINTS => 7,
           NX::OpenRefusal::SESSION_CAPACITY_EXHAUSTED => 8,
-          NX::OpenRefusal::NODE_CAPACITY_EXHAUSTED => 9,
-          NX::OpenRefusal::INVALID_LIMITS => 10,
-          NX::OpenRefusal::IN_TRANSACTION => 11,
+          NX::OpenRefusal::INVALID_LIMITS => 9,
+          NX::OpenRefusal::IN_TRANSACTION => 10,
         },
         NX::ReopenReason => {
           NX::ReopenReason::DOMAIN_STOPPED => 1,

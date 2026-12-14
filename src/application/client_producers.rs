@@ -29,18 +29,33 @@ mod link;
 use std::num::NonZeroU64;
 
 use bytes::Bytes;
-use nervix_interconnect::{HandlerRegistrationError, PoolClass, Transport};
+use nervix_interconnect::{HandlerRegistrationError, Transport};
 use nervix_models::{
     ClientProducerDescription, ClientProducerLimits, ClientProducerRefusal, ClusterNodeName,
     DomainName, IngestorName, SchemaField, UserName,
 };
 
-use self::link::{ForwardedProducer, ProducerLinks};
+use self::link::{ClientProducerLinkItem, ForwardedProducer, ProducerLinks};
 pub(in crate::application) use self::link::{OwnerShare, OwnerShares};
+use super::client_link_bounds::ClientLinkBounds;
 use crate::runtime::{
     ClientProducerEvents, ClientProducerHandle, ClientProducerOpenRequest, ClientProducerRetention,
     ClientSubmissionId, OpenedClientProducer, Runtime,
 };
+
+/// The largest batch one forwarded `Submit` frame carries within a frame bound of `frame_bytes`,
+/// or `None` when the bound cannot hold the frame's envelope and a byte of batch beside it.
+pub(in crate::application) fn largest_forwarded_batch_within(
+    frame_bytes: u64,
+) -> Option<NonZeroU64> {
+    ClientProducerLinkItem::largest_batch_within(frame_bytes)
+}
+
+/// The smallest frame bound that carries a forwarded batch: a `Submit` frame's envelope and one
+/// byte of batch beside it.
+pub(in crate::application) fn smallest_forwarded_batch_frame() -> NonZeroU64 {
+    ClientProducerLinkItem::smallest_submit_frame()
+}
 
 /// What a session asks for when it opens a producer.
 pub(in crate::application) struct ProducerOpen {
@@ -129,29 +144,33 @@ pub(in crate::application) struct ClientProducerRouter {
     local_node: ClusterNodeName,
     links: ProducerLinks,
     settings: nervix_models::ClientLinkCapabilities,
+    /// The largest batch this node grants a producer another node forwards to it.
+    largest_received_batch: NonZeroU64,
 }
 
 impl ClientProducerRouter {
+    /// The router of a node whose link frames carry what `bounds` says within its relay bounds.
     pub(in crate::application) fn new(
         runtime: Runtime,
         interconnect: Transport,
         local_node: ClusterNodeName,
         settings: nervix_models::ClientLinkCapabilities,
+        bounds: ClientLinkBounds,
     ) -> Self {
         // The transport encodes a link's frames with this node's executor, within its relay
-        // pool's payload limit.
-        let relay_encoded_bytes = PoolClass::Relay.payload_limit(runtime.executor());
+        // encoded limit.
         let links = ProducerLinks::new(
             interconnect,
             local_node.clone(),
             settings,
-            relay_encoded_bytes,
+            bounds.largest_sent_batch(),
         );
         Self {
             runtime,
             local_node,
             links,
             settings,
+            largest_received_batch: bounds.largest_received_batch(),
         }
     }
 
@@ -161,7 +180,12 @@ impl ClientProducerRouter {
         &self,
         interconnect: &Transport,
     ) -> error_stack::Result<(), HandlerRegistrationError> {
-        link::serve_owner_links(interconnect, self.runtime.clone(), self.settings)
+        link::serve_owner_links(
+            interconnect,
+            self.runtime.clone(),
+            self.settings,
+            self.largest_received_batch,
+        )
     }
 
     /// Attaches a producer to the client ingestor `owner` executes.
