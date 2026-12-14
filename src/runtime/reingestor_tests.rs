@@ -137,7 +137,6 @@ async fn reingestor_parametrized_entrypoint_splits_precomputed_keys_with_arrow_f
         IngestorRouteTemplate {
             branch: template,
             ack_boundary: BranchAckBoundary::Reingestor(AckMode::Attached),
-            branch_limit: None,
             flush_policy: RuntimeFlushPolicy::Immediate {
                 minimum: nervix_models::DataPlaneSettings::default().immediate_flush_minimum(),
             },
@@ -456,7 +455,6 @@ async fn reingestor_parametrized_entrypoint_reuses_existing_branches() {
         template: IngestorRouteTemplate {
             branch: template.clone(),
             ack_boundary: BranchAckBoundary::Reingestor(AckMode::Detached),
-            branch_limit: None,
             flush_policy: RuntimeFlushPolicy::Immediate {
                 minimum: nervix_models::DataPlaneSettings::default().immediate_flush_minimum(),
             },
@@ -500,6 +498,7 @@ async fn reingestor_parametrized_entrypoint_reuses_existing_branches() {
                 ingestor: &named("tenant_partition"),
                 template: &template,
                 domain_clock: &domain_clock,
+                enforced_stop: None,
             },
             &mut instances,
             prepared,
@@ -631,7 +630,6 @@ async fn reingestor_propagates_attached_ack_into_parametrized_entrypoint() {
                 partition_transition: None,
             },
             ack_boundary: BranchAckBoundary::Reingestor(AckMode::Attached),
-            branch_limit: None,
             flush_policy: RuntimeFlushPolicy::Immediate {
                 minimum: nervix_models::DataPlaneSettings::default().immediate_flush_minimum(),
             },

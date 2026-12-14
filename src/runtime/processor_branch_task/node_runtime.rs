@@ -1,0 +1,1304 @@
+//! The recurring supervisor of a scheduled processor unit.
+//!
+//! Layer: data plane.
+//!
+//! - **Owns.** Taking processor input and commands in order, following branch decisions, and
+//!   supervising branch tasks.
+//! - **Depends on.** Processor branch state, relay interactions and partition ownership.
+//! - **Must not know.** Plexus text, connector protocols or placement computation.
+
+#![cfg_attr(
+    nervix_lint,
+    nervix::layer(data_plane, reason = "owns the data plane boundary declared above")
+)]
+
+use super::*;
+
+#[cfg_attr(
+    nervix_lint,
+    nervix::context(
+        recurring,
+        reason = "the installed processor supervisor dispatches every batch and maintenance poll"
+    )
+)]
+pub(in crate::runtime) async fn run_processor_node_runtime(
+    context: ProcessorRuntimeContext,
+    template: BranchTemplate,
+    inputs: Vec<(RelayName, RelayRuntimeFanIn)>,
+    shutdown_rx: watch::Receiver<bool>,
+    channels: ProcessorNodeChannels,
+    restored_handoffs: Vec<ProcessorBranchHandoff>,
+    expiration_scan_interval: Duration,
+) {
+    let ProcessorNodeChannels {
+        commands: command_rx,
+        mut reads,
+        mut claim_reports,
+    } = channels;
+    let ProcessorRuntimeContext {
+        runtime_handle,
+        domain,
+    } = context;
+    // Builds that wait for capacity go on on tasks of their own, which share the template rather
+    // than copy it.
+    let mut template = Arc::new(template);
+    let processor = template.owner.node.identifier.clone();
+    let domain_clock = match nervix_primitives::expect_lint!(
+        nervix::lifecycle_call,
+        "this task or branch transition attaches its retained domain clock before executing in \
+         the selected lifetime",
+        runtime_handle.bind_domain_clock(&domain)
+    ) {
+        Ok(clock) => clock,
+        Err(error) => {
+            runtime_handle.events().report_error(format!(
+                "processor '{}' in domain '{}' could not bind its clock: {error:#}",
+                processor.as_str(),
+                domain.as_str(),
+            ));
+            return;
+        }
+    };
+    let ownership_entity = DomainNodeRef::node_in(
+        domain.clone(),
+        template.owner.node.kind,
+        ModelName::from(&processor),
+    );
+    let ownership_freeze = nervix_primitives::expect_lint!(
+        nervix::lifecycle_call,
+        "this task binds its exact ownership freeze publication before entering its recurring loop",
+        OwnershipHandoffFreezeWatch::for_unit(
+            &runtime_handle,
+            DomainNodeUnitRef::new(ownership_entity.clone(), template.owner.unit),
+        )
+    );
+    if template.parametrizer.is_none() {
+        runtime_handle.register_branch_lifecycle_metrics(&domain, None);
+    }
+    #[cfg_attr(
+        nervix_lint,
+        expect(
+            nervix::branch_inversion,
+            reason = "processor or generator bookkeeping independently tracks branches; use branch-owned parts or the partition table in https://app.clickup.com/t/86bd1z1bj"
+        )
+    )]
+    let mut instances = ProcessorBranches::new();
+    let mut last_persisted_lru_lsm = 0;
+    // The task restores its branches before it takes any input. Until one attempt installs every
+    // branch, its input stays queued in its relays, so no record starts a new lifetime for a branch
+    // the restore would resume. An attempt that makes progress keeps every command waiting behind
+    // it; one that waits for a CPU permit, or for room in a memory class, keeps
+    // its place in line while the task answers its commands as unrestored.
+    let restore_context = ProcessorRuntimeContext::new(runtime_handle.clone(), domain.clone());
+    let mut pending_restore = Some(PendingProcessorBranchRestore::new(
+        restored_handoffs,
+        runtime_handle.inner.data_plane,
+        runtime_handle.inner.connector_host.retry,
+    ));
+    let mut restore_attempt = None::<ProcessorBranchRestoreAttempt>;
+    let quiesce_counters = nervix_primitives::expect_lint!(
+        nervix::lifecycle_call,
+        "task startup installs and retains the exact node quiesce counters before processing input",
+        runtime_handle.unit_quiesce_counters(&domain, template.owner.clone())
+    );
+    let interaction_inputs = inputs
+        .into_iter()
+        // Processor collection is branch-local and paced by the domain clock. The outer relay
+        // interaction therefore delivers each dequeued batch unchanged.
+        .map(|(relay, receiver)| RelayInteractionInput::immediate(relay, receiver))
+        .collect();
+    let mut interaction = RelayInteraction::with_commands(
+        interaction_inputs,
+        shutdown_rx,
+        // Branch tasks own processor state and output buffers, so they remain the force-flush
+        // participants. The supervisor only drains and dispatches relay input.
+        None,
+        Some(quiesce_counters),
+        command_rx,
+    )
+    .verified("the registry validated these processor inputs before the node was started");
+    let mut next_expiration_scan = Instant::now() + expiration_scan_interval;
+    let mut next_lru_snapshot = Instant::now() + runtime_handle.state_snapshot_interval();
+    let mut reset_fence = template
+        .wasm_state_reset
+        .clone()
+        .filter(|reset| reset.phase() == nervix_models::WasmStateResetPhase::Publishing);
+    let mut prepared_reset = None::<PreparedWasmStateReset>;
+    let mut moves = None::<ProcessorPartitionMoves>;
+    // The first batch of a key the unit had not seen, waiting for its branch's build, which goes on
+    // beside the unit's reads, its maintenance and its running steps; every other event follows it.
+    let mut pending_build = None::<PendingBranchBuild>;
+    // The heavy lifecycle steps that run on tasks of their own beside this loop.
+    let mut steps = UnitSteps::new();
+    // The one event that waits for what came before it: an event that follows a new key's build, a
+    // batch whose branch a step changes or that a step holds back, or a command that needs what a
+    // running step holds. While one waits the loop takes nothing further from its relays or its
+    // commands, so nothing overtakes it. It is tried again once the unit has made progress since.
+    let mut waiting = None::<ParkedEvent>;
+    // How many steps and builds have ended, so a waiting event is tried again only after one did.
+    let mut progress = 0_u64;
+    // The end a stop, a handoff or a drop asked for, taken once every running step has ended and no
+    // event waits.
+    let mut ending = None::<UnitEnding>;
+    // Whether the unit restored its branches or began a key's branch since it was last within its
+    // branch limit: it then evicts down to the limit before it takes more input.
+    let mut eviction_due = false;
+    let mut owner_removal_due = false;
+    let mut branch_changes = template.parametrizer.as_ref().and_then(|parametrizer| {
+        runtime_handle.branch_partition_changes(&domain, parametrizer, template.owner.unit)
+    });
+    let mut reads_open = true;
+    loop {
+        nervix_primitives::task::consume_budget().await;
+        // The observation registers for the freeze's next change before it is read, so a frozen
+        // unit waits for that change rather than polling it.
+        let freeze = ownership_freeze.observe();
+        let ownership_frozen = freeze.is_frozen();
+        let now = match domain_clock.snapshot() {
+            Ok(snapshot) => Some(snapshot.now()),
+            Err(error) => {
+                // The clock of a domain whose stop ended it stops before its tasks end, so the
+                // processor ends with it once its running steps have, and each branch reports what
+                // it could not publish. Any other loss of the clock is a failure.
+                if ending.is_none() {
+                    if !error.current_context().is_stopped() {
+                        runtime_handle.events().report_error(format!(
+                            "processor '{}' in domain '{}' lost its clock: {error:#}",
+                            processor.as_str(),
+                            domain.as_str(),
+                        ));
+                    }
+                    ending = Some(UnitEnding::Stopped);
+                }
+                None
+            }
+        };
+        // A stop, a handoff or a drop is taken once every step it waits for has ended.
+        if ending.is_some() && steps.is_idle() && waiting.is_none() {
+            break;
+        }
+        let mut did_scheduled_work = false;
+        if let Some(restore) = pending_restore.as_ref()
+            && restore_attempt.is_none()
+            && Instant::now() >= restore.retry_at()
+        {
+            restore_attempt = Some(nervix_primitives::expect_lint!(
+                nervix::lifecycle_call,
+                "the processor task begins an attempt to restore its branch lifetimes at start \
+                 and again only after a failed attempt's backoff",
+                restore.begin(&restore_context, &template)
+            ));
+        }
+        let restore_progress = match restore_attempt.as_mut() {
+            Some(attempt) => Some(
+                nervix_primitives::expect_lint!(
+                    nervix::lifecycle_call,
+                    "the processor task builds the branch lifetimes it restores before it accepts \
+                     input, and answers nothing while the build makes progress",
+                    attempt.run_until_waiting()
+                )
+                .await,
+            ),
+            None => None,
+        };
+        if let Some(AttemptProgress::Ended) = restore_progress {
+            let attempt = restore_attempt
+                .take()
+                .verified("the attempt whose build just ended is the one in progress");
+            let restore = pending_restore
+                .as_mut()
+                .verified("an attempt is in progress only while its restore is pending");
+            let installed = nervix_primitives::expect_lint!(
+                nervix::lifecycle_call,
+                "the processor task installs the branch lifetimes it restored before it accepts \
+                 input, and a failed attempt retries only after its backoff",
+                restore.finish(
+                    attempt,
+                    &restore_context,
+                    &template,
+                    &mut instances,
+                    &mut last_persisted_lru_lsm,
+                )
+            );
+            match installed {
+                Ok(()) => {
+                    pending_restore = None;
+                    // A unit over its branch limit evicts its least recently active branches
+                    // before it takes input: the eviction below starts at once.
+                    eviction_due = template.parametrizer.is_none();
+                    if let (Some(transition), Some(reports)) =
+                        (template.partition_transition.clone(), claim_reports.clone())
+                    {
+                        // Each claim parks one batch of its key's input; a unit parks no more than
+                        // its input relay's owner buffers.
+                        let capacity = match template.relays.get(&template.root_relay) {
+                            Some(relay) => relay.services.owner_capacity(),
+                            None => 1,
+                        };
+                        moves = Some(nervix_primitives::expect_lint!(
+                            nervix::lifecycle_call,
+                            "a unit in a partition transition begins its moves once, after its \
+                             restore installed its branches",
+                            ProcessorPartitionMoves::begin(
+                                &runtime_handle,
+                                &domain,
+                                &template,
+                                transition,
+                                &instances,
+                                reports,
+                                capacity,
+                            )
+                        ));
+                    }
+                }
+                Err(error) => {
+                    warn!(
+                        domain = domain.as_str(),
+                        processor = processor.as_str(),
+                        error = %format_args!("{error:#}"),
+                        "failed to restore processor branches; their input waits for the next attempt"
+                    );
+                }
+            }
+            did_scheduled_work = true;
+        }
+        if owner_removal_due
+            && pending_restore.is_none()
+            && pending_build.is_none()
+            && !steps.branch_step_runs()
+            && !steps.visits_whole_unit()
+        {
+            if let Some(parametrizer) = template.parametrizer.as_ref() {
+                // The lifecycle snapshot keeps incarnation metadata beside each key. Consume it
+                // while stops mutate the live registry; no second branch-key list is needed.
+                let entries = instances.snapshot_entries();
+                let stale = entries.into_iter().filter_map(|entry| {
+                    let key = entry.key;
+                    let branch_key = key.as_ref()?;
+                    let current = runtime_handle
+                        .entrypoint_branch_incarnation(&domain, parametrizer, branch_key)
+                        .ok()?;
+                    // The owner can move the lifetime to another partition before that
+                    // partition's processor claims the state. Retain the old handle while any
+                    // published owner view still holds this incarnation, including a draining
+                    // old view. An eviction has no such owner and can be removed here.
+                    if current.is_none()
+                        && let Some(transition) = template.partition_transition.as_ref()
+                        && transition.misplaces(&key)
+                        && runtime_handle.branch_partition_views_hold_incarnation(
+                            &domain,
+                            parametrizer,
+                            transition,
+                            branch_key,
+                            entry.incarnation,
+                        ) != Some(false)
+                    {
+                        return None;
+                    }
+                    (current != Some(entry.incarnation)).then_some(key)
+                });
+                begin_owner_removals(
+                    &restore_context,
+                    &template,
+                    stale,
+                    &mut instances,
+                    &mut steps,
+                );
+                if let Some(moves) = moves.as_mut() {
+                    moves.retain_held(&instances);
+                }
+            }
+            owner_removal_due = false;
+            did_scheduled_work = true;
+        }
+        // A unit that restored its branches or began a key's branch, and is over its branch limit,
+        // stops its least recently active branches as a step and takes no input until they have
+        // stopped. One step changes single branches at a time, a checkpoint visits every branch,
+        // and a pending build's lifetime was allocated from the branch registry, so the eviction
+        // waits for each of them.
+        if template.parametrizer.is_some() {
+            eviction_due = false;
+        }
+        if eviction_due && !over_branch_limit(&template, &instances) {
+            eviction_due = false;
+        }
+        if eviction_due
+            && let Some(max_branches) = template.branch_max_branches
+            && pending_restore.is_none()
+            && pending_build.is_none()
+            && !steps.branch_step_runs()
+            && !steps.visits_whole_unit()
+            && begin_eviction(
+                &restore_context,
+                &template,
+                max_branches,
+                &mut instances,
+                &mut steps,
+            )
+        {
+            if let Some(moves) = moves.as_mut() {
+                moves.retain_held(&instances);
+            }
+            did_scheduled_work = true;
+        }
+        // An expiry scan changes the branch registry, which a pending build's lifetime was
+        // allocated from, so it waits for the build, and for a running step that changes single
+        // branches or visits every branch.
+        if let Some(now) = now
+            && pending_restore.is_none()
+            && pending_build.is_none()
+            && !steps.branch_step_runs()
+            && !steps.visits_whole_unit()
+            && ending.is_none()
+            && !ownership_frozen
+            && Instant::now() >= next_expiration_scan
+        {
+            if template.parametrizer.is_none()
+                && let Some(branch_ttl) = template.branch_ttl
+            {
+                begin_expiry(
+                    &restore_context,
+                    &template,
+                    now,
+                    branch_ttl,
+                    &mut instances,
+                    &mut steps,
+                );
+                if let Some(moves) = moves.as_mut() {
+                    moves.retain_held(&instances);
+                }
+            } else if template.parametrizer.is_some() {
+                // A holding unit can keep a moved key while the parametrizer's current
+                // partition owns its lifetime. That other partition's publication does
+                // not wake this unit, so check it on the maintenance cadence too.
+                owner_removal_due = true;
+            }
+            next_expiration_scan = Instant::now() + expiration_scan_interval;
+            did_scheduled_work = true;
+        }
+        if let Some(moves) = moves.as_mut()
+            && moves
+                .next_retry()
+                .is_some_and(|retry_at| Instant::now() >= retry_at)
+        {
+            moves.retry_due(&runtime_handle, &domain, &template);
+            did_scheduled_work = true;
+        }
+        // A reset offers and confirms the branch lifecycle it changes itself, from its preparation
+        // until it is complete, so the unit takes no lifecycle snapshot of its own meanwhile.
+        let snapshots_lifecycle =
+            pending_restore.is_none() && prepared_reset.is_none() && steps.reset_scope().is_none();
+        if snapshots_lifecycle && Instant::now() >= next_lru_snapshot {
+            if let Err(error) = nervix_primitives::expect_lint!(
+                nervix::lifecycle_call,
+                "explicit checkpoint cadence or terminal teardown captures one branch lifecycle \
+                 generation; the record path does not invoke it",
+                persist_branch_lru_snapshot(
+                    &runtime_handle,
+                    &domain,
+                    &template,
+                    &instances,
+                    &mut last_persisted_lru_lsm,
+                )
+            ) {
+                warn!(
+                    domain = domain.as_str(),
+                    processor = processor.as_str(),
+                    error = %format_args!("{error:#}"),
+                    "failed to persist processor branch lru snapshot"
+                );
+            }
+            next_lru_snapshot = Instant::now() + runtime_handle.state_snapshot_interval();
+            did_scheduled_work = true;
+        }
+        if did_scheduled_work {
+            continue;
+        }
+
+        let maintenance_timeout = if ownership_frozen {
+            // A frozen unit does no maintenance. Its freeze's change wakes it to look again.
+            None
+        } else if restore_attempt.is_some() {
+            // The attempt's own progress wakes the task, and nothing else falls due while its
+            // restore is pending.
+            None
+        } else {
+            // Only maintenance the unit can do now falls due. A due wake comes before the unit's
+            // input, so a deadline it could not act on would keep it from taking any. The end of a
+            // build, a step, a reset or the unit wakes the task for the rest: the expiry scan
+            // waits for a build, a step that changes single branches or visits every branch, and
+            // the unit's end, and the lifecycle snapshot waits for a reset.
+            let restore_retry = pending_restore
+                .as_ref()
+                .map(PendingProcessorBranchRestore::retry_at);
+            let expiry_scan = (pending_restore.is_none()
+                && pending_build.is_none()
+                && !steps.branch_step_runs()
+                && !steps.visits_whole_unit()
+                && ending.is_none())
+            .then_some(next_expiration_scan);
+            let lifecycle_snapshot = snapshots_lifecycle.then_some(next_lru_snapshot);
+            let claim_retry = moves.as_ref().and_then(ProcessorPartitionMoves::next_retry);
+            [restore_retry, expiry_scan, lifecycle_snapshot, claim_retry]
+                .into_iter()
+                .flatten()
+                .min()
+                .map(|due| {
+                    due.checked_duration_since(Instant::now())
+                        .unwrap_or(Duration::ZERO)
+                })
+        };
+        let wake = match maintenance_timeout {
+            Some(timeout) => match nervix_primitives::expect_lint!(
+                nervix::undeclared_timer,
+                "Rechecks a failed branch restore or partition claim alongside branch maintenance. https://app.clickup.com/t/86bd9guq8",
+                RuntimeWake::after(timeout)
+            ) {
+                Ok(wake) => wake,
+                Err(error) => {
+                    runtime_handle.events().report_error(format!(
+                        "processor '{}' in domain '{}' could not schedule its next maintenance \
+                         scan: {error:#}",
+                        processor.as_str(),
+                        domain.as_str(),
+                    ));
+                    break;
+                }
+            },
+            None => RuntimeWake::never(),
+        };
+        // A pending restore keeps new input in the relays. A handover captures a finite cut of
+        // that input and waits to drain it until the restore has installed its branches. A unit
+        // whose parked input fills its bound also pauses input, as do steps that hold input back
+        // and due evictions to the branch limit.
+        let restoring = pending_restore.is_some();
+        let parked_full = match moves.as_ref() {
+            Some(moves) => moves.is_full(),
+            None => false,
+        };
+        let receive_input = !restoring
+            && pending_build.is_none()
+            && !parked_full
+            && !steps.pauses_input()
+            && !eviction_due;
+        // While an event waits, or the unit ends, nothing further is taken from the relays or the
+        // commands. Dropping the interaction's wait loses nothing: what it collected and every
+        // pending command stay in the interaction for its next call.
+        let takes_events = waiting.is_none() && ending.is_none();
+        let command_drain = |command: &ProcessorNodeCommand| {
+            let drain = command.input_drain(restoring);
+            #[cfg(feature = "testing")]
+            if drain == RelayCommandDrain::Deferred {
+                runtime_handle
+                    .inner
+                    .fault_injection
+                    .record_processor_restore_input_drain(&domain, &template.owner.node);
+            }
+            drain
+        };
+        let event = match waiting.take() {
+            Some(parked) if parked.at != progress => UnitEvent::Resumed(parked.event),
+            parked => {
+                waiting = parked;
+                nervix_primitives::select! {
+                    biased;
+                    read = reads.recv(), if reads_open => UnitEvent::Read(read),
+                    done = steps.next_done(), if !steps.is_idle() && pending_build.is_none() => {
+                        UnitEvent::Step(done)
+                    }
+                    () = until_restore_progresses(&mut restore_attempt),
+                        if restore_attempt.is_some() => UnitEvent::Progressed,
+                    () = freeze.changed(), if ownership_frozen => UnitEvent::Progressed,
+                    () = until_branch_table_change(&mut branch_changes) => UnitEvent::BranchTable,
+                    built = until_built(&mut pending_build), if pending_build.is_some() => {
+                        UnitEvent::Built(built.map(Box::new))
+                    }
+                    next = interaction.next_with_command_drain(wake.clone(), receive_input, command_drain),
+                        if takes_events => UnitEvent::Relay(next),
+                    woke = wake.wait(), if !takes_events => match woke {
+                        Ok(()) => UnitEvent::Progressed,
+                        Err(error) => {
+                            runtime_handle.events().report_error(format!(
+                                "processor '{}' in domain '{}' could not wait for its next \
+                                 maintenance scan: {error:#}",
+                                processor.as_str(),
+                                domain.as_str(),
+                            ));
+                            break;
+                        }
+                    },
+                }
+            }
+        };
+        let taken = match event {
+            UnitEvent::Read(Some(ProcessorUnitRead::SelectStateBranches {
+                selection,
+                response,
+            })) => {
+                SelectedStateBranches::answer(
+                    response,
+                    &instances,
+                    selection,
+                    pending_restore.is_some(),
+                );
+                continue;
+            }
+            UnitEvent::Read(None) => {
+                reads_open = false;
+                continue;
+            }
+            // The runtime ended the step's task as it shut down, and ends this one with it.
+            UnitEvent::Step(None) => continue,
+            UnitEvent::Step(Some(done)) => {
+                progress = progress
+                    .checked_add(1)
+                    .assured("a unit ends fewer than 2^64 steps and builds over its lifetime");
+                match done {
+                    StepDone::Checkpointed(checkpointed) => {
+                        finish_checkpoint(&instances, checkpointed);
+                    }
+                    StepDone::Prepared(prepared) => {
+                        let reset_context = ProcessorWasmStateResetContext::new(
+                            &runtime_handle,
+                            &domain,
+                            &template,
+                        );
+                        let end = reset_context
+                            .finish_prepare(&mut instances, &mut prepared_reset, prepared)
+                            .await;
+                        reset_context
+                            .apply_preparation_end(
+                                &mut instances,
+                                &mut steps,
+                                &mut last_persisted_lru_lsm,
+                                &mut prepared_reset,
+                                &mut reset_fence,
+                                end,
+                            )
+                            .await;
+                    }
+                    StepDone::Confirmed(confirmed) => {
+                        ProcessorWasmStateResetContext::finish_commit(
+                            &mut prepared_reset,
+                            confirmed,
+                        );
+                    }
+                    StepDone::Released(released) => {
+                        nervix_primitives::expect_lint!(
+                            nervix::lifecycle_call,
+                            "a holder releases each key it holds outside its partition once per \
+                             claim",
+                            finish_release(&mut instances, released)
+                        );
+                    }
+                    StepDone::Forgotten(forgotten) => {
+                        nervix_primitives::expect_lint!(
+                            nervix::lifecycle_call,
+                            "a holder forgets each key it holds outside its partition once per \
+                             claim",
+                            finish_forget(&restore_context, &template, &mut instances, forgotten)
+                        );
+                    }
+                    StepDone::Stopped(stopped) => {
+                        finish_branch_stops(&restore_context, &template, &mut instances, stopped);
+                    }
+                }
+                if let Some(moves) = moves.as_mut() {
+                    moves.retain_held(&instances);
+                }
+                continue;
+            }
+            UnitEvent::Progressed => continue,
+            UnitEvent::BranchTable => {
+                owner_removal_due = true;
+                continue;
+            }
+            UnitEvent::Built(built) => {
+                progress = progress
+                    .checked_add(1)
+                    .assured("a unit ends fewer than 2^64 steps and builds over its lifetime");
+                let pending = pending_build
+                    .take()
+                    .verified("the build that just ended is the pending one");
+                let dispatch = ProcessorNodeDispatchContext {
+                    runtime_handle: &runtime_handle,
+                    domain: &domain,
+                    template: &template,
+                    domain_clock: &domain_clock,
+                };
+                let branches = instances.len();
+                nervix_primitives::expect_lint!(
+                    nervix::lifecycle_call,
+                    "a key's first batch installs the branch built for it once",
+                    pending.finish(&dispatch, &mut instances, built.map(|built| *built))
+                )
+                .await;
+                // The key's branch, once its build succeeded, may take the unit over its limit.
+                if template.parametrizer.is_none() && instances.len() > branches {
+                    eviction_due = template.parametrizer.is_none();
+                }
+                continue;
+            }
+            UnitEvent::Relay(Err(failure)) => {
+                runtime_handle.handle_internal_processor_error_for_acks(
+                    &domain,
+                    template.owner.node.kind,
+                    &processor,
+                    [&failure.acks],
+                    &failure.error,
+                );
+                continue;
+            }
+            UnitEvent::Relay(Ok(work)) => {
+                let (event, work) = work.into_parts();
+                WaitingEvent::Relay { event, work }
+            }
+            UnitEvent::Resumed(waiting_event) => waiting_event,
+        };
+        // A key's first branch that waits to be built goes on beside the unit's reads, its
+        // maintenance and its running steps. Every other event follows it, in the order it
+        // arrived: input a drain delivers, and every command that drains input, changes the unit's
+        // branches or dispatches input.
+        if pending_build.is_some() && !taken.goes_beside_a_build() {
+            waiting = Some(ParkedEvent {
+                at: progress,
+                event: taken,
+            });
+            continue;
+        }
+        let item = match taken {
+            WaitingEvent::Relay {
+                event: RelayInteractionEvent::Batch { relay, batch },
+                work,
+            } => {
+                let work = work.verified(
+                    "a batch event always carries the quiesce work the interaction recorded for it",
+                );
+                if pending_restore.is_some() {
+                    // A terminal stop can end the restore while a batch is still waiting.
+                    // Processing it here would start a new lifetime for an unrestored branch.
+                    runtime_handle.handle_internal_processor_error_for_acks(
+                        &domain,
+                        template.owner.node.kind,
+                        &processor,
+                        batch.acks.iter(),
+                        &Report::new(ProcessorBranchTaskError::RestorePending),
+                    );
+                    drop(work);
+                    continue;
+                }
+                UnitItem::Input(ProcessorBranchInput { relay, batch, work })
+            }
+            WaitingEvent::Relay {
+                event: RelayInteractionEvent::Wake,
+                ..
+            } => continue,
+            WaitingEvent::Relay {
+                event: RelayInteractionEvent::ForceFlush(completion),
+                ..
+            } => {
+                // The supervisor never registers as a participant; keep the exhaustive arm from
+                // stranding an obligation if that ownership changes in the future.
+                completion.complete();
+                continue;
+            }
+            WaitingEvent::Relay {
+                event: RelayInteractionEvent::Stopped(reason),
+                ..
+            } => {
+                debug!(
+                    domain = domain.as_str(),
+                    processor = processor.as_str(),
+                    ?reason,
+                    "processor relay interaction stopped"
+                );
+                if ending.is_none() {
+                    ending = Some(UnitEnding::Stopped);
+                }
+                continue;
+            }
+            WaitingEvent::Relay {
+                event: RelayInteractionEvent::Command(command),
+                ..
+            }
+            | WaitingEvent::Command(command) => UnitItem::Command(command),
+            WaitingEvent::Input(input) => UnitItem::Input(input),
+            WaitingEvent::Inputs(inputs) => UnitItem::Inputs(inputs),
+        };
+        let released = match item {
+            UnitItem::Input(input) => {
+                let branch = input.batch.key.as_ref().map(BranchKey::fingerprint);
+                if reset_fence
+                    .as_ref()
+                    .is_some_and(|reset| reset.scope().contains(branch.as_ref()))
+                {
+                    for ack in input.batch.acks.iter() {
+                        ack.no_ack("WASM guest-state reset is not ready for this branch");
+                    }
+                    drop(input.work);
+                    continue;
+                }
+                let admitted = match moves.as_mut() {
+                    Some(moves) => {
+                        moves.admit(&runtime_handle, &domain, &template, &instances, input)
+                    }
+                    None => Some(input),
+                };
+                let Some(input) = admitted else {
+                    continue;
+                };
+                // A step that holds the input back, or an eviction that is due, keeps the batch
+                // waiting; so does a step changing the batch's branch.
+                if steps.holds_back(&input.batch.key) || eviction_due {
+                    waiting = Some(ParkedEvent {
+                        at: progress,
+                        event: WaitingEvent::Input(input),
+                    });
+                    continue;
+                }
+                let branches = instances.len();
+                let dispatched = dispatch_processor_node_input_beside_builds(
+                    &ProcessorNodeDispatchContext {
+                        runtime_handle: &runtime_handle,
+                        domain: &domain,
+                        template: &template,
+                        domain_clock: &domain_clock,
+                    },
+                    &mut instances,
+                    input.relay,
+                    input.batch,
+                    input.work,
+                )
+                .await;
+                // A batch that began its key's branch may take the unit over its limit.
+                if instances.len() > branches {
+                    eviction_due = true;
+                }
+                match dispatched {
+                    DispatchedInput::Done => {}
+                    DispatchedInput::Building(pending) => pending_build = Some(pending),
+                    DispatchedInput::Changing(input) => {
+                        waiting = Some(ParkedEvent {
+                            at: progress,
+                            event: WaitingEvent::Input(input),
+                        });
+                    }
+                }
+                continue;
+            }
+            UnitItem::Inputs(inputs) => inputs,
+            UnitItem::Command(command) => match command {
+                // The branches the processor has not restored exist only in its lifecycle, so it
+                // cannot checkpoint them or reset their guest state yet.
+                ProcessorNodeCommand::Checkpoint { response, .. } if pending_restore.is_some() => {
+                    response
+                        .send(Err(Report::new(
+                            OwnershipHandoffError::BranchesUnrestored {
+                                kind: template.owner.node.kind,
+                                identifier: ModelName::from(&processor),
+                            },
+                        )))
+                        .means_peer_left("processor lifecycle checkpoint requester");
+                    continue;
+                }
+                ProcessorNodeCommand::PrepareWasmStateReset { response, .. }
+                    if pending_restore.is_some() =>
+                {
+                    response
+                        .send(Err(Report::new(
+                            WasmStateResetRuntimeError::BranchesUnrestored {
+                                processor: ModelName::from(&processor),
+                            },
+                        )))
+                        .means_peer_left("WASM state reset preparation requester");
+                    continue;
+                }
+                ProcessorNodeCommand::ApplyWasmStateReset { reset, response }
+                    if pending_restore.is_some()
+                        && reset.phase() == nervix_models::WasmStateResetPhase::Publishing =>
+                {
+                    response
+                        .send(Err(Report::new(
+                            WasmStateResetRuntimeError::BranchesUnrestored {
+                                processor: ModelName::from(&processor),
+                            },
+                        )))
+                        .means_peer_left("WASM state reset schedule application requester");
+                    continue;
+                }
+                // A checkpoint visits every branch, so it waits for every running step and for
+                // an eviction the branch limit asks for.
+                ProcessorNodeCommand::Checkpoint { purpose, response } => {
+                    if !steps.is_idle() || eviction_due {
+                        waiting = Some(ParkedEvent {
+                            at: progress,
+                            event: WaitingEvent::Command(ProcessorNodeCommand::Checkpoint {
+                                purpose,
+                                response,
+                            }),
+                        });
+                        continue;
+                    }
+                    nervix_primitives::expect_lint!(
+                        nervix::lifecycle_call,
+                        "the explicit checkpoint command captures the retained branch generations",
+                        start_checkpoint(
+                            &ModelName::from(&processor),
+                            &instances,
+                            &mut steps,
+                            purpose,
+                            response
+                        )
+                    );
+                    continue;
+                }
+                ProcessorNodeCommand::Handoff { response } => {
+                    ending = Some(UnitEnding::Handoff(response));
+                    continue;
+                }
+                ProcessorNodeCommand::Discard { response } => {
+                    ending = Some(UnitEnding::Discard(response));
+                    continue;
+                }
+                ProcessorNodeCommand::PartitionKey(request) => {
+                    let started = nervix_primitives::expect_lint!(
+                        nervix::lifecycle_call,
+                        "a claimant's release or forget moves one key's branch out of this unit \
+                         once per claim",
+                        begin_holder_step(
+                            &restore_context,
+                            &template,
+                            &mut instances,
+                            &mut steps,
+                            pending_restore.is_some(),
+                            &domain_clock,
+                            request
+                        )
+                    );
+                    match started {
+                        HolderStepStart::Answered => {
+                            if let Some(moves) = moves.as_mut() {
+                                moves.retain_held(&instances);
+                            }
+                        }
+                        HolderStepStart::Started => {}
+                        HolderStepStart::Waits(request) => {
+                            waiting = Some(ParkedEvent {
+                                at: progress,
+                                event: WaitingEvent::Command(ProcessorNodeCommand::PartitionKey(
+                                    request,
+                                )),
+                            });
+                        }
+                    }
+                    continue;
+                }
+                // A claim's progress and a retired transition change the unit's branches and
+                // hand input to them, so they wait for a checkpoint that visits every branch and
+                // for a reset that owns some of them.
+                ProcessorNodeCommand::PartitionTransitionRetired if steps.unit_step_runs() => {
+                    waiting = Some(ParkedEvent {
+                        at: progress,
+                        event: WaitingEvent::Command(
+                            ProcessorNodeCommand::PartitionTransitionRetired,
+                        ),
+                    });
+                    continue;
+                }
+                ProcessorNodeCommand::PartitionTransitionRetired => {
+                    // The leader retires a transition once no unit holds or claims a key outside
+                    // its partition, so a claim still in flight finds no state: the input it
+                    // parked begins its key here, in arrival order. A claimant still in the
+                    // transition elsewhere is told this unit is not ready until it retires too.
+                    Arc::make_mut(&mut template).partition_transition = None;
+                    // Without claims the supervisor keeps no sender of its own commands, so they
+                    // close with its handle as any supervisor's do.
+                    claim_reports = None;
+                    let Some(mut retired) = moves.take() else {
+                        continue;
+                    };
+                    VecDeque::from(retired.drain_parked())
+                }
+                ProcessorNodeCommand::PartitionClaim(claim) if steps.unit_step_runs() => {
+                    waiting = Some(ParkedEvent {
+                        at: progress,
+                        event: WaitingEvent::Command(ProcessorNodeCommand::PartitionClaim(claim)),
+                    });
+                    continue;
+                }
+                ProcessorNodeCommand::PartitionClaim(claim) => {
+                    let Some(moves_in_progress) = moves.as_mut() else {
+                        continue;
+                    };
+                    let ClaimProgressOutcome {
+                        mut released,
+                        install,
+                    } = nervix_primitives::expect_lint!(
+                        nervix::lifecycle_call,
+                        "a claim task's report settles one catalog read, claim, forget or build, \
+                         and an installed claim starts its key's branch once",
+                        moves_in_progress.progress(
+                            &restore_context,
+                            &template,
+                            &mut instances,
+                            claim
+                        )
+                    );
+                    // A claim or a confirmed origin that brings a key's state builds the key's
+                    // branch as an attempt. It runs alone while it makes progress, as an install
+                    // awaited inline did; one that waits for capacity goes on beside the unit's
+                    // commands and reports back once built, while the key's input stays parked.
+                    if let Some(install) = install {
+                        let mut attempt = nervix_primitives::expect_lint!(
+                            nervix::lifecycle_call,
+                            "an installed claim builds its key's branch once",
+                            install.begin(&restore_context, &template)
+                        );
+                        let attempted = nervix_primitives::expect_lint!(
+                            nervix::lifecycle_call,
+                            "an installed claim builds its key's branch once, and the unit \
+                             answers nothing while the build makes progress",
+                            attempt.run_until_waiting()
+                        )
+                        .await;
+                        match attempted {
+                            AttemptProgress::Ended => {
+                                let built = attempt.into_outcome().verified(
+                                    "the attempt whose build just ended holds its outcome",
+                                );
+                                released.extend(nervix_primitives::expect_lint!(
+                                    nervix::lifecycle_call,
+                                    "an installed claim starts its key's branch once and settles \
+                                     its claim",
+                                    moves_in_progress.finish_install(
+                                        &restore_context,
+                                        &template,
+                                        &mut instances,
+                                        install,
+                                        built,
+                                    )
+                                ));
+                            }
+                            AttemptProgress::Waiting => {
+                                nervix_primitives::expect_lint!(
+                                    nervix::lifecycle_call,
+                                    "an installed claim whose build waits for capacity continues \
+                                     it once, on a task of its own",
+                                    moves_in_progress.finish_install_later(install, attempt)
+                                );
+                            }
+                        }
+                    }
+                    VecDeque::from(released)
+                }
+                // A reset's preparation and its commit wait for the unit's other step that needs
+                // the whole unit or a reset's scope.
+                ProcessorNodeCommand::PrepareWasmStateReset {
+                    preparation,
+                    response,
+                } => {
+                    let asked = PreparationAsked {
+                        preparation,
+                        then: AfterPreparation::Answer(response),
+                    };
+                    if steps.unit_step_runs() {
+                        waiting = Some(ParkedEvent {
+                            at: progress,
+                            event: WaitingEvent::Command(asked.into_command()),
+                        });
+                        continue;
+                    }
+                    let reset_context =
+                        ProcessorWasmStateResetContext::new(&runtime_handle, &domain, &template);
+                    if let Some(command) = reset_context
+                        .start_preparation(
+                            &mut instances,
+                            &mut steps,
+                            &mut last_persisted_lru_lsm,
+                            &mut prepared_reset,
+                            &mut reset_fence,
+                            asked,
+                        )
+                        .await
+                    {
+                        waiting = Some(ParkedEvent {
+                            at: progress,
+                            event: WaitingEvent::Command(command),
+                        });
+                    }
+                    continue;
+                }
+                ProcessorNodeCommand::AbortWasmStateReset { request, response }
+                    if steps.unit_step_runs() =>
+                {
+                    waiting = Some(ParkedEvent {
+                        at: progress,
+                        event: WaitingEvent::Command(ProcessorNodeCommand::AbortWasmStateReset {
+                            request,
+                            response,
+                        }),
+                    });
+                    continue;
+                }
+                ProcessorNodeCommand::AbortWasmStateReset { request, response } => {
+                    let result = abort_processor_wasm_state_reset(
+                        &runtime_handle,
+                        &domain,
+                        &template,
+                        &mut instances,
+                        &request,
+                        &mut prepared_reset,
+                    )
+                    .await;
+                    if result.is_ok() {
+                        reset_fence = template.wasm_state_reset.clone().filter(|reset| {
+                            reset.phase() == nervix_models::WasmStateResetPhase::Publishing
+                        });
+                    }
+                    response
+                        .send(result)
+                        .means_peer_left("WASM state reset abort requester");
+                    continue;
+                }
+                ProcessorNodeCommand::ApplyWasmStateReset { reset, response }
+                    if steps.unit_step_runs() =>
+                {
+                    waiting = Some(ParkedEvent {
+                        at: progress,
+                        event: WaitingEvent::Command(ProcessorNodeCommand::ApplyWasmStateReset {
+                            reset,
+                            response,
+                        }),
+                    });
+                    continue;
+                }
+                ProcessorNodeCommand::ApplyWasmStateReset { reset, response } => {
+                    match reset.phase() {
+                        nervix_models::WasmStateResetPhase::Publishing => {
+                            reset_fence = Some(reset.clone());
+                            let reset_context = ProcessorWasmStateResetContext::new(
+                                &runtime_handle,
+                                &domain,
+                                &template,
+                            );
+                            let started = reset_context
+                                .begin_commit(
+                                    &mut instances,
+                                    &mut steps,
+                                    &mut last_persisted_lru_lsm,
+                                    reset,
+                                    &mut prepared_reset,
+                                    response,
+                                )
+                                .await;
+                            if let CommitStart::Prepare(asked) = started
+                                && let Some(command) = reset_context
+                                    .start_preparation(
+                                        &mut instances,
+                                        &mut steps,
+                                        &mut last_persisted_lru_lsm,
+                                        &mut prepared_reset,
+                                        &mut reset_fence,
+                                        asked,
+                                    )
+                                    .await
+                            {
+                                waiting = Some(ParkedEvent {
+                                    at: progress,
+                                    event: WaitingEvent::Command(command),
+                                });
+                            }
+                        }
+                        nervix_models::WasmStateResetPhase::Ready => {
+                            let result = complete_processor_wasm_state_reset(
+                                &ModelName::from(&processor),
+                                &reset,
+                                &mut reset_fence,
+                                &mut prepared_reset,
+                            );
+                            response
+                                .send(result)
+                                .means_peer_left("WASM state reset schedule application requester");
+                        }
+                    }
+                    continue;
+                }
+            },
+        };
+        // Input a claim or a retired transition released runs in the order it was parked. Input
+        // whose branch a step changes, or that a step holds back, waits with the rest behind it.
+        let mut released = released;
+        while let Some(input) = released.pop_front() {
+            nervix_primitives::task::consume_budget().await;
+            if steps.holds_back(&input.batch.key) || eviction_due {
+                released.push_front(input);
+                waiting = Some(ParkedEvent {
+                    at: progress,
+                    event: WaitingEvent::Inputs(released),
+                });
+                break;
+            }
+            let branches = instances.len();
+            let held = dispatch_processor_node_input(
+                ProcessorNodeDispatchContext {
+                    runtime_handle: &runtime_handle,
+                    domain: &domain,
+                    template: &template,
+                    domain_clock: &domain_clock,
+                },
+                &mut instances,
+                input.relay,
+                input.batch,
+                input.work,
+            )
+            .await;
+            // A batch that began its key's branch may take the unit over its limit.
+            if template.parametrizer.is_none() && instances.len() > branches {
+                eviction_due = true;
+            }
+            if let Some(input) = held {
+                released.push_front(input);
+                waiting = Some(ParkedEvent {
+                    at: progress,
+                    event: WaitingEvent::Inputs(released),
+                });
+                break;
+            }
+        }
+    }
+
+    let mut handoff_response = None;
+    let mut discard_response = None;
+    match ending {
+        Some(UnitEnding::Handoff(response)) => handoff_response = Some(response),
+        Some(UnitEnding::Discard(response)) => discard_response = Some(response),
+        Some(UnitEnding::Stopped) | None => {}
+    }
+
+    // A drop destroys the unit at once: nothing it took in is processed or published, and every
+    // message it holds is released as done. The branches it never restored hold nothing in memory.
+    if let Some(response) = discard_response {
+        drop(restore_attempt);
+        let mut released = entity_drop::DiscardedWorkCounts::default();
+        // A key's first batch whose branch still waits to be built ends with the unit, and its
+        // build with it.
+        if let Some(pending) = pending_build.take() {
+            let batch = nervix_primitives::expect_lint!(
+                nervix::lifecycle_call,
+                "the drop that destroys the processor ends its first batch's build once",
+                pending.discard()
+            );
+            released.release_batch(DiscardedWorkKind::UnprocessedMessages, batch);
+        }
+        if let Some(moves) = moves.as_mut() {
+            for input in moves.drain_parked() {
+                released.release_batch(DiscardedWorkKind::UnprocessedMessages, input.batch);
+                drop(input.work);
+            }
+        }
+        interaction
+            .release_held_input_as_done(DiscardedWorkKind::UnprocessedMessages, &mut released);
+        nervix_primitives::expect_lint!(
+            nervix::lifecycle_call,
+            "the drop that destroys the processor ends its exact retained branch generations",
+            discard_all_processor_branches(
+                &runtime_handle,
+                &domain,
+                &processor,
+                template.parametrizer.as_ref(),
+                &mut instances,
+                &mut released,
+            )
+        )
+        .await;
+        response
+            .send(released)
+            .means_peer_left("processor drop requester");
+        return;
+    }
+    // A key's first batch whose branch still waits to be built is work in motion, so the task's
+    // end waits for the build and delivers the batch.
+    if let Some(pending) = pending_build.take() {
+        let dispatch = ProcessorNodeDispatchContext {
+            runtime_handle: &runtime_handle,
+            domain: &domain,
+            template: &template,
+            domain_clock: &domain_clock,
+        };
+        nervix_primitives::expect_lint!(
+            nervix::lifecycle_call,
+            "a key's first batch waits for and installs the branch built for it once",
+            pending.complete(&dispatch, &mut instances)
+        )
+        .await;
+    }
+    // An attempt still in progress ends here: its build gives up its place in line and drops the
+    // branches it built unstarted, so the task's successor, or its next start, restores them.
+    drop(restore_attempt);
+    if let Some(moves) = moves.as_mut() {
+        // Input still waiting for its key's claim cannot be handed over with the key's state,
+        // which stays in its holder: it is refused, and its source sends it again.
+        for input in moves.drain_parked() {
+            for ack in input.batch.acks.iter() {
+                ack.no_ack("the processor unit stopped before its key's claim settled");
+            }
+            drop(input.work);
+        }
+    }
+    if let Err(error) = nervix_primitives::expect_lint!(
+        nervix::lifecycle_call,
+        "explicit checkpoint cadence or terminal teardown captures one branch lifecycle \
+         generation; the record path does not invoke it",
+        persist_branch_lru_snapshot(
+            &runtime_handle,
+            &domain,
+            &template,
+            &instances,
+            &mut last_persisted_lru_lsm,
+        )
+    ) {
+        warn!(
+            domain = domain.as_str(),
+            processor = processor.as_str(),
+            error = %format_args!("{error:#}"),
+            "failed to persist final processor branch lru snapshot"
+        );
+    }
+    if let Some(response) = handoff_response {
+        let handoffs = match pending_restore {
+            // The successor restores the branches this task never installed.
+            Some(restore) => restore.into_handoffs(),
+            None => {
+                nervix_primitives::expect_lint!(
+                    nervix::lifecycle_call,
+                    "the ownership transfer transition captures and detaches its retained branch \
+                     generations",
+                    handoff_all_processor_branches(
+                        &runtime_handle,
+                        &domain,
+                        &processor,
+                        template.parametrizer.as_ref(),
+                        &mut instances,
+                    )
+                )
+                .await
+            }
+        };
+        response
+            .send(handoffs)
+            .means_peer_left("processor handoff requester");
+    } else {
+        nervix_primitives::expect_lint!(
+            nervix::lifecycle_call,
+            "terminal processor teardown ends its exact retained branch generations",
+            shutdown_all_processor_branches(
+                &runtime_handle,
+                &domain,
+                &processor,
+                template.parametrizer.as_ref(),
+                &mut instances,
+            )
+        )
+        .await;
+    }
+}

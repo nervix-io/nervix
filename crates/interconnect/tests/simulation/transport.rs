@@ -50,6 +50,8 @@ use super::{
 };
 
 mod backup;
+#[path = "branch_ownership.rs"]
+mod branch_ownership;
 #[path = "transport/infrastructure.rs"]
 mod infrastructure;
 mod isolation;

@@ -1334,6 +1334,107 @@ async fn batch_buffer_drop_no_acks_every_retained_batch() {
     assert_eq!(held_messages.held(), 0);
 }
 
+/// Dropping the buffer ends what its task held, yet every holder answers a row's share once. The
+/// emitter answered a row it delivered as the row resolved, a rejected row's message error answers
+/// that row, and a staged row's share belongs to the connector that staged it, which answers it at
+/// its commit or rejects it at its own end, so the drop leaves all three alone. It fails the rows no
+/// attempt resolved and the rows a retained payload carries. Every message also travels to a second
+/// holder that has not answered yet, so the message of a row the drop leaves alone waits for that
+/// holder instead of failing as a whole.
+#[nervix_primitives::test]
+async fn dropping_the_buffer_fails_only_the_rows_the_emitter_has_not_answered() {
+    /// One buffered row's message: what counts it while it is unresolved, its completion, and the
+    /// share of a second holder of the same message.
+    #[derive(Debug)]
+    struct HeldMessage {
+        tracker: Arc<AckRootTracker>,
+        completion: AckCompletion,
+        other_holder: AckSet,
+    }
+
+    let mut held = Vec::new();
+    let mut messages = Vec::new();
+    for value in 0..5 {
+        let tracker = Arc::new(AckRootTracker::default());
+        let (acks, completion) = AckSet::tracked_root(tracker.clone());
+        held.push(HeldMessage {
+            tracker,
+            completion,
+            other_holder: acks.attached(),
+        });
+        messages.push(RelayMessage {
+            key: None,
+            record: test_runtime_row([("value".to_string(), RuntimeValue::I64(value))])
+                .with_ingested_at_watermarks(Timestamp::from_unix_nanos(30)),
+            acks,
+        });
+    }
+    let input = RelayRecordBatch::from_messages(input_schema(), messages)
+        .expect("the test records match the emitter input schema");
+    // The message error of the rejected row holds that row's acknowledgement, as its delivery
+    // does, and the connector holds the staged row's, as a write that stages a row takes it.
+    let message_error_acks = input.acks[1].clone();
+    let connector_acks = input.acks[3].clone();
+    let mut batch = EmitterPublishBatch::from_batch(input, Timestamp::from_unix_nanos(100));
+    batch
+        .mark_delivered(0, DeliveredAcknowledgements::Host)
+        .assured("the fixture batch has five pending rows before any is resolved");
+    batch
+        .mark_rejected_after_delivery(1, std::future::ready(()))
+        .await
+        .assured("the fixture batch has five pending rows before any is resolved");
+    batch
+        .mark_prepared(2)
+        .assured("the fixture batch has five pending rows before any is resolved");
+    batch
+        .mark_delivered(3, DeliveredAcknowledgements::Connector)
+        .assured("the fixture batch has five pending rows before any is resolved");
+    let mut buffer = EmitterBatchBuffer::new(
+        &emitter_context(),
+        &FlushPolicy::Immediate,
+        Arc::new(EmitterBufferedMessages::default()),
+    );
+    buffer
+        .retain_without_cadence(batch)
+        .assured("the fixture buffer has an initialized immediate flush policy");
+
+    drop(buffer);
+
+    let [delivered, rejected, prepared, staged, pending] = held
+        .try_into()
+        .assured("the fixture loop appended exactly five held messages");
+    assert_eq!(
+        delivered.tracker.outstanding(),
+        1,
+        "a delivered row's message waits for its other holder"
+    );
+    assert_eq!(
+        rejected.tracker.outstanding(),
+        1,
+        "a rejected row's message waits for its message error and its other holder"
+    );
+    assert_eq!(
+        staged.tracker.outstanding(),
+        1,
+        "a staged row's message waits for the connector that staged it and its other holder"
+    );
+    for ended in [prepared, pending] {
+        assert_eq!(
+            ended.completion.wait().await,
+            AckOutcome::NoAck("emitter dropped buffered batch".to_string())
+        );
+    }
+    delivered.other_holder.ack_success();
+    assert_eq!(delivered.completion.wait().await, AckOutcome::Ack);
+    message_error_acks.ack_success();
+    rejected.other_holder.ack_success();
+    assert_eq!(rejected.completion.wait().await, AckOutcome::Ack);
+    // The connector's commit publishes the staged row.
+    connector_acks.ack_success();
+    staged.other_holder.ack_success();
+    assert_eq!(staged.completion.wait().await, AckOutcome::Ack);
+}
+
 /// The source batch `orders (order_id STRING, amount I64)`, one row for each of `rows`.
 fn orders(rows: &[(&str, i64)]) -> RelayRecordBatch {
     let schema = crate::runtime::test_fixtures::test_schema(&[

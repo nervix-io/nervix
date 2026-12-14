@@ -160,7 +160,7 @@ The standard pool layout is:
 | Pool | Primary traffic | Outbound connections per peer | Streams per connection | Readiness |
 | --- | --- | ---: | ---: | --- |
 | Management | Membership, health, consensus control, clock progress, relay progress and outcomes | 1 | 64 | Preconnected |
-| Commands | Control-plane and runtime requests | 1 | 32 | Preconnected |
+| Commands | Control-plane and runtime requests | 1 | 33 | Preconnected |
 | Replication | Consensus log entries, runtime-state descriptions and acknowledgements, ownership handoff control | 1 | 8 | Preconnected |
 | Relay | Arrow record batches | 2 | 64 each | Preconnected |
 | Bulk | Resources, runtime checkpoints and snapshots, consensus snapshots | 1 | 4 | On demand |
@@ -804,11 +804,17 @@ The management connection reserves its 64 outbound stream slots as follows:
 | Relay cancellation | 4 |
 | Relay terminal outcomes | 4 |
 
+The Commands connection keeps its 32 shared slots and reserves one more for branch-table pages.
+When many entry routes place branches at once, all shared slots may hold placements waiting for
+a complete table. A follower can still fetch a page through the reserved slot, letting those
+placements finish. The page keeps the Commands payload bound, so large tables retain the same
+page size.
+
 The replication pool reserves two of its eight slots for the active ordered consensus-append
 stream and a replacement while the previous generation closes. The other six are shared
 replication slots. The bulk pool reserves two slots for resources, one for snapshots, and one for
-other bulk work, which backup section fetches use. Commands and relay bodies use the shared capacity
-of their dedicated pools.
+other bulk work, which backup section fetches use. Relay bodies use the shared capacity of their
+dedicated pool.
 
 A typed request has no node-wide count that could refuse it, whatever its subquota. It waits for a
 stream slot of its class and subquota on its peer's connection, within its own deadline. A request
@@ -1848,6 +1854,26 @@ The ingestor then redelivers the record along the owner's current routes. The re
 an attached record acknowledged when no attached consumer took the batch, so an attached record
 cannot be committed at its ingestor without a consumer having completed it. A batch without record
 acknowledgements, such as a detached send, completes at admission as before.
+
+## Parametrizer Partition Decisions
+
+Each scheduled parametrizer partition has one owner. A route that computes a new branch key sends
+one typed place request to that owner while retaining its one source record and acknowledgement.
+The owner serializes these requests, chooses any capacity removal, persists its registry revision,
+and publishes the removal and creation in one immutable branch-table revision. Nodes running
+entry points, processor units or generator units keep one view of that partition's table. When a
+node misses a publication, the owner asks it to resynchronize. The node reads bounded pages from
+the owner's immutable published view and installs a complete replacement only after every page
+names the same revision and total. Each page uses at most half of the configured command payload
+limit; the other half covers the enclosing reply and its accounting. The owner serves these pages
+without taking its placement lock, so it can answer while waiting for the node to finish.
+
+Activity reports distinguish entry-point input, processor input, generator input and a
+generator's own output; the last does not refresh TTL. The protocol also carries drain decisions,
+the count of work a follower still owns for a draining branch, requests that take only an already
+drained place, and withdrawal of a request whose entry point stopped. These shapes allow the
+draining and waiting rules to use the same request path when those rules are enabled. The
+ownership-handoff poll interval supplies the retry cadence after an owner becomes unavailable.
 
 ## Membership, Consensus, And Bulk Transfer
 
@@ -3272,7 +3298,8 @@ Typed-request observations are labeled by the subquota a request uses: operation
 application health together with the other requests of that subquota, the drain-status polls of
 backups, domains and entities among them, and operation `progress` counts replaceable domain-clock
 delivery and HTTPS listener installation probes, so their request counts, outcomes and latency can
-be evaluated independently. Only unary requests are counted there; a streamed
+be evaluated independently. Operation `branch_table` counts the reserved Commands page reads
+separately from shared placement requests. Only unary requests are counted there; a streamed
 response, such as a backup section fetch, appears in the bulk-transfer byte series. A client
 producer link's opening, failure, silence, and the producers it ends or detaches are logged at
 `debug` on both ends; the owning node's client-ingestor metrics count forwarded producers apart

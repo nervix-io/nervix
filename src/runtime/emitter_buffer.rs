@@ -29,6 +29,7 @@ use super::{
     internal_batch::{
         BatchRole, GiveUpClock, InternalBatchHost, RetainedBatchPayloads, RetryCarrier,
     },
+    relay_batch::{RelayRecordBatchError, RelayRecordBatchFailure},
     *,
 };
 use crate::metrics::{EmitterWork, EmitterWorkKind};
@@ -320,6 +321,39 @@ impl BufferedRow {
             Self::Delivered | Self::Staged | Self::Rejected => true,
         }
     }
+
+    /// Whether the host still owes an answer for the acknowledgement at `row` of a batch whose rows
+    /// stand at `rows`, as [`EmitterPublishBatch::owed_acks`] describes.
+    fn owes(rows: &[Self], row: usize) -> bool {
+        match rows.get(row) {
+            Some(state) => !state.is_resolved(),
+            None => true,
+        }
+    }
+
+    /// Of `acks`, a batch's acknowledgements in row order beside `rows`, the states of its rows,
+    /// the ones the host still owes an answer.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(reason = "the caller supplies iteration over one batch's retained \
+                                   acknowledgements, borrowed or taken, in row order")
+    )]
+    fn owed<T>(rows: &[Self], acks: impl IntoIterator<Item = T>) -> Vec<T> {
+        let mut owed = Vec::new();
+        for (row, row_acks) in acks.into_iter().enumerate() {
+            if Self::owes(rows, row) {
+                owed.push(row_acks);
+            }
+        }
+        owed
+    }
+}
+
+/// A batch that failed as a whole and cannot be split into its messages: why, and the
+/// acknowledgements the failure still owes, as [`EmitterPublishBatch::owed_acks`] describes.
+pub(super) struct UnsplitFailedBatch {
+    pub(super) error: Report<RelayRecordBatchError>,
+    pub(super) owed: Vec<AckSet>,
 }
 
 /// The bound every byte estimate in this module relies on: each term counts bytes of a batch,
@@ -903,8 +937,20 @@ impl EmitterPublishBatch {
         &self.batch
     }
 
-    pub(super) fn into_relay_batch(self) -> RelayRecordBatch {
-        self.batch
+    /// Splits this batch, which failed as a whole, into its messages. A batch that cannot be split
+    /// answers why, with the acknowledgements the failure still owes.
+    pub(super) fn into_failed_messages(self) -> Result<Vec<RelayMessage>, UnsplitFailedBatch> {
+        let Self { batch, rows, .. } = self;
+        match batch.try_into_messages() {
+            Ok(messages) => Ok(messages),
+            Err(failure) => {
+                let RelayRecordBatchFailure { error, preserved } = *failure;
+                Err(UnsplitFailedBatch {
+                    error,
+                    owed: BufferedRow::owed(&rows, preserved.acks),
+                })
+            }
+        }
     }
 
     pub(super) fn execution_now(&self) -> Timestamp {
@@ -966,15 +1012,23 @@ impl EmitterPublishBatch {
         released
     }
 
-    /// Staged rows already belong to the connector; retirement abandons only host-owned rows.
-    fn retire_unresolved(&self) {
-        for (row, state) in self.rows.iter().enumerate() {
-            if !state.is_resolved() {
-                self.batch
-                    .acks
-                    .get(row)
-                    .verified("a buffered row retains the ACK validated with its source batch")
-                    .no_ack("emitter source branch retired");
+    /// The acknowledgements the host still owes an answer, in row order: those of the rows no
+    /// attempt resolved, the rows a retained payload carries included. A delivered or rejected row
+    /// was answered once, as it resolved, and a staged row's acknowledgement belongs to the
+    /// connector, which acknowledges it at its commit or rejects it when it ends uncommitted. An
+    /// acknowledgement beyond the batch's rows, which only a batch whose sidecars disagree holds,
+    /// belongs to no row an attempt resolved, so it is owed too.
+    pub(super) fn owed_acks(&self) -> Vec<&AckSet> {
+        BufferedRow::owed(&self.rows, &self.batch.acks)
+    }
+
+    /// Fails every acknowledgement this batch still owes with `reason`, because nothing will
+    /// answer it otherwise: the emitter's task ends with the batch, or the batch's source branch
+    /// retired.
+    fn fail_owed(&self, reason: &str) {
+        for (row, acks) in self.batch.acks.iter().enumerate() {
+            if BufferedRow::owes(&self.rows, row) {
+                acks.no_ack(reason);
             }
         }
     }
@@ -1580,7 +1634,7 @@ impl EmitterBatchBuffer {
                 if let Some(report) = batch.delivered_report() {
                     observe_sent(&report);
                 }
-                batch.retire_unresolved();
+                batch.fail_owed("emitter source branch retired");
                 buffered_messages.remove_unresolved(batch.unresolved_messages().arch_into());
                 *pending_messages = pending_messages
                     .checked_sub(batch.message_count())
@@ -1702,10 +1756,14 @@ impl EmitterBatchBuffer {
 }
 
 impl Drop for EmitterBatchBuffer {
-    /// The buffer lives as long as its emitter task, so dropping it ends what the task held: the
-    /// buffered batches, and the rows its emitter staged, which the emitter's own end abandons.
+    /// The buffer lives as long as its emitter task, so dropping it ends what the task held: it
+    /// fails every acknowledgement its buffered batches still owe. A row already answered keeps its
+    /// answer, and the connector that staged a row ends with the same task and rejects what it
+    /// staged and has not committed.
     fn drop(&mut self) {
-        self.pending_acks().no_ack("emitter dropped buffered batch");
+        for batch in &self.host.pending {
+            batch.fail_owed("emitter dropped buffered batch");
+        }
         self.buffered_messages.clear();
     }
 }

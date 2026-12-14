@@ -12,6 +12,7 @@ use crate::runtime::{
     events::RuntimeErrorEvent,
     test_fixtures::{
         commit_remote_ack_alive_interval, emitter_context, input_batch, input_batch_with,
+        input_schema,
     },
 };
 
@@ -1500,6 +1501,129 @@ async fn a_failed_batch_missing_its_kept_source_rows_is_reported_and_refused() {
     assert!(!context.interactions.describe_lines().iter().any(|line| {
         line.starts_with("nervix_emitter_records_failed_total{") && line.ends_with("total=1")
     }));
+}
+
+/// One message of a batch its emitter fails: what counts it while it is unresolved, its completion,
+/// and the share of a second holder of the same message, which has not answered yet.
+#[derive(Debug)]
+struct HeldMessage {
+    tracker: Arc<AckRootTracker>,
+    completion: AckCompletion,
+    other_holder: AckSet,
+}
+
+/// An emitter input batch of `rows` records and the messages it carries, each held by a second
+/// holder too.
+struct HeldInput {
+    batch: RelayRecordBatch,
+    messages: Vec<HeldMessage>,
+}
+
+fn held_input(rows: i64) -> HeldInput {
+    let mut messages = Vec::new();
+    let mut records = Vec::new();
+    for value in 0..rows {
+        let tracker = Arc::new(AckRootTracker::default());
+        let (acks, completion) = AckSet::tracked_root(tracker.clone());
+        messages.push(HeldMessage {
+            tracker,
+            completion,
+            other_holder: acks.attached(),
+        });
+        records.push(RelayMessage {
+            key: None,
+            record: test_runtime_row([("value".to_string(), RuntimeValue::I64(value))]),
+            acks,
+        });
+    }
+    HeldInput {
+        batch: RelayRecordBatch::from_messages(input_schema(), records)
+            .expect("the test records match the emitter input schema"),
+        messages,
+    }
+}
+
+/// Fails `batch` as a whole, as a publish that ended for good does, after its emitter delivered its
+/// first row and nothing else. The batch cannot name what its unresolved row's error arms would
+/// read, so the failure names no row and refuses what it answers. Checks that it answered only the
+/// row no attempt resolved: the delivered row's message waits for its other holder, and the other
+/// row's message fails.
+async fn fail_a_partly_delivered_batch(batch: EmitterPublishBatch, messages: Vec<HeldMessage>) {
+    let context = emitter_context();
+    let routing = DomainRouting::new(DomainRoutingSnapshot::default());
+    let mut routing = DomainRoutingCache::new(routing.shared());
+    let output_metrics = output_metrics(&context);
+    let node = ModelName::from(&context.emitter);
+    let source_filters = HashMap::default();
+    let batch_context = EmitterBatchContext {
+        error_arms_read_rows: true,
+        ..batch_context(
+            &context,
+            &mut routing,
+            &output_metrics,
+            &node,
+            &source_filters,
+            &[],
+        )
+    };
+    let mut batch = batch;
+    batch
+        .mark_delivered(0, DeliveredAcknowledgements::Host)
+        .assured("the fixture batch's first row is pending before its delivery is marked");
+
+    batch_context
+        .handle_publish_error_batches(
+            vec![batch],
+            "terminal publish refusal".to_owned(),
+            EmitterBatchFailure::REFUSED,
+        )
+        .await;
+
+    let [delivered, failed] = messages
+        .try_into()
+        .assured("the fixture batch carries exactly two messages");
+    assert_eq!(
+        delivered.tracker.outstanding(),
+        1,
+        "the delivered row's message waits for its other holder"
+    );
+    let AckOutcome::NoAck(_) = failed.completion.wait().await else {
+        panic!("the unresolved row's message fails with its batch");
+    };
+    delivered.other_holder.ack_success();
+    assert_eq!(delivered.completion.wait().await, AckOutcome::Ack);
+}
+
+/// When the source rows a failed batch kept for its error route cannot be read, the batch failure
+/// refuses the rows no attempt resolved and no other: a row the emitter delivered was answered once,
+/// as it resolved.
+#[nervix_primitives::test]
+async fn a_failed_batch_whose_kept_rows_cannot_be_read_answers_only_its_unresolved_rows() {
+    let HeldInput { batch, messages } = held_input(2);
+    let source = input_batch();
+    // The kept inputs name, for the second published row, a source row the source batch does not
+    // have.
+    let batch = EmitterPublishBatch::from_batch(batch, Timestamp::from_unix_nanos(100))
+        .with_error_route_inputs(ErrorRouteInputs::new(
+            Some(RouteSourceRows::new(SourceRecords::of(&source), vec![0, 4])),
+            HashMap::default(),
+        ))
+        .expect("the inputs name one source row for each published row");
+    fail_a_partly_delivered_batch(batch, messages).await;
+}
+
+/// When a failed batch cannot be split into its messages, the batch failure refuses the rows no
+/// attempt resolved and no other: a row the emitter delivered was answered once, as it resolved.
+#[nervix_primitives::test]
+async fn a_failed_batch_that_cannot_be_split_answers_only_its_unresolved_rows() {
+    let HeldInput {
+        mut batch,
+        messages,
+    } = held_input(2);
+    // The batch's branch keys no longer name each of its rows, so it cannot become messages.
+    batch.keys.truncate(1);
+    let batch = EmitterPublishBatch::from_batch(batch, Timestamp::from_unix_nanos(100));
+    fail_a_partly_delivered_batch(batch, messages).await;
 }
 
 #[nervix_primitives::test]

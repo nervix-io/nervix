@@ -266,6 +266,8 @@ the graph; otherwise use conspicuous placeholders and state the assumptions.
   partition policy. `MAX BRANCHES` is the total its partitions share, at least the partition count,
   and `ALTER PARAMETRIZER ... SET MAX BRANCHES <n>` changes it. For external partition
   inheritance and producer eligibility, read [Inherited Partitions](../../../docs/src/partitioning.md).
+  A scheduled parametrizer partition counts and removes branches once for its entry points,
+  processors and generators. Its owner is internal and has no public placement line.
   Check `DESCRIBE PARAMETRIZER` before another recount. During a repartition, it shows each owner's
   progress as it answers and finishes with the totals. Ctrl-C stops the read. Decide an ingestor's
   `INSTANCES` too: a count of competing readers, or, on Kafka `OFFSET BY DOMAIN` and Pulsar only,
