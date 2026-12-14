@@ -86,6 +86,7 @@ struct DomainForceFlushState {
     active_generation: Option<u64>,
     next_participant: u64,
     sender: Option<watch::Sender<u64>>,
+    gate_observers: usize,
     /// Participant-ID order keeps publication reproducible across executions and model replays.
     participants: BTreeMap<u64, ForceFlushParticipantState>,
 }
@@ -104,6 +105,7 @@ struct DomainForceFlushState {
 )]
 pub(super) struct DomainForceFlush {
     state: Mutex<DomainForceFlushState>,
+    completed: Notify,
     #[cfg(test)]
     completion_lock_acquisitions: AtomicUsize,
 }
@@ -112,6 +114,7 @@ impl DomainForceFlush {
     pub(super) fn new() -> Arc<Self> {
         let (sender, _) = watch::channel(0_u64);
         Arc::new(Self {
+            completed: Notify::new(),
             #[cfg(test)]
             completion_lock_acquisitions: AtomicUsize::new(0),
             state: Mutex::new(DomainForceFlushState {
@@ -119,6 +122,7 @@ impl DomainForceFlush {
                 active_generation: None,
                 next_participant: 0,
                 sender: Some(sender),
+                gate_observers: 0,
                 participants: BTreeMap::new(),
             }),
         })
@@ -173,21 +177,36 @@ impl DomainForceFlush {
 
     /// Requests a new generation and records every obligation before publishing it.
     pub(super) fn request(&self) -> u64 {
-        self.request_inner(false)
+        self.request_inner(false).0
     }
 
     /// Requests a generation only when every participant finished the previous one.
     pub(super) fn request_if_idle(&self) -> u64 {
-        self.request_inner(true)
+        self.request_inner(true).0
     }
 
-    fn request_inner(&self, only_if_idle: bool) -> u64 {
+    pub(super) fn request_for_gate(&self) -> bool {
+        self.request_inner(true).1
+    }
+
+    pub(super) fn observe_for_gate(&self) -> ForceFlushGateObserver<'_> {
+        self.state.lock().gate_observers += 1;
+        ForceFlushGateObserver(self)
+    }
+
+    fn publish_completion(&self, state: &DomainForceFlushState) {
+        if state.gate_observers != 0 {
+            self.completed.notify_waiters();
+        }
+    }
+
+    fn request_inner(&self, only_if_idle: bool) -> (u64, bool) {
         let mut state = self.state.lock();
         if state.sender.is_none() {
-            return state.generation;
+            return (state.generation, false);
         }
         if only_if_idle && let Some(generation) = state.active_generation {
-            return generation;
+            return (generation, false);
         }
         state.generation = state
             .generation
@@ -213,7 +232,7 @@ impl DomainForceFlush {
         if let Some(sender) = &state.sender {
             sender.send_replace(generation);
         }
-        generation
+        (generation, true)
     }
 
     #[cfg(test)]
@@ -236,6 +255,7 @@ impl DomainForceFlush {
                     .publish(ForceFlushAvailability::Closed);
             }
             state.active_generation = None;
+            self.publish_completion(&state);
             state.sender.take()
         };
         drop(sender);
@@ -286,13 +306,8 @@ impl DomainForceFlush {
             return false;
         }
         Self::clear_participant_pending(participant);
-        if state
-            .participants
-            .values()
-            .all(|participant| participant.pending_generation.is_none())
-        {
-            state.active_generation = None;
-        }
+        Self::settle_if_finished(&mut state);
+        self.publish_completion(&state);
         true
     }
 
@@ -312,12 +327,21 @@ impl DomainForceFlush {
     fn unregister(&self, participant: u64) {
         let mut state = self.state.lock();
         if let Some(mut participant) = state.participants.remove(&participant) {
+            let had_obligation = participant.pending_generation.is_some();
             Self::clear_participant_pending(&mut participant);
+            Self::settle_if_finished(&mut state);
+            if had_obligation {
+                self.publish_completion(&state);
+            }
         }
-        if state
-            .participants
-            .values()
-            .all(|participant| participant.pending_generation.is_none())
+    }
+
+    fn settle_if_finished(state: &mut DomainForceFlushState) {
+        if state.active_generation.is_some()
+            && state
+                .participants
+                .values()
+                .all(|participant| participant.pending_generation.is_none())
         {
             state.active_generation = None;
         }
@@ -332,6 +356,22 @@ impl DomainForceFlush {
             let held = counters.complete_force_flush_obligation();
             debug_assert!(held > 0, "force-flush obligation count underflow");
         }
+    }
+}
+
+pub(super) struct ForceFlushGateObserver<'a>(&'a DomainForceFlush);
+
+impl ForceFlushGateObserver<'_> {
+    /// A selected unit's flush can finish while another unit in the domain is still working.
+    /// Wake the gate for that completion as well as for the end of the whole generation.
+    pub(super) fn signal(&self) -> &Notify {
+        &self.0.completed
+    }
+}
+
+impl Drop for ForceFlushGateObserver<'_> {
+    fn drop(&mut self) {
+        self.0.state.lock().gate_observers -= 1;
     }
 }
 

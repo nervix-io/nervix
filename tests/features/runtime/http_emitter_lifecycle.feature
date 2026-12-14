@@ -12,6 +12,7 @@ Feature: HTTP REQUEST emitter lifecycle
     And HTTP receiver "first" answers unscripted requests with "respond 204"
     And HTTP receiver "second" is running
     And HTTP receiver "second" answers unscripted requests with "respond 204"
+    And entity gate deadline is configured as "45s"
     And runtime replication is configured with replica count 0 and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus commands
@@ -47,14 +48,17 @@ Feature: HTTP REQUEST emitter lifecycle
       [{"event_id":"1"}]
       """
     Then HTTP receiver "first" eventually receives at least 1 requests
-    When these Plexus commands begin executing in the background
+    Given client "operator" is connected to the leader node
+    And the next entity drain waiting for an emitter in domain "{{domain}}" is observed
+    When client "operator" begins executing these Plexus commands in the background
       """
       ALTER HTTP REQUEST EMITTER published SET TO second_api
         METHOD 'PUT' PATH '/second'
         MODE ACK RETRY POLICY BACKOFF 100ms MAX 100ms WITHOUT BODY;
       """
-    And HTTP receiver "first" releases its held responses with "respond 204"
-    Then the background Plexus execution succeeds
+    Then the entity drain waiting for an emitter in domain "{{domain}}" is observed
+    When HTTP receiver "first" releases its held responses with "respond 204"
+    Then within "15s" the background Plexus execution succeeds after the release
     And the last command output contains
       """
       quiesce level: ENTITY_PAUSE
@@ -132,7 +136,15 @@ Feature: HTTP REQUEST emitter lifecycle
         METHOD 'PUT' PATH '/second'
         MODE ACK RETRY POLICY BACKOFF 100ms MAX 100ms WITHOUT BODY;
       """
-    And these Plexus commands are executed on the leader node
+    Then the last command error contains
+      """
+      pending_node=node-
+      """
+    And the last command error contains
+      """
+      awaiting_confirmation(pending=1)
+      """
+    When these Plexus commands are executed on the leader node
       """
       SHOW CREATE EMITTER published;
       """
