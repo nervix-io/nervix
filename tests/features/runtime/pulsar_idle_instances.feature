@@ -22,7 +22,7 @@ Feature: Pulsar idle instances
       CREATE SCHEMA tenant_key ( tenant STRING );
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m PARTITIONS 2 MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY events SCHEMA event PARAMETRIZED BY by_tenant;
-      CREATE PULSAR CLIENT broker CONFIG { 'addr' = '{{pulsar_addr}}' };
+      CREATE PULSAR CLIENT broker CONFIG { 'addr' = '{{pulsar_addr}}', 'max_message_size' = 1048576 };
       CREATE PULSAR TOPIC INGESTOR idle_reader
         FROM broker TOPIC 'idle_{{test_id}}'
         SUBSCRIPTION 'idle_{{test_id}}' OWNED BY INGESTOR START AT EARLIEST
