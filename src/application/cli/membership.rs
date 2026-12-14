@@ -32,12 +32,14 @@ use crate::{
 #[command(next_help_heading = "Membership")]
 pub struct MembershipArgs {
     #[arg(
+        value_name = super::value_kind::DURATION,
         long = NodeUnavailabilityTimeout::NAME,
         env = "NERVIX_NODE_UNAVAILABILITY_TIMEOUT",
         help = super::settings::parameter_seed_help(nervix_models::ClusterParameterKey::NodeUnavailabilityTimeout, "How long a member may go unobserved before the cluster treats it as unavailable")
     )]
     pub node_unavailability_timeout: Option<HumanDuration>,
     #[arg(
+        value_name = super::value_kind::DURATION,
         long = GossipInterval::NAME,
         env = "NERVIX_GOSSIP_INTERVAL",
         default_value_t = HumanDuration(GossipInterval::default_value(&())),
@@ -46,6 +48,7 @@ pub struct MembershipArgs {
     )]
     pub gossip_interval: HumanDuration,
     #[arg(
+        value_name = super::value_kind::DURATION,
         long = ClockSkewTolerance::NAME,
         env = "NERVIX_CLOCK_SKEW_TOLERANCE",
         default_value_t = HumanDuration(ClockSkewTolerance::default_value(&())),
@@ -54,6 +57,7 @@ pub struct MembershipArgs {
     )]
     pub clock_skew_tolerance: HumanDuration,
     #[arg(
+        value_name = super::value_kind::COUNT,
         long = GossipReceiveQueueCapacity::NAME,
         env = "NERVIX_GOSSIP_RECEIVE_QUEUE_CAPACITY",
         help = capability_help::<GossipReceiveQueueCapacity>(
@@ -64,6 +68,7 @@ pub struct MembershipArgs {
     )]
     pub gossip_receive_queue_capacity: Option<NonZeroUsize>,
     #[arg(
+        value_name = super::value_kind::DURATION,
         long = GossipTombstoneGracePeriod::NAME,
         env = "NERVIX_GOSSIP_TOMBSTONE_GRACE_PERIOD",
         help = capability_help::<GossipTombstoneGracePeriod>(
