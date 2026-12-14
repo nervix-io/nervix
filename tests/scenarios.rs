@@ -217,6 +217,7 @@ use crate::common::{
     unit_placement::{ScheduledPlacement, described_owner, described_replicas},
 };
 
+mod assignment_waits;
 mod backup;
 mod cli_outcomes;
 mod cli_reference_completion;

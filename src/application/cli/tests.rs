@@ -54,7 +54,7 @@ const SETTINGS_HEADINGS: [&str; 22] = [
 ];
 
 /// Every setting the settings groups declare, by the name its definition gives it.
-const SETTING_NAMES: [&str; 247] = [
+const SETTING_NAMES: [&str; 246] = [
     "runtime-delivery-capacity",
     "runtime-ingest-group-max-rows",
     "runtime-ingest-group-idle-flush",
@@ -80,7 +80,6 @@ const SETTING_NAMES: [&str; 247] = [
     "runtime-wasm-optimize",
     "connector-retry-multiplier",
     "connector-retry-jitter-percent",
-    "kafka-domain-assignment-retry",
     "connector-partition-topology-poll-interval",
     "syslog-intake-queue-capacity",
     "syslog-read-chunk-bytes",

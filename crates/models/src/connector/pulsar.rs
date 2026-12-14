@@ -487,10 +487,8 @@ const PULSAR_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
             bound: WaitBound::Driver("one operation timeout per connection or metadata lookup"),
         },
         DeclaredWait {
-            wait: "an idle inherited group with no assigned partition topics",
-            bound: WaitBound::Driver(
-                "the batch timeout or one driver operation timeout; cancellation ends it earlier",
-            ),
+            wait: "the read of an instance dealt no partition topic",
+            bound: WaitBound::HostCancellation,
         },
         DeclaredWait {
             wait: "an acknowledgement under ACK",
