@@ -94,8 +94,12 @@ pub(super) fn verify_accepted(
         let old_parts: Vec<_> = old.split(" | ").collect();
         let new_parts: Vec<_> = new.split(" | ").collect();
         ensure!(
-            old_parts.len() == 4 && new_parts.len() == 4 && old_parts[2..] == new_parts[2..],
-            "a renamed timer expectation must keep its operation and reason: {old} -> {new}"
+            old_parts.len() == 4
+                && new_parts.len() == 4
+                && old_parts[2] == new_parts[2]
+                && keeps_purpose(old_parts[3], new_parts[3]),
+            "a renamed timer expectation must keep its operation and reason, apart from the task \
+             the reason names: {old} -> {new}"
         );
     }
     let pins = super::branches::renamed(&pins, current, renames)?;
@@ -106,6 +110,45 @@ pub(super) fn verify_accepted(
         added.into_iter().cloned().collect::<Vec<_>>().join("\n")
     );
     Ok(())
+}
+
+/// Whether a renamed expectation's reason states the same purpose as the reason it replaces.
+///
+/// An expectation passes to another repair task, with the approval of the human directing the
+/// session, by changing only the ClickUp task its reason names; every other word stays.
+fn keeps_purpose(old: &str, new: &str) -> bool {
+    if old == new {
+        return true;
+    }
+    let Some(old_words) = ReasonWords::of(old) else {
+        return false;
+    };
+    let Some(new_words) = ReasonWords::of(new) else {
+        return false;
+    };
+    old_words == new_words
+}
+
+/// The link that precedes the ClickUp task an expectation reason names.
+const TASK_LINK: &str = "https://app.clickup.com/t/";
+
+/// The words of an expectation reason before and after the ClickUp task it names.
+#[derive(Debug, Eq, PartialEq)]
+struct ReasonWords<'a> {
+    before_task: &'a str,
+    after_task: &'a str,
+}
+
+impl<'a> ReasonWords<'a> {
+    fn of(reason: &'a str) -> Option<Self> {
+        let task = nervix_lint_report::branch_repair_task(reason)?;
+        let (before_task, linked) = reason.split_once(TASK_LINK)?;
+        let after_task = linked.strip_prefix(task)?;
+        Some(Self {
+            before_task,
+            after_task,
+        })
+    }
 }
 
 #[cfg(test)]
@@ -204,6 +247,64 @@ mod tests {
                 .unwrap_err()
                 .to_string()
                 .contains("cannot add timer expectations")
+        );
+    }
+
+    #[test]
+    fn a_wait_handed_over_to_another_task_keeps_its_pin() {
+        let old = "src/relay.rs | relay::{impl}::cancel | async::sleep_until | Asks again until \
+                   the answer is terminal. https://app.clickup.com/t/86bd7cnbk";
+        let handed_over = "src/relay.rs | relay::{impl}::cancel | async::sleep_until | Asks again \
+                           until the answer is terminal. https://app.clickup.com/t/86bd8220c";
+        let accepted = serde_json::json!({"timer_expectation_sites": [old]});
+        let current = BTreeSet::from([handed_over.to_owned()]);
+        let renames = BTreeMap::from([(old.to_owned(), handed_over.to_owned())]);
+        verify_accepted(&current, &renames, &accepted).unwrap();
+
+        let moved = "src/relay/cancel.rs | relay::cancel::{impl}::cancel | async::sleep_until | \
+                     Asks again until the answer is terminal. https://app.clickup.com/t/86bd8220c";
+        let current = BTreeSet::from([moved.to_owned()]);
+        let renames = BTreeMap::from([(old.to_owned(), moved.to_owned())]);
+        verify_accepted(&current, &renames, &accepted).unwrap();
+    }
+
+    #[test]
+    fn a_hand_over_keeps_every_other_word_of_the_reason() {
+        let old = "src/relay.rs | relay::{impl}::cancel | async::sleep_until | Asks again. \
+                   https://app.clickup.com/t/86bd7cnbk";
+        let accepted = serde_json::json!({"timer_expectation_sites": [old]});
+        for changed in [
+            "src/relay.rs | relay::{impl}::cancel | async::sleep_until | Asks once more. \
+             https://app.clickup.com/t/86bd8220c",
+            "src/relay.rs | relay::{impl}::cancel | async::sleep_until | Asks again. \
+             https://app.clickup.com/t/86bd8220c until it is answered",
+            "src/relay.rs | relay::{impl}::cancel | async::sleep_until | Asks again.",
+            "src/relay.rs | relay::{impl}::cancel | async::sleep | Asks again. \
+             https://app.clickup.com/t/86bd8220c",
+        ] {
+            let current = BTreeSet::from([changed.to_owned()]);
+            let renames = BTreeMap::from([(old.to_owned(), changed.to_owned())]);
+            let error = verify_accepted(&current, &renames, &accepted).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("must keep its operation and reason"),
+                "{changed}: {error}"
+            );
+        }
+
+        let unlinked = "src/relay.rs | relay::{impl}::cancel | async::sleep_until | Asks again.";
+        let linked = "src/relay.rs | relay::{impl}::cancel | async::sleep_until | Asks again. \
+                      https://app.clickup.com/t/86bd8220c";
+        let accepted = serde_json::json!({"timer_expectation_sites": [unlinked]});
+        let current = BTreeSet::from([linked.to_owned()]);
+        let renames = BTreeMap::from([(unlinked.to_owned(), linked.to_owned())]);
+        let error = verify_accepted(&current, &renames, &accepted).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("must keep its operation and reason"),
+            "{error}"
         );
     }
 }
