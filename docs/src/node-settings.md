@@ -657,6 +657,23 @@ leave `ORT_DYLIB_PATH` unset or specify that path. Nervix refuses a different pa
 the library. The node starts, its `onnx` properties report that the library is unavailable, and the
 startup log names the qualification refusal. Model inspection and inference share this rule.
 
+### ONNX Runtime Telemetry
+
+A Nervix server keeps ONNX Runtime's own telemetry off. The official ONNX Runtime builds, which the
+images ship and the development setup downloads, send telemetry to Microsoft by default. On Linux
+and macOS, the library starts an uploader when the process first loads it. The uploader sends a
+report about the machine over HTTPS (its operating system, CPU, memory and a hashed device
+identifier) and keeps that identifier and a queue of unsent events under the user's cache
+directory. At exit, the library waits for an upload that has not finished, without a limit.
+
+The library's switch for all of it is the environment variable `ORT_DISABLE_TELEMETRY`, which it
+reads once, when the process first loads it. Its API switch only mutes some events and leaves the
+uploader running. A server sets `ORT_DISABLE_TELEMETRY=1` in its own environment as its first step,
+before it starts any thread and before anything can load the library. So the library starts no
+uploader, sends nothing and writes nothing under the cache directory, in every image and however
+the server is started. The server replaces any value it was started with, and no setting turns the
+library's telemetry on.
+
 ### Tags
 
 `--node-tags key=value[,key=value...]` (`NERVIX_NODE_TAGS`) gives a node its tags; the option is

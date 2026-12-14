@@ -25,6 +25,8 @@ use super::{
 };
 #[cfg(not(feature = "shuttle"))]
 use super::{RuntimeThreadOverrides, RuntimeThreadSettings, init_tracing};
+#[cfg(not(feature = "shuttle"))]
+use crate::runtime::OnnxRuntimeTelemetry;
 
 /// Runs this process as the server, from its own command line to its exit. The `nervix-server`
 /// executable is this call, and a test process that re-executes itself under the server's name
@@ -33,6 +35,13 @@ use super::{RuntimeThreadOverrides, RuntimeThreadSettings, init_tracing};
 /// no such entry point.
 #[cfg(not(feature = "shuttle"))]
 pub fn run_server_process() -> Result<(), Report<AppError>> {
+    // Every node loads ONNX Runtime at startup to detect what it can run, and the library reads
+    // its telemetry switch once, when it first loads.
+    // SAFETY: this is the process's first step. The `nervix-server` executable's `main` and a test
+    // process re-executed under the server's name make this call before anything else, so no other
+    // thread exists yet; every thread of the process, the termination-signal thread first, starts
+    // below.
+    unsafe { OnnxRuntimeTelemetry::disable_before_any_thread() };
     // Reading the module starts no thread and needs no runtime, signal, setting or node option.
     if Args::requests_crypto_module(std::env::args_os()) {
         return report_crypto_module();
@@ -152,6 +161,8 @@ pub fn run_server_process() -> Result<(), Report<AppError>> {
 
 /// Runs the command line on a runtime the caller owns, with termination signals registered
 /// before that runtime started. The native process entry point sizes its runtime before entering it.
+/// The caller's process keeps ONNX Runtime's telemetry off before it starts any thread
+/// ([`OnnxRuntimeTelemetry`](crate::runtime::OnnxRuntimeTelemetry)), as the native one does.
 pub async fn run_cli(
     args: Args,
     termination_signals: TerminationSignals,
