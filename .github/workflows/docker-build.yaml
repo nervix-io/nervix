@@ -53,6 +53,9 @@ jobs:
           echo "build_id=${ts}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" >> "${GITHUB_OUTPUT}"
           echo "timestamp=${ts}" >> "${GITHUB_OUTPUT}"
 
+  # How many recipes and compilers its image builds start at once comes from the sizing owner,
+  # scripts/build_parallelism.py, which measures the build container right before each build starts, and
+  # never from this job: a count here is a global decision for the human under AGENTS.md.
   build-arch:
     name: build-${{ matrix.image }}-${{ matrix.arch }}
     needs: meta
@@ -115,6 +118,11 @@ jobs:
       # a single-use runner needs without write barriers.
       - name: Lighten the build volume
         run: python3 scripts/kache_remote.py lighten-volume "$(docker info --format '{{.DockerRootDir}}')"
+
+      - name: Start recording runner load
+        uses: ./.github/actions/runner-load
+        with:
+          phase: start
 
       - name: Runner diagnostics before Build and push arch image
         uses: ./.github/actions/runner-diagnostics
@@ -216,9 +224,19 @@ jobs:
           just docker-build-chaos-client "${{ matrix.llvm }}" \
             "ghcr.io/nervix-io/nervix:${{ needs.meta.outputs.build_id }}-chaos-client-amd64" true
 
+      - name: Publish runner load
+        if: always()
+        uses: ./.github/actions/runner-load
+        with:
+          phase: finish
+          artifact-name: runner-load-build-${{ matrix.image }}-${{ matrix.arch }}
+
   # The Deloxide diagnostic image of the same revision, for the chaos runs that qualify its tracked
   # locks under process, pause and network faults. It is pushed under its own tag, carries its
   # selection in a label, and never enters a published manifest.
+  # How many recipes and compilers its image builds start at once comes from the sizing owner,
+  # scripts/build_parallelism.py, which measures the build container right before each build starts, and
+  # never from this job: a count here is a global decision for the human under AGENTS.md.
   build-diagnostic:
     name: build-diagnostic-deloxide-order-amd64
     needs: meta
@@ -262,6 +280,11 @@ jobs:
       - name: Lighten the build volume
         run: python3 scripts/kache_remote.py lighten-volume "$(docker info --format '{{.DockerRootDir}}')"
 
+      - name: Start recording runner load
+        uses: ./.github/actions/runner-load
+        with:
+          phase: start
+
       - name: Runner diagnostics before Build and push the diagnostic image
         uses: ./.github/actions/runner-diagnostics
         with:
@@ -279,6 +302,18 @@ jobs:
             "ghcr.io/nervix-io/nervix:${{ needs.meta.outputs.build_id }}-al2023-amd64-deloxide-order" \
             linux/amd64 true
 
+      - name: Publish runner load
+        if: always()
+        uses: ./.github/actions/runner-load
+        with:
+          phase: finish
+          artifact-name: runner-load-build-diagnostic-deloxide-order-amd64
+
+  # How many recipes and compilers its builds start at once comes from the sizing owner,
+  # scripts/build_parallelism.py, which measures this runner right before each build starts, and
+  # never from this job: a count here is a global decision for the human under AGENTS.md.
+  # Its builds' decisions are recorded with the benchmark results; no load sampler runs beside the
+  # measurements.
   benchmark:
     name: benchmarks
     needs: [meta, build-arch]
@@ -317,6 +352,11 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Record build parallelism decisions
+        run: |
+          : > "${RUNNER_TEMP}/build-parallelism.log"
+          echo "NERVIX_PARALLELISM_RECORD=${RUNNER_TEMP}/build-parallelism.log" >> "${GITHUB_ENV}"
 
       - name: Pull benchmark image
         run: docker pull "${NERVIX_BENCHMARK_IMAGE}"
@@ -468,6 +508,15 @@ jobs:
               cat "${report}"
               echo '```'
             } >> "${GITHUB_STEP_SUMMARY}"
+          fi
+
+      - name: Publish build parallelism decisions
+        if: always()
+        run: |
+          python3 scripts/build_parallelism.py summary "${RUNNER_TEMP}/build-parallelism.log" >> "${GITHUB_STEP_SUMMARY}"
+          if [[ -f "${RUNNER_TEMP}/build-parallelism.log" ]]; then
+            mkdir -p "${RUNNER_TEMP}/nervix-benchmarks"
+            cp "${RUNNER_TEMP}/build-parallelism.log" "${RUNNER_TEMP}/nervix-benchmarks/build-parallelism.log"
           fi
 
       - name: Upload benchmark artifacts

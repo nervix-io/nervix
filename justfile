@@ -64,11 +64,13 @@ test-kani-inventory record:
 verify-kani-record record revision:
     python3 scripts/kani_runner.py verify {{ quote(record) }} --revision {{ quote(revision) }}
 
-# Keep the caller's repository overrides. Validation installs its step admission before Just
-# expands the graph. An explicit job count keeps Just's own cap for the entire invocation.
+# Run a recipe, with its dependencies and arguments, in a run of the sizing owner, which admits each
+# step and Cargo invocation right before it starts and sizes its compiler jobs from the machine.
+# Keep the caller's repository overrides. The owner's run is installed before Just expands the
+# graph. An explicit job count keeps Just's own cap for the entire invocation.
 [private]
-run-with-jobs recipe jobs sizing="fixed":
-    {{ if sizing == "adaptive" { build_parallelism + " run --target-dir " + quote(cargo_target_dir) + " --recipe-jobs " + quote(recipe_job_override(jobs)) + " --" } else { "" } }} \
+run-with-jobs recipe jobs *args:
+    {{ build_parallelism }} run --target-dir {{ quote(cargo_target_dir) }} --recipe-jobs {{ quote(recipe_job_override(jobs)) }} -- \
         {{ quote(just_executable()) }} --justfile {{ quote(justfile()) }} {{ if recipe_job_override(jobs) == "" { "" } else { "--jobs " + quote(recipe_job_override(jobs)) } }} \
         rust_toolchain_version={{ quote(rust_toolchain_version) }} \
         rustflags={{ quote(rustflags) }} \
@@ -76,9 +78,14 @@ run-with-jobs recipe jobs sizing="fixed":
         release_flag={{ quote(release_flag) }} \
         cargo_target_dir={{ quote(cargo_target_dir) }} \
         turmoil_failures={{ quote(turmoil_failures) }} \
-        {{ quote(recipe) }}
+        {{ quote(recipe) }} {{ quote(args) }}
 
 recipe_job_override(jobs) := if jobs == "" { explicit_recipe_jobs } else { jobs }
+
+# Run any recipe, with its dependencies and arguments, in a run of the sizing owner, which admits
+# each Cargo invocation it starts and sizes its compiler jobs from the machine right before it
+# starts. CI starts a recipe this way when the recipe does not size itself.
+sized recipe *args: (run-with-jobs recipe "" args)
 
 # Install the qualified CLI version with only the libFuzzer engine.
 install-cargo-bolero:
@@ -97,8 +104,12 @@ bolero-deps: build-web-console
 prepare-bolero target: bolero-deps
     BOLERO_BUILD_TIMEOUT_SECONDS=7200 python3 -m scripts.bolero prepare {{ quote(target) }}
 
-# Prepare the inventory's declared harnesses that one sanitizer shard, NUMBER/COUNT, builds.
-prepare-bolero-shard shard: bolero-deps
+# Prepare the inventory's declared harnesses that one sanitizer shard, NUMBER/COUNT, builds. The
+# sizing owner sizes each Cargo invocation from the machine right before it starts.
+prepare-bolero-shard shard: (run-with-jobs "prepare-bolero-shard-targets" "" shard)
+
+[private]
+prepare-bolero-shard-targets shard: bolero-deps
     BOLERO_BUILD_TIMEOUT_SECONDS=7200 python3 -m scripts.bolero prepare-shard {{ quote(shard) }}
 
 # Show how COUNT sanitizer shards divide the inventory's harnesses and targets.
@@ -127,7 +138,11 @@ build-bolero-focused +filters: bolero-deps
     python3 -c 'import sys; from scripts.bolero import load_inventory, select, build_targets; inventory = load_inventory(); selected = {target.id: target for query in sys.argv[1:] for target in select(inventory, query)}; build_targets(tuple(selected.values()))' {{ quote(filters) }}
 
 # Compile every ordinary harness `test-bolero` runs, as it builds them, without running a property.
-build-bolero filter="": bolero-deps
+# The sizing owner sizes each Cargo invocation from the machine right before it starts.
+build-bolero filter="": (run-with-jobs "build-bolero-targets" "" filter)
+
+[private]
+build-bolero-targets filter="": bolero-deps
     python3 -m scripts.bolero build {{ quote(filter) }}
 
 # List every compiled, registered Bolero target after checking the inventory.
@@ -770,8 +785,12 @@ test-licensing-expiry *args: build-deps build-plexus-format build-test-cli build
 
 # One- and three-node clusters activate the production smoke-test account against
 # licensing.nervix.io and show licensing.dummy enabled. NERVIX_LICENSING_SMOKE_KEY holds the
-# account's license key, which no step prints; ordinary runs exclude the scenarios by their tag.
-test-licensing-production-smoke *args: licensing-smoke-key build-deps build-plexus-format build-test-cli build-deadlock-report
+# account's license key, which no step prints; ordinary runs exclude the scenarios by their tag. The
+# sizing owner sizes each Cargo invocation from the machine right before it starts.
+test-licensing-production-smoke *args: (run-with-jobs "test-licensing-production-smoke-targets" "" args)
+
+[private]
+test-licensing-production-smoke-targets *args: licensing-smoke-key build-deps build-plexus-format build-test-cli build-deadlock-report
     #!/usr/bin/env bash
     set -euo pipefail
     export ORT_DYLIB_PATH="$(bash scripts/download_onnxruntime.sh --print-path)"
@@ -2189,7 +2208,11 @@ test-loom-replay failure: build-web-console
 # applied to a copy of the working tree, the model must fail with its registered message, and the
 # checkpoint of that failure must replay it. `shard`, NUMBER/COUNT, qualifies one part of the
 # distinct weakenings, so CI can split their rebuilds across jobs; the default qualifies them all.
-test-loom-qualification shard="1/1": build-web-console
+# The sizing owner sizes each Cargo invocation from the machine right before it starts.
+test-loom-qualification shard="1/1": (run-with-jobs "test-loom-qualification-targets" "" shard)
+
+[private]
+test-loom-qualification-targets shard="1/1": build-web-console
     python3 -m scripts.loom_models --target-dir {{ quote(cargo_target_dir) }} qualify --shard {{ quote(shard) }}
 
 # Run the Turmoil suite: the primitive boundary's simulated-host checks, the execution and library
@@ -2979,8 +3002,12 @@ validate-client-c-suites:
     uv run --locked python -m scripts.client_suites validate --host c --host cpp
 
 # Build the probes, the client library and the scenario suite the conformance run starts, so
-# `test-client-conformance-run` compiles nothing when it follows.
-build-client-conformance-tests: tests-deps build-client-conformance
+# `test-client-conformance-run` compiles nothing when it follows. The sizing owner sizes each Cargo
+# invocation from the machine right before it starts.
+build-client-conformance-tests: (run-with-jobs "build-client-conformance-tests-targets" "")
+
+[private]
+build-client-conformance-tests-targets: tests-deps build-client-conformance
     cargo test --no-run --package nervix-scenarios --test scenarios
 
 # Run the cross-language client probes against in-process clusters. Every probe prints the same
@@ -3090,7 +3117,8 @@ test-relay-channel-loom phase="run":
 test-relay-channel-miri *args:
     MIRIFLAGS="-Zmiri-disable-isolation" BOLERO_RANDOM_ITERATIONS=4 BOLERO_RANDOM_MAX_LEN=512 \
         RUSTFLAGS={{ quote(nightly_rustflags) }} \
-        cargo +{{ nightly_toolchain }} miri test --package nervix-relay-channel --lib -- {{ args }}
+        {{ build_parallelism }} cargo relay-channel-miri -- \
+        +{{ nightly_toolchain }} miri test --package nervix-relay-channel --lib -- {{ args }}
 
 # Exercise deliberate changes to admission, cancellation, delivery and standstill invariants.
 # Each selector must continue to identify a mutation when the product code changes.
@@ -3140,7 +3168,8 @@ test-relay-channel-mutants *args:
         waiters::tests::cancellation_after_charging_and_before_delivery_refunds_only_a_real_grant
         waiters::tests::cancelling_a_follower_unlinks_it_while_the_head_is_still_waiting
     )
-    cargo mutants "${arguments[@]}" {{ args }} -- -- --exact "${cases[@]}"
+    {{ build_parallelism }} cargo relay-channel-mutants -- \
+        mutants "${arguments[@]}" {{ args }} -- -- --exact "${cases[@]}"
 
 # Run the standalone channel workloads. Keep releases comparable with the recorded baseline.
 bench-relay-channel *args:
@@ -3151,10 +3180,11 @@ bench-relay-channel *args:
 test-expiry-map-miri *args:
     MIRIFLAGS="-Zmiri-disable-isolation" BOLERO_RANDOM_ITERATIONS=4 BOLERO_RANDOM_MAX_LEN=512 \
         RUSTFLAGS={{ quote(nightly_rustflags) }} RUSTDOCFLAGS={{ quote(nightly_rustdocflags) }} \
-        cargo +{{ nightly_toolchain }} miri test --package nervix-expiry-map -- {{ args }}
+        {{ build_parallelism }} cargo expiry-map-miri -- \
+        +{{ nightly_toolchain }} miri test --package nervix-expiry-map -- {{ args }}
 
 test-expiry-map-mutants:
-    cargo mutants --package nervix-expiry-map --timeout 120
+    {{ build_parallelism }} cargo expiry-map-mutants -- mutants --package nervix-expiry-map --timeout 120
 
 # Walk the Plexus completion graph and fail on any branch that cannot be completed by accepting the
 # suggestions the parser itself offers. Kept out of `just test` because it saturates every core for
@@ -3174,8 +3204,12 @@ test-coverage-build: coverage-clean-workspace test-coverage-binaries
 
 # Build the workspace's test binaries beside what the target directory already holds, and record
 # the test executables a run starts. CI builds them after the scenario suite, so both share one
-# target directory and their dependencies compile once.
-test-coverage-binaries: tests-deps
+# target directory and their dependencies compile once. The sizing owner sizes each Cargo invocation
+# from the machine right before it starts.
+test-coverage-binaries: (run-with-jobs "test-coverage-binaries-targets" "")
+
+[private]
+test-coverage-binaries-targets: tests-deps
     #!/usr/bin/env bash
     set -euo pipefail
     export ORT_DYLIB_PATH="$(bash scripts/download_onnxruntime.sh --print-path)"
@@ -3291,8 +3325,12 @@ test-unit-test-archive:
 # `cargo llvm-cov`, so `test-scenarios-coverage-run` compiles nothing. Cargo holds a target directory
 # for one build at a time, so each helper binary builds beside the suite in a directory of its own,
 # and is then installed into the target directory of `cargo llvm-cov`, where the suite starts it and
-# `cargo llvm-cov report` reads it.
-test-scenarios-coverage-build: build-deps coverage-clean-workspace (run-with-jobs "test-scenarios-coverage-binaries" "6")
+# `cargo llvm-cov report` reads it. The builds start together, and the sizing owner admits each Cargo
+# invocation when the machine has room for it.
+test-scenarios-coverage-build: (run-with-jobs "test-scenarios-coverage-build-targets" "")
+
+[private]
+test-scenarios-coverage-build-targets: build-deps coverage-clean-workspace test-scenarios-coverage-binaries
     #!/usr/bin/env bash
     set -euo pipefail
     suite={{ quote(cargo_target_dir + "/llvm-cov-target/debug") }}
@@ -4355,7 +4393,8 @@ test-rabbitmq-publish-benchmark:
 # Measure ordinary native atomic, publication, lock and reference-count costs on this host.
 # Model and diagnostic builds have different instrumentation and are not performance baselines.
 bench-primitives *args:
-    cargo bench --package nervix-primitives --features native --bench ordinary_cost -- {{ args }}
+    {{ build_parallelism }} cargo bench-primitives -- \
+        bench --package nervix-primitives --features native --bench ordinary_cost -- {{ args }}
 
 # Cover the primitive cost probe's executable paths without treating instrumented time as a
 # performance measurement.
@@ -4579,7 +4618,7 @@ benchmark-ci nervix_image artifacts_root *args: benchmark-flink-image
     set -euo pipefail
     test -S /var/run/docker.sock
     docker image inspect {{ quote(nervix_image) }} >/dev/null
-    cargo build --release --package nervix-benchmark --bins
+    {{ build_parallelism }} cargo nervix-benchmark -- build --release --package nervix-benchmark --bins
     "{{ cargo_target_dir }}/release/nervix-benchmark" \
         --repository-root "{{ justfile_directory() }}" \
         run-all --nervix-mode image --nervix-image {{ quote(nervix_image) }} \
@@ -4806,7 +4845,7 @@ clippy-lane-wasm32: (clippy-target "wasm32" "nervix-client-wire" ["--target", "w
 
 # Lint every Shuttle build: each library under the mode, the primitive boundary, and each
 # package `test-shuttle` explores in test mode. The full validation matrix runs the same targets.
-cargo-clippy-shuttle jobs=explicit_recipe_jobs: (run-with-jobs "shuttle-clippy-targets" jobs "adaptive")
+cargo-clippy-shuttle jobs=explicit_recipe_jobs: (run-with-jobs "shuttle-clippy-targets" jobs)
 
 [private, parallel]
 shuttle-clippy-targets: \
@@ -4858,7 +4897,7 @@ turmoil-clippy-targets: \
 
 # Lint the Loom models and harness, the primitive boundary, and each library as it ships and
 # in test mode. The same lanes run in the full validation matrix.
-cargo-clippy-loom jobs=explicit_recipe_jobs: (run-with-jobs "loom-clippy-targets" jobs "adaptive")
+cargo-clippy-loom jobs=explicit_recipe_jobs: (run-with-jobs "loom-clippy-targets" jobs)
 
 [private, parallel]
 loom-clippy-targets: clippy-lane-loom-1 clippy-lane-loom-2
@@ -4880,7 +4919,7 @@ clippy-lane-loom-2: \
 # Lint the diagnostic mode: the tracked locks and the detector, the deadlock diagnostics with their
 # probes, and the server as a diagnostic node, alone and with its tests and scenario binary. Each
 # selection forwards a feature of its own through every package, so each is a lane.
-cargo-clippy-deloxide jobs=explicit_recipe_jobs: (run-with-jobs "deloxide-clippy-targets" jobs "adaptive")
+cargo-clippy-deloxide jobs=explicit_recipe_jobs: (run-with-jobs "deloxide-clippy-targets" jobs)
 
 [private, parallel]
 deloxide-clippy-targets: (clippy-lane-deloxide "deloxide") (clippy-lane-deloxide "deloxide-order") (clippy-lane-deloxide "deloxide-stress")
@@ -4913,13 +4952,13 @@ cargo-clippy-package package *args: (clippy-target "package" package ["--all-tar
 cargo-clippy-package-lib package *args: (clippy-target "package" package ["--lib", args])
 
 # Lint every product Clippy target and size each configuration when it starts.
-cargo-clippy jobs=explicit_recipe_jobs: (run-with-jobs "clippy-targets" jobs "adaptive")
+cargo-clippy jobs=explicit_recipe_jobs: (run-with-jobs "clippy-targets" jobs)
 
 [private, parallel]
 lint-inner: clippy-targets typed-ratchet-clippy-targets
 
 # Lint the product and compiler tooling in one bounded invocation.
-lint jobs=explicit_recipe_jobs: (run-with-jobs "lint-targets" jobs "adaptive")
+lint jobs=explicit_recipe_jobs: (run-with-jobs "lint-targets" jobs)
 
 [private]
 lint-targets: build-web-console lint-inner
@@ -4954,7 +4993,7 @@ test-ratchet-units: typed-ratchet-source-build install-cargo-crap
     just ratchet-tests audit
     just ratchet-tests applicability
     just test-typed-ratchet-reports
-    python3 -m unittest scripts.tests.test_validation_entrypoint scripts.tests.test_build_parallelism scripts.tests.test_clock_boundaries
+    python3 -m unittest scripts.tests.test_validation_entrypoint scripts.tests.test_build_parallelism scripts.tests.test_ci_build_sizing scripts.tests.test_clock_boundaries
 
 # Exercise the audit command boundary without compiling product targets or the analysis driver.
 test-ratchet-audit *args:
@@ -5156,7 +5195,7 @@ fmt-check-typed-ratchet:
     cargo +{{ nightly_toolchain }} fmt --manifest-path tools/nervix-lint/fixture-macros/Cargo.toml --check
 
 # Tooling packages use the same bounded scheduler and command, with their pinned compiler.
-lint-typed-ratchet jobs=explicit_recipe_jobs: (run-with-jobs "typed-ratchet-clippy-targets" jobs "adaptive")
+lint-typed-ratchet jobs=explicit_recipe_jobs: (run-with-jobs "typed-ratchet-clippy-targets" jobs)
 
 [private]
 typed-ratchet-clippy-targets: typed-ratchet-clippy-packages
@@ -5175,7 +5214,7 @@ coverage-typed-ratchet-python: typed-ratchet-source-build install-cargo-crap tes
     "${coverage[@]}" report
 
 # Format and validate with fresh measurements before each lint or build step.
-validate jobs=explicit_recipe_jobs: (run-with-jobs "validate-targets" jobs "adaptive")
+validate jobs=explicit_recipe_jobs: (run-with-jobs "validate-targets" jobs)
 
 [private]
 validate-targets: fmt lint-targets validate-skill validate-client-suites validate-plexus-docs validate-connector-capabilities validate-connector-matrix validate-clock-boundaries validate-typed-errors validate-primitive-boundary validate-execution-mode-dependencies validate-execution-mode-conflicts validate-dns-dependencies ratchet validate-deloxide-applicability test-go-ci-tool validate-fips-module validate-kani
@@ -5290,7 +5329,7 @@ validate-dns-dependencies:
 # lints the Shuttle and Loom modes and the compiler tooling, builds the ratchet's tools and runs the
 # ratchet once its own lints have finished. Together the two parts are every check `validate` runs,
 # which scripts/tests/test_validation_entrypoint.py holds the checks job's matrix to.
-validate-ci shard="" jobs=explicit_recipe_jobs: (run-with-jobs validate_ci_recipe(shard) jobs "adaptive")
+validate-ci shard="" jobs=explicit_recipe_jobs: (run-with-jobs validate_ci_recipe(shard) jobs)
 
 validate_ci_recipe(shard) := if shard == "" { "validate-ci-targets" } else if shard == "1/2" { "validate-ci-shard-1" } else if shard == "2/2" { "validate-ci-shard-2" } else { error("validate-ci takes shard 1/2 or 2/2, or none for every check, not " + shard) }
 
@@ -6541,6 +6580,11 @@ docker-build-linux image_target llvm_version tag platform push cache_from cache_
         module="$(python3 -c 'import tomllib; module = tomllib.load(open("tests/fips-module.toml", "rb"))["module"]; print(module["crate"], module["crate_version"])')"
         label_flags+=(--label "io.nervix.crypto.module=${module}" --label "io.nervix.fips.qualification=candidate")
     fi
+    # The sizing owner sizes the builds inside BuildKit, so their decisions reach the record a CI job
+    # names from the plain progress output, where a RUN step's line reads `#<step> <seconds> <line>`.
+    build_output="$(mktemp)"
+    trap 'rm -f "${build_output}"' EXIT
+    build_status=0
     # The remote compiler cache is optional: without its settings the builder keeps its cache in its
     # local store alone.
     docker buildx build \
@@ -6563,7 +6607,11 @@ docker-build-linux image_target llvm_version tag platform push cache_from cache_
         "${label_flags[@]}" \
         "${cache_flags[@]}" \
         "${output_flags[@]}" \
-        .
+        . 2>&1 | tee "${build_output}" || build_status=$?
+    if [[ -n "${NERVIX_PARALLELISM_RECORD:-}" ]]; then
+        sed -nE 's/^#[0-9]+ [0-9.]+ (build parallelism time=.*)$/\1/p' "${build_output}" >> "${NERVIX_PARALLELISM_RECORD}"
+    fi
+    exit "${build_status}"
 
 docker-build-alpine alpine_version="3.23" llvm_version="21" tag="nervix:alpine" platform="linux/amd64" push="false" cache_from="" cache_to="":
     #!/usr/bin/env bash
