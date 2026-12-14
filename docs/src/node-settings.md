@@ -2068,11 +2068,17 @@ come from the declarations.
 Startup reports resolved settings with credentials and sensitive material redacted: the
 `starting nervix server` line at `info` names the Raft heartbeat and the election timeouts derived
 from it, the gossip interval, the clock-skew tolerance, the memory limit with where it came
-from, and the storage key source as `file <path>`, `inline (redacted)` or `none`. Each key is the
-name of the option its value comes from in snake case, such as `node_data_directory` and
-`runtime_state_replica_count`; a value resolved from several options is named for what it is, such
-as `client_session_grpc_server_listen_addr`, the session server's HTTP or HTTPS listen address by
-its transport mode. Gossip exposes per-node prerequisites and the running committed revision. `DESCRIBE CLUSTER`
+from, and the storage key source as `file <path>`, `inline (redacted)` or `none`. Before it,
+`the native runtime capacity was resolved` reports the runtime's worker threads, permits and stack
+size, and as each listener starts it reports the service and the address it bound, such as `the
+client-session gRPC server is listening`. In these startup lines and in the records
+[Shutdown And Recovery](shutdown.md) lists, a key that carries a setting's value is the name of the
+option it comes from in snake case, such as `node_data_directory`, `runtime_state_replica_count`,
+`execution_thread_stack_bytes`, `shutdown_timeout` and `shutdown_task_grace_period`. A value
+resolved from several options, or derived from them, is named for what it is:
+`client_session_grpc_server_listen_addr` is the session server's HTTP or HTTPS listen address by
+its transport mode, and `blocking_pool_thread_ceiling` the blocking pool's derived thread ceiling.
+Gossip exposes per-node prerequisites and the running committed revision. `DESCRIBE CLUSTER`
 shows each live node's prerequisites and the timings that differ from the leader's, and
 `nervix_cluster_timing_drift_nodes` counts those nodes. Committed parameters and capability
 records, once a node announces them, are reported beside the running values they govern, with the

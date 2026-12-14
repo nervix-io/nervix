@@ -119,13 +119,13 @@ pub fn run_server_process() -> Result<(), Report<AppError>> {
         let blocking = runtime_settings.blocking_capacity();
         tracing::info!(
             target: "nervix_server::application",
-            worker_threads = runtime_settings.worker_threads().get(),
-            blocking_threads = blocking.threads().get(),
-            connector_blocking_permits = blocking.connector_permits().value().get(),
-            data_path_permits = permits.data_path.get(),
-            password_permits = permits.password.get(),
-            control_permits = permits.control.get(),
-            thread_stack_size = runtime_settings.thread_stack_size().as_u64(),
+            execution_async_worker_threads = runtime_settings.worker_threads().get(),
+            blocking_pool_thread_ceiling = blocking.threads().get(),
+            execution_connector_blocking_permits = blocking.connector_permits().value().get(),
+            execution_data_path_permits = permits.data_path.get(),
+            execution_password_permits = permits.password.get(),
+            execution_control_permits = permits.control.get(),
+            execution_thread_stack_bytes = %runtime_settings.thread_stack_size(),
             "the native runtime capacity was resolved"
         );
         termination_signals.supervise(application.shutdown.clone())?;
