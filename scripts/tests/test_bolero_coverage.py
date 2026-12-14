@@ -537,10 +537,6 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn("just validate-bolero", shards)
         self.assertIn("just prepare-bolero-shard ${{ matrix.shard }}/${{ strategy.job-total }}", shards)
         self.assertIn("just coverage-bolero 30 ${{ matrix.shard }}/${{ strategy.job-total }}", shards)
-        # Only the server preparation is held to one Cargo build job.
-        self.assertEqual(shards.count('CARGO_BUILD_JOBS: "1"'), 1)
-        preparation = shards.split("- name: Prepare this shard's declared server harnesses")[1].split("- name:")[0]
-        self.assertIn('CARGO_BUILD_JOBS: "1"', preparation)
         self.assertIn("python3 scripts/record_runner_load.py", shards)
         evidence = shards.split("name: bolero-fuzz-evidence-${{ matrix.shard }}")[1].split("- name:")[0]
         for excluded in ("**/profiles/**", "**/*.profdata", "**/targets/*/lcov.info"):

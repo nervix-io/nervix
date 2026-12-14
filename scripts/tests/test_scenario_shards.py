@@ -435,10 +435,19 @@ class RecipeTests(unittest.TestCase):
         directories = re.findall(r'\(coverage_tools_dir / "([a-z-]+)"\)', group)
         self.assertEqual(sorted(directories), ["cli", "deadlock-report", "paced-simulation"])
         self.assertIn("[private, parallel]\ntest-scenarios-coverage-binaries:", self.justfile)
-        self.assertIn('(run-with-jobs "test-scenarios-coverage-binaries" "6")', self.recipe("test-scenarios-coverage-build"))
+        # The builds start together in a run of the sizing owner, which admits each Cargo
+        # invocation when the machine has room for it; no recipe count caps them.
+        self.assertEqual(
+            self.recipe("test-scenarios-coverage-build").strip(),
+            ': (run-with-jobs "test-scenarios-coverage-build-targets" "")',
+        )
+        self.assertEqual(
+            self.recipe("test-scenarios-coverage-build-targets").splitlines()[0],
+            ": build-deps coverage-clean-workspace test-scenarios-coverage-binaries",
+        )
 
     def test_every_binary_a_run_starts_ends_up_beside_the_suite(self) -> None:
-        build = self.recipe("test-scenarios-coverage-build")
+        build = self.recipe("test-scenarios-coverage-build-targets")
         shard = self.recipe("test-scenarios-coverage-shard")
         for binary in ("nervix-cli", "nervix-deadlock-report", "nervix-paced-simulation", "libnervix_client_ffi.so"):
             self.assertIn(f'/llvm-cov-target/debug/{binary}"', shard)

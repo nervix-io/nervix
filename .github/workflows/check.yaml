@@ -258,31 +258,14 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           SHARD: ${{ matrix.shard }}/${{ strategy.job-total }}
-          NERVIX_PARALLELISM_RECORD: ${{ runner.temp }}/build-parallelism/decisions.log
 
+      # The owner's decisions reach the job summary and this artifact beside the runner's load.
       - name: Publish runner load
         if: always()
         uses: ./.github/actions/runner-load
         with:
           phase: finish
           artifact-name: runner-load-checks-${{ matrix.shard }}
-
-      - name: Publish build parallelism decisions
-        if: always()
-        run: |
-          if [[ -f scripts/build_parallelism.py ]]; then
-            python3 scripts/build_parallelism.py summary "${RUNNER_TEMP}/build-parallelism/decisions.log" >> "${GITHUB_STEP_SUMMARY}"
-          else
-            echo "::notice::Build parallelism decisions unavailable because checkout did not provide its script"
-          fi
-
-      - name: Upload build parallelism decisions
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: build-parallelism-checks-${{ matrix.shard }}
-          path: ${{ runner.temp }}/build-parallelism
-          if-no-files-found: warn
 
       # The docs worker's tests run under Node.js. Boat's own Node.js comes from nvm, which a job's
       # shell may not load.
@@ -337,6 +320,9 @@ jobs:
           if-no-files-found: ignore
 
   # Ordinary report-tool coverage stays separate from the ordinary workspace report.
+  # How many recipes and compilers its builds start at once comes from the sizing owner,
+  # scripts/build_parallelism.py, which measures this runner right before each build starts, and
+  # never from this job: a count here is a global decision for the human under AGENTS.md.
   diagnostic-evidence:
     name: diagnostic-evidence
     needs: [test-selection]
@@ -478,6 +464,9 @@ jobs:
   # its own budget, so the stressed restore scenarios, which share the stress selection's build,
   # run beside it rather than after it. Diagnostic coverage stays in this job's artifact, apart
   # from ordinary coverage and its CRAP report.
+  # How many recipes and compilers its builds start at once comes from the sizing owner,
+  # scripts/build_parallelism.py, which measures this runner right before each build starts, and
+  # never from this job: a count here is a global decision for the human under AGENTS.md.
   deloxide:
     name: deloxide (${{ matrix.selection }})
     # Temporary CI policy: re-enabling execution requires an explicit user decision.
@@ -849,6 +838,9 @@ jobs:
   # inputs they read go into the archive each shard restores, and the test executables into the
   # archive the tests job restores. The build publishes its cache before anything runs, and then
   # runs the failed backup cut cleanup check, whose deliberate failures keep a verdict of their own.
+  # How many recipes and compilers its builds start at once comes from the sizing owner,
+  # scripts/build_parallelism.py, which measures this runner right before each build starts, and
+  # never from this job: a count here is a global decision for the human under AGENTS.md.
   scenarios-build:
     name: scenarios-build
     needs: [test-selection]
@@ -978,6 +970,9 @@ jobs:
         run: |
           python3 scripts/record_runner_load.py "${RUNNER_TEMP}/runner-load.csv" "${RUNNER_TEMP}/runner-load.md" > "${RUNNER_TEMP}/runner-load.log" 2>&1 &
           echo "$!" > "${RUNNER_TEMP}/runner-load.pid"
+          # Every later step appends each decision of scripts/build_parallelism.py here.
+          : > "${RUNNER_TEMP}/build-parallelism.log"
+          echo "NERVIX_PARALLELISM_RECORD=${RUNNER_TEMP}/build-parallelism.log" >> "${GITHUB_ENV}"
 
       - name: Runner diagnostics before the scenario build
         uses: ./.github/actions/runner-diagnostics
@@ -1098,6 +1093,7 @@ jobs:
           if [[ -f "${RUNNER_TEMP}/runner-load.md" ]]; then
             cat "${RUNNER_TEMP}/runner-load.md" >> "${GITHUB_STEP_SUMMARY}"
           fi
+          python3 scripts/build_parallelism.py summary "${RUNNER_TEMP}/build-parallelism.log" >> "${GITHUB_STEP_SUMMARY}"
 
       - name: Upload runner load
         if: always()
@@ -1109,6 +1105,7 @@ jobs:
             ${{ runner.temp }}/runner-load.csv
             ${{ runner.temp }}/runner-load.md
             ${{ runner.temp }}/runner-load.log
+            ${{ runner.temp }}/build-parallelism.log
           if-no-files-found: warn
 
       - name: Publish kache cache
@@ -1617,6 +1614,9 @@ jobs:
   # Bun. They need toolchains the suite job does not install and run a feature of their own, so they
   # are a job of their own beside the suite rather than minutes added to its critical path. They run
   # only for a pull request labeled `client-conformance`.
+  # How many recipes and compilers its builds start at once comes from the sizing owner,
+  # scripts/build_parallelism.py, which measures this runner right before each build starts, and
+  # never from this job: a count here is a global decision for the human under AGENTS.md.
   client-conformance:
     name: client-conformance
     if: contains(github.event.pull_request.labels.*.name, 'client-conformance')
@@ -1834,6 +1834,9 @@ jobs:
   # behind it, and a slow one no longer pushes the suite's job toward its own timeout. The checks
   # that execute Nervix code natively in ordinary mode run instrumented and publish their source
   # coverage from that same run.
+  # How many recipes and compilers its builds start at once comes from the sizing owner,
+  # scripts/build_parallelism.py, which measures this runner right before each build starts, and
+  # never from this job: a count here is a global decision for the human under AGENTS.md.
   extra-tests:
     name: extra-tests
     needs: [test-selection]
@@ -2002,7 +2005,7 @@ jobs:
         if: contains(github.event.pull_request.labels.*.name, 'extra-doctests')
         run: |
           just toolchains-install
-          just test-capability-docs
+          just sized test-capability-docs
 
       - name: Runner diagnostics before Expiry map Miri
         if: contains(github.event.pull_request.labels.*.name, 'extra-miri')
@@ -2050,7 +2053,7 @@ jobs:
 
       - name: CRAP report
         if: contains(github.event.pull_request.labels.*.name, 'extra-runners')
-        run: just coverage-crap-report-runner
+        run: just sized coverage-crap-report-runner
 
       - name: Full coverage union
         if: contains(github.event.pull_request.labels.*.name, 'extra-runners')
@@ -2058,7 +2061,7 @@ jobs:
 
       - name: Paced simulation Python open policy
         if: contains(github.event.pull_request.labels.*.name, 'extra-runners')
-        run: just coverage-paced-simulation-python
+        run: just sized coverage-paced-simulation-python
 
       - name: Release evidence gate
         if: contains(github.event.pull_request.labels.*.name, 'extra-runners')
@@ -2078,7 +2081,7 @@ jobs:
 
       - name: Plexus connector matrix renderer
         if: contains(github.event.pull_request.labels.*.name, 'extra-runners')
-        run: just coverage-connector-matrix
+        run: just sized coverage-connector-matrix
 
       # A pull request labeled `extra-runners` measures the test selection and the console build's
       # tooling here; the Bolero randomized job, which also runs them, needs `bolero-random`.
@@ -2129,8 +2132,8 @@ jobs:
       - name: Compiler cache changes, interruption and runner qualification
         if: contains(github.event.pull_request.labels.*.name, 'extra-compiler')
         run: |
-          just qualify-typed-ratchet-cache
-          just coverage-typed-ratchet-python
+          just sized qualify-typed-ratchet-cache
+          just sized coverage-typed-ratchet-python
 
       - name: Primitive source and thread owner validation coverage
         if: contains(github.event.pull_request.labels.*.name, 'extra-runners')
@@ -2192,7 +2195,7 @@ jobs:
 
       - name: Primitive boundary compile and browser checks
         if: contains(github.event.pull_request.labels.*.name, 'extra-primitives')
-        run: just test-primitives-compile ''
+        run: just sized test-primitives-compile ''
 
       # The walk saturates every core, and its failures are about completion reachability rather
       # than about any one test.
@@ -2291,6 +2294,9 @@ jobs:
   # Shuttle's in-process scheduling checks and uncontrolled-nondeterminism rechecks run
   # in their own coverage collection job beside the other extra tests, and only for a pull
   # request labeled `shuttle`.
+  # How many recipes and compilers its builds start at once comes from the sizing owner,
+  # scripts/build_parallelism.py, which measures this runner right before each build starts, and
+  # never from this job: a count here is a global decision for the human under AGENTS.md.
   shuttle:
     name: shuttle
     if: contains(github.event.pull_request.labels.*.name, 'shuttle')
@@ -2492,6 +2498,10 @@ jobs:
 
   # Loom's memory-ordering models run in their own coverage collection job beside the other extra
   # tests, and only for a pull request labeled `loom`.
+  # How many recipes and compilers its builds start at once comes from the sizing owner,
+  # scripts/build_parallelism.py, which measures this runner right before each build starts, except
+  # each Cargo invocation's compilers, which the human kept at the eight below on 2026-12-14. Any
+  # other count here is a global decision for the human under AGENTS.md.
   loom:
     name: loom
     if: contains(github.event.pull_request.labels.*.name, 'loom')
@@ -2506,7 +2516,9 @@ jobs:
       CARGO_TERM_COLOR: never
       RUST_LOG_STYLE: never
       # Sixteen compilers of the instrumented Loom build exceeded the 32 GB of Boat's 16-CPU
-      # machine, so the build keeps the eight it had on an 8-CPU, 32 GB runner.
+      # machine, so the build keeps the eight it had on an 8-CPU, 32 GB runner. The owner's measured
+      # sizing gave it 14 to 16 and its server build ran out of memory again in Check 49233376445,
+      # so the human kept this count; the owner takes it as an explicit count.
       CARGO_BUILD_JOBS: "8"
     steps:
       - name: Setup Rust
@@ -2669,6 +2681,9 @@ jobs:
   # Loom's test mode with its one weakening applied, which outlasts the other extra tests; the
   # shards split those rebuilds. Like the `loom` job, they run only for a pull request labeled
   # `loom`.
+  # How many recipes and compilers its builds start at once comes from the sizing owner,
+  # scripts/build_parallelism.py, which measures this runner right before each build starts, and
+  # never from this job: a count here is a global decision for the human under AGENTS.md.
   loom-qualification:
     name: loom-qualification (${{ matrix.shard }} of ${{ strategy.job-total }})
     if: contains(github.event.pull_request.labels.*.name, 'loom')
@@ -2832,6 +2847,9 @@ jobs:
   # the default suite and the Shuttle checks, because its build enables the `turmoil` feature and
   # `tokio_unstable` and so shares no compilation with either, and because a failed scenario's
   # record is this job's artifact. It runs only for a pull request labeled `turmoil`.
+  # How many recipes and compilers its builds start at once comes from the sizing owner,
+  # scripts/build_parallelism.py, which measures this runner right before each build starts, and
+  # never from this job: a count here is a global decision for the human under AGENTS.md.
   turmoil:
     name: turmoil
     if: contains(github.event.pull_request.labels.*.name, 'turmoil')
@@ -2931,7 +2949,7 @@ jobs:
       - name: Build the Turmoil simulations
         run: |
           just toolchains-install
-          just build-web-console
+          just sized build-web-console
           just coverage-native-extras-build test-turmoil
 
       # The cache the build filled is published before the run starts: the run's outcome cannot lose
