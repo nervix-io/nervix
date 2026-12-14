@@ -117,6 +117,7 @@ async fn then_active_restore_is_retained(world: &mut ScenarioWorld) {
 /// released and the cluster reports reclaimed bytes within the bound.
 #[then("abandoned restore storage is reclaimed across every node")]
 async fn then_abandoned_restore_storage_is_reclaimed(world: &mut ScenarioWorld) {
+    let started = nervix_primitives::time::Instant::now();
     for node in world.cluster().node_ids() {
         nervix_primitives::task::consume_budget().await;
         world
@@ -144,6 +145,10 @@ async fn then_abandoned_restore_storage_is_reclaimed(world: &mut ScenarioWorld) 
     loop {
         nervix_primitives::task::consume_budget().await;
         if reclaimed_restore_bytes(world).await > 0.0 {
+            eprintln!(
+                "measurement: reclaimed bytes observed {:?} after the step began",
+                started.elapsed()
+            );
             return;
         }
         assert!(

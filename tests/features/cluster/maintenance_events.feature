@@ -42,12 +42,9 @@ Feature: Control-plane maintenance runs on events and exact deadlines
     Then the command finalization pause on node "{{old_leader}}" is reached
     When leadership is transferred from node "{{old_leader}}" to node "{{new_leader}}"
     Then node "{{new_leader}}" eventually reports leader "{{new_leader}}"
+    And node "{{new_leader}}" has no applying command execution within "20s"
     When the command finalization pause on node "{{old_leader}}" is released
     Then the background command request reports an unknown outcome because leadership moved
-    And node "{{new_leader}}" observability metric "nervix_command_execution_records" with labels eventually equals 0
-      """
-      state="applying"
-      """
 
   Scenario Outline: Maintenance runs no pass on an idle cluster of <cluster_size> nodes, with or without an open transaction
     Given a <cluster_size> node nervix cluster is started

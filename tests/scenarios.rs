@@ -24533,6 +24533,45 @@ async fn then_transaction_reaches_state_within(
     wait_for_transaction_state(world, transaction_id, expected_state, bound).await;
 }
 
+/// Within `bound` of this step the node applies no command execution any more: a leader resumed
+/// what a previous leader left applying, measured from the moment it was elected.
+#[then(expr = "node {string} has no applying command execution within {string}")]
+async fn then_node_has_no_applying_command_execution_within(
+    world: &mut ScenarioWorld,
+    node: String,
+    bound: String,
+) {
+    let node = expand_placeholders(world, &node);
+    let bound = parse_duration_text(&bound).expect("the bound must be a duration");
+    let started = Instant::now();
+    let deadline = started + bound;
+    loop {
+        nervix_primitives::task::consume_budget().await;
+        let applying = world
+            .cluster()
+            .read_observability_metric(
+                &node,
+                "nervix_command_execution_records",
+                &["state=\"applying\"".to_string()],
+            )
+            .await
+            .assured("every node reports its command execution history");
+        if applying == 0.0 {
+            eprintln!(
+                "measurement: no applying command execution {:?} after the step began",
+                started.elapsed()
+            );
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "node '{node}' still applies {applying} command executions {bound:?} after the step \
+             began"
+        );
+        nervix_primitives::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 /// The passes each control-plane maintenance loop of `node` has run, by loop.
 async fn maintenance_passes(world: &ScenarioWorld, node: &str) -> Vec<f64> {
     let mut passes = Vec::new();
@@ -24588,6 +24627,7 @@ async fn wait_for_transaction_state(
 ) {
     let transaction_id = expand_placeholders(world, &transaction_id);
     let expected_state = expand_placeholders(world, &expected_state).to_ascii_uppercase();
+    let started = Instant::now();
     let deadline = Instant::now() + bound;
     let leader = current_leader_node(world).await;
     let expected_id = format!("id={transaction_id}");
@@ -24609,6 +24649,10 @@ async fn wait_for_transaction_state(
                 if output.lines().any(|line| {
                     line.contains(&expected_id) && line.contains(&expected_state_fragment)
                 }) {
+                    eprintln!(
+                        "measurement: transaction reached {expected_state} {:?} after the step began",
+                        started.elapsed()
+                    );
                     world.last_command_output = Some(output);
                     return;
                 }
