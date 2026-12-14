@@ -34,10 +34,10 @@ use thiserror::Error;
 use tracing::{Instrument as _, info};
 use ubyte::ByteUnit;
 
+#[cfg(not(feature = "turmoil"))]
+use super::process_exit::{ProcessExit as _, ServerProcess};
 use super::{
-    NodeDetection, NodeSettings,
-    client_link_bounds::ClientLinkBounds,
-    process_exit::{ProcessExit as _, ServerProcess},
+    NodeDetection, NodeSettings, client_link_bounds::ClientLinkBounds,
     startup::STORAGE_JOB_RESERVATION_BYTES,
 };
 use crate::{
@@ -383,11 +383,17 @@ impl Preflight<'_> {
             .await;
         let properties = match detected {
             Ok(properties) => properties,
-            Err(unfinished) => stop_the_process(&unfinished.change_context(
-                PreflightError::DetectionUnfinished {
+            Err(unfinished) => {
+                let refusal = unfinished.change_context(PreflightError::DetectionUnfinished {
                     timeout: detection_timeout,
-                },
-            )),
+                });
+                // A simulated node shares its process with the simulation, which supplies its
+                // properties, so its refusal returns as every other refusal does.
+                #[cfg(feature = "turmoil")]
+                return Err(refusal);
+                #[cfg(not(feature = "turmoil"))]
+                stop_the_process(&refusal);
+            }
         };
 
         info!(
@@ -426,6 +432,7 @@ impl Preflight<'_> {
 /// [`ProcessExit::exit_after_writing`](super::process_exit::ProcessExit::exit_after_writing) rather
 /// than returning to the run that would take those steps. Nothing is lost: the preflight runs
 /// before the node opens a store or binds a listener.
+#[cfg(not(feature = "turmoil"))]
 fn stop_the_process(refusal: &Report<PreflightError>) -> ! {
     ServerProcess.exit_after_writing(
         libc::EXIT_FAILURE,
