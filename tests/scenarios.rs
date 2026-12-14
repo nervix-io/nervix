@@ -104,7 +104,10 @@ use nervix_server::{
         TerminalTeardownStep, run_server_process,
     },
     memory_pressure::MemoryPressureConfig,
-    runtime::revision_index_inspection::{StoredRevisionIndex, read_stored_revision_index},
+    runtime::{
+        OnnxRuntimeTelemetry,
+        revision_index_inspection::{StoredRevisionIndex, read_stored_revision_index},
+    },
 };
 use nervix_test_environment::{
     ContainerMode, DependencyEnvironment, TestParallelism, TestParallelismArgs,
@@ -6328,6 +6331,28 @@ fn then_server_process_log_does_not_contain(world: &mut ScenarioWorld, fragment:
         !log.contains(&fragment),
         "nervix-server logged {fragment:?}\n{}",
         process.log_tail()
+    );
+}
+
+/// Nothing the process loaded wrote to the cache directory its environment named, as ONNX
+/// Runtime's telemetry writes its device identifier and its queue of unsent events there.
+/// Asserted once the process has exited, so nothing can still write there.
+#[then("the server process wrote nothing to its cache directory")]
+fn then_server_process_wrote_nothing_to_its_cache_directory(world: &mut ScenarioWorld) {
+    let process = world
+        .server_process
+        .as_ref()
+        .expect("a nervix-server process must be started first");
+    assert!(
+        process.has_exited(),
+        "a directory is only known to stay empty for a process that has exited"
+    );
+    let entries = process.cache_directory_entries().unwrap_or_else(|error| {
+        panic!("the server process cache directory is unreadable: {error}")
+    });
+    assert!(
+        entries.is_empty(),
+        "nervix-server wrote to its cache directory: {entries:?}"
     );
 }
 
@@ -43444,6 +43469,10 @@ fn main() -> ExitCode {
         ProcessProgram::DependencyLifecycleHelper { scope } => Some(scope),
         ProcessProgram::Suite => None,
     };
+    // In-process nodes load ONNX Runtime as a server does, so the suite keeps the library's
+    // telemetry off for itself, and for the server processes that inherit its environment.
+    // SAFETY: the suite has started no thread yet; the runner and every runtime start below.
+    unsafe { OnnxRuntimeTelemetry::disable_before_any_thread() };
     // Cargo runs a test in its package's directory, and every path a scenario names is relative to
     // the workspace, as the paths given to `--input` are.
     std::env::set_current_dir(workspace_root())

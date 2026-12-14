@@ -79,6 +79,32 @@ class DecisionTests(unittest.TestCase):
                 self.assertTrue(alone.start)
                 self.assertEqual(alone.reason, "first active step")
 
+    def test_measured_decides_without_a_memory_pressure_reading(self) -> None:
+        # A machine that cannot report memory pressure, such as Blacksmith's runners, is still
+        # measured: its steps start and wait on idle CPUs, available memory and their memory
+        # shares (Decision 2 of Build Parallelism 04, 2026-12-14).
+        unread = self.readings(memory_pressure=None)
+        beside = sizing.decide(sizing.Mode.MEASURED, unread, active_steps=1)
+        self.assertEqual((beside.start, beside.reason), (True, "CPU and memory available"))
+        self.assertIsNone(beside.step_limit)
+        self.assertEqual(beside.compiler_jobs, "24")
+        alone = sizing.decide(sizing.Mode.MEASURED, unread, active_steps=0)
+        self.assertEqual((alone.start, alone.reason), (True, "first active step"))
+        for changes, reason in (
+            ({"idle_cpus": 0.5}, "no idle CPU"),
+            ({"available_memory": sizing.MEMORY_FLOOR_BYTES}, "low available memory"),
+        ):
+            with self.subTest(changes=changes):
+                readings = self.readings(memory_pressure=None, **changes)
+                wait = sizing.decide(sizing.Mode.MEASURED, readings, active_steps=1)
+                self.assertEqual((wait.start, wait.reason), (False, reason))
+                self.assertIsNone(wait.step_limit)
+        share = sizing.ALL_TARGETS_SHARE_BYTES
+        held = (sizing.HeldShare("ordinary-server/nervix-server", share, 4 * GIB),)
+        crowded = sizing.decide(sizing.Mode.MEASURED, self.readings(memory_pressure=None, available_memory=12 * GIB),
+                                1, share=share, held=held)
+        self.assertEqual((crowded.start, crowded.reason), (False, "memory share does not fit"))
+
     def test_full_and_cautious_apply_affinity_and_quota(self) -> None:
         for count, readings in (
             (10, self.readings(affinity_cpus=10, quota_cpus=12)),
@@ -103,6 +129,9 @@ class DecisionTests(unittest.TestCase):
         self.assertEqual(quota.compiler_jobs, "6")
         self.assertFalse(cpu.start)
         self.assertFalse(memory.start)
+        # Without its CPU or memory readings a measured step cannot be judged, so steps take turns.
+        for decision in (cpu, memory):
+            self.assertEqual((decision.step_limit, decision.reason), (sizing.CAUTIOUS_STEPS, "readings unavailable"))
 
     def test_overrides_apply_to_their_setting_in_each_mode(self) -> None:
         readings = self.readings(idle_cpus=0, available_memory=0)
@@ -563,6 +592,36 @@ class ProcessTests(unittest.TestCase):
         self.assertIn("step_limit=2 cargo_jobs=3", result.stderr)
         self.assertEqual((nested / "cargo.stderr").read_text(), "")
         self.assertFalse(list(self.target.glob("build-steps-*")))
+
+    def test_a_build_other_than_cargo_asks_for_its_compiler_jobs(self) -> None:
+        record = self.target / "build-parallelism.log"
+        environment = {**os.environ, sizing.MODE_ENV: "full", sizing.RECORD_ENV: str(record)}
+        for inherited in (sizing.RUN_ENV, sizing.RECIPE_JOBS_ENV, sizing.CARGO_JOBS_ENV):
+            environment.pop(inherited, None)
+        decided = subprocess.run([*self.command, "jobs", "sysbench"], env=environment,
+                                 capture_output=True, text=True, timeout=10)
+        self.assertEqual(decided.returncode, 0, decided.stderr)
+        # Standard output is exactly the decided count, which `make -j` reads.
+        self.assertRegex(decided.stdout, r"\A[1-9][0-9]*\n\Z")
+        decision = sizing.recorded_decision(decided.stderr.strip())
+        self.assertIsNotNone(decision, decided.stderr)
+        self.assertEqual((decision.step, decision.start), ("sysbench", True))
+        self.assertIn(" mode=full ", decided.stderr)
+        self.assertIn(f"cargo_jobs={decided.stdout.strip()} decision=start", decided.stderr)
+        self.assertEqual(record.read_text(encoding="utf-8").count("step='sysbench'"), 1)
+
+        explicit = subprocess.run([*self.command, "jobs", "flatc"],
+                                  env={**environment, sizing.CARGO_JOBS_ENV: "3"},
+                                  capture_output=True, text=True, timeout=10)
+        self.assertEqual((explicit.returncode, explicit.stdout), (0, "3\n"), explicit.stderr)
+        for invalid in ("0", "many"):
+            with self.subTest(invalid=invalid):
+                refused = subprocess.run([*self.command, "jobs", "flatc"],
+                                         env={**environment, sizing.CARGO_JOBS_ENV: invalid},
+                                         capture_output=True, text=True, timeout=10)
+                self.assertNotEqual(refused.returncode, 0)
+                self.assertEqual(refused.stdout, "")
+                self.assertIn("a build needs a positive number of jobs", refused.stderr)
 
     def test_python_validator_admits_its_cargo_call_and_captures_its_output(self) -> None:
         shim = self.target / "cargo"

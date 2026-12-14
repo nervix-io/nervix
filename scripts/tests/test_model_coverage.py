@@ -75,7 +75,7 @@ class ModelCoverageTests(unittest.TestCase):
         self.assertIn("target/native-coverage/**/models.json", loom)
         self.assertIn("target/native-coverage-build-loom/loom-failures", loom)
         extra = job_section(workflow, "extra-tests")
-        self.assertIn("just test-primitives-compile", extra)
+        self.assertIn("just sized test-primitives-compile", extra)
         qualification = job_section(workflow, "loom-qualification")
         self.assertIn("just test-loom-qualification", qualification)
         coverage = job_section(workflow, "coverage")
@@ -262,7 +262,7 @@ class CollectorEvidenceTests(unittest.TestCase):
         harness = native_tests.CollectTests()
         harness.setUp()
         self.addCleanup(harness.doCleanups)
-        producer = Producer("test-shuttle", "shuttle", (), "checks", (), filterable=True)
+        producer = Producer("test-shuttle", "shuttle", (), "checks", (), filterable=True, build="build-checks")
 
         def complete():
             path = Path(commands.streamed[-1].environment[VARIABLE])

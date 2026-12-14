@@ -187,7 +187,38 @@ pub(crate) enum ServerProcessOption {
     /// `--client-session-grpc-server-transport-mode https`, with the session listener on the port
     /// a plaintext one would use. The development certificate is trusted by the suite's clients.
     GrpcTls,
+    /// Nothing in the environment turns ONNX Runtime's telemetry off, so only the server itself
+    /// can: every variable with which the library turns it off on its own is removed. The library
+    /// keeps any telemetry state in the process's own cache directory,
+    /// [`ServerProcess::cache_directory_entries`], and never in the runner's.
+    OnnxRuntimeTelemetryLeftToServer,
 }
+
+/// Every variable with which ONNX Runtime 1.30.0 turns its telemetry off on its own, read once
+/// when the library starts (`core/platform/telemetry_environment.h`): its documented switch, the
+/// marker its own unit tests set, and the CI markers it recognises. GitHub Actions sets `CI` and
+/// `GITHUB_ACTIONS`, so a runner that kept them would hide what the server does.
+const ONNX_RUNTIME_TELEMETRY_SWITCHES: [&str; 15] = [
+    "ORT_DISABLE_TELEMETRY",
+    "ORT_RUNNING_UNIT_TESTS",
+    "CI",
+    "TF_BUILD",
+    "GITHUB_ACTIONS",
+    "GITLAB_CI",
+    "CIRCLECI",
+    "TRAVIS",
+    "JENKINS_URL",
+    "CODEBUILD_BUILD_ID",
+    "BUILDKITE",
+    "TEAMCITY_VERSION",
+    "APPVEYOR",
+    "BITBUCKET_BUILD_NUMBER",
+    "SYSTEM_TEAMFOUNDATIONCOLLECTIONURI",
+];
+
+/// The directory under a process's root that its `XDG_CACHE_HOME` names, when a scenario gives
+/// the process a cache directory of its own.
+const CACHE_DIRECTORY: &str = "cache";
 
 /// Where a process reads its trace collector endpoint from.
 #[derive(Clone, Debug)]
@@ -219,7 +250,7 @@ impl ServerProcessOption {
         )
     }
 
-    fn apply_to(&self, command: &mut Command, node_id: &str, grpc_port: u16) {
+    fn apply_to(&self, command: &mut Command, node_id: &str, grpc_port: u16, root: &Path) {
         match self {
             Self::Dns(configuration) => {
                 command
@@ -297,6 +328,12 @@ impl ServerProcessOption {
                     .arg(tls_directory.join("node.pem"))
                     .arg("--client-session-grpc-server-tls-key")
                     .arg(tls_directory.join("node-key.pem"));
+            }
+            Self::OnnxRuntimeTelemetryLeftToServer => {
+                for variable in ONNX_RUNTIME_TELEMETRY_SWITCHES {
+                    command.env_remove(variable);
+                }
+                command.env("XDG_CACHE_HOME", root.join(CACHE_DIRECTORY));
             }
         }
     }
@@ -575,7 +612,7 @@ impl ServerProcessConfiguration {
         // Options go last, so a variable a scenario sets survives the removal above.
         for option in &self.options {
             if self.bootstrap_seeds || !option.is_parameter_seed() {
-                option.apply_to(&mut command, &self.node_id, self.ports.grpc);
+                option.apply_to(&mut command, &self.node_id, self.ports.grpc, root);
             }
         }
         ThreadStacks::permit_attach(&mut command);
@@ -1294,6 +1331,36 @@ impl ServerProcess {
     pub(crate) fn whole_log(&self) -> io::Result<String> {
         let bytes = std::fs::read(self.root.path().join("server.log"))?;
         Ok(String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    /// Every file and directory in the process's own cache directory, by its path relative to that
+    /// directory, in order. A directory that does not exist holds nothing. Only a process started
+    /// with [`ServerProcessOption::OnnxRuntimeTelemetryLeftToServer`] has a cache directory of its
+    /// own.
+    pub(crate) fn cache_directory_entries(&self) -> io::Result<Vec<PathBuf>> {
+        let cache_directory = self.root.path().join(CACHE_DIRECTORY);
+        let mut entries = Vec::new();
+        let mut unread = vec![cache_directory.clone()];
+        while let Some(directory) = unread.pop() {
+            let listing = match std::fs::read_dir(&directory) {
+                Ok(listing) => listing,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error),
+            };
+            for entry in listing {
+                let entry = entry?;
+                let path = entry.path();
+                if entry.file_type()?.is_dir() {
+                    unread.push(path.clone());
+                }
+                let relative = path
+                    .strip_prefix(&cache_directory)
+                    .map_err(io::Error::other)?;
+                entries.push(relative.to_path_buf());
+            }
+        }
+        entries.sort();
+        Ok(entries)
     }
 
     /// Everything the current process launch has written to standard output and standard error.
