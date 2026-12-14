@@ -531,8 +531,8 @@ pub(crate) use endpoint_pause::EndpointFramePause;
 pub(crate) use endpoint_route_table::EndpointResolution;
 use endpoint_route_table::{EndpointBinding, EndpointIntakeRoute, EndpointIntakeRoutes};
 use entity_gate::{
-    ActiveDomainAlter, BranchQuiesceGauges, DomainActivityGuard, EntityGateOperation,
-    EntityGateTasks, NodeQuiesceCounters, NodeQuiesceWorkGuard, OutputBufferQuiesceGauge,
+    BranchQuiesceGauges, DomainActivityGuard, EntityGateOperation, EntityGateTasks,
+    NodeQuiesceCounters, NodeQuiesceWorkGuard, OutputBufferQuiesceGauge,
     OwnershipHandoffFreezeState, OwnershipHandoffFreezeWatch, TaskStopOutcome, TaskStopWait,
 };
 pub(crate) use entrypoint_routes::EntrypointBindingError;
@@ -1085,8 +1085,8 @@ pub mod subscription_predicate_capability_compile_tests {
 /// `pub(in crate::runtime)` or narrower, so the layers above reach the runtime only through the
 /// names below.
 pub(crate) use entity_gate::{
-    EmitterPublishingDrainState, EmitterPublishingDrainStatus, EntityDrainStatus, EntityGateLease,
-    EntityGateOperationError, HeldEntityDrain, OwnershipHold,
+    DomainAlterGuard, EmitterPublishingDrainState, EmitterPublishingDrainStatus, EntityDrainStatus,
+    EntityGateLease, EntityGateOperationError, HeldEntityDrain, OwnershipHold,
 };
 pub(crate) use error::{ApplicationWait, RuntimeError};
 pub(crate) use events::RuntimeEvent;

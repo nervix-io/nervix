@@ -5,7 +5,7 @@
   "functions_over_complexity_30": 107,
   "non_aws_lc_crypto": 60,
   "testing_feature_struct_fields": 0,
-  "timer_expectations": 100,
+  "timer_expectations": 97,
   "branch_inversion_sites": [
     "nervix_interconnect::runtime_state::BranchCheckpointPage::removed",
     "nervix_interconnect::state_inspection::MaterializedPartitionFilter::excluded",
@@ -184,9 +184,6 @@
     "src/application.rs | nervix_server::application::{impl}::run_with_tracing | async::sleep | Startup polls gossip (or consensus) for a cluster parameter record. https://app.clickup.com/t/86bd9guqu",
     "src/application.rs | nervix_server::application::{impl}::run_with_tracing | async::sleep | Startup polls until applied parameters catch up with the construction record. https://app.clickup.com/t/86bd9guqu",
     "src/application.rs | nervix_server::application::{impl}::run_with_tracing | async::sleep | The scheduling pass delays its first read by a gossip interval. https://app.clickup.com/t/86bd9guau",
-    "src/application/backup.rs | nervix_server::application::backup::{impl}::capture_backup_domain | async::sleep | Asks again for the domain mutation lease. https://app.clickup.com/t/86bd9guq6",
-    "src/application/backup.rs | nervix_server::application::backup::{impl}::capture_backup_domain | async::sleep | Tries again to take the node's alteration guard. https://app.clickup.com/t/86bd9guq6",
-    "src/application/backup.rs | nervix_server::application::backup::{impl}::fetch_captured_section | async::sleep | Reopens a section stream its owner refused for capacity. https://app.clickup.com/t/86bd9guq6",
     "src/application/completion.rs | nervix_server::application::completion::wait_for_application_revision | async::sleep | After a probe finds no new progress, checks the leader's view and retries pending nodes. https://app.clickup.com/t/86bd9gpqx",
     "src/application/completion.rs | nervix_server::application::completion::wait_for_application_revision | async::sleep | Barrier has no leader view (no leader, leader did not answer). asks again. https://app.clickup.com/t/86bd9gpqx",
     "src/application/completion.rs | nervix_server::application::completion::wait_for_application_revision | async::sleep | While probes are outstanding, reads the leader's view again even if it has not announced an update. https://app.clickup.com/t/86bd9gpqx",

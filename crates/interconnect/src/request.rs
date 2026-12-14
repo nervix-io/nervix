@@ -745,6 +745,9 @@ pub trait InterconnectStreamRequest: RkyvMessage {
     const CLASS: PoolClass = PoolClass::Bulk;
     const SUBQUOTA: RequestSubquota = RequestSubquota::Shared;
     const REQUIRES_LIVE_TARGET: bool = true;
+    /// A bulk request whose opening waits for a receiver slot before the producer is called.
+    /// An opening that requires a live target stops waiting if the target leaves.
+    const WAIT_FOR_INBOUND_SLOT: bool = false;
 
     /// Bind a coordinated stream to the authenticated peer process before its handler runs.
     fn coordination_identity(&self) -> Option<&CoordinationIdentity> {
@@ -2073,6 +2076,27 @@ impl Transport {
                 request: M::NAME,
             }));
         }
+        let opening = self.open_admitted_byte_stream(node, message, deadline);
+        if M::WAIT_FOR_INBOUND_SLOT && M::REQUIRES_LIVE_TARGET {
+            nervix_primitives::select! {
+                biased;
+                result = opening => result,
+                () = self.target_left(node) => Err(Report::new(RequestError::TargetLeft {
+                    node: node.clone(),
+                    request: M::NAME,
+                })),
+            }
+        } else {
+            opening.await
+        }
+    }
+
+    async fn open_admitted_byte_stream<M: InterconnectStreamRequest>(
+        &self,
+        node: &ClusterNodeName,
+        message: M,
+        deadline: Option<crate::ExchangeDeadline>,
+    ) -> Result<super::IncomingByteStream, Report<RequestError>> {
         let admission = self.inner.requests().admit_outbound(M::SUBQUOTA);
         // The payload's copy goes uncharged while the envelope's encoding waits for room, so the
         // request leases its stream before it encodes its payload: the streams of its class and
@@ -2111,6 +2135,7 @@ impl Transport {
                     deadline,
                     admission,
                     lease,
+                    wait_for_inbound_slot: M::WAIT_FOR_INBOUND_SLOT,
                 },
             )
             .await
