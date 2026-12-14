@@ -169,9 +169,10 @@ fn options_window<'local>(
 native!(options_limit(handle: long, kind: int, value: long) -> ());
 
 /// Sets the call queue capacity (`1`), the header list bytes (`2`), the send buffer bytes (`3`),
-/// the error-reset streams (`4`) or the remembered reset streams (`5`). Zero and negatives, and a
-/// byte bound or stream count no `u32` holds, are refused here; a call queue beyond the native
-/// channel limit is refused at connect.
+/// the error-reset streams (`4`), the remembered reset streams (`5`), the data frame budget in
+/// thousandths of the connection window (`6`) or the empty DATA frames (`7`). Zero and negatives,
+/// and a byte bound, count or share no `u32` holds, are refused here; a call queue beyond the
+/// native channel limit is refused at connect.
 fn options_limit<'local>(
     _env: &mut jni::Env<'local>,
     _class: jni::objects::JClass<'local>,
@@ -186,6 +187,8 @@ fn options_limit<'local>(
         3 => options.send_buffer_bytes = host::Session::byte_bound("value", value)?,
         4 => options.max_error_reset_streams = host::Session::stream_count("value", value)?,
         5 => options.remembered_reset_streams = host::Session::stream_count("value", value)?,
+        6 => options.data_frame_budget_permille = host::Session::permille("value", value)?,
+        7 => options.max_empty_data_frames = host::Session::frame_count("value", value)?,
         _ => {
             return Err(Error::argument("limit", "does not name a connection limit"));
         }
