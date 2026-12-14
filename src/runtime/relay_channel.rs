@@ -1082,7 +1082,7 @@ enum RelayDeliveryOutcome {
 }
 
 /// Counts one publisher as waiting for admission until its wait returns or is cancelled.
-struct RelayAdmissionWait<'fanout, T> {
+pub(super) struct RelayAdmissionWait<'fanout, T> {
     fanout: &'fanout RelayFanout<T>,
 }
 
@@ -1204,13 +1204,20 @@ impl<T> RelayBroadcast<T> {
     pub(in crate::runtime) fn len(&self) -> usize {
         let mut backlog = 0;
         for consumer in self.fanout.consumers.load().all() {
-            backlog = backlog.max(consumer.admitted.load(Ordering::Acquire));
+            backlog = backlog.max(consumer.admitted.fetch_add(0, Ordering::AcqRel));
         }
         backlog
     }
 
     pub(in crate::runtime) fn capacity(&self) -> usize {
         self.fanout.capacity.load(Ordering::Acquire)
+    }
+
+    /// A drain watches the room consumers return through the same signal as waiting publishers.
+    /// It registers before reading the counts, and the read-modify-write reads in the drain
+    /// observations pair with each consumer's return of admission.
+    pub(super) fn observe_releases(&self) -> RelayAdmissionWait<'_, T> {
+        RelayAdmissionWait::begin(&self.fanout)
     }
 
     #[cfg(test)]
@@ -1260,7 +1267,7 @@ impl<T> RelayAudience<T> {
             .verified("the audience remains published")
             .dedicated
             .iter()
-            .map(|consumer| consumer.admitted.load(Ordering::Acquire))
+            .map(|consumer| consumer.admitted.fetch_add(0, Ordering::AcqRel))
             .max()
             .unwrap_or(0)
     }
@@ -1702,6 +1709,10 @@ impl<T: Clone> RelayConsumerQueue<T> {
 }
 
 impl<'fanout, T> RelayAdmissionWait<'fanout, T> {
+    pub(super) fn signal(&self) -> &Notify {
+        &self.fanout.admission
+    }
+
     /// Counts one publisher as waiting. Relaxed: the publisher's read-modify-write of a consumer's
     /// admission count, which follows in program order, releases the raised count to every
     /// consumer whose return of an admission comes after it.

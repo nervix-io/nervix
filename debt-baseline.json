@@ -5,7 +5,7 @@
   "functions_over_complexity_30": 107,
   "non_aws_lc_crypto": 60,
   "testing_feature_struct_fields": 0,
-  "timer_expectations": 108,
+  "timer_expectations": 107,
   "branch_inversion_sites": [
     "nervix_interconnect::runtime_state::BranchCheckpointPage::removed",
     "nervix_interconnect::state_inspection::MaterializedPartitionFilter::excluded",
@@ -210,7 +210,6 @@
     "src/application/entity_gate.rs | nervix_server::application::entity_gate::{impl}::release_cluster_entity_gates_and_wait | async::sleep | The caller's wait for every gate release. https://app.clickup.com/t/86bd9gtwp",
     "src/application/entity_gate.rs | nervix_server::application::entity_gate::{impl}::retry_cluster_entity_gate_release | async::sleep | Background resend of gate releases a node did not confirm. https://app.clickup.com/t/86bd9gtwp",
     "src/application/entity_gate.rs | nervix_server::application::entity_gate::{impl}::settle_proposed_move | async::sleep | Retries the barrier write while the proposed move's schedule settles. https://app.clickup.com/t/86bd9gtwp",
-    "src/application/entity_gate.rs | nervix_server::application::entity_gate::{impl}::wait_for_cluster_entity_drain | async::interval | The leader asks every gated node for its drain counts until all are zero. https://app.clickup.com/t/86bd9gmuc",
     "src/application/join_supervision.rs | nervix_server::application::join_supervision::{impl}::run | async::sleep | Reissues unanswered clock probes while waiting for a reply. https://app.clickup.com/t/86bd9guby",
     "src/application/licensing/coordinator.rs | nervix_server::application::licensing::coordinator::run | async::sleep | Checks a refused licensing-time proposal again while waiting for the next licensing deadline. https://app.clickup.com/t/86bd9guqk",
     "src/application/licensing/stop_gate.rs | nervix_server::application::licensing::stop_gate::run | async::sleep | Retry of a licensing stop that did not complete. https://app.clickup.com/t/86bd9guqk",

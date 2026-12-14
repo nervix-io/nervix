@@ -410,23 +410,29 @@ prepared the published runtime revision before the destination activates, so suc
 part in its activation deadline either. Every other planned handoff activates after the
 cluster-wide runtime-revision barrier of the command that moved it.
 Ownership-handoff engagement answers after admission is fenced and its force flush is requested.
-The coordinator then queries the exact operation's drain status. A participant publishes its capture
-freeze before returning a drained status, and capture requires that coordination identity's freeze
-in addition to its held gate. Pending status retains the work counts used by timeout diagnostics.
-Each engagement request, like each drain-status query, waits for its participant's answer until
-the gate's own deadline, `ENTITY_GATE_DEADLINE`: a participant that is slow while it lives, as one
-whose force flush waits for a full relay does, costs the engagement latency and never fails it. A
-transport failure, such as a stream that broke, leaves delivery uncertain, so it retries the same
-identity and complete scope within the original preparation deadline, after a 100-millisecond pause
-that gives the connection time to be replaced. A retry observes
-the existing receiver-owned operation and lease, and fails once that lease ended. Other request
-failures keep their existing classification.
+The coordinator then asks every participant at once to answer when its hold drains. Each participant
+observes its retained work and requests more flushes as the work moves. It streams the latest
+pending counts for timeout diagnostics and eventually answers drained. Capture requires that
+coordination identity's freeze, published with the drained answer, and the held gate.
+
+The drain exchange uses one of the management connection's eight progress slots per peer for all
+concurrent holds, leaving the liveness subquota available to probes. Each question has its own
+coordination identity, and cancellation removes that question while the other questions continue.
+Each endpoint retains one record and at most one unsent progress update per question. The receiver
+observes only holds already registered under those identities. The progress updates use the existing
+stream flow control and replace older unsent counts for their question.
+
+The gate's `ENTITY_GATE_DEADLINE` bounds engagement and the drain. A participant that is slow while
+it lives costs time. Connection loss can move outstanding questions to the replacement connection
+with the same identities. Engagement retries retain the original identity and complete scope and
+use their declared retry interval. A retry observes the existing receiver-owned operation and lease.
 
 A receiver engages an ownership-handoff hold, and answers its drain status, only for the node it sees
 leading. The hold's lease first ends at the engagement's deadline, so a delayed engagement nobody
-follows up, or one that never drains, ends by itself. The drain-status query that finds the receiver
-drained publishes its capture freeze and takes the hold up, after which no deadline ends it: such a
-query racing that deadline either keeps the hold or is refused, never both. A release names the revision at which what became of the move is settled, or none when
+follows up, or one that never drains, ends by itself. The receiver publishes its capture freeze and
+takes the hold up when it observes the drain. From then on it keeps the hold until release. An
+observation racing the deadline either takes the hold up or is refused. A release names the revision
+at which what became of the move is settled, or none when
 nothing was proposed under the hold. Without one the hold ends at once. With one it ends once the
 receiver has applied that revision and runs every held unit where the committed schedule places it: at
 once when it already does, and otherwise in the background of the receiver, which answers the release
@@ -3334,9 +3340,9 @@ waits for leases. Each blocked subquota names its outstanding leases, such as di
 management connection or append on a replication connection.
 
 Typed-request observations are labeled by the subquota a request uses: operation `liveness` counts
-application health together with the other requests of that subquota, the drain-status polls of
-backups, domains and entities among them, and operation `progress` counts replaceable domain-clock
-delivery and HTTPS listener installation probes, so their request counts, outcomes and latency can
+application health together with the other requests of that subquota, including the drain-status
+polls of backups and domains, and operation `progress` counts replaceable domain-clock delivery
+and HTTPS listener installation probes, so their request counts, outcomes and latency can
 be evaluated independently. Operation `branch_table` counts the reserved Commands page reads
 separately from shared placement requests. Only unary requests are counted there; a streamed
 response, such as a backup section fetch, appears in the bulk-transfer byte series. A client
@@ -3369,9 +3375,10 @@ its units. The labels retain their physical node and instance. [Connector Intera
 Metrics](metrics-and-observability.md#connector-interaction-metrics) owns both sections' line
 formats and series lifetimes.
 
-Entity-gate engagement and drain-status requests carry `EntityGateTargets`: complete logical
-entities for model changes, or exact `NodeUnitRef` units for ownership transfer. Lease identity
-includes the normalized selection form. Handoff authorization checks both selection membership and
+Entity-gate engagement carries `EntityGateTargets`: complete logical entities for model changes, or
+exact `NodeUnitRef` units for ownership transfer. Lease identity includes the normalized selection
+form. A drain question names that existing hold by its coordination identity and domain. Handoff
+authorization checks both selection membership and
 the freeze of that same unit. A sibling instance's control or ACK count cannot authorize or hold
 back the selected handoff. The current wire fingerprint identifies this required request shape;
 peers must use the same current contract. Its fingerprint also includes the required committed

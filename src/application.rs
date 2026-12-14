@@ -93,8 +93,6 @@ use nervix_interconnect::{
     DomainClockProgressRequest as RemoteDomainClockProgressRequest,
     DomainDrainStatusRequest as RemoteDomainDrainStatusRequest,
     DomainDrainStatusResponse as RemoteDomainDrainStatusResponse,
-    EntityDrainStatusRequest as RemoteEntityDrainStatusRequest,
-    EntityDrainStatusResponse as RemoteEntityDrainStatusResponse,
     EntityGateReleaseRequest as RemoteEntityGateReleaseRequest,
     EntityGateReleaseResponse as RemoteEntityGateReleaseResponse,
     EntityGateRequest as RemoteEntityGateRequest, EntityGateResponse as RemoteEntityGateResponse,
@@ -1080,6 +1078,7 @@ impl Application {
                 ),
                 subscription_sampler: SubscriptionSampler::default(),
                 interconnect: interconnect.clone(),
+                entity_drain_peers: Default::default(),
                 application_progress: application_progress.clone(),
                 domain_clock_attachments,
                 client_producers: ClientProducerRouter::new(
@@ -2007,31 +2006,8 @@ impl Application {
         service.register_wasm_state_recovery_coordinator(shutdown.clone());
         service.register_partition_transition_retirement(shutdown.clone());
 
-        let entity_drain_service = service.clone();
-        interconnect
-            .register_handler::<RemoteEntityDrainStatusRequest, _, _>(move |_context, request| {
-                let service = entity_drain_service.clone();
-                async move {
-                    let result = service.local_entity_drain_status(
-                        &request.coordination,
-                        &request.domain,
-                        &request.relays,
-                        &request.targets,
-                        request.purpose,
-                    );
-                    if let Ok(status) = &result
-                        && (status.buffered_relay_batches != 0
-                            || status.node_work_items != 0
-                            || status.outstanding_acks != 0)
-                    {
-                        service
-                            .inner
-                            .runtime
-                            .force_flush_domain_if_idle(&request.domain);
-                    }
-                    RemoteEntityDrainStatusResponse { result }
-                }
-            })
+        service
+            .register_entity_drain_handler()
             .change_context(AppError::RegisterInterconnectRequestHandler)?;
 
         let entity_gate_release_service = service.clone();

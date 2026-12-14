@@ -72,6 +72,7 @@ pub mod resource;
 pub(crate) mod resource_interconnect;
 pub mod runtime;
 pub mod runtime_ack;
+mod runtime_drain_count;
 pub mod runtime_schema;
 #[cfg(all(test, feature = "shuttle"))]
 mod shuttle_selection_tests;

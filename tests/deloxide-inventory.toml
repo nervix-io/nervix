@@ -5418,6 +5418,14 @@ workloads = [
 ]
 
 [[owner]]
+path = "src/application/entity_gate/drain_exchange.rs"
+workloads = ["scenario.client-alter-drain", "stress.client-alter-drain"]
+
+[[owner]]
+path = "src/runtime_drain_count.rs"
+workloads = ["scenario.client-alter-drain", "stress.client-alter-drain"]
+
+[[owner]]
 path = "src/runtime/entity_gate.rs"
 workloads = [
   "scenario.runtime-settings-materialized-capacity",

@@ -27,6 +27,8 @@ use nervix_primitives::sync::{
 use nervix_recovery::NoReceiver as _;
 use serde::{Deserialize, Serialize};
 
+use crate::runtime_drain_count::DrainCount;
+
 const ACK_SHARES_FIT_IN_MEMORY: &str =
     "every pending ACK share has an in-memory owner, so their count fits in usize";
 const ACK_ACTIVE_SHARES_FIT_IN_ENCODING: &str = "every active ACK share has an in-memory owner, \
@@ -119,8 +121,8 @@ pub struct AckSet {
 
 #[derive(Debug, Default)]
 pub struct AckRootTracker {
-    outstanding: AtomicUsize,
-    ownership_handoff_outstanding: AtomicUsize,
+    outstanding: DrainCount,
+    ownership_handoff_outstanding: DrainCount,
     /// The confirmed roots among `outstanding` that resolved and wait for their owner to confirm
     /// the outcome outside the tree, such as a source's transport answering an acknowledgement.
     confirming: AtomicUsize,
@@ -384,16 +386,22 @@ impl AckRootTracker {
     /// is refused. A plain load could miss both: it may return a count from before an increment
     /// that preceded it, while that admission's read returns the intake still open.
     pub fn outstanding(&self) -> usize {
-        self.outstanding.fetch_add(0, Ordering::AcqRel)
+        self.outstanding.read()
     }
 
     /// The roots an ownership handoff still waits for, read by read-modify-write for the reason
     /// [`Self::outstanding`] gives.
     pub fn outstanding_for_ownership_handoff(&self) -> usize {
-        self.ownership_handoff_outstanding
-            .fetch_add(0, Ordering::AcqRel)
+        self.ownership_handoff_outstanding.read()
     }
 
+    pub(crate) fn drain_count(&self, keeps_parked_work: bool) -> &DrainCount {
+        if keeps_parked_work {
+            &self.ownership_handoff_outstanding
+        } else {
+            &self.outstanding
+        }
+    }
     /// The confirmed roots that resolved and whose owner is still confirming the outcome, read by
     /// read-modify-write for the reason [`Self::outstanding`] gives. A root counts here from the
     /// moment it resolves, before its owner observes the resolution, until the owner drops its
@@ -482,10 +490,8 @@ impl AckHandle {
         release: TrackerRelease,
     ) -> (Self, AckCompletion) {
         for tracker in &trackers {
-            tracker.outstanding.fetch_add(1, Ordering::AcqRel);
-            tracker
-                .ownership_handoff_outstanding
-                .fetch_add(1, Ordering::AcqRel);
+            tracker.outstanding.add(1);
+            tracker.ownership_handoff_outstanding.add(1);
         }
         Self::new_root(trackers, release)
     }
@@ -526,17 +532,13 @@ impl AckHandle {
 
     fn increment_ownership_handoff_trackers(&self) {
         for tracker in &self.0.root_trackers {
-            tracker
-                .ownership_handoff_outstanding
-                .fetch_add(1, Ordering::AcqRel);
+            tracker.ownership_handoff_outstanding.add(1);
         }
     }
 
     fn decrement_ownership_handoff_trackers(&self) {
         for tracker in &self.0.root_trackers {
-            tracker
-                .ownership_handoff_outstanding
-                .fetch_sub(1, Ordering::AcqRel);
+            tracker.ownership_handoff_outstanding.subtract(1);
         }
     }
 
@@ -694,7 +696,7 @@ impl AckHandle {
 
     fn release_root_trackers(&self) {
         for tracker in &self.0.root_trackers {
-            tracker.outstanding.fetch_sub(1, Ordering::AcqRel);
+            tracker.outstanding.subtract(1);
         }
     }
 
@@ -805,11 +807,9 @@ impl Drop for AckConfirmation {
         for tracker in &self.trackers {
             tracker.confirming.fetch_sub(1, Ordering::AcqRel);
             if self.ownership_handoff {
-                tracker
-                    .ownership_handoff_outstanding
-                    .fetch_sub(1, Ordering::AcqRel);
+                tracker.ownership_handoff_outstanding.subtract(1);
             }
-            tracker.outstanding.fetch_sub(1, Ordering::AcqRel);
+            tracker.outstanding.subtract(1);
         }
     }
 }
@@ -819,11 +819,9 @@ impl Drop for AckState {
         if self.pending.load(Ordering::Acquire) != 0 && !self.root_trackers.is_empty() {
             let handoff = self.handoff.state();
             for tracker in &self.root_trackers {
-                tracker.outstanding.fetch_sub(1, Ordering::AcqRel);
+                tracker.outstanding.subtract(1);
                 if handoff.holds_active_shares() {
-                    tracker
-                        .ownership_handoff_outstanding
-                        .fetch_sub(1, Ordering::AcqRel);
+                    tracker.ownership_handoff_outstanding.subtract(1);
                 }
             }
         }

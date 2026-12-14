@@ -20,6 +20,7 @@
 )]
 
 use super::*;
+use crate::runtime_drain_count::DrainCount;
 
 /// The batches one relay admitted on this node, and the batches it handed on.
 ///
@@ -41,7 +42,7 @@ use super::*;
 )]
 pub(super) struct RelayTransit {
     admitted: AtomicU64,
-    handed_on: AtomicU64,
+    handed_on: DrainCount,
     /// A partition also contributes to its relay's whole-node admission sequence. The parent
     /// outlives every partition counter and never points back to one of them.
     parent: Option<Arc<RelayTransit>>,
@@ -65,7 +66,7 @@ impl RelayTransit {
     /// Releases what the relay did with the batch before handing it on, such as admitting it to a
     /// consumer, to the drain that reads the handed-on total.
     fn hand_on(&self) {
-        self.handed_on.fetch_add(1, Ordering::Release);
+        self.handed_on.hand_on(Ordering::Release);
         if let Some(parent) = &self.parent {
             parent.hand_on();
         }
@@ -76,8 +77,7 @@ impl RelayTransit {
     /// The handed-on total is read first. A batch the relay handed on after that read is still
     /// counted, and one it handed on before has already reached what the relay hands it to.
     pub(super) fn held(&self) -> usize {
-        let handed_on = self.handed_on.load(Ordering::Acquire);
-        let admitted = self.admitted.load(Ordering::Acquire);
+        let (admitted, handed_on) = self.drain_progress();
         let held = admitted.checked_sub(handed_on).verified(
             "every batch is admitted before it is handed on, and the handed-on total is read \
              first, so the admitted total read after it covers every batch it counts",
@@ -88,6 +88,16 @@ impl RelayTransit {
     /// How many batches entered the relay on this node so far.
     pub(super) fn admissions(&self) -> u64 {
         self.admitted.load(Ordering::Acquire)
+    }
+
+    /// Admission and hand-on are independent progress even when the retained total is unchanged.
+    pub(super) fn drain_progress(&self) -> (u64, u64) {
+        let handed_on = self.handed_on.read_sequence();
+        (self.admissions(), handed_on)
+    }
+
+    pub(super) fn drain_count(&self) -> &DrainCount {
+        &self.handed_on
     }
 }
 

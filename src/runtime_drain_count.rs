@@ -1,0 +1,132 @@
+//! Work counts that wake a drain only while the drain observes them.
+//!
+//! Layer: data plane.
+//! - **Owns.** The wake registration published in the same word as a work count.
+//! - **Depends on.** Primitive atomics, a cold registration lock, and notification.
+//! - **Must not know.** The owners of the work or the operation waiting for it.
+
+#![cfg_attr(
+    nervix_lint,
+    nervix::layer(data_plane, reason = "counts the data plane's retained work")
+)]
+
+use arch_into::ArchInto as _;
+use nervix_primitives::sync::{
+    Notify,
+    atomic::{AtomicU64, Ordering},
+    blocking::Mutex,
+};
+
+/// The high bit indicates an observer. Each count totals in-memory objects, or, in a
+/// relay's handed-on sequence, admits a billion batches a second for over 290 years.
+const OBSERVED: u64 = 1 << (u64::BITS - 1);
+
+#[derive(Debug, Default)]
+pub(crate) struct DrainCount {
+    word: AtomicU64,
+    /// Registration state stays out of the cache lines that hold the owner's work counts.
+    observers: Box<Observers>,
+}
+
+#[derive(Debug, Default)]
+struct Observers {
+    registrations: Mutex<usize>,
+    changed: Notify,
+}
+
+impl DrainCount {
+    /// A read-modify-write for callers that need to order intake or notification registration
+    /// against the publishers. Ordinary readers keep their original acquiring load.
+    pub(crate) fn read(&self) -> usize {
+        self.read_sequence().arch_into()
+    }
+
+    /// Relay sequence numbers remain wide even when the number of simultaneously held batches
+    /// is bounded by the size of the process.
+    pub(crate) fn read_sequence(&self) -> u64 {
+        self.word.fetch_add(0, Ordering::AcqRel) & !OBSERVED
+    }
+
+    pub(crate) fn load(&self, ordering: Ordering) -> usize {
+        (self.word.load(ordering) & !OBSERVED).arch_into()
+    }
+
+    pub(crate) fn add(&self, items: usize) {
+        self.word.fetch_add(items.arch_into(), Ordering::AcqRel);
+    }
+
+    pub(crate) fn subtract(&self, items: usize) {
+        let previous = self.withdraw(items);
+        self.notify_if_observed(previous);
+    }
+
+    fn withdraw(&self, items: usize) -> u64 {
+        let items: u64 = items.arch_into();
+        let previous = self.word.fetch_sub(items, Ordering::AcqRel);
+        debug_assert!((previous & !OBSERVED) >= items);
+        previous
+    }
+
+    /// The force-flush coordinator wakes its observers for completed obligations. Treating that
+    /// completion as ordinary work progress would make a drain request its own flush again.
+    pub(crate) fn complete_flush(&self) {
+        self.word.fetch_sub(1, Ordering::AcqRel);
+    }
+
+    /// The relay's handed-on sequence increases as work leaves it.
+    pub(crate) fn hand_on(&self, ordering: Ordering) {
+        let previous = self.word.fetch_add(1, ordering);
+        self.notify_if_observed(previous);
+    }
+
+    fn notify_if_observed(&self, previous: u64) {
+        if previous & OBSERVED != 0 {
+            self.observers.changed.notify_waiters();
+        }
+    }
+
+    /// Arm before registering the notification and reading the owners. A decrease preceding the
+    /// arm is visible to the subsequent observation. A decrease after the arm either precedes
+    /// the observation or wakes the registered waiter. The publisher needs no extra atomic
+    /// operation, since its work-count update tells it whether the count is observed.
+    pub(crate) fn observe(&self) -> DrainCountObserver<'_> {
+        let mut observers = self.observers.registrations.lock();
+        *observers += 1;
+        if *observers == 1 {
+            self.word.fetch_or(OBSERVED, Ordering::AcqRel);
+        }
+        DrainCountObserver(self)
+    }
+}
+
+pub(crate) struct DrainCountObserver<'a>(&'a DrainCount);
+
+impl DrainCountObserver<'_> {
+    pub(crate) fn signal(&self) -> &Notify {
+        &self.0.observers.changed
+    }
+}
+
+impl Drop for DrainCountObserver<'_> {
+    fn drop(&mut self) {
+        let mut observers = self.0.observers.registrations.lock();
+        *observers -= 1;
+        if *observers == 0 {
+            self.0.word.fetch_and(!OBSERVED, Ordering::AcqRel);
+        }
+    }
+}
+
+#[cfg(all(test, feature = "shuttle"))]
+#[cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "exercises the work owner's wake")
+)]
+mod shuttle_tests;
+
+#[cfg(all(test, feature = "loom"))]
+#[cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "models the packed registration word")
+)]
+mod loom_models;

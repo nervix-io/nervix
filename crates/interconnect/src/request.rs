@@ -197,7 +197,8 @@ impl RequestContext {
         &self.peer_advertised_host
     }
 
-    fn authenticates(&self, identity: &CoordinationIdentity) -> bool {
+    /// Whether this connection's authenticated process owns the coordination identity.
+    pub fn authenticates(&self, identity: &CoordinationIdentity) -> bool {
         identity.coordinator() == &self.peer_node_id
             && identity.process_epoch() == self.peer_process_epoch
     }

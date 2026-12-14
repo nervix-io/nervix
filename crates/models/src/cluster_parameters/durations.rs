@@ -344,11 +344,6 @@ coordination_duration!(
     Duration::from_millis(250)
 );
 coordination_duration!(
-    EntityGatePollInterval,
-    "entity-gate-poll-interval",
-    Duration::from_millis(25)
-);
-coordination_duration!(
     DomainDrainPollInterval,
     "domain-drain-poll-interval",
     Duration::from_millis(50)
