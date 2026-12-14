@@ -113,6 +113,52 @@ impl ClusterAuthority {
         )
         .assured("the fixture bundle parses")
     }
+
+    /// Issue a bundle for `node` at the DNS name `node` whose certificate an intermediate valid
+    /// for `intermediate` signed, presented after it, judged by the exact simulated clock.
+    fn issue_through_intermediate(&self, node: &str, intermediate: Validity) -> TlsConfigBundle {
+        let origin = date_time_ymd(2027, 1, 15);
+        let mut issuer_params = CertificateParams::default();
+        issuer_params.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
+        issuer_params.key_usages = vec![
+            KeyUsagePurpose::DigitalSignature,
+            KeyUsagePurpose::KeyCertSign,
+            KeyUsagePurpose::CrlSign,
+        ];
+        issuer_params.not_before = origin + Duration::from_secs(intermediate.not_before);
+        issuer_params.not_after = origin + Duration::from_secs(intermediate.not_after);
+        let issuer_key = KeyPair::generate().assured("the test intermediate key is generated");
+        let issuer = issuer_params
+            .signed_by(&issuer_key, &self.certificate, &self.key)
+            .assured("the test CA signs the intermediate");
+
+        let mut params = CertificateParams::new(vec![node.to_string()])
+            .assured("the fixture host name is a valid DNS SAN");
+        params.subject_alt_names.push(SanType::URI(
+            format!("nervix://cluster/{CLUSTER}/node/{node}")
+                .try_into()
+                .assured("the fixture identity URI is valid"),
+        ));
+        params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+        params.extended_key_usages = vec![
+            ExtendedKeyUsagePurpose::ServerAuth,
+            ExtendedKeyUsagePurpose::ClientAuth,
+        ];
+        params.not_before = origin;
+        params.not_after = origin + Duration::from_secs(1_000);
+        let key = KeyPair::generate().assured("the test node key is generated");
+        let certificate = params
+            .signed_by(&key, &issuer, &issuer_key)
+            .assured("the intermediate signs the node certificate");
+        let chain = format!("{}{}", certificate.pem(), issuer.pem());
+        TlsConfigBundle::from_pem(
+            self.certificate.pem().as_bytes(),
+            chain.as_bytes(),
+            key.serialize_pem().as_bytes(),
+            TransportClock::from_provider(StdArc::new(SimulatedUtc::new(ClockSkew::Exact))),
+        )
+        .assured("the fixture bundle parses")
+    }
 }
 
 fn simulation(seed: u64, simulated_duration: Duration) -> SimulationConfig {
@@ -516,6 +562,58 @@ fn stalled_handshake_times_out_after_the_simulated_setup_deadline() {
     };
     assert!(
         timed_out.at >= SETUP_TIMEOUT && timed_out.at < SETUP_TIMEOUT + Duration::from_secs(1),
+        "{trace}"
+    );
+}
+
+/// Validate one node's own bundle at 5 s, 30 s and 90 s while the intermediate between its
+/// certificate and its anchor is valid from 20 s to 60 s, recording each verdict.
+fn local_validation_trace(seed: u64) -> SemanticTrace {
+    let authority = ClusterAuthority::new();
+    let trace = SemanticTrace::default();
+    let node_trace = trace.clone();
+    let result = simulation(seed, Duration::from_secs(120)).run("local validation", move |sim| {
+        sim.client("node", async move {
+            let bundle = authority.issue_through_intermediate(
+                "node",
+                Validity {
+                    not_before: 20,
+                    not_after: 60,
+                },
+            );
+            let node = ClusterNodeName::parse("node").assured("the fixture node name is valid");
+            let origin = Instant::now();
+            for offset in [5, 30, 90] {
+                sleep_until(origin + Duration::from_secs(offset)).await;
+                let verdict = match bundle.validate_local_as(CLUSTER, &node, "node") {
+                    Ok(()) => "accepted".to_string(),
+                    Err(error) => format!("refused: {error}"),
+                };
+                node_trace.record("node", format!("at {offset}s {verdict}"));
+            }
+            Ok(())
+        });
+    });
+    assert!(result.is_ok(), "seed {seed}: {result:?}");
+    trace
+}
+
+#[test]
+fn local_credentials_follow_the_simulated_certificate_clock() {
+    let trace = local_validation_trace(11);
+    let refused = "refused: the node certificate cannot authenticate this node as a TLS client to \
+                   peers that trust the cluster CA certificate file";
+    assert_eq!(
+        trace
+            .events()
+            .into_iter()
+            .map(|event| event.event)
+            .collect::<Vec<_>>(),
+        [
+            format!("at 5s {refused}: a certificate on its path is not valid yet"),
+            "at 30s accepted".to_string(),
+            format!("at 90s {refused}: a certificate on its path has expired"),
+        ],
         "{trace}"
     );
 }

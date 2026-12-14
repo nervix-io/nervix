@@ -2121,6 +2121,10 @@ just chaos run stateful --image nervix:al2023 --fault cluster-restart
 just chaos run stateful --image nervix:al2023 --nodes 1 --fault cluster-restart
 ```
 
+For an owner crash or partition, `--fault-node node-1`, `node-2` or `node-3` moves the
+stateful work to that node before the fault. Run all three choices to check recovery when
+each cluster node owns the affected work. The default still chooses a non-leader owner.
+
 **The graph.** `fixtures/stateful.plexus` runs in the baseline domain beside the baseline path, which
 keeps its own traffic and exact ledger. A separate kcat container produces records to
 `chaos_state_input`, one a second and one kcat call per record. Two branches, `alpha` and `beta`,
@@ -2512,6 +2516,10 @@ just chaos run lifetimes --image nervix:al2023 --fault owner-partition
 just chaos run lifetimes --image nervix:al2023 --fault cluster-restart
 just chaos run lifetimes --image nervix:al2023 --nodes 1 --fault cluster-restart
 ```
+
+For an owner crash or partition, use `--fault-node node-1`, `node-2` and `node-3` in
+separate runs to check recovery from each possible owner. The default chooses a
+non-leader owner.
 
 **The graph.** `fixtures/lifetimes.plexus` runs in the baseline domain beside the baseline path,
 which keeps its own traffic and exact ledger. A separate kcat container produces records to
@@ -3099,8 +3107,9 @@ The baseline path keeps its own traffic in its own domain, and its ledger stays 
 **The graph.** `fixtures/alteration-handover.plexus` runs in its own domain, `chaos_alter`. A Kafka
 ingestor that acknowledges, in `MODE ACK SEQUENTIAL`, and one in `MODE NO ACK` each read their own
 topic into one parametrized relay. A deduplicator keyed on the event ID, parametrized by the record's branch
-name, feeds a Kafka emitter with an idempotent producer. Its parametrizer has no instance limit, and
-its relays have room to spare.
+name, feeds a Kafka emitter with an idempotent producer. Its parametrizer's `MAX BRANCHES 8192` is
+above the 6,000 branches the backlog opens, so `START` removes no branch while its records are in
+flight, and its relays have room to spare.
 
 **The trigger.** Before the graph runs, `ALTER CLUSTER SET DOMAIN_DRAIN_TIMEOUT = 1500ms` lowers the
 drain timeout. An image that still gives a stopping task a stop grace of its own, one fifteenth of

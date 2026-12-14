@@ -22,6 +22,7 @@ Run it from the repository root as `python3 -m scripts.check_mode_dependencies`,
 from __future__ import annotations
 
 import argparse
+from contextlib import AbstractContextManager, nullcontext
 import json
 import os
 import re
@@ -30,6 +31,8 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable, Sequence
+
+from scripts import build_parallelism
 
 RULE = "execution mode dependencies"
 BOUNDARY = "nervix-primitives"
@@ -182,13 +185,19 @@ class Commands:
         self.root = root
 
     def run(self, arguments: Sequence[str]) -> str:
-        completed = subprocess.run(
-            list(arguments),
-            cwd=self.root,
-            capture_output=True,
-            text=True,
-            env=dict(os.environ),
-        )
+        command = list(arguments)
+        prepared: AbstractContextManager[tuple[list[str], dict[str, str], bool]]
+        if command[:1] == ["cargo"] and build_parallelism.RUN_ENV in os.environ:
+            cargo = command[1:]
+            prepared = build_parallelism.prepare_command(
+                build_parallelism.cargo_step_name(cargo), cargo, cargo=True,
+            )
+        else:
+            prepared = nullcontext((command, dict(os.environ), False))
+        with prepared as (command, environment, _):
+            completed = subprocess.run(
+                command, cwd=self.root, capture_output=True, text=True, env=environment,
+            )
         if completed.returncode != 0:
             raise CheckError(
                 f"`{' '.join(arguments)}` failed with status {completed.returncode}:\n"

@@ -269,12 +269,7 @@ async fn endpoint_opens_remain_retryable_until_committed_state_is_admitted() {
             outcome => panic!("expected a typed endpoint refusal, received {outcome:?}"),
         }
     }
-    let admitted = service
-        .inner
-        .runtime_admission
-        .runtime_state(&service.inner.consensus, &CancellationToken::new())
-        .await;
-    assert!(admitted.is_some());
+    admit(&service).await;
     assert!(service.inner.runtime_admission.is_admitted());
     for (id, request) in [(3, producer), (4, consumer)] {
         session.send(&ClientMessage {
@@ -1074,7 +1069,12 @@ async fn admit(service: &SessionServiceImpl) {
     let admitted = service
         .inner
         .runtime_admission
-        .runtime_state(&service.inner.consensus, &CancellationToken::new())
+        .runtime_state(
+            &service.inner.consensus,
+            &service.inner.cluster,
+            &service.inner.interconnect,
+            &CancellationToken::new(),
+        )
         .await;
     assert!(
         admitted.is_some(),

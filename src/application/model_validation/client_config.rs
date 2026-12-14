@@ -331,6 +331,7 @@ fn validate_driver(
         ConnectorKind::Redis => nervix_connector_redis::validate_client_configuration(config),
         ConnectorKind::RabbitMq => nervix_connector_rabbitmq::validate_client_configuration(config),
         ConnectorKind::Nats => nervix_connector_nats::validate_client_configuration(config),
+        ConnectorKind::Pulsar => nervix_connector_pulsar::validate_client_configuration(config),
         ConnectorKind::ZeroMq => nervix_connector_zeromq::validate_client_configuration(config),
         ConnectorKind::Sentry => nervix_connector_sentry::validate_client_configuration(config),
         ConnectorKind::Sqs => nervix_connector_sqs::validate_client_configuration(config),

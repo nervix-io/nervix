@@ -1312,9 +1312,18 @@ The interconnect chapter owns the contract. [Cluster Interconnect](docs/src/inte
   any order. Full effect follows the last adoption, with rollback in reverse. Other prerequisites
   change only by provisioning. Cluster parameters cannot change in a roll. Only prerequisites
   reject incompatible peers. Mixed values in the current shape add no alternate representation.
-- Use the definition's `NAME` for each option. New names take `--<area>-<name>` and the environment
-  twin uses `NERVIX_` plus the name in upper snake case. Expose resolved settings with secrets
-  redacted, including per-node capabilities and committed-versus-running drift.
+- Name each option for what reads it and what it is: its consumer (one service or operation, or
+  `node-` for the node itself), then the transport when the consumer has several, the property, and
+  the direction and unit when the value does not show them, such as
+  `--client-session-grpc-server-https-listen-addr` beside `--endpoint-https-listen-addr`. A protocol
+  or library word alone never names a consumer. A control several services read stays one option
+  named for its actual shared scope, such as `--public-listener-*`, and its help names every
+  consumer. The definition's `NAME`, or the provisioning argument, is the one source of every
+  spelling: the environment twin is `NERVIX_` plus the name in upper snake case, and a cluster
+  parameter's `ALTER CLUSTER SET` keyword is that upper case too. A rename replaces every spelling in
+  one delivery, with no alias. [Option Names](docs/src/node-settings.md#option-names)
+- Expose resolved settings with secrets redacted, including per-node capabilities and
+  committed-versus-running drift.
 - Server command-line, startup settings or initialization changes update the operator's generated
   startup command, chart and example in the same delivery, verified by the server image
   deployment check. [Kubernetes operator](docs/src/installation-kubernetes.md#deployment-qualification)
@@ -2138,6 +2147,19 @@ and restarts a running Check, so set labels before the run you mean to keep.
   the cache bucket that follows them, in any pull request. When CI malfunctions, it stops, reports
   the evidence to the user and asks for approval; a runner change lands only with the user's
   explicit approval for that change, never inside a feature or a fix.
+- How much work runs at once is policy that only the human directing the session decides, for
+  every local and CI run: the recipe bodies started together, Cargo compiler jobs, test, scenario
+  and runner concurrency, the typed ratchet's configurations and the compiler cache's scheduler
+  settings. An agent never changes or adds a parallelism value or derivation in a workflow, action,
+  Dockerfile, recipe, script, harness default or cache setting on its own initiative, and never
+  inside a change for another purpose. When a run appears to need different parallelism, it stops,
+  reports the evidence (durations, memory peaks, runner-load records, the out-of-memory kill or
+  timeout) to the human and proposes a change to the policy for every run. It proceeds only once the
+  human agrees to that global adjustment; agreement to a temporary, per-job or per-change alignment
+  does not count and is not sought. A concurrency a test's own contract fixes, such as a model
+  checker's serial run, a Turmoil simulation, a Deloxide inventory's declared load or a benchmark's
+  measurement settings, is part of that test, not parallelism policy. [How much runs at
+  once](docs/src/developing-nervix.md#how-much-runs-at-once) lists what each place sets today.
 
 ### Finishing a change
 

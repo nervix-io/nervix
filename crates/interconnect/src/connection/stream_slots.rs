@@ -67,6 +67,7 @@ struct StreamSlotQuotasInner {
 )]
 enum StreamSlotPartition {
     Management(ManagementStreamSlotQuotas),
+    Commands(CommandsStreamSlotQuotas),
     Replication(ReplicationStreamSlotQuotas),
     Bulk(BulkStreamSlotQuotas),
     Shared {
@@ -86,6 +87,12 @@ struct ManagementStreamSlotQuotas {
     terminal: StdArc<Semaphore>,
 }
 
+struct CommandsStreamSlotQuotas {
+    shared_capacity: usize,
+    shared: StdArc<Semaphore>,
+    branch_table: StdArc<Semaphore>,
+}
+
 struct BulkStreamSlotQuotas {
     shared_capacity: usize,
     shared: StdArc<Semaphore>,
@@ -100,6 +107,29 @@ struct ReplicationStreamSlotQuotas {
     shared: StdArc<Semaphore>,
     append: StdArc<Semaphore>,
 }
+
+#[cfg_attr(
+    nervix_lint,
+    nervix::constant(
+        fixed,
+        reason = "the interconnect chapter keeps 32 shared command streams beside one reserved \
+                  branch-table page stream"
+    )
+)]
+pub(crate) const COMMANDS_SHARED_STREAMS: usize = 32;
+#[cfg_attr(
+    nervix_lint,
+    nervix::constant(
+        fixed,
+        reason = "a table page must progress while shared command streams hold branch places"
+    )
+)]
+const COMMANDS_BRANCH_TABLE_STREAMS: usize = 1;
+const _: () = assert!(
+    COMMANDS_SHARED_STREAMS + COMMANDS_BRANCH_TABLE_STREAMS
+        == PoolClass::Commands.stream_slots_per_connection(),
+    "command stream subquotas must exactly partition the HTTP/2 stream capacity",
+);
 
 #[cfg_attr(
     nervix_lint,
@@ -323,6 +353,11 @@ impl StreamSlotQuotas {
                 &mut quotas.shared_capacity,
                 MANAGEMENT_RESERVED_STREAMS,
             ),
+            StreamSlotPartition::Commands(quotas) => (
+                &quotas.shared,
+                &mut quotas.shared_capacity,
+                COMMANDS_BRANCH_TABLE_STREAMS,
+            ),
             StreamSlotPartition::Replication(quotas) => (
                 &quotas.shared,
                 &mut quotas.shared_capacity,
@@ -409,6 +444,13 @@ impl StreamSlotPartition {
                 terminal: StdArc::new(Semaphore::new(MANAGEMENT_TERMINAL_STREAMS)),
             });
         }
+        if class == PoolClass::Commands {
+            return Self::Commands(CommandsStreamSlotQuotas {
+                shared_capacity: COMMANDS_SHARED_STREAMS,
+                shared: StdArc::new(Semaphore::new(COMMANDS_SHARED_STREAMS)),
+                branch_table: StdArc::new(Semaphore::new(COMMANDS_BRANCH_TABLE_STREAMS)),
+            });
+        }
         if class == PoolClass::Replication {
             return Self::Replication(ReplicationStreamSlotQuotas {
                 shared_capacity: REPLICATION_SHARED_STREAMS,
@@ -433,6 +475,7 @@ impl StreamSlotPartition {
     fn for_subquota(&self, subquota: RequestSubquota) -> Option<&StdArc<Semaphore>> {
         match self {
             Self::Management(quotas) => quotas.for_subquota(subquota),
+            Self::Commands(quotas) => quotas.for_subquota(subquota),
             Self::Replication(quotas) => quotas.for_subquota(subquota),
             Self::Bulk(quotas) => quotas.for_subquota(subquota),
             Self::Shared { slots, .. } => {
@@ -449,6 +492,7 @@ impl StreamSlotPartition {
     fn available(&self) -> usize {
         match self {
             Self::Management(quotas) => quotas.available(),
+            Self::Commands(quotas) => quotas.available(),
             Self::Replication(quotas) => quotas.available(),
             Self::Bulk(quotas) => quotas.available(),
             Self::Shared { slots, .. } => slots.available_permits(),
@@ -458,12 +502,42 @@ impl StreamSlotPartition {
     async fn drain(&self) {
         match self {
             Self::Management(quotas) => quotas.drain().await,
+            Self::Commands(quotas) => quotas.drain().await,
             Self::Replication(quotas) => quotas.drain().await,
             Self::Bulk(quotas) => quotas.drain().await,
             Self::Shared { capacity, slots } => {
                 let permit = drain_quota(RequestSubquota::Shared, *capacity, slots).await;
                 drop(permit);
             }
+        }
+    }
+}
+
+impl CommandsStreamSlotQuotas {
+    fn available(&self) -> usize {
+        available_permits([&self.shared, &self.branch_table])
+    }
+
+    fn for_subquota(&self, subquota: RequestSubquota) -> Option<&StdArc<Semaphore>> {
+        match subquota {
+            RequestSubquota::Shared => Some(&self.shared),
+            RequestSubquota::BranchTable => Some(&self.branch_table),
+            _ => None,
+        }
+    }
+
+    async fn drain(&self) {
+        let quotas = [
+            (RequestSubquota::Shared, self.shared_capacity),
+            (RequestSubquota::BranchTable, COMMANDS_BRANCH_TABLE_STREAMS),
+        ];
+        let mut drained = Vec::with_capacity(quotas.len());
+        for (subquota, capacity) in quotas {
+            nervix_primitives::task::consume_budget().await;
+            let quota = self
+                .for_subquota(subquota)
+                .assured("the commands drain list names only commands subquotas");
+            drained.push(drain_quota(subquota, capacity, quota).await);
         }
     }
 }
@@ -490,7 +564,10 @@ impl ManagementStreamSlotQuotas {
             RequestSubquota::Admission => Some(&self.admission),
             RequestSubquota::Cancellation => Some(&self.cancellation),
             RequestSubquota::Terminal => Some(&self.terminal),
-            RequestSubquota::Append | RequestSubquota::Resource | RequestSubquota::Snapshot => None,
+            RequestSubquota::Append
+            | RequestSubquota::Resource
+            | RequestSubquota::Snapshot
+            | RequestSubquota::BranchTable => None,
         }
     }
 
@@ -535,7 +612,8 @@ impl ReplicationStreamSlotQuotas {
             | RequestSubquota::Progress
             | RequestSubquota::Admission
             | RequestSubquota::Cancellation
-            | RequestSubquota::Terminal => None,
+            | RequestSubquota::Terminal
+            | RequestSubquota::BranchTable => None,
         }
     }
 
@@ -572,7 +650,8 @@ impl BulkStreamSlotQuotas {
             | RequestSubquota::Progress
             | RequestSubquota::Admission
             | RequestSubquota::Cancellation
-            | RequestSubquota::Terminal => None,
+            | RequestSubquota::Terminal
+            | RequestSubquota::BranchTable => None,
         }
     }
 

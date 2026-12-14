@@ -631,7 +631,7 @@ impl<R: FnMut() -> Uuid + Send + 'static> Owner<R> {
                     },
                 );
                 self.consumer_order.push_back(id);
-                self.series.attach(forwarded, max_bytes);
+                self.series.attach(forwarded);
                 tracing::debug!(
                     consumer = id,
                     forwarded,
@@ -875,7 +875,7 @@ impl<R: FnMut() -> Uuid + Send + 'static> Owner<R> {
             self.revoke(identity, ClientAttemptFailure::Detached);
         }
         if let Some(consumer) = self.consumers.remove(&id) {
-            self.series.detach(consumer.forwarded, consumer.max_bytes);
+            self.series.detach(consumer.forwarded);
             tracing::debug!(consumer = id, revoked, "detached a client emitter consumer");
         }
         self.consumer_order.retain(|candidate| *candidate != id);

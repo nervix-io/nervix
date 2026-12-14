@@ -35,6 +35,42 @@ fn endpoint(index: u16) -> NodeEndpoint {
 }
 
 #[nervix_primitives::test]
+async fn new_and_replaced_targets_start_with_the_last_committed_claim() {
+    let fixture = crate::tests::bound_transports_with_options(TransportOptions::default()).await;
+    let transport = &fixture.transport_a;
+    let node = peer(0);
+    let mut claim = nervix_arbitrary::Arbitrary::new(&[], nervix_arbitrary::Domain::Vocabulary)
+        .node_capability_record();
+    claim.identity = nervix_models::ClusterNodeIdentity::new(
+        node.clone(),
+        nervix_models::ClusterNodeIncarnation::new(1),
+    );
+    let records = BTreeMap::from([(node.clone(), claim.clone())]);
+    transport.publish_peer_capabilities(&records);
+    assert!(transport.peer_capability_records().is_empty());
+
+    let restored = transport
+        .inner
+        .restore_outbound_target(node.clone(), endpoint(0));
+    assert_eq!(restored, endpoint(0));
+    assert_eq!(transport.peer_capability_records(), records);
+
+    let replacement = transport.inner.install_outbound_target(
+        node.clone(),
+        endpoint(1),
+        OutboundDial::Advertised,
+    );
+    assert_eq!(replacement.pool.capabilities.record(), Some(claim));
+    transport.publish_peer_capabilities(&BTreeMap::new());
+    assert!(replacement.pool.capabilities.record().is_none());
+    transport.shutdown(crate::test_teardown_ceiling()).await;
+    fixture
+        .transport_b
+        .shutdown(crate::test_teardown_ceiling())
+        .await;
+}
+
+#[nervix_primitives::test]
 async fn every_registered_peer_keeps_its_target_however_many_there_are() {
     let fixture = crate::tests::bound_transports_with_options(TransportOptions::default()).await;
     let state = &fixture.transport_a.inner;

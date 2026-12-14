@@ -1,4 +1,4 @@
-//! Complete current credential round trips and malformed-cost refusals.
+//! Complete current credential round trips, malformed-cost refusals and the password profile.
 
 use super::*;
 
@@ -36,6 +36,9 @@ fn bolero_malformed_password_credentials_refuse_unbounded_work() {
         let original = credential(input);
         for invalid in [
             0,
+            PasswordIterations::MINIMUM
+                .checked_sub(1)
+                .assured("the floor is positive"),
             PasswordIterations::MAXIMUM
                 .checked_add(1)
                 .assured("the declared bound is below u64::MAX"),
@@ -65,11 +68,23 @@ fn bolero_malformed_password_credentials_refuse_unbounded_work() {
 
 #[test]
 fn password_costs_validate_before_any_cryptographic_operation() {
-    for count in [1, 210000, PasswordIterations::MAXIMUM] {
+    for count in [
+        PasswordIterations::MINIMUM,
+        210000,
+        PasswordIterations::MAXIMUM,
+    ] {
         let cost = PasswordCost::try_from(count).assured("the explicit boundary count is accepted");
         assert_eq!(u64::from(cost.get().get()), count);
     }
     assert!(PasswordCost::try_from(0).is_err());
+    assert!(
+        PasswordCost::try_from(
+            PasswordIterations::MINIMUM
+                .checked_sub(1)
+                .assured("the floor is positive")
+        )
+        .is_err()
+    );
     assert!(
         PasswordCost::try_from(
             PasswordIterations::MAXIMUM
@@ -78,4 +93,44 @@ fn password_costs_validate_before_any_cryptographic_operation() {
         )
         .is_err()
     );
+}
+
+fn profile_refusal(password: String) -> Option<PasswordProfileError> {
+    match UserPassword::try_from(password) {
+        Ok(_) => None,
+        Err(error) => Some(*error.current_context()),
+    }
+}
+
+#[test]
+fn the_password_profile_counts_code_points_for_its_minimum() {
+    let too_short = Some(PasswordProfileError::TooShort { minimum: 15 });
+    assert_eq!(profile_refusal("a".repeat(14)), too_short);
+    assert_eq!(profile_refusal("a".repeat(15)), None);
+    // Fourteen two-byte code points have 28 bytes and still count as fourteen characters.
+    assert_eq!(profile_refusal("é".repeat(14)), too_short);
+    assert_eq!(profile_refusal("é".repeat(15)), None);
+    // A combining sequence counts each of its code points.
+    assert_eq!(profile_refusal("e\u{301}".repeat(7)), too_short);
+    assert_eq!(profile_refusal(format!("{}x", "e\u{301}".repeat(7))), None);
+}
+
+#[test]
+fn the_password_profile_bounds_bytes_for_its_maximum() {
+    let too_long = Some(PasswordProfileError::TooLong { maximum: 128 });
+    assert_eq!(profile_refusal("p".repeat(128)), None);
+    assert_eq!(profile_refusal("p".repeat(129)), too_long);
+    assert_eq!(profile_refusal("é".repeat(64)), None);
+    assert_eq!(profile_refusal(format!("{}x", "é".repeat(64))), too_long);
+    // Thirty-three four-byte code points have 132 bytes, so the byte bound refuses them first.
+    assert_eq!(profile_refusal("\u{1F512}".repeat(33)), too_long);
+    assert_eq!(profile_refusal("\u{1F512}".repeat(32)), None);
+}
+
+#[test]
+fn an_admitted_password_keeps_its_bytes_and_hides_them_from_debug() {
+    let password = UserPassword::try_from("correct-horse-battery-staple".to_string())
+        .assured("the password is inside the profile");
+    assert_eq!(password.as_bytes(), b"correct-horse-battery-staple");
+    assert_eq!(format!("{password:?}"), "UserPassword { .. }");
 }

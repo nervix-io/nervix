@@ -264,7 +264,7 @@ path = "crates/interconnect/src/request/shuttle_checks.rs"
 reason = "Test participants exercise this owner concurrently outside a node executor; model participants use the selected scheduler."
 
 [[permission]]
-bound = "One scheduler thread per scenario attempt; run and cleanup each use the runner's physical deadline, normal cleanup joins the thread, and a missed deadline fails the disposable attempt process."
+bound = "One scheduler thread per scenario attempt, with the stack a node declares for each runtime worker; run and cleanup each use the runner's physical deadline, normal cleanup joins the thread, and a missed deadline fails the disposable attempt process."
 items = ["thread::Builder"]
 owner = "The Turmoil scenario scheduler runner."
 path = "crates/interconnect/tests/simulation/runner.rs"

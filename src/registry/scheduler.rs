@@ -178,6 +178,32 @@ fn partition_locality_affinity(
     }
 }
 
+/// The parametrizer partition is placed after the graph's existing runtime units, so it can
+/// prefer the owners of relay partitions carrying its keys without moving those existing units.
+fn parametrizer_partition_affinity(
+    graph: &DiGraph<ActiveNode, EdgeKind>,
+    parametrizer: &nervix_models::ParametrizerName,
+    unit: Unit,
+    assigned: &HashMap<NodeUnitRef, ClusterNodeName>,
+) -> HashMap<ClusterNodeName, usize> {
+    let mut scores = HashMap::new();
+    for node in graph.node_weights() {
+        if node.kind != ModelKind::Relay
+            || node
+                .resolved_parametrization
+                .as_ref()
+                .and_then(|resolved| resolved.parametrizer())
+                != Some(parametrizer)
+        {
+            continue;
+        }
+        if let Some(owner) = assigned.get(&NodeUnitRef::new(node.node_ref(), unit)) {
+            *scores.entry(owner.clone()).or_insert(0) += 1;
+        }
+    }
+    scores
+}
+
 /// Affinity of an emitter instance to the owners of the input partitions it serves, one point per
 /// partition, so it prefers the node that owns most of them and never its siblings' partitions.
 fn served_partition_affinity(
@@ -493,6 +519,21 @@ impl AssignmentPlanner<'_> {
         }
 
         match model {
+            Model::Parametrizer(parametrizer) => {
+                let preferred_order = parametrizer_partition_affinity(
+                    self.graph,
+                    &parametrizer.name,
+                    unit,
+                    self.assigned_by_unit,
+                );
+                let placement_order = placement_unit_affinity_scores(
+                    &NodeUnitRef::new(key.clone(), unit),
+                    self.placement_pairs,
+                    self.placement_topology,
+                    self.assigned_by_unit,
+                );
+                self.ranked_assignment(&preferred_order, &placement_order, std::iter::once(key))
+            }
             Model::Ingestor(_) if model.executes_on_every_cluster_node() => {
                 self.cluster_nodes.to_vec()
             }
@@ -849,8 +890,9 @@ impl ActiveGraph {
             })
             .collect::<Vec<_>>();
         nodes.sort_by(|left, right| {
-            left.depth
-                .cmp(&right.depth)
+            (left.node.kind == ModelKind::Parametrizer)
+                .cmp(&(right.node.kind == ModelKind::Parametrizer))
+                .then_with(|| left.depth.cmp(&right.depth))
                 .then_with(|| left.node.kind.as_str().cmp(right.node.kind.as_str()))
                 .then_with(|| {
                     left.node
@@ -920,6 +962,21 @@ impl ActiveGraph {
                                 served_partition_affinity(
                                     &self.graph,
                                     index,
+                                    unit,
+                                    &assigned_by_unit,
+                                ),
+                                placement_unit_affinity_scores(
+                                    &member,
+                                    &placement.pairs,
+                                    &self.placement.topology,
+                                    &assigned_by_unit,
+                                ),
+                            )
+                        } else if let Model::Parametrizer(parametrizer) = node.config.as_ref() {
+                            (
+                                parametrizer_partition_affinity(
+                                    &self.graph,
+                                    &parametrizer.name,
                                     unit,
                                     &assigned_by_unit,
                                 ),
@@ -1201,6 +1258,15 @@ mod tests {
             .schedule_for_domain(&domain, &nodes, 0, None, &capabilities)
             .assured("the fixture topology resolves");
         let relay = node_placement(&schedule, ModelKind::Relay, "tenant_events");
+        let parametrizer = node_placement(&schedule, ModelKind::Parametrizer, "by_tenant");
+        assert_eq!(parametrizer.units.len(), relay.units.len());
+        for (unit, relay_assignment) in &relay.units {
+            assert_eq!(
+                parametrizer.units[unit].execution_node(),
+                relay_assignment.execution_node(),
+                "the parametrizer partition prefers its existing relay partition owner"
+            );
+        }
         let counts = nodes
             .iter()
             .map(|node| {
@@ -1231,6 +1297,41 @@ mod tests {
         drop(graph);
         drop(registry);
         std::fs::remove_dir_all(path).expect("closed registry directory");
+    }
+
+    #[test]
+    fn single_parametrizer_partition_has_an_owner_and_replica() {
+        let path = temp_db_path();
+        let registry = Registry::open(&path).expect("registry should open");
+        let domain = DomainName::parse("default").expect("valid domain");
+        registry
+            .apply_batch(&domain, partitioned_relay_models("events", 1, false))
+            .expect("batch should succeed");
+        let graph = registry
+            .active_graph(&domain)
+            .expect("graph should be installed");
+        let nodes = three_nodes();
+        let schedule = graph
+            .schedule_for_domain(
+                &domain,
+                &nodes,
+                1,
+                None,
+                &crate::registry::uniform_records(&nodes),
+            )
+            .expect("the fixture topology resolves");
+        let owner = node_placement(&schedule, ModelKind::Parametrizer, "by_tenant");
+        let relay = node_placement(&schedule, ModelKind::Relay, "events");
+        assert_eq!(owner.units.len(), 1);
+        let unit = &owner.units[&Unit::SINGLE];
+        assert_eq!(
+            unit.execution_node(),
+            relay.units[&Unit::SINGLE].execution_node()
+        );
+        assert_eq!(unit.replica_nodes().len(), 1);
+        drop(graph);
+        drop(registry);
+        std::fs::remove_dir_all(path).expect("the test database is closed");
     }
 
     use nervix_models::{

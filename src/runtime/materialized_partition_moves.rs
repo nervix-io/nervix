@@ -245,7 +245,8 @@ impl MaterializedPartitionMoves {
             DomainNodeRef::node_in(domain.clone(), entity.kind, entity.identifier.clone()),
             transition.unit,
         );
-        let holdings = HoldingsTracker::begin(runtime, unit, &transition, held);
+        let holdings =
+            HoldingsTracker::begin(runtime, unit, &transition, held.into_iter().cloned());
         let claims_catalog = transition.is_current_unit() && !transition.needs_key_lookup();
         let claimant = PartitionClaimant::for_transition(capacity, &transition);
         let releases = CancellationToken::new();

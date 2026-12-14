@@ -71,12 +71,8 @@ use openraft::{
     BasicNode, ChangeMembers, Config, LogId, Raft, RaftNetworkFactory, Snapshot, SnapshotMeta,
     StoredMembership, Vote,
     error::{ClientWriteError, RPCError, RaftError, StreamingError},
-    metrics::RaftServerMetrics,
+    metrics::{RaftMetrics, RaftServerMetrics},
     network::{RPCOption, RaftNetworkV2},
-    raft::{
-        ReadPolicy,
-        linearizable_read::{Linearizer, ReadLogId},
-    },
     type_config::{
         alias::{CommittedLeaderIdOf, EntryOf, LeaderIdOf, WatchReceiverOf},
         async_runtime::watch::WatchReceiver,
@@ -149,9 +145,12 @@ mod records;
 mod replication;
 mod restore;
 mod retention;
+mod runtime_admission_read;
+pub use runtime_admission_read::RuntimeAdmissionReadError;
 mod schedule_records;
 mod settings;
 mod snapshot;
+mod write_readiness;
 pub use command_execution::{
     CommandExecution, CommandExecutionAdmissionError, CommandExecutionAdmissionPolicy,
     CommandExecutionDiagnostic, CommandExecutionDisposition, CommandExecutionEffect,
@@ -194,10 +193,11 @@ pub use settings::{
     RaftOperationError, RaftOperationSettings, RaftOperationValues, RaftRetainedLogCap,
     RaftRetentionBounds, RaftRetentionSettings, RaftSnapshotByteThreshold,
     RaftSnapshotEntryThreshold, RaftTimingError, RaftTimings, ReplicationBackoff,
-    ReplicationBackoffMaximum, RetentionAdmissionPoll, RetentionAdmissionTimeout,
-    RetentionInterval, SnapshotTransferTimeout, StateMachineChannelCapacity,
+    ReplicationBackoffMaximum, RetentionAdmissionTimeout, SnapshotTransferTimeout,
+    StateMachineChannelCapacity,
 };
 pub use snapshot::{SealedSnapshot, SnapshotRetention};
+pub use write_readiness::WritableTenure;
 mod storage;
 mod storage_fault;
 mod transaction_plan;
@@ -219,10 +219,12 @@ pub use storage_fault::{StorageBoundary, StorageFault, StoragePause};
 use transaction_report::TransactionReportRecords;
 mod entity_labels;
 mod operation_resolution;
+mod placement_progress;
 pub use entity_labels::{
     EntityLabelReadError, EntityLabelTransactionSnapshot, EntityLabelWriteError,
 };
 pub use operation_resolution::{OperationResolutionOutcome, StopRequestWithdrawal};
+pub use placement_progress::{PlacementProposalBlock, PlacementProposalProgress};
 mod wire;
 
 pub use transaction::{
@@ -2492,8 +2494,6 @@ pub enum ConsensusError {
     Endpoint,
     #[error("raft transport failed")]
     Transport,
-    #[error("failed to establish a linearizable consensus read")]
-    LinearizableRead,
     #[error("raft write failed")]
     RaftWrite,
     #[error("consensus state changed: {0}")]
@@ -2706,15 +2706,64 @@ pub struct Observer {
 /// Retained Raft leadership and membership observation.
 pub struct RaftTopologyWatcher {
     state: WatchReceiverOf<TypeConfig, RaftServerMetrics<TypeConfig>>,
+    metrics: WatchReceiverOf<TypeConfig, RaftMetrics<TypeConfig>>,
+    pending: bool,
 }
 
 impl RaftTopologyWatcher {
+    /// The current leader and term once Raft's full metrics report its committed election.
+    pub fn leader_tenure(&self) -> Option<LeaderTenure> {
+        let observed = self.metrics.borrow_watched();
+        let elected = observed.vote.leader_id();
+        if !observed.vote.is_committed()
+            || observed.current_leader.as_ref() != Some(&elected.node_id)
+        {
+            return None;
+        }
+        Some(LeaderTenure {
+            leader_id: elected.node_id.clone(),
+            term: elected.term,
+        })
+    }
+
     /// Wait for a server-state change, returning `false` after the Raft core has stopped.
     pub async fn changed(&mut self) -> bool {
-        match self.state.changed().await {
-            Ok(()) => true,
-            Err(_) => false,
+        if !self.pending {
+            // A subscription itself can land between the two publications.
+            let aligned = {
+                let metrics = self.metrics.borrow_watched();
+                Self::matches(&metrics, &self.state.borrow_watched())
+            };
+            if aligned && self.state.changed().await.is_err() {
+                return false;
+            }
+            self.pending = true;
         }
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            // Raft publishes its narrow server metrics before the combined metrics that
+            // observers read. Wait for the same publication there before waking a caller.
+            let published = {
+                let metrics = self.metrics.borrow_and_update();
+                let server = self.state.borrow_and_update();
+                Self::matches(&metrics, &server)
+            };
+            if published {
+                self.pending = false;
+                return true;
+            }
+            if self.metrics.changed().await.is_err() {
+                return false;
+            }
+        }
+    }
+
+    fn matches(metrics: &RaftMetrics<TypeConfig>, server: &RaftServerMetrics<TypeConfig>) -> bool {
+        metrics.vote == server.vote
+            && metrics.state == server.state
+            && metrics.current_leader == server.current_leader
+            && metrics.membership_config == server.membership_config
+            && metrics.committed_membership_config == server.committed_membership_config
     }
 }
 
@@ -2795,6 +2844,8 @@ pub struct Administrator {
 
 struct ConsensusState {
     raft: NervixRaft,
+    /// Wakes proposal waiters for a change in the local leader's quorum evidence.
+    write_lease_updates: watch::Receiver<()>,
     #[cfg(feature = "turmoil")]
     simulation_seed: u64,
     // The Raft runtime independently owns the store as both log storage and state machine.
@@ -2842,6 +2893,18 @@ struct ConsensusTestProbeState {
     lease_refusal: LeaseRefusal,
     membership_interruption: MembershipInterruption,
     append_submission_fault: AppendSubmissionFaults,
+    retention: Mutex<RetentionCounts>,
+}
+
+/// What this node's log retention did, as a test harness counts it.
+#[cfg(feature = "testing")]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct RetentionCounts {
+    /// Times the retention task woke after its first pass: a completed snapshot, a crossing of the
+    /// snapshot byte threshold or a finished removal woke it.
+    pub wakes: u64,
+    /// Measurements of the covered log, each a scan back from the completed snapshot.
+    pub measurements: u64,
 }
 
 #[cfg(feature = "testing")]
@@ -2881,6 +2944,11 @@ impl ConsensusTestProbe {
 
     pub fn storage_fault(&self) -> StorageFault {
         self.inner.storage_fault.clone()
+    }
+
+    /// What this node's log retention has done since the node started.
+    pub fn retention_counts(&self) -> RetentionCounts {
+        *self.inner.retention.lock()
     }
 
     /// Delay every completed consensus storage sync; a zero duration disables the delay.
@@ -2928,6 +2996,21 @@ impl ConsensusTestProbe {
 
     pub fn restore_connectivity(&self) {
         self.inner.connectivity.restore();
+    }
+
+    pub fn hold_admission_reply_to(&self, peer: ClusterNodeName) {
+        self.inner.connectivity.hold_admission_reply_to(peer);
+    }
+
+    pub async fn wait_for_held_admission_reply(&self) {
+        self.inner
+            .connectivity
+            .wait_for_held_admission_reply()
+            .await;
+    }
+
+    pub fn release_admission_reply(&self) {
+        self.inner.connectivity.release_admission_reply();
     }
 
     /// Makes this node refuse `reference`'s next `write` the way a leader whose lease lapsed
@@ -3085,6 +3168,12 @@ trait AppendStreamOpenRecorder: Clone + Send + Sync + 'static {
     fn append_submission_fault(&self, _target: &ClusterNodeName) -> AppendSubmissionFault {
         AppendSubmissionFault::default()
     }
+
+    /// Count one wake of this node's log retention after its first pass.
+    fn record_retention_wake(&self) {}
+
+    /// Count one measurement of this node's covered log.
+    fn record_retention_measurement(&self) {}
 }
 
 impl AppendStreamOpenRecorder for () {
@@ -3132,6 +3221,22 @@ impl AppendStreamOpenRecorder for ConsensusTestProbe {
 
     fn membership_interruption(&self) -> MembershipInterruption {
         self.inner.membership_interruption.clone()
+    }
+
+    fn record_retention_wake(&self) {
+        let mut counts = self.inner.retention.lock();
+        counts.wakes = counts
+            .wakes
+            .checked_add(1)
+            .assured("a scenario's retention wakes fit in u64");
+    }
+
+    fn record_retention_measurement(&self) {
+        let mut counts = self.inner.retention.lock();
+        counts.measurements = counts
+            .measurements
+            .checked_add(1)
+            .assured("a scenario's covered-log measurements fit in u64");
     }
 }
 
@@ -3214,6 +3319,7 @@ impl Consensus {
             db,
             settings.executor.clone(),
             settings.operations,
+            settings.raft_retention,
             settings.licensing.clone(),
         )
         .await
@@ -3240,6 +3346,7 @@ impl Consensus {
             test_probe.storage_fault(),
             test_probe.inner.application_hold.clone(),
             settings.operations,
+            settings.raft_retention,
             settings.licensing.clone(),
         )
         .await
@@ -3391,6 +3498,7 @@ impl Consensus {
         let connectivity = append_stream_open_recorder.connectivity_fault();
         let lease_refusal = append_stream_open_recorder.lease_refusal();
         let membership_interruption = append_stream_open_recorder.membership_interruption();
+        let retention_recorder = append_stream_open_recorder.clone();
         let network = NetworkFactory {
             local_node_id: settings.node_id.clone(),
             interconnect: settings.interconnect.clone(),
@@ -3416,10 +3524,13 @@ impl Consensus {
             .await
             .map_err(|error| Report::new(error).change_context(ConsensusError::Startup))?;
         let events = ConsensusEvents::new(*settings.operations.event_capacity.value());
-        let metrics_raft = raft.clone();
+        let mut rx = raft.metrics();
+        let metrics_node = settings.node_id.clone();
+        let mut write_lease =
+            write_readiness::WriteLeaseSignal::observed(&rx.borrow_watched(), &metrics_node);
+        let (write_lease_wake, write_lease_updates) = watch::channel(());
         let metrics_events = events.clone();
         let metrics_task = nervix_primitives::task::spawn(async move {
-            let mut rx = metrics_raft.metrics();
             let mut last_transition = None;
             loop {
                 nervix_primitives::task::consume_budget().await;
@@ -3427,6 +3538,8 @@ impl Consensus {
                     break;
                 }
                 let metrics = rx.borrow_watched().clone();
+                write_readiness::WriteLeaseSignal::observed(&metrics, &metrics_node)
+                    .publish(&mut write_lease, &write_lease_wake);
                 let transition = RaftTransition {
                     state: format!("{:?}", metrics.state),
                     term: metrics.current_term,
@@ -3455,11 +3568,18 @@ impl Consensus {
         });
 
         let retention_task = nervix_primitives::task::spawn(
-            retention::RetentionTask::new(raft.clone(), store.clone(), retention).run(),
+            retention::RetentionTask::new(
+                raft.clone(),
+                store.clone(),
+                retention,
+                retention_recorder,
+            )
+            .run(),
         );
         let consensus = Self {
             inner: Arc::new(ConsensusState {
                 raft,
+                write_lease_updates,
                 #[cfg(feature = "turmoil")]
                 simulation_seed: settings.simulation_seed,
                 store,
@@ -3492,25 +3612,23 @@ impl Consensus {
         let receiver = self.protocol_receiver();
         self.inner
             .interconnect
-            .register_handler::<wire::RuntimeAdmissionRead, _, _>(move |_context, _request| {
+            .register_handler::<wire::RuntimeAdmissionRead, _, _>(move |context, _request| {
                 let receiver = receiver.clone();
                 async move {
-                    receiver
-                        .inner
-                        .connectivity
-                        .check()
-                        .map_err(wire::ConsensusRequestError::raft)?;
-                    {
-                        let mapping_input = receiver
-                            .runtime_admission_read()
-                            .await
-                            .map(|read_log_id| read_log_id.log_id().clone().into());
-                        match mapping_input {
-                            Ok(mapped_value) => Ok(mapped_value),
-                            Err(mapping_error) => {
-                                Err((wire::ConsensusRequestError::raft)(mapping_error))
-                            }
-                        }
+                    let reply = receiver.runtime_admission_read().await;
+                    #[cfg(feature = "testing")]
+                    if reply.is_ok() {
+                        receiver
+                            .inner
+                            .connectivity
+                            .pause_admission_reply(context.peer_node_id())
+                            .await;
+                    }
+                    #[cfg(not(feature = "testing"))]
+                    let _ = context;
+                    match reply {
+                        Ok(read_log_id) => Ok(read_log_id.log_id().clone().into()),
+                        Err(error) => Err(wire::ConsensusRequestError::raft(error)),
                     }
                 }
             })?;
@@ -3823,10 +3941,19 @@ impl Observer {
         self.inner.store.inner.transaction_tx.subscribe()
     }
 
+    /// The applied index of the last publication that changed a cordon, node record or loss
+    /// verdict. Store open and snapshot installation also publish. One retained index coalesces
+    /// a burst of writes. Subscribe before reading any of these inputs.
+    pub fn subscribe_placement_inputs(&self) -> watch::Receiver<u64> {
+        self.inner.store.inner.placement_tx.subscribe()
+    }
+
     /// Observe retained leadership and membership changes without exposing OpenRaft to callers.
     pub fn subscribe_topology(&self) -> RaftTopologyWatcher {
         RaftTopologyWatcher {
             state: self.inner.raft.server_metrics(),
+            metrics: self.inner.raft.metrics(),
+            pending: false,
         }
     }
 
@@ -4011,58 +4138,6 @@ impl Observer {
         }
     }
 
-    /// Establish a strict read boundary with the current leader, apply through it locally, and
-    /// then take one coherent runtime-state snapshot.
-    pub async fn admitted_runtime_state(
-        &self,
-    ) -> Result<AdmittedRuntimeState, Report<ConsensusError>> {
-        let leader = self.inner.raft.current_leader().await.ok_or_else(|| {
-            Report::new(ConsensusError::LinearizableRead).attach_printable("no current leader")
-        })?;
-        let read_log_id = if leader == self.inner.local_node_id {
-            self.inner
-                .raft
-                .ensure_linearizable(ReadPolicy::ReadIndex)
-                .await
-                .map_err(|error| {
-                    Report::new(ConsensusError::LinearizableRead)
-                        .attach_printable(error.to_string())
-                })?
-        } else {
-            self.inner.connectivity.check().map_err(|error| {
-                Report::new(ConsensusError::LinearizableRead).attach_printable(error.to_string())
-            })?;
-            let response = self
-                .inner
-                .interconnect
-                .request(&leader, wire::RuntimeAdmissionRead)
-                .await
-                .map_err(|error| {
-                    Report::new(ConsensusError::LinearizableRead)
-                        .attach_printable(error.to_string())
-                })?;
-            let log_id = response
-                .map_err(|error| {
-                    Report::new(ConsensusError::LinearizableRead)
-                        .attach_printable(error.to_string())
-                })?
-                .into_log_id();
-            let read_log_id = ReadLogId::from_log_id(log_id);
-            Linearizer::new(leader, read_log_id.clone(), None)
-                .await_ready(&self.inner.raft)
-                .await
-                .map_err(|error| {
-                    Report::new(ConsensusError::LinearizableRead)
-                        .attach_printable(error.to_string())
-                })?;
-            read_log_id
-        };
-        let runtime_state = self.current_runtime_state().await;
-        Ok(AdmittedRuntimeState {
-            committed_log_index: read_log_id.index(),
-            runtime_state,
-        })
-    }
     pub async fn current_domain(&self, domain_id: &DomainName) -> Option<DomainState> {
         self.inner
             .store
@@ -4371,6 +4446,15 @@ impl Observer {
 }
 
 impl Proposer {
+    /// After a full-log refusal, wait for durable reclamation to make another attempt useful.
+    pub async fn wait_for_log_room(&self) {
+        self.inner
+            .store
+            .retained_log_size()
+            .wait_for_room(self.inner.raft_retention.retained_log_cap_bytes)
+            .await;
+    }
+
     fn applied_response(response: ConsensusResponse) -> error_stack::Result<(), ConsensusError> {
         match response {
             ConsensusResponse::Applied => Ok(()),
@@ -5767,16 +5851,13 @@ impl ConsensusState {
         let cap = self.raft_retention.retained_log_cap_bytes;
         if self.store.retained_log_bytes() > cap {
             let deadline = self.raft_retention.retention_admission_timeout;
-            let reclaimed = nervix_primitives::expect_lint!(nervix::undeclared_timer, "A mutation re-reads the retained log size until it is under the cap. https://app.clickup.com/t/86bd9grvy", timeout(deadline, async {
-                loop {
-                    nervix_primitives::task::consume_budget().await;
-                    nervix_primitives::expect_lint!(nervix::undeclared_timer, "A mutation re-reads the retained log size until it is under the cap. https://app.clickup.com/t/86bd9grvy", nervix_primitives::time::sleep(self.raft_retention.retention_admission_poll))
-                        .await;
-                    if self.store.retained_log_bytes() <= cap {
-                        return;
-                    }
-                }
-            }))
+            // The store announces every removal, and the wait subscribes before it reads the
+            // retained size, so the mutation proposes as soon as a purge or truncation makes room.
+            let reclaimed = nervix_primitives::declare_timer!(
+                deadline,
+                "A mutation waits for reclamation within the retention admission timeout",
+                timeout(deadline, self.store.retained_log_size().wait_for_room(cap))
+            )
             .await;
             if reclaimed.is_err() {
                 return Err(Report::new(ConsensusError::LogRetentionSaturated {
@@ -5786,6 +5867,13 @@ impl ConsensusState {
                 }));
             }
         }
+        self.propose_client_write(command).await
+    }
+
+    async fn propose_client_write(
+        &self,
+        command: ConsensusCommand,
+    ) -> error_stack::Result<openraft::raft::ClientWriteResponse<TypeConfig>, ConsensusError> {
         let proposed_under = self.leader_tenure();
         if self.lease_refusal.take(&command).await {
             let refusal = RaftError::APIError(ClientWriteError::ForwardToLeader(
@@ -5824,18 +5912,6 @@ impl ConsensusState {
 }
 
 impl ProtocolReceiver {
-    async fn runtime_admission_read(
-        &self,
-    ) -> Result<
-        ReadLogId<TypeConfig>,
-        openraft::error::RaftError<TypeConfig, openraft::error::LinearizableReadError<TypeConfig>>,
-    > {
-        self.inner
-            .raft
-            .ensure_linearizable(ReadPolicy::ReadIndex)
-            .await
-    }
-
     #[tracing::instrument(
         name = "receive_raft_append",
         level = "debug",
@@ -6532,6 +6608,7 @@ struct StateMachineChanges {
     domains_changed: bool,
     resources_changed: bool,
     transactions_changed: bool,
+    placement_changed: bool,
 }
 
 #[derive(Debug)]
@@ -6541,6 +6618,7 @@ struct AppliedConsensusCommand {
     domains_changed: bool,
     resources_changed: bool,
     transactions_changed: bool,
+    placement_changed: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -6556,6 +6634,7 @@ impl AppliedConsensusCommand {
             domains_changed: changes.domains_changed,
             resources_changed: changes.resources_changed,
             transactions_changed: changes.transactions_changed,
+            placement_changed: changes.placement_changed,
         }
     }
 
@@ -6566,6 +6645,7 @@ impl AppliedConsensusCommand {
             domains_changed: false,
             resources_changed: false,
             transactions_changed: false,
+            placement_changed: false,
         }
     }
 
@@ -6581,6 +6661,7 @@ impl AppliedConsensusCommand {
             domains_changed: changes.domains_changed,
             resources_changed: changes.resources_changed,
             transactions_changed: changes.transactions_changed,
+            placement_changed: changes.placement_changed,
         }
     }
 
@@ -7330,10 +7411,13 @@ fn apply_consensus_command_at(
             }
         }
         ConsensusCommand::SetNodeCordoned { node_id, cordoned } => {
-            if *cordoned {
-                state.cordoned_node_ids.insert(node_id.clone(), ());
-            } else {
-                state.cordoned_node_ids.remove(node_id);
+            if state.cordoned_node_ids.contains_key(node_id) != *cordoned {
+                if *cordoned {
+                    state.cordoned_node_ids.insert(node_id.clone(), ());
+                } else {
+                    state.cordoned_node_ids.remove(node_id);
+                }
+                changes.placement_changed = true;
             }
         }
         ConsensusCommand::FenceNodeAdmission { identity } => {
@@ -7342,6 +7426,7 @@ fn apply_consensus_command_at(
             {
                 state.node_records.remove(identity.node_id());
                 node_losses::end(state, identity.node_id());
+                changes.placement_changed = true;
             }
             let replace = match state.node_admission_fences.get(identity.node_id()) {
                 Some(incarnation) => *incarnation < identity.incarnation(),
@@ -8557,6 +8642,59 @@ mod tests {
         DomainName::try_from(raw).expect("valid domain")
     }
 
+    #[nervix_primitives::test]
+    async fn topology_wakes_only_after_leadership_is_visible_to_observers() {
+        use futures_util::FutureExt as _;
+        use openraft::{
+            metrics::{RaftMetrics, RaftServerMetrics},
+            type_config::{TypeConfigExt as _, async_runtime::watch::WatchSender as _},
+        };
+
+        let node = ClusterNodeName::parse("node-1").expect("valid node");
+        let initial = RaftMetrics::<TypeConfig>::new_initial(node.clone());
+        let server = RaftServerMetrics {
+            id: node.clone(),
+            vote: initial.vote.clone(),
+            state: initial.state,
+            current_leader: None,
+            membership_config: initial.membership_config.clone(),
+            committed_membership_config: initial.committed_membership_config.clone(),
+        };
+        let (server_tx, state) = TypeConfig::watch_channel(server);
+        let (metrics_tx, metrics) = TypeConfig::watch_channel(initial);
+        let mut topology = super::RaftTopologyWatcher {
+            state,
+            metrics,
+            pending: false,
+        };
+
+        server_tx.send_if_modified(|state| {
+            state.vote = super::Vote::new_committed(1, node.clone());
+            state.current_leader = Some(node.clone());
+            true
+        });
+        assert!(topology.leader_tenure().is_none());
+        assert!(topology.changed().now_or_never().is_none());
+        metrics_tx.send_if_modified(|metrics| {
+            metrics.vote = super::Vote::new_committed(1, node.clone());
+            metrics.current_term = 1;
+            metrics.current_leader = Some(node.clone());
+            true
+        });
+        assert_eq!(topology.changed().now_or_never(), Some(true));
+        let tenure = topology
+            .leader_tenure()
+            .expect("the election was published");
+        assert_eq!(tenure.leader_id(), &node);
+        assert_eq!(tenure.term(), 1);
+
+        metrics_tx.send_if_modified(|metrics| {
+            metrics.last_log_index = Some(12);
+            true
+        });
+        assert!(topology.changed().now_or_never().is_none());
+    }
+
     fn captured_inputs(state: &StateMachineData, raw: &str) -> Box<super::DomainPlanningInputs> {
         Box::new(state.domain_planning_inputs(&domain(raw)))
     }
@@ -9751,6 +9889,7 @@ mod tests {
             temp_database(),
             nervix_execution::Executor::default(),
             crate::RaftOperationSettings::default(),
+            crate::RaftRetentionSettings::default(),
             crate::LicensingEnvironment::default(),
         )
         .await?;
@@ -9851,6 +9990,7 @@ mod tests {
             temp_database(),
             nervix_execution::Executor::default(),
             crate::RaftOperationSettings::default(),
+            crate::RaftRetentionSettings::default(),
             crate::LicensingEnvironment::default(),
         )
         .await?;
@@ -13744,6 +13884,7 @@ mod tests {
             temp_database(),
             nervix_execution::Executor::default(),
             crate::RaftOperationSettings::default(),
+            crate::RaftRetentionSettings::default(),
             crate::LicensingEnvironment::default(),
         )
         .await
@@ -13798,6 +13939,7 @@ mod tests {
             temp_database(),
             nervix_execution::Executor::default(),
             crate::RaftOperationSettings::default(),
+            crate::RaftRetentionSettings::default(),
             crate::LicensingEnvironment::default(),
         )
         .await
@@ -13862,6 +14004,7 @@ mod durability_tests {
             database,
             nervix_execution::Executor::default(),
             crate::RaftOperationSettings::default(),
+            crate::RaftRetentionSettings::default(),
             crate::LicensingEnvironment::default(),
         )
         .await?;

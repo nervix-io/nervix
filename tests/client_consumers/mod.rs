@@ -19,8 +19,7 @@ use nervix_client_core::{ClientError, EmitterConsumer, EmitterDelivery};
 use nervix_client_wire::{
     ClientRequest, CloseEmitterRequest, ConsumerId, EmitterBatchDecision, EmitterBatchReceived,
     EmitterOpenRefusal, EmitterSettlement, OpenEmitterDisposition, OpenEmitterRequest,
-    ReadEmitterBatchRequest, ReadEmitterDisposition, ReplyBody, RequestId,
-    SettleEmitterBatchRequest,
+    ReadEmitterBatchRequest, ReadEmitterDisposition, ReplyBody, SettleEmitterBatchRequest,
 };
 use nervix_models::{ClientConsumerLimits, EmitterName, parse_duration_text};
 use nervix_primitives::sync::StdArc;
@@ -128,13 +127,6 @@ pub(crate) struct ScenarioConsumers {
     received: BTreeMap<String, Received>,
     pending_reads: BTreeMap<String, AbortOnDropHandle<EmitterDelivery>>,
     pending_opens: BTreeMap<String, AbortOnDropHandle<EmitterConsumer>>,
-    pending_console_opens: BTreeMap<String, PendingConsoleOpen>,
-}
-
-/// A console consumer's open sent without waiting for its reply.
-struct PendingConsoleOpen {
-    session: String,
-    request: RequestId,
 }
 
 impl ScenarioConsumers {
@@ -330,8 +322,8 @@ async fn when_console_opens_consumer(
     open(world, &session, &consumer, &emitter, &fields, true).await;
 }
 
-/// Starts a native consumer's open that may wait for its serving node's memory, so the scenario can
-/// act while it waits; `consumer {string} finishes opening` completes it.
+/// Starts a native consumer's open without waiting for its answer, so the scenario can act while
+/// the open is in flight; `consumer {string} finishes opening` completes it.
 #[when(
     expr = "client {string} starts opening consumer {string} on emitter {string} expecting fields \
             {string}"
@@ -374,22 +366,6 @@ async fn when_client_starts_opening_consumer(
     );
 }
 
-/// The open cannot finish while its serving node holds no room for the consumer's window, so this
-/// observes a state the scenario established rather than a window of silence.
-#[then(expr = "the open of consumer {string} is still waiting")]
-async fn then_consumer_open_still_waits(world: &mut ScenarioWorld, consumer: String) {
-    let opening = world
-        .consumers
-        .pending_opens
-        .get(&consumer)
-        .unwrap_or_else(|| panic!("no open was started for consumer '{consumer}'"));
-    assert!(
-        !opening.is_finished(),
-        "consumer '{consumer}' opened, or failed, while its serving node had no room for its \
-         window"
-    );
-}
-
 #[when(expr = "consumer {string} finishes opening")]
 async fn when_consumer_finishes_opening(world: &mut ScenarioWorld, consumer: String) {
     let opening = world
@@ -411,78 +387,26 @@ async fn when_consumer_finishes_opening(world: &mut ScenarioWorld, consumer: Str
     );
 }
 
-/// Sends a console consumer's open without waiting for its reply, so the scenario can act while
-/// the open waits for its serving node's memory.
-#[when(
-    expr = "WebSocket session {string} starts opening consumer {string} on emitter {string} \
-            expecting fields {string}"
-)]
-async fn when_console_starts_opening_consumer(
-    world: &mut ScenarioWorld,
-    session: String,
-    consumer: String,
-    emitter: String,
-    fields: String,
-) {
-    let emitter = EmitterName::parse(&expand_placeholders(world, &emitter))
-        .expect("scenario emitter is a name");
-    let fields = expected_fields(&expand_placeholders(world, &fields));
-    let domain = scenario_domain(world);
-    let raw = world
-        .producers
-        .sessions
-        .get_mut(&session)
-        .unwrap_or_else(|| panic!("WebSocket session '{session}' is not connected"));
-    let request = raw
-        .send(ClientRequest::OpenEmitter(OpenEmitterRequest {
-            domain,
-            emitter,
-            expected_fields: fields,
-            limits: limits(),
-        }))
-        .await
-        .expect("console consumer open sent");
-    let pending = PendingConsoleOpen { session, request };
-    assert!(
-        world
-            .consumers
-            .pending_console_opens
-            .insert(consumer, pending)
-            .is_none(),
-        "a consumer name starts one open"
-    );
-}
-
-/// Ends a console session while one of its consumer opens has no reply yet, as a browser tab that
-/// closes does: its WebSocket ends, and with it the session.
-#[when(expr = "WebSocket session {string} goes away while consumer {string} is still opening")]
-async fn when_console_goes_away_while_consumer_opens(
+/// Drops an application's client right after it started a consumer open, as an application that
+/// goes away does: the scenario keeps no handle to the client or to the open, so nothing it holds
+/// keeps the session.
+#[when(expr = "client {string} goes away without waiting for consumer {string} to open")]
+async fn when_client_goes_away_while_consumer_opens(
     world: &mut ScenarioWorld,
     session: String,
     consumer: String,
 ) {
-    let pending = world
+    let opening = world
         .consumers
-        .pending_console_opens
+        .pending_opens
         .remove(&consumer)
         .unwrap_or_else(|| panic!("no open was started for consumer '{consumer}'"));
-    assert_eq!(
-        pending.session, session,
-        "consumer '{consumer}' was opened by another session"
-    );
-    let raw = world
-        .producers
-        .sessions
+    drop(opening);
+    let client = world
+        .transaction_clients
         .remove(&session)
-        .unwrap_or_else(|| panic!("WebSocket session '{session}' is not connected"));
-    let answered = raw.reply(pending.request, Duration::ZERO).await;
-    if let Ok(reply) = answered {
-        panic!(
-            "consumer '{consumer}' was answered before its session went away: {:?}",
-            reply.body
-        );
-    }
-    drop(raw);
+        .unwrap_or_else(|| panic!("client '{session}' is not connected"));
+    drop(client);
 }
 
 #[then(

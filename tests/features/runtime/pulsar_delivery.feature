@@ -30,7 +30,8 @@ Feature: Pulsar receipt bounds and finishing accepted records
           UNPARAMETRIZED
           FLUSH IMMEDIATE;
       CREATE PULSAR CLIENT pulsar_sink CONFIG {
-        'addr' = '{{pulsar_stallable_addr}}'
+        'addr' = '{{pulsar_stallable_addr}}',
+        'max_message_size' = 1048576
       };
       CREATE PULSAR TOPIC EMITTER delivery_output FROM delivery_events
         TO pulsar_sink TOPIC 'delivery_out_{{test_id}}'
@@ -92,7 +93,8 @@ Feature: Pulsar receipt bounds and finishing accepted records
           UNPARAMETRIZED
           FLUSH IMMEDIATE;
       CREATE PULSAR CLIENT pulsar_sink CONFIG {
-        'addr' = '{{pulsar_stallable_addr}}'
+        'addr' = '{{pulsar_stallable_addr}}',
+        'max_message_size' = 1048576
       };
       CREATE PULSAR TOPIC EMITTER delivery_output FROM delivery_events
         TO pulsar_sink TOPIC 'delivery_out_{{test_id}}'

@@ -12,7 +12,8 @@ classes, validation and change contracts, [Capacity Planning](capacity-planning.
 workload within these budgets, and the [nervix-server Reference](nervix-server-reference.md) lists
 every option `nervix-server` accepts. Every setting option has an environment variable named
 `NERVIX_` followed by the option in upper case with its hyphens replaced by underscores, such as
-`NERVIX_NODE_CPU_COUNT` for `--node-cpu-count`.
+`NERVIX_NODE_CPU_COUNT` for `--node-cpu-count`. Each name starts with the service or operation it
+configures, as [Option Names](node-settings.md#option-names) describes.
 
 Resource replication has no idle polling rate to size. A node checks for a missing copy when the
 catalog, source availability or leadership changes. Only a copy whose fetch or local installation
@@ -164,9 +165,9 @@ Client producers and consumers add nothing to these budgets. A producer's credit
 `intake` pool for each batch it is about to send, and a consumer's deliveries in the `bulk` pool
 until the application settles them, so they wait for room there rather than being refused
 ([Client Session Protocol](client-session-protocol.md)). A consumer attached through another node
-holds its whole window in that node's `bulk` pool while it is open, so a node serves at most as many
-such consumers at once as its `bulk` pool holds windows, fewer while backups or state copies use the
-pool: four default 8 MiB windows on a 1 GiB node. The next one's open waits for room.
+holds no window on that node: the node holds at most one delivery the client has not read, at most
+the emitter's batch maximum (`BATCH … MAX SIZE`), outside every pool, so it serves any number of
+such consumers, and their deliveries wait on the emitter's node until each client reads.
 
 These are ceilings that admission charges work against, not memory allocated at startup. Graph
 state, engines and thread stacks need memory beside them; the 8 MiB `--execution-thread-stack-bytes`
@@ -491,7 +492,7 @@ node=node-3 cluster parameters running=not installed
 | `record: revision 41 (incarnation 1763746870315562047)` | The node's committed record, with its detected properties and tags after it; `record: not announced` before the first one |
 | `node: node-3 (departed)` | A member that is no longer live. Its last claim and record stay until `DROP NODE` removes them |
 | `cluster-effective receive bounds:` | The smallest of each receive bound among live nodes whose committed claim is for their current run; `awaiting committed live claims` until one is |
-| `adopted peer receive bounds: node=node-2 incarnation=1763745911204836625` | The receive bounds the answering node's connections use for each peer. A peer's newly committed claim is adopted on the cadence of `--control-plane-runtime-state-retry-interval`, `500ms` by default |
+| `adopted peer receive bounds: node=node-2 incarnation=1763745911204836625` | The receive bounds the answering node's connections use for each peer. A peer's claim is adopted when its record commits. A new connection target receives the last committed claim at creation |
 | `runtime-state-replica-count committed=2 revision=4` | The committed value of each parameter and the revision that committed it |
 | `node=node-3 runtime-state-replica-count running=2 revision=4` | The value each live node has installed and its revision; `node=node-3 cluster parameters running=not installed` while a node has installed none |
 | `local execution capacity:` | The answering node's own blocking threads and semaphore permits, memory pools and operation limits, such as `blocking execution: threads=512 connector_permits=256 data_path_permits=8 password_permits=1 control_permits=1` |

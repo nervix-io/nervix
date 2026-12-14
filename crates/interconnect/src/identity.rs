@@ -29,7 +29,7 @@ use nervix_models::{
 use nervix_primitives::sync::StdArc;
 use percent_encoding::percent_decode_str;
 use rustls::{
-    ClientConfig, RootCertStore, ServerConfig,
+    CertificateError, ClientConfig, RootCertStore, ServerConfig,
     client::verify_server_cert_signed_by_trust_anchor,
     crypto::WebPkiSupportedAlgorithms,
     pki_types::{CertificateDer, PrivateKeyDer, alg_id},
@@ -44,7 +44,10 @@ use x509_parser::{
     prelude::{FromDer as _, X509Certificate},
 };
 
-use super::{TlsConfigError, TlsPemFailureKind, TlsPemFileKind, TransportClock};
+use super::{
+    CertificatePathFailure, TlsConfigError, TlsPemFailureKind, TlsPemFileKind, TlsRole,
+    TransportClock,
+};
 
 const INTERCONNECT_ALPN: &[u8] = b"h2";
 
@@ -235,6 +238,11 @@ fn require_fips_certificate_algorithms(
     Ok(())
 }
 
+/// Verify the node certificate as each peer holding `roots` verifies it: as a TLS client through
+/// `verifier`, the one the bundle's server side runs, and as a TLS server through the path check
+/// the client side's verifier makes before it compares names. The leaf must reach one of `roots`
+/// through `intermediates` with the permitted `signatures`, carry the purpose of each role, and be
+/// valid with its whole path at the bundle clock's current time.
 fn verify_local_certificate_path(
     leaf: &CertificateDer<'_>,
     intermediates: &[CertificateDer<'_>],
@@ -249,11 +257,44 @@ fn verify_local_certificate_path(
         .ok_or(TlsConfigError::ClockUnavailable)?;
     verifier
         .verify_client_cert(leaf, intermediates, now)
-        .change_context(TlsConfigError::FipsClientCertificatePath)?;
+        .map_err(|error| local_path_refusal(TlsRole::Client, error))?;
     let parsed = ParsedCertificate::try_from(leaf)
-        .change_context(TlsConfigError::FipsServerCertificatePath)?;
+        .map_err(|error| local_path_refusal(TlsRole::Server, error))?;
     verify_server_cert_signed_by_trust_anchor(&parsed, roots, intermediates, now, signatures.all)
-        .change_context(TlsConfigError::FipsServerCertificatePath)
+        .map_err(|error| local_path_refusal(TlsRole::Server, error))
+}
+
+/// The typed refusal of a local path that does not verify for `role`. The verifier's error stays
+/// beneath it: it names categories, times and purposes, never certificate or key bytes.
+fn local_path_refusal(role: TlsRole, error: rustls::Error) -> Report<TlsConfigError> {
+    let failure = certificate_path_failure(&error);
+    Report::new(error).change_context(TlsConfigError::LocalCertificatePath { role, failure })
+}
+
+fn certificate_path_failure(error: &rustls::Error) -> CertificatePathFailure {
+    let rustls::Error::InvalidCertificate(error) = error else {
+        return CertificatePathFailure::Invalid;
+    };
+    match error {
+        CertificateError::UnknownIssuer => CertificatePathFailure::UnknownIssuer,
+        CertificateError::Expired | CertificateError::ExpiredContext { .. } => {
+            CertificatePathFailure::Expired
+        }
+        CertificateError::NotValidYet | CertificateError::NotValidYetContext { .. } => {
+            CertificatePathFailure::NotValidYet
+        }
+        CertificateError::InvalidPurpose | CertificateError::InvalidPurposeContext { .. } => {
+            CertificatePathFailure::InvalidPurpose
+        }
+        CertificateError::BadSignature => CertificatePathFailure::BadSignature,
+        CertificateError::UnsupportedSignatureAlgorithmContext { .. }
+        | CertificateError::UnsupportedSignatureAlgorithmForPublicKeyContext { .. } => {
+            CertificatePathFailure::UnsupportedSignatureAlgorithm
+        }
+        // Encoding, critical extensions, revocation, names and verifier-specific refusals: the
+        // path is unusable, and the verifier's error beneath names which.
+        _ => CertificatePathFailure::Invalid,
+    }
 }
 
 fn parse_identity_uri(raw: &str) -> Result<(String, ClusterNodeName), Report<TlsConfigError>> {
@@ -346,6 +387,14 @@ pub struct TlsConfigBundle {
     pub(crate) certificate: CertificateIdentity,
     pub(crate) clock: TransportClock,
     pub(crate) trust_root: TrustRootFingerprint,
+    /// The node certificate and the intermediates presented after it, in file order.
+    local_chain: StdArc<[CertificateDer<'static>]>,
+    /// The bundle's own trust anchors, which the local chain must reach.
+    roots: StdArc<RootCertStore>,
+    /// The verifier the server side runs on a peer's client certificate.
+    client_verifier: StdArc<dyn ClientCertVerifier>,
+    /// The signature algorithms the interconnect permits on a certificate path.
+    signatures: WebPkiSupportedAlgorithms,
 }
 
 impl TlsConfigBundle {
@@ -412,22 +461,13 @@ impl TlsConfigBundle {
         )
         .build()
         .map_err(|error| TlsConfigError::Io(io::Error::other(error.to_string())))?;
-        if interconnect_requires_post_quantum_credentials() {
-            verify_local_certificate_path(
-                leaf,
-                intermediates,
-                &roots,
-                verifier.as_ref(),
-                &clock,
-                crypto.signature_verification_algorithms,
-            )?;
-        }
 
+        // Rustls refuses a private key that does not match the node certificate here.
         let mut client_config =
             ClientConfig::builder_with_details(StdArc::clone(crypto), clock.provider())
                 .with_protocol_versions(&[&rustls::version::TLS13])
                 .map_err(TlsConfigError::from)?
-                .with_root_certificates(roots)
+                .with_root_certificates(StdArc::clone(&roots))
                 .with_client_auth_cert(cert_chain.clone(), private_key.clone_key())
                 .map_err(TlsConfigError::from)?;
         client_config.alpn_protocols = vec![INTERCONNECT_ALPN.to_vec()];
@@ -436,8 +476,8 @@ impl TlsConfigBundle {
             ServerConfig::builder_with_details(StdArc::clone(crypto), clock.provider())
                 .with_protocol_versions(&[&rustls::version::TLS13])
                 .map_err(TlsConfigError::from)?
-                .with_client_cert_verifier(verifier)
-                .with_single_cert(cert_chain, private_key)
+                .with_client_cert_verifier(StdArc::clone(&verifier))
+                .with_single_cert(cert_chain.clone(), private_key)
                 .map_err(TlsConfigError::from)?;
         server_config.alpn_protocols = vec![INTERCONNECT_ALPN.to_vec()];
 
@@ -447,7 +487,60 @@ impl TlsConfigBundle {
             certificate,
             clock,
             trust_root,
+            local_chain: cert_chain.into(),
+            roots,
+            client_verifier: verifier,
+            signatures: crypto.signature_verification_algorithms,
         })
+    }
+
+    /// Accept this bundle as the credentials of the node `identity` names, judged by the bundle's
+    /// clock now, or refuse it with the first check it fails. Its node certificate must:
+    ///
+    /// - name `identity`'s cluster, node and advertised host;
+    /// - be inside its validity window;
+    /// - reach one of the bundle's own trust anchors through the intermediates presented after it,
+    ///   with the interconnect's permitted signature algorithms, for both TLS roles, with the
+    ///   purpose of each and every certificate on the path valid, exactly as a peer holding the
+    ///   same anchors verifies it.
+    ///
+    /// Building the bundle already refused malformed PEM, a key that does not match the
+    /// certificate and, in the FIPS build, any algorithm other than ML-DSA-65. Startup checks a
+    /// bundle here before the transport binds and a replacement before it is published, and the
+    /// transport checks again at both points, so credentials peers would refuse never replace a
+    /// node's working ones.
+    pub fn validate_local(
+        &self,
+        identity: &TransportIdentity,
+    ) -> Result<(), Report<TlsConfigError>> {
+        self.validate_local_as(
+            &identity.cluster_id,
+            &identity.node_id,
+            &identity.advertised_host,
+        )
+    }
+
+    pub(crate) fn validate_local_as(
+        &self,
+        cluster_id: &str,
+        node_id: &ClusterNodeName,
+        advertised_host: &str,
+    ) -> Result<(), Report<TlsConfigError>> {
+        self.certificate
+            .validate_local(cluster_id, node_id, advertised_host)?;
+        self.clock.ensure_current(&self.certificate)?;
+        let (leaf, intermediates) = self
+            .local_chain
+            .split_first()
+            .verified("a bundle keeps the non-empty node certificate chain it was built from");
+        verify_local_certificate_path(
+            leaf,
+            intermediates,
+            &self.roots,
+            self.client_verifier.as_ref(),
+            &self.clock,
+            self.signatures,
+        )
     }
 
     /// The fingerprint of the trust anchors this bundle verifies peers against.
@@ -542,10 +635,12 @@ mod tests {
     use rustls_pki_types::pem::Error as PemError;
 
     use super::{
-        ClusterIdError, MAX_CLUSTER_ID_BYTES, TlsConfigBundle, map_pem_error, parse_identity_uri,
-        trust_root_fingerprint, validate_cluster_id,
+        ClusterIdError, MAX_CLUSTER_ID_BYTES, TlsConfigBundle, certificate_path_failure,
+        map_pem_error, parse_identity_uri, trust_root_fingerprint, validate_cluster_id,
     };
-    use crate::{TlsConfigError, TlsPemFailureKind, TlsPemFileKind, TransportClock};
+    use crate::{
+        CertificatePathFailure, TlsConfigError, TlsPemFailureKind, TlsPemFileKind, TransportClock,
+    };
 
     #[test]
     fn trust_fingerprints_match_fixed_vectors_and_treat_anchors_as_a_set() {
@@ -597,6 +692,61 @@ mod tests {
                 max: MAX_CLUSTER_ID_BYTES,
                 actual: MAX_CLUSTER_ID_BYTES + 2,
             })
+        );
+    }
+
+    #[test]
+    fn each_verifier_refusal_takes_its_path_failure_category() {
+        use rustls::{CertificateError, Error as RustlsError};
+
+        // The owner tests reach the categories webpki reports with their context; these are the
+        // variants without it, the unsupported algorithms and the refusals no category names.
+        let cases = [
+            (
+                CertificateError::UnknownIssuer,
+                CertificatePathFailure::UnknownIssuer,
+            ),
+            (CertificateError::Expired, CertificatePathFailure::Expired),
+            (
+                CertificateError::NotValidYet,
+                CertificatePathFailure::NotValidYet,
+            ),
+            (
+                CertificateError::InvalidPurpose,
+                CertificatePathFailure::InvalidPurpose,
+            ),
+            (
+                CertificateError::BadSignature,
+                CertificatePathFailure::BadSignature,
+            ),
+            (
+                CertificateError::UnsupportedSignatureAlgorithmContext {
+                    signature_algorithm_id: Vec::new(),
+                    supported_algorithms: Vec::new(),
+                },
+                CertificatePathFailure::UnsupportedSignatureAlgorithm,
+            ),
+            (
+                CertificateError::UnsupportedSignatureAlgorithmForPublicKeyContext {
+                    signature_algorithm_id: Vec::new(),
+                    public_key_algorithm_id: Vec::new(),
+                },
+                CertificatePathFailure::UnsupportedSignatureAlgorithm,
+            ),
+            (
+                CertificateError::BadEncoding,
+                CertificatePathFailure::Invalid,
+            ),
+            (CertificateError::Revoked, CertificatePathFailure::Invalid),
+        ];
+        for (refusal, expected) in cases {
+            let error = RustlsError::InvalidCertificate(refusal);
+            assert_eq!(certificate_path_failure(&error), expected, "{error:?}");
+        }
+        let general = RustlsError::General("the verifier failed".to_string());
+        assert_eq!(
+            certificate_path_failure(&general),
+            CertificatePathFailure::Invalid
         );
     }
 

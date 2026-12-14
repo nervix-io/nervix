@@ -29,7 +29,7 @@ Feature: Pulsar clients authenticate to their broker
       CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE PULSAR CLIENT authenticated
         MOUNT dev_tls VERSION 1
-        CONFIG { <client_config> };
+        CONFIG { <client_config>, 'max_message_size' = 5242880 };
       CREATE PULSAR TOPIC INGESTOR authenticated_in
         FROM authenticated TOPIC 'authenticated_in_{{test_id}}'
           SUBSCRIPTION 'authenticated_{{test_id}}' OWNED BY INGESTOR START AT EARLIEST TYPE SHARED
@@ -93,7 +93,7 @@ Feature: Pulsar clients authenticate to their broker
       CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE PULSAR CLIENT refused
         MOUNT dev_tls VERSION 1
-        CONFIG { <client_config> };
+        CONFIG { <client_config>, 'max_message_size' = 5242880 };
       CREATE PULSAR TOPIC EMITTER refused_out FROM notifications
         TO refused TOPIC 'refused_out_{{test_id}}'
           MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 250ms MAX 5s
@@ -132,7 +132,7 @@ Feature: Pulsar clients authenticate to their broker
       CREATE WIRE JSON SCHEMA notification_wire MODE STRICT ( user_id integer );
       CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
       CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
-      CREATE PULSAR CLIENT forged CONFIG { 'addr' = '{{pulsar_auth_addr}}', 'auth_token' = '{{pulsar_auth_forged_token}}' };
+      CREATE PULSAR CLIENT forged CONFIG { 'addr' = '{{pulsar_auth_addr}}', 'auth_token' = '{{pulsar_auth_forged_token}}', 'max_message_size' = 5242880 };
       CREATE PULSAR TOPIC INGESTOR forged_in
         FROM forged TOPIC 'forged_in_{{test_id}}'
           SUBSCRIPTION 'forged_in_{{test_id}}' OWNED BY INGESTOR START AT EARLIEST TYPE SHARED
@@ -170,7 +170,7 @@ Feature: Pulsar clients authenticate to their broker
       CREATE WIRE JSON SCHEMA notification_wire MODE STRICT ( user_id integer );
       CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
       CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
-      CREATE PULSAR CLIENT outsider CONFIG { 'addr' = '{{pulsar_auth_addr}}', 'auth_token' = '{{pulsar_auth_unauthorized_token}}' };
+      CREATE PULSAR CLIENT outsider CONFIG { 'addr' = '{{pulsar_auth_addr}}', 'auth_token' = '{{pulsar_auth_unauthorized_token}}', 'max_message_size' = 5242880 };
       CREATE PULSAR TOPIC EMITTER denied_out FROM notifications
         TO outsider TOPIC 'denied_out_{{test_id}}'
           MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 250ms MAX 5s
@@ -226,7 +226,7 @@ Feature: Pulsar clients authenticate to their broker
       CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE PULSAR CLIENT checked
         MOUNT dev_tls VERSION 1
-        CONFIG { <client_config> };
+        CONFIG { <client_config>, 'max_message_size' = 5242880 };
       CREATE PULSAR TOPIC EMITTER checked_out FROM notifications
         TO checked TOPIC 'checked_{{test_id}}'
           MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 250ms MAX 5s
@@ -272,7 +272,7 @@ Feature: Pulsar clients authenticate to their broker
       CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE PULSAR CLIENT relaxed
         MOUNT dev_tls VERSION 1
-        CONFIG { <client_config> };
+        CONFIG { <client_config>, 'max_message_size' = 5242880 };
       CREATE PULSAR TOPIC INGESTOR relaxed_in
         FROM relaxed TOPIC 'relaxed_{{test_id}}'
           SUBSCRIPTION 'relaxed_{{test_id}}' OWNED BY INGESTOR START AT EARLIEST TYPE SHARED
@@ -322,7 +322,7 @@ Feature: Pulsar clients authenticate to their broker
       CREATE WIRE JSON SCHEMA notification_wire MODE STRICT ( user_id integer );
       CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
       CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
-      CREATE PULSAR CLIENT pulsar_ingress CONFIG { 'addr' = '{{pulsar_stallable_addr}}' };
+      CREATE PULSAR CLIENT pulsar_ingress CONFIG { 'addr' = '{{pulsar_stallable_addr}}', 'max_message_size' = 5242880 };
       CREATE PULSAR TOPIC INGESTOR reconnecting
         FROM pulsar_ingress TOPIC 'reconnecting_{{test_id}}'
           SUBSCRIPTION 'reconnecting_{{test_id}}' OWNED BY INGESTOR START AT EARLIEST TYPE SHARED
@@ -381,7 +381,7 @@ Feature: Pulsar clients authenticate to their broker
       CREATE WIRE JSON SCHEMA notification_wire MODE STRICT ( user_id integer );
       CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
       CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
-      CREATE PULSAR CLIENT pulsar_ingress CONFIG { 'addr' = '{{pulsar_stallable_addr}}' };
+      CREATE PULSAR CLIENT pulsar_ingress CONFIG { 'addr' = '{{pulsar_stallable_addr}}', 'max_message_size' = 5242880 };
       CREATE PULSAR TOPIC INGESTOR returning
         FROM pulsar_ingress TOPIC 'returning_{{test_id}}'
           SUBSCRIPTION 'returning_{{test_id}}' OWNED BY INGESTOR START AT LATEST TYPE SHARED

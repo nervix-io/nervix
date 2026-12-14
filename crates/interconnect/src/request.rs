@@ -343,6 +343,8 @@ pub enum RequestSubquota {
     Admission,
     Cancellation,
     Terminal,
+    /// A branch-table page needed to answer a placement that holds a command stream.
+    BranchTable,
 }
 
 impl RequestSubquota {
@@ -359,6 +361,7 @@ impl RequestSubquota {
             Self::Admission => 7,
             Self::Cancellation => 8,
             Self::Terminal => 9,
+            Self::BranchTable => 10,
         }
     }
 }
@@ -404,6 +407,9 @@ pub trait InterconnectRequest: RkyvMessage {
 
     /// Discovery requests are permitted before the first live-membership view exists.
     const REQUIRES_LIVE_TARGET: bool = true;
+
+    /// Asks the receiving connection to hold a capacity refusal open until it has a free slot.
+    const CAPACITY_NOTICE: bool = false;
 
     /// Coordination requests name their issuer so the transport can bind the identity to the
     /// authenticated connection before application code sees the request.
@@ -807,6 +813,13 @@ impl StreamingResponse {
     }
 }
 
+/// The peer refused an exchange and its response completed once it had a free slot. The
+/// capacity error carries this frame so the opted-in sender can distinguish the notice from an
+/// ordinary local refusal.
+#[derive(Debug, Error)]
+#[error("a peer request slot became available after the refusal")]
+pub(crate) struct RemoteCapacityReady;
+
 #[derive(Debug, Error)]
 pub enum RequestError {
     #[error(
@@ -1074,6 +1087,7 @@ fn subquota_belongs_to_class(subquota: RequestSubquota, class: PoolClass) -> boo
         RequestSubquota::Shared => true,
         RequestSubquota::Append => class == PoolClass::Replication,
         RequestSubquota::Resource | RequestSubquota::Snapshot => class == PoolClass::Bulk,
+        RequestSubquota::BranchTable => class == PoolClass::Commands,
         RequestSubquota::Discovery
         | RequestSubquota::Liveness
         | RequestSubquota::Progress
@@ -1893,6 +1907,25 @@ impl Transport {
         self.request_with_fence(node, message, None, ()).await
     }
 
+    /// Send a control request again only when the peer that refused admission signals that a
+    /// stream slot opened. A lost connection is still reported to the caller.
+    pub async fn request_with_capacity_notice<M>(
+        &self,
+        node: &ClusterNodeName,
+        message: M,
+    ) -> Result<M::Response, Report<RequestError>>
+    where
+        M: InterconnectRequest + Clone,
+    {
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            match self.request(node, message.clone()).await {
+                Err(error) if error.contains::<RemoteCapacityReady>() => {}
+                result => return result,
+            }
+        }
+    }
+
     /// Refuses `message` when one typed request of its kind could not carry it on this node: its
     /// archive above the class's payload limit, or that archive inside the request envelope a send
     /// writes above the class's control body limit. It measures both encodings without sending
@@ -2143,7 +2176,7 @@ impl Transport {
             });
             let response = self
                 .inner
-                .exchange_control(&lease, request, deadline)
+                .exchange_control(&lease, request, deadline, M::CAPACITY_NOTICE)
                 .await
                 .map_err(|error| RequestError::control_with_cause(error, node, M::NAME))?;
             // The stream bounds the answer's copy, so it is kept while that answer decodes.

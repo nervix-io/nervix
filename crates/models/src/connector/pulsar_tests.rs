@@ -222,6 +222,30 @@ fn no_client_deadline_key_bounds_a_pulsar_wait() {
     assert!(emit.bounds.deadline_keys().is_empty());
 }
 
+#[test]
+fn every_pulsar_connection_reads_a_frame_only_within_its_clients_own_limit() {
+    let ingest = IngestorEntityKind::Pulsar(PulsarIngestorEntity::Topic).capabilities();
+    let emit = EmitterEntityKind::Pulsar(PulsarEmitterEntity::Topic).capabilities();
+    for frame in [ingest.bounds.buffers[0], emit.bounds.buffers[0]] {
+        assert!(frame.holds.starts_with("the frame the broker is sending"));
+        assert_eq!(
+            frame.bound,
+            BufferBound::Bounded {
+                capacity: BufferCapacity::Setting(crate::PULSAR_MAX_MESSAGE_SIZE_KEY),
+                overflow: BufferOverflow::StopClient,
+            }
+        );
+    }
+    for limits in [ingest.bounds.driver_limits, emit.bounds.driver_limits] {
+        assert!(
+            limits
+                .iter()
+                .any(|limit| limit.starts_with("A broker that announces a larger maximum message")),
+            "{limits:?}"
+        );
+    }
+}
+
 fn retry_policy() -> RetryPolicy {
     RetryPolicy {
         backoff: "1s".to_string(),
@@ -289,6 +313,7 @@ fn client_schema_declares_exactly_the_keys_both_directions_read() {
         vec![
             "addr",
             "auth_token",
+            "max_message_size",
             "namespace",
             "tls_allow_insecure_connection",
             "tls_ca_file",
@@ -305,6 +330,11 @@ fn client_schema_declares_exactly_the_keys_both_directions_read() {
         addr.value,
         ClientConfigValue::Url(&["pulsar", "pulsar+ssl"])
     );
+    let receive_limit = config
+        .key(crate::PULSAR_MAX_MESSAGE_SIZE_KEY)
+        .assured("the declared key list above names the receive limit");
+    assert_eq!(receive_limit.presence, ClientConfigPresence::Required);
+    assert_eq!(receive_limit.value, ClientConfigValue::PositiveInteger);
     let namespace = config
         .key("namespace")
         .assured("the declared key list above names the namespace");
@@ -390,6 +420,7 @@ fn client_schema_accepts_every_declared_key_on_a_tls_address() {
         .validate(&[
             config_entry("addr", "pulsar+ssl://broker.example.com:6651"),
             config_entry("auth_token", "issued-token"),
+            config_entry("max_message_size", "5242880"),
             config_entry("namespace", "tenant-a/orders"),
             config_entry("tls_allow_insecure_connection", "false"),
             config_entry("tls_ca_file", "trust.pem"),
@@ -410,6 +441,7 @@ fn tls_keys_require_a_tls_address(#[case] key: &str, #[case] value: &str) {
     let refusal = client_schema()
         .validate(&[
             config_entry("addr", "pulsar://broker.example.com:6650"),
+            config_entry("max_message_size", "5242880"),
             config_entry(key, value),
         ])
         .expect_err("a plaintext Pulsar connection uses no TLS setting");
@@ -432,6 +464,7 @@ fn a_client_certificate_requires_a_tls_address() {
     let refusal = client_schema()
         .validate(&[
             config_entry("addr", "pulsar://broker.example.com:6650"),
+            config_entry("max_message_size", "5242880"),
             config_entry("tls_cert_file", "client.pem"),
             config_entry("tls_key_file", "client-key.pem"),
         ])
@@ -457,6 +490,7 @@ fn half_a_client_certificate_is_refused(#[case] present: &str, #[case] missing: 
     let refusal = client_schema()
         .validate(&[
             config_entry("addr", "pulsar+ssl://broker.example.com:6651"),
+            config_entry("max_message_size", "5242880"),
             config_entry(present, "identity.pem"),
         ])
         .expect_err("a client certificate and its key are a pair");
@@ -476,6 +510,7 @@ fn inspection_redacts_the_token() {
     let entries = [
         config_entry("addr", "pulsar://broker.example.com:6650"),
         config_entry("auth_token", "issued-token"),
+        config_entry("max_message_size", "5242880"),
     ];
 
     let inspected = client_schema().inspection_entries(&entries);
@@ -489,13 +524,17 @@ fn inspection_redacts_the_token() {
 #[test]
 fn an_omitted_namespace_takes_the_declared_default() {
     let schema = client_schema();
-    let authored = [config_entry("addr", "pulsar://broker.example.com:6650")];
+    let authored = [
+        config_entry("addr", "pulsar://broker.example.com:6650"),
+        config_entry("max_message_size", "5242880"),
+    ];
 
     let effective = schema.effective_entries(&authored);
     assert_eq!(
         effective,
         [
             authored[0].clone(),
+            authored[1].clone(),
             config_entry("namespace", "public/default")
         ]
     );
@@ -506,6 +545,7 @@ fn an_omitted_namespace_takes_the_declared_default() {
 
     let written = [
         config_entry("addr", "pulsar://broker.example.com:6650"),
+        config_entry("max_message_size", "5242880"),
         config_entry("namespace", "tenant-a/orders"),
     ];
     assert_eq!(schema.effective_entries(&written), written);
@@ -520,6 +560,7 @@ fn a_namespace_names_a_tenant_and_a_namespace(#[case] namespace: &str) {
     client_schema()
         .validate(&[
             config_entry("addr", "pulsar://broker.example.com:6650"),
+            config_entry("max_message_size", "5242880"),
             config_entry("namespace", namespace),
         ])
         .assured("a namespace of two nonempty levels is accepted");
@@ -543,6 +584,7 @@ fn a_namespace_that_cannot_qualify_a_topic_is_refused(#[case] namespace: &str) {
     let refusal = client_schema()
         .validate(&[
             config_entry("addr", "pulsar://broker.example.com:6650"),
+            config_entry("max_message_size", "5242880"),
             config_entry("namespace", namespace),
         ])
         .expect_err("only a tenant and a namespace qualify a short topic");
@@ -564,6 +606,7 @@ fn client_schema_refuses_an_undeclared_key(#[case] key: &str) {
     let refusal = client_schema()
         .validate(&[
             config_entry("addr", "pulsar+ssl://broker.example.com:6651"),
+            config_entry("max_message_size", "5242880"),
             config_entry(key, "value"),
         ])
         .expect_err("a Pulsar client is strict: only declared keys configure it");
@@ -588,11 +631,44 @@ fn client_schema_requires_a_pulsar_address() {
 
     for addr in ["http://broker.example.com:6650", "broker.example.com:6650"] {
         let refusal = client_schema()
-            .validate(&[config_entry("addr", addr)])
+            .validate(&[
+                config_entry("addr", addr),
+                config_entry("max_message_size", "5242880"),
+            ])
             .expect_err("a Pulsar address uses the pulsar or pulsar+ssl scheme");
         assert!(
             matches!(refusal.current_context(), ClientConfigSchemaError::InvalidValue { key, .. } if key == "addr"),
             "{addr} is not a Pulsar address: {refusal:?}"
+        );
+    }
+}
+
+#[test]
+fn client_schema_requires_a_positive_receive_limit() {
+    let missing = client_schema()
+        .validate(&[config_entry("addr", "pulsar://broker.example.com:6650")])
+        .expect_err("a Pulsar client keeps its own receive limit, which no broker supplies");
+    assert_eq!(
+        missing.current_context(),
+        &ClientConfigSchemaError::MissingRequired {
+            key: crate::PULSAR_MAX_MESSAGE_SIZE_KEY
+        }
+    );
+
+    for value in ["0", "-1", "1.5", "5MiB", ""] {
+        let refusal = client_schema()
+            .validate(&[
+                config_entry("addr", "pulsar://broker.example.com:6650"),
+                config_entry(crate::PULSAR_MAX_MESSAGE_SIZE_KEY, value),
+            ])
+            .expect_err("the receive limit is a positive byte count");
+        assert_eq!(
+            refusal.current_context(),
+            &ClientConfigSchemaError::InvalidValue {
+                key: crate::PULSAR_MAX_MESSAGE_SIZE_KEY.to_string(),
+                expected: "positive integer",
+            },
+            "{value:?} is not a receive limit"
         );
     }
 }
