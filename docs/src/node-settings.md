@@ -296,9 +296,9 @@ without adding a prerequisite or changing graph acceptance.
 | `--interconnect-stream-receive-window` | 64 KiB | Advertised HTTP/2 receive credit per non-bulk stream |
 | `--interconnect-connection-receive-window` | 256 KiB | Advertised HTTP/2 receive credit per non-bulk connection, at least 65,535 bytes |
 | `--interconnect-connection-setup-timeout` | 5s | One DNS, TCP, TLS and binding budget |
-| `--interconnect-reconnect-backoff` | 200ms | First reconnect delay |
-| `--interconnect-max-reconnect-backoff` | 5s | Reconnect ceiling, at least the first delay |
-| `--interconnect-reconnect-jitter-permille` | 0 | Downward jitter in thousandths, from 0 through 1,000 |
+| `--interconnect-reconnect-backoff` | 200ms | First pause of every retry towards another node: a redial, a request sent again and a relay cancellation asked again; also the least spacing between two dials of one pool slot |
+| `--interconnect-max-reconnect-backoff` | 5s | Longest pause of a retry towards another node, at least the first pause |
+| `--interconnect-reconnect-jitter-permille` | 0 | Downward jitter of each retry pause in thousandths, from 0 through 1,000 |
 | `--dns-cache-entries` | 4,096 | Cached name/type answers |
 | `--dns-positive-max-ttl` | 1h | Positive DNS TTL ceiling |
 | `--dns-negative-max-ttl` | 30s | Negative DNS TTL ceiling |
@@ -499,11 +499,17 @@ not published, every replica keeps its state, and the next scheduling pass prepa
 again. The initial membership and scheduling pass delays derive from the gossip round. Failure
 detection starts its first health round immediately. Derived values have no independent flag.
 
-Local transaction-application and gate release/engagement retries, clock-progress delivery,
+Local transaction-application and gate release/engagement retries, a receiver's clock attachment,
 backup retries and restore conversion admission have their own
 `--control-plane-*` capabilities. Their defaults are 100ms for transaction application and for
-gate release and engagement, 200ms for clock progress, 50ms for backups, and a 30s restore
+gate release and engagement, 200ms for a receiver's clock attachment
+(`--control-plane-domain-clock-progress-retry-interval`), 50ms for backups, and a 30s restore
 conversion wait retried every 50ms. A change to the Raft heartbeat changes none of them.
+A clock-progress delivery, a subscription's interest check and a joining node's clock probe that
+fail on the way are sent again on the interconnect's retry back-off instead, as soon as a connection
+can carry them ([Sending A Request Again](./interconnect.md#sending-a-request-again)):
+`--control-plane-membership-interval` paces only the membership pass, and `--gossip-interval` only
+gossip and the delays derived from the gossip round.
 Clock authority reassignment wakes on changes in consensus, membership and committed domain
 state. See [Domain Clock](./domain-clock.md) for clock moves and progress delivery.
 `--control-plane-runtime-state-retry-interval` paces retries of a failed local runtime installation.

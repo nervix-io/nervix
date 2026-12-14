@@ -97,7 +97,8 @@ use nervix_primitives::{
 };
 use nervix_recovery::Discarded as _;
 use nervix_server::{
-    FaultInjection, ModelPublicationRefusalKind, SchedulerMode, WasmStateResetRequestError,
+    FaultInjection, LinkBreakRequest, ModelPublicationRefusalKind, SchedulerMode,
+    WasmStateResetRequestError,
     application::{
         InternalTransportMode, NODE_TAGS_OPTION, SettingOverride, ShutdownMoveOutcome,
         TerminalTeardownStep, run_server_process,
@@ -15550,6 +15551,44 @@ fn when_every_node_refuses_next_subscription_opening(world: &mut ScenarioWorld) 
     }
 }
 
+/// The request kind a scenario names when it breaks the link under one request sent to a node.
+fn link_break_request(request: &str) -> LinkBreakRequest {
+    match request {
+        "subscription interest visibility check" => {
+            LinkBreakRequest::SubscriptionInterestVisibility
+        }
+        "domain clock progress" => LinkBreakRequest::DomainClockProgress,
+        other => panic!("no scenario breaks a link under a request named '{other}'"),
+    }
+}
+
+/// Arms the transport of whichever node next sends `request` to `node_id` to close the connection
+/// that request leased before it is sent, as a link that breaks while the request is on its way.
+#[when(expr = "the link to node {string} breaks under the next {string} sent to it")]
+fn when_link_breaks_under_next_request(
+    world: &mut ScenarioWorld,
+    node_id: String,
+    request: String,
+) {
+    let node_id = expand_placeholders(world, &node_id);
+    world.fault_injection.break_link_under_next(
+        crate::common::cluster::node_name(&node_id),
+        link_break_request(&request),
+    );
+}
+
+#[then(expr = "the link to node {string} broke under a {string}")]
+fn then_link_broke_under_request(world: &mut ScenarioWorld, node_id: String, request: String) {
+    let node_id = expand_placeholders(world, &node_id);
+    assert!(
+        world.fault_injection.link_broke_under(
+            &crate::common::cluster::node_name(&node_id),
+            link_break_request(&request),
+        ),
+        "no node broke its link to node '{node_id}' under a {request}, as the scenario armed"
+    );
+}
+
 #[then(expr = "node {string} refused a subscription interest visibility check")]
 fn then_node_refused_interest_visibility_check(world: &mut ScenarioWorld, node_id: String) {
     let node_id = expand_placeholders(world, &node_id);
@@ -25160,6 +25199,28 @@ async fn when_these_plexus_commands_are_executed_on_node(
             .await
             .expect("failed to execute Plexus setup command on requested node")
     };
+    world.active_session = Some(session);
+    world.active_session_node = Some(node_id);
+    world.active_session_has_subscription = commands_update_subscription_state(false, &commands);
+}
+
+/// Runs the commands on `node_id` and records how long they took to complete, for a step that
+/// bounds that duration.
+#[when(expr = "these Plexus commands are executed on node {string} while timing them")]
+async fn when_these_plexus_commands_are_executed_on_node_while_timing_them(
+    world: &mut ScenarioWorld,
+    node_id: String,
+    #[step] step: &Step,
+) {
+    world.last_command_error = None;
+    world.last_command_output = None;
+    let node_id = expand_placeholders(world, &node_id);
+    let commands = expand_placeholders(world, docstring(step));
+    let started = Instant::now();
+    let session = execute_plexus_commands_on_node(world, &node_id, &commands)
+        .await
+        .expect("failed to execute the timed Plexus commands on the requested node");
+    world.last_cluster_operation_elapsed = Some(started.elapsed());
     world.active_session = Some(session);
     world.active_session_node = Some(node_id);
     world.active_session_has_subscription = commands_update_subscription_state(false, &commands);

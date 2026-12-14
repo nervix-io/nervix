@@ -1,0 +1,254 @@
+//! A request waiting to be sent again racing its member's link and membership, explored under
+//! Shuttle.
+//!
+//! Layer: test harness.
+//!
+//! - **Owns.** The lost-wakeup and cleanup invariants of the published link and of the wait
+//!   between two sends of a retried request.
+//! - **Depends on.** The production link owner, the production wait between two sends, the
+//!   production membership waits and the interconnect Shuttle runner.
+//! - **Must not know.** Sockets, connections or what a request asks.
+
+#![cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "owns the test harness boundary declared above")
+)]
+
+use std::collections::BTreeSet;
+
+use meticulous::ResultExt as _;
+use nervix_model_harness::shuttle::check_random_and_pct;
+use nervix_models::ClusterNodeName;
+use nervix_primitives::sync::{
+    Arc, CancellationToken,
+    atomic::{AtomicBool, Ordering},
+};
+
+use super::{MemberLink, MemberLinks};
+use crate::{
+    PoolClass, TransportOptions,
+    observation::TransportObservations,
+    request::RequestState,
+    retry::{RetryBackoff, RetryEnd, until_usable, wait_to_send_again},
+};
+
+const CLASS: PoolClass = PoolClass::Management;
+
+fn node(name: &str) -> ClusterNodeName {
+    ClusterNodeName::parse(name).assured("the check's node names are valid")
+}
+
+/// The one slot of `CLASS` a member's link is read from. A connection is stored in it before
+/// its link is published, as the transport registers a connection before it publishes.
+struct Slot {
+    connected: AtomicBool,
+}
+
+impl Slot {
+    fn read(&self, previous: MemberLink) -> MemberLink {
+        let mut link = previous;
+        link.set_usable(CLASS, self.connected.load(Ordering::SeqCst));
+        link
+    }
+}
+
+struct Fixture {
+    links: Arc<MemberLinks>,
+    slot: Arc<Slot>,
+    member: ClusterNodeName,
+}
+
+impl Fixture {
+    /// A member whose connection broke under a request that is waiting to be sent again.
+    fn disconnected() -> Self {
+        Self {
+            links: Arc::new(MemberLinks::default()),
+            slot: Arc::new(Slot {
+                connected: AtomicBool::new(false),
+            }),
+            member: node("node-b"),
+        }
+    }
+
+    /// Spawns the slot establishing a connection and publishing the member's link.
+    fn connect(&self) -> nervix_primitives::task::JoinHandle<()> {
+        let links = Arc::clone(&self.links);
+        let slot = Arc::clone(&self.slot);
+        let member = self.member.clone();
+        nervix_primitives::task::spawn(async move {
+            slot.connected.store(true, Ordering::SeqCst);
+            links.publish(&member, Some(CLASS), |previous| slot.read(previous));
+        })
+    }
+}
+
+/// A request that failed while its member had no connection waits to be sent again, while a slot
+/// establishes a connection and publishes the link. The connection may land before the waiter
+/// subscribes, between its read and its wait, or during the wait: in every order the wait ends
+/// with the request sent again over the new connection. A lost publication would leave the
+/// waiter waiting forever, and Shuttle would report the deadlock.
+fn a_connection_established_around_the_wait_sends_the_request_again() {
+    shuttle::future::block_on(async {
+        let fixture = Fixture::disconnected();
+        let waiter = nervix_primitives::task::spawn({
+            let links = Arc::clone(&fixture.links);
+            let slot = Arc::clone(&fixture.slot);
+            let member = fixture.member.clone();
+            async move {
+                let mut subscription =
+                    links.subscribe(&member, || slot.read(MemberLink::default()));
+                let sent = MemberLink::default();
+                let options = TransportOptions::default();
+                let mut backoff = RetryBackoff::new(&options);
+                wait_to_send_again(
+                    &mut subscription,
+                    &sent,
+                    CLASS,
+                    &mut backoff,
+                    &options,
+                    std::future::pending(),
+                )
+                .await
+                .assured("nothing ends these retries but the link's return");
+                assert!(
+                    slot.connected.load(Ordering::SeqCst),
+                    "the request was sent again before a connection was established"
+                );
+            }
+        });
+        let connection = fixture.connect();
+        connection.await.assured("publishing a link never panics");
+        waiter
+            .await
+            .assured("the waiter panics only on a violated invariant, which fails the check");
+    });
+}
+
+#[test]
+fn shuttle_a_connection_established_around_the_wait_sends_the_request_again() {
+    check_random_and_pct(a_connection_established_around_the_wait_sends_the_request_again);
+}
+
+/// A request that requires its member live waits for the member's link, while membership drops
+/// the member and a slot may establish a connection. The wait ends either way: sent again over
+/// the connection, or ended because the member left, and never both lost.
+fn a_member_leaving_ends_a_request_waiting_for_its_link() {
+    shuttle::future::block_on(async {
+        let fixture = Fixture::disconnected();
+        let requests = Arc::new(RequestState::new(
+            Arc::new(TransportObservations::default()),
+        ));
+        let local = node("node-a");
+        requests.replace_live_nodes(&BTreeSet::from([local.clone(), fixture.member.clone()]));
+        let waiter = nervix_primitives::task::spawn({
+            let links = Arc::clone(&fixture.links);
+            let slot = Arc::clone(&fixture.slot);
+            let member = fixture.member.clone();
+            let requests = Arc::clone(&requests);
+            async move {
+                let mut subscription =
+                    links.subscribe(&member, || slot.read(MemberLink::default()));
+                let options = TransportOptions::default();
+                let mut backoff = RetryBackoff::new(&options);
+                let member_left = async {
+                    requests.target_left(&member).await;
+                    RetryEnd::MemberLeft
+                };
+                let waited = wait_to_send_again(
+                    &mut subscription,
+                    &MemberLink::default(),
+                    CLASS,
+                    &mut backoff,
+                    &options,
+                    member_left,
+                )
+                .await;
+                match waited {
+                    Ok(()) => assert!(
+                        slot.connected.load(Ordering::SeqCst),
+                        "the request was sent again before a connection was established"
+                    ),
+                    Err(end) => {
+                        assert_eq!(end, RetryEnd::MemberLeft);
+                        assert!(
+                            !requests.target_is_live(&member),
+                            "the wait ended for a member membership still lists"
+                        );
+                    }
+                }
+            }
+        });
+        let membership = nervix_primitives::task::spawn({
+            let requests = Arc::clone(&requests);
+            async move {
+                let returned = requests.replace_live_nodes(&BTreeSet::from([local]));
+                assert!(returned.is_empty(), "a member leaving returns no member");
+            }
+        });
+        let connection = fixture.connect();
+        membership
+            .await
+            .assured("publishing membership never panics");
+        connection.await.assured("publishing a link never panics");
+        waiter
+            .await
+            .assured("the waiter panics only on a violated invariant, which fails the check");
+    });
+}
+
+#[test]
+fn shuttle_a_member_leaving_ends_a_request_waiting_for_its_link() {
+    check_random_and_pct(a_member_leaving_ends_a_request_waiting_for_its_link);
+}
+
+/// A waiter for a member's link is cancelled while a slot publishes the link. Once the waiter has
+/// ended, forgetting the links of members without a target leaves none: a cancelled waiter
+/// leaves nothing behind, whichever of its end and the publication came first.
+fn a_cancelled_waiter_leaves_no_link_behind() {
+    shuttle::future::block_on(async {
+        let fixture = Fixture::disconnected();
+        let stop = CancellationToken::new();
+        let waiter = nervix_primitives::task::spawn({
+            let links = Arc::clone(&fixture.links);
+            let slot = Arc::clone(&fixture.slot);
+            let member = fixture.member.clone();
+            let stop = stop.clone();
+            async move {
+                let mut subscription =
+                    links.subscribe(&member, || slot.read(MemberLink::default()));
+                nervix_primitives::select! {
+                    _ = stop.cancelled() => {}
+                    usable = until_usable(&mut subscription, CLASS) => {
+                        assert!(usable, "the owner holds every publication a waiter reads");
+                    }
+                }
+            }
+        });
+        let connection = fixture.connect();
+        stop.cancel();
+        waiter
+            .await
+            .assured("the waiter panics only on a violated invariant, which fails the check");
+        connection.await.assured("publishing a link never panics");
+        fixture.links.prune(|_| false);
+        assert_eq!(
+            fixture.links.published(),
+            0,
+            "an ended waiter left its member's link published"
+        );
+        let usable = fixture
+            .links
+            .subscribe(&fixture.member, || fixture.slot.read(MemberLink::default()))
+            .borrow()
+            .is_usable(CLASS);
+        assert!(
+            usable,
+            "a later subscriber reads the connection the slot holds"
+        );
+    });
+}
+
+#[test]
+fn shuttle_a_cancelled_waiter_leaves_no_link_behind() {
+    check_random_and_pct(a_cancelled_waiter_leaves_no_link_behind);
+}
