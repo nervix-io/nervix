@@ -5,7 +5,7 @@
   "functions_over_complexity_30": 107,
   "non_aws_lc_crypto": 60,
   "testing_feature_struct_fields": 0,
-  "timer_expectations": 99,
+  "timer_expectations": 97,
   "branch_inversion_sites": [
     "nervix_interconnect::runtime_state::BranchCheckpointPage::removed",
     "nervix_interconnect::state_inspection::MaterializedPartitionFilter::excluded",
@@ -207,8 +207,6 @@
     "src/application/entity_gate.rs | nervix_server::application::entity_gate::{impl}::release_cluster_entity_gates_and_wait | async::sleep | The caller's wait for every gate release. https://app.clickup.com/t/86bd9gtwp",
     "src/application/entity_gate.rs | nervix_server::application::entity_gate::{impl}::retry_cluster_entity_gate_release | async::sleep | Background resend of gate releases a node did not confirm. https://app.clickup.com/t/86bd9gtwp",
     "src/application/entity_gate.rs | nervix_server::application::entity_gate::{impl}::settle_proposed_move | async::sleep | Retries the barrier write while the proposed move's schedule settles. https://app.clickup.com/t/86bd9gtwp",
-    "src/application/licensing/coordinator.rs | nervix_server::application::licensing::coordinator::run | async::sleep | Checks a refused licensing-time proposal again while waiting for the next licensing deadline. https://app.clickup.com/t/86bd9guqk",
-    "src/application/licensing/stop_gate.rs | nervix_server::application::licensing::stop_gate::run | async::sleep | Retry of a licensing stop that did not complete. https://app.clickup.com/t/86bd9guqk",
     "src/application/membership_reconciliation.rs | nervix_server::application::membership_reconciliation::spawn | async::sleep | Delays the first pass by one gossip interval. https://app.clickup.com/t/86bd9guqu",
     "src/application/membership_reconciliation.rs | nervix_server::application::membership_reconciliation::spawn | async::sleep | Membership pass re-reads gossip, Raft and consensus state every second on every node. https://app.clickup.com/t/86bd9guqu",
     "src/application/ownership_handoff.rs | nervix_server::application::ownership_handoff::{impl}::confirm_ownership_handoff_on_node | async::sleep | Resends a handoff confirmation after a transport failure, within the preparation deadline. https://app.clickup.com/t/86bd9gtwp",
