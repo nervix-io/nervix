@@ -2418,7 +2418,10 @@ Inherited parametrizers commit the observed external set, grouping, epoch and in
 one schedule. The leader captures the source configurations and its tenure before observing the
 broker; consensus refuses a publication whose captured inputs or tenure no longer apply. Unknown
 discovery starts no partition units. Count disagreement suspends the constructing readers and
-reports their partition observation failure. A successful topology change uses the entity swap and
+reports their partition observation failure. A suspended unit runs no entry point, so the handoff
+that regroups it captures, beside its offsets, the branch lifecycle a start of the unit would
+restore, without consuming a copy a transfer left for that start; agreement then publishes the next
+epoch without a running reader to checkpoint. A successful topology change uses the entity swap and
 offset-transfer path rather than rebuilding the domain. Before publication the cluster entity gate
 suspends intake, drains admitted roots and demanded-key claims, and freezes each moved unit's native
 handoff cut. Captured inputs, placement eligibility and leader tenure are revalidated after
