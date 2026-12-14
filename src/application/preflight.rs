@@ -304,22 +304,7 @@ impl Preflight<'_> {
             .memory_pressure
             .for_memory_limit(memory.limit())
             .change_context(PreflightError::MemoryPressure)?;
-        if let Some(limit) = memory.limit() {
-            if limit < budgets {
-                return Err(Report::new(PreflightError::MemoryBelowBudgets {
-                    memory,
-                    budgets,
-                }));
-            }
-            if let Some(watermark) = *memory_pressure.high_watermark.value()
-                && watermark > limit
-            {
-                return Err(Report::new(PreflightError::WatermarkAboveMemory {
-                    watermark,
-                    memory,
-                }));
-            }
-        }
+        check_memory_limit(memory, budgets, *memory_pressure.high_watermark.value())?;
 
         let database =
             prepare_directory(&executor, StagingDirectory::Database, self.db_path).await?;
@@ -438,6 +423,33 @@ fn stop_the_process(refusal: &Report<PreflightError>) -> ! {
         libc::EXIT_FAILURE,
         &format!("the startup preflight refused this node: {refusal:#}\n"),
     )
+}
+
+/// Refuses a node whose memory limit is known but cannot hold its memory `budgets`, or lies below
+/// its `high_watermark`. A node whose memory is unknown has no limit to judge.
+fn check_memory_limit(
+    memory: NodeMemory,
+    budgets: ByteUnit,
+    high_watermark: Option<ByteUnit>,
+) -> Result<(), Report<PreflightError>> {
+    let Some(limit) = memory.limit() else {
+        return Ok(());
+    };
+    if limit < budgets {
+        return Err(Report::new(PreflightError::MemoryBelowBudgets {
+            memory,
+            budgets,
+        }));
+    }
+    if let Some(watermark) = high_watermark
+        && watermark > limit
+    {
+        return Err(Report::new(PreflightError::WatermarkAboveMemory {
+            watermark,
+            memory,
+        }));
+    }
+    Ok(())
 }
 
 fn start_node_executor(
