@@ -4,6 +4,95 @@ Feature: Ephemeral activation expiry and the licensing stop gate
   domains licensing stopped stay stopped until an operator starts them. Licensing never limits base
   features, so the closed gate refuses only starts: it admits new domains, restores and members.
 
+  Scenario Outline: Licensing records expiry when the cluster can write on <cluster_size> nodes
+    Given an HTTPS licensing test service is available
+    And a <cluster_size> node nervix cluster is started
+    When these Plexus commands are executed on the leader node
+      """
+      ALTER CLUSTER SET LICENSING_REQUEST_TIMEOUT = 2m;
+      ACTIVATE LICENSE EPHEMERAL WITH KEY 'NVXK-TESTABCD-fixture-secret';
+      """
+    Then the committed license decision is saved as placeholder "ephemeral"
+    And the ephemeral expiry of license placeholder "ephemeral" is saved as placeholder "expires"
+    And the licensing service holds exactly one authenticated notification stream
+    And the current leader node is saved as placeholder "licensing_leader"
+    Given on three nodes, node "{{licensing_leader}}" stops receiving fresh majority confirmation
+    And on three nodes, node "{{licensing_leader}}" refuses the next "licensing time" proposal
+    When the cluster licensing clock passes the expiry of saved license "ephemeral"
+    Then on three nodes, node "{{licensing_leader}}" refused its "licensing time" proposal because it could not confirm its lease
+    When on three nodes, majority replies to node "{{licensing_leader}}" resume in the same term
+    Then within "8s" node "{{licensing_leader}}" describes this license without a selected domain
+      """
+      policy: stopped
+      processing stop reason: ephemeral_expired
+      """
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
+  Scenario: An incomplete licensing stop recovers while there is time left for a graceful stop
+    Given an HTTPS licensing test service is available
+    And a 3 node nervix cluster is started
+    And the active domain is "{{domain}}"
+    When these Plexus commands are executed on the leader node
+      """
+      ALTER CLUSTER SET LICENSING_REQUEST_TIMEOUT = 2m, NODE_UNAVAILABILITY_TIMEOUT = 4s,
+        RUNTIME_READINESS_PROPAGATION_BOUND = 1s;
+      CREATE UNPACED DOMAIN {{domain}};
+      ACTIVATE LICENSE EPHEMERAL WITH KEY 'NVXK-TESTABCD-fixture-secret';
+      START;
+      """
+    Then the committed license decision is saved as placeholder "ephemeral"
+    And the ephemeral expiry of license placeholder "ephemeral" is saved as placeholder "expires"
+    And the current leader node is saved as placeholder "licensing_leader"
+    And a node other than placeholder "licensing_leader" is saved as placeholder "licensing_follower"
+    Given on three nodes, node "{{licensing_leader}}" has a lease lapse before its armed "licensing stop" refusal
+    When runtime preparation on node "{{licensing_follower}}" is paused
+    And the cluster licensing clock passes the expiry of saved license "ephemeral"
+    Then node "{{licensing_leader}}" refused its "licensing stop" proposal because it could not confirm its lease
+    And node "{{licensing_follower}}" reaches its runtime preparation pause
+    # Hold the follower beyond the cluster's five-second preparation budget.
+    When physical time passes for "10s"
+    And runtime preparation on node "{{licensing_follower}}" is released
+    Then within "8s" node "{{licensing_follower}}" eventually reports status containing "{{domain}} status=Stopped"
+    When these Plexus commands are executed on node "{{licensing_follower}}"
+      """
+      DESCRIBE DOMAIN;
+      """
+    Then the last command output contains
+      """
+      stopped by licensing: ephemeral activation expired at {{expires}}
+      """
+
+  Scenario: Local runtime progress wakes a licensing stop after installation failures
+    Given an HTTPS licensing test service is available
+    And a 1 node nervix cluster is started
+    And the active domain is "{{domain}}"
+    When these Plexus commands are executed on the leader node
+      """
+      ALTER CLUSTER SET LICENSING_REQUEST_TIMEOUT = 2m;
+      CREATE UNPACED DOMAIN {{domain}};
+      ACTIVATE LICENSE EPHEMERAL WITH KEY 'NVXK-TESTABCD-fixture-secret';
+      START;
+      """
+    Then the committed license decision is saved as placeholder "ephemeral"
+    And the ephemeral expiry of license placeholder "ephemeral" is saved as placeholder "expires"
+    And the current leader node is saved as placeholder "licensing_leader"
+    Given the next 6 runtime installations on node "{{licensing_leader}}" are refused
+    When the cluster licensing clock passes the expiry of saved license "ephemeral"
+    Then within "8s" node "{{licensing_leader}}" eventually reports status containing "{{domain}} status=Stopped"
+    And all runtime installation refusals on node "{{licensing_leader}}" were delivered
+    When these Plexus commands are executed on node "{{licensing_leader}}"
+      """
+      DESCRIBE DOMAIN;
+      """
+    Then the last command output contains
+      """
+      stopped by licensing: ephemeral activation expired at {{expires}}
+      """
+
   Scenario Outline: Expiry stops every running domain with the licensing cause on <cluster_size> nodes
     Given an HTTPS licensing test service is available
     And a <cluster_size> node nervix cluster is started
@@ -14,15 +103,24 @@ Feature: Ephemeral activation expiry and the licensing stop gate
       }
       """
     And the active domain is "{{domain}}"
+    And the active domain is saved as placeholder "primary_domain"
     When these Plexus commands are executed on the leader node
       """
       CREATE UNPACED DOMAIN {{domain}};
       ACTIVATE LICENSE EPHEMERAL WITH KEY 'NVXK-TESTABCD-fixture-secret';
       START;
+      CREATE UNPACED DOMAIN {{domain}}_second;
       """
+    Given the active domain is "{{primary_domain}}_second"
+    When these Plexus commands are executed on the leader node
+      """
+      START;
+      """
+    Given the active domain is "{{primary_domain}}"
     Then the committed license decision is saved as placeholder "ephemeral"
     And the ephemeral expiry of license placeholder "ephemeral" is saved as placeholder "expired_at"
     And node "<observer>" eventually reports status containing "{{domain}} status=Running"
+    And node "<observer>" eventually reports status containing "{{domain}}_second status=Running"
     When a licensing notice session is opened on the leader node
     And the cluster licensing clock passes the "ephemeral" deadline
     Then node "<observer>" eventually describes this license without a selected domain
@@ -34,6 +132,7 @@ Feature: Ephemeral activation expiry and the licensing stop gate
       ephemeral expires at: {{expired_at}}
       """
     And node "<observer>" eventually reports status containing "{{domain}} status=Stopped"
+    And node "<observer>" eventually reports status containing "{{domain}}_second status=Stopped"
     And a licensing Error notice saying "Processing stopped" is observed
     When these Plexus commands are executed on node "<observer>"
       """
@@ -44,6 +143,17 @@ Feature: Ephemeral activation expiry and the licensing stop gate
       status: stopped
       stopped by licensing: ephemeral activation expired at {{expired_at}}
       """
+    Given the active domain is "{{primary_domain}}_second"
+    When these Plexus commands are executed on node "<observer>"
+      """
+      DESCRIBE DOMAIN;
+      """
+    Then the last command output contains
+      """
+      status: stopped
+      stopped by licensing: ephemeral activation expired at {{expired_at}}
+      """
+    Given the active domain is "{{primary_domain}}"
     When these Plexus commands fail with "licensing stopped processing"
       """
       START;

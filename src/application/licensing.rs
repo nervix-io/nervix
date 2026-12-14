@@ -11,6 +11,7 @@ mod clock;
 mod coordinator;
 mod notifications;
 mod operations;
+mod proposal_wait;
 mod request_turn;
 pub(in crate::application) mod stop_gate;
 mod stream;
